@@ -29,7 +29,6 @@ typedef struct {
 
 PirObjFormat pir_asm_obj_format(const PirTargetSpec *target);
 bool         pir_asm_is_macho(const PirTargetSpec *target);
-const char  *pir_asm_sym_pfx(const PirTargetSpec *target);
 const char  *pir_asm_lbl_pfx(const PirTargetSpec *target);
 uint32_t     pir_asm_log2_align(uint32_t align);
 MCond        pir_asm_invert_cond(MCond c);
@@ -53,9 +52,6 @@ static inline MCond pir_cond_swap(MCond c) {
     return c;
 }
 
-/* Emit a properly escaped double-quoted C/gas string literal (including quotes). */
-void pir_asm_emit_escaped_cstr(FILE *out, const char *s);
-
 /* Stream an assembly symbol (with target prefix and optional suffix), quoting if
  * required by syntax, leading digits/dot/dollar, or arch_needs_quote. */
 void pir_asm_emit_sym(FILE *out, const PirTargetSpec *target,
@@ -77,9 +73,8 @@ void pir_asm_emit_section_directive(FILE *out, const PirModule *mod, const PirTa
 bool pir_asm_map_elf_to_macho_sec(const char *name, bool is_exec, bool is_write, bool is_nobits,
                                   const char **out_seg, const char **out_sec, const char **out_type);
 
-/* Emit DWARF .file directives, map PirFileId to 1-based DWARF index, and emit deduped .loc. */
+/* Emit DWARF .file directives and deduped .loc. */
 void     pir_asm_emit_dwarf_files(FILE *out, const PirModule *mod);
-uint32_t pir_asm_dwarf_file_num(const PirModule *mod, PirFileId fid);
 void     pir_asm_emit_dwarf_loc(FILE *out, const PirModule *mod, const PirFunction *fn,
                                 PirDwarfLocState *st, uint32_t loc_idx);
 
@@ -168,6 +163,9 @@ typedef struct {
     PirConstEntry *data;
     uint32_t       len;
     uint32_t       cap;
+    uint32_t      *htab;     /* open-addressing index table (idx + 1, 0 = empty), built for len > 16 */
+    uint32_t       htab_cap;
+    uint32_t       htab_len; /* tracks pool->len at last hash insert; detects external len=0 resets */
 } PirConstPool;
 
 uint32_t pir_const_pool_add(PirConstPool *pool, uint64_t bits, uint8_t width);
@@ -178,7 +176,6 @@ void     pir_asm_emit_const_pool(FILE *out, const PirTargetSpec *target, uint32_
                                  const PirConstPool *pool, const char *lbl_tag, const char *dir64);
 
 /* Shared symbol/identifier matching utilities for target asm emitters. */
-bool pir_asm_strcasecmp(const char *a, const char *b);
 bool pir_asm_name_in_list(const char *s, const char *const *list, size_t n, bool ci);
 bool pir_asm_is_bare_ident(const char *s, bool allow_leading_dot, bool allow_dollar);
 bool pir_asm_quote_leading_dot(const char *name);

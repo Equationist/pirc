@@ -178,7 +178,7 @@ static size_t re_match_prefix(const char *pat, const char *src) {
 /* Helpers for Integer Parsing & Keyword Lookup                              */
 /* ========================================================================= */
 
-static int64_t parse_int_literal(const char *s, size_t len, bool octal_leading_zero) {
+static uint64_t parse_int_literal(const char *s, size_t len, bool octal_leading_zero) {
     char buf[128];
     size_t j = 0;
     for (size_t i = 0; i < len && j + 1 < sizeof(buf); i++) {
@@ -186,19 +186,19 @@ static int64_t parse_int_literal(const char *s, size_t len, bool octal_leading_z
     }
     buf[j] = '\0';
     if (buf[0] == '$') {
-        return (int64_t)strtoull(buf + 1, NULL, 16);
+        return (uint64_t)strtoull(buf + 1, NULL, 16);
     }
     if (buf[0] == '0' && (buf[1] == 'x' || buf[1] == 'X')) {
-        return (int64_t)strtoull(buf + 2, NULL, 16);
+        return (uint64_t)strtoull(buf + 2, NULL, 16);
     }
     if (buf[0] == '0' && (buf[1] == 'b' || buf[1] == 'B')) {
-        return (int64_t)strtoull(buf + 2, NULL, 2);
+        return (uint64_t)strtoull(buf + 2, NULL, 2);
     }
     if (buf[0] == '0' && (buf[1] == 'o' || buf[1] == 'O')) {
-        return (int64_t)strtoull(buf + 2, NULL, 8);
+        return (uint64_t)strtoull(buf + 2, NULL, 8);
     }
     if (buf[0] == '%') {
-        return (int64_t)strtoull(buf + 1, NULL, 2);
+        return (uint64_t)strtoull(buf + 1, NULL, 2);
     }
     /* Algol 68 radix literal: 2r..., 4r..., 8r..., 16r... */
     char *rpos = strchr(buf, 'r');
@@ -210,7 +210,7 @@ static int64_t parse_int_literal(const char *s, size_t len, bool octal_leading_z
         if (digits_before) {
             long base = strtol(buf, NULL, 10);
             if (base == 2 || base == 4 || base == 8 || base == 16) {
-                return (int64_t)strtoull(rpos + 1, NULL, (int)base);
+                return (uint64_t)strtoull(rpos + 1, NULL, (int)base);
             }
         }
     }
@@ -219,7 +219,7 @@ static int64_t parse_int_literal(const char *s, size_t len, bool octal_leading_z
     if (hash1 && hash1 > buf) {
         long base = strtol(buf, NULL, 10);
         if (base >= 2 && base <= 36) {
-            return (int64_t)strtoull(hash1 + 1, NULL, (int)base);
+            return (uint64_t)strtoull(hash1 + 1, NULL, (int)base);
         }
     }
     /* Modula-2 / Intel / Oberon trailing suffixes:
@@ -230,21 +230,21 @@ static int64_t parse_int_literal(const char *s, size_t len, bool octal_leading_z
         char suf = buf[j - 1];
         if (suf == 'H' || suf == 'h' || suf == 'X' || suf == 'x') {
             buf[j - 1] = '\0';
-            return (int64_t)strtoull(buf, NULL, 16);
+            return (uint64_t)strtoull(buf, NULL, 16);
         }
         if (suf == 'B' || suf == 'b' || suf == 'C' || suf == 'c') {
             buf[j - 1] = '\0';
-            return (int64_t)strtoull(buf, NULL, 8);
+            return (uint64_t)strtoull(buf, NULL, 8);
         }
         if (suf == 'D' || suf == 'd') {
             buf[j - 1] = '\0';
-            return (int64_t)strtoull(buf, NULL, 10);
+            return (uint64_t)strtoull(buf, NULL, 10);
         }
     }
     if (octal_leading_zero && buf[0] == '0' && j > 1 && buf[1] >= '0' && buf[1] <= '7') {
-        return (int64_t)strtoull(buf + 1, NULL, 8);
+        return (uint64_t)strtoull(buf + 1, NULL, 8);
     }
-    return (int64_t)strtoull(buf, NULL, 10);
+    return (uint64_t)strtoull(buf, NULL, 10);
 }
 
 static bool is_valid_char_lit(const char *s, size_t i, char q, EscapeMode mode) {
@@ -812,7 +812,9 @@ bool boot_lex_source(PmlSpec *spec, const char *src, const char *filename,
             t.kind = TOK_INT;
             t.text = intern_n(&spec->intern, src + i, ilen);
             t.canon = t.text;
-            t.ival = parse_int_literal(src + i, ilen, lx->octal_leading_zero);
+            uint64_t uval = parse_int_literal(src + i, ilen, lx->octal_leading_zero);
+            t.ival = (int64_t)uval;
+            t.is_unsigned_lit = (uval > (uint64_t)INT64_MAX);
             t.line = tline; t.col = tcol;
             tokbuf_push(&tb, t);
             i += ilen; col += (uint32_t)ilen;

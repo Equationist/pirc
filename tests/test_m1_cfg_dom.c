@@ -75,6 +75,94 @@ int main(void) {
     pir_dom_destroy(&dom);
     pir_cfg_destroy(&cfg);
     pir_module_destroy(&mod);
+
+    /* Regression: --target override must take effect BEFORE parsing so default_ptr_int_type
+     * assigns target pointer-int width (e.g. i64 on x86_64, i16 on AVR) to alloca_dyn & .dbg_value. */
+    {
+        const char *no_tgt_src =
+            ".proc @dyn () : ptr\n"
+            "entry:\n"
+            "    %p = alloca_dyn 16, align 8\n"
+            "    ret %p\n"
+            ".endproc\n";
+        PirModule m1;
+        pir_module_init(&m1);
+        PirDiag d1;
+        pir_diag_init(&d1, "<target_override_x64>");
+        assert(pir_parse_module_with_target(no_tgt_src, strlen(no_tgt_src), "<target_override_x64>",
+                                            "x86_64-unknown-linux-gnu", &m1, &d1));
+        PirTargetSpec t_x64;
+        assert(pir_target_from_triple("x86_64-unknown-linux-gnu", &t_x64));
+        assert(pir_verify_module(&m1, PIR_VERIFY_LIR, &t_x64, &d1));
+        pir_module_destroy(&m1);
+    }
+
+    {
+        /* File specifies x86_64, CLI overrides to AVR (16-bit max_int_bits, ptr_bytes=2). */
+        const char *avr_ovr_src =
+            ".target \"x86_64-unknown-linux-gnu\"\n"
+            ".file 0, \"avr.c\"\n"
+            ".dbg_cu !cu0, producer=\"test\", lang=\"C99\", dir=\"/tmp\", opt=0\n"
+            ".dbg_base !ti16, name=\"int\", bits=16, enc=signed\n"
+            ".dbg_proc_type !ft0, ret=!ti16, params=()\n"
+            ".dbg_proc !fn0, name=\"f\", file=0, line=1, type=!ft0, scope=!cu0\n"
+            ".dbg_var !v0, name=\"x\", type=!ti16, file=0, line=2, scope=!fn0\n"
+            ".proc @f () : ptr, !dbg !fn0\n"
+            "entry:\n"
+            "    .dbg_value !v0, 42\n"
+            "    %p = alloca_dyn 16, align 2\n"
+            "    ret %p\n"
+            ".endproc\n";
+        PirModule m2;
+        pir_module_init(&m2);
+        PirDiag d2;
+        pir_diag_init(&d2, "<target_override_avr>");
+        assert(pir_parse_module_with_target(avr_ovr_src, strlen(avr_ovr_src), "<target_override_avr>",
+                                            "avr-unknown-none", &m2, &d2));
+        PirTargetSpec t_avr;
+        assert(pir_target_from_triple("avr-unknown-none", &t_avr));
+        assert(pir_verify_module(&m2, PIR_VERIFY_LIR, &t_avr, &d2));
+        pir_module_destroy(&m2);
+    }
+
+    {
+        /* Regression: Mach-O prefixes non-raw symbols with '_', so @foo and @raw"foo" are distinct,
+         * while @foo and @raw"_foo" collide. */
+        const char *macho_ok_src =
+            ".target \"aarch64-apple-darwin\"\n"
+            ".data export @foo, i32, align 4\n"
+            "    .i32 1\n"
+            ".enddata\n"
+            ".data export @raw\"foo\", i32, align 4\n"
+            "    .i32 2\n"
+            ".enddata\n";
+        PirModule m3;
+        pir_module_init(&m3);
+        PirDiag d3;
+        pir_diag_init(&d3, "<macho_distinct>");
+        assert(pir_parse_module(macho_ok_src, strlen(macho_ok_src), "<macho_distinct>", &m3, &d3));
+        PirTargetSpec t_mac;
+        assert(pir_target_from_triple("aarch64-apple-darwin", &t_mac));
+        assert(pir_verify_module(&m3, PIR_VERIFY_HIR, &t_mac, &d3));
+        pir_module_destroy(&m3);
+
+        const char *macho_bad_src =
+            ".target \"aarch64-apple-darwin\"\n"
+            ".data export @foo, i32, align 4\n"
+            "    .i32 1\n"
+            ".enddata\n"
+            ".data export @raw\"_foo\", i32, align 4\n"
+            "    .i32 2\n"
+            ".enddata\n";
+        PirModule m4;
+        pir_module_init(&m4);
+        PirDiag d4;
+        pir_diag_init(&d4, "<macho_collide>");
+        assert(pir_parse_module(macho_bad_src, strlen(macho_bad_src), "<macho_collide>", &m4, &d4));
+        assert(!pir_verify_module(&m4, PIR_VERIFY_HIR, &t_mac, &d4));
+        pir_module_destroy(&m4);
+    }
+
     printf("PASS: test_m1_cfg_dom\n");
     return 0;
 }

@@ -952,7 +952,6 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_X64_PAND: case MI_X64_POR: case MI_X64_PXOR: case MI_X64_PANDN:
         case MI_X64_ADDPS: case MI_X64_ADDPD: case MI_X64_SUBPS: case MI_X64_SUBPD:
         case MI_X64_MULPS: case MI_X64_MULPD: case MI_X64_DIVPS: case MI_X64_DIVPD:
-        case MI_X64_MINPS: case MI_X64_MINPD: case MI_X64_MAXPS: case MI_X64_MAXPD:
         case MI_X64_PCMPEQB: case MI_X64_PCMPEQW: case MI_X64_PCMPEQD: case MI_X64_PCMPEQQ:
         case MI_X64_PCMPGTB: case MI_X64_PCMPGTW: case MI_X64_PCMPGTD: case MI_X64_PCMPGTQ:
         case MI_X64_PUNPCKLBW: case MI_X64_PUNPCKLWD: case MI_X64_PUNPCKLDQ: case MI_X64_PUNPCKLQDQ:
@@ -1000,10 +999,6 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                           : (ins->op == MI_X64_MULPD)     ? "mulpd"
                           : (ins->op == MI_X64_DIVPS)     ? "divps"
                           : (ins->op == MI_X64_DIVPD)     ? "divpd"
-                          : (ins->op == MI_X64_MINPS)     ? "minps"
-                          : (ins->op == MI_X64_MINPD)     ? "minpd"
-                          : (ins->op == MI_X64_MAXPS)     ? "maxps"
-                          : (ins->op == MI_X64_MAXPD)     ? "maxpd"
                           : (ins->op == MI_X64_PCMPEQB)   ? "pcmpeqb"
                           : (ins->op == MI_X64_PCMPEQW)   ? "pcmpeqw"
                           : (ins->op == MI_X64_PCMPEQD)   ? "pcmpeqd"

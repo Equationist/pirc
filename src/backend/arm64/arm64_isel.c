@@ -373,100 +373,8 @@ static bool fcmp_single_cond(PirOpcode op, MCond *out) {
     return false;
 }
 
-static bool is_already_zext_subword_d(const PirFunction *fn, const PirOperand *op, PirType ty, int depth) {
-    if (ty.kind != PIR_TYPE_SCALAR) return false;
-    PirScalarType sc = ty.u.scalar;
-    if (sc != PIR_SCALAR_I8 && sc != PIR_SCALAR_I16) return false;
-    uint64_t lim = (sc == PIR_SCALAR_I8) ? 0xFFu : 0xFFFFu;
-    if (op->kind == PIR_OPER_IMM_INT) {
-        return !op->u.imm_int.is_negative && op->u.imm_int.hi == 0u && op->u.imm_int.lo <= lim;
-    }
-    if (op->kind != PIR_OPER_VAL) return false;
-    PirValueId v = op->u.val;
-    if (v >= fn->values.len) return false;
-    PirInstId did = fn->values.data[v].def_inst;
-    if (did == PIR_INVALID_ID) return false;
-    const PirInst *d = &fn->insts.data[did];
-    if ((d->op == PIR_OP_LOAD || d->op == PIR_OP_ATOMIC_LOAD) && pir_type_eq(d->ty, ty)) {
-        return true; /* ARM64 ldrb/ldrh/ldarb/ldarh zero-extend to 32/64 bits */
-    }
-    if (d->op == PIR_OP_CONST && d->operand_count == 1u && d->operands[0].kind == PIR_OPER_IMM_INT &&
-        !d->operands[0].u.imm_int.is_negative && d->operands[0].u.imm_int.hi == 0u &&
-        d->operands[0].u.imm_int.lo <= lim) {
-        return true;
-    }
-    if (sc == PIR_SCALAR_I8 && d->ty.kind == PIR_TYPE_SCALAR &&
-        ((d->op >= PIR_OP_CMP_EQ && d->op <= PIR_OP_CMP_GE_U) ||
-         (d->op >= PIR_OP_FCMP_OEQ && d->op <= PIR_OP_FCMP_UGE))) {
-        return true; /* ARM64 cset writes 0 or 1 into 32/64-bit register */
-    }
-    if (sc == PIR_SCALAR_I16 && d->op == PIR_OP_ZEXT && d->operand_count == 1u &&
-        d->operands[0].type.kind == PIR_TYPE_SCALAR &&
-        d->operands[0].type.u.scalar == PIR_SCALAR_I8) {
-        return true; /* uxtb already zero-extends to 32/64 bits */
-    }
-    if (depth > 0 && d->op == PIR_OP_SELECT && d->operand_count == 3u && pir_type_eq(d->ty, ty)) {
-        return is_already_zext_subword_d(fn, &d->operands[1], ty, depth - 1) &&
-               is_already_zext_subword_d(fn, &d->operands[2], ty, depth - 1);
-    }
-    if (d->op == PIR_OP_TRUNC && d->operand_count == 1u &&
-        d->operands[0].kind == PIR_OPER_VAL &&
-        d->operands[0].type.kind == PIR_TYPE_SCALAR &&
-        d->operands[0].type.u.scalar == PIR_SCALAR_I32) {
-        PirValueId xv = d->operands[0].u.val;
-        if (xv < fn->values.len && fn->values.data[xv].def_inst != PIR_INVALID_ID) {
-            const PirInst *x = &fn->insts.data[fn->values.data[xv].def_inst];
-            uint64_t sh_min = (sc == PIR_SCALAR_I8) ? 24u : 16u;
-            if (x->op == PIR_OP_AND && x->operand_count == 2u) {
-                for (uint32_t k = 0u; k < 2u; ++k) {
-                    if (x->operands[k].kind == PIR_OPER_IMM_INT &&
-                        !x->operands[k].u.imm_int.is_negative &&
-                        x->operands[k].u.imm_int.hi == 0u &&
-                        x->operands[k].u.imm_int.lo <= lim) {
-                        return true;
-                    }
-                }
-            }
-            if (x->op == PIR_OP_SHR && x->operand_count == 2u &&
-                x->operands[1].kind == PIR_OPER_IMM_INT &&
-                !x->operands[1].u.imm_int.is_negative &&
-                x->operands[1].u.imm_int.hi == 0u &&
-                x->operands[1].u.imm_int.lo >= sh_min &&
-                x->operands[1].u.imm_int.lo < 32u) {
-                return true;
-            }
-            if ((x->op == PIR_OP_OR || x->op == PIR_OP_XOR) && x->operand_count == 2u) {
-                bool both_ok = true;
-                for (uint32_t k = 0u; k < 2u && both_ok; ++k) {
-                    const PirOperand *xo = &x->operands[k];
-                    if (xo->kind == PIR_OPER_IMM_INT) {
-                        if (xo->u.imm_int.is_negative || xo->u.imm_int.hi != 0u || xo->u.imm_int.lo > lim) {
-                            both_ok = false;
-                        }
-                    } else if (xo->kind == PIR_OPER_VAL && xo->u.val < fn->values.len &&
-                               fn->values.data[xo->u.val].def_inst != PIR_INVALID_ID) {
-                        const PirInst *xd = &fn->insts.data[fn->values.data[xo->u.val].def_inst];
-                        if (xd->op == PIR_OP_ZEXT && xd->operand_count == 1u &&
-                            xd->operands[0].type.kind == PIR_TYPE_SCALAR &&
-                            (xd->operands[0].type.u.scalar == PIR_SCALAR_I8 ||
-                             (sc == PIR_SCALAR_I16 && xd->operands[0].type.u.scalar == PIR_SCALAR_I16))) {
-                            /* zext from i8/i16 into i32 stays within [0, lim] */
-                        } else {
-                            both_ok = false;
-                        }
-                    } else {
-                        both_ok = false;
-                    }
-                }
-                if (both_ok) return true;
-            }
-        }
-    }
-    return false;
-}
-
 static bool is_already_zext_subword(const PirFunction *fn, const PirOperand *op, PirType ty) {
-    return is_already_zext_subword_d(fn, op, ty, 2);
+    return pir_isel_is_already_zext_subword(fn, NULL, op, ty);
 }
 
 static void emit_scalar_int_cmp_flags(ISelCtx *c, const PirInst *inst, uint32_t loc) {
@@ -703,92 +611,17 @@ static bool try_match_cinc_select(const PirFunction *fn, const uint32_t *val_use
     return false;
 }
 
-static bool is_vec_zero_op(const PirFunction *fn, const PirOperand *op) {
-    if (op->kind != PIR_OPER_VAL || op->u.val >= fn->values.len) return false;
-    PirValueId cur = op->u.val;
-    for (int depth = 0; depth < 4; ++depth) {
-        const PirValueDef *vd = &fn->values.data[cur];
-        if (vd->def_inst == PIR_INVALID_ID) return false;
-        const PirInst *d = &fn->insts.data[vd->def_inst];
-        if (d->op == PIR_OP_COPY && d->operand_count == 1u &&
-            d->operands[0].kind == PIR_OPER_VAL && d->operands[0].u.val < fn->values.len) {
-            cur = d->operands[0].u.val;
-            continue;
-        }
-        if (d->op == PIR_OP_SPLAT && d->operand_count == 1u) {
-            uint64_t zv = 0u;
-            return eval_const_int_op(fn, &d->operands[0], &zv) && zv == 0u;
-        }
-        return false;
-    }
-    return false;
-}
-
 static bool try_match_vec_abs(const PirFunction *fn, const uint32_t *val_uses,
                               PirBlockId bid, const PirInst *sel,
                               PirInstId *out_cmp_id, PirInstId *out_neg_id,
                               PirOperand *out_d) {
-    if (sel->op != PIR_OP_SELECT || sel->ty.kind != PIR_TYPE_VECTOR ||
-        sel->operand_count != 3u || sel->operands[0].kind != PIR_OPER_VAL) {
-        return false;
-    }
-    PirVecType vt = sel->ty.u.vec;
-    if (vt != PIR_VEC_V8I8 && vt != PIR_VEC_V16I8 &&
-        vt != PIR_VEC_V4I16 && vt != PIR_VEC_V8I16 &&
-        vt != PIR_VEC_V2I32 && vt != PIR_VEC_V4I32 &&
-        vt != PIR_VEC_V2I64) {
-        return false;
-    }
-    PirValueId cv = sel->operands[0].u.val;
-    if (cv >= fn->values.len || val_uses[cv] != 1u) return false;
-    const PirValueDef *cvd = &fn->values.data[cv];
-    if (cvd->def_inst == PIR_INVALID_ID || cvd->def_block != bid) return false;
-    const PirInst *cmp = &fn->insts.data[cvd->def_inst];
-    if (cmp->ty.kind != PIR_TYPE_VECTOR || cmp->ty.u.vec != vt || cmp->operand_count != 2u) {
-        return false;
-    }
-    PirOperand d_op;
-    bool neg_when_true = false;
-    if (cmp->op == PIR_OP_CMP_LT_S || cmp->op == PIR_OP_CMP_LE_S) {
-        if (is_vec_zero_op(fn, &cmp->operands[1])) {
-            d_op = cmp->operands[0]; neg_when_true = true;
-        } else if (is_vec_zero_op(fn, &cmp->operands[0])) {
-            d_op = cmp->operands[1]; neg_when_true = false;
-        } else {
-            return false;
-        }
-    } else if (cmp->op == PIR_OP_CMP_GT_S || cmp->op == PIR_OP_CMP_GE_S) {
-        if (is_vec_zero_op(fn, &cmp->operands[1])) {
-            d_op = cmp->operands[0]; neg_when_true = false;
-        } else if (is_vec_zero_op(fn, &cmp->operands[0])) {
-            d_op = cmp->operands[1]; neg_when_true = true;
-        } else {
-            return false;
-        }
-    } else {
-        return false;
-    }
-    if (d_op.kind != PIR_OPER_VAL || d_op.u.val >= fn->values.len) return false;
-    const PirOperand *neg_op = neg_when_true ? &sel->operands[1] : &sel->operands[2];
-    const PirOperand *pos_op = neg_when_true ? &sel->operands[2] : &sel->operands[1];
-    if (pos_op->kind != PIR_OPER_VAL || pos_op->u.val != d_op.u.val) return false;
-    if (neg_op->kind != PIR_OPER_VAL || neg_op->u.val >= fn->values.len) return false;
-    if (val_uses[neg_op->u.val] != 1u) return false;
-    const PirValueDef *nvd = &fn->values.data[neg_op->u.val];
-    if (nvd->def_inst == PIR_INVALID_ID || nvd->def_block != bid) return false;
-    const PirInst *neg = &fn->insts.data[nvd->def_inst];
-    if (neg->op != PIR_OP_SUB || neg->operand_count != 2u ||
-        !pir_type_eq(neg->ty, sel->ty) ||
-        (neg->flags & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) != 0u ||
-        !is_vec_zero_op(fn, &neg->operands[0]) ||
-        neg->operands[1].kind != PIR_OPER_VAL ||
-        neg->operands[1].u.val != d_op.u.val) {
-        return false;
-    }
-    *out_cmp_id = cvd->def_inst;
-    *out_neg_id = nvd->def_inst;
-    *out_d      = d_op;
-    return true;
+    static const uint32_t A64_ABS_VTS =
+        (1u << PIR_VEC_V8I8)  | (1u << PIR_VEC_V16I8) |
+        (1u << PIR_VEC_V4I16) | (1u << PIR_VEC_V8I16) |
+        (1u << PIR_VEC_V2I32) | (1u << PIR_VEC_V4I32) |
+        (1u << PIR_VEC_V2I64);
+    return pir_isel_try_match_vec_abs(fn, val_uses, bid, sel, A64_ABS_VTS,
+                                      out_cmp_id, out_neg_id, out_d);
 }
 
 static bool try_match_vec_u8_sad(const PirFunction *fn, const uint32_t *val_uses,
@@ -796,41 +629,8 @@ static bool try_match_vec_u8_sad(const PirFunction *fn, const uint32_t *val_uses
                                  PirInstId *out_sub_id, PirInstId *out_za_id,
                                  PirInstId *out_zb_id, PirOperand *out_a8,
                                  PirOperand *out_b8) {
-    if (d_op->kind != PIR_OPER_VAL || d_op->u.val >= fn->values.len) return false;
-    if (val_uses[d_op->u.val] != 3u) return false; /* cmp + neg + sel */
-    const PirValueDef *dvd = &fn->values.data[d_op->u.val];
-    if (dvd->def_inst == PIR_INVALID_ID || dvd->def_block != bid) return false;
-    const PirInst *sub = &fn->insts.data[dvd->def_inst];
-    if (sub->op != PIR_OP_SUB || sub->operand_count != 2u ||
-        sub->ty.kind != PIR_TYPE_VECTOR || sub->ty.u.vec != PIR_VEC_V8I16 ||
-        (sub->flags & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) != 0u ||
-        sub->operands[0].kind != PIR_OPER_VAL || sub->operands[1].kind != PIR_OPER_VAL) {
-        return false;
-    }
-    PirValueId za_v = sub->operands[0].u.val;
-    PirValueId zb_v = sub->operands[1].u.val;
-    if (za_v == zb_v || za_v >= fn->values.len || zb_v >= fn->values.len) return false;
-    if (val_uses[za_v] != 1u || val_uses[zb_v] != 1u) return false;
-    const PirValueDef *zavd = &fn->values.data[za_v];
-    const PirValueDef *zbvd = &fn->values.data[zb_v];
-    if (zavd->def_inst == PIR_INVALID_ID || zavd->def_block != bid ||
-        zbvd->def_inst == PIR_INVALID_ID || zbvd->def_block != bid) {
-        return false;
-    }
-    const PirInst *za = &fn->insts.data[zavd->def_inst];
-    const PirInst *zb = &fn->insts.data[zbvd->def_inst];
-    if (za->op != PIR_OP_ZEXT || za->operand_count != 1u ||
-        za->operands[0].type.kind != PIR_TYPE_VECTOR || za->operands[0].type.u.vec != PIR_VEC_V8I8 ||
-        zb->op != PIR_OP_ZEXT || zb->operand_count != 1u ||
-        zb->operands[0].type.kind != PIR_TYPE_VECTOR || zb->operands[0].type.u.vec != PIR_VEC_V8I8) {
-        return false;
-    }
-    *out_sub_id = dvd->def_inst;
-    *out_za_id  = zavd->def_inst;
-    *out_zb_id  = zbvd->def_inst;
-    *out_a8     = za->operands[0];
-    *out_b8     = zb->operands[0];
-    return true;
+    return pir_isel_try_match_vec_u8_sad(fn, val_uses, bid, d_op,
+                                         out_sub_id, out_za_id, out_zb_id, out_a8, out_b8);
 }
 
 static bool try_match_vec_u8_sadal(const PirFunction *fn, const uint32_t *val_uses,

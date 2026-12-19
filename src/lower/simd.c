@@ -720,12 +720,9 @@ static bool legalize_simd_func(PirModule *mod, const PirTargetSpec *target, PirF
                         for (uint32_t p = 0u; p < sps.count; ++p) {
                             PirValueId sp = pir_emit_ptr_add_const(mod, fn, b, &new_insts, vbc_v,
                                                                    (uint64_t)p * pb, target, ln, lc);
-                            PirInst st = pir_make_inst(PIR_OP_STORE, sps.piece_ty, ln, lc);
-                            st.align = pb; st.operand_count = 2u; st.operands = pir_alloc_ops(mod, 2u);
-                            st.operands[0] = sps.ops[p];
-                            st.operands[0].has_explicit_type = false;
-                            st.operands[1] = pir_op_val(sp, tptr);
-                            pir_fn_append_inst(fn, &new_insts, st);
+                            PirOperand sop = sps.ops[p];
+                            sop.has_explicit_type = false;
+                            pir_lower_emit_store(mod, fn, &new_insts, sps.piece_ty, sop, sp, pb, 0u, ln, lc);
                         }
                     } else {
                         PirType st_ty = copy.operands[0].type;
@@ -736,29 +733,19 @@ static bool legalize_simd_func(PirModule *mod, const PirTargetSpec *target, PirF
                             st_op.type = st_ty;
                         }
                         st_op.has_explicit_type = false;
-                        PirInst st = pir_make_inst(PIR_OP_STORE, st_ty, ln, lc);
-                        st.align = total_bytes; st.operand_count = 2u; st.operands = pir_alloc_ops(mod, 2u);
-                        st.operands[0] = st_op;
-                        st.operands[1] = pir_op_val(vbc_v, tptr);
-                        pir_fn_append_inst(fn, &new_insts, st);
+                        pir_lower_emit_store(mod, fn, &new_insts, st_ty, st_op, vbc_v, total_bytes, 0u, ln, lc);
                     }
                     if (rsp) {
                         uint32_t pb = (uint32_t)(pir_type_bits(rsp->piece_ty, target->ptr_bytes) / 8u);
                         for (uint32_t p = 0u; p < rsp->count; ++p) {
                             PirValueId lp = pir_emit_ptr_add_const(mod, fn, b, &new_insts, vbc_v,
                                                                    (uint64_t)p * pb, target, ln, lc);
-                            PirInst ld = pir_make_inst(PIR_OP_LOAD, rsp->piece_ty, ln, lc);
-                            ld.align = pb; ld.operand_count = 1u; ld.operands = pir_alloc_ops(mod, 1u);
-                            ld.operands[0] = pir_op_val(lp, tptr);
-                            ld.results[0]  = rsp->ids[p];
-                            pir_fn_append_inst(fn, &new_insts, ld);
+                            (void)pir_lower_emit_load(mod, fn, b, &new_insts, rsp->piece_ty, lp, pb, 0u,
+                                                      ln, lc, rsp->ids[p]);
                         }
                     } else {
-                        PirInst ld = pir_make_inst(PIR_OP_LOAD, copy.ty, ln, lc);
-                        ld.align = total_bytes; ld.operand_count = 1u; ld.operands = pir_alloc_ops(mod, 1u);
-                        ld.operands[0] = pir_op_val(vbc_v, tptr);
-                        ld.results[0]  = r0;
-                        pir_fn_append_inst(fn, &new_insts, ld);
+                        (void)pir_lower_emit_load(mod, fn, b, &new_insts, copy.ty, vbc_v, total_bytes, 0u,
+                                                  ln, lc, r0);
                     }
                 }
             } else if (copy.op == PIR_OP_SELECT) {
@@ -885,12 +872,8 @@ static bool legalize_simd_func(PirModule *mod, const PirTargetSpec *target, PirF
                         ok = false; break;
                     }
                     uint32_t vbytes = (uint32_t)(pir_vec_bits(orig_ret_ty.u.vec) / 8u);
-                    PirInst st = pir_make_inst(PIR_OP_STORE, orig_ret_ty, ln, lc);
-                    st.align = vbytes > 0u ? vbytes : 1u;
-                    st.operand_count = 2u; st.operands = pir_alloc_ops(mod, 2u);
-                    st.operands[0] = copy.operands[0];
-                    st.operands[1] = pir_op_val(ret_out_val, tptr);
-                    pir_fn_append_inst(fn, &new_insts, st);
+                    pir_lower_emit_store(mod, fn, &new_insts, orig_ret_ty, copy.operands[0],
+                                         ret_out_val, vbytes > 0u ? vbytes : 1u, 0u, ln, lc);
                     PirInst *slot = &fn->insts.data[iid];
                     slot->ty            = tvoid;
                     slot->operand_count = 0u;
@@ -921,12 +904,8 @@ static bool legalize_simd_func(PirModule *mod, const PirTargetSpec *target, PirF
                     for (uint32_t p = 0u; p < sps.count; ++p) {
                         PirValueId dp = pir_emit_ptr_add_const(mod, fn, b, &new_insts, ret_out_val,
                                                                (uint64_t)p * pbytes, target, ln, lc);
-                        PirInst st = pir_make_inst(PIR_OP_STORE, sps.piece_ty, ln, lc);
-                        st.align = (uint32_t)(pbytes > 0u ? pbytes : 1u);
-                        st.operand_count = 2u; st.operands = pir_alloc_ops(mod, 2u);
-                        st.operands[0] = sps.ops[p];
-                        st.operands[1] = pir_op_val(dp, tptr);
-                        pir_fn_append_inst(fn, &new_insts, st);
+                        pir_lower_emit_store(mod, fn, &new_insts, sps.piece_ty, sps.ops[p],
+                                             dp, (uint32_t)(pbytes > 0u ? pbytes : 1u), 0u, ln, lc);
                     }
                     PirInst *slot = &fn->insts.data[iid];
                     slot->ty            = tvoid;
@@ -1039,21 +1018,14 @@ static bool legalize_simd_func(PirModule *mod, const PirTargetSpec *target, PirF
                         for (uint32_t p = 0u; p < rsp->count; ++p) {
                             PirValueId sp_ptr = pir_emit_ptr_add_const(mod, fn, b, &new_insts, ret_tmp,
                                                                        (uint64_t)p * pbytes, target, ln, lc);
-                            PirInst ld = pir_make_inst(PIR_OP_LOAD, rsp->piece_ty, ln, lc);
-                            ld.align = (uint32_t)(pbytes > 0u ? pbytes : 1u);
-                            ld.operand_count = 1u; ld.operands = pir_alloc_ops(mod, 1u);
-                            ld.operands[0] = pir_op_val(sp_ptr, tptr);
-                            ld.results[0]  = rsp->ids[p];
-                            pir_fn_append_inst(fn, &new_insts, ld);
+                            (void)pir_lower_emit_load(mod, fn, b, &new_insts, rsp->piece_ty, sp_ptr,
+                                                      (uint32_t)(pbytes > 0u ? pbytes : 1u), 0u,
+                                                      ln, lc, rsp->ids[p]);
                         }
                     } else if (call_is_cabi_sret && r0 != PIR_INVALID_ID) {
                         uint32_t vbytes = (uint32_t)(pir_vec_bits(copy.ty.u.vec) / 8u);
-                        PirInst ld = pir_make_inst(PIR_OP_LOAD, copy.ty, ln, lc);
-                        ld.align = vbytes > 0u ? vbytes : 1u;
-                        ld.operand_count = 1u; ld.operands = pir_alloc_ops(mod, 1u);
-                        ld.operands[0] = pir_op_val(ret_tmp, tptr);
-                        ld.results[0]  = r0;
-                        pir_fn_append_inst(fn, &new_insts, ld);
+                        (void)pir_lower_emit_load(mod, fn, b, &new_insts, copy.ty, ret_tmp,
+                                                  vbytes > 0u ? vbytes : 1u, 0u, ln, lc, r0);
                     }
                 }
             } else {

@@ -162,8 +162,6 @@ void     pir_obj_patch_u16_le(PirObj *obj, uint32_t sec_idx, uint64_t offset, ui
 void     pir_obj_patch_u16_be(PirObj *obj, uint32_t sec_idx, uint64_t offset, uint16_t v);
 void     pir_obj_patch_u32_le(PirObj *obj, uint32_t sec_idx, uint64_t offset, uint32_t v);
 void     pir_obj_patch_u32_be(PirObj *obj, uint32_t sec_idx, uint64_t offset, uint32_t v);
-void     pir_obj_patch_u64_le(PirObj *obj, uint32_t sec_idx, uint64_t offset, uint64_t v);
-void     pir_obj_patch_u64_be(PirObj *obj, uint32_t sec_idx, uint64_t offset, uint64_t v);
 
 /* Symbol management */
 uint32_t pir_obj_find_or_add_sym(PirObj *obj, const char *name, bool raw_name);

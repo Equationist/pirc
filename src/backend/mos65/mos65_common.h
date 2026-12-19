@@ -33,10 +33,6 @@ static inline uint8_t mos65_zp_lo(MPReg r) {
     return (uint8_t)(((uint32_t)r & 15u) * 2u);
 }
 
-static inline uint8_t mos65_zp_hi(MPReg r) {
-    return (uint8_t)(((uint32_t)r & 15u) * 2u + 1u);
-}
-
 static inline MCond mos65_invert_cond(MCond cc) {
     switch (cc) {
         case MCOND_EQ: return MCOND_NE;

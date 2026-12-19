@@ -455,6 +455,21 @@ static bool assemble_to_obj(const char *asm_path, const char *obj_path,
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
+static FILE *open_output_file(const char *output_path) {
+    if (!output_path) return stdout;
+    FILE *out = fopen(output_path, "wb");
+    if (!out) {
+        fprintf(stderr, "pirc: cannot open output '%s'\n", output_path);
+    }
+    return out;
+}
+
+static bool close_output_file(FILE *out, const char *output_path, bool ok) {
+    if (ferror(out)) ok = false;
+    if (output_path && fclose(out) != 0) ok = false;
+    return ok;
+}
+
 static void dump_module_layout(const PirModule *mod, const PirTargetSpec *target) {
     for (uint32_t i = 0u; i < mod->agg_types.len; ++i) {
         const PirAggDef *a = &mod->agg_types.data[i];
@@ -628,10 +643,6 @@ int main(int argc, char **argv) {
                     unwind_model);
             return 1;
         }
-        if (strcmp(unwind_model, "table") == 0 && do_interp) {
-            fprintf(stderr, "pirc: '--interp' does not support '--unwind=table' (use '--unwind=shadow_stack')\n");
-            return 1;
-        }
     }
 
     if (force_direct_obj && use_external_as) {
@@ -693,16 +704,13 @@ int main(int argc, char **argv) {
     pir_diag_init(&diag, input_path);
 
     int rc = 0;
-    if (!pir_parse_module(src, src_len, input_path, &mod, &diag)) {
+    if (!pir_parse_module_with_target(src, src_len, input_path, target_override, &mod, &diag)) {
         rc = 1;
         goto cleanup;
     }
 
     PirTargetSpec tspec;
     const PirTargetSpec *target_ptr = NULL;
-    if (target_override) {
-        mod.target_triple = pir_arena_strdup(&mod.arena, target_override);
-    }
     const char *triple = mod.target_triple;
     if (triple && strcmp(triple, "generic") == 0) {
         triple = NULL;
@@ -767,6 +775,10 @@ int main(int argc, char **argv) {
         if (!mod.target_triple || strcmp(mod.target_triple, "generic") == 0) {
             mod.target_triple = pir_arena_strdup(&mod.arena, triple);
         }
+        /* Merged HIR extern-global types were verified above; clear before LIR lowering. */
+        for (uint32_t gi = 0u; gi < mod.globals.len; ++gi) {
+            mod.globals.data[gi].has_extern_type = false;
+        }
         if (!pir_lower_module_ex(&mod, target_ptr, opt_level, &diag)) {
             rc = 1;
             goto cleanup;
@@ -778,19 +790,13 @@ int main(int argc, char **argv) {
     }
 
     if (do_print || do_emit_lir) {
-        FILE *out = stdout;
-        if (output_path) {
-            out = fopen(output_path, "wb");
-            if (!out) {
-                fprintf(stderr, "pirc: cannot open output '%s'\n", output_path);
-                rc = 1;
-                goto cleanup;
-            }
+        FILE *out = open_output_file(output_path);
+        if (!out) {
+            rc = 1;
+            goto cleanup;
         }
         pir_print_module(&mod, out);
-        bool ok = (ferror(out) == 0);
-        if (output_path && fclose(out) != 0) ok = false;
-        if (!ok) {
+        if (!close_output_file(out, output_path, true)) {
             rc = 1;
             goto cleanup;
         }
@@ -817,11 +823,6 @@ int main(int argc, char **argv) {
         }
 #endif
         if (do_emit_obj) {
-            if (!output_path) {
-                fprintf(stderr, "pirc: '-c' requires '-o <out.o>'\n");
-                rc = 1;
-                goto cleanup;
-            }
             if (!use_external_as && pir_backend_can_emit_obj_direct(&mod, target_ptr)) {
                 if (!pir_backend_emit_obj(&mod, target_ptr, output_path, &diag)) {
                     rc = 1;
@@ -877,19 +878,13 @@ int main(int argc, char **argv) {
                 if (rc != 0) goto cleanup;
             }
         } else {
-            FILE *out = stdout;
-            if (output_path) {
-                out = fopen(output_path, "wb");
-                if (!out) {
-                    fprintf(stderr, "pirc: cannot open output '%s'\n", output_path);
-                    rc = 1;
-                    goto cleanup;
-                }
+            FILE *out = open_output_file(output_path);
+            if (!out) {
+                rc = 1;
+                goto cleanup;
             }
             bool ok = pir_backend_emit_asm(&mod, target_ptr, out, &diag);
-            if (ferror(out)) ok = false;
-            if (output_path && fclose(out) != 0) ok = false;
-            if (!ok) {
+            if (!close_output_file(out, output_path, ok)) {
                 rc = 1;
                 goto cleanup;
             }

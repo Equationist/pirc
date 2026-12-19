@@ -65,35 +65,29 @@ static bool u128_shl(uint64_t *hi, uint64_t *lo, unsigned shift) {
 
 static bool lex_string_body(PirLexer *lex, uint32_t start_line, uint32_t start_col,
                             char **out_buf, size_t *out_len) {
-    /* Worst-case decoded length <= remaining bytes in source. */
-    size_t start_pos = lex->pos;
-    size_t cap = 64u;
-    char *tmp = (char *)malloc(cap);
-    if (!tmp) abort();
+    char   stack_buf[256];
+    char  *tmp = stack_buf;
+    size_t cap = sizeof(stack_buf);
     size_t len = 0u;
 
     while (lex->pos < lex->len) {
         char c = advance(lex);
         if (c == '"') {
-            char *res = (char *)pir_arena_alloc_aligned(lex->arena, len + 1u, 1u);
-            if (len > 0u) memcpy(res, tmp, len);
-            res[len] = '\0';
-            free(tmp);
+            char *res = pir_arena_strndup(lex->arena, tmp, len);
+            if (tmp != stack_buf) free(tmp);
             *out_buf = res;
             *out_len = len;
             return true;
         }
         if (c == '\n' || c == '\r') {
-            free(tmp);
             pir_diag_error(lex->diag, start_line, start_col, "unescaped newline in string literal");
-            return false;
+            goto fail;
         }
         unsigned char byte = (unsigned char)c;
         if (c == '\\') {
             if (lex->pos >= lex->len) {
-                free(tmp);
                 pir_diag_error(lex->diag, start_line, start_col, "unterminated escape in string");
-                return false;
+                goto fail;
             }
             char esc = advance(lex);
             switch (esc) {
@@ -107,9 +101,8 @@ static bool lex_string_body(PirLexer *lex, uint32_t start_line, uint32_t start_c
                     int h1 = hex_val((unsigned char)peek(lex, 0));
                     int h2 = hex_val((unsigned char)peek(lex, 1));
                     if (h1 < 0 || h2 < 0) {
-                        free(tmp);
                         pir_diag_error(lex->diag, lex->line, lex->col, "invalid \\xNN escape");
-                        return false;
+                        goto fail;
                     }
                     advance(lex);
                     advance(lex);
@@ -117,7 +110,6 @@ static bool lex_string_body(PirLexer *lex, uint32_t start_line, uint32_t start_c
                     break;
                 }
                 default:
-                    free(tmp);
                     if ((unsigned char)esc >= 0x20u && (unsigned char)esc < 0x7fu) {
                         pir_diag_error(lex->diag, lex->line, lex->col,
                                        "unknown escape sequence '\\%c'", esc);
@@ -125,19 +117,25 @@ static bool lex_string_body(PirLexer *lex, uint32_t start_line, uint32_t start_c
                         pir_diag_error(lex->diag, lex->line, lex->col,
                                        "unknown escape sequence '\\x%02x'", (unsigned)(unsigned char)esc);
                     }
-                    return false;
+                    goto fail;
             }
         }
         if (len + 1u >= cap) {
             cap *= 2u;
-            tmp = (char *)realloc(tmp, cap);
-            if (!tmp) abort();
+            if (tmp == stack_buf) {
+                tmp = (char *)malloc(cap);
+                if (!tmp) abort();
+                memcpy(tmp, stack_buf, len);
+            } else {
+                tmp = (char *)realloc(tmp, cap);
+                if (!tmp) abort();
+            }
         }
         tmp[len++] = (char)byte;
     }
-    (void)start_pos;
-    free(tmp);
     pir_diag_error(lex->diag, start_line, start_col, "unterminated string literal");
+fail:
+    if (tmp != stack_buf) free(tmp);
     return false;
 }
 
@@ -374,16 +372,29 @@ PirToken pir_lexer_next(PirLexer *lex) {
         }
         advance(lex);
         if (isdigit((unsigned char)peek(lex, 0))) {
-            PirToken nt = lex_number(lex, false, tok.line, tok.col, tok.attached);
-            if (nt.kind != TOK_INT || nt.int_hi != 0u || nt.int_neg) {
-                if (nt.kind != TOK_ERR) {
-                    pir_diag_error(lex->diag, tok.line, tok.col, "expected unsigned integer index after '.'");
+            uint64_t val = 0u;
+            bool ovf = false;
+            while (isdigit((unsigned char)peek(lex, 0))) {
+                uint64_t d = (uint64_t)(advance(lex) - '0');
+                if (val > (UINT64_MAX - d) / 10u) {
+                    ovf = true;
+                } else {
+                    val = val * 10u + d;
                 }
+            }
+            if (is_ident_cont((unsigned char)peek(lex, 0))) {
+                pir_diag_error(lex->diag, tok.line, tok.col, "expected decimal integer index after '.'");
                 tok.kind = TOK_ERR;
                 return tok;
             }
-            nt.kind = TOK_DOT_INT;
-            return nt;
+            if (ovf) {
+                pir_diag_error(lex->diag, tok.line, tok.col, "integer index after '.' overflows 64 bits");
+                tok.kind = TOK_ERR;
+                return tok;
+            }
+            tok.kind   = TOK_DOT_INT;
+            tok.int_lo = val;
+            return tok;
         }
         size_t start = lex->pos;
         if (!is_ident_start((unsigned char)peek(lex, 0))) {

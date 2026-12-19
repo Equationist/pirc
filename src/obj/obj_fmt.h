@@ -34,14 +34,12 @@ void     pir_bb_u64(PirByteBuf *b, uint64_t v, bool be);
 void     pir_bb_u16_le(PirByteBuf *b, uint16_t v);
 void     pir_bb_u32_le(PirByteBuf *b, uint32_t v);
 void     pir_bb_u64_le(PirByteBuf *b, uint64_t v);
-void     pir_bb_u16_be(PirByteBuf *b, uint16_t v);
 void     pir_bb_u32_be(PirByteBuf *b, uint32_t v);
 void     pir_bb_u64_be(PirByteBuf *b, uint64_t v);
 void     pir_bb_align(PirByteBuf *b, size_t al);
 void     pir_bb_fixed8(PirByteBuf *b, const char *s);
 void     pir_bb_fixed16(PirByteBuf *b, const char *s);
 void     pir_bb_uleb128(PirByteBuf *b, uint64_t v);
-void     pir_bb_sleb128(PirByteBuf *b, int64_t v);
 uint32_t pir_bb_strtab_add(PirByteBuf *st, const char *s);
 
 uint16_t pir_buf_read_u16(const uint8_t *src, bool be);
@@ -69,7 +67,6 @@ bool     pir_obj_write_exec_file(const char *path, const uint8_t *data, size_t l
 
 #define ELF_ET_REL            1u
 #define ELF_ET_EXEC           2u
-#define ELF_ET_DYN            3u
 
 #define ELF_CLASS_32          1u
 #define ELF_CLASS_64          2u
@@ -101,10 +98,7 @@ bool     pir_obj_write_exec_file(const char *path, const uint8_t *data, size_t l
 
 /* RISC-V ELF e_flags */
 #define EF_RISCV_RVC              0x0001u
-#define EF_RISCV_FLOAT_ABI_SOFT   0x0000u
-#define EF_RISCV_FLOAT_ABI_SINGLE 0x0002u
 #define EF_RISCV_FLOAT_ABI_DOUBLE 0x0004u
-#define EF_RISCV_FLOAT_ABI_QUAD   0x0006u
 #define EF_RISCV_RVE              0x0008u
 
 /* ELF Section Header types */
@@ -131,16 +125,12 @@ bool     pir_obj_write_exec_file(const char *path, const uint8_t *data, size_t l
 #define ELF_SHF_WRITE         1u
 #define ELF_SHF_ALLOC         2u
 #define ELF_SHF_EXECINSTR     4u
-#define ELF_SHF_MERGE         0x10u
-#define ELF_SHF_STRINGS       0x20u
 #define ELF_SHF_INFO_LINK     0x40u
 #define ELF_SHF_TLS           0x400u
 
 /* ELF Program Header types & flags */
 #define ELF_PT_NULL           0u
 #define ELF_PT_LOAD           1u
-#define ELF_PT_DYNAMIC        2u
-#define ELF_PT_INTERP         3u
 #define ELF_PT_NOTE           4u
 #define ELF_PT_PHDR           6u
 #define ELF_PT_TLS            7u
@@ -159,8 +149,6 @@ bool     pir_obj_write_exec_file(const char *path, const uint8_t *data, size_t l
 #define ELF_STT_OBJECT        1u
 #define ELF_STT_FUNC          2u
 #define ELF_STT_SECTION       3u
-#define ELF_STT_FILE          4u
-#define ELF_STT_COMMON        5u
 #define ELF_STT_TLS           6u
 
 #define ELF_STV_DEFAULT       0u
@@ -179,7 +167,6 @@ bool     pir_obj_write_exec_file(const char *path, const uint8_t *data, size_t l
 #define R_AARCH64_ADR_PREL_PG_HI21_NC         276u
 #define R_AARCH64_ADD_ABS_LO12_NC             277u
 #define R_AARCH64_LDST8_ABS_LO12_NC           278u
-#define R_AARCH64_TSTBR14                     279u
 #define R_AARCH64_CONDBR19                    280u
 #define R_AARCH64_JUMP26                      282u
 #define R_AARCH64_CALL26                      283u
@@ -199,7 +186,6 @@ bool     pir_obj_write_exec_file(const char *path, const uint8_t *data, size_t l
 #define R_X86_64_NONE           0u
 #define R_X86_64_64             1u
 #define R_X86_64_PC32           2u
-#define R_X86_64_GOT32          3u
 #define R_X86_64_PLT32          4u
 #define R_X86_64_GOTPCREL       9u
 #define R_X86_64_32             10u
@@ -260,12 +246,9 @@ void pir_elf_emit_shdr(PirByteBuf *out, bool is_64, bool be,
 #define MACHO_LC_LOAD_DYLINKER         0x0Eu
 #define MACHO_LC_SEGMENT_64            0x19u
 #define MACHO_LC_UUID                  0x1Bu
-#define MACHO_LC_REEXPORT_DYLIB        (0x1Fu | MACHO_LC_REQ_DYLD)
 #define MACHO_LC_CODE_SIGNATURE        0x1Du
 #define MACHO_LC_DYLD_INFO_ONLY        (0x22u | MACHO_LC_REQ_DYLD)
-#define MACHO_LC_FUNCTION_STARTS       0x26u
 #define MACHO_LC_MAIN                  (0x28u | MACHO_LC_REQ_DYLD)
-#define MACHO_LC_DATA_IN_CODE          0x29u
 #define MACHO_LC_SOURCE_VERSION        0x2Au
 #define MACHO_LC_BUILD_VERSION         0x32u
 #define MACHO_LC_DYLD_EXPORTS_TRIE     (0x33u | MACHO_LC_REQ_DYLD)
@@ -279,7 +262,6 @@ void pir_elf_emit_shdr(PirByteBuf *out, bool is_64, bool be,
 #define MACHO_S_4BYTE_LITERALS         0x03u
 #define MACHO_S_8BYTE_LITERALS         0x04u
 #define MACHO_S_NON_LAZY_SYMBOL_PTRS   0x06u
-#define MACHO_S_LAZY_SYMBOL_PTRS       0x07u
 #define MACHO_S_SYMBOL_STUBS           0x08u
 #define MACHO_S_MOD_INIT_FUNC_PTRS     0x09u
 #define MACHO_S_MOD_TERM_FUNC_PTRS     0x0Au
@@ -303,7 +285,6 @@ void pir_elf_emit_shdr(PirByteBuf *out, bool is_64, bool be,
 #define MACHO_N_UNDF                   0x00u
 #define MACHO_N_ABS                    0x02u
 #define MACHO_N_SECT                   0x0Eu
-#define MACHO_N_INDR                   0x0Au
 #define MACHO_N_WEAK_REF               0x0040u
 #define MACHO_N_WEAK_DEF               0x0080u
 
@@ -355,12 +336,8 @@ void pir_elf_emit_shdr(PirByteBuf *out, bool is_64, bool be,
 #define COFF_SYM_CLASS_EXTERNAL         2u
 #define COFF_SYM_CLASS_STATIC           3u
 #define COFF_SYM_CLASS_LABEL            6u
-#define COFF_SYM_CLASS_FILE             103u
-#define COFF_SYM_CLASS_SECTION          104u
 #define COFF_SYM_CLASS_WEAK_EXTERNAL    105u
-#define COFF_SYM_UNDEFINED              0u
 #define COFF_SYM_ABSOLUTE               0xFFFFu
-#define COFF_SYM_DEBUG                  0xFFFEu
 #define COFF_WEAK_EXTERN_SEARCH_ALIAS   3u
 
 /* AMD64 COFF relocation types */
@@ -393,7 +370,6 @@ void pir_elf_emit_shdr(PirByteBuf *out, bool is_64, bool be,
 #define IMAGE_REL_ARM64_SECTION        0x000Du
 #define IMAGE_REL_ARM64_ADDR64         0x000Eu
 #define IMAGE_REL_ARM64_BRANCH19       0x000Fu
-#define IMAGE_REL_ARM64_BRANCH14       0x0010u
 #define IMAGE_REL_ARM64_REL32          0x0011u
 
 /* PE32+ executable header constants */

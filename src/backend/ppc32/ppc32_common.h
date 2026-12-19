@@ -238,8 +238,6 @@ static inline void ppc32_inst_use_def(const MInst *ins, const MFunc *mf,
 
         case MI_PPC_FMR:
         case MI_PPC_FNEG:
-        case MI_PPC_FABS:
-        case MI_PPC_FSQRT:
         case MI_PPC_FRSP:
         case MI_PPC_FCTIWZ:
             dfp |= (1u << ppc32_fp_num(ins->ops[0].u.preg));
@@ -335,7 +333,6 @@ static inline bool ppc32_inst_is_pure(const MInst *ins) {
         case MI_PPC_EXTSH:
         case MI_PPC_FMR:
         case MI_PPC_FNEG:
-        case MI_PPC_FABS:
         case MI_PPC_FADD:
         case MI_PPC_FSUB:
         case MI_PPC_FMUL:

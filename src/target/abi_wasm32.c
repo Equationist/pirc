@@ -26,9 +26,8 @@ bool pir_abi_wasm32_param(const PirModule *mod, const PirTargetSpec *target,
 
     if (pd->abi_kind == PIR_PARAM_BYVAL) {
         PirTypeLayout ly = pir_type_layout(mod, target, pd->abi_type);
-        if (ly.size == 0u || pir_abi_is_pad_only_agg(mod, pd->abi_type)) {
-            out->kind      = PIR_ABI_DIRECT;
-            out->reg_count = 0u;
+        if (ly.size == 0u || pir_agg_is_pad_only(mod, pd->abi_type)) {
+            pir_abi_set_empty(out);
             return true;
         }
         /* Pass non-empty aggregates indirectly via pointer to caller shadow-stack copy. */
@@ -36,21 +35,11 @@ bool pir_abi_wasm32_param(const PirModule *mod, const PirTargetSpec *target,
         return true;
     }
 
-    out->kind      = PIR_ABI_DIRECT;
-    out->reg_count = 1u;
-    out->regs[0]   = pd->type;
+    pir_abi_set_direct1(out, pd->type);
     return true;
 }
 
 bool pir_abi_wasm32_retbuf(const PirModule *mod, const PirTargetSpec *target,
                            PirType agg_ty, PirAbiArgInfo *out) {
-    memset(out, 0, sizeof(*out));
-    PirTypeLayout ly = pir_type_layout(mod, target, agg_ty);
-    if (ly.size == 0u || pir_abi_is_pad_only_agg(mod, agg_ty)) {
-        out->kind      = PIR_ABI_DIRECT;
-        out->reg_count = 0u;
-        return true;
-    }
-    out->kind = PIR_ABI_INDIRECT;
-    return true;
+    return pir_abi_retbuf_indirect(mod, target, agg_ty, true, 0u, out);
 }

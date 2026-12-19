@@ -67,7 +67,6 @@ void pir_bb_u64(PirByteBuf *b, uint64_t v, bool be) {
 void pir_bb_u16_le(PirByteBuf *b, uint16_t v) { pir_bb_u16(b, v, false); }
 void pir_bb_u32_le(PirByteBuf *b, uint32_t v) { pir_bb_u32(b, v, false); }
 void pir_bb_u64_le(PirByteBuf *b, uint64_t v) { pir_bb_u64(b, v, false); }
-void pir_bb_u16_be(PirByteBuf *b, uint16_t v) { pir_bb_u16(b, v, true); }
 void pir_bb_u32_be(PirByteBuf *b, uint32_t v) { pir_bb_u32(b, v, true); }
 void pir_bb_u64_be(PirByteBuf *b, uint64_t v) { pir_bb_u64(b, v, true); }
 
@@ -102,19 +101,6 @@ void pir_bb_uleb128(PirByteBuf *b, uint64_t v) {
         if (v != 0u) byte |= 0x80u;
         pir_bb_u8(b, byte);
     } while (v != 0u);
-}
-
-void pir_bb_sleb128(PirByteBuf *b, int64_t v) {
-    for (;;) {
-        uint8_t byte = (uint8_t)((uint64_t)v & 0x7Fu);
-        bool sign_bit = (byte & 0x40u) != 0u;
-        /* Arithmetic shift right via portable C99 sign-extension */
-        v = (v >= 0) ? (v >> 7) : ~((~v) >> 7);
-        bool done = (v == 0 && !sign_bit) || (v == -1 && sign_bit);
-        if (!done) byte |= 0x80u;
-        pir_bb_u8(b, byte);
-        if (done) break;
-    }
 }
 
 uint32_t pir_bb_strtab_add(PirByteBuf *st, const char *s) {

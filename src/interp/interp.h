@@ -52,16 +52,16 @@ typedef struct {
     uint8_t  *bytes;
     uint8_t  *init_bits; /* 1 byte per memory byte: 0=uninit, 1=init */
     size_t    size;
-    uint32_t  align;
     uint64_t  base_addr;
     bool      alive;
     bool      readonly;
     bool      is_heap;
     bool      is_func;
-    bool      is_dyn_stack;
     PirFuncId func_id;
     PIR_VEC(PirPtrTag) ptr_tags;
 } PirAlloc;
+
+typedef struct PirInterpCallFrame PirInterpCallFrame;
 
 typedef struct {
     const PirModule     *mod;
@@ -77,10 +77,11 @@ typedef struct {
     char                 err_msg[256];
     uint32_t             call_depth;
     uint32_t             next_frame_id;
-    /* Shadow-stack exception unwinding state (M4) */
+    PirInterpCallFrame  *cur_frame;
+    /* Exception unwinding state (shadow-stack and table-based) */
     bool                 unwinding;
     PirPtr               unwind_target_jb;
-    PirPtr               unwind_exn;
+    uint32_t             unwind_val;
     /* Registered __pir_os_atexit callbacks (LIFO stack of PirFuncId) */
     uint32_t            *atexit_fns;
     uint32_t             atexit_len;
@@ -95,7 +96,8 @@ PirInterpStatus pir_interp_run(const PirModule *mod, const PirTargetSpec *target
 /* Shared helpers used by runtime_shims.c */
 void     pir_interp_fail(PirInterp *it, PirInterpStatus st, const char *fmt, ...);
 uint32_t pir_interp_alloc_new(PirInterp *it, size_t size, uint32_t align,
-                              bool readonly, bool is_heap, bool is_dyn, bool zero_init);
+                              bool readonly, bool is_heap, bool zero_init);
+uint32_t pir_interp_find_table_lpad(const PirInterp *it, PirPtr jb_slot);
 bool     pir_interp_check_access(PirInterp *it, PirPtr p, size_t size,
                                  uint32_t align, bool is_write, bool check_init);
 bool     pir_interp_mem_read(PirInterp *it, PirPtr p, void *dst, size_t size, uint32_t align);
@@ -114,5 +116,6 @@ void     pir_val_set_u64(PirVal *v, PirType ty, uint64_t x);
 bool pir_interp_try_shim(PirInterp *it, const char *name,
                          const PirVal *args, uint32_t arg_count,
                          PirType ret_ty, PirVal *out_rets, uint32_t out_ret_cap);
+void pir_interp_shims_cleanup(void);
 
 #endif /* PIR_INTERP_INTERP_H */

@@ -42,7 +42,6 @@ static PirArenaBlock *alloc_block(size_t cap) {
 void pir_arena_init(PirArena *arena, size_t block_size) {
     arena->head               = NULL;
     arena->default_block_size = block_size > 0 ? block_size : 65536u;
-    arena->total_allocated    = 0;
 }
 
 void pir_arena_destroy(PirArena *arena) {
@@ -52,11 +51,10 @@ void pir_arena_destroy(PirArena *arena) {
         free(cur);
         cur = next;
     }
-    arena->head            = NULL;
-    arena->total_allocated = 0;
+    arena->head = NULL;
 }
 
-void *pir_arena_alloc_aligned(PirArena *arena, size_t size, size_t align) {
+static void *arena_alloc_raw(PirArena *arena, size_t size, size_t align) {
     if (align == 0u || (align & (align - 1u)) != 0u) {
         fprintf(stderr, "pirc: arena alignment must be a power of two (got %zu)\n", align);
         abort();
@@ -73,9 +71,7 @@ void *pir_arena_alloc_aligned(PirArena *arena, size_t size, size_t align) {
         size_t offset = aligned_offset(arena->head->data, arena->head->used, align);
         if (offset <= arena->head->cap && size <= arena->head->cap - offset) {
             void *ptr = arena->head->data + offset;
-            memset(ptr, 0, size);
-            arena->head->used       = offset + size;
-            arena->total_allocated += size;
+            arena->head->used = offset + size;
             return ptr;
         }
     }
@@ -90,11 +86,16 @@ void *pir_arena_alloc_aligned(PirArena *arena, size_t size, size_t align) {
     blk->next          = arena->head;
     arena->head        = blk;
 
-    size_t offset           = aligned_offset(blk->data, 0u, align);
-    void  *ptr              = blk->data + offset;
-    memset(ptr, 0, size);
-    blk->used               = offset + size;
-    arena->total_allocated += size;
+    size_t offset = aligned_offset(blk->data, 0u, align);
+    void  *ptr    = blk->data + offset;
+    blk->used     = offset + size;
+    return ptr;
+}
+
+void *pir_arena_alloc_aligned(PirArena *arena, size_t size, size_t align) {
+    size_t zsize = (size == 0u) ? 1u : size;
+    void  *ptr   = arena_alloc_raw(arena, zsize, align);
+    memset(ptr, 0, zsize);
     return ptr;
 }
 
@@ -121,7 +122,7 @@ char *pir_arena_strndup(PirArena *arena, const char *s, size_t len) {
         fprintf(stderr, "pirc: arena string duplication overflow\n");
         abort();
     }
-    char *copy = (char *)pir_arena_alloc_aligned(arena, len + 1u, 1u);
+    char *copy = (char *)arena_alloc_raw(arena, len + 1u, 1u);
     if (len > 0u) {
         memcpy(copy, s, len);
     }

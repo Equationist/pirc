@@ -132,58 +132,20 @@ typedef struct {
     PirSymMap            glob_idx;
     PirSymSet            elf_secs;
     PirSymSet            macho_zf_secs;
+    PirFileId           *sorted_fids;
+    uint32_t             sorted_fids_len;
 } Verifier;
 
 static const char *type_str(const PirModule *mod, PirType ty, char *buf, size_t n) {
     switch (ty.kind) {
         case PIR_TYPE_SCALAR:
-            switch (ty.u.scalar) {
-                case PIR_SCALAR_VOID:   return "void";
-                case PIR_SCALAR_I8:     return "i8";
-                case PIR_SCALAR_I16:    return "i16";
-                case PIR_SCALAR_I32:    return "i32";
-                case PIR_SCALAR_I64:    return "i64";
-                case PIR_SCALAR_I128:   return "i128";
-                case PIR_SCALAR_IPTR:   return "iptr";
-                case PIR_SCALAR_F16:    return "f16";
-                case PIR_SCALAR_F32:    return "f32";
-                case PIR_SCALAR_F64:    return "f64";
-                case PIR_SCALAR_PTR:
-                    if (ty.addrspace != 0u) {
-                        snprintf(buf, n, "ptr(%u)", (unsigned)ty.addrspace);
-                        return buf;
-                    }
-                    return "ptr";
-                case PIR_SCALAR_VALIST: return "va_list";
+            if (ty.u.scalar == PIR_SCALAR_PTR && ty.addrspace != 0u) {
+                snprintf(buf, n, "ptr(%u)", (unsigned)ty.addrspace);
+                return buf;
             }
-            return "void";
+            return pir_scalar_type_name(ty.u.scalar);
         case PIR_TYPE_VECTOR:
-            switch (ty.u.vec) {
-                case PIR_VEC_NONE:   return "none";
-                case PIR_VEC_V8I8:   return "v8i8";
-                case PIR_VEC_V4I16:  return "v4i16";
-                case PIR_VEC_V2I32:  return "v2i32";
-                case PIR_VEC_V2F32:  return "v2f32";
-                case PIR_VEC_V16I8:  return "v16i8";
-                case PIR_VEC_V8I16:  return "v8i16";
-                case PIR_VEC_V4I32:  return "v4i32";
-                case PIR_VEC_V2I64:  return "v2i64";
-                case PIR_VEC_V4F32:  return "v4f32";
-                case PIR_VEC_V2F64:  return "v2f64";
-                case PIR_VEC_V32I8:  return "v32i8";
-                case PIR_VEC_V16I16: return "v16i16";
-                case PIR_VEC_V8I32:  return "v8i32";
-                case PIR_VEC_V4I64:  return "v4i64";
-                case PIR_VEC_V8F32:  return "v8f32";
-                case PIR_VEC_V4F64:  return "v4f64";
-                case PIR_VEC_V64I8:  return "v64i8";
-                case PIR_VEC_V32I16: return "v32i16";
-                case PIR_VEC_V16I32: return "v16i32";
-                case PIR_VEC_V8I64:  return "v8i64";
-                case PIR_VEC_V16F32: return "v16f32";
-                case PIR_VEC_V8F64:  return "v8f64";
-            }
-            return "none";
+            return pir_vec_type_name(ty.u.vec);
         case PIR_TYPE_NAMED_AGG:
             if (ty.u.agg_id < mod->agg_types.len) {
                 if (mod->agg_types.data[ty.u.agg_id].name) {
@@ -977,7 +939,7 @@ static void check_dom_operand(Verifier *v, const PirFunction *fn, const PirDom *
         }
         return;
     }
-    if (!pir_dom_dominates(dom, vd->def_block, use_blk)) {
+    if (dom && !pir_dom_dominates(dom, vd->def_block, use_blk)) {
         pir_diag_error(v->diag, line, 0u,
                        "use of '%%%s' in '.%s' is not dominated by definition in '.%s'",
                        vd->name, fn->blocks.data[use_blk].label,
@@ -1203,10 +1165,10 @@ static bool resolve_call_callee(Verifier *v, const PirFunction *fn, const PirIns
         }
         if (inst->operand_count < 1u) {
             pir_diag_error(v->diag, inst->src_line, 0u, "%s callee must be ptr", opname);
-        } else {
-            check_operand_kind_and_type(v, fn, &inst->operands[0], pir_type_scalar(PIR_SCALAR_PTR),
-                                        inst->src_line, opname);
+            return false;
         }
+        check_operand_kind_and_type(v, fn, &inst->operands[0], pir_type_scalar(PIR_SCALAR_PTR),
+                                    inst->src_line, opname);
         const PirSigDef *sig = &v->mod->sigs.data[inst->sig_id];
         out->name        = sig->name;
         out->cc          = sig->cc;
@@ -1306,6 +1268,41 @@ static void check_tailcall_compat(Verifier *v, const PirFunction *fn, const PirI
     }
 }
 
+static void verify_uniform_op(Verifier *v, const PirFunction *fn, const PirInst *inst,
+                              uint32_t arity, bool type_ok, const char *bad_type_msg,
+                              const char *ctx) {
+    check_result_count(v, inst, 1u);
+    check_op_count(v, inst, arity);
+    if (!type_ok) {
+        pir_diag_error(v->diag, inst->src_line, 0u, "%s", bad_type_msg);
+    }
+    check_lir_type(v, inst->ty, inst->src_line, ctx);
+    check_result_type(v, fn, inst, 0u, inst->ty, ctx);
+    if (inst->operand_count == arity) {
+        for (uint32_t k = 0u; k < arity; ++k) {
+            check_operand_kind_and_type(v, fn, &inst->operands[k], inst->ty, inst->src_line, ctx);
+        }
+    }
+}
+
+static void verify_cmp_op(Verifier *v, const PirFunction *fn, const PirInst *inst,
+                          bool type_ok, const char *bad_type_msg, const char *ctx) {
+    check_result_count(v, inst, 1u);
+    check_op_count(v, inst, 2u);
+    if (!type_ok) {
+        pir_diag_error(v->diag, inst->src_line, 0u, "%s", bad_type_msg);
+    }
+    check_lir_type(v, inst->ty, inst->src_line, ctx);
+    PirType exp_res = (inst->ty.kind == PIR_TYPE_VECTOR)
+                      ? pir_type_vec(pir_vec_mask_type(inst->ty.u.vec))
+                      : pir_type_scalar(PIR_SCALAR_I8);
+    check_result_type(v, fn, inst, 0u, exp_res, ctx);
+    if (inst->operand_count == 2u) {
+        check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, ctx);
+        check_operand_kind_and_type(v, fn, &inst->operands[1], inst->ty, inst->src_line, ctx);
+    }
+}
+
 static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst) {
     check_flags(v, inst);
     uint8_t ptr_bytes = v->target ? v->target->ptr_bytes : 8u;
@@ -1399,17 +1396,8 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
         case PIR_OP_DIV_S: case PIR_OP_DIV_U: case PIR_OP_REM_S: case PIR_OP_REM_U:
         case PIR_OP_AND: case PIR_OP_OR: case PIR_OP_XOR:
         case PIR_OP_SHL: case PIR_OP_SHR: case PIR_OP_SAR:
-            check_result_count(v, inst, 1u);
-            check_op_count(v, inst, 2u);
-            if (!pir_type_is_int(inst->ty)) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "integer opcode requires integer type");
-            }
-            check_lir_type(v, inst->ty, inst->src_line, "integer op");
-            check_result_type(v, fn, inst, 0u, inst->ty, "integer op");
-            if (inst->operand_count == 2u) {
-                check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "integer op");
-                check_operand_kind_and_type(v, fn, &inst->operands[1], inst->ty, inst->src_line, "integer op");
-            }
+            verify_uniform_op(v, fn, inst, 2u, pir_type_is_int(inst->ty),
+                              "integer opcode requires integer type", "integer op");
             break;
 
         case PIR_OP_ADD_OVF_S: case PIR_OP_ADD_OVF_U:
@@ -1475,49 +1463,25 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             if (v->mode == PIR_VERIFY_LIR && v->target && !v->target->caps.has_bitops) {
                 pir_diag_error(v->diag, inst->src_line, 0u, "LIR target does not support bitops");
             }
-            check_result_count(v, inst, 1u);
-            check_op_count(v, inst, 1u);
-            if (!(inst->ty.kind == PIR_TYPE_SCALAR && pir_scalar_is_int(inst->ty.u.scalar))) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "bitop requires scalar integer");
-            }
             if (inst->op == PIR_OP_BSWAP && is_i8_type(inst->ty)) {
                 pir_diag_error(v->diag, inst->src_line, 0u, "bswap is not valid on i8");
             }
-            check_lir_type(v, inst->ty, inst->src_line, "bitop");
-            check_result_type(v, fn, inst, 0u, inst->ty, "bitop");
-            if (inst->operand_count == 1u) {
-                check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "bitop");
-            }
+            verify_uniform_op(v, fn, inst, 1u,
+                              inst->ty.kind == PIR_TYPE_SCALAR && pir_scalar_is_int(inst->ty.u.scalar),
+                              "bitop requires scalar integer", "bitop");
             break;
 
         case PIR_OP_FADD: case PIR_OP_FSUB: case PIR_OP_FMUL: case PIR_OP_FDIV:
-            check_result_count(v, inst, 1u);
-            check_op_count(v, inst, 2u);
-            if (!pir_type_is_float(inst->ty)) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "float op requires float type");
-            }
-            check_lir_type(v, inst->ty, inst->src_line, "float op");
-            check_result_type(v, fn, inst, 0u, inst->ty, "float op");
-            if (inst->operand_count == 2u) {
-                check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "float op");
-                check_operand_kind_and_type(v, fn, &inst->operands[1], inst->ty, inst->src_line, "float op");
-            }
+            verify_uniform_op(v, fn, inst, 2u, pir_type_is_float(inst->ty),
+                              "float op requires float type", "float op");
             break;
 
         case PIR_OP_NEG: case PIR_OP_NOT: case PIR_OP_ABS:
             if (v->mode == PIR_VERIFY_LIR) {
                 pir_diag_error(v->diag, inst->src_line, 0u, "LIR forbids unlowered neg/not/abs");
             }
-            check_result_count(v, inst, 1u);
-            check_op_count(v, inst, 1u);
-            if (!pir_type_is_int(inst->ty)) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "unary integer opcode requires integer type");
-            }
-            check_lir_type(v, inst->ty, inst->src_line, "unary integer op");
-            check_result_type(v, fn, inst, 0u, inst->ty, "unary integer op");
-            if (inst->operand_count == 1u) {
-                check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "unary integer op");
-            }
+            verify_uniform_op(v, fn, inst, 1u, pir_type_is_int(inst->ty),
+                              "unary integer opcode requires integer type", "unary integer op");
             break;
 
         case PIR_OP_MIN_S: case PIR_OP_MIN_U: case PIR_OP_MAX_S: case PIR_OP_MAX_U:
@@ -1526,17 +1490,8 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             if (v->mode == PIR_VERIFY_LIR) {
                 pir_diag_error(v->diag, inst->src_line, 0u, "LIR forbids unlowered min/max/saturating op");
             }
-            check_result_count(v, inst, 1u);
-            check_op_count(v, inst, 2u);
-            if (!pir_type_is_int(inst->ty)) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "integer opcode requires integer type");
-            }
-            check_lir_type(v, inst->ty, inst->src_line, "integer op");
-            check_result_type(v, fn, inst, 0u, inst->ty, "integer op");
-            if (inst->operand_count == 2u) {
-                check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "integer op");
-                check_operand_kind_and_type(v, fn, &inst->operands[1], inst->ty, inst->src_line, "integer op");
-            }
+            verify_uniform_op(v, fn, inst, 2u, pir_type_is_int(inst->ty),
+                              "integer opcode requires integer type", "integer op");
             break;
 
         case PIR_OP_ROTL: case PIR_OP_ROTR:
@@ -1545,17 +1500,8 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                  (inst->ty.u.scalar != PIR_SCALAR_I32 && inst->ty.u.scalar != PIR_SCALAR_I64))) {
                 pir_diag_error(v->diag, inst->src_line, 0u, "LIR target does not support native rotl/rotr for this type");
             }
-            check_result_count(v, inst, 1u);
-            check_op_count(v, inst, 2u);
-            if (!pir_type_is_int(inst->ty)) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "rotate requires integer type");
-            }
-            check_lir_type(v, inst->ty, inst->src_line, "rotate");
-            check_result_type(v, fn, inst, 0u, inst->ty, "rotate");
-            if (inst->operand_count == 2u) {
-                check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "rotate");
-                check_operand_kind_and_type(v, fn, &inst->operands[1], inst->ty, inst->src_line, "rotate");
-            }
+            verify_uniform_op(v, fn, inst, 2u, pir_type_is_int(inst->ty),
+                              "rotate requires integer type", "rotate");
             break;
 
         case PIR_OP_BITREV:
@@ -1564,16 +1510,8 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                  (inst->ty.u.scalar != PIR_SCALAR_I32 && inst->ty.u.scalar != PIR_SCALAR_I64))) {
                 pir_diag_error(v->diag, inst->src_line, 0u, "LIR target does not support native bitrev for this type");
             }
-            check_result_count(v, inst, 1u);
-            check_op_count(v, inst, 1u);
-            if (!pir_type_is_int(inst->ty)) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "bitrev requires integer type");
-            }
-            check_lir_type(v, inst->ty, inst->src_line, "bitrev");
-            check_result_type(v, fn, inst, 0u, inst->ty, "bitrev");
-            if (inst->operand_count == 1u) {
-                check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "bitrev");
-            }
+            verify_uniform_op(v, fn, inst, 1u, pir_type_is_int(inst->ty),
+                              "bitrev requires integer type", "bitrev");
             break;
 
         case PIR_OP_FMIN: case PIR_OP_FMAX:
@@ -1581,17 +1519,8 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                 (!v->target->caps.has_hw_fmin_fmax || inst->ty.kind != PIR_TYPE_SCALAR)) {
                 pir_diag_error(v->diag, inst->src_line, 0u, "LIR target does not support native fmin/fmax for this type");
             }
-            check_result_count(v, inst, 1u);
-            check_op_count(v, inst, 2u);
-            if (!pir_type_is_float(inst->ty)) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "fmin/fmax requires float type");
-            }
-            check_lir_type(v, inst->ty, inst->src_line, "fmin/fmax");
-            check_result_type(v, fn, inst, 0u, inst->ty, "fmin/fmax");
-            if (inst->operand_count == 2u) {
-                check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "fmin/fmax");
-                check_operand_kind_and_type(v, fn, &inst->operands[1], inst->ty, inst->src_line, "fmin/fmax");
-            }
+            verify_uniform_op(v, fn, inst, 2u, pir_type_is_float(inst->ty),
+                              "fmin/fmax requires float type", "fmin/fmax");
             break;
 
         case PIR_OP_FABS: case PIR_OP_FSQRT:
@@ -1603,16 +1532,8 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                     pir_diag_error(v->diag, inst->src_line, 0u, "LIR target does not support native fabs/fsqrt for this type");
                 }
             }
-            check_result_count(v, inst, 1u);
-            check_op_count(v, inst, 1u);
-            if (!pir_type_is_float(inst->ty)) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "fabs/fsqrt requires float type");
-            }
-            check_lir_type(v, inst->ty, inst->src_line, "fabs/fsqrt");
-            check_result_type(v, fn, inst, 0u, inst->ty, "fabs/fsqrt");
-            if (inst->operand_count == 1u) {
-                check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "fabs/fsqrt");
-            }
+            verify_uniform_op(v, fn, inst, 1u, pir_type_is_float(inst->ty),
+                              "fabs/fsqrt requires float type", "fabs/fsqrt");
             break;
 
         case PIR_OP_FLOOR: case PIR_OP_CEIL: case PIR_OP_FTRUNC: case PIR_OP_ROUND:
@@ -1620,16 +1541,8 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                 (!v->target->caps.has_hw_round_fp || inst->ty.kind != PIR_TYPE_SCALAR)) {
                 pir_diag_error(v->diag, inst->src_line, 0u, "LIR target does not support native floor/ceil/ftrunc/round for this type");
             }
-            check_result_count(v, inst, 1u);
-            check_op_count(v, inst, 1u);
-            if (!pir_type_is_float(inst->ty)) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "float rounding op requires float type");
-            }
-            check_lir_type(v, inst->ty, inst->src_line, "float rounding op");
-            check_result_type(v, fn, inst, 0u, inst->ty, "float rounding op");
-            if (inst->operand_count == 1u) {
-                check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "float rounding op");
-            }
+            verify_uniform_op(v, fn, inst, 1u, pir_type_is_float(inst->ty),
+                              "float rounding op requires float type", "float rounding op");
             break;
 
         case PIR_OP_FMA:
@@ -1641,94 +1554,34 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                     pir_diag_error(v->diag, inst->src_line, 0u, "LIR target does not support native fma for this type");
                 }
             }
-            check_result_count(v, inst, 1u);
-            check_op_count(v, inst, 3u);
-            if (!pir_type_is_float(inst->ty)) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "fma requires float type");
-            }
-            check_lir_type(v, inst->ty, inst->src_line, "fma");
-            check_result_type(v, fn, inst, 0u, inst->ty, "fma");
-            if (inst->operand_count == 3u) {
-                check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "fma");
-                check_operand_kind_and_type(v, fn, &inst->operands[1], inst->ty, inst->src_line, "fma");
-                check_operand_kind_and_type(v, fn, &inst->operands[2], inst->ty, inst->src_line, "fma");
-            }
+            verify_uniform_op(v, fn, inst, 3u, pir_type_is_float(inst->ty),
+                              "fma requires float type", "fma");
             break;
 
         case PIR_OP_FNEG:
-            check_result_count(v, inst, 1u);
-            check_op_count(v, inst, 1u);
-            if (!pir_type_is_float(inst->ty)) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "fneg requires float type");
-            }
-            check_lir_type(v, inst->ty, inst->src_line, "fneg");
-            check_result_type(v, fn, inst, 0u, inst->ty, "fneg");
-            if (inst->operand_count == 1u) {
-                check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "fneg");
-            }
+            verify_uniform_op(v, fn, inst, 1u, pir_type_is_float(inst->ty),
+                              "fneg requires float type", "fneg");
             break;
 
         case PIR_OP_CMP_EQ: case PIR_OP_CMP_NE:
         case PIR_OP_CMP_LT_U: case PIR_OP_CMP_LE_U:
         case PIR_OP_CMP_GT_U: case PIR_OP_CMP_GE_U:
-            check_result_count(v, inst, 1u);
-            check_op_count(v, inst, 2u);
-            if (!pir_type_is_int(inst->ty) && !is_ptr_type(inst->ty)) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "cmp requires integer or ptr type");
-            }
-            check_lir_type(v, inst->ty, inst->src_line, "cmp");
-            {
-                PirType exp_res = (inst->ty.kind == PIR_TYPE_VECTOR)
-                                  ? pir_type_vec(pir_vec_mask_type(inst->ty.u.vec))
-                                  : pir_type_scalar(PIR_SCALAR_I8);
-                check_result_type(v, fn, inst, 0u, exp_res, "cmp");
-            }
-            if (inst->operand_count == 2u) {
-                check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "cmp");
-                check_operand_kind_and_type(v, fn, &inst->operands[1], inst->ty, inst->src_line, "cmp");
-            }
+            verify_cmp_op(v, fn, inst, pir_type_is_int(inst->ty) || is_ptr_type(inst->ty),
+                          "cmp requires integer or ptr type", "cmp");
             break;
 
         case PIR_OP_CMP_LT_S: case PIR_OP_CMP_LE_S:
         case PIR_OP_CMP_GT_S: case PIR_OP_CMP_GE_S:
-            check_result_count(v, inst, 1u);
-            check_op_count(v, inst, 2u);
-            if (!pir_type_is_int(inst->ty)) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "signed cmp requires integer type");
-            }
-            check_lir_type(v, inst->ty, inst->src_line, "signed cmp");
-            {
-                PirType exp_res = (inst->ty.kind == PIR_TYPE_VECTOR)
-                                  ? pir_type_vec(pir_vec_mask_type(inst->ty.u.vec))
-                                  : pir_type_scalar(PIR_SCALAR_I8);
-                check_result_type(v, fn, inst, 0u, exp_res, "signed cmp");
-            }
-            if (inst->operand_count == 2u) {
-                check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "signed cmp");
-                check_operand_kind_and_type(v, fn, &inst->operands[1], inst->ty, inst->src_line, "signed cmp");
-            }
+            verify_cmp_op(v, fn, inst, pir_type_is_int(inst->ty),
+                          "signed cmp requires integer type", "signed cmp");
             break;
 
         case PIR_OP_FCMP_OEQ: case PIR_OP_FCMP_ONE: case PIR_OP_FCMP_OLT:
         case PIR_OP_FCMP_OLE: case PIR_OP_FCMP_OGT: case PIR_OP_FCMP_OGE:
         case PIR_OP_FCMP_UEQ: case PIR_OP_FCMP_UNE: case PIR_OP_FCMP_ULT:
         case PIR_OP_FCMP_ULE: case PIR_OP_FCMP_UGT: case PIR_OP_FCMP_UGE:
-            check_result_count(v, inst, 1u);
-            check_op_count(v, inst, 2u);
-            if (!pir_type_is_float(inst->ty)) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "fcmp requires float type");
-            }
-            check_lir_type(v, inst->ty, inst->src_line, "fcmp");
-            {
-                PirType exp_res = (inst->ty.kind == PIR_TYPE_VECTOR)
-                                  ? pir_type_vec(pir_vec_mask_type(inst->ty.u.vec))
-                                  : pir_type_scalar(PIR_SCALAR_I8);
-                check_result_type(v, fn, inst, 0u, exp_res, "fcmp");
-            }
-            if (inst->operand_count == 2u) {
-                check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "fcmp");
-                check_operand_kind_and_type(v, fn, &inst->operands[1], inst->ty, inst->src_line, "fcmp");
-            }
+            verify_cmp_op(v, fn, inst, pir_type_is_float(inst->ty),
+                          "fcmp requires float type", "fcmp");
             break;
 
         case PIR_OP_SELECT:
@@ -2745,37 +2598,58 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
     }
 }
 
-static bool has_file_id(const PirModule *mod, PirFileId fid) {
-    for (uint32_t i = 0u; i < mod->files.len; ++i) {
-        if (mod->files.data[i].id == fid) return true;
+static int cmp_file_id(const void *a, const void *b) {
+    PirFileId x = *(const PirFileId *)a;
+    PirFileId y = *(const PirFileId *)b;
+    return (x > y) - (x < y);
+}
+
+static bool has_file_id(const Verifier *v, PirFileId fid) {
+    if (fid < v->mod->files.len && v->mod->files.data[fid].id == fid) {
+        return true;
+    }
+    uint32_t lo = 0u, hi = v->sorted_fids_len;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2u;
+        PirFileId cur = v->sorted_fids[mid];
+        if (cur == fid) return true;
+        if (fid < cur) hi = mid;
+        else lo = mid + 1u;
     }
     return false;
 }
 
-static void check_unreachable_operand(Verifier *v, const PirFunction *fn, PirBlockId b,
-                                      uint32_t j, const uint32_t *inst_pos,
-                                      const PirBlockId *inst_blk, const PirOperand *op,
-                                      uint32_t line) {
-    if (op->kind != PIR_OPER_VAL || op->u.val >= fn->values.len) return;
-    const PirValueDef *vd = &fn->values.data[op->u.val];
-    if (vd->def_block == PIR_INVALID_ID) return;
-    if (vd->def_block >= fn->blocks.len) {
-        pir_diag_error(v->diag, line, 0u, "use of '%%%s' references invalid defining block", vd->name);
-        return;
+static bool is_dbg_scope_kind(PirDbgKind k) {
+    return k == PIR_DBG_CU || k == PIR_DBG_NAMESPACE ||
+           k == PIR_DBG_FUNC || k == PIR_DBG_SCOPE;
+}
+
+static bool is_dbg_type_kind(PirDbgKind k) {
+    return k >= PIR_DBG_BASE && k <= PIR_DBG_FUNC_TYPE;
+}
+
+static PirDbgId dbg_chain_next(const PirModule *mod, PirDbgId id) {
+    if (id >= mod->dbg_recs.len) return PIR_INVALID_ID;
+    const PirDbgRec *r = &mod->dbg_recs.data[id];
+    switch (r->kind) {
+        case PIR_DBG_NAMESPACE: return r->u.ns.parent;
+        case PIR_DBG_FUNC:      return r->u.func.scope;
+        case PIR_DBG_SCOPE:     return r->u.scope.parent;
+        case PIR_DBG_LOC:       return r->u.loc.inlined_at;
+        case PIR_DBG_DERIVED:   return r->u.derived.base;
+        case PIR_DBG_ARRAY:     return r->u.array.elem;
+        case PIR_DBG_SUBRANGE:  return r->u.subrange.base;
+        case PIR_DBG_ENUM:      return r->u.en.base;
+        case PIR_DBG_NONE:
+        case PIR_DBG_CU:
+        case PIR_DBG_BASE:
+        case PIR_DBG_COMPOSITE:
+        case PIR_DBG_FUNC_TYPE:
+        case PIR_DBG_GLOBAL:
+        case PIR_DBG_VAR:
+            return PIR_INVALID_ID;
     }
-    if (vd->def_inst != PIR_INVALID_ID) {
-        if (vd->def_inst >= fn->insts.len || inst_pos[vd->def_inst] == PIR_INVALID_ID ||
-            inst_blk[vd->def_inst] != vd->def_block) {
-            pir_diag_error(v->diag, line, 0u,
-                           "use of '%%%s' references deleted or detached instruction", vd->name);
-            return;
-        }
-        if (vd->def_block == b && inst_pos[vd->def_inst] >= j) {
-            pir_diag_error(v->diag, line, 0u,
-                           "use of '%%%s' in '.%s' precedes its definition",
-                           vd->name, fn->blocks.data[b].label);
-        }
-    }
+    return PIR_INVALID_ID;
 }
 
 static void verify_function(Verifier *v, const PirFunction *fn) {
@@ -2825,18 +2699,14 @@ static void verify_function(Verifier *v, const PirFunction *fn) {
     /* Validate all loc directives reference declared file IDs and valid debug scope/inlined_at. */
     for (uint32_t i = 1u; i < fn->locs.len; ++i) {
         const PirSourceLoc *sl = &fn->locs.data[i];
-        if (!has_file_id(v->mod, sl->file_id)) {
+        if (!has_file_id(v, sl->file_id)) {
             pir_diag_error(v->diag, fn->src_line, 0u,
                            "loc references undeclared file id %u", sl->file_id);
         }
         if (sl->scope_id != PIR_INVALID_ID) {
-            bool ok_sc = false;
-            if (sl->scope_id < v->mod->dbg_recs.len) {
-                PirDbgKind k = v->mod->dbg_recs.data[sl->scope_id].kind;
-                ok_sc = (k == PIR_DBG_CU || k == PIR_DBG_NAMESPACE ||
-                         k == PIR_DBG_FUNC || k == PIR_DBG_SCOPE);
-            }
-            if (!ok_sc) {
+            PirDbgKind k = (sl->scope_id < v->mod->dbg_recs.len)
+                           ? v->mod->dbg_recs.data[sl->scope_id].kind : PIR_DBG_NONE;
+            if (!is_dbg_scope_kind(k)) {
                 pir_diag_error(v->diag, fn->src_line, 0u,
                                "loc scope must reference dbg_cu, dbg_namespace, dbg_func, or dbg_scope");
             }
@@ -2988,37 +2858,19 @@ static void verify_function(Verifier *v, const PirFunction *fn) {
 
     for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
         const PirBlock *blk = &fn->blocks.data[b];
-        if (!cfg.reachable[b]) {
-            /* Even in unreachable blocks, verify same-block def-before-use and valid defs. */
-            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-                if (blk->insts.data[j] >= fn->insts.len) continue;
-                const PirInst *inst = &fn->insts.data[blk->insts.data[j]];
-                for (uint32_t k = 0u; k < inst->operand_count; ++k) {
-                    check_unreachable_operand(v, fn, b, j, inst_pos, inst_blk,
-                                              &inst->operands[k], inst->src_line);
-                }
-                uint32_t nt = pir_inst_target_count(inst);
-                for (uint32_t ti = 0u; ti < nt; ++ti) {
-                    const PirBranchTarget *bt = pir_inst_target_const(inst, ti);
-                    for (uint32_t k = 0u; k < bt->arg_count; ++k) {
-                        check_unreachable_operand(v, fn, b, j, inst_pos, inst_blk,
-                                                  &bt->args[k], inst->src_line);
-                    }
-                }
-            }
-            continue;
-        }
+        const PirDom *dom_ptr = cfg.reachable[b] ? &dom : NULL;
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             if (blk->insts.data[j] >= fn->insts.len) continue;
             const PirInst *inst = &fn->insts.data[blk->insts.data[j]];
             for (uint32_t k = 0u; k < inst->operand_count; ++k) {
-                check_dom_operand(v, fn, &dom, b, j, inst_pos, inst_blk, &inst->operands[k], inst->src_line);
+                check_dom_operand(v, fn, dom_ptr, b, j, inst_pos, inst_blk,
+                                  &inst->operands[k], inst->src_line);
             }
             uint32_t nt = pir_inst_target_count(inst);
             for (uint32_t ti = 0u; ti < nt; ++ti) {
                 const PirBranchTarget *bt = pir_inst_target_const(inst, ti);
                 for (uint32_t k = 0u; k < bt->arg_count; ++k) {
-                    check_dom_operand(v, fn, &dom, b, j, inst_pos, inst_blk,
+                    check_dom_operand(v, fn, dom_ptr, b, j, inst_pos, inst_blk,
                                       &bt->args[k], inst->src_line);
                 }
             }
@@ -3312,21 +3164,35 @@ static bool agg_has_overlapping_layout_rec(const PirModule *mod, const PirTarget
             }
             return false;
         case PIR_AGG_LAYOUT: {
-            for (uint32_t i = 0u; i < ad->field_count; ++i) {
-                uint64_t off_i = ad->field_offsets ? ad->field_offsets[i] : 0u;
-                uint64_t sz_i  = verify_layout_field_min_size(mod, target, ad->fields[i], depth + 1u);
-                if (sz_i == 0u || sz_i > UINT64_MAX - off_i) continue;
-                uint64_t end_i = off_i + sz_i;
-                for (uint32_t j = i + 1u; j < ad->field_count; ++j) {
-                    uint64_t off_j = ad->field_offsets ? ad->field_offsets[j] : 0u;
-                    uint64_t sz_j  = verify_layout_field_min_size(mod, target, ad->fields[j], depth + 1u);
-                    if (sz_j == 0u || sz_j > UINT64_MAX - off_j) continue;
-                    uint64_t end_j = off_j + sz_j;
-                    if (off_i < end_j && off_j < end_i) {
-                        if (out_layout_name) *out_layout_name = ad->name ? ad->name : "anon";
-                        return true;
+            if (ad->field_count > 1u) {
+                uint64_t stack_szs[64];
+                uint64_t *szs = (ad->field_count <= 64u)
+                                ? stack_szs
+                                : (uint64_t *)malloc((size_t)ad->field_count * sizeof(uint64_t));
+                if (!szs) abort();
+                for (uint32_t i = 0u; i < ad->field_count; ++i) {
+                    szs[i] = verify_layout_field_min_size(mod, target, ad->fields[i], depth + 1u);
+                }
+                bool overlap = false;
+                for (uint32_t i = 0u; i < ad->field_count && !overlap; ++i) {
+                    uint64_t off_i = ad->field_offsets ? ad->field_offsets[i] : 0u;
+                    uint64_t sz_i  = szs[i];
+                    if (sz_i == 0u || sz_i > UINT64_MAX - off_i) continue;
+                    uint64_t end_i = off_i + sz_i;
+                    for (uint32_t j = i + 1u; j < ad->field_count; ++j) {
+                        uint64_t off_j = ad->field_offsets ? ad->field_offsets[j] : 0u;
+                        uint64_t sz_j  = szs[j];
+                        if (sz_j == 0u || sz_j > UINT64_MAX - off_j) continue;
+                        uint64_t end_j = off_j + sz_j;
+                        if (off_i < end_j && off_j < end_i) {
+                            if (out_layout_name) *out_layout_name = ad->name ? ad->name : "anon";
+                            overlap = true;
+                            break;
+                        }
                     }
                 }
+                if (szs != stack_szs) free(szs);
+                if (overlap) return true;
             }
             for (uint32_t f = 0u; f < ad->field_count; ++f) {
                 if (agg_has_overlapping_layout_rec(mod, target, ad->fields[f], depth + 1u, out_layout_name)) {
@@ -3357,6 +3223,49 @@ static void check_unique_symbol(Verifier *v, const char *name, uint32_t line,
                                 PirSymSet *seen) {
     if (!pir_symset_insert(seen, name)) {
         pir_diag_error(v->diag, line, 0u, "duplicate module symbol '@%s'", name);
+    }
+}
+
+static void check_unique_linker_symbol(Verifier *v, const char *name, uint32_t line,
+                                       PirSymSet *seen, PirSymSet *seen_emitted,
+                                       PirSymSet *seen_raw_u) {
+    if (!pir_symset_insert(seen, name)) {
+        pir_diag_error(v->diag, line, 0u, "duplicate module symbol '@%s'", name);
+        return;
+    }
+    if (!v->target || !name) return;
+    if (v->target->os == PIR_OS_MACOS) {
+        if (pir_sym_is_raw(name)) {
+            if (name[1] == '_') {
+                const char *unpref = name + 2;
+                if (pir_symset_contains(seen_emitted, unpref)) {
+                    pir_diag_error(v->diag, line, 0u,
+                                   "symbol '@raw\"%s\"' collides with emitted symbol '_%s'",
+                                   name + 1, unpref);
+                }
+                pir_symset_insert(seen_raw_u, unpref);
+            }
+        } else {
+            if (pir_symset_contains(seen_raw_u, name)) {
+                pir_diag_error(v->diag, line, 0u,
+                               "symbol '@%s' collides with emitted symbol '_%s'",
+                               name, name);
+            }
+            pir_symset_insert(seen_emitted, name);
+        }
+    } else {
+        const char *emitted = pir_sym_is_raw(name) ? (name + 1) : name;
+        if (!pir_symset_insert(seen_emitted, emitted)) {
+            if (pir_sym_is_raw(name)) {
+                pir_diag_error(v->diag, line, 0u,
+                               "symbol '@raw\"%s\"' collides with emitted symbol '%s'",
+                               emitted, emitted);
+            } else {
+                pir_diag_error(v->diag, line, 0u,
+                               "symbol '@%s' collides with emitted symbol '%s'",
+                               name, emitted);
+            }
+        }
     }
 }
 
@@ -3483,20 +3392,34 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
         pir_diag_error(diag, 1u, 0u, "LIR verification requires a target triple");
     }
 
-    /* Unique file IDs. */
-    for (uint32_t i = 0u; i < mod->files.len; ++i) {
-        for (uint32_t j = 0u; j < i; ++j) {
-            if (mod->files.data[i].id == mod->files.data[j].id) {
-                pir_diag_error(diag, 0u, 0u, "duplicate file id %u", mod->files.data[i].id);
-                break;
+    /* Unique file IDs (O(F log F) sort + O(1)/O(log F) has_file_id lookup). */
+    if (mod->files.len > 0u) {
+        v.sorted_fids_len = mod->files.len;
+        v.sorted_fids = (PirFileId *)malloc((size_t)mod->files.len * sizeof(PirFileId));
+        if (!v.sorted_fids) abort();
+        for (uint32_t i = 0u; i < mod->files.len; ++i) {
+            v.sorted_fids[i] = mod->files.data[i].id;
+        }
+        qsort(v.sorted_fids, v.sorted_fids_len, sizeof(PirFileId), cmp_file_id);
+        for (uint32_t i = 1u; i < v.sorted_fids_len; ++i) {
+            if (v.sorted_fids[i] == v.sorted_fids[i - 1u]) {
+                pir_diag_error(diag, 0u, 0u, "duplicate file id %u", v.sorted_fids[i]);
             }
         }
     }
 
-    /* Unique module-level @symbols across types, sigs, globals, funcs. */
-    uint32_t max_syms = mod->agg_types.len + mod->sigs.len + mod->globals.len + mod->funcs.len + 1u;
+    /* Unique module-level @symbols across types, sigs, globals, aliases, funcs. */
+    uint32_t max_syms = mod->agg_types.len + mod->sigs.len + mod->globals.len +
+                        mod->aliases.len + mod->funcs.len + 1u;
     PirSymSet seen;
+    PirSymSet seen_emitted;
+    PirSymSet seen_raw_u;
     pir_symset_init(&seen, max_syms);
+    memset(&seen_emitted, 0, sizeof(seen_emitted));
+    memset(&seen_raw_u, 0, sizeof(seen_raw_u));
+    if (target) {
+        pir_symset_init(&seen_emitted, mod->globals.len + mod->aliases.len + mod->funcs.len + 1u);
+    }
 
     /* Aggregates. */
     uint8_t *agg_color   = (uint8_t *)calloc(mod->agg_types.len + 1u, 1u);
@@ -3567,6 +3490,16 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
                     }
                 }
             }
+        } else if (acyclic && !target && a->kind == PIR_AGG_LAYOUT) {
+            for (uint32_t f = 0u; f < a->field_count; ++f) {
+                uint64_t fsz  = verify_layout_field_min_size(mod, NULL, a->fields[f], 0u);
+                uint64_t foff = a->field_offsets ? a->field_offsets[f] : 0u;
+                if (foff > a->explicit_size || fsz > a->explicit_size - foff) {
+                    pir_diag_error(diag, a->src_line, 0u,
+                                   "layout '@%s' field %u at @%" PRIu64 " (min size %" PRIu64 ") exceeds layout size %" PRIu64,
+                                   a->name ? a->name : "anon", f, foff, fsz, a->explicit_size);
+                }
+            }
         }
     }
     free(agg_color);
@@ -3590,7 +3523,7 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
     /* Globals. */
     for (uint32_t i = 0u; i < mod->globals.len; ++i) {
         const PirGlobal *g = &mod->globals.data[i];
-        check_unique_symbol(&v, g->name, g->src_line, &seen);
+        check_unique_linker_symbol(&v, g->name, g->src_line, &seen, &seen_emitted, &seen_raw_u);
         check_elf_symbol_name(&v, g->name, g->linkage, g->src_line);
         check_section_name(&v, g->section, g->src_line);
         if (g->align != 0u && !align_valid_u32(g->align)) {
@@ -3659,7 +3592,27 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
                                        "vector global '@%s' expects %u lane initializers, got %u",
                                        g->name, lanes, g->item_count);
                     }
-                    for (uint32_t k = 0u; k < g->item_count; ++k) {
+                    if (!g->has_type && g->has_extern_type) {
+            PirType et = g->extern_type;
+            if (et.kind == PIR_TYPE_SCALAR && et.u.scalar == PIR_SCALAR_VOID) {
+                pir_diag_error(diag, g->src_line, 0u, "global '@%s' cannot have type void", g->name);
+            } else if (et.kind == PIR_TYPE_SCALAR && et.u.scalar == PIR_SCALAR_VALIST) {
+                pir_diag_error(diag, g->src_line, 0u, "global '@%s' cannot have type va_list", g->name);
+            } else if (et.kind == PIR_TYPE_VECTOR && et.u.vec == PIR_VEC_NONE) {
+                pir_diag_error(diag, g->src_line, 0u, "global '@%s' cannot have invalid vector type", g->name);
+            } else if (et.kind == PIR_TYPE_NAMED_AGG) {
+                if (et.u.agg_id >= mod->agg_types.len) {
+                    pir_diag_error(diag, g->src_line, 0u,
+                                   "global '@%s' references unknown aggregate type", g->name);
+                } else if (agg_acyclic[et.u.agg_id] &&
+                           agg_contains_valist_rec(mod, et, vl_cache, 0u)) {
+                    pir_diag_error(diag, g->src_line, 0u,
+                                   "global '@%s' aggregate type cannot contain va_list", g->name);
+                }
+            }
+            check_lir_type(&v, et, g->src_line, "global");
+        }
+        for (uint32_t k = 0u; k < g->item_count; ++k) {
                         PirGlobalItemKind ik = g->items[k].kind;
                         if (ik == PIR_GITEM_ZERO) {
                             pir_diag_error(diag, g->src_line, 0u,
@@ -3720,7 +3673,27 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
             uint64_t total_bytes = 0u;
             uint64_t max_sz = max_obj_bytes(target);
             uint8_t ptr_b = target ? target->ptr_bytes : 8u;
-            for (uint32_t k = 0u; k < g->item_count; ++k) {
+            if (!g->has_type && g->has_extern_type) {
+            PirType et = g->extern_type;
+            if (et.kind == PIR_TYPE_SCALAR && et.u.scalar == PIR_SCALAR_VOID) {
+                pir_diag_error(diag, g->src_line, 0u, "global '@%s' cannot have type void", g->name);
+            } else if (et.kind == PIR_TYPE_SCALAR && et.u.scalar == PIR_SCALAR_VALIST) {
+                pir_diag_error(diag, g->src_line, 0u, "global '@%s' cannot have type va_list", g->name);
+            } else if (et.kind == PIR_TYPE_VECTOR && et.u.vec == PIR_VEC_NONE) {
+                pir_diag_error(diag, g->src_line, 0u, "global '@%s' cannot have invalid vector type", g->name);
+            } else if (et.kind == PIR_TYPE_NAMED_AGG) {
+                if (et.u.agg_id >= mod->agg_types.len) {
+                    pir_diag_error(diag, g->src_line, 0u,
+                                   "global '@%s' references unknown aggregate type", g->name);
+                } else if (agg_acyclic[et.u.agg_id] &&
+                           agg_contains_valist_rec(mod, et, vl_cache, 0u)) {
+                    pir_diag_error(diag, g->src_line, 0u,
+                                   "global '@%s' aggregate type cannot contain va_list", g->name);
+                }
+            }
+            check_lir_type(&v, et, g->src_line, "global");
+        }
+        for (uint32_t k = 0u; k < g->item_count; ++k) {
                 const PirGlobalItem *gi = &g->items[k];
                 PirGlobalItemKind ik = gi->kind;
                 uint64_t item_sz = 0u;
@@ -3765,6 +3738,26 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
                 }
                 total_bytes += item_sz;
             }
+        }
+        if (!g->has_type && g->has_extern_type) {
+            PirType et = g->extern_type;
+            if (et.kind == PIR_TYPE_SCALAR && et.u.scalar == PIR_SCALAR_VOID) {
+                pir_diag_error(diag, g->src_line, 0u, "global '@%s' cannot have type void", g->name);
+            } else if (et.kind == PIR_TYPE_SCALAR && et.u.scalar == PIR_SCALAR_VALIST) {
+                pir_diag_error(diag, g->src_line, 0u, "global '@%s' cannot have type va_list", g->name);
+            } else if (et.kind == PIR_TYPE_VECTOR && et.u.vec == PIR_VEC_NONE) {
+                pir_diag_error(diag, g->src_line, 0u, "global '@%s' cannot have invalid vector type", g->name);
+            } else if (et.kind == PIR_TYPE_NAMED_AGG) {
+                if (et.u.agg_id >= mod->agg_types.len) {
+                    pir_diag_error(diag, g->src_line, 0u,
+                                   "global '@%s' references unknown aggregate type", g->name);
+                } else if (agg_acyclic[et.u.agg_id] &&
+                           agg_contains_valist_rec(mod, et, vl_cache, 0u)) {
+                    pir_diag_error(diag, g->src_line, 0u,
+                                   "global '@%s' aggregate type cannot contain va_list", g->name);
+                }
+            }
+            check_lir_type(&v, et, g->src_line, "global");
         }
         for (uint32_t k = 0u; k < g->item_count; ++k) {
             if (g->items[k].kind == PIR_GITEM_RELOC || g->items[k].kind == PIR_GITEM_REL32) {
@@ -3826,156 +3819,93 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
             case PIR_DBG_BASE:
                 break;
             case PIR_DBG_NAMESPACE: {
-                if (r->u.ns.parent >= mod->dbg_recs.len ||
-                    (mod->dbg_recs.data[r->u.ns.parent].kind != PIR_DBG_CU &&
-                     mod->dbg_recs.data[r->u.ns.parent].kind != PIR_DBG_NAMESPACE)) {
+                PirDbgKind pk = (r->u.ns.parent < mod->dbg_recs.len) ? mod->dbg_recs.data[r->u.ns.parent].kind : PIR_DBG_NONE;
+                if (pk != PIR_DBG_CU && pk != PIR_DBG_NAMESPACE) {
                     pir_diag_error(diag, r->src_line, 0u, "dbg_namespace '!%s' invalid parent scope", r->id_name);
-                } else {
-                    PirDbgId cur = r->u.ns.parent;
-                    uint32_t hops = 0u;
-                    while (cur < mod->dbg_recs.len && mod->dbg_recs.data[cur].kind == PIR_DBG_NAMESPACE) {
-                        if (++hops > mod->dbg_recs.len) {
-                            pir_diag_error(diag, r->src_line, 0u,
-                                           "dbg_namespace '!%s' has cyclic parent chain", r->id_name);
-                            break;
-                        }
-                        cur = mod->dbg_recs.data[cur].u.ns.parent;
-                    }
                 }
-                if (!has_file_id(mod, r->u.ns.file)) {
+                if (!has_file_id(&v, r->u.ns.file)) {
                     pir_diag_error(diag, r->src_line, 0u, "dbg_namespace '!%s' undeclared file id %u", r->id_name, r->u.ns.file);
                 }
                 break;
             }
             case PIR_DBG_FUNC: {
                 PirDbgKind sk = (r->u.func.scope < mod->dbg_recs.len) ? mod->dbg_recs.data[r->u.func.scope].kind : PIR_DBG_NONE;
-                if (sk != PIR_DBG_CU && sk != PIR_DBG_NAMESPACE && sk != PIR_DBG_FUNC && sk != PIR_DBG_SCOPE) {
+                if (!is_dbg_scope_kind(sk)) {
                     pir_diag_error(diag, r->src_line, 0u, "dbg_func '!%s' invalid scope", r->id_name);
-                } else {
-                    PirDbgId cur = r->u.func.scope;
-                    uint32_t hops = 0u;
-                    while (cur < mod->dbg_recs.len) {
-                        PirDbgKind ck = mod->dbg_recs.data[cur].kind;
-                        if (ck != PIR_DBG_SCOPE && ck != PIR_DBG_NAMESPACE && ck != PIR_DBG_FUNC) break;
-                        if (++hops > mod->dbg_recs.len) {
-                            pir_diag_error(diag, r->src_line, 0u,
-                                           "dbg_func '!%s' has cyclic scope chain", r->id_name);
-                            break;
-                        }
-                        cur = (ck == PIR_DBG_SCOPE) ? mod->dbg_recs.data[cur].u.scope.parent
-                            : (ck == PIR_DBG_NAMESPACE) ? mod->dbg_recs.data[cur].u.ns.parent
-                            : mod->dbg_recs.data[cur].u.func.scope;
-                    }
                 }
                 if (r->u.func.type_id >= mod->dbg_recs.len || mod->dbg_recs.data[r->u.func.type_id].kind != PIR_DBG_FUNC_TYPE) {
                     pir_diag_error(diag, r->src_line, 0u, "dbg_func '!%s' type must reference dbg_func_type", r->id_name);
                 }
-                if (!has_file_id(mod, r->u.func.file)) {
+                if (!has_file_id(&v, r->u.func.file)) {
                     pir_diag_error(diag, r->src_line, 0u, "dbg_func '!%s' undeclared file id %u", r->id_name, r->u.func.file);
                 }
                 break;
             }
             case PIR_DBG_SCOPE: {
                 PirDbgKind pk = (r->u.scope.parent < mod->dbg_recs.len) ? mod->dbg_recs.data[r->u.scope.parent].kind : PIR_DBG_NONE;
-                if (pk != PIR_DBG_CU && pk != PIR_DBG_NAMESPACE && pk != PIR_DBG_FUNC && pk != PIR_DBG_SCOPE) {
+                if (!is_dbg_scope_kind(pk)) {
                     pir_diag_error(diag, r->src_line, 0u, "dbg_scope '!%s' invalid parent scope", r->id_name);
-                } else {
-                    PirDbgId cur = r->u.scope.parent;
-                    uint32_t hops = 0u;
-                    while (cur < mod->dbg_recs.len) {
-                        PirDbgKind ck = mod->dbg_recs.data[cur].kind;
-                        if (ck != PIR_DBG_SCOPE && ck != PIR_DBG_NAMESPACE && ck != PIR_DBG_FUNC) break;
-                        if (++hops > mod->dbg_recs.len) {
-                            pir_diag_error(diag, r->src_line, 0u,
-                                           "dbg_scope '!%s' has cyclic parent chain", r->id_name);
-                            break;
-                        }
-                        cur = (ck == PIR_DBG_SCOPE) ? mod->dbg_recs.data[cur].u.scope.parent
-                            : (ck == PIR_DBG_NAMESPACE) ? mod->dbg_recs.data[cur].u.ns.parent
-                            : mod->dbg_recs.data[cur].u.func.scope;
-                    }
                 }
-                if (!has_file_id(mod, r->u.scope.file)) {
+                if (!has_file_id(&v, r->u.scope.file)) {
                     pir_diag_error(diag, r->src_line, 0u, "dbg_scope '!%s' undeclared file id %u", r->id_name, r->u.scope.file);
                 }
                 break;
             }
             case PIR_DBG_LOC: {
                 PirDbgKind sk = (r->u.loc.scope < mod->dbg_recs.len) ? mod->dbg_recs.data[r->u.loc.scope].kind : PIR_DBG_NONE;
-                if (sk != PIR_DBG_CU && sk != PIR_DBG_NAMESPACE && sk != PIR_DBG_FUNC && sk != PIR_DBG_SCOPE) {
+                if (!is_dbg_scope_kind(sk)) {
                     pir_diag_error(diag, r->src_line, 0u, "dbg_loc '!%s' invalid scope", r->id_name);
                 }
-                if (!has_file_id(mod, r->u.loc.file)) {
+                if (!has_file_id(&v, r->u.loc.file)) {
                     pir_diag_error(diag, r->src_line, 0u, "dbg_loc '!%s' undeclared file id %u", r->id_name, r->u.loc.file);
                 }
-                /* Verify acyclic inlined_at chain. */
-                PirDbgId cur = r->u.loc.inlined_at;
-                uint32_t hops = 0u;
-                while (cur != PIR_INVALID_ID) {
-                    if (cur >= mod->dbg_recs.len || mod->dbg_recs.data[cur].kind != PIR_DBG_LOC) {
-                        pir_diag_error(diag, r->src_line, 0u, "dbg_loc '!%s' inlined_at must reference dbg_loc", r->id_name);
-                        break;
-                    }
-                    if (++hops > mod->dbg_recs.len) {
-                        pir_diag_error(diag, r->src_line, 0u, "dbg_loc '!%s' has cyclic inlined_at chain", r->id_name);
-                        break;
-                    }
-                    cur = mod->dbg_recs.data[cur].u.loc.inlined_at;
+                if (r->u.loc.inlined_at != PIR_INVALID_ID &&
+                    (r->u.loc.inlined_at >= mod->dbg_recs.len ||
+                     mod->dbg_recs.data[r->u.loc.inlined_at].kind != PIR_DBG_LOC)) {
+                    pir_diag_error(diag, r->src_line, 0u, "dbg_loc '!%s' inlined_at must reference dbg_loc", r->id_name);
                 }
                 break;
             }
             case PIR_DBG_DERIVED:
                 if (r->u.derived.base != PIR_INVALID_ID) {
                     PirDbgKind bk = (r->u.derived.base < mod->dbg_recs.len) ? mod->dbg_recs.data[r->u.derived.base].kind : PIR_DBG_NONE;
-                    if (bk < PIR_DBG_BASE || bk > PIR_DBG_FUNC_TYPE) {
+                    if (!is_dbg_type_kind(bk)) {
                         pir_diag_error(diag, r->src_line, 0u, "dbg_derived '!%s' base must be a debug type", r->id_name);
-                    } else {
-                        PirDbgId cur = r->u.derived.base;
-                        uint32_t hops = 0u;
-                        while (cur != PIR_INVALID_ID && cur < mod->dbg_recs.len &&
-                               mod->dbg_recs.data[cur].kind == PIR_DBG_DERIVED) {
-                            if (++hops > mod->dbg_recs.len) {
-                                pir_diag_error(diag, r->src_line, 0u,
-                                               "dbg_derived '!%s' has cyclic base chain", r->id_name);
-                                break;
-                            }
-                            cur = mod->dbg_recs.data[cur].u.derived.base;
-                        }
                     }
                 }
                 break;
             case PIR_DBG_ARRAY: {
                 PirDbgKind ek = (r->u.array.elem < mod->dbg_recs.len) ? mod->dbg_recs.data[r->u.array.elem].kind : PIR_DBG_NONE;
-                if (ek < PIR_DBG_BASE || ek > PIR_DBG_FUNC_TYPE) {
+                if (!is_dbg_type_kind(ek)) {
                     pir_diag_error(diag, r->src_line, 0u, "dbg_array '!%s' elem must be a debug type", r->id_name);
                 }
                 break;
             }
             case PIR_DBG_COMPOSITE:
-                if (!has_file_id(mod, r->u.composite.file)) {
+                if (!has_file_id(&v, r->u.composite.file)) {
                     pir_diag_error(diag, r->src_line, 0u, "dbg_composite '!%s' undeclared file id %u", r->id_name, r->u.composite.file);
                 }
                 for (uint32_t m = 0u; m < r->u.composite.member_count; ++m) {
                     PirDbgId mt = r->u.composite.members[m].type_id;
                     PirDbgKind mk = (mt < mod->dbg_recs.len) ? mod->dbg_recs.data[mt].kind : PIR_DBG_NONE;
-                    if (mk < PIR_DBG_BASE || mk > PIR_DBG_FUNC_TYPE) {
+                    if (!is_dbg_type_kind(mk)) {
                         pir_diag_error(diag, r->src_line, 0u, "dbg_composite '!%s' member type must be a debug type", r->id_name);
                     }
                 }
                 break;
             case PIR_DBG_ENUM: {
-                if (!has_file_id(mod, r->u.en.file)) {
+                if (!has_file_id(&v, r->u.en.file)) {
                     pir_diag_error(diag, r->src_line, 0u, "dbg_enum '!%s' undeclared file id %u", r->id_name, r->u.en.file);
                 }
                 PirDbgKind bk = (r->u.en.base < mod->dbg_recs.len) ? mod->dbg_recs.data[r->u.en.base].kind : PIR_DBG_NONE;
-                if (bk < PIR_DBG_BASE || bk > PIR_DBG_FUNC_TYPE) {
+                if (!is_dbg_type_kind(bk)) {
                     pir_diag_error(diag, r->src_line, 0u, "dbg_enum '!%s' base must be a debug type", r->id_name);
                 }
                 for (uint32_t vi = 0u; vi < r->u.en.variant_count; ++vi) {
                     if (r->u.en.variants[vi].is_tagged) {
                         PirDbgId vt = r->u.en.variants[vi].type_id;
                         PirDbgKind vk = (vt < mod->dbg_recs.len) ? mod->dbg_recs.data[vt].kind : PIR_DBG_NONE;
-                        if (vk < PIR_DBG_BASE || vk > PIR_DBG_FUNC_TYPE) {
+                        if (!is_dbg_type_kind(vk)) {
                             pir_diag_error(diag, r->src_line, 0u, "dbg_enum '!%s' variant type must be a debug type", r->id_name);
                         }
                     }
@@ -3984,7 +3914,7 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
             }
             case PIR_DBG_SUBRANGE: {
                 PirDbgKind bk = (r->u.subrange.base < mod->dbg_recs.len) ? mod->dbg_recs.data[r->u.subrange.base].kind : PIR_DBG_NONE;
-                if (bk < PIR_DBG_BASE || bk > PIR_DBG_FUNC_TYPE) {
+                if (!is_dbg_type_kind(bk)) {
                     pir_diag_error(diag, r->src_line, 0u, "dbg_subrange '!%s' base must be a debug type", r->id_name);
                 }
                 break;
@@ -3992,14 +3922,14 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
             case PIR_DBG_FUNC_TYPE:
                 if (r->u.func_type.ret != PIR_INVALID_ID) {
                     PirDbgKind rk = (r->u.func_type.ret < mod->dbg_recs.len) ? mod->dbg_recs.data[r->u.func_type.ret].kind : PIR_DBG_NONE;
-                    if (rk < PIR_DBG_BASE || rk > PIR_DBG_FUNC_TYPE) {
+                    if (!is_dbg_type_kind(rk)) {
                         pir_diag_error(diag, r->src_line, 0u, "dbg_func_type '!%s' ret must be a debug type", r->id_name);
                     }
                 }
                 for (uint32_t pi = 0u; pi < r->u.func_type.param_count; ++pi) {
                     PirDbgId pt = r->u.func_type.params[pi];
                     PirDbgKind pk = (pt < mod->dbg_recs.len) ? mod->dbg_recs.data[pt].kind : PIR_DBG_NONE;
-                    if (pk < PIR_DBG_BASE || pk > PIR_DBG_FUNC_TYPE) {
+                    if (!is_dbg_type_kind(pk)) {
                         pir_diag_error(diag, r->src_line, 0u, "dbg_func_type '!%s' param must be a debug type", r->id_name);
                     }
                 }
@@ -4007,13 +3937,13 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
             case PIR_DBG_GLOBAL: {
                 PirDbgKind tk = (r->u.global.type_id < mod->dbg_recs.len) ? mod->dbg_recs.data[r->u.global.type_id].kind : PIR_DBG_NONE;
                 PirDbgKind sk = (r->u.global.scope < mod->dbg_recs.len) ? mod->dbg_recs.data[r->u.global.scope].kind : PIR_DBG_NONE;
-                if (tk < PIR_DBG_BASE || tk > PIR_DBG_FUNC_TYPE) {
+                if (!is_dbg_type_kind(tk)) {
                     pir_diag_error(diag, r->src_line, 0u, "dbg_global '!%s' type must be a debug type", r->id_name);
                 }
-                if (sk != PIR_DBG_CU && sk != PIR_DBG_NAMESPACE && sk != PIR_DBG_FUNC && sk != PIR_DBG_SCOPE) {
+                if (!is_dbg_scope_kind(sk)) {
                     pir_diag_error(diag, r->src_line, 0u, "dbg_global '!%s' invalid scope", r->id_name);
                 }
-                if (!has_file_id(mod, r->u.global.file)) {
+                if (!has_file_id(&v, r->u.global.file)) {
                     pir_diag_error(diag, r->src_line, 0u, "dbg_global '!%s' undeclared file id %u", r->id_name, r->u.global.file);
                 }
                 break;
@@ -4021,46 +3951,74 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
             case PIR_DBG_VAR: {
                 PirDbgKind tk = (r->u.var.type_id < mod->dbg_recs.len) ? mod->dbg_recs.data[r->u.var.type_id].kind : PIR_DBG_NONE;
                 PirDbgKind sk = (r->u.var.scope < mod->dbg_recs.len) ? mod->dbg_recs.data[r->u.var.scope].kind : PIR_DBG_NONE;
-                if (tk < PIR_DBG_BASE || tk > PIR_DBG_FUNC_TYPE) {
+                if (!is_dbg_type_kind(tk)) {
                     pir_diag_error(diag, r->src_line, 0u, "dbg_var '!%s' type must be a debug type", r->id_name);
                 }
-                if (sk != PIR_DBG_CU && sk != PIR_DBG_NAMESPACE && sk != PIR_DBG_FUNC && sk != PIR_DBG_SCOPE) {
+                if (!is_dbg_scope_kind(sk)) {
                     pir_diag_error(diag, r->src_line, 0u, "dbg_var '!%s' invalid scope", r->id_name);
                 }
-                if (!has_file_id(mod, r->u.var.file)) {
+                if (!has_file_id(&v, r->u.var.file)) {
                     pir_diag_error(diag, r->src_line, 0u, "dbg_var '!%s' undeclared file id %u", r->id_name, r->u.var.file);
                 }
                 break;
             }
         }
     }
+    /* Unified O(N) 3-color cycle check across scopes, locs, and single-base debug types. */
+    if (mod->dbg_recs.len > 0u) {
+        uint8_t *dcol = (uint8_t *)calloc(mod->dbg_recs.len, 1u);
+        if (!dcol) abort();
+        for (uint32_t i = 0u; i < mod->dbg_recs.len; ++i) {
+            if (dcol[i] != 0u) continue;
+            PirDbgId cur = i;
+            while (cur < mod->dbg_recs.len && dcol[cur] == 0u) {
+                dcol[cur] = 1u;
+                cur = dbg_chain_next(mod, cur);
+            }
+            if (cur < mod->dbg_recs.len && dcol[cur] == 1u) {
+                const PirDbgRec *cr = &mod->dbg_recs.data[cur];
+                pir_diag_error(diag, cr->src_line, 0u,
+                               "debug metadata record '!%s' has cyclic reference chain",
+                               cr->id_name ? cr->id_name : "?");
+            }
+            PirDbgId p = i;
+            while (p < mod->dbg_recs.len && dcol[p] == 1u) {
+                dcol[p] = 2u;
+                p = dbg_chain_next(mod, p);
+            }
+        }
+        free(dcol);
+    }
     pir_symset_destroy(&dbg_names);
 
     /* Aliases: unique name, non-extern linkage, target must be a defined symbol in this module. */
-    for (uint32_t i = 0u; i < mod->aliases.len; ++i) {
-        const PirAlias *al = &mod->aliases.data[i];
-        check_unique_symbol(&v, al->name, al->src_line, &seen);
-        check_elf_symbol_name(&v, al->name, al->linkage, al->src_line);
-        if (al->linkage == PIR_LINK_EXTERN) {
-            pir_diag_error(diag, al->src_line, 0u, "alias '@%s' cannot have extern linkage", al->name);
-        }
-        bool found_def = false;
-        for (uint32_t fi = 0u; fi < mod->funcs.len && !found_def; ++fi) {
-            if (mod->funcs.data[fi].is_defined && strcmp(mod->funcs.data[fi].name, al->target) == 0) {
-                found_def = true;
+    if (mod->aliases.len > 0u) {
+        PirSymSet def_syms;
+        pir_symset_init(&def_syms, mod->funcs.len + mod->globals.len + 1u);
+        for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
+            if (mod->funcs.data[fi].is_defined) {
+                pir_symset_insert(&def_syms, mod->funcs.data[fi].name);
             }
         }
-        for (uint32_t gi = 0u; gi < mod->globals.len && !found_def; ++gi) {
-            if (mod->globals.data[gi].linkage != PIR_LINK_EXTERN &&
-                strcmp(mod->globals.data[gi].name, al->target) == 0) {
-                found_def = true;
+        for (uint32_t gi = 0u; gi < mod->globals.len; ++gi) {
+            if (mod->globals.data[gi].linkage != PIR_LINK_EXTERN) {
+                pir_symset_insert(&def_syms, mod->globals.data[gi].name);
             }
         }
-        if (!found_def) {
-            pir_diag_error(diag, al->src_line, 0u,
-                           "alias '@%s' target '@%s' must be a defined function or global in the same module",
-                           al->name, al->target);
+        for (uint32_t i = 0u; i < mod->aliases.len; ++i) {
+            const PirAlias *al = &mod->aliases.data[i];
+            check_unique_linker_symbol(&v, al->name, al->src_line, &seen, &seen_emitted, &seen_raw_u);
+            check_elf_symbol_name(&v, al->name, al->linkage, al->src_line);
+            if (al->linkage == PIR_LINK_EXTERN) {
+                pir_diag_error(diag, al->src_line, 0u, "alias '@%s' cannot have extern linkage", al->name);
+            }
+            if (!pir_symset_contains(&def_syms, al->target)) {
+                pir_diag_error(diag, al->src_line, 0u,
+                               "alias '@%s' target '@%s' must be a defined function or global in the same module",
+                               al->name, al->target);
+            }
         }
+        pir_symset_destroy(&def_syms);
     }
 
     free(vl_cache);
@@ -4070,7 +4028,7 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
     /* Functions. */
     for (uint32_t i = 0u; i < mod->funcs.len; ++i) {
         const PirFunction *fn = &mod->funcs.data[i];
-        check_unique_symbol(&v, fn->name, fn->src_line, &seen);
+        check_unique_linker_symbol(&v, fn->name, fn->src_line, &seen, &seen_emitted, &seen_raw_u);
         check_elf_symbol_name(&v, fn->name, fn->linkage, fn->src_line);
         check_section_name(&v, fn->section, fn->src_line);
         if (is_nobits_section(&v, fn->section)) {
@@ -4087,6 +4045,9 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
         verify_function(&v, fn);
     }
 
+    free(v.sorted_fids);
+    pir_symset_destroy(&seen_raw_u);
+    pir_symset_destroy(&seen_emitted);
     pir_symset_destroy(&seen);
     pir_symset_destroy(&v.macho_zf_secs);
     for (uint32_t i = 0u; i < macho_zf_bufs.len; ++i) {

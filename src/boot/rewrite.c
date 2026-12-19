@@ -2639,7 +2639,6 @@ static bool func_has_dup_labels_rec(PmlSpec *spec, const Node *n, const char **s
 static void rename_block_labels_rec(PmlSpec *spec, Node *n, LblRename *stk, uint32_t nstk, uint32_t *ctr) {
     if (!n || n->kind == NODE_FUNC || n->kind == NODE_LAMBDA) return;
     if (n->kind == NODE_BLOCK || n->kind == NODE_BLOCK_EXPR) {
-        uint32_t saved = nstk;
         Node *stmts = (n->nkids > 0) ? n->kids[0] : NULL;
         if (stmts && stmts->kind == NODE_LIST) {
             for (uint32_t i = 0; i < stmts->nkids; i++) {
@@ -2665,7 +2664,6 @@ static void rename_block_labels_rec(PmlSpec *spec, Node *n, LblRename *stk, uint
         if (n->kind == NODE_BLOCK_EXPR && n->nkids > 1 && n->kids[1]) {
             rename_block_labels_rec(spec, n->kids[1], stk, nstk, ctr);
         }
-        (void)saved;
         return;
     }
     if (n->kind == NODE_GOTO && n->nkids > 0 && n->kids[0] && n->kids[0]->tag) {

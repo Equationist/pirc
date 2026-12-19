@@ -43,20 +43,16 @@ static void coff_emit_sym(PirByteBuf *symtab, PirByteBuf *strtab, const char *na
     pir_bb_u8(symtab, naux);
 }
 
-static uint64_t coff_fnv1a_bytes(uint64_t h, const void *data, size_t n) {
-    return pir_fnv1a64_bytes(h, data, n);
-}
-
 static uint64_t coff_fnv1a_u32_le(uint64_t h, uint32_t v) {
     uint8_t b[4];
     pir_buf_patch_u32(b, v, false);
-    return coff_fnv1a_bytes(h, b, 4u);
+    return pir_fnv1a64_bytes(h, b, 4u);
 }
 
 static uint64_t coff_fnv1a_u64_le(uint64_t h, uint64_t v) {
     uint8_t b[8];
     pir_buf_patch_u64(b, v, false);
-    return coff_fnv1a_bytes(h, b, 8u);
+    return pir_fnv1a64_bytes(h, b, 8u);
 }
 
 static uint64_t coff_compute_obj_hash(const PirObj *obj) {
@@ -66,14 +62,14 @@ static uint64_t coff_compute_obj_hash(const PirObj *obj) {
     for (uint32_t i = 0u; i < obj->sec_len; ++i) {
         const PirObjSec *s = &obj->secs[i];
         h = coff_fnv1a_u32_le(h, (uint32_t)s->kind);
-        if (s->name) h = coff_fnv1a_bytes(h, s->name, strlen(s->name) + 1u);
+        if (s->name) h = pir_fnv1a64_bytes(h, s->name, strlen(s->name) + 1u);
         uint32_t sflags = (s->is_nobits ? 1u : 0u) | (s->is_exec ? 2u : 0u) |
                           (s->is_write ? 4u : 0u) | (s->is_tls ? 8u : 0u);
         h = coff_fnv1a_u32_le(h, sflags);
         h = coff_fnv1a_u32_le(h, s->align);
         h = coff_fnv1a_u64_le(h, s->len);
         if (!s->is_nobits && s->data && s->len > 0u) {
-            h = coff_fnv1a_bytes(h, s->data, (size_t)s->len);
+            h = pir_fnv1a64_bytes(h, s->data, (size_t)s->len);
         }
         h = coff_fnv1a_u32_le(h, s->reloc_len);
         for (uint32_t ri = 0u; ri < s->reloc_len; ++ri) {
@@ -88,7 +84,7 @@ static uint64_t coff_compute_obj_hash(const PirObj *obj) {
     h = coff_fnv1a_u32_le(h, obj->sym_len);
     for (uint32_t i = 0u; i < obj->sym_len; ++i) {
         const PirObjSym *sy = &obj->syms[i];
-        if (sy->name) h = coff_fnv1a_bytes(h, sy->name, strlen(sy->name) + 1u);
+        if (sy->name) h = pir_fnv1a64_bytes(h, sy->name, strlen(sy->name) + 1u);
         h = coff_fnv1a_u32_le(h, sy->sec_idx);
         h = coff_fnv1a_u64_le(h, sy->offset);
         h = coff_fnv1a_u64_le(h, sy->size);

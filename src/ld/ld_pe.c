@@ -164,7 +164,6 @@ bool pir_ld_pe_parse_obj(PirLdCtx *ctx, PirLdObj *obj) {
         uint32_t al_bits = (chars >> 20u) & 0xFu;
         s->align     = al_bits ? (UINT64_C(1) << (al_bits - 1u)) : 1u;
         s->fmt_flags = chars;
-        s->orig_idx  = i + 1u; /* 1-based COFF section number */
         s->out_sec   = -1;
 
         uint32_t fl = LD_SEC_ALLOC;
@@ -211,7 +210,6 @@ bool pir_ld_pe_parse_obj(PirLdCtx *ctx, PirLdObj *obj) {
                 memset(&r, 0, sizeof(r));
                 r.offset      = (uint64_t)pir_buf_read_u32(re + 0u, false);
                 r.sym_idx     = pir_buf_read_u32(re + 4u, false);
-                r.sub_sym_idx = UINT32_MAX;
                 r.type        = (uint32_t)pir_buf_read_u16(re + 8u, false);
                 pir_ld_insec_add_reloc(s, &r);
             }
@@ -297,15 +295,21 @@ bool pir_ld_pe_parse_obj(PirLdCtx *ctx, PirLdObj *obj) {
  * ========================================================================= */
 
 typedef struct {
-    uint32_t obj_idx;
-    uint32_t sec_idx;
+    uint32_t    obj_idx;
+    uint32_t    sec_idx;
+    const char *prefix;
+    size_t      prefix_len;
     const char *suffix;
 } PeSecRef;
 
 static int cmp_pe_sec_ref(const void *a, const void *b) {
     const PeSecRef *pa = (const PeSecRef *)a;
     const PeSecRef *pb = (const PeSecRef *)b;
-    int c = strcmp(pa->suffix, pb->suffix);
+    size_t min_len = (pa->prefix_len < pb->prefix_len) ? pa->prefix_len : pb->prefix_len;
+    int c = (min_len > 0u) ? memcmp(pa->prefix, pb->prefix, min_len) : 0;
+    if (c != 0) return c;
+    if (pa->prefix_len != pb->prefix_len) return (pa->prefix_len < pb->prefix_len) ? -1 : 1;
+    c = strcmp(pa->suffix, pb->suffix);
     if (c != 0) return c;
     if (pa->obj_idx != pb->obj_idx) return (pa->obj_idx < pb->obj_idx) ? -1 : 1;
     return (pa->sec_idx < pb->sec_idx) ? -1 : (pa->sec_idx > pb->sec_idx) ? 1 : 0;
@@ -508,9 +512,11 @@ bool pir_ld_pe_link(PirLdCtx *ctx) {
                     refs = (PeSecRef *)realloc(refs, (size_t)rcap * sizeof(PeSecRef));
                     if (!refs) abort();
                 }
-                refs[rlen].obj_idx = oi;
-                refs[rlen].sec_idx = si;
-                refs[rlen].suffix  = dollar ? (dollar + 1) : "";
+                refs[rlen].obj_idx    = oi;
+                refs[rlen].sec_idx    = si;
+                refs[rlen].prefix     = s->name;
+                refs[rlen].prefix_len = dollar ? (size_t)(dollar - s->name) : strlen(s->name);
+                refs[rlen].suffix     = dollar ? (dollar + 1) : "";
                 rlen++;
             }
         }
@@ -551,8 +557,11 @@ bool pir_ld_pe_link(PirLdCtx *ctx) {
     bool has_tls      = has_tls_data;
     uint64_t tls_index_off = 0u;
     uint32_t tls_idx_gi = pir_ld_global_find(ctx, "_tls_index");
+    bool need_synth_tls_index = (tls_idx_gi == UINT32_MAX || ctx->globals[tls_idx_gi].state == LD_G_UNDEF);
     if (has_tls || (tls_idx_gi != UINT32_MAX && ctx->globals[tls_idx_gi].state == LD_G_UNDEF)) {
-        tls_index_off = pir_ld_osec_append(&ctx->out_secs[o_data], NULL, 4u, 4u, false);
+        if (need_synth_tls_index) {
+            tls_index_off = pir_ld_osec_append(&ctx->out_secs[o_data], NULL, 4u, 4u, false);
+        }
         has_tls = true;
     }
 
@@ -717,26 +726,7 @@ bool pir_ld_pe_link(PirLdCtx *ctx) {
     }
 
     /* 5. Finalize all input section & global addresses, and emit import call stubs */
-    for (uint32_t oi = 0u; oi < ctx->obj_len; ++oi) {
-        PirLdObj *o = &ctx->objs[oi];
-        for (uint32_t si = 0u; si < o->sec_len; ++si) {
-            PirLdInSec *s = &o->secs[si];
-            if (s->out_sec >= 0) {
-                s->vaddr = ctx->out_secs[s->out_sec].vaddr + s->out_off;
-            }
-        }
-    }
-    for (uint32_t i = 0u; i < ctx->global_len; ++i) {
-        PirLdGlobal *g = &ctx->globals[i];
-        if (g->state == LD_G_DEFINED && g->obj_idx < ctx->obj_len) {
-            const PirLdObj *o = &ctx->objs[g->obj_idx];
-            if (g->sec_idx < o->sec_len && o->secs[g->sec_idx].out_sec >= 0) {
-                g->value = o->secs[g->sec_idx].vaddr + o->syms[g->sym_idx].value;
-            }
-        } else if (g->state == LD_G_COMMON && g->out_sec >= 0) {
-            g->value = ctx->out_secs[g->out_sec].vaddr + g->out_off;
-        }
-    }
+    pir_ld_finalize_global_addrs(ctx, true);
     if (has_tls) {
         uint64_t tls_idx_va = ctx->out_secs[o_data].vaddr + tls_index_off;
         pir_ld_define_linker_sym(ctx, "_tls_index", tls_idx_va, true);
@@ -783,6 +773,10 @@ bool pir_ld_pe_link(PirLdCtx *ctx) {
         uint64_t tls_start  = has_tls_data ? ctx->out_secs[o_tls].vaddr : 0u;
         uint64_t tls_end    = has_tls_data ? (tls_start + ctx->out_secs[o_tls].len) : 0u;
         uint64_t tls_idx_va = ctx->out_secs[o_data].vaddr + tls_index_off;
+        uint32_t resolved_tls_gi = pir_ld_global_find(ctx, "_tls_index");
+        if (resolved_tls_gi != UINT32_MAX && ctx->globals[resolved_tls_gi].state != LD_G_UNDEF) {
+            tls_idx_va = ctx->globals[resolved_tls_gi].value;
+        }
         pir_buf_patch_u64(td + 0u,  tls_start,  false);
         pir_buf_patch_u64(td + 8u,  tls_end,    false);
         pir_buf_patch_u64(td + 16u, tls_idx_va, false);

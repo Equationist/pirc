@@ -20,29 +20,29 @@ void pir_opt_prune_dead_internal_funcs(PirModule *mod);
 
 /* Individual LIR optimization passes */
 void pir_opt_inline(PirModule *mod, const PirTargetSpec *target);
-void pir_opt_inline_ex(PirModule *mod, const PirTargetSpec *target, bool o3);
-void pir_opt_specialize_fn_ptrs(PirModule *mod, const PirTargetSpec *target, bool o3);
-void pir_opt_ipa_params(PirModule *mod, const PirTargetSpec *target);
+bool pir_opt_inline_ex(PirModule *mod, const PirTargetSpec *target, bool o3);
+bool pir_opt_specialize_fn_ptrs(PirModule *mod, const PirTargetSpec *target, bool o3);
+bool pir_opt_ipa_params(PirModule *mod, const PirTargetSpec *target);
 void pir_opt_simplify_cfg(PirModule *mod, PirFunction *fn, const PirTargetSpec *target, bool aggressive);
-bool pir_opt_loop_unroll(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
+bool pir_opt_simplify_cfg_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *target, bool aggressive);
 bool pir_opt_loop_unroll_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *target,
                             uint32_t max_trips, uint32_t max_insts, bool allow_multiblock);
 bool pir_opt_loop_unroll_partial(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 void pir_opt_edge_split(PirModule *mod, PirFunction *fn);
+bool pir_opt_edge_split_ex(PirModule *mod, PirFunction *fn);
 void pir_opt_mem2reg(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
-void pir_opt_mem2reg_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *target, bool o3);
+bool pir_opt_mem2reg_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *target, bool o3);
 void pir_opt_gvn(PirModule *mod, PirFunction *fn, const PirTargetSpec *target, bool aggressive);
-void pir_opt_gvn_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *target,
+bool pir_opt_gvn_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *target,
                     bool aggressive, bool o3);
-void pir_opt_licm(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
-void pir_opt_iv_sr_late(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
-void pir_opt_dse(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
+bool pir_opt_licm(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
+bool pir_opt_iv_sr_late(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
+bool pir_opt_dse(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 void pir_opt_dce(PirModule *mod, PirFunction *fn);
-bool pir_opt_loop_vec(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
+bool pir_opt_dce_ex(PirModule *mod, PirFunction *fn);
 bool pir_opt_loop_vec_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *target, bool o3);
 bool pir_opt_slp_vec(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
-void pir_opt_fma_contract(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
-void pir_opt_loop_rotate(PirModule *mod, PirFunction *fn);
+bool pir_opt_loop_rotate(PirModule *mod, PirFunction *fn);
 
 /* Centralized instruction effect flags (single source of truth for all opt passes) */
 enum {
@@ -115,7 +115,37 @@ bool       pir_ops_contain_val(const PirOperand *ops, uint32_t n, PirValueId v);
 bool       pir_inst_uses_val(const PirInst *ins, PirValueId v);
 uint32_t  *pir_fn_build_use_counts(const PirFunction *fn);
 void       pir_fn_sanitize_dbg_refs(PirFunction *fn);
-PirInstId *pir_build_alloca_roots(const PirFunction *fn, bool *has_any_out);
+
+static inline bool pir_inst_is_dbg(const PirInst *ins) {
+    return ins->op == PIR_OP_DBG_DECLARE || ins->op == PIR_OP_DBG_VALUE;
+}
+static inline uint32_t pir_clamp_vec_align(uint32_t align, uint32_t elem_bytes) {
+    return (align > 0u && align < elem_bytes) ? align : elem_bytes;
+}
+static inline PirType pir_ptr_idx_type(uint8_t ptr_bytes) {
+    if (ptr_bytes <= 2u) return pir_type_scalar(PIR_SCALAR_I16);
+    if (ptr_bytes == 4u) return pir_type_scalar(PIR_SCALAR_I32);
+    return pir_type_scalar(PIR_SCALAR_I64);
+}
+uint32_t   pir_block_non_dbg_count(const PirFunction *fn, const PirBlock *blk);
+uint32_t   pir_block_prev_non_dbg(const PirFunction *fn, const PirBlock *blk, uint32_t before);
+uint64_t   pir_global_byte_size(const PirGlobal *g, uint8_t ptr_bytes);
+
+PirValueId pir_emit_un(PirModule *mod, PirFunction *fn, PirBlockId bid,
+                       PirOpcode op, PirType inst_ty, PirType res_ty,
+                       PirOperand a, const char *name, uint32_t sline, uint32_t loc_idx);
+PirValueId pir_emit_bin(PirModule *mod, PirFunction *fn, PirBlockId bid,
+                        PirOpcode op, PirType inst_ty, PirType res_ty, uint32_t flags,
+                        PirOperand a, PirOperand b, const char *name,
+                        uint32_t sline, uint32_t loc_idx);
+PirValueId pir_emit_select(PirModule *mod, PirFunction *fn, PirBlockId bid,
+                           PirType ty, PirOperand cond, PirOperand tval, PirOperand fval,
+                           const char *name, uint32_t sline, uint32_t loc_idx);
+PirInst    pir_clone_inst_remapped(PirModule *mod, PirFunction *dst_fn,
+                                   PirBlockId dst_bid, const PirInst *orig,
+                                   PirValueId *val_map, uint32_t val_map_len,
+                                   const PirBlockId *blk_map, uint32_t blk_map_len,
+                                   const char *alloc_prefix);
 
 /* Optional per-instruction callback for pir_fn_find_nonescaping_allocas.
  * Return true if the callback handled the instruction (skip default escape). */

@@ -826,20 +826,7 @@ static bool encode_inst(XtEncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 MPReg reg = rhs_z ? ins->ops[1].u.preg : ins->ops[2].u.preg;
                 if (lhs_z && !rhs_z) {
                     /* Canonicalize (0 <cc> reg) to (reg <swapped_cc> 0). */
-                    switch (cc) {
-                        case MCOND_LT: cc = MCOND_GT; break;
-                        case MCOND_GT: cc = MCOND_LT; break;
-                        case MCOND_LE: cc = MCOND_GE; break;
-                        case MCOND_GE: cc = MCOND_LE; break;
-                        case MCOND_CC: cc = MCOND_HI; break;
-                        case MCOND_HI: cc = MCOND_CC; break;
-                        case MCOND_CS: cc = MCOND_LS; break;
-                        case MCOND_LS: cc = MCOND_CS; break;
-                        case MCOND_EQ: case MCOND_NE:
-                        case MCOND_MI: case MCOND_PL: case MCOND_VS: case MCOND_VC:
-                        case MCOND_P:  case MCOND_NP:
-                            break;
-                    }
+                    cc = pir_cond_swap(cc);
                 }
                 if (cc == MCOND_HI) cc = MCOND_NE;
                 else if (cc == MCOND_LS) cc = MCOND_EQ;

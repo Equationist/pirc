@@ -51,7 +51,7 @@ static bool build_plan(const PirModule *mod, const PirTargetSpec *target,
             /* AAPCS32 §6.5: variadic functions always use the Base Standard (never VFP HFA return). */
             PirTypeLayout rly = pir_type_layout(mod, target, params[0].abi_type);
             memset(&plan->ret_info, 0, sizeof(plan->ret_info));
-            if (rly.size == 0u || pir_abi_is_pad_only_agg(mod, params[0].abi_type)) {
+            if (rly.size == 0u || pir_agg_is_pad_only(mod, params[0].abi_type)) {
                 plan->ret_info.kind      = PIR_ABI_DIRECT;
                 plan->ret_info.reg_count = 0u;
             } else if (!pir_abi_is_forced_memory(mod, params[0].abi_type) && rly.size <= 4u) {
@@ -339,10 +339,7 @@ static void emit_zero_implicit_gaps(PirModule *mod, const PirTargetSpec *target,
 
 static bool target_uses_group_words(const PirTargetSpec *target) {
     if (!target) return false;
-    return target->arch == PIR_ARCH_AVR || target->arch == PIR_ARCH_MSP430 ||
-           target->arch == PIR_ARCH_PIC18 || target->arch == PIR_ARCH_PIC16 ||
-           target->arch == PIR_ARCH_I8051 || target->arch == PIR_ARCH_Z80 ||
-           target->arch == PIR_ARCH_STM8 || pir_arch_is_mos65(target->arch) ||
+    return target->arch == PIR_ARCH_AVR || pir_arch_is_mcu16(target->arch) ||
            target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_THUMB1 ||
            target->arch == PIR_ARCH_ARM32 ||
            target->arch == PIR_ARCH_SPARC64 || target->arch == PIR_ARCH_PPC64;
@@ -692,29 +689,20 @@ static bool rewrite_call_site(PirModule *mod, const PirTargetSpec *target,
                         }
                     }
                 }
-            } else if ((target->arch == PIR_ARCH_RV32 || target->arch == PIR_ARCH_RV32EC ||
-                        target->arch == PIR_ARCH_THUMB2 ||
+            } else if ((target->arch == PIR_ARCH_THUMB2 ||
                         target->arch == PIR_ARCH_THUMB1 || target->arch == PIR_ARCH_ARM32) &&
                        vinfo.kind == PIR_ABI_DIRECT && vinfo.reg_count > 0u) {
-                /* RV32 / RV32EC / AAPCS32 variadic byval: always passed in GP registers/stack (never FP regs). */
+                /* AAPCS32 variadic byval: always passed in GP registers/stack (never FP regs). */
                 va_st = saved_va_st;
-                bool is_arm32 = !pir_arch_is_rv32(target->arch);
-                uint32_t max_gp = is_arm32 ? 4u : (target->arch == PIR_ARCH_RV32EC ? 6u : 8u);
-                uint32_t al_th  = (target->arch == PIR_ARCH_RV32EC) ? 0u : 8u;
                 classify_va_byval_gp_only(mod, target, vpd.abi_type, &va_st, &vinfo,
-                                          4u, is_arm32 ? 16u : 8u, max_gp,
-                                          al_th, is_arm32);
-            } else if ((target->arch == PIR_ARCH_RV64 || target->arch == PIR_ARCH_LOONGARCH64 ||
-                        target->arch == PIR_ARCH_SPARC64 ||
+                                          4u, 16u, 4u, 8u, true);
+            } else if ((target->arch == PIR_ARCH_SPARC64 ||
                         target->arch == PIR_ARCH_MIPS64 || target->arch == PIR_ARCH_PPC64 ||
                         (target->arch == PIR_ARCH_ARM64 && pir_os_is_win_abi(target->os))) &&
                        vinfo.kind == PIR_ABI_DIRECT && vinfo.reg_count > 0u) {
-                /* 64-bit LP64 / Win64 ARM64 variadic byval: always passed in GP registers/stack (never FP regs). */
+                /* 64-bit SPARC64 / MIPS64 / PPC64 / Win64 ARM64 variadic byval: GP regs/stack only. */
                 va_st = saved_va_st;
-                uint32_t al_th = (target->arch == PIR_ARCH_PPC64 ||
-                                  target->arch == PIR_ARCH_MIPS64 ||
-                                  (target->arch == PIR_ARCH_ARM64 && pir_os_is_win_abi(target->os)))
-                                 ? 0u : 16u;
+                uint32_t al_th = (target->arch == PIR_ARCH_SPARC64) ? 16u : 0u;
                 uint32_t max_gp = (target->arch == PIR_ARCH_SPARC64) ? 6u : 8u;
                 classify_va_byval_gp_only(mod, target, vpd.abi_type, &va_st, &vinfo,
                                           8u, 16u, max_gp, al_th, false);

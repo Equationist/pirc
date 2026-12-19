@@ -135,8 +135,8 @@ static bool pir_call_is_pure_libm_math(const PirModule *mod, const PirFunction *
     if (!name || name[0] == '\0') return false;
 
     /* no_errno == true: functions guaranteed never to set errno on any C99/POSIX platform.
-     * no_errno == false: domain/range-erroring math functions; pure-hoistable only under
-     * [fast] or on macOS/Darwin (where libm never sets errno, matching Apple Clang default). */
+     * no_errno == false: domain/range-erroring math functions; pure-hoistable only on
+     * macOS/Darwin (where libm never sets errno, matching Apple Clang default). */
     static const struct { const char *name; uint8_t nargs; bool no_errno; } libm_tbl[] = {
         { "fabs",      1u, true  }, { "copysign",  2u, true  },
         { "floor",     1u, true  }, { "ceil",      1u, true  },
@@ -177,7 +177,7 @@ static bool pir_call_is_pure_libm_math(const PirModule *mod, const PirFunction *
     if (want_scalar == PIR_SCALAR_VOID || ins->ty.u.scalar != want_scalar) {
         return false;
     }
-    if (!no_errno && (ins->flags & PIR_FLAG_FAST) == 0u) {
+    if (!no_errno) {
         const char *tr = mod->target_triple;
         bool is_darwin = (tr != NULL &&
                           (strstr(tr, "darwin") != NULL || strstr(tr, "macos") != NULL));
@@ -897,7 +897,7 @@ uint32_t *pir_fn_build_use_counts(const PirFunction *fn) {
         const PirBlock *blk = &fn->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
-            if (ins->op == PIR_OP_DBG_DECLARE || ins->op == PIR_OP_DBG_VALUE) continue;
+            if (pir_inst_is_dbg(ins)) continue;
             bump_use_ops(uc, nvals, ins->operands, ins->operand_count);
             uint32_t nt = pir_inst_target_count(ins);
             for (uint32_t ti = 0u; ti < nt; ++ti) {
@@ -1057,7 +1057,7 @@ static PirInstId *build_alloca_roots_ex(const PirFunction *fn, bool *has_any_out
     return root;
 }
 
-PirInstId *pir_build_alloca_roots(const PirFunction *fn, bool *has_any_out) {
+static PirInstId *pir_build_alloca_roots(const PirFunction *fn, bool *has_any_out) {
     return build_alloca_roots_ex(fn, has_any_out, NULL);
 }
 
@@ -1204,34 +1204,238 @@ PirInstId pir_block_insert_inst_at(PirFunction *fn, PirBlockId bid,
     return new_iid;
 }
 
-static bool verify_after_pass(const PirModule *mod, const PirTargetSpec *target, PirDiag *diag) {
+uint32_t pir_block_non_dbg_count(const PirFunction *fn, const PirBlock *blk) {
+    uint32_t n = 0u;
+    for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+        if (!pir_inst_is_dbg(&fn->insts.data[blk->insts.data[j]])) n++;
+    }
+    return n;
+}
+
+uint32_t pir_block_prev_non_dbg(const PirFunction *fn, const PirBlock *blk, uint32_t before) {
+    if (before > blk->insts.len) before = blk->insts.len;
+    while (before > 0u) {
+        before--;
+        if (!pir_inst_is_dbg(&fn->insts.data[blk->insts.data[before]])) return before;
+    }
+    return UINT32_MAX;
+}
+
+uint64_t pir_global_byte_size(const PirGlobal *g, uint8_t ptr_bytes) {
+    if (!g) return 0u;
+    if (g->flat_size > 0u) return g->flat_size;
+    if (g->has_type) {
+        uint32_t bits = pir_type_bits(g->type, ptr_bytes);
+        if (bits > 0u) return (uint64_t)(bits / 8u);
+    }
+    uint64_t total = 0u;
+    for (uint32_t i = 0u; i < g->item_count; ++i) {
+        const PirGlobalItem *it = &g->items[i];
+        uint64_t sz = 0u;
+        switch (it->kind) {
+            case PIR_GITEM_BYTES:
+            case PIR_GITEM_ZERO:
+                sz = it->len;
+                break;
+            case PIR_GITEM_INT:
+            case PIR_GITEM_FLOAT:
+                sz = (uint64_t)(pir_scalar_bits(it->item_scalar, ptr_bytes) / 8u);
+                break;
+            case PIR_GITEM_RELOC:
+                sz = (uint64_t)ptr_bytes;
+                break;
+            case PIR_GITEM_REL32:
+                sz = 4u;
+                break;
+        }
+        if (sz > UINT64_MAX - total) return 0u;
+        total += sz;
+    }
+    return total;
+}
+
+PirValueId pir_emit_un(PirModule *mod, PirFunction *fn, PirBlockId bid,
+                       PirOpcode op, PirType inst_ty, PirType res_ty,
+                       PirOperand a, const char *name, uint32_t sline, uint32_t loc_idx) {
+    PirValueId v = pir_fn_new_val(mod, fn, name, res_ty, bid, PIR_INVALID_ID, 0u);
+    PirInst ins = pir_make_inst(op, inst_ty, sline, loc_idx);
+    ins.operands      = pir_alloc_ops(mod, 1u);
+    ins.operands[0]   = a;
+    ins.operand_count = 1u;
+    ins.results[0]    = v;
+    pir_fn_append_inst(fn, &fn->blocks.data[bid].insts, ins);
+    return v;
+}
+
+PirValueId pir_emit_bin(PirModule *mod, PirFunction *fn, PirBlockId bid,
+                        PirOpcode op, PirType inst_ty, PirType res_ty, uint32_t flags,
+                        PirOperand a, PirOperand b, const char *name,
+                        uint32_t sline, uint32_t loc_idx) {
+    PirValueId v = pir_fn_new_val(mod, fn, name, res_ty, bid, PIR_INVALID_ID, 0u);
+    PirInst ins = pir_make_inst(op, inst_ty, sline, loc_idx);
+    ins.flags         = flags;
+    ins.operands      = pir_alloc_ops(mod, 2u);
+    ins.operands[0]   = a;
+    ins.operands[1]   = b;
+    ins.operand_count = 2u;
+    ins.results[0]    = v;
+    pir_fn_append_inst(fn, &fn->blocks.data[bid].insts, ins);
+    return v;
+}
+
+PirValueId pir_emit_select(PirModule *mod, PirFunction *fn, PirBlockId bid,
+                           PirType ty, PirOperand cond, PirOperand tval, PirOperand fval,
+                           const char *name, uint32_t sline, uint32_t loc_idx) {
+    PirValueId v = pir_fn_new_val(mod, fn, name, ty, bid, PIR_INVALID_ID, 0u);
+    PirInst ins = pir_make_inst(PIR_OP_SELECT, ty, sline, loc_idx);
+    ins.operands      = pir_alloc_ops(mod, 3u);
+    ins.operands[0]   = cond;
+    ins.operands[1]   = tval;
+    ins.operands[2]   = fval;
+    ins.operand_count = 3u;
+    ins.results[0]    = v;
+    pir_fn_append_inst(fn, &fn->blocks.data[bid].insts, ins);
+    return v;
+}
+
+static PirOperand remap_op_opt(PirOperand op, const PirValueId *val_map, uint32_t val_map_len) {
+    if (val_map && op.kind == PIR_OPER_VAL && op.u.val < val_map_len &&
+        val_map[op.u.val] != PIR_INVALID_ID) {
+        op.u.val = val_map[op.u.val];
+    }
+    return op;
+}
+
+PirInst pir_clone_inst_remapped(PirModule *mod, PirFunction *dst_fn,
+                                PirBlockId dst_bid, const PirInst *orig,
+                                PirValueId *val_map, uint32_t val_map_len,
+                                const PirBlockId *blk_map, uint32_t blk_map_len,
+                                const char *alloc_prefix) {
+    PirInst ni = *orig;
+    if (orig->operand_count > 0u && orig->operands) {
+        ni.operands = pir_alloc_ops(mod, orig->operand_count);
+        for (uint32_t oi = 0u; oi < orig->operand_count; ++oi) {
+            ni.operands[oi] = remap_op_opt(orig->operands[oi], val_map, val_map_len);
+        }
+    } else {
+        ni.operands = NULL;
+    }
+
+    if (orig->shuffle_len > 0u && orig->shuffle_mask) {
+        ni.shuffle_mask = (uint8_t *)pir_arena_alloc(&mod->arena, orig->shuffle_len);
+        memcpy(ni.shuffle_mask, orig->shuffle_mask, orig->shuffle_len);
+    }
+
+    uint32_t rc = pir_inst_result_count(orig);
+    if (alloc_prefix || val_map) {
+        pir_inst_alloc_results(mod, &ni, rc);
+        for (uint32_t r = 0u; r < rc; ++r) {
+            PirValueId old_rv = pir_inst_result(orig, r);
+            if (old_rv != PIR_INVALID_ID && old_rv < val_map_len) {
+                PirValueId nrv;
+                if (alloc_prefix) {
+                    PirType rty = dst_fn->values.data[old_rv].type;
+                    nrv = pir_fn_new_val(mod, dst_fn, alloc_prefix, rty, dst_bid, PIR_INVALID_ID, r);
+                    val_map[old_rv] = nrv;
+                } else {
+                    nrv = val_map[old_rv];
+                }
+                pir_inst_set_result(&ni, r, nrv);
+            }
+        }
+    } else if (orig->result_count > 2u && orig->extra_results) {
+        uint32_t ex = orig->result_count - 2u;
+        ni.extra_results = (PirValueId *)pir_arena_alloc(&mod->arena, (size_t)ex * sizeof(PirValueId));
+        memcpy(ni.extra_results, orig->extra_results, (size_t)ex * sizeof(PirValueId));
+    }
+
+    memset(ni.targets, 0, sizeof(ni.targets));
+    ni.targets[0].target = PIR_INVALID_ID;
+    ni.targets[1].target = PIR_INVALID_ID;
+    ni.switch_cases      = NULL;
+    ni.switch_case_count = 0u;
+
+    uint32_t nt = pir_inst_target_count(orig);
+    if (nt > 0u) {
+        if (orig->op == PIR_OP_SWITCH && orig->switch_case_count > 0u && orig->switch_cases) {
+            ni.switch_case_count = orig->switch_case_count;
+            ni.switch_cases = (PirSwitchCase *)pir_arena_alloc(
+                &mod->arena, (size_t)orig->switch_case_count * sizeof(PirSwitchCase));
+            memcpy(ni.switch_cases, orig->switch_cases,
+                   (size_t)orig->switch_case_count * sizeof(PirSwitchCase));
+        }
+        for (uint32_t ti = 0u; ti < nt; ++ti) {
+            const PirBranchTarget *obt = pir_inst_target_const(orig, ti);
+            PirBranchTarget *nbt = pir_inst_target(&ni, ti);
+            nbt->target = (blk_map && obt->target < blk_map_len &&
+                           blk_map[obt->target] != PIR_INVALID_ID)
+                          ? blk_map[obt->target] : obt->target;
+            nbt->arg_count = obt->arg_count;
+            if (obt->arg_count > 0u && obt->args) {
+                nbt->args = pir_alloc_ops(mod, obt->arg_count);
+                for (uint32_t ai = 0u; ai < obt->arg_count; ++ai) {
+                    nbt->args[ai] = remap_op_opt(obt->args[ai], val_map, val_map_len);
+                }
+            } else {
+                nbt->args = NULL;
+            }
+        }
+    }
+
+    return ni;
+}
+
+static bool verify_after_pass(const PirModule *mod, const PirTargetSpec *target,
+                              PirDiag *diag, bool changed) {
 #ifdef PIR_VERIFY_ALL
+    if (!changed) return true;
     return pir_verify_module(mod, PIR_VERIFY_LIR, target, diag);
 #else
-    (void)mod; (void)target; (void)diag;
+    (void)mod; (void)target; (void)diag; (void)changed;
     return true;
 #endif
 }
 
-typedef void (*FnPassSimple)(PirModule *, PirFunction *);
-typedef void (*FnPassTarget)(PirModule *, PirFunction *, const PirTargetSpec *);
+typedef bool (*FnPassSimple)(PirModule *, PirFunction *);
+typedef bool (*FnPassTarget)(PirModule *, PirFunction *, const PirTargetSpec *);
 
-static bool run_simple(PirModule *mod, const PirTargetSpec *target, PirDiag *diag, FnPassSimple p) {
-    for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
-        if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm == NULL) {
-            p(mod, &mod->funcs.data[fi]);
+typedef struct {
+    PirModule           *mod;
+    const PirTargetSpec *target;
+    PirDiag             *diag;
+    uint64_t             ir_epoch;
+    uint64_t             cfg_clean_epoch;
+    bool                 cfg_clean_aggr;
+    uint64_t             dce_clean_epoch;
+    uint64_t             m2r_clean_epoch;
+    bool                 m2r_clean_o3;
+    uint64_t             gvn_clean_epoch;
+    bool                 gvn_clean_aggr;
+    bool                 gvn_clean_o3;
+} OptPipe;
+
+static bool run_simple(OptPipe *p, FnPassSimple pass, bool *changed_out) {
+    bool ch = false;
+    for (uint32_t fi = 0u; fi < p->mod->funcs.len; ++fi) {
+        if (p->mod->funcs.data[fi].is_defined && p->mod->funcs.data[fi].naked_asm == NULL) {
+            if (pass(p->mod, &p->mod->funcs.data[fi])) ch = true;
         }
     }
-    return verify_after_pass(mod, target, diag);
+    if (ch) p->ir_epoch++;
+    if (changed_out) *changed_out = ch;
+    return verify_after_pass(p->mod, p->target, p->diag, ch);
 }
 
-static bool run_target(PirModule *mod, const PirTargetSpec *target, PirDiag *diag, FnPassTarget p) {
-    for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
-        if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm == NULL) {
-            p(mod, &mod->funcs.data[fi], target);
+static bool run_target(OptPipe *p, FnPassTarget pass, bool *changed_out) {
+    bool ch = false;
+    for (uint32_t fi = 0u; fi < p->mod->funcs.len; ++fi) {
+        if (p->mod->funcs.data[fi].is_defined && p->mod->funcs.data[fi].naked_asm == NULL) {
+            if (pass(p->mod, &p->mod->funcs.data[fi], p->target)) ch = true;
         }
     }
-    return verify_after_pass(mod, target, diag);
+    if (ch) p->ir_epoch++;
+    if (changed_out) *changed_out = ch;
+    return verify_after_pass(p->mod, p->target, p->diag, ch);
 }
 
 static void mark_func_alive_by_name(const PirModule *mod, const char *name,
@@ -1369,13 +1573,13 @@ void pir_opt_prune_dead_internal_funcs(PirModule *mod) {
  * (only reached by non-volatile loads and null/equality comparisons through addr/copy/
  * ptr_add/select chains) to PIR_GSEG_RODATA so GVN can fold constant loads and alias
  * analysis can treat them as immutable. */
-static void pir_opt_promote_readonly_internal_globals(PirModule *mod) {
+static bool pir_opt_promote_readonly_internal_globals(PirModule *mod) {
     uint32_t ng = mod->globals.len;
-    if (ng == 0u || mod->module_asms.len > 0u) return;
+    if (ng == 0u || mod->module_asms.len > 0u) return false;
 
     for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
         if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm != NULL) {
-            return;
+            return false;
         }
     }
 
@@ -1403,7 +1607,7 @@ static void pir_opt_promote_readonly_internal_globals(PirModule *mod) {
     }
     if (ncand == 0u) {
         free(cand);
-        return;
+        return false;
     }
 
     /* Any global targeted by an alias or referenced in a global initializer escapes. */
@@ -1431,7 +1635,7 @@ static void pir_opt_promote_readonly_internal_globals(PirModule *mod) {
     }
     if (ncand == 0u) {
         free(cand);
-        return;
+        return false;
     }
 
     /* Scan every defined function: track values derived from each candidate global's address. */
@@ -1450,7 +1654,7 @@ static void pir_opt_promote_readonly_internal_globals(PirModule *mod) {
             const PirBlock *blk = &fn->blocks.data[bi];
             for (uint32_t j = 0u; j < blk->insts.len; ++j) {
                 const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
-                if (ins->op == PIR_OP_DBG_DECLARE || ins->op == PIR_OP_DBG_VALUE) continue;
+                if (pir_inst_is_dbg(ins)) continue;
                 for (uint32_t k = 0u; k < ins->operand_count; ++k) {
                     if (ins->operands[k].kind != PIR_OPER_SYM || ins->operands[k].u.sym.is_func) continue;
                     uint32_t gi = pir_mod_find_global(mod, &ins->operands[k]);
@@ -1549,7 +1753,7 @@ static void pir_opt_promote_readonly_internal_globals(PirModule *mod) {
             const PirBlock *blk = &fn->blocks.data[bi];
             for (uint32_t j = 0u; j < blk->insts.len; ++j) {
                 const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
-                if (ins->op == PIR_OP_DBG_DECLARE || ins->op == PIR_OP_DBG_VALUE) continue;
+                if (pir_inst_is_dbg(ins)) continue;
                 for (uint32_t k = 0u; k < ins->operand_count; ++k) {
                     if (ins->operands[k].kind != PIR_OPER_VAL || ins->operands[k].u.val >= nvals) continue;
                     uint64_t m = val_mask[ins->operands[k].u.val];
@@ -1585,16 +1789,20 @@ static void pir_opt_promote_readonly_internal_globals(PirModule *mod) {
         free(val_mask);
     }
 
+    bool promoted = false;
     for (uint32_t gi = 0u; gi < ng; ++gi) {
         if (cand[gi]) {
             mod->globals.data[gi].seg = PIR_GSEG_RODATA;
+            promoted = true;
         }
     }
     free(cand);
+    return promoted;
 }
 
-static void pir_opt_divrem_to_mulsub(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) {
-    if (!target) return;
+static bool pir_opt_divrem_to_mulsub(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) {
+    if (!target) return false;
+    bool changed = false;
     uint32_t max_b = target->caps.max_int_bits > 0u ? (uint32_t)target->caps.max_int_bits : 64u;
     for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
         PirInstIdVec out = {0};
@@ -1653,6 +1861,7 @@ static void pir_opt_divrem_to_mulsub(PirModule *mod, PirFunction *fn, const PirT
                     sub.operands[1]   = pir_op_val(mul.results[0], copy.ty);
                     sub.results[0]    = copy.results[0];
                     pir_fn_append_inst(fn, &out, sub);
+                    changed = true;
                     continue;
                 }
             }
@@ -1661,6 +1870,7 @@ static void pir_opt_divrem_to_mulsub(PirModule *mod, PirFunction *fn, const PirT
         PIR_VEC_FREE(&fn->blocks.data[b].insts);
         fn->blocks.data[b].insts = out;
     }
+    return changed;
 }
 
 static bool block_term_targets(const PirFunction *fn, PirBlockId from_b, PirBlockId to_b) {
@@ -1749,9 +1959,10 @@ static void fma_mark_serial_scalar_accum_chains(const PirFunction *fn, PirBlockI
  * `fma [fast]` when the target provides native hardware FMA (scalar via `has_hw_fma`,
  * vector via `has_hw_vec_fma`). Only transforms `[fast]` FP ops so strict IEEE 754
  * semantics are preserved. */
-void pir_opt_fma_contract(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) {
-    if (!target || (!target->caps.has_hw_fma && !target->caps.has_hw_vec_fma)) return;
-    if (fn->values.len == 0u) return;
+static bool pir_opt_fma_contract(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) {
+    if (!target || (!target->caps.has_hw_fma && !target->caps.has_hw_vec_fma)) return false;
+    if (fn->values.len == 0u) return false;
+    bool changed = false;
 
     uint32_t orig_nvals  = fn->values.len;
     uint32_t orig_ninsts = fn->insts.len;
@@ -1824,42 +2035,78 @@ void pir_opt_fma_contract(PirModule *mod, PirFunction *fn, const PirTargetSpec *
                 ins->operands      = nops;
                 ins->operand_count = 3u;
                 uses[mop.u.val]    = 0u;
+                changed = true;
                 break;
             }
         }
     }
     free(skip_fma);
     free(uses);
+    return changed;
 }
 
-static bool run_simplify_cfg(PirModule *mod, const PirTargetSpec *target, PirDiag *diag,
-                             bool aggressive) {
-    for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
-        if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm == NULL) {
-            pir_opt_simplify_cfg(mod, &mod->funcs.data[fi], target, aggressive);
-        }
-    }
-    return verify_after_pass(mod, target, diag);
+static bool run_dce(OptPipe *p) {
+    if (p->dce_clean_epoch == p->ir_epoch) return true;
+    bool ch = false;
+    if (!run_simple(p, pir_opt_dce_ex, &ch)) return false;
+    if (!ch) p->dce_clean_epoch = p->ir_epoch;
+    return true;
 }
 
-static bool run_mem2reg(PirModule *mod, const PirTargetSpec *target, PirDiag *diag,
-                        bool o3) {
-    for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
-        if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm == NULL) {
-            pir_opt_mem2reg_ex(mod, &mod->funcs.data[fi], target, o3);
+static bool run_simplify_cfg(OptPipe *p, bool aggressive) {
+    if (p->cfg_clean_epoch == p->ir_epoch && p->cfg_clean_aggr == aggressive) return true;
+    bool ch = false;
+    for (uint32_t fi = 0u; fi < p->mod->funcs.len; ++fi) {
+        if (p->mod->funcs.data[fi].is_defined && p->mod->funcs.data[fi].naked_asm == NULL) {
+            if (pir_opt_simplify_cfg_ex(p->mod, &p->mod->funcs.data[fi], p->target, aggressive)) {
+                ch = true;
+            }
         }
     }
-    return verify_after_pass(mod, target, diag);
+    if (ch) p->ir_epoch++;
+    p->cfg_clean_epoch = p->ir_epoch;
+    p->cfg_clean_aggr  = aggressive;
+    return verify_after_pass(p->mod, p->target, p->diag, ch);
 }
 
-static bool run_gvn(PirModule *mod, const PirTargetSpec *target, PirDiag *diag,
-                    bool aggressive, bool o3) {
-    for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
-        if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm == NULL) {
-            pir_opt_gvn_ex(mod, &mod->funcs.data[fi], target, aggressive, o3);
+static bool run_mem2reg(OptPipe *p, bool o3) {
+    if (p->m2r_clean_epoch == p->ir_epoch && p->m2r_clean_o3 == o3) return true;
+    bool ch = false;
+    for (uint32_t fi = 0u; fi < p->mod->funcs.len; ++fi) {
+        if (p->mod->funcs.data[fi].is_defined && p->mod->funcs.data[fi].naked_asm == NULL) {
+            if (pir_opt_mem2reg_ex(p->mod, &p->mod->funcs.data[fi], p->target, o3)) {
+                ch = true;
+            }
         }
     }
-    return verify_after_pass(mod, target, diag);
+    if (ch) p->ir_epoch++;
+    if (!ch) {
+        p->m2r_clean_epoch = p->ir_epoch;
+        p->m2r_clean_o3    = o3;
+    }
+    return verify_after_pass(p->mod, p->target, p->diag, ch);
+}
+
+static bool run_gvn(OptPipe *p, bool aggressive, bool o3) {
+    if (p->gvn_clean_epoch == p->ir_epoch &&
+        p->gvn_clean_aggr == aggressive && p->gvn_clean_o3 == o3) {
+        return true;
+    }
+    bool ch = false;
+    for (uint32_t fi = 0u; fi < p->mod->funcs.len; ++fi) {
+        if (p->mod->funcs.data[fi].is_defined && p->mod->funcs.data[fi].naked_asm == NULL) {
+            if (pir_opt_gvn_ex(p->mod, &p->mod->funcs.data[fi], p->target, aggressive, o3)) {
+                ch = true;
+            }
+        }
+    }
+    if (ch) p->ir_epoch++;
+    if (!ch) {
+        p->gvn_clean_epoch = p->ir_epoch;
+        p->gvn_clean_aggr  = aggressive;
+        p->gvn_clean_o3    = o3;
+    }
+    return verify_after_pass(p->mod, p->target, p->diag, ch);
 }
 
 bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, PirDiag *diag) {
@@ -1867,32 +2114,45 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
         return true;
     }
 
+    OptPipe pipe;
+    memset(&pipe, 0, sizeof(pipe));
+    pipe.mod      = mod;
+    pipe.target   = target;
+    pipe.diag     = diag;
+    pipe.ir_epoch = 1u;
+
     bool aggressive = (opt_level >= 2);
     bool o3         = (opt_level >= 3);
-    if (!run_simplify_cfg(mod, target, diag, aggressive)) return false;
-    if (!run_mem2reg(mod, target, diag, o3))              return false;
-    if (aggressive && !run_target(mod, target, diag, pir_opt_divrem_to_mulsub)) return false;
-    if (!run_gvn(mod, target, diag, aggressive, o3))      return false;
+    if (!run_simplify_cfg(&pipe, aggressive)) return false;
+    if (!run_mem2reg(&pipe, o3))              return false;
+    if (aggressive && !run_target(&pipe, pir_opt_divrem_to_mulsub, NULL)) return false;
+    if (!run_gvn(&pipe, aggressive, o3))      return false;
 
     if (opt_level >= 2) {
-        if (!run_simple(mod, target, diag, pir_opt_dce))       return false;
-        if (!run_simplify_cfg(mod, target, diag, true))        return false;
-        pir_opt_specialize_fn_ptrs(mod, target, o3);
-        if (!verify_after_pass(mod, target, diag))             return false;
-        pir_opt_inline_ex(mod, target, o3);
-        if (!verify_after_pass(mod, target, diag))             return false;
-        pir_opt_ipa_params(mod, target);
-        if (!verify_after_pass(mod, target, diag))             return false;
-        if (!run_simplify_cfg(mod, target, diag, true))        return false;
-        if (!run_mem2reg(mod, target, diag, o3))               return false;
-        pir_opt_promote_readonly_internal_globals(mod);
-        if (!run_gvn(mod, target, diag, true, o3))             return false;
-        if (!run_target(mod, target, diag, pir_opt_licm))      return false;
-        if (!run_target(mod, target, diag, pir_opt_dse))       return false;
+        if (!run_dce(&pipe))                  return false;
+        if (!run_simplify_cfg(&pipe, true))   return false;
+        if (pir_opt_specialize_fn_ptrs(mod, target, o3)) {
+            pipe.ir_epoch++;
+            if (!verify_after_pass(mod, target, diag, true)) return false;
+        }
+        if (pir_opt_inline_ex(mod, target, o3)) {
+            pipe.ir_epoch++;
+            if (!verify_after_pass(mod, target, diag, true)) return false;
+        }
+        if (pir_opt_ipa_params(mod, target)) {
+            pipe.ir_epoch++;
+            if (!verify_after_pass(mod, target, diag, true)) return false;
+        }
+        if (!run_simplify_cfg(&pipe, true))   return false;
+        if (!run_mem2reg(&pipe, o3))          return false;
+        if (pir_opt_promote_readonly_internal_globals(mod)) pipe.ir_epoch++;
+        if (!run_gvn(&pipe, true, o3))        return false;
+        if (!run_target(&pipe, pir_opt_licm, NULL)) return false;
+        if (!run_target(&pipe, pir_opt_dse, NULL))  return false;
     }
 
-    if (!run_simple(mod, target, diag, pir_opt_dce))       return false;
-    if (!run_simplify_cfg(mod, target, diag, aggressive))  return false;
+    if (!run_dce(&pipe))                      return false;
+    if (!run_simplify_cfg(&pipe, aggressive)) return false;
     if (opt_level >= 2) {
         bool any_vec = false;
         for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
@@ -1901,14 +2161,15 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
             }
         }
         if (any_vec) {
-            if (!verify_after_pass(mod, target, diag))         return false;
-            if (!run_gvn(mod, target, diag, true, o3))         return false;
-            if (!run_simple(mod, target, diag, pir_opt_dce))   return false;
+            pipe.ir_epoch++;
+            if (!verify_after_pass(mod, target, diag, true)) return false;
+            if (!run_gvn(&pipe, true, o3))        return false;
+            if (!run_dce(&pipe))                  return false;
         }
-        if (!run_simple(mod, target, diag, pir_opt_loop_rotate))      return false;
-        if (!run_simplify_cfg(mod, target, diag, true))               return false;
-        if (!run_gvn(mod, target, diag, true, o3))                    return false;
-        if (!run_simplify_cfg(mod, target, diag, true))               return false;
+        if (!run_simple(&pipe, pir_opt_loop_rotate, NULL)) return false;
+        if (!run_simplify_cfg(&pipe, true))   return false;
+        if (!run_gvn(&pipe, true, o3))        return false;
+        if (!run_simplify_cfg(&pipe, true))   return false;
         /* Small constant-trip full loop unrolling: 2 rounds at -O3 (<=24 trips, <=260 insts),
          * conservative 1 round at -O2 (<=8 trips, <=96 insts). */
         int max_urounds     = o3 ? 2 : 1;
@@ -1925,19 +2186,20 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
                 }
             }
             if (!any_unroll) break;
-            if (!verify_after_pass(mod, target, diag))             return false;
-            if (!run_simplify_cfg(mod, target, diag, true))        return false;
+            pipe.ir_epoch++;
+            if (!verify_after_pass(mod, target, diag, true)) return false;
+            if (!run_simplify_cfg(&pipe, true))   return false;
             if (o3) {
                 /* Fold newly exposed constant indices/offsets before SROA + mem2reg. */
-                if (!run_gvn(mod, target, diag, true, true))       return false;
+                if (!run_gvn(&pipe, true, true))  return false;
             }
-            if (!run_mem2reg(mod, target, diag, o3))               return false;
-            if (!run_gvn(mod, target, diag, true, o3))             return false;
-            if (!run_target(mod, target, diag, pir_opt_dse))       return false;
-            if (!run_simple(mod, target, diag, pir_opt_dce))       return false;
+            if (!run_mem2reg(&pipe, o3))          return false;
+            if (!run_gvn(&pipe, true, o3))        return false;
+            if (!run_target(&pipe, pir_opt_dse, NULL)) return false;
+            if (!run_dce(&pipe))                  return false;
             if (o3 && uround == 0) {
                 if (target && target->ptr_bytes == 8u && target->caps.max_simd_bits >= 128u) {
-                    if (!run_target(mod, target, diag, pir_opt_licm))      return false;
+                    if (!run_target(&pipe, pir_opt_licm, NULL)) return false;
                     bool any_pvec = false;
                     for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
                         if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm == NULL) {
@@ -1947,15 +2209,16 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
                         }
                     }
                     if (any_pvec) {
-                        if (!verify_after_pass(mod, target, diag))         return false;
-                        if (!run_gvn(mod, target, diag, true, true))       return false;
-                        if (!run_simple(mod, target, diag, pir_opt_dce))   return false;
+                        pipe.ir_epoch++;
+                        if (!verify_after_pass(mod, target, diag, true)) return false;
+                        if (!run_gvn(&pipe, true, true)) return false;
+                        if (!run_dce(&pipe))             return false;
                     }
                 }
-                if (!run_simple(mod, target, diag, pir_opt_loop_rotate)) return false;
-                if (!run_simplify_cfg(mod, target, diag, true))          return false;
-                if (!run_gvn(mod, target, diag, true, true))             return false;
-                if (!run_simplify_cfg(mod, target, diag, true))          return false;
+                if (!run_simple(&pipe, pir_opt_loop_rotate, NULL)) return false;
+                if (!run_simplify_cfg(&pipe, true)) return false;
+                if (!run_gvn(&pipe, true, true))    return false;
+                if (!run_simplify_cfg(&pipe, true)) return false;
             }
         }
         if (o3) {
@@ -1968,16 +2231,17 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
                 }
             }
             if (any_partial) {
-                if (!verify_after_pass(mod, target, diag))         return false;
-                if (!run_gvn(mod, target, diag, true, true))       return false;
-                if (!run_simplify_cfg(mod, target, diag, true))    return false;
-                if (!run_gvn(mod, target, diag, true, true))       return false;
-                if (!run_simple(mod, target, diag, pir_opt_dce))   return false;
+                pipe.ir_epoch++;
+                if (!verify_after_pass(mod, target, diag, true)) return false;
+                if (!run_gvn(&pipe, true, true))    return false;
+                if (!run_simplify_cfg(&pipe, true)) return false;
+                if (!run_gvn(&pipe, true, true))    return false;
+                if (!run_dce(&pipe))                return false;
             }
         }
-        if (!run_target(mod, target, diag, pir_opt_licm))             return false;
+        if (!run_target(&pipe, pir_opt_licm, NULL)) return false;
         if (o3) {
-            if (!run_gvn(mod, target, diag, true, true))               return false;
+            if (!run_gvn(&pipe, true, true))        return false;
         }
         if (target && target->ptr_bytes == 8u && target->caps.max_simd_bits >= 128u) {
             bool any_slp = false;
@@ -1990,16 +2254,17 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
                 }
             }
             if (any_slp) {
-                if (!verify_after_pass(mod, target, diag))            return false;
-                if (!run_gvn(mod, target, diag, true, o3))            return false;
-                if (!run_simple(mod, target, diag, pir_opt_dce))      return false;
+                pipe.ir_epoch++;
+                if (!verify_after_pass(mod, target, diag, true)) return false;
+                if (!run_gvn(&pipe, true, o3))      return false;
+                if (!run_dce(&pipe))                return false;
             }
         }
-        if (!run_target(mod, target, diag, pir_opt_iv_sr_late))       return false;
-        if (!run_target(mod, target, diag, pir_opt_divrem_to_mulsub)) return false;
-        if (!run_target(mod, target, diag, pir_opt_fma_contract))     return false;
-        if (!run_simple(mod, target, diag, pir_opt_dce))              return false;
-        if (!run_simple(mod, target, diag, pir_opt_edge_split))       return false;
+        if (!run_target(&pipe, pir_opt_iv_sr_late, NULL))       return false;
+        if (!run_target(&pipe, pir_opt_divrem_to_mulsub, NULL)) return false;
+        if (!run_target(&pipe, pir_opt_fma_contract, NULL))     return false;
+        if (!run_dce(&pipe))                                    return false;
+        if (!run_simple(&pipe, pir_opt_edge_split_ex, NULL))    return false;
     }
 
     return pir_verify_module(mod, PIR_VERIFY_LIR, target, diag);

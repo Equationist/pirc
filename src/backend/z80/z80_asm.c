@@ -838,19 +838,12 @@ bool pir_z80_emit_mir_inst(const Z80LowSink *s, const MFunc *mf, const uint32_t 
             MPReg d    = ins->ops[0].u.preg;
             MPReg base = ins->ops[1].u.preg;
             int16_t disp = (int16_t)ins->ops[2].u.imm;
-            bool is_s  = ins->is_signed;
 
             /* Fast direct (IX+d) indexed frame load! */
             if (base == Z80_FP && disp >= -128 && (int32_t)disp + (int32_t)w - 1 <= 127) {
                 int8_t d8 = (int8_t)disp;
                 if (w == 1u) {
-                    if (is_s) {
-                        s->ld_r_idx(s->ctx, false, Z80_R8_A, d8);
-                        store_a_to_r8_lo(s, d);
-                        s->misc_a(s->ctx, Z80_MISC_RLCA);
-                        s->alu_a_r(s->ctx, Z80_ALU_SBC, Z80_R8_A);
-                        store_a_to_r8_hi(s, d);
-                    } else if (d == Z80_R0) {
+                    if (d == Z80_R0) {
                         s->ld_r_idx(s->ctx, false, Z80_R8_E, d8);
                     } else if (d == Z80_R1) {
                         s->ld_r_idx(s->ctx, false, Z80_R8_C, d8);
@@ -875,7 +868,7 @@ bool pir_z80_emit_mir_inst(const Z80LowSink *s, const MFunc *mf, const uint32_t 
             }
 
             /* Fast 1-byte LD A, (DE)/(BC) for zero-disp byte load! */
-            if (w == 1u && !is_s && disp == 0 && (base == Z80_R0 || base == Z80_R1)) {
+            if (w == 1u && disp == 0 && (base == Z80_R0 || base == Z80_R1)) {
                 s->ld_a_ind_rr(s->ctx, (base == Z80_R0) ? Z80_RR_DE : Z80_RR_BC);
                 store_a_to_r8_lo(s, d);
                 return true;
@@ -883,13 +876,7 @@ bool pir_z80_emit_mir_inst(const Z80LowSink *s, const MFunc *mf, const uint32_t 
 
             compute_ea_to_hl(s, base, disp);
             if (w == 1u) {
-                if (is_s) {
-                    s->ld_r_r(s->ctx, Z80_R8_A, Z80_R8_MHL);
-                    store_a_to_r8_lo(s, d);
-                    s->misc_a(s->ctx, Z80_MISC_RLCA);
-                    s->alu_a_r(s->ctx, Z80_ALU_SBC, Z80_R8_A);
-                    store_a_to_r8_hi(s, d);
-                } else if (d == Z80_R0) {
+                if (d == Z80_R0) {
                     s->ld_r_r(s->ctx, Z80_R8_E, Z80_R8_MHL);
                 } else if (d == Z80_R1) {
                     s->ld_r_r(s->ctx, Z80_R8_C, Z80_R8_MHL);

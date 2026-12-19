@@ -48,7 +48,7 @@ static bool s390x_single_leaf_agg(const PirModule *mod, const PirTargetSpec *tar
         PirType single = pir_type_scalar(PIR_SCALAR_VOID);
         for (uint32_t i = 0u; i < agg->field_count; ++i) {
             PirTypeLayout fl = pir_type_layout(mod, target, agg->fields[i]);
-            if (fl.size == 0u || pir_abi_is_pad_only_agg(mod, agg->fields[i])) continue;
+            if (fl.size == 0u || pir_agg_is_pad_only(mod, agg->fields[i])) continue;
             found++;
             if (found > 1u) return false;
             single = agg->fields[i];
@@ -63,7 +63,7 @@ bool pir_abi_s390x_retbuf(const PirModule *mod, const PirTargetSpec *target,
                           PirType agg_ty, PirAbiArgInfo *out) {
     memset(out, 0, sizeof(*out));
     PirTypeLayout ly = pir_type_layout(mod, target, agg_ty);
-    if (ly.size == 0u || pir_abi_is_pad_only_agg(mod, agg_ty)) {
+    if (ly.size == 0u || pir_agg_is_pad_only(mod, agg_ty)) {
         out->kind      = PIR_ABI_DIRECT;
         out->reg_count = 0u;
         return true;
@@ -81,7 +81,7 @@ bool pir_abi_s390x_param(const PirModule *mod, const PirTargetSpec *target,
     if (pd->abi_kind == PIR_PARAM_BYVAL) {
         PirType agg_ty = pd->abi_type;
         PirTypeLayout ly = pir_type_layout(mod, target, agg_ty);
-        if (ly.size == 0u || pir_abi_is_pad_only_agg(mod, agg_ty)) {
+        if (ly.size == 0u || pir_agg_is_pad_only(mod, agg_ty)) {
             out->kind      = PIR_ABI_DIRECT;
             out->reg_count = 0u;
             return true;
@@ -104,7 +104,6 @@ bool pir_abi_s390x_param(const PirModule *mod, const PirTargetSpec *target,
             out->reg_count = 1u;
             out->regs[0]   = leaf;
             if (st->vec_used < 8u) {
-                out->vec_used = 1u;
                 st->vec_used += 1u;
             }
             return true;
@@ -170,7 +169,6 @@ bool pir_abi_s390x_param(const PirModule *mod, const PirTargetSpec *target,
             /* SystemZ z13 Vector ABI: non-variadic <=16B vectors pass in %v24,%v26,%v28,%v30,
              * %v25,%v27,%v29,%v31 using an independent VR counter (does not consume GP or FP regs). */
             if (st->vec_used < 8u) {
-                out->vec_used = 1u;
                 st->vec_used += 1u;
             }
             return true;

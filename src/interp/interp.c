@@ -35,7 +35,7 @@ static uint64_t align_up_u64(uint64_t v, uint64_t align) {
 }
 
 uint32_t pir_interp_alloc_new(PirInterp *it, size_t size, uint32_t align,
-                              bool readonly, bool is_heap, bool is_dyn, bool zero_init) {
+                              bool readonly, bool is_heap, bool zero_init) {
     if ((uint64_t)size > PIR_MAX_ALLOC_SIZE) {
         if (!is_heap) {
             pir_interp_fail(it, PIR_INTERP_ERR, "allocation size %zu exceeds interpreter limit", size);
@@ -82,12 +82,10 @@ uint32_t pir_interp_alloc_new(PirInterp *it, size_t size, uint32_t align,
         memset(al.init_bits, 1, size);
     }
     al.size         = size;
-    al.align        = align;
     al.base_addr    = base;
     al.alive        = true;
     al.readonly     = readonly;
     al.is_heap      = is_heap;
-    al.is_dyn_stack = is_dyn;
     al.func_id      = PIR_INVALID_ID;
 
     uint32_t id = it->allocs.len;
@@ -768,7 +766,7 @@ typedef struct {
     PirValueId res1;
 } SetjmpCheckpoint;
 
-typedef struct {
+typedef struct PirInterpCallFrame {
     const PirFunction      *fn;
     uint32_t                frame_id;
     PirVal                 *vals;
@@ -781,7 +779,21 @@ typedef struct {
     const PirCallArgMeta   *vararg_meta;
     uint32_t                vararg_count;
     PIR_VEC(SetjmpCheckpoint) setjmps;
+    uint32_t                active_lpad_id;
+    struct PirInterpCallFrame *prev_frame;
 } CallFrame;
+
+uint32_t pir_interp_find_table_lpad(const PirInterp *it, PirPtr jb_slot) {
+    for (const CallFrame *f = it->cur_frame; f != NULL; f = f->prev_frame) {
+        for (uint32_t s = 0u; s < f->setjmps.len; ++s) {
+            if (f->setjmps.data[s].jb.alloc_id == jb_slot.alloc_id &&
+                f->setjmps.data[s].jb.offset   == jb_slot.offset) {
+                return f->active_lpad_id;
+            }
+        }
+    }
+    return 0u;
+}
 
 static PirVal eval_operand(PirInterp *it, const CallFrame *fr, const PirOperand *op) {
     PirVal v;
@@ -811,6 +823,21 @@ static PirVal eval_operand(PirInterp *it, const CallFrame *fr, const PirOperand 
         }
         case PIR_OPER_SYM: {
             const PirModule *mod = it->mod;
+            int64_t sym_off = pir_trunc_ptr_offset(op->u.sym.offset, (uint32_t)it->ptr_bytes);
+            if (op->u.sym.id != PIR_INVALID_ID) {
+                if (op->u.sym.is_func && op->u.sym.id < mod->funcs.len &&
+                    strcmp(mod->funcs.data[op->u.sym.id].name, op->u.sym.name) == 0) {
+                    v.ptr.alloc_id = it->func_allocs[op->u.sym.id];
+                    v.ptr.offset   = sym_off;
+                    return v;
+                }
+                if (!op->u.sym.is_func && op->u.sym.id < mod->globals.len &&
+                    strcmp(mod->globals.data[op->u.sym.id].name, op->u.sym.name) == 0) {
+                    v.ptr.alloc_id = it->global_allocs[op->u.sym.id];
+                    v.ptr.offset   = sym_off;
+                    return v;
+                }
+            }
             const char *sname = op->u.sym.name;
             for (uint32_t a = 0u; a < mod->aliases.len; ++a) {
                 if (strcmp(mod->aliases.data[a].name, sname) == 0) {
@@ -818,7 +845,6 @@ static PirVal eval_operand(PirInterp *it, const CallFrame *fr, const PirOperand 
                     break;
                 }
             }
-            int64_t sym_off = pir_trunc_ptr_offset(op->u.sym.offset, (uint32_t)it->ptr_bytes);
             for (uint32_t i = 0u; i < mod->globals.len; ++i) {
                 if (strcmp(mod->globals.data[i].name, sname) == 0) {
                     v.ptr.alloc_id = it->global_allocs[i];
@@ -894,9 +920,11 @@ static bool exec_call_target(PirInterp *it, PirFuncId cid, PirSigId sig_id,
 static void transfer_branch(PirInterp *it, CallFrame *fr, const PirBranchTarget *bt,
                             PirBlockId *cur_blk) {
     const PirBlock *dst = &fr->fn->blocks.data[bt->target];
-    PirVal *tmp = NULL;
     if (bt->arg_count > 0u) {
-        tmp = (PirVal *)malloc(bt->arg_count * sizeof(PirVal));
+        PirVal stack_tmp[16];
+        PirVal *tmp = (bt->arg_count <= 16u)
+                      ? stack_tmp
+                      : (PirVal *)malloc(bt->arg_count * sizeof(PirVal));
         if (!tmp) abort();
         for (uint32_t k = 0u; k < bt->arg_count; ++k) {
             tmp[k] = eval_operand(it, fr, &bt->args[k]);
@@ -904,7 +932,7 @@ static void transfer_branch(PirInterp *it, CallFrame *fr, const PirBranchTarget 
         for (uint32_t k = 0u; k < bt->arg_count; ++k) {
             fr->vals[dst->params.data[k]] = tmp[k];
         }
-        free(tmp);
+        if (tmp != stack_tmp) free(tmp);
     }
     *cur_blk = bt->target;
 }
@@ -990,7 +1018,7 @@ static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction
         }
         uint32_t init_gp_off = gp_used * 8u;
         uint32_t init_fp_off = 48u + fp_used * 16u;
-        uint32_t rsa_aid = pir_interp_alloc_new(it, 176u, 16u, false, false, false, true);
+        uint32_t rsa_aid = pir_interp_alloc_new(it, 176u, 16u, false, false, true);
         size_t oaa_cap = 64u;
         uint32_t oaa_align = 32u;
         for (uint32_t k = 0u; k < fr->vararg_count; ++k) {
@@ -1004,7 +1032,7 @@ static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction
             size_t base_sz = (mt && mt->byval_size > 0u) ? (size_t)mt->byval_size : 64u;
             oaa_cap += base_sz + (size_t)arg_al + 64u;
         }
-        uint32_t oaa_aid = pir_interp_alloc_new(it, oaa_cap, oaa_align, false, false, false, true);
+        uint32_t oaa_aid = pir_interp_alloc_new(it, oaa_cap, oaa_align, false, false, true);
         if (rsa_aid == 0u || oaa_aid == 0u) return;
         PIR_VEC_PUSH(&fr->stack_allocs, rsa_aid);
         PIR_VEC_PUSH(&fr->stack_allocs, oaa_aid);
@@ -1084,19 +1112,23 @@ static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction
         uint32_t gp_used = 0u, fp_used = 0u;
         for (uint32_t k = 0u; k < fn->param_count; ++k) {
             if (k == 0u && fn->cabi_ret.kind == PIR_CABI_RET_SRET_X8) continue;
+            if (fn->params[k].abi_force_stack) continue;
             PirType pt = fn->params[k].type;
             if (pir_type_is_float(pt) || pt.kind == PIR_TYPE_VECTOR) {
                 if (fp_used < 8u) fp_used++;
             } else {
+                if (fn->params[k].abi_stack_align >= 16u && (gp_used & 1u) != 0u && gp_used < 8u) {
+                    gp_used++;
+                }
                 if (gp_used < 8u) gp_used++;
             }
         }
         int32_t init_gr = -(int32_t)((8u - gp_used) * 8u);
         int32_t init_vr = -(int32_t)((8u - fp_used) * 16u);
-        uint32_t gr_aid = pir_interp_alloc_new(it, 64u, 16u, false, false, false, true);
-        uint32_t vr_aid = pir_interp_alloc_new(it, 128u, 16u, false, false, false, true);
+        uint32_t gr_aid = pir_interp_alloc_new(it, 64u, 16u, false, false, true);
+        uint32_t vr_aid = pir_interp_alloc_new(it, 128u, 16u, false, false, true);
         size_t stk_cap = 32u + (size_t)fr->vararg_count * 64u;
-        uint32_t stk_aid = pir_interp_alloc_new(it, stk_cap, 16u, false, false, false, true);
+        uint32_t stk_aid = pir_interp_alloc_new(it, stk_cap, 16u, false, false, true);
         if (gr_aid == 0u || vr_aid == 0u || stk_aid == 0u) return;
         PIR_VEC_PUSH(&fr->stack_allocs, gr_aid);
         PIR_VEC_PUSH(&fr->stack_allocs, vr_aid);
@@ -1108,18 +1140,19 @@ static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction
         for (uint32_t k = 0u; k < fr->vararg_count; ++k) {
             const PirVal *va = &fr->varargs[k];
             const PirCallArgMeta *mt = fr->vararg_meta ? &fr->vararg_meta[k] : NULL;
+            bool force_stk = (mt && mt->force_stack);
             bool is_fp = (pir_type_is_float(va->ty) || va->ty.kind == PIR_TYPE_VECTOR);
             size_t vsz = type_byte_size(va->ty, it->ptr_bytes);
             if (vsz == 0u) vsz = 8u;
             if (is_fp) {
                 int32_t rstep = (vsz > 16u) ? (int32_t)((vsz + 15u) & ~(size_t)15u) : 16;
                 PirPtr dst;
-                if (cur_vr + rstep <= 0) {
+                if (!force_stk && cur_vr + rstep <= 0) {
                     dst.alloc_id = vr_aid;
                     dst.offset   = (int64_t)(128 + cur_vr);
                     cur_vr += rstep;
                 } else {
-                    cur_vr = 0;
+                    if (!force_stk) cur_vr = 0;
                     size_t al = (vsz > 8u) ? 16u : 8u;
                     if (mt && mt->stack_align > al) al = mt->stack_align;
                     stk_off = (stk_off + al - 1u) & ~(al - 1u);
@@ -1129,23 +1162,28 @@ static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction
                 }
                 interp_mem_write_val(it, dst, va, vsz, 1u, false);
             } else {
+                size_t slot_sz = (vsz > 8u) ? ((vsz + 7u) & ~(size_t)7u) : 8u;
+                uint32_t gr_off = (uint32_t)(64 + cur_gr);
+                if (!force_stk && mt && mt->stack_align >= 16u) {
+                    gr_off = (gr_off + 15u) & ~15u;
+                }
                 PirPtr dst;
-                if (cur_gr + 8 <= 0) {
+                if (!force_stk && gr_off + slot_sz <= 64u) {
                     dst.alloc_id = gr_aid;
-                    dst.offset   = (int64_t)(64 + cur_gr);
-                    cur_gr += 8;
+                    dst.offset   = (int64_t)gr_off;
+                    cur_gr       = (int32_t)(gr_off + slot_sz) - 64;
                 } else {
-                    cur_gr = 0;
+                    if (!force_stk) cur_gr = 0;
                     size_t al = (mt && mt->stack_align > 8u) ? (size_t)mt->stack_align : 8u;
                     stk_off = (stk_off + al - 1u) & ~(al - 1u);
                     dst.alloc_id = stk_aid;
                     dst.offset   = (int64_t)stk_off;
-                    stk_off += 8u;
+                    stk_off += slot_sz;
                 }
                 if (va->ty.kind == PIR_TYPE_SCALAR && va->ty.u.scalar == PIR_SCALAR_PTR) {
                     interp_mem_write_ptr_val(it, dst, va, 1u);
                 } else {
-                    interp_mem_write_val(it, dst, va, vsz <= 8u ? vsz : 8u, 1u, false);
+                    interp_mem_write_val(it, dst, va, vsz, 1u, false);
                 }
             }
         }
@@ -1181,9 +1219,9 @@ static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction
         }
         uint8_t init_gp = (uint8_t)gp_used;
         uint8_t init_fp = (uint8_t)fp_used;
-        uint32_t rsa_aid = pir_interp_alloc_new(it, 96u, 8u, false, false, false, true);
+        uint32_t rsa_aid = pir_interp_alloc_new(it, 96u, 8u, false, false, true);
         size_t oaa_cap = 64u + (size_t)fr->vararg_count * 16u;
-        uint32_t oaa_aid = pir_interp_alloc_new(it, oaa_cap, 8u, false, false, false, true);
+        uint32_t oaa_aid = pir_interp_alloc_new(it, oaa_cap, 8u, false, false, true);
         if (rsa_aid == 0u || oaa_aid == 0u) return;
         PIR_VEC_PUSH(&fr->stack_allocs, rsa_aid);
         PIR_VEC_PUSH(&fr->stack_allocs, oaa_aid);
@@ -1283,9 +1321,9 @@ static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction
                 if (gp_used < 5u) gp_used++;
             }
         }
-        uint32_t rsa_aid = pir_interp_alloc_new(it, 160u, 8u, false, false, false, true);
+        uint32_t rsa_aid = pir_interp_alloc_new(it, 160u, 8u, false, false, true);
         size_t oaa_cap = 64u + (size_t)fr->vararg_count * 32u;
-        uint32_t oaa_aid = pir_interp_alloc_new(it, oaa_cap, 8u, false, false, false, true);
+        uint32_t oaa_aid = pir_interp_alloc_new(it, oaa_cap, 8u, false, false, true);
         if (rsa_aid == 0u || oaa_aid == 0u) return;
         PIR_VEC_PUSH(&fr->stack_allocs, rsa_aid);
         PIR_VEC_PUSH(&fr->stack_allocs, oaa_aid);
@@ -1383,7 +1421,7 @@ static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction
             const PirCallArgMeta *mt = fr->vararg_meta ? &fr->vararg_meta[k] : NULL;
             if (mt && mt->byval_size > 0u) cap += (size_t)mt->byval_size + 16u;
         }
-        uint32_t va_aid = pir_interp_alloc_new(it, cap, it->ptr_bytes == 2u ? 2u : 16u, false, false, false, true);
+        uint32_t va_aid = pir_interp_alloc_new(it, cap, it->ptr_bytes == 2u ? 2u : 16u, false, false, true);
         if (va_aid == 0u) return;
         PIR_VEC_PUSH(&fr->stack_allocs, va_aid);
         size_t off = 0u;
@@ -1484,6 +1522,7 @@ static bool exec_function(PirInterp *it, PirFuncId func_id,
     }
     const PirFunction *fn = &it->mod->funcs.data[func_id];
     PirVal *tail_args = NULL;
+    CallFrame *saved_frame = it->cur_frame;
     it->call_depth++;
 
 tail_enter:
@@ -1492,6 +1531,8 @@ tail_enter:
     memset(&fr, 0, sizeof(fr));
     fr.fn = fn;
     fr.frame_id = ++it->next_frame_id;
+    fr.prev_frame = saved_frame;
+    it->cur_frame = &fr;
     fr.vals = (PirVal *)calloc(fn->values.len + 1u, sizeof(PirVal));
     fr.static_allocas = (uint32_t *)calloc(fn->insts.len + 1u, sizeof(uint32_t));
     if (!fr.vals || !fr.static_allocas) abort();
@@ -1510,7 +1551,7 @@ tail_enter:
                                        ? fn->params[i].abi_byval_align : 8u;
                     uint32_t copy_aid = pir_interp_alloc_new(it,
                                                              (size_t)fn->params[i].abi_byval_size,
-                                                             bval_al, false, false, false, false);
+                                                             bval_al, false, false, false);
                     if (copy_aid == 0u) break;
                     PIR_VEC_PUSH(&fr.stack_allocs, copy_aid);
                     PirPtr dst_p = { copy_aid, 0 };
@@ -1845,50 +1886,36 @@ tail_enter:
                     PirVal a = eval_operand(it, &fr, &inst->operands[0]);
                     PirVal b = eval_operand(it, &fr, &inst->operands[1]);
                     if (!interp_require_init(it, &a) || !interp_require_init(it, &b)) break;
-                    PirScalarType sc = inst->ty.u.scalar;
-                    if (sc == PIR_SCALAR_F32) {
-                        uint32_t ba = (uint32_t)read_lane_u64(&a, 0u, 32u);
-                        uint32_t bb = (uint32_t)read_lane_u64(&b, 0u, 32u);
+                    unsigned bits = (inst->ty.u.scalar == PIR_SCALAR_F32) ? 32u : 64u;
+                    uint64_t ba = read_lane_u64(&a, 0u, bits);
+                    uint64_t bb = read_lane_u64(&b, 0u, bits);
+                    double da = 0.0, db = 0.0;
+                    if (bits == 32u) {
+                        uint32_t ba32 = (uint32_t)ba, bb32 = (uint32_t)bb;
                         float fa = 0.0f, fb = 0.0f;
-                        memcpy(&fa, &ba, 4u);
-                        memcpy(&fb, &bb, 4u);
-                        uint32_t bc = 0u;
-                        if (isnan(fa)) {
-                            bc = bb;
-                        } else if (isnan(fb)) {
-                            bc = ba;
-                        } else if (fa == 0.0f && fb == 0.0f) {
-                            bool sa = (ba >> 31u) != 0u;
-                            bool sb = (bb >> 31u) != 0u;
-                            bool neg = (inst->op == PIR_OP_FMIN) ? (sa || sb) : (sa && sb);
-                            bc = neg ? UINT32_C(0x80000000) : 0u;
-                        } else {
-                            bool pick_a = (inst->op == PIR_OP_FMIN) ? (fa < fb) : (fa > fb);
-                            bc = pick_a ? ba : bb;
-                        }
-                        write_lane_u64(&r0, 0u, 32u, bc);
+                        memcpy(&fa, &ba32, 4u);
+                        memcpy(&fb, &bb32, 4u);
+                        da = (double)fa;
+                        db = (double)fb;
                     } else {
-                        uint64_t ba = read_lane_u64(&a, 0u, 64u);
-                        uint64_t bb = read_lane_u64(&b, 0u, 64u);
-                        double da = 0.0, db = 0.0;
                         memcpy(&da, &ba, 8u);
                         memcpy(&db, &bb, 8u);
-                        uint64_t bc = 0u;
-                        if (isnan(da)) {
-                            bc = bb;
-                        } else if (isnan(db)) {
-                            bc = ba;
-                        } else if (da == 0.0 && db == 0.0) {
-                            bool sa = (ba >> 63u) != 0u;
-                            bool sb = (bb >> 63u) != 0u;
-                            bool neg = (inst->op == PIR_OP_FMIN) ? (sa || sb) : (sa && sb);
-                            bc = neg ? UINT64_C(0x8000000000000000) : 0u;
-                        } else {
-                            bool pick_a = (inst->op == PIR_OP_FMIN) ? (da < db) : (da > db);
-                            bc = pick_a ? ba : bb;
-                        }
-                        write_lane_u64(&r0, 0u, 64u, bc);
                     }
+                    uint64_t bc = 0u;
+                    if (isnan(da)) {
+                        bc = bb;
+                    } else if (isnan(db)) {
+                        bc = ba;
+                    } else if (da == 0.0 && db == 0.0) {
+                        bool sa = (ba >> (bits - 1u)) != 0u;
+                        bool sb = (bb >> (bits - 1u)) != 0u;
+                        bool neg = (inst->op == PIR_OP_FMIN) ? (sa || sb) : (sa && sb);
+                        bc = neg ? (UINT64_C(1) << (bits - 1u)) : 0u;
+                    } else {
+                        bool pick_a = (inst->op == PIR_OP_FMIN) ? (da < db) : (da > db);
+                        bc = pick_a ? ba : bb;
+                    }
+                    write_lane_u64(&r0, 0u, bits, bc);
                     break;
                 }
 
@@ -2259,7 +2286,7 @@ tail_enter:
                     uint32_t aid = fr.static_allocas[cur_iid];
                     if (aid == 0u) {
                         aid = pir_interp_alloc_new(it, (size_t)inst->imm_u64, inst->align,
-                                                   false, false, false, false);
+                                                   false, false, false);
                         if (aid == 0u) break;
                         fr.static_allocas[cur_iid] = aid;
                         PIR_VEC_PUSH(&fr.stack_allocs, aid);
@@ -2274,7 +2301,7 @@ tail_enter:
                     if (!interp_require_init(it, &szv)) break;
                     uint64_t sz = pir_val_get_u64(&szv);
                     uint32_t aid = pir_interp_alloc_new(it, (size_t)sz, inst->align,
-                                                        false, false, true, false);
+                                                        false, false, false);
                     if (aid == 0u) break;
                     PIR_VEC_PUSH(&fr.dyn_stack_allocs, aid);
                     r0.ptr.alloc_id = aid;
@@ -2604,6 +2631,7 @@ tail_enter:
                             PIR_VEC_PUSH(&fr.setjmps, cp);
                         }
                     } else {
+                        fr.active_lpad_id = inst->unwind_lpad_id;
                         uint32_t got_rc = pir_inst_result_count(inst);
                         if (got_rc <= 1u) {
                             exec_call_target(it, cid, inst->sig_id, cargs, cmeta, nargs, &r0, 1u);
@@ -2623,6 +2651,7 @@ tail_enter:
                             }
                             if (mrets != stack_rets) free(mrets);
                         }
+                        fr.active_lpad_id = 0u;
                     }
                     free(cmeta);
                     free(cargs);
@@ -2761,19 +2790,20 @@ tail_enter:
                     const SetjmpCheckpoint *cp = &fr.setjmps.data[s];
                     if (cp->jb.alloc_id == it->unwind_target_jb.alloc_id &&
                         cp->jb.offset   == it->unwind_target_jb.offset) {
+                        uint32_t uval = it->unwind_val ? it->unwind_val : 1u;
                         it->unwinding = false;
                         if (cp->has_out) {
-                            uint32_t one32 = 1u;
-                            if (interp_is_be(it)) bswap_inplace((uint8_t *)&one32, 4u);
-                            pir_interp_mem_write(it, cp->out, &one32, 4u, 1u);
+                            uint32_t v32 = uval;
+                            if (interp_is_be(it)) bswap_inplace((uint8_t *)&v32, 4u);
+                            pir_interp_mem_write(it, cp->out, &v32, 4u, 1u);
                         } else if (cp->res != PIR_INVALID_ID && cp->res1 != PIR_INVALID_ID) {
                             bool be = interp_is_be(it);
                             PirType t0 = fn->values.data[cp->res].type;
                             PirType t1 = fn->values.data[cp->res1].type;
-                            pir_val_set_u64(&fr.vals[cp->res],  t0, be ? 0u : 1u);
-                            pir_val_set_u64(&fr.vals[cp->res1], t1, be ? 1u : 0u);
+                            pir_val_set_u64(&fr.vals[cp->res],  t0, be ? (uval >> 16u) : (uval & 0xFFFFu));
+                            pir_val_set_u64(&fr.vals[cp->res1], t1, be ? (uval & 0xFFFFu) : (uval >> 16u));
                         } else if (cp->res != PIR_INVALID_ID) {
-                            pir_val_set_u64(&fr.vals[cp->res], fn->values.data[cp->res].type, 1u);
+                            pir_val_set_u64(&fr.vals[cp->res], fn->values.data[cp->res].type, uval);
                         }
                         cur_blk = cp->blk;
                         start_j = cp->j + 1u;
@@ -2816,6 +2846,7 @@ tail_enter:
     }
     free(next_tail_args);
     free(tail_args);
+    it->cur_frame = saved_frame;
     it->call_depth--;
     return it->status == PIR_INTERP_OK;
 }
@@ -2906,7 +2937,7 @@ static bool init_globals(PirInterp *it) {
             it->func_allocs[i] = 0u;
             continue;
         }
-        uint32_t aid = pir_interp_alloc_new(it, 1u, 16u, true, false, false, true);
+        uint32_t aid = pir_interp_alloc_new(it, 1u, 16u, true, false, true);
         if (aid == 0u) return false;
         it->allocs.data[aid].is_func = true;
         it->allocs.data[aid].func_id = i;
@@ -2932,7 +2963,7 @@ static bool init_globals(PirInterp *it) {
                 al = 1u;
             }
         }
-        uint32_t aid = pir_interp_alloc_new(it, sz, al, false, false, false, true);
+        uint32_t aid = pir_interp_alloc_new(it, sz, al, false, false, true);
         if (aid == 0u) return false;
         it->global_allocs[i] = aid;
     }
@@ -3005,6 +3036,7 @@ static bool init_globals(PirInterp *it) {
                 tmp_op.type = pir_type_scalar(PIR_SCALAR_PTR);
                 tmp_op.u.sym.name   = gi->sym_name;
                 tmp_op.u.sym.offset = gi->sym_offset;
+                tmp_op.u.sym.id     = PIR_INVALID_ID;
                 CallFrame dummy;
                 memset(&dummy, 0, sizeof(dummy));
                 PirVal rv = eval_operand(it, &dummy, &tmp_op);
@@ -3067,6 +3099,7 @@ static bool init_globals(PirInterp *it) {
                         tmp.type = pir_type_scalar(PIR_SCALAR_PTR);
                         tmp.u.sym.name   = gi->sym_name;
                         tmp.u.sym.offset = gi->sym_offset;
+                        tmp.u.sym.id     = PIR_INVALID_ID;
                         CallFrame dummy;
                         memset(&dummy, 0, sizeof(dummy));
                         PirVal rv = eval_operand(it, &dummy, &tmp);
@@ -3079,9 +3112,9 @@ static bool init_globals(PirInterp *it) {
                         memset(&t_op, 0, sizeof(t_op));
                         memset(&b_op, 0, sizeof(b_op));
                         t_op.kind = PIR_OPER_SYM; t_op.type = pir_type_scalar(PIR_SCALAR_PTR);
-                        t_op.u.sym.name = gi->sym_name; t_op.u.sym.offset = gi->sym_offset;
+                        t_op.u.sym.name = gi->sym_name; t_op.u.sym.offset = gi->sym_offset; t_op.u.sym.id = PIR_INVALID_ID;
                         b_op.kind = PIR_OPER_SYM; b_op.type = pir_type_scalar(PIR_SCALAR_PTR);
-                        b_op.u.sym.name = gi->rel_base; b_op.u.sym.offset = 0;
+                        b_op.u.sym.name = gi->rel_base; b_op.u.sym.offset = 0; b_op.u.sym.id = PIR_INVALID_ID;
                         CallFrame dummy;
                         memset(&dummy, 0, sizeof(dummy));
                         PirVal tv = eval_operand(it, &dummy, &t_op);
@@ -3170,7 +3203,7 @@ PirInterpStatus pir_interp_run(const PirModule *mod, const PirTargetSpec *target
             if (mfn->cabi_ret.agg_size > rbuf_sz) rbuf_sz = mfn->cabi_ret.agg_size;
             uint32_t rbuf_al = (target && target->ptr_bytes == 2u) ? 2u : 16u;
             if (mfn->cabi_ret.agg_align > rbuf_al) rbuf_al = mfn->cabi_ret.agg_align;
-            uint32_t rbuf_aid = pir_interp_alloc_new(&it, rbuf_sz, rbuf_al, false, false, false, false);
+            uint32_t rbuf_aid = pir_interp_alloc_new(&it, rbuf_sz, rbuf_al, false, false, false);
             PirVal arg0;
             memset(&arg0, 0, sizeof(arg0));
             arg0.ty = pir_type_scalar(PIR_SCALAR_PTR);
@@ -3249,6 +3282,7 @@ PirInterpStatus pir_interp_run(const PirModule *mod, const PirTargetSpec *target
         *out_exit_code = it.exit_code;
     }
 
+    pir_interp_shims_cleanup();
     for (uint32_t i = 0u; i < it.allocs.len; ++i) {
         free(it.allocs.data[i].bytes);
         free(it.allocs.data[i].init_bits);

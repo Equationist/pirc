@@ -94,7 +94,7 @@ static void walk_riscv_fp_struct(const PirModule *mod, const PirTargetSpec *targ
         if (agg->array_len == 0u) return;
         PirTypeLayout al = pir_type_layout(mod, target, ty);
         PirTypeLayout el = pir_type_layout(mod, target, agg->elem_type);
-        if (el.size == 0u || pir_abi_is_pad_only_agg(mod, agg->elem_type)) return;
+        if (el.size == 0u || pir_agg_is_pad_only(mod, agg->elem_type)) return;
         if (agg->array_len > 2u) {
             w->valid = false;
             return;
@@ -146,9 +146,8 @@ bool pir_abi_rv64_param(const PirModule *mod, const PirTargetSpec *target,
 
     if (pd->abi_kind == PIR_PARAM_BYVAL) {
         PirTypeLayout ly = pir_type_layout(mod, target, pd->abi_type);
-        if (ly.size == 0u || pir_abi_is_pad_only_agg(mod, pd->abi_type)) {
-            out->kind      = PIR_ABI_DIRECT;
-            out->reg_count = 0u;
+        if (ly.size == 0u || pir_agg_is_pad_only(mod, pd->abi_type)) {
+            pir_abi_set_empty(out);
             return true;
         }
         if (pir_abi_is_forced_memory(mod, pd->abi_type)) {
@@ -159,7 +158,8 @@ bool pir_abi_rv64_param(const PirModule *mod, const PirTargetSpec *target,
         }
         uint32_t avail_gp = (st->gp_used < 8u) ? (8u - st->gp_used) : 0u;
         uint32_t avail_fp = (st->fp_used < 8u) ? (8u - st->fp_used) : 0u;
-        if (pir_abi_riscv_try_fp_struct(mod, target, pd->abi_type, 8u, avail_gp, avail_fp, out)) {
+        if (!st->is_va_anon &&
+            pir_abi_riscv_try_fp_struct(mod, target, pd->abi_type, 8u, avail_gp, avail_fp, out)) {
             st->gp_used += out->gp_used;
             st->fp_used += out->fp_used;
             return true;
@@ -263,7 +263,7 @@ bool pir_abi_rv64_retbuf(const PirModule *mod, const PirTargetSpec *target,
                          PirType agg_ty, PirAbiArgInfo *out) {
     memset(out, 0, sizeof(*out));
     PirTypeLayout ly = pir_type_layout(mod, target, agg_ty);
-    if (ly.size == 0u || pir_abi_is_pad_only_agg(mod, agg_ty)) {
+    if (ly.size == 0u || pir_agg_is_pad_only(mod, agg_ty)) {
         out->kind      = PIR_ABI_DIRECT;
         out->reg_count = 0u;
         return true;

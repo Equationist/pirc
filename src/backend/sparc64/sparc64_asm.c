@@ -98,14 +98,9 @@ static void emit_li64_reg(FILE *out, const char *reg, uint64_t val) {
     fprintf(out, "\tor %s, %s, %s\n", reg, tmp, reg);
 }
 
-static void emit_sym_addr_reg(FILE *out, const char *reg, const char *sym, int64_t off) {
-    if (off == 0) {
-        fprintf(out, "\tsethi %%hi(%s), %s\n", sym, reg);
-        fprintf(out, "\tor %s, %%lo(%s), %s\n", reg, sym, reg);
-    } else {
-        fprintf(out, "\tsethi %%hi(%s%+lld), %s\n", sym, (long long)off, reg);
-        fprintf(out, "\tor %s, %%lo(%s%+lld), %s\n", reg, sym, (long long)off, reg);
-    }
+static void emit_sym_addr_reg(FILE *out, const char *reg, const char *sym) {
+    fprintf(out, "\tsethi %%hi(%s), %s\n", sym, reg);
+    fprintf(out, "\tor %s, %%lo(%s), %s\n", reg, sym, reg);
 }
 
 static const char *emit_addr_g1(FILE *out, MPReg base, int64_t disp, int64_t *out_imm) {
@@ -677,7 +672,7 @@ static void emit_inst_sparc64(void *vctx, const MFunc *mf, const MInst *ins) {
             uint32_t cid = sp64_pool_add(pool, (uint64_t)ins->ops[1].u.imm, ins->width);
             char sym[64];
             snprintf(sym, sizeof(sym), ".Lfc_%u_%u", func_id, cid);
-            emit_sym_addr_reg(out, "%g1", sym, 0);
+            emit_sym_addr_reg(out, "%g1", sym);
             fprintf(out, "\t%s [%%g1], %s\n",
                     ins->width == 8u ? "ldd" : "ld",
                     sparc64_reg_name(ins->ops[0].u.preg));
@@ -807,12 +802,12 @@ static void emit_inst_sparc64(void *vctx, const MFunc *mf, const MInst *ins) {
                 fprintf(out, "\tfcmpd %%fcc0, %%f30, %%f30\n");
                 fprintf(out, "\tfbu %%fcc0, .L%u_s%u\n\tnop\n", func_id, l_nan);
 
-                emit_sym_addr_reg(out, "%g1", smin, 0);
+                emit_sym_addr_reg(out, "%g1", smin);
                 fprintf(out, "\tldd [%%g1], %%f28\n");
                 fprintf(out, "\tfcmpd %%fcc0, %%f30, %%f28\n");
                 fprintf(out, "\t%s %%fcc0, .L%u_s%u\n\tnop\n", b.lo_use_lt ? "fbl" : "fble", func_id, l_min);
 
-                emit_sym_addr_reg(out, "%g1", smax, 0);
+                emit_sym_addr_reg(out, "%g1", smax);
                 fprintf(out, "\tldd [%%g1], %%f28\n");
                 fprintf(out, "\tfcmpd %%fcc0, %%f30, %%f28\n");
                 fprintf(out, "\tfbge %%fcc0, .L%u_s%u\n\tnop\n", func_id, l_max);
@@ -846,7 +841,7 @@ static void emit_inst_sparc64(void *vctx, const MFunc *mf, const MInst *ins) {
                 uint32_t c2p63 = sp64_pool_add(pool, UINT64_C(0x43E0000000000000), 8u);
                 char s63[64];
                 snprintf(s63, sizeof(s63), ".Lfc_%u_%u", func_id, c2p63);
-                emit_sym_addr_reg(out, "%g1", s63, 0);
+                emit_sym_addr_reg(out, "%g1", s63);
                 fprintf(out, "\tldd [%%g1], %%f28\n");
                 fprintf(out, "\tfcmpd %%fcc0, %%f30, %%f28\n");
                 fprintf(out, "\tfbge %%fcc0, .L%u_s%u\n\tnop\n", func_id, l_big);
@@ -935,7 +930,7 @@ static void emit_inst_sparc64(void *vctx, const MFunc *mf, const MInst *ins) {
             uint32_t jtid   = ins->ops[1].u.jtable_id;
             char sym[64];
             snprintf(sym, sizeof(sym), ".Ljt_%u_%u", func_id, jtid);
-            emit_sym_addr_reg(out, "%g1", sym, 0);
+            emit_sym_addr_reg(out, "%g1", sym);
             fprintf(out, "\tsllx %s, 3, %%g2\n", idx);
             fprintf(out, "\tldx [%%g1+%%g2], %%g1\n");
             fprintf(out, "\tjmp %%g1\n\tnop\n");
@@ -1189,7 +1184,7 @@ static void sparc64_asm_rw_masks(const MInst *ins, uint64_t *out_rd, uint64_t *o
     }
     /* Track implicit %g1..%g4 / %f28..%f31 / %sp / %fp / %o7 / %i7 usage across macros. */
     switch ((unsigned)ins->op) {
-        case MI_T2_DIV:        case MI_T2_MUL_WIDE:   case MI_T2_ATOMIC_RMW:
+        case MI_T2_DIV:        case MI_T2_ATOMIC_RMW:
         case MI_T2_ATOMIC_CAS: case MI_T2_SWITCH_TBL: case MI_T2_LOAD_IMM_FP:
         case MI_T2_PUSH:       case MI_T2_SYM_ADDR:   case MI_T2_CMP_SELECT:
         case MI_T2_CMPI_SET:   case MI_T2_BCI:

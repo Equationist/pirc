@@ -634,10 +634,6 @@ static inline uint32_t s390_reg_num(MPReg r) {
 #define T2_SCRATCH_FP1  T2_D(14u)
 #define T2_SCRATCH_FP2  T2_D(15u)
 
-static inline bool t2_is_fp_preg(MPReg r) {
-    return r >= 32u && r < 48u;
-}
-
 static inline uint32_t t2_reg_num(MPReg r) {
     return (r >= 32u) ? (uint32_t)(r - 32u) : (uint32_t)r;
 }
@@ -754,9 +750,7 @@ typedef enum {
     MI_A64_SUB_RI,      /* sub dst, rn, #imm12 */
     MI_A64_SUBS_RR,     /* subs dst, rn, rm */
     MI_A64_SUBS_RI,     /* subs dst, rn, #imm12 */
-    MI_A64_ADC,         /* adc dst, rn, rm */
     MI_A64_ADCS,        /* adcs dst, rn, rm */
-    MI_A64_SBC,         /* sbc dst, rn, rm */
     MI_A64_SBCS,        /* sbcs dst, rn, rm */
     MI_A64_MUL,         /* mul dst, rn, rm */
     MI_A64_MADD,        /* madd dst, rn, rm, ra  (ra + rn * rm) */
@@ -773,7 +767,6 @@ typedef enum {
     MI_A64_AND_RI,      /* and dst, rn, #bitmask */
     MI_A64_ORR_RI,      /* orr dst, rn, #bitmask */
     MI_A64_EOR_RI,      /* eor dst, rn, #bitmask */
-    MI_A64_MVN,         /* mvn dst, rm */
     MI_A64_LSL_RR,      /* lslv dst, rn, rm */
     MI_A64_LSR_RR,      /* lsrv dst, rn, rm */
     MI_A64_ASR_RR,      /* asrv dst, rn, rm */
@@ -795,7 +788,6 @@ typedef enum {
     MI_A64_CMP_RI,      /* cmp rn, #imm12 */
     MI_A64_CMP_SXTW,    /* cmp xn, wm, sxtw */
     MI_A64_CMP_ASR63,   /* cmp xn, xm, asr #63 */
-    MI_A64_TST_RR,      /* tst rn, rm */
     MI_A64_CSET,        /* cset dst, cond */
     MI_A64_CSEL,        /* csel dst, rn, rm, cond */
     MI_A64_CSINC,       /* csinc dst, rn, rm, cond */
@@ -853,15 +845,12 @@ typedef enum {
     MI_A64_VORR,        /* orr vd.16b, vn.16b, vm.16b */
     MI_A64_VEOR,        /* eor vd.16b, vn.16b, vm.16b */
     MI_A64_VMVN,        /* not vd.16b, vn.16b */
-    MI_A64_VBSL,        /* bsl vd.16b, vn.16b, vm.16b (in-place on vd!) */
     MI_A64_VBIT,        /* bit vd.16b, vn.16b, vm.16b (in-place on vd = fv, vn = tv, vm = mask) */
     MI_A64_VFADD,       /* fadd vd.arr, vn.arr, vm.arr */
     MI_A64_VFSUB,       /* fsub vd.arr, vn.arr, vm.arr */
     MI_A64_VFMUL,       /* fmul vd.arr, vn.arr, vm.arr */
     MI_A64_VFMLA,       /* fmla vd.arr, vn.arr, vm.arr (in-place accumulator: vd += vn * vm) */
     MI_A64_VFDIV,       /* fdiv vd.arr, vn.arr, vm.arr */
-    MI_A64_VFMIN,       /* fmin vd.arr, vn.arr, vm.arr */
-    MI_A64_VFMAX,       /* fmax vd.arr, vn.arr, vm.arr */
     MI_A64_VFNEG,       /* fneg vd.arr, vn.arr */
     MI_A64_VFABS,       /* fabs vd.arr, vn.arr */
     MI_A64_VCMEQ,       /* cmeq vd.arr, vn.arr, vm.arr */
@@ -1047,10 +1036,6 @@ typedef enum {
     MI_X64_MULPD,
     MI_X64_DIVPS,
     MI_X64_DIVPD,
-    MI_X64_MINPS,
-    MI_X64_MINPD,
-    MI_X64_MAXPS,
-    MI_X64_MAXPD,
     MI_X64_PCMPEQB,
     MI_X64_PCMPEQW,
     MI_X64_PCMPEQD,

@@ -283,27 +283,12 @@ PirAliasResult pir_alias_query_mod(const PirModule *mod, const PirFunction *fn,
 
     if (rel == PIR_BASE_SAME) {
         if (a.has_offset && b.has_offset) {
-            if (ptr_bytes == 2u) {
-                uint16_t oa = (uint16_t)a.offset;
-                uint16_t ob = (uint16_t)b.offset;
-                if (oa == ob && sz1 == sz2) return PIR_ALIAS_MUST;
-                uint16_t d1 = (uint16_t)(ob - oa);
-                uint16_t d2 = (uint16_t)(oa - ob);
-                if ((uint32_t)d1 >= sz1 && (uint32_t)d2 >= sz2) return PIR_ALIAS_NO;
-                return PIR_ALIAS_MAY;
-            }
-            if (ptr_bytes == 4u) {
-                uint32_t oa = (uint32_t)a.offset;
-                uint32_t ob = (uint32_t)b.offset;
-                if (oa == ob && sz1 == sz2) return PIR_ALIAS_MUST;
-                uint32_t d1 = ob - oa;
-                uint32_t d2 = oa - ob;
-                if (d1 >= sz1 && d2 >= sz2) return PIR_ALIAS_NO;
-                return PIR_ALIAS_MAY;
-            }
-            if (a.offset == b.offset && sz1 == sz2) return PIR_ALIAS_MUST;
-            uint64_t diff_ba = (uint64_t)b.offset - (uint64_t)a.offset;
-            uint64_t diff_ab = (uint64_t)a.offset - (uint64_t)b.offset;
+            uint64_t mask = pir_ptr_int_mask(ptr_bytes);
+            uint64_t oa   = (uint64_t)a.offset & mask;
+            uint64_t ob   = (uint64_t)b.offset & mask;
+            if (oa == ob && sz1 == sz2) return PIR_ALIAS_MUST;
+            uint64_t diff_ba = (ob - oa) & mask;
+            uint64_t diff_ab = (oa - ob) & mask;
             if (diff_ba >= (uint64_t)sz1 && diff_ab >= (uint64_t)sz2) {
                 return PIR_ALIAS_NO;
             }

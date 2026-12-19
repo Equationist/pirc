@@ -17,21 +17,6 @@ static uint32_t va_ptr_align(const PirTargetSpec *target) {
     return pir_target_ptr_align(target);
 }
 
-static void plan_va_arg(const PirModule *mod, const PirTargetSpec *target,
-                        PirType arg_ty, bool is_buf, PirVaArgPlan *out) {
-    pir_abi_plan_va_arg(mod, target, arg_ty, is_buf, out);
-    /* Win64 ARM64: >16B variadic byval aggregates (including HFA/HVA) pass indirectly
-     * via hidden pointer in 1 GP slot, matching cabi.c:classify_va_byval_gp_only. */
-    if (target->arch == PIR_ARCH_ARM64 && pir_os_is_win_abi(target->os) &&
-        is_buf && !out->is_empty && out->size > 16u && !out->is_indirect) {
-        out->is_indirect = true;
-        out->is_hfa      = false;
-        out->is_fp       = false;
-        out->mem_step    = 8u;
-        out->mem_align   = 8u;
-    }
-}
-
 /* Materialize a va_arg / va_arg_buf value from a resolved argument-slot pointer `slot_ptr`. */
 static void emit_va_arg_materialize(PirModule *mod, const PirTargetSpec *target,
                                     PirFunction *fn, PirBlockId dst_blk, PirInstIdVec *out,
@@ -290,7 +275,7 @@ static bool lower_va_arg_sysv_agg(PirModule *mod, const PirTargetSpec *target,
 
     PirOperand dst_buf = inst->operands[0];
     PirVaArgPlan plan;
-    plan_va_arg(mod, target, inst->aux_type, true, &plan);
+    pir_abi_plan_va_arg(mod, target, inst->aux_type, true, &plan);
     if (plan.is_empty) return false;
 
     PirValueId ap_v = pir_lower_ptr_op_to_val(mod, fn, b, head, inst->operands[1], ln, lc);
@@ -411,7 +396,7 @@ static bool lower_va_arg_reg_save(PirModule *mod, const PirTargetSpec *target,
 
     bool is_buf = (inst->op == PIR_OP_VA_ARG_BUF);
     PirVaArgPlan plan;
-    plan_va_arg(mod, target, is_buf ? inst->aux_type : inst->ty, is_buf, &plan);
+    pir_abi_plan_va_arg(mod, target, is_buf ? inst->aux_type : inst->ty, is_buf, &plan);
 
     VaRegSaveLayout ly;
     memset(&ly, 0, sizeof(ly));
@@ -487,7 +472,7 @@ static void lower_va_arg_ptr_cursor(PirModule *mod, const PirTargetSpec *target,
     uint32_t ln = inst->src_line, lc = inst->loc_idx;
     bool is_buf = (inst->op == PIR_OP_VA_ARG_BUF);
     PirVaArgPlan plan;
-    plan_va_arg(mod, target, is_buf ? inst->aux_type : inst->ty, is_buf, &plan);
+    pir_abi_plan_va_arg(mod, target, is_buf ? inst->aux_type : inst->ty, is_buf, &plan);
     if (plan.is_empty) return;
     PirValueId ap_v = pir_lower_ptr_op_to_val(mod, fn, b, out, is_buf ? inst->operands[1] : inst->operands[0], ln, lc);
     PirValueId cur_ptr = emit_va_cursor_consume(mod, target, fn, b, out, ap_v, 0u,
@@ -694,7 +679,7 @@ bool pir_lower_varargs(PirModule *mod, const PirTargetSpec *target, PirDiag *dia
                 const PirInst *ins = &fn->insts.data[fn->blocks.data[b].insts.data[j]];
                 if (ins->op == PIR_OP_VA_ARG && ins->ty.kind == PIR_TYPE_VECTOR) {
                     PirVaArgPlan vp;
-                    plan_va_arg(mod, target, ins->ty, false, &vp);
+                    pir_abi_plan_va_arg(mod, target, ins->ty, false, &vp);
                     if (vp.split_vec) { has_ov = true; break; }
                 }
             }
@@ -706,7 +691,7 @@ bool pir_lower_varargs(PirModule *mod, const PirTargetSpec *target, PirDiag *dia
                 bool do_split = false;
                 if (copy.op == PIR_OP_VA_ARG && copy.ty.kind == PIR_TYPE_VECTOR) {
                     PirVaArgPlan vp;
-                    plan_va_arg(mod, target, copy.ty, false, &vp);
+                    pir_abi_plan_va_arg(mod, target, copy.ty, false, &vp);
                     do_split = vp.split_vec;
                 }
                 if (do_split) {

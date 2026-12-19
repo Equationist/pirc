@@ -43,6 +43,7 @@ void pir_cfg_build(PirCfg *cfg, const PirFunction *fn) {
     }
 
     /* Extract CFG edges from each block's terminator. */
+    uint32_t *seen_stamp = NULL;
     for (uint32_t b = 0u; b < n; ++b) {
         const PirBlock *blk = &fn->blocks.data[b];
         if (blk->insts.len == 0u) {
@@ -63,12 +64,28 @@ void pir_cfg_build(PirCfg *cfg, const PirFunction *fn) {
                 add_unique_edge(cfg, b, inst->targets[0].target);
                 add_unique_edge(cfg, b, inst->targets[1].target);
                 break;
-            case PIR_OP_SWITCH:
-                add_unique_edge(cfg, b, inst->targets[0].target);
+            case PIR_OP_SWITCH: {
+                if (!seen_stamp) {
+                    seen_stamp = (uint32_t *)calloc(n, sizeof(uint32_t));
+                    if (!seen_stamp) abort();
+                }
+                uint32_t stamp = b + 1u;
+                PirBlockId def_to = inst->targets[0].target;
+                if (def_to < n && seen_stamp[def_to] != stamp) {
+                    seen_stamp[def_to] = stamp;
+                    PIR_VEC_PUSH(&cfg->succs[b], def_to);
+                    PIR_VEC_PUSH(&cfg->preds[def_to], b);
+                }
                 for (uint32_t k = 0u; k < inst->switch_case_count; ++k) {
-                    add_unique_edge(cfg, b, inst->switch_cases[k].target.target);
+                    PirBlockId cto = inst->switch_cases[k].target.target;
+                    if (cto < n && seen_stamp[cto] != stamp) {
+                        seen_stamp[cto] = stamp;
+                        PIR_VEC_PUSH(&cfg->succs[b], cto);
+                        PIR_VEC_PUSH(&cfg->preds[cto], b);
+                    }
                 }
                 break;
+            }
             case PIR_OP_RET:
             case PIR_OP_TAILCALL:
             case PIR_OP_TAILCALL_INDIRECT:
@@ -125,6 +142,7 @@ void pir_cfg_build(PirCfg *cfg, const PirFunction *fn) {
                 break;
         }
     }
+    free(seen_stamp);
 
     /* Iterative post-order DFS from entry block 0. */
     PirBlockId *stack_blk = (PirBlockId *)malloc(n * sizeof(PirBlockId));

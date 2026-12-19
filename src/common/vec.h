@@ -58,11 +58,6 @@ static inline void *pir_vec_grow_impl(void *ptr, uint32_t *cap, size_t elem_size
         (vec)->data[(vec)->len++] = (val);                                       \
     } while (0)
 
-#define PIR_VEC_CLEAR(vec) \
-    do {                   \
-        (vec)->len = 0u;   \
-    } while (0)
-
 #define PIR_VEC_FREE(vec)    \
     do {                     \
         free((vec)->data);   \

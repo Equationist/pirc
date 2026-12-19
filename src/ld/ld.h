@@ -79,11 +79,9 @@ typedef enum {
 typedef struct {
     uint64_t offset;
     uint32_t sym_idx;
-    uint32_t sub_sym_idx; /* UINT32_MAX unless Mach-O SUBTRACTOR pair */
     uint32_t type;        /* Format-specific relocation code */
     int64_t  addend;
     bool     has_addend;  /* True for ELF RELA / Mach-O ADDEND */
-    uint8_t  pcrel;       /* Mach-O r_pcrel */
     uint8_t  length;      /* Mach-O r_length (0=1B,1=2B,2=4B,3=8B) */
     uint8_t  is_extern;   /* Mach-O r_extern */
 } PirLdReloc;
@@ -98,7 +96,6 @@ typedef struct {
     uint32_t    fmt_type;    /* ELF sh_type / Mach-O section type */
     uint64_t    fmt_flags;   /* ELF sh_flags / Mach-O section flags / COFF Characteristics */
     uint64_t    src_vmaddr;  /* Original section vmaddr (Mach-O) */
-    uint32_t    orig_idx;    /* 0-based or 1-based section index in source file */
     PirLdReloc *relocs;
     uint32_t    reloc_len;
     uint32_t    reloc_cap;
@@ -213,8 +210,10 @@ typedef struct {
     size_t         raw_len;
     PirLdArMember *members;
     uint32_t       member_len;
+    uint32_t       member_cap;
     PirLdArSym    *syms;
     uint32_t       sym_len;
+    uint32_t       sym_cap;
 } PirLdArchive;
 
 typedef struct {
@@ -354,6 +353,7 @@ bool  pir_ld_check_urange(PirLdCtx *ctx, const PirLdObj *obj,
 uint32_t     pir_ld_global_find(const PirLdCtx *ctx, const char *name);
 uint32_t     pir_ld_global_get_or_add(PirLdCtx *ctx, const char *name);
 PirLdGlobal *pir_ld_define_linker_sym(PirLdCtx *ctx, const char *name, uint64_t val, bool provide_only);
+void         pir_ld_finalize_global_addrs(PirLdCtx *ctx, bool update_insec_vaddr);
 
 /* Dylib / DLL export table management */
 uint32_t pir_ld_add_dylib(PirLdCtx *ctx, const char *install_name,

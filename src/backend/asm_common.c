@@ -24,7 +24,7 @@ bool pir_asm_is_macho(const PirTargetSpec *target) {
     return pir_asm_obj_format(target) == PIR_OBJ_MACHO;
 }
 
-const char *pir_asm_sym_pfx(const PirTargetSpec *target) {
+static const char *pir_asm_sym_pfx(const PirTargetSpec *target) {
     return pir_asm_is_macho(target) ? "_" : "";
 }
 
@@ -63,7 +63,7 @@ MCond pir_asm_invert_cond(MCond c) {
     return MCOND_NE;
 }
 
-void pir_asm_emit_escaped_cstr(FILE *out, const char *s) {
+static void pir_asm_emit_escaped_cstr(FILE *out, const char *s) {
     fputc('"', out);
     if (s) {
         for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
@@ -483,7 +483,7 @@ void pir_asm_emit_dwarf_files(FILE *out, const PirModule *mod) {
     }
 }
 
-uint32_t pir_asm_dwarf_file_num(const PirModule *mod, PirFileId fid) {
+static uint32_t pir_asm_dwarf_file_num(const PirModule *mod, PirFileId fid) {
     for (uint32_t i = 0u; i < mod->files.len; ++i) {
         if (mod->files.data[i].id == fid) {
             return i + 1u;
@@ -2087,7 +2087,69 @@ void pir_asm_emit_blocks(FILE *out, const PirModule *mod, const PirTargetSpec *t
                                 jmp_op, use_bb_label, emit_inst, ctx, NULL);
 }
 
+static uint32_t const_pool_hash(uint64_t bits, uint8_t width) {
+    uint64_t x = bits ^ ((uint64_t)width * UINT64_C(0x9E3779B97F4A7C15));
+    x ^= x >> 30u;
+    x *= UINT64_C(0xBF58476D1CE4E5B9);
+    x ^= x >> 27u;
+    x *= UINT64_C(0x94D049BB133111EB);
+    x ^= x >> 31u;
+    return (uint32_t)x;
+}
+
+static void const_pool_rebuild_htab(PirConstPool *pool) {
+    uint32_t need = 64u;
+    while (need < pool->len * 2u + 16u) need <<= 1u;
+    if (need > pool->htab_cap) {
+        uint32_t *nh = (uint32_t *)realloc(pool->htab, (size_t)need * sizeof(uint32_t));
+        if (!nh) abort();
+        pool->htab     = nh;
+        pool->htab_cap = need;
+    }
+    memset(pool->htab, 0, (size_t)pool->htab_cap * sizeof(uint32_t));
+    uint32_t mask = pool->htab_cap - 1u;
+    for (uint32_t i = 0u; i < pool->len; ++i) {
+        uint32_t pos = const_pool_hash(pool->data[i].bits, pool->data[i].width) & mask;
+        while (pool->htab[pos] != 0u) pos = (pos + 1u) & mask;
+        pool->htab[pos] = i + 1u;
+    }
+    pool->htab_len = pool->len;
+}
+
 uint32_t pir_const_pool_add(PirConstPool *pool, uint64_t bits, uint8_t width) {
+    if (pool->len < pool->htab_len) {
+        /* Caller reset or truncated pool->len directly (e.g. pool->len = 0 between functions). */
+        pool->htab_len = 0u;
+    }
+    if (pool->len > 16u) {
+        if (pool->htab_len != pool->len || pool->htab_cap == 0u ||
+            (pool->len + 1u) * 2u >= pool->htab_cap) {
+            const_pool_rebuild_htab(pool);
+        }
+        uint32_t mask = pool->htab_cap - 1u;
+        uint32_t pos  = const_pool_hash(bits, width) & mask;
+        while (pool->htab[pos] != 0u) {
+            uint32_t idx = pool->htab[pos] - 1u;
+            if (pool->data[idx].bits == bits && pool->data[idx].width == width) {
+                return idx;
+            }
+            pos = (pos + 1u) & mask;
+        }
+        if (pool->len >= pool->cap) {
+            uint32_t ncap = pool->cap ? (pool->cap * 2u) : 16u;
+            PirConstEntry *nd = (PirConstEntry *)realloc(pool->data,
+                                                         (size_t)ncap * sizeof(PirConstEntry));
+            if (!nd) abort();
+            pool->data = nd;
+            pool->cap  = ncap;
+        }
+        uint32_t id = pool->len++;
+        pool->data[id].bits  = bits;
+        pool->data[id].width = width;
+        pool->htab[pos] = id + 1u;
+        pool->htab_len  = pool->len;
+        return id;
+    }
     for (uint32_t i = 0u; i < pool->len; ++i) {
         if (pool->data[i].bits == bits && pool->data[i].width == width) {
             return i;
@@ -2108,9 +2170,13 @@ uint32_t pir_const_pool_add(PirConstPool *pool, uint64_t bits, uint8_t width) {
 
 void pir_const_pool_free(PirConstPool *pool) {
     free(pool->data);
-    pool->data = NULL;
-    pool->len  = 0u;
-    pool->cap  = 0u;
+    free(pool->htab);
+    pool->data     = NULL;
+    pool->len      = 0u;
+    pool->cap      = 0u;
+    pool->htab     = NULL;
+    pool->htab_cap = 0u;
+    pool->htab_len = 0u;
 }
 
 void pir_asm_emit_const_pool(FILE *out, const PirTargetSpec *target, uint32_t fn_index,
@@ -2364,7 +2430,7 @@ bool pir_backend_emit_obj(const PirModule *mod, const PirTargetSpec *target,
  * Shared Symbol Matching & Sibling-ISA Assembly Helpers
  * ========================================================================= */
 
-bool pir_asm_strcasecmp(const char *a, const char *b) {
+static bool pir_asm_strcasecmp(const char *a, const char *b) {
     while (*a && *b) {
         unsigned char ca = (unsigned char)*a++;
         unsigned char cb = (unsigned char)*b++;

@@ -590,12 +590,12 @@ static bool licm_try_split_inv_base(PirModule *mod, PirFunction *fn, const PirTa
 /* Clean up dead pure non-trapping instructions inside lp after pointer strength reduction
  * so Rule 4c immediately observes exact remaining uses of the integer IV. */
 static void licm_cleanup_dead_loop_insts(const PirModule *mod, PirFunction *fn, const PirLoop *lp) {
+    uint32_t nvals = fn->values.len;
+    uint32_t *uses = pir_fn_build_use_counts(fn);
     bool any_removed = false;
     bool progress = true;
     while (progress) {
         progress = false;
-        uint32_t *uses = pir_fn_build_use_counts(fn);
-        uint32_t nvals = fn->values.len;
         for (uint32_t bi = 0u; bi < lp->blocks.len; ++bi) {
             PirBlockId b = lp->blocks.data[bi];
             uint32_t j = 0u;
@@ -605,7 +605,7 @@ static void licm_cleanup_dead_loop_insts(const PirModule *mod, PirFunction *fn, 
                 uint32_t eff = pir_inst_effects(mod, fn, ins);
                 if ((eff & (PIR_EFF_MAY_TRAP | PIR_EFF_MAY_WRITE_MEM | PIR_EFF_MEM_BARRIER |
                             PIR_EFF_REAL_CALL | PIR_EFF_CONTROL_FLOW)) == 0u &&
-                    ins->op != PIR_OP_DBG_DECLARE && ins->op != PIR_OP_DBG_VALUE) {
+                    !pir_inst_is_dbg(ins)) {
                     uint32_t rc = pir_inst_result_count(ins);
                     bool any_used = false;
                     for (uint32_t r = 0u; r < rc; ++r) {
@@ -616,6 +616,13 @@ static void licm_cleanup_dead_loop_insts(const PirModule *mod, PirFunction *fn, 
                         }
                     }
                     if (rc > 0u && !any_used) {
+                        for (uint32_t k = 0u; k < ins->operand_count; ++k) {
+                            if (ins->operands[k].kind == PIR_OPER_VAL &&
+                                ins->operands[k].u.val < nvals &&
+                                uses[ins->operands[k].u.val] > 0u) {
+                                uses[ins->operands[k].u.val]--;
+                            }
+                        }
                         licm_remove_inst_at(fn, b, j);
                         any_removed = true;
                         progress = true;
@@ -625,8 +632,8 @@ static void licm_cleanup_dead_loop_insts(const PirModule *mod, PirFunction *fn, 
                 j++;
             }
         }
-        free(uses);
     }
+    free(uses);
     if (any_removed) {
         pir_fn_sanitize_dbg_refs(fn);
     }
@@ -959,6 +966,8 @@ static bool licm_try_iv_sr(PirModule *mod, PirFunction *fn, const PirTargetSpec 
     bool any_changed = false;
     uint32_t orig_nparams = fn->blocks.data[h].params.len;
     uint32_t ptr_bits = (uint32_t)target->ptr_bytes * 8u;
+    uint32_t *val_uses = NULL;
+    uint32_t  val_uses_len = 0u;
 
     for (uint32_t pidx = 0u; pidx < orig_nparams; ++pidx) {
         PirValueId iv = fn->blocks.data[h].params.data[pidx];
@@ -1003,7 +1012,10 @@ static bool licm_try_iv_sr(PirModule *mod, PirFunction *fn, const PirTargetSpec 
         if (!step_ok || step_const < 1u || step_const > 16u) continue;
 
         /* Collect Rule 4a and Rule 4b pointer candidates driven by iv. */
-        uint32_t *val_uses = pir_fn_build_use_counts(fn);
+        if (!val_uses) {
+            val_uses     = pir_fn_build_use_counts(fn);
+            val_uses_len = fn->values.len;
+        }
         PIR_VEC(IvPtrCand)  cands  = {0};
         PIR_VEC(IvPtrGroup) groups = {0};
         uint32_t n_4a_groups = 0u;
@@ -1206,7 +1218,6 @@ static bool licm_try_iv_sr(PirModule *mod, PirFunction *fn, const PirTargetSpec 
                 PIR_VEC_PUSH(&cands, cand);
             }
         }
-        free(val_uses);
 
         /* Enforce Rule 4a/4b group caps and loop_rotate 8-param budget. */
         bool allow_4b = (n_4b_groups > 0u && n_4a_groups + n_4b_groups <= 3u);
@@ -1237,6 +1248,7 @@ static bool licm_try_iv_sr(PirModule *mod, PirFunction *fn, const PirTargetSpec 
                 PirBlockId pre = pir_loop_ensure_preheader(mod, fn, cfg, lp);
                 PIR_VEC_FREE(&groups);
                 PIR_VEC_FREE(&cands);
+                free(val_uses);
                 if (pre != PIR_INVALID_ID && fn->blocks.len != prev_nblks) {
                     *rebuilt_needed = true;
                     return true;
@@ -1450,6 +1462,9 @@ static bool licm_try_iv_sr(PirModule *mod, PirFunction *fn, const PirTargetSpec 
 
             /* Remove now-dead pure indexing arithmetic inside lp so Rule 4c sees exact IV uses. */
             licm_cleanup_dead_loop_insts(mod, fn, lp);
+            free(val_uses);
+            val_uses     = NULL;
+            val_uses_len = 0u;
         }
 
         PIR_VEC_FREE(&groups);
@@ -1510,12 +1525,13 @@ static bool licm_try_iv_sr(PirModule *mod, PirFunction *fn, const PirTargetSpec 
             }
 
             /* Verify exact use counts across entire function (no other uses inside or outside loop). */
-            uint32_t *uses = pir_fn_build_use_counts(fn);
-            uint32_t nv = fn->values.len;
-            bool exact_uses = (iv < nv && uses[iv] == 1u) &&
-                              (iv_next_val < nv && uses[iv_next_val] == 2u) &&
-                              (cond_val < nv && uses[cond_val] == 1u);
-            free(uses);
+            if (!val_uses) {
+                val_uses     = pir_fn_build_use_counts(fn);
+                val_uses_len = fn->values.len;
+            }
+            bool exact_uses = (iv < val_uses_len && val_uses[iv] == 1u) &&
+                              (iv_next_val < val_uses_len && val_uses[iv_next_val] == 2u) &&
+                              (cond_val < val_uses_len && val_uses[cond_val] == 1u);
             if (!exact_uses) continue;
 
             /* Verify inv_limit >= 1 is proven on entry to the loop. */
@@ -1539,10 +1555,14 @@ static bool licm_try_iv_sr(PirModule *mod, PirFunction *fn, const PirTargetSpec 
             mut_cmp->operands[0] = pir_op_val(iv_next_val, iv_ty);
             mut_cmp->operands[1] = pir_op_imm_i(0u, false, iv_ty);
 
+            free(val_uses);
+            val_uses     = NULL;
+            val_uses_len = 0u;
             any_changed = true;
         }
     }
 
+    free(val_uses);
     return any_changed;
 }
 
@@ -2255,8 +2275,29 @@ static void hoist_inst(PirFunction *fn, PirBlockId from_b, uint32_t idx, PirBloc
     }
 }
 
-void pir_opt_licm(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) {
-    if (fn->blocks.len == 0u) return;
+/* Sort loop indices innermost-first (smallest block count first, stable). */
+static uint32_t *licm_sort_loops_innermost(const PirLoopInfo *li) {
+    uint32_t nl = li->loops.len;
+    if (nl == 0u) return NULL;
+    uint32_t *order = (uint32_t *)malloc(nl * sizeof(uint32_t));
+    if (!order) abort();
+    for (uint32_t i = 0u; i < nl; ++i) order[i] = i;
+    for (uint32_t i = 1u; i < nl; ++i) {
+        uint32_t key = order[i];
+        uint32_t ksz = li->loops.data[key].blocks.len;
+        uint32_t k = i;
+        while (k > 0u && li->loops.data[order[k - 1u]].blocks.len > ksz) {
+            order[k] = order[k - 1u];
+            k--;
+        }
+        order[k] = key;
+    }
+    return order;
+}
+
+bool pir_opt_licm(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) {
+    if (fn->blocks.len == 0u) return false;
+    bool overall_changed = false;
 
     for (uint32_t round = 0u; round < 64u; ++round) {
         PirCfg cfg;
@@ -2269,20 +2310,8 @@ void pir_opt_licm(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) 
         bool rebuilt_needed = false;
         bool hoisted_any    = false;
 
-        /* Sort loop indices innermost-first (smallest block count first). */
         uint32_t nl = li.loops.len;
-        uint32_t *order = nl ? (uint32_t *)malloc(nl * sizeof(uint32_t)) : NULL;
-        if (nl && !order) abort();
-        for (uint32_t i = 0u; i < nl; ++i) order[i] = i;
-        for (uint32_t i = 0u; i < nl; ++i) {
-            for (uint32_t j = i + 1u; j < nl; ++j) {
-                if (li.loops.data[order[j]].blocks.len < li.loops.data[order[i]].blocks.len) {
-                    uint32_t tmp = order[i];
-                    order[i] = order[j];
-                    order[j] = tmp;
-                }
-            }
-        }
+        uint32_t *order = licm_sort_loops_innermost(&li);
 
         LicmNonEsc non_esc;
         non_esc.non_esc = pir_fn_find_nonescaping_allocas(mod, fn, true, NULL, NULL, NULL);
@@ -2401,16 +2430,18 @@ void pir_opt_licm(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) 
         pir_dom_destroy(&dom);
         pir_cfg_destroy(&cfg);
 
+        if (rebuilt_needed || hoisted_any) overall_changed = true;
         if (!rebuilt_needed && !hoisted_any) break;
     }
+    return overall_changed;
 }
 
 /* Localize entry/outer-block PIR_OP_ADDR definitions into call-free innermost loop preheaders
  * when the function contains calls elsewhere. This shrinks symbol-address live ranges so they
  * no longer cross unrelated calls and can occupy free caller-saved GPRs instead of spilling or
  * rematerializing inside hot inner loops (e.g. BiCGSTAB AXPY in bwaves, stencils in imagick). */
-static void licm_localize_loop_addrs(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) {
-    if (!target || target->caps.alloc_gpr < 10u || fn->blocks.len < 2u) return;
+static bool licm_localize_loop_addrs(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) {
+    if (!target || target->caps.alloc_gpr < 10u || fn->blocks.len < 2u) return false;
 
     bool fn_has_call = false;
     for (uint32_t b = 0u; b < fn->blocks.len && !fn_has_call; ++b) {
@@ -2423,7 +2454,8 @@ static void licm_localize_loop_addrs(PirModule *mod, PirFunction *fn, const PirT
             }
         }
     }
-    if (!fn_has_call) return;
+    if (!fn_has_call) return false;
+    bool any_localized = false;
 
     PirCfg cfg;
     PirDom dom;
@@ -2515,6 +2547,7 @@ static void licm_localize_loop_addrs(PirModule *mod, PirFunction *fn, const PirT
             ci.results[0] = nv;
             pir_block_insert_inst_at(fn, pre, fn->blocks.data[pre].insts.len - 1u, ci);
             new_addrs[e] = nv;
+            any_localized = true;
         }
 
         /* Rewrite uses of ext_addrs[e] -> new_addrs[e] inside lp and pre's jmp args. */
@@ -2564,14 +2597,16 @@ static void licm_localize_loop_addrs(PirModule *mod, PirFunction *fn, const PirT
     pir_loops_destroy(&li);
     pir_dom_destroy(&dom);
     pir_cfg_destroy(&cfg);
+    return any_localized;
 }
 
 /* Late affine pointer IV strength reduction for i32 [unsafe_s] loop IVs on 64-bit targets,
  * plus preheader symbol-address localization for call-free inner loops.
  * Runs after DSE, loop_vec, loop_unroll, and slp_vec so alias/stride disambiguation on
  * `ptr_add(base, mul(sext(iv), stride))` remains fully visible to all earlier passes. */
-void pir_opt_iv_sr_late(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) {
-    if (!target || fn->blocks.len == 0u) return;
+bool pir_opt_iv_sr_late(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) {
+    if (!target || fn->blocks.len == 0u) return false;
+    bool overall_changed = false;
 
     if (target->ptr_bytes == 8u) {
         for (uint32_t iter = 0u; iter < 16u; ++iter) {
@@ -2590,19 +2625,7 @@ void pir_opt_iv_sr_late(PirModule *mod, PirFunction *fn, const PirTargetSpec *ta
                 break;
             }
 
-            uint32_t *order = (uint32_t *)malloc(nl * sizeof(uint32_t));
-            if (!order) abort();
-            for (uint32_t i = 0u; i < nl; ++i) order[i] = i;
-            for (uint32_t i = 1u; i < nl; ++i) {
-                uint32_t key = order[i];
-                uint32_t ksz = li.loops.data[key].blocks.len;
-                uint32_t k = i;
-                while (k > 0u && li.loops.data[order[k - 1u]].blocks.len > ksz) {
-                    order[k] = order[k - 1u];
-                    k--;
-                }
-                order[k] = key;
-            }
+            uint32_t *order = licm_sort_loops_innermost(&li);
 
             bool changed = false;
             bool rebuilt_needed = false;
@@ -2621,9 +2644,11 @@ void pir_opt_iv_sr_late(PirModule *mod, PirFunction *fn, const PirTargetSpec *ta
             pir_dom_destroy(&dom);
             pir_cfg_destroy(&cfg);
 
+            if (changed || rebuilt_needed) overall_changed = true;
             if (!changed && !rebuilt_needed) break;
         }
     }
 
-    licm_localize_loop_addrs(mod, fn, target);
+    if (licm_localize_loop_addrs(mod, fn, target)) overall_changed = true;
+    return overall_changed;
 }

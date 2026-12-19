@@ -78,10 +78,6 @@ char *boot_arena_strndup(BootArena *a, const char *s, size_t len) {
     return p;
 }
 
-char *boot_arena_strdup(BootArena *a, const char *s) {
-    return boot_arena_strndup(a, s, strlen(s));
-}
-
 /* ========================================================================= */
 /* Deterministic FNV-1a String Interner                                      */
 /* ========================================================================= */
@@ -815,33 +811,41 @@ static Tmpl *tmpl_new(BootArena *a, TmplKind k) {
 }
 
 static Tmpl *parse_tmpl(PmlParser *p);
+static Pat *parse_pat(PmlParser *p);
 
-static Tmpl *parse_tmpl_ctor_args(PmlParser *p, NodeKind nk, const char *sugar_tag) {
-    Tmpl *t = tmpl_new(&p->spec->arena, TMPL_NODE);
-    t->node_kind = nk;
-    t->name = sugar_tag;
+static bool parse_ctor_args(PmlParser *p, NodeKind nk,
+                            void *(*parse_elem)(PmlParser *),
+                            void *(*make_default)(PmlParser *),
+                            void ***out_kids, uint32_t *out_nkids,
+                            const char *kind_label) {
+    *out_kids = NULL;
+    *out_nkids = 0;
 
     if (peek(p, 0)->kind != PT_LPAREN) {
         if (nk != NODE_SUGAR) {
-            uint32_t min_s = node_min_slots(nk);
-            t->nkids = min_s;
-            if (min_s > 0) {
-                t->kids = (Tmpl **)boot_arena_alloc(&p->spec->arena, sizeof(Tmpl *) * min_s, _Alignof(Tmpl *));
+            uint32_t nslots = node_min_slots(nk);
+            *out_nkids = nslots;
+            if (nslots > 0) {
+                void **kids = (void **)boot_arena_alloc(&p->spec->arena, sizeof(void *) * nslots, _Alignof(void *));
+                if (make_default) {
+                    for (uint32_t i = 0; i < nslots; i++) kids[i] = make_default(p);
+                }
+                *out_kids = kids;
             }
         }
-        return t;
+        return true;
     }
     advance(p); /* '(' */
 
-    Tmpl *args[32];
+    void *args[32];
     const char *arg_names[32];
     uint32_t nargs = 0;
     bool has_named = false;
 
     while (peek(p, 0)->kind != PT_RPAREN && peek(p, 0)->kind != PT_EOF && !p->failed) {
         if (nargs >= 32) {
-            pml_error(p, peek(p, 0)->line, peek(p, 0)->col, "too many constructor arguments");
-            return NULL;
+            pml_error(p, peek(p, 0)->line, peek(p, 0)->col, "too many %s arguments", kind_label);
+            return false;
         }
         const char *aname = NULL;
         if (peek(p, 0)->kind == PT_IDENT && peek(p, 1)->kind == PT_EQ) {
@@ -849,33 +853,35 @@ static Tmpl *parse_tmpl_ctor_args(PmlParser *p, NodeKind nk, const char *sugar_t
             advance(p); /* '=' */
             has_named = true;
         }
-        Tmpl *val = parse_tmpl(p);
-        if (!val) return NULL;
+        void *val = parse_elem(p);
+        if (!val) return false;
         args[nargs] = val;
         arg_names[nargs] = aname;
         nargs++;
-        if (peek(p, 0)->kind == PT_COMMA) {
-            advance(p);
-        } else {
-            break;
-        }
+        if (peek(p, 0)->kind == PT_COMMA) advance(p);
+        else break;
     }
-    if (!expect_tok(p, PT_RPAREN, "')'")) return NULL;
+    if (!expect_tok(p, PT_RPAREN, "')'")) return false;
 
     if (nk == NODE_SUGAR) {
-        t->nkids = nargs;
+        *out_nkids = nargs;
         if (nargs > 0) {
-            t->kids = (Tmpl **)boot_arena_alloc(&p->spec->arena, sizeof(Tmpl *) * nargs, _Alignof(Tmpl *));
-            memcpy(t->kids, args, sizeof(Tmpl *) * nargs);
+            void **kids = (void **)boot_arena_alloc(&p->spec->arena, sizeof(void *) * nargs, _Alignof(void *));
+            memcpy(kids, args, sizeof(void *) * nargs);
+            *out_kids = kids;
         }
-        return t;
+        return true;
     }
 
     uint32_t nslots = node_min_slots(nk);
     if (nargs > nslots && !has_named) nslots = nargs;
-    t->nkids = nslots;
+    *out_nkids = nslots;
+    void **kids = NULL;
     if (nslots > 0) {
-        t->kids = (Tmpl **)boot_arena_alloc(&p->spec->arena, sizeof(Tmpl *) * nslots, _Alignof(Tmpl *));
+        kids = (void **)boot_arena_alloc(&p->spec->arena, sizeof(void *) * nslots, _Alignof(void *));
+        if (make_default) {
+            for (uint32_t i = 0; i < nslots; i++) kids[i] = make_default(p);
+        }
     }
     uint32_t pos_idx = 0;
     for (uint32_t i = 0; i < nargs; i++) {
@@ -883,16 +889,27 @@ static Tmpl *parse_tmpl_ctor_args(PmlParser *p, NodeKind nk, const char *sugar_t
             int32_t slot = node_slot_index(nk, arg_names[i]);
             if (slot < 0) {
                 pml_error(p, peek(p, 0)->line, peek(p, 0)->col,
-                          "unknown named field '%s' for %s", arg_names[i], node_kind_name(nk));
-                return NULL;
+                          "unknown %s field '%s' for %s", kind_label, arg_names[i], node_kind_name(nk));
+                return false;
             }
-            t->kids[(uint32_t)slot] = args[i];
-        } else {
-            if (pos_idx < nslots) {
-                t->kids[pos_idx++] = args[i];
-            }
+            kids[(uint32_t)slot] = args[i];
+        } else if (pos_idx < nslots) {
+            kids[pos_idx++] = args[i];
         }
     }
+    *out_kids = kids;
+    return true;
+}
+
+static void *parse_tmpl_elem(PmlParser *p) { return parse_tmpl(p); }
+
+static Tmpl *parse_tmpl_ctor_args(PmlParser *p, NodeKind nk, const char *sugar_tag) {
+    Tmpl *t = tmpl_new(&p->spec->arena, TMPL_NODE);
+    t->node_kind = nk;
+    t->name = sugar_tag;
+    void **kids = NULL;
+    if (!parse_ctor_args(p, nk, parse_tmpl_elem, NULL, &kids, &t->nkids, "constructor")) return NULL;
+    t->kids = (Tmpl **)kids;
     return t;
 }
 
@@ -1253,79 +1270,16 @@ static Pat *pat_new(BootArena *a, PatKind k) {
 
 static Pat *parse_pat(PmlParser *p);
 
+static void *parse_pat_elem(PmlParser *p) { return parse_pat(p); }
+static void *make_pat_wild(PmlParser *p) { return pat_new(&p->spec->arena, PAT_WILD); }
+
 static Pat *parse_pat_ctor(PmlParser *p, NodeKind nk, const char *sugar_tag) {
     Pat *pt = pat_new(&p->spec->arena, PAT_NODE);
     pt->node_kind = nk;
     pt->name = sugar_tag;
-
-    if (peek(p, 0)->kind != PT_LPAREN) {
-        if (nk != NODE_SUGAR) {
-            uint32_t nslots = node_min_slots(nk);
-            pt->nkids = nslots;
-            if (nslots > 0) {
-                pt->kids = (Pat **)boot_arena_alloc(&p->spec->arena, sizeof(Pat *) * nslots, _Alignof(Pat *));
-                for (uint32_t i = 0; i < nslots; i++) pt->kids[i] = pat_new(&p->spec->arena, PAT_WILD);
-            }
-        }
-        return pt;
-    }
-    advance(p); /* '(' */
-
-    Pat *args[32];
-    const char *arg_names[32];
-    uint32_t nargs = 0;
-    bool has_named = false;
-    while (peek(p, 0)->kind != PT_RPAREN && peek(p, 0)->kind != PT_EOF && !p->failed) {
-        if (nargs >= 32) {
-            pml_error(p, peek(p, 0)->line, peek(p, 0)->col, "too many pattern arguments");
-            return NULL;
-        }
-        const char *aname = NULL;
-        if (peek(p, 0)->kind == PT_IDENT && peek(p, 1)->kind == PT_EQ) {
-            aname = advance(p)->text;
-            advance(p);
-            has_named = true;
-        }
-        Pat *sub = parse_pat(p);
-        if (!sub) return NULL;
-        args[nargs] = sub;
-        arg_names[nargs] = aname;
-        nargs++;
-        if (peek(p, 0)->kind == PT_COMMA) advance(p);
-        else break;
-    }
-    if (!expect_tok(p, PT_RPAREN, "')'")) return NULL;
-
-    if (nk == NODE_SUGAR) {
-        pt->nkids = nargs;
-        if (nargs > 0) {
-            pt->kids = (Pat **)boot_arena_alloc(&p->spec->arena, sizeof(Pat *) * nargs, _Alignof(Pat *));
-            memcpy(pt->kids, args, sizeof(Pat *) * nargs);
-        }
-        return pt;
-    }
-
-    uint32_t nslots = node_min_slots(nk);
-    if (nargs > nslots && !has_named) nslots = nargs;
-    pt->nkids = nslots;
-    if (nslots > 0) {
-        pt->kids = (Pat **)boot_arena_alloc(&p->spec->arena, sizeof(Pat *) * nslots, _Alignof(Pat *));
-        for (uint32_t i = 0; i < nslots; i++) pt->kids[i] = pat_new(&p->spec->arena, PAT_WILD);
-    }
-    uint32_t pos_idx = 0;
-    for (uint32_t i = 0; i < nargs; i++) {
-        if (arg_names[i]) {
-            int32_t slot = node_slot_index(nk, arg_names[i]);
-            if (slot < 0) {
-                pml_error(p, peek(p, 0)->line, peek(p, 0)->col,
-                          "unknown pattern field '%s' for %s", arg_names[i], node_kind_name(nk));
-                return NULL;
-            }
-            pt->kids[(uint32_t)slot] = args[i];
-        } else if (pos_idx < nslots) {
-            pt->kids[pos_idx++] = args[i];
-        }
-    }
+    void **kids = NULL;
+    if (!parse_ctor_args(p, nk, parse_pat_elem, make_pat_wild, &kids, &pt->nkids, "pattern")) return NULL;
+    pt->kids = (Pat **)kids;
     return pt;
 }
 
@@ -1767,7 +1721,6 @@ static bool parse_lexer_section(PmlParser *p) {
                 free(kws);
                 return false;
             }
-            char qch = (char)(q1->kind == PT_CHAR ? q1->ival : (unsigned char)q1->text[0]);
             EscapeMode em = ESC_C;
             bool phash = false;
             if (is_ident(esc, "escape_pascal")) {
@@ -1777,7 +1730,6 @@ static bool parse_lexer_section(PmlParser *p) {
                 em = ESC_RAW;
             }
             if (lx->n_string_lits == 0) {
-                lx->string_quote = qch;
                 lx->string_escape = em;
                 lx->string_pascal_hash = phash;
             }
@@ -2389,7 +2341,6 @@ bool pml_load_string(PmlSpec *spec, const char *src, const char *filename, FILE 
     spec->policy.legacy_pascal_builtins = true;
     spec->policy.struct_tags_are_types = true;
 
-    spec->lexer.string_quote = '"';
     spec->lexer.string_escape = ESC_C;
 
     const char **syms = NULL;
@@ -2434,6 +2385,18 @@ bool pml_load_string(PmlSpec *spec, const char *src, const char *filename, FILE 
             for (uint32_t j = 0; j < spec->ops[i].narms; j++) {
                 resolve_peg_rule_ids(spec, spec->ops[i].arms[j].expr);
             }
+            int32_t aid = -1;
+            const char *cands[3] = { spec->ops[i].atom_rule, "atom", "primary" };
+            for (int c = 0; c < 3 && aid < 0; c++) {
+                if (!cands[c]) continue;
+                for (uint32_t r = 0; r < spec->nrules; r++) {
+                    if (spec->rules[r].name == cands[c] || strcmp(spec->rules[r].name, cands[c]) == 0) {
+                        aid = (int32_t)r;
+                        break;
+                    }
+                }
+            }
+            spec->ops[i].atom_rule_id = aid;
         }
     }
 

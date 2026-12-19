@@ -31,26 +31,8 @@ static void emit_add_off(MInstVec *out, MPReg dst, MPReg base, int64_t off,
 static void emit_mem_at_off(MInstVec *out, bool is_load, MPReg reg,
                             MPReg base, int64_t off, uint8_t width, bool is_signed,
                             MPReg addr_scratch, uint32_t loc) {
-    bool is_fp = rv32_is_fp_preg(reg);
-    MOpcode op = is_load ? (is_fp ? MI_RV32_FLD : MI_RV32_LD)
-                         : (is_fp ? MI_RV32_FST : MI_RV32_ST);
-    uint8_t mw = is_fp ? ((width == 8u) ? 8u : 4u)
-                       : ((width == 1u || width == 2u) ? width : 4u);
-    if (off >= -2048 && off <= 2047) {
-        MInst m = minst_make_3(op, mw, loc,
-                               is_load ? mop_preg_def(reg) : mop_preg_use(reg),
-                               mop_preg_use(base), mop_imm(off));
-        m.is_signed = is_signed;
-        PIR_VEC_PUSH(out, m);
-        return;
-    }
-    MPReg addr = (is_load && !is_fp && reg != base) ? reg : addr_scratch;
-    emit_add_off(out, addr, base, off, addr, loc);
-    MInst m = minst_make_3(op, mw, loc,
-                           is_load ? mop_preg_def(reg) : mop_preg_use(reg),
-                           mop_preg_use(addr), mop_imm(0));
-    m.is_signed = is_signed;
-    PIR_VEC_PUSH(out, m);
+    pir_frame_emit_rv_mem_off(out, 4u, -2048, 2047, is_load, rv32_is_fp_preg(reg),
+                              reg, base, off, width, is_signed, addr_scratch, loc);
 }
 
 static void emit_sp_adj(MInstVec *out, int64_t delta, MPReg scratch, uint32_t loc) {

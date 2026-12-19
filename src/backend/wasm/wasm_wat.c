@@ -19,31 +19,6 @@ static const char *valtype_str(WasmValType vt) {
     return "i32";
 }
 
-static void wat_write_str(FILE *out, const char *s) {
-    fputc('"', out);
-    for (const unsigned char *p = (const unsigned char *)s; p && *p; ++p) {
-        if (*p == '"' || *p == '\\') {
-            fputc('\\', out);
-            fputc((int)*p, out);
-        } else if (*p >= 0x20u && *p <= 0x7Eu) {
-            fputc((int)*p, out);
-        } else {
-            fprintf(out, "\\%02x", (unsigned)*p);
-        }
-    }
-    fputc('"', out);
-}
-
-static void wat_write_comment_name(FILE *out, const char *s) {
-    for (const unsigned char *p = (const unsigned char *)s; p && *p; ++p) {
-        if (*p < 0x20u || *p > 0x7Eu || *p == ';' || *p == '(' || *p == ')') {
-            fputc('_', out);
-        } else {
-            fputc((int)*p, out);
-        }
-    }
-}
-
 static void wat_write_bytes(FILE *out, const uint8_t *bytes, uint32_t len) {
     fputc('"', out);
     for (uint32_t i = 0u; i < len; ++i) {
@@ -58,6 +33,20 @@ static void wat_write_bytes(FILE *out, const uint8_t *bytes, uint32_t len) {
         }
     }
     fputc('"', out);
+}
+
+static void wat_write_str(FILE *out, const char *s) {
+    wat_write_bytes(out, (const uint8_t *)s, s ? (uint32_t)strlen(s) : 0u);
+}
+
+static void wat_write_comment_name(FILE *out, const char *s) {
+    for (const unsigned char *p = (const unsigned char *)s; p && *p; ++p) {
+        if (*p < 0x20u || *p > 0x7Eu || *p == ';' || *p == '(' || *p == ')') {
+            fputc('_', out);
+        } else {
+            fputc((int)*p, out);
+        }
+    }
 }
 
 static void wat_write_indent(FILE *out, uint32_t depth) {
@@ -124,7 +113,6 @@ static void wat_write_inst(FILE *out, const WasmInst *wi, uint32_t *indent) {
 
     switch (wi->op) {
         case WASM_OP_UNREACHABLE: fputs("unreachable\n", out); break;
-        case WASM_OP_NOP:         fputs("nop\n", out); break;
         case WASM_OP_BLOCK:
             fputs("block", out);
             wat_write_block_type(out, wi->block_type);
@@ -174,25 +162,14 @@ static void wat_write_inst(FILE *out, const WasmInst *wi, uint32_t *indent) {
         case WASM_OP_I64_LOAD:     wat_write_mem_op(out, "i64.load",     wi, 3u); fputc('\n', out); break;
         case WASM_OP_F32_LOAD:     wat_write_mem_op(out, "f32.load",     wi, 2u); fputc('\n', out); break;
         case WASM_OP_F64_LOAD:     wat_write_mem_op(out, "f64.load",     wi, 3u); fputc('\n', out); break;
-        case WASM_OP_I32_LOAD8_S:  wat_write_mem_op(out, "i32.load8_s",  wi, 0u); fputc('\n', out); break;
         case WASM_OP_I32_LOAD8_U:  wat_write_mem_op(out, "i32.load8_u",  wi, 0u); fputc('\n', out); break;
-        case WASM_OP_I32_LOAD16_S: wat_write_mem_op(out, "i32.load16_s", wi, 1u); fputc('\n', out); break;
         case WASM_OP_I32_LOAD16_U: wat_write_mem_op(out, "i32.load16_u", wi, 1u); fputc('\n', out); break;
-        case WASM_OP_I64_LOAD8_S:  wat_write_mem_op(out, "i64.load8_s",  wi, 0u); fputc('\n', out); break;
-        case WASM_OP_I64_LOAD8_U:  wat_write_mem_op(out, "i64.load8_u",  wi, 0u); fputc('\n', out); break;
-        case WASM_OP_I64_LOAD16_S: wat_write_mem_op(out, "i64.load16_s", wi, 1u); fputc('\n', out); break;
-        case WASM_OP_I64_LOAD16_U: wat_write_mem_op(out, "i64.load16_u", wi, 1u); fputc('\n', out); break;
-        case WASM_OP_I64_LOAD32_S: wat_write_mem_op(out, "i64.load32_s", wi, 2u); fputc('\n', out); break;
-        case WASM_OP_I64_LOAD32_U: wat_write_mem_op(out, "i64.load32_u", wi, 2u); fputc('\n', out); break;
         case WASM_OP_I32_STORE:    wat_write_mem_op(out, "i32.store",    wi, 2u); fputc('\n', out); break;
         case WASM_OP_I64_STORE:    wat_write_mem_op(out, "i64.store",    wi, 3u); fputc('\n', out); break;
         case WASM_OP_F32_STORE:    wat_write_mem_op(out, "f32.store",    wi, 2u); fputc('\n', out); break;
         case WASM_OP_F64_STORE:    wat_write_mem_op(out, "f64.store",    wi, 3u); fputc('\n', out); break;
         case WASM_OP_I32_STORE8:   wat_write_mem_op(out, "i32.store8",   wi, 0u); fputc('\n', out); break;
         case WASM_OP_I32_STORE16:  wat_write_mem_op(out, "i32.store16",  wi, 1u); fputc('\n', out); break;
-        case WASM_OP_I64_STORE8:   wat_write_mem_op(out, "i64.store8",   wi, 0u); fputc('\n', out); break;
-        case WASM_OP_I64_STORE16:  wat_write_mem_op(out, "i64.store16",  wi, 1u); fputc('\n', out); break;
-        case WASM_OP_I64_STORE32:  wat_write_mem_op(out, "i64.store32",  wi, 2u); fputc('\n', out); break;
         case WASM_OP_MEMORY_SIZE:  fputs("memory.size\n", out); break;
         case WASM_OP_MEMORY_GROW:  fputs("memory.grow\n", out); break;
         case WASM_OP_MEMORY_COPY:  fputs("memory.copy\n", out); break;
@@ -284,30 +261,22 @@ static void wat_write_inst(FILE *out, const WasmInst *wi, uint32_t *indent) {
         case WASM_OP_F32_CEIL:     fputs("f32.ceil\n", out); break;
         case WASM_OP_F32_FLOOR:    fputs("f32.floor\n", out); break;
         case WASM_OP_F32_TRUNC:    fputs("f32.trunc\n", out); break;
-        case WASM_OP_F32_NEAREST:  fputs("f32.nearest\n", out); break;
         case WASM_OP_F32_SQRT:     fputs("f32.sqrt\n", out); break;
         case WASM_OP_F32_ADD:      fputs("f32.add\n", out); break;
         case WASM_OP_F32_SUB:      fputs("f32.sub\n", out); break;
         case WASM_OP_F32_MUL:      fputs("f32.mul\n", out); break;
         case WASM_OP_F32_DIV:      fputs("f32.div\n", out); break;
-        case WASM_OP_F32_MIN:      fputs("f32.min\n", out); break;
-        case WASM_OP_F32_MAX:      fputs("f32.max\n", out); break;
-        case WASM_OP_F32_COPYSIGN: fputs("f32.copysign\n", out); break;
 
         case WASM_OP_F64_ABS:      fputs("f64.abs\n", out); break;
         case WASM_OP_F64_NEG:      fputs("f64.neg\n", out); break;
         case WASM_OP_F64_CEIL:     fputs("f64.ceil\n", out); break;
         case WASM_OP_F64_FLOOR:    fputs("f64.floor\n", out); break;
         case WASM_OP_F64_TRUNC:    fputs("f64.trunc\n", out); break;
-        case WASM_OP_F64_NEAREST:  fputs("f64.nearest\n", out); break;
         case WASM_OP_F64_SQRT:     fputs("f64.sqrt\n", out); break;
         case WASM_OP_F64_ADD:      fputs("f64.add\n", out); break;
         case WASM_OP_F64_SUB:      fputs("f64.sub\n", out); break;
         case WASM_OP_F64_MUL:      fputs("f64.mul\n", out); break;
         case WASM_OP_F64_DIV:      fputs("f64.div\n", out); break;
-        case WASM_OP_F64_MIN:      fputs("f64.min\n", out); break;
-        case WASM_OP_F64_MAX:      fputs("f64.max\n", out); break;
-        case WASM_OP_F64_COPYSIGN: fputs("f64.copysign\n", out); break;
 
         case WASM_OP_I32_WRAP_I64:        fputs("i32.wrap_i64\n", out); break;
         case WASM_OP_I32_TRUNC_F32_S:     fputs("i32.trunc_f32_s\n", out); break;

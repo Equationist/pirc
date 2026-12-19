@@ -489,11 +489,9 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
         }
 
-        case MI_A64_ADC: case MI_A64_ADCS:
-        case MI_A64_SBC: case MI_A64_SBCS: {
-            uint32_t op = (ins->op == MI_A64_SBC || ins->op == MI_A64_SBCS) ? 1u : 0u;
-            uint32_t s  = (ins->op == MI_A64_ADCS || ins->op == MI_A64_SBCS) ? 1u : 0u;
-            emit32(ctx, (sf << 31u) | (op << 30u) | (s << 29u) | 0x1A000000u
+        case MI_A64_ADCS: case MI_A64_SBCS: {
+            uint32_t op = (ins->op == MI_A64_SBCS) ? 1u : 0u;
+            emit32(ctx, (sf << 31u) | (op << 30u) | (1u << 29u) | 0x1A000000u
                       | (gp_num(ins->ops[2].u.preg) << 16u)
                       | (gp_num(ins->ops[1].u.preg) << 5u) | gp_num(ins->ops[0].u.preg));
             return true;
@@ -599,12 +597,6 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
         }
 
-        case MI_A64_MVN:
-            /* ORN rd, xzr, rm */
-            emit32(ctx, (sf << 31u) | 0x2A2003E0u
-                      | (gp_num(ins->ops[1].u.preg) << 16u) | gp_num(ins->ops[0].u.preg));
-            return true;
-
         case MI_A64_CLZ:
             emit32(ctx, (sf << 31u) | 0x5AC01000u
                       | (gp_num(ins->ops[1].u.preg) << 5u) | gp_num(ins->ops[0].u.preg));
@@ -652,12 +644,6 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             }
             return true;
         }
-
-        case MI_A64_TST_RR:
-            emit32(ctx, (sf << 31u) | 0x6A000000u
-                      | (gp_num(ins->ops[1].u.preg) << 16u)
-                      | (gp_num(ins->ops[0].u.preg) << 5u) | 31u);
-            return true;
 
         case MI_A64_CMP_RI:
             enc_addsub_imm(ctx, sf, true, true, 31u, gp_num(ins->ops[0].u.preg),
@@ -1054,22 +1040,19 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
         }
 
-        case MI_A64_VAND: case MI_A64_VORR: case MI_A64_VEOR:
-        case MI_A64_VBSL: case MI_A64_VBIT: {
+        case MI_A64_VAND: case MI_A64_VORR: case MI_A64_VEOR: case MI_A64_VBIT: {
             uint32_t q = 0u, sz = 0u;
             neon_arr_bits(ins->arr, &q, &sz);
             (void)sz;
             uint32_t base = (ins->op == MI_A64_VAND) ? 0x0E201C00u
                           : (ins->op == MI_A64_VORR) ? 0x0EA01C00u
-                          : (ins->op == MI_A64_VEOR) ? 0x2E201C00u
-                          : (ins->op == MI_A64_VBSL) ? 0x2E601C00u : 0x2EA01C00u;
+                          : (ins->op == MI_A64_VEOR) ? 0x2E201C00u : 0x2EA01C00u;
             emit32(ctx, base | (q << 30u) | (fp_num(ins->ops[2].u.preg) << 16u)
                       | (fp_num(ins->ops[1].u.preg) << 5u) | fp_num(ins->ops[0].u.preg));
             return true;
         }
 
         case MI_A64_VFADD: case MI_A64_VFSUB: case MI_A64_VFMUL: case MI_A64_VFMLA: case MI_A64_VFDIV:
-        case MI_A64_VFMIN: case MI_A64_VFMAX:
         case MI_A64_VFCMEQ: case MI_A64_VFCMGT: case MI_A64_VFCMGE: {
             uint32_t q = 0u, sz = 0u;
             neon_arr_bits(ins->arr, &q, &sz);
@@ -1079,8 +1062,6 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                           : (ins->op == MI_A64_VFMUL)  ? 0x2E20DC00u
                           : (ins->op == MI_A64_VFMLA)  ? (ins->aux_id ? 0x0EA0CC00u : 0x0E20CC00u)
                           : (ins->op == MI_A64_VFDIV)  ? 0x2E20FC00u
-                          : (ins->op == MI_A64_VFMAX)  ? 0x0E20F400u
-                          : (ins->op == MI_A64_VFMIN)  ? 0x0EA0F400u
                           : (ins->op == MI_A64_VFCMEQ) ? 0x0E20E400u
                           : (ins->op == MI_A64_VFCMGE) ? 0x2E20E400u : 0x2EA0E400u;
             emit32(ctx, base | (q << 30u) | (fsz << 22u)

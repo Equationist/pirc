@@ -31,7 +31,6 @@ static bool inst_is_live_root(const PirModule *mod, const PirFunction *fn, const
 
 typedef struct {
     PirFunction  *fn;
-    const PirCfg *cfg;
     bool         *inst_live;
     bool         *val_live;
     PirValueIdVec val_wl;
@@ -90,9 +89,9 @@ static void compact_target_args(PirModule *mod, PirBranchTarget *bt,
 
 /* Deduplicate block parameters that receive identical non-undef incoming operands
  * across every reachable predecessor edge, letting DCE sweep the redundant copies. */
-static void dce_dedup_block_params(PirFunction *fn, const PirCfg *cfg) {
+static bool dce_dedup_block_params(PirFunction *fn, const PirCfg *cfg) {
     uint32_t nvals = fn->values.len;
-    if (nvals == 0u) return;
+    if (nvals == 0u) return false;
     PirValueId *alias = NULL;
     bool any = false;
 
@@ -150,18 +149,18 @@ static void dce_dedup_block_params(PirFunction *fn, const PirCfg *cfg) {
         pir_fn_apply_val_alias(fn, alias, nvals);
     }
     free(alias);
+    return any;
 }
 
-void pir_opt_dce(PirModule *mod, PirFunction *fn) {
-    if (fn->blocks.len == 0u) return;
+bool pir_opt_dce_ex(PirModule *mod, PirFunction *fn) {
+    if (fn->blocks.len == 0u) return false;
 
     PirCfg cfg;
     pir_cfg_build(&cfg, fn);
-    dce_dedup_block_params(fn, &cfg);
+    bool changed = dce_dedup_block_params(fn, &cfg);
 
     DceCtx ctx;
     ctx.fn        = fn;
-    ctx.cfg       = &cfg;
     ctx.inst_live = (bool *)calloc(fn->insts.len + 1u, sizeof(bool));
     ctx.val_live  = (bool *)calloc(fn->values.len + 1u, sizeof(bool));
     ctx.val_wl.data = NULL; ctx.val_wl.len = 0u; ctx.val_wl.cap = 0u;
@@ -234,7 +233,7 @@ void pir_opt_dce(PirModule *mod, PirFunction *fn) {
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             PirInstId iid = blk->insts.data[j];
             PirInst *ins = &fn->insts.data[iid];
-            if (ins->op != PIR_OP_DBG_DECLARE && ins->op != PIR_OP_DBG_VALUE) continue;
+            if (!pir_inst_is_dbg(ins)) continue;
             ctx.inst_live[iid] = true;
             if (ins->operand_count >= 1u && ins->operands[0].kind == PIR_OPER_VAL) {
                 PirValueId v = ins->operands[0].u.val;
@@ -255,6 +254,7 @@ void pir_opt_dce(PirModule *mod, PirFunction *fn) {
                     }
                     if (!def_alive) {
                         pir_dbg_value_set_undef(ins, vd->type);
+                        changed = true;
                     }
                 }
             }
@@ -282,6 +282,7 @@ void pir_opt_dce(PirModule *mod, PirFunction *fn) {
                 blk->params.data[pout++] = pv;
             }
         }
+        if (pout != blk->params.len) changed = true;
         blk->params.len = pout;
 
         uint32_t iout = 0u;
@@ -306,10 +307,12 @@ void pir_opt_dce(PirModule *mod, PirFunction *fn) {
                     ins->result_count = 0u;
                     fn->values.data[dead_hi].def_inst  = PIR_INVALID_ID;
                     fn->values.data[dead_hi].def_block = PIR_INVALID_ID;
+                    changed = true;
                 }
                 blk->insts.data[iout++] = iid;
             }
         }
+        if (iout != blk->insts.len) changed = true;
         blk->insts.len = iout;
     }
 
@@ -332,4 +335,9 @@ void pir_opt_dce(PirModule *mod, PirFunction *fn) {
     free(ctx.val_live);
     free(ctx.inst_live);
     pir_cfg_destroy(&cfg);
+    return changed;
+}
+
+void pir_opt_dce(PirModule *mod, PirFunction *fn) {
+    (void)pir_opt_dce_ex(mod, fn);
 }

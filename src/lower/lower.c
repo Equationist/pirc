@@ -17,24 +17,107 @@
  * Shared Lowering IR Builder Helpers
  * ========================================================================= */
 
+static bool parse_trailing_u32(const char *s, uint32_t *out) {
+    if (!s) return false;
+    const char *us = strrchr(s, '_');
+    if (!us || us[1] < '0' || us[1] > '9') return false;
+    uint64_t val = 0u;
+    for (const char *p = us + 1; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') return false;
+        val = val * 10u + (uint64_t)(*p - '0');
+        if (val > (uint64_t)UINT32_MAX) return false;
+    }
+    *out = (uint32_t)val;
+    return true;
+}
+
+typedef struct {
+    const PirModule   *mod;
+    const PirFunction *fn;
+    const void        *arr_data;
+    uint32_t           known_len;
+    const char        *last_name_ptr;
+    char               last_name[64];
+    uint32_t           next_suffix;
+    bool               fallback;
+} NameSuffixCache;
+
+static NameSuffixCache g_val_name_cache;
+static NameSuffixCache g_blk_name_cache;
+
+static uint32_t name_cache_pick(NameSuffixCache *cache, const PirModule *mod,
+                                const PirFunction *fn, const void *arr_data, uint32_t n,
+                                bool is_blk, const char *pfx, char *buf, size_t cap) {
+    const char *last = NULL;
+    if (n > 0u) {
+        last = is_blk ? fn->blocks.data[n - 1u].label : fn->values.data[n - 1u].name;
+    }
+    bool hit = (n > 0u && !cache->fallback &&
+                cache->mod == mod && cache->fn == fn &&
+                cache->arr_data == arr_data &&
+                cache->known_len == n &&
+                last == cache->last_name_ptr &&
+                cache->last_name_ptr != NULL &&
+                strcmp(cache->last_name, cache->last_name_ptr) == 0);
+    uint32_t suffix = n;
+    if (hit) {
+        suffix = cache->next_suffix;
+        if (suffix < n) suffix = n;
+        snprintf(buf, cap, "%.48s_%u", pfx, suffix);
+        return suffix;
+    }
+    uint32_t max_num = 0u;
+    bool has_num = false;
+    for (uint32_t k = 0u; k < n; ++k) {
+        const char *nm = is_blk ? fn->blocks.data[k].label : fn->values.data[k].name;
+        uint32_t v = 0u;
+        if (parse_trailing_u32(nm, &v) && (!has_num || v > max_num)) {
+            max_num = v;
+            has_num = true;
+        }
+    }
+    if (has_num && max_num >= UINT32_MAX - 1024u) {
+        cache->fallback = true;
+        for (;;) {
+            snprintf(buf, cap, "%.48s_%u", pfx, suffix);
+            bool dup = false;
+            for (uint32_t k = 0u; k < n; ++k) {
+                const char *nm = is_blk ? fn->blocks.data[k].label : fn->values.data[k].name;
+                if (nm && strcmp(nm, buf) == 0) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) return suffix;
+            suffix++;
+        }
+    }
+    if (has_num && max_num + 1u > suffix) suffix = max_num + 1u;
+    snprintf(buf, cap, "%.48s_%u", pfx, suffix);
+    cache->fallback = false;
+    return suffix;
+}
+
+static void name_cache_update(NameSuffixCache *cache, const PirModule *mod,
+                              const PirFunction *fn, const void *arr_data, uint32_t len,
+                              const char *name_ptr, const char *buf, uint32_t suffix) {
+    if (cache->fallback) return;
+    cache->mod           = mod;
+    cache->fn            = fn;
+    cache->arr_data      = arr_data;
+    cache->known_len     = len;
+    cache->last_name_ptr = name_ptr;
+    snprintf(cache->last_name, sizeof(cache->last_name), "%s", buf);
+    cache->next_suffix   = suffix + 1u;
+}
+
 PirValueId pir_fn_new_val(PirModule *mod, PirFunction *fn, const char *prefix,
                           PirType ty, PirBlockId def_block, PirInstId def_inst, uint32_t slot) {
     char buf[64];
     PirValueId id = fn->values.len;
     const char *pfx = prefix ? prefix : "t";
-    uint32_t suffix = id;
-    for (;;) {
-        snprintf(buf, sizeof(buf), "%.48s_%u", pfx, suffix);
-        bool dup = false;
-        for (uint32_t k = 0u; k < fn->values.len; ++k) {
-            if (fn->values.data[k].name && strcmp(fn->values.data[k].name, buf) == 0) {
-                dup = true;
-                break;
-            }
-        }
-        if (!dup) break;
-        suffix++;
-    }
+    uint32_t suffix = name_cache_pick(&g_val_name_cache, mod, fn, fn->values.data, id,
+                                      false, pfx, buf, sizeof(buf));
     PirValueDef vd;
     vd.name        = pir_arena_strdup(&mod->arena, buf);
     vd.type        = ty;
@@ -42,6 +125,8 @@ PirValueId pir_fn_new_val(PirModule *mod, PirFunction *fn, const char *prefix,
     vd.def_inst    = def_inst;
     vd.param_index = slot;
     PIR_VEC_PUSH(&fn->values, vd);
+    name_cache_update(&g_val_name_cache, mod, fn, fn->values.data, fn->values.len,
+                      vd.name, buf, suffix);
     return id;
 }
 
@@ -50,24 +135,15 @@ PirBlockId pir_fn_new_block(PirModule *mod, PirFunction *fn, const char *prefix,
     char buf[64];
     PirBlockId bid = fn->blocks.len;
     const char *pfx = prefix ? prefix : "bb";
-    uint32_t suffix = bid;
-    for (;;) {
-        snprintf(buf, sizeof(buf), "%.48s_%u", pfx, suffix);
-        bool dup = false;
-        for (uint32_t k = 0u; k < fn->blocks.len; ++k) {
-            if (fn->blocks.data[k].label && strcmp(fn->blocks.data[k].label, buf) == 0) {
-                dup = true;
-                break;
-            }
-        }
-        if (!dup) break;
-        suffix++;
-    }
+    uint32_t suffix = name_cache_pick(&g_blk_name_cache, mod, fn, fn->blocks.data, bid,
+                                      true, pfx, buf, sizeof(buf));
     PirBlock blk;
     memset(&blk, 0, sizeof(blk));
     blk.label    = pir_arena_strdup(&mod->arena, buf);
     blk.src_line = src_line;
     PIR_VEC_PUSH(&fn->blocks, blk);
+    name_cache_update(&g_blk_name_cache, mod, fn, fn->blocks.data, fn->blocks.len,
+                      blk.label, buf, suffix);
     return bid;
 }
 
@@ -988,6 +1064,7 @@ bool pir_lower_iptr(PirModule *mod, const PirTargetSpec *target, PirDiag *diag) 
             }
         }
         /* Lower HIR-only icvt_s / icvt_u and fold identity zext/sext/trunc once iptr resolves. */
+        PIR_VEC(PirAliasPair) aliases = {0};
         for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
             PirInstIdVec out = {0};
             for (uint32_t j = 0u; j < fn->blocks.data[b].insts.len; ++j) {
@@ -1028,7 +1105,8 @@ bool pir_lower_iptr(PirModule *mod, const PirTargetSpec *target, PirDiag *diag) 
                     if (ins->operands[0].kind == PIR_OPER_VAL &&
                         ins->results[0] != PIR_INVALID_ID &&
                         ins->results[0] != ins->operands[0].u.val) {
-                        pir_fn_replace_val_uses(fn, ins->results[0], ins->operands[0].u.val);
+                        PirAliasPair ap = { ins->results[0], ins->operands[0].u.val };
+                        PIR_VEC_PUSH(&aliases, ap);
                         continue;
                     }
                     if (ins->operands[0].kind == PIR_OPER_IMM_INT ||
@@ -1042,6 +1120,8 @@ bool pir_lower_iptr(PirModule *mod, const PirTargetSpec *target, PirDiag *diag) 
             PIR_VEC_FREE(&fn->blocks.data[b].insts);
             fn->blocks.data[b].insts = out;
         }
+        pir_lower_apply_alias_pairs(fn, aliases.data, aliases.len);
+        PIR_VEC_FREE(&aliases);
     }
     return true;
 }
@@ -1605,10 +1685,6 @@ static bool pir_lower_tailcalls(PirModule *mod, const PirTargetSpec *target, Pir
         }
     }
     return true;
-}
-
-bool pir_lower_module(PirModule *mod, const PirTargetSpec *target, PirDiag *diag) {
-    return pir_lower_module_ex(mod, target, 0, diag);
 }
 
 bool pir_lower_module_ex(PirModule *mod, const PirTargetSpec *target, int opt_level, PirDiag *diag) {

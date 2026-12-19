@@ -90,7 +90,6 @@ static void bb_memarg(PirByteBuf *b, const WasmInst *wi, bool is_mem64) {
 static void encode_inst(PirByteBuf *b, const WasmInst *wi, bool is_mem64) {
     switch (wi->op) {
         case WASM_OP_UNREACHABLE: pir_bb_u8(b, 0x00u); break;
-        case WASM_OP_NOP:         pir_bb_u8(b, 0x01u); break;
         case WASM_OP_BLOCK:       pir_bb_u8(b, 0x02u); pir_bb_u8(b, (uint8_t)wi->block_type); break;
         case WASM_OP_LOOP:        pir_bb_u8(b, 0x03u); pir_bb_u8(b, (uint8_t)wi->block_type); break;
         case WASM_OP_IF:          pir_bb_u8(b, 0x04u); pir_bb_u8(b, (uint8_t)wi->block_type); break;
@@ -122,25 +121,14 @@ static void encode_inst(PirByteBuf *b, const WasmInst *wi, bool is_mem64) {
         case WASM_OP_I64_LOAD:     pir_bb_u8(b, 0x29u); bb_memarg(b, wi, is_mem64); break;
         case WASM_OP_F32_LOAD:     pir_bb_u8(b, 0x2Au); bb_memarg(b, wi, is_mem64); break;
         case WASM_OP_F64_LOAD:     pir_bb_u8(b, 0x2Bu); bb_memarg(b, wi, is_mem64); break;
-        case WASM_OP_I32_LOAD8_S:  pir_bb_u8(b, 0x2Cu); bb_memarg(b, wi, is_mem64); break;
         case WASM_OP_I32_LOAD8_U:  pir_bb_u8(b, 0x2Du); bb_memarg(b, wi, is_mem64); break;
-        case WASM_OP_I32_LOAD16_S: pir_bb_u8(b, 0x2Eu); bb_memarg(b, wi, is_mem64); break;
         case WASM_OP_I32_LOAD16_U: pir_bb_u8(b, 0x2Fu); bb_memarg(b, wi, is_mem64); break;
-        case WASM_OP_I64_LOAD8_S:  pir_bb_u8(b, 0x30u); bb_memarg(b, wi, is_mem64); break;
-        case WASM_OP_I64_LOAD8_U:  pir_bb_u8(b, 0x31u); bb_memarg(b, wi, is_mem64); break;
-        case WASM_OP_I64_LOAD16_S: pir_bb_u8(b, 0x32u); bb_memarg(b, wi, is_mem64); break;
-        case WASM_OP_I64_LOAD16_U: pir_bb_u8(b, 0x33u); bb_memarg(b, wi, is_mem64); break;
-        case WASM_OP_I64_LOAD32_S: pir_bb_u8(b, 0x34u); bb_memarg(b, wi, is_mem64); break;
-        case WASM_OP_I64_LOAD32_U: pir_bb_u8(b, 0x35u); bb_memarg(b, wi, is_mem64); break;
         case WASM_OP_I32_STORE:    pir_bb_u8(b, 0x36u); bb_memarg(b, wi, is_mem64); break;
         case WASM_OP_I64_STORE:    pir_bb_u8(b, 0x37u); bb_memarg(b, wi, is_mem64); break;
         case WASM_OP_F32_STORE:    pir_bb_u8(b, 0x38u); bb_memarg(b, wi, is_mem64); break;
         case WASM_OP_F64_STORE:    pir_bb_u8(b, 0x39u); bb_memarg(b, wi, is_mem64); break;
         case WASM_OP_I32_STORE8:   pir_bb_u8(b, 0x3Au); bb_memarg(b, wi, is_mem64); break;
         case WASM_OP_I32_STORE16:  pir_bb_u8(b, 0x3Bu); bb_memarg(b, wi, is_mem64); break;
-        case WASM_OP_I64_STORE8:   pir_bb_u8(b, 0x3Cu); bb_memarg(b, wi, is_mem64); break;
-        case WASM_OP_I64_STORE16:  pir_bb_u8(b, 0x3Du); bb_memarg(b, wi, is_mem64); break;
-        case WASM_OP_I64_STORE32:  pir_bb_u8(b, 0x3Eu); bb_memarg(b, wi, is_mem64); break;
         case WASM_OP_MEMORY_SIZE:  pir_bb_u8(b, 0x3Fu); pir_bb_u8(b, 0x00u); break;
         case WASM_OP_MEMORY_GROW:  pir_bb_u8(b, 0x40u); pir_bb_u8(b, 0x00u); break;
         case WASM_OP_MEMORY_COPY:  pir_bb_u8(b, 0xFCu); bb_uleb32(b, 10u); pir_bb_u8(b, 0x00u); pir_bb_u8(b, 0x00u); break;
@@ -232,30 +220,22 @@ static void encode_inst(PirByteBuf *b, const WasmInst *wi, bool is_mem64) {
         case WASM_OP_F32_CEIL:     pir_bb_u8(b, 0x8Du); break;
         case WASM_OP_F32_FLOOR:    pir_bb_u8(b, 0x8Eu); break;
         case WASM_OP_F32_TRUNC:    pir_bb_u8(b, 0x8Fu); break;
-        case WASM_OP_F32_NEAREST:  pir_bb_u8(b, 0x90u); break;
         case WASM_OP_F32_SQRT:     pir_bb_u8(b, 0x91u); break;
         case WASM_OP_F32_ADD:      pir_bb_u8(b, 0x92u); break;
         case WASM_OP_F32_SUB:      pir_bb_u8(b, 0x93u); break;
         case WASM_OP_F32_MUL:      pir_bb_u8(b, 0x94u); break;
         case WASM_OP_F32_DIV:      pir_bb_u8(b, 0x95u); break;
-        case WASM_OP_F32_MIN:      pir_bb_u8(b, 0x96u); break;
-        case WASM_OP_F32_MAX:      pir_bb_u8(b, 0x97u); break;
-        case WASM_OP_F32_COPYSIGN: pir_bb_u8(b, 0x98u); break;
 
         case WASM_OP_F64_ABS:      pir_bb_u8(b, 0x99u); break;
         case WASM_OP_F64_NEG:      pir_bb_u8(b, 0x9Au); break;
         case WASM_OP_F64_CEIL:     pir_bb_u8(b, 0x9Bu); break;
         case WASM_OP_F64_FLOOR:    pir_bb_u8(b, 0x9Cu); break;
         case WASM_OP_F64_TRUNC:    pir_bb_u8(b, 0x9Du); break;
-        case WASM_OP_F64_NEAREST:  pir_bb_u8(b, 0x9Eu); break;
         case WASM_OP_F64_SQRT:     pir_bb_u8(b, 0x9Fu); break;
         case WASM_OP_F64_ADD:      pir_bb_u8(b, 0xA0u); break;
         case WASM_OP_F64_SUB:      pir_bb_u8(b, 0xA1u); break;
         case WASM_OP_F64_MUL:      pir_bb_u8(b, 0xA2u); break;
         case WASM_OP_F64_DIV:      pir_bb_u8(b, 0xA3u); break;
-        case WASM_OP_F64_MIN:      pir_bb_u8(b, 0xA4u); break;
-        case WASM_OP_F64_MAX:      pir_bb_u8(b, 0xA5u); break;
-        case WASM_OP_F64_COPYSIGN: pir_bb_u8(b, 0xA6u); break;
 
         case WASM_OP_I32_WRAP_I64:        pir_bb_u8(b, 0xA7u); break;
         case WASM_OP_I32_TRUNC_F32_S:     pir_bb_u8(b, 0xA8u); break;

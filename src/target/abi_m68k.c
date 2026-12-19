@@ -27,8 +27,7 @@ bool pir_abi_m68k_param(const PirModule *mod, const PirTargetSpec *target,
     if (pd->abi_kind == PIR_PARAM_BYVAL) {
         PirTypeLayout ly = pir_type_layout(mod, target, pd->abi_type);
         if (ly.size == 0u) {
-            out->kind      = PIR_ABI_DIRECT;
-            out->reg_count = 0u;
+            pir_abi_set_empty(out);
             return true;
         }
         out->kind              = PIR_ABI_INDIRECT;
@@ -43,9 +42,7 @@ bool pir_abi_m68k_param(const PirModule *mod, const PirTargetSpec *target,
             out->kind = PIR_ABI_INDIRECT;
             return true;
         }
-        out->kind      = PIR_ABI_DIRECT;
-        out->reg_count = 1u;
-        out->regs[0]   = ty;
+        pir_abi_set_direct1(out, ty);
         return true;
     }
 
@@ -55,13 +52,5 @@ bool pir_abi_m68k_param(const PirModule *mod, const PirTargetSpec *target,
 
 bool pir_abi_m68k_retbuf(const PirModule *mod, const PirTargetSpec *target,
                          PirType agg_ty, PirAbiArgInfo *out) {
-    memset(out, 0, sizeof(*out));
-    PirTypeLayout ly = pir_type_layout(mod, target, agg_ty);
-    if (ly.size == 0u) {
-        out->kind      = PIR_ABI_DIRECT;
-        out->reg_count = 0u;
-        return true;
-    }
-    out->kind = PIR_ABI_INDIRECT;
-    return true;
+    return pir_abi_retbuf_indirect(mod, target, agg_ty, false, 0u, out);
 }

@@ -341,7 +341,6 @@ static void stm8_enc_emit_inst(Stm8EncCtx *ctx, const MFunc *mf, const MInst *in
                 if (w == 1u) {
                     emit_u8(ctx, 0x7Bu); emit_u8(ctx, (uint8_t)disp);
                     emit_u8(ctx, 0xB7u); emit_u8(ctx, stm8_zp_lo(d));
-                    if (ins->is_signed) emit_sext_a_to_hi(ctx, stm8_zp_hi(d));
                     stm8_cache_kill_reg(&ctx->cache, d);
                 } else {
                     emit_u8(ctx, 0x1Eu); emit_u8(ctx, (uint8_t)disp);
@@ -356,7 +355,6 @@ static void stm8_enc_emit_inst(Stm8EncCtx *ctx, const MFunc *mf, const MInst *in
                 if (w == 1u) {
                     emit_u8(ctx, 0xC6u); emit_sym_rel16(ctx, sym, soff);
                     emit_u8(ctx, 0xB7u); emit_u8(ctx, stm8_zp_lo(d));
-                    if (ins->is_signed) emit_sext_a_to_hi(ctx, stm8_zp_hi(d));
                     stm8_cache_kill_reg(&ctx->cache, d);
                 } else {
                     emit_u8(ctx, 0xCEu); emit_sym_rel16(ctx, sym, soff);
@@ -379,7 +377,6 @@ static void stm8_enc_emit_inst(Stm8EncCtx *ctx, const MFunc *mf, const MInst *in
                 else if (eff <= 255u) { emit_u8(ctx, 0xE6u); emit_u8(ctx, (uint8_t)eff); }
                 else                  { emit_u8(ctx, 0xD6u); emit_u16_be(ctx, eff); }
                 emit_u8(ctx, 0xB7u); emit_u8(ctx, stm8_zp_lo(d));
-                if (ins->is_signed) emit_sext_a_to_hi(ctx, stm8_zp_hi(d));
                 stm8_cache_kill_reg(&ctx->cache, d);
             } else {
                 if (eff == 0u)        { emit_u8(ctx, 0xFEu); }

@@ -486,15 +486,6 @@ static void emit_inst_rec(PpcAsmCtx *ctx, const MFunc *mf, const MInst *ins, boo
             fprintf(out, "\tfneg %u, %u\n", fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg));
             return;
 
-        case MI_PPC_FABS:
-            fprintf(out, "\tfabs %u, %u\n", fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg));
-            return;
-
-        case MI_PPC_FSQRT:
-            fprintf(out, "\t%s %u, %u\n", ins->width == 4u ? "fsqrts" : "fsqrt",
-                    fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg));
-            return;
-
         case MI_PPC_FRSP:
             fprintf(out, "\tfrsp %u, %u\n", fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg));
             return;

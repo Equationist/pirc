@@ -754,6 +754,8 @@ typedef struct {
     uint32_t       align;
     PirType        type;      /* HIR global type; flattened in LIR */
     bool           has_type;
+    PirType        extern_type;     /* Type from merged extern decl when def is untyped */
+    bool           has_extern_type;
     bool           is_zeroinit;
     bool           is_braced;
     PirGlobalItem *items;
@@ -1489,18 +1491,66 @@ static inline bool pir_gitem_is_ptr(const PirGlobalItem *it) {
            (it->kind == PIR_GITEM_INT && it->item_scalar == PIR_SCALAR_PTR);
 }
 
+static inline const char *pir_scalar_type_name(PirScalarType s) {
+    switch (s) {
+        case PIR_SCALAR_VOID:   return "void";
+        case PIR_SCALAR_I8:     return "i8";
+        case PIR_SCALAR_I16:    return "i16";
+        case PIR_SCALAR_I32:    return "i32";
+        case PIR_SCALAR_I64:    return "i64";
+        case PIR_SCALAR_I128:   return "i128";
+        case PIR_SCALAR_IPTR:   return "iptr";
+        case PIR_SCALAR_F16:    return "f16";
+        case PIR_SCALAR_F32:    return "f32";
+        case PIR_SCALAR_F64:    return "f64";
+        case PIR_SCALAR_PTR:    return "ptr";
+        case PIR_SCALAR_VALIST: return "va_list";
+    }
+    return "void";
+}
+
+static inline const char *pir_vec_type_name(PirVecType v) {
+    switch (v) {
+        case PIR_VEC_NONE:   return "none";
+        case PIR_VEC_V8I8:   return "v8i8";
+        case PIR_VEC_V4I16:  return "v4i16";
+        case PIR_VEC_V2I32:  return "v2i32";
+        case PIR_VEC_V2F32:  return "v2f32";
+        case PIR_VEC_V16I8:  return "v16i8";
+        case PIR_VEC_V8I16:  return "v8i16";
+        case PIR_VEC_V4I32:  return "v4i32";
+        case PIR_VEC_V2I64:  return "v2i64";
+        case PIR_VEC_V4F32:  return "v4f32";
+        case PIR_VEC_V2F64:  return "v2f64";
+        case PIR_VEC_V32I8:  return "v32i8";
+        case PIR_VEC_V16I16: return "v16i16";
+        case PIR_VEC_V8I32:  return "v8i32";
+        case PIR_VEC_V4I64:  return "v4i64";
+        case PIR_VEC_V8F32:  return "v8f32";
+        case PIR_VEC_V4F64:  return "v4f64";
+        case PIR_VEC_V64I8:  return "v64i8";
+        case PIR_VEC_V32I16: return "v32i16";
+        case PIR_VEC_V16I32: return "v16i32";
+        case PIR_VEC_V8I64:  return "v8i64";
+        case PIR_VEC_V16F32: return "v16f32";
+        case PIR_VEC_V8F64:  return "v8f64";
+    }
+    return "none";
+}
+
 static inline bool pir_global_is_all_zero(const PirGlobal *g) {
     if (g->is_zeroinit || g->item_count == 0u) {
         return true;
     }
-    bool is_fp = false;
+    PirScalarType g_sc = PIR_SCALAR_VOID;
     if (g->has_type) {
         if (g->type.kind == PIR_TYPE_SCALAR) {
-            is_fp = pir_scalar_is_float(g->type.u.scalar);
+            g_sc = g->type.u.scalar;
         } else if (g->type.kind == PIR_TYPE_VECTOR) {
-            is_fp = pir_scalar_is_float(pir_vec_elem_scalar(g->type.u.vec));
+            g_sc = pir_vec_elem_scalar(g->type.u.vec);
         }
     }
+    bool is_fp = pir_scalar_is_float(g_sc);
     for (uint32_t k = 0u; k < g->item_count; ++k) {
         const PirGlobalItem *gi = &g->items[k];
         switch (gi->kind) {
@@ -1512,11 +1562,14 @@ static inline bool pir_global_is_all_zero(const PirGlobal *g) {
                 if (item_fp && gi->int_neg) return false;
                 break;
             }
-            case PIR_GITEM_FLOAT:
-                if (gi->float_bits != 0u || (gi->has_f32_bits && gi->float32_bits != 0u)) {
+            case PIR_GITEM_FLOAT: {
+                PirScalarType fsc = (gi->item_scalar != PIR_SCALAR_VOID) ? gi->item_scalar : g_sc;
+                if (gi->float_bits != 0u ||
+                    (fsc == PIR_SCALAR_F32 && gi->has_f32_bits && gi->float32_bits != 0u)) {
                     return false;
                 }
                 break;
+            }
             case PIR_GITEM_BYTES:
                 for (uint64_t bi = 0u; bi < gi->len; ++bi) {
                     if (gi->bytes[bi] != 0u) return false;

@@ -33,33 +33,22 @@ bool pir_abi_sparc32_param(const PirModule *mod, const PirTargetSpec *target,
     if (pd->abi_kind == PIR_PARAM_BYVAL) {
         PirTypeLayout ly = pir_type_layout(mod, target, pd->abi_type);
         if (ly.size == 0u) {
-            out->kind      = PIR_ABI_DIRECT;
-            out->reg_count = 0u;
+            pir_abi_set_empty(out);
             return true;
         }
         /* SysV SPARCv8 passes aggregate byval via caller-copied hidden pointer in 1 GP slot. */
-        out->kind = PIR_ABI_INDIRECT;
-        if (st->gp_used < 6u) {
-            st->gp_used += 1u;
-            out->gp_used = 1u;
-        }
+        pir_abi_set_indirect_gp(out, st, 6u);
         return true;
     }
 
     PirType ty = pd->type;
     if (ty.kind == PIR_TYPE_SCALAR) {
         if (ty.u.scalar == PIR_SCALAR_I128) {
-            out->kind = PIR_ABI_INDIRECT;
-            if (st->gp_used < 6u) {
-                st->gp_used += 1u;
-                out->gp_used = 1u;
-            }
+            pir_abi_set_indirect_gp(out, st, 6u);
             return true;
         }
         uint32_t words = (ty.u.scalar == PIR_SCALAR_I64 || ty.u.scalar == PIR_SCALAR_F64) ? 2u : 1u;
-        out->kind      = PIR_ABI_DIRECT;
-        out->reg_count = 1u;
-        out->regs[0]   = ty;
+        pir_abi_set_direct1(out, ty);
         uint32_t used  = 0u;
         for (uint32_t k = 0u; k < words && st->gp_used < 6u; ++k) {
             st->gp_used += 1u;
@@ -69,25 +58,12 @@ bool pir_abi_sparc32_param(const PirModule *mod, const PirTargetSpec *target,
         return true;
     }
 
-    out->kind = PIR_ABI_INDIRECT;
-    if (st->gp_used < 6u) {
-        st->gp_used += 1u;
-        out->gp_used = 1u;
-    }
+    pir_abi_set_indirect_gp(out, st, 6u);
     return true;
 }
 
 bool pir_abi_sparc32_retbuf(const PirModule *mod, const PirTargetSpec *target,
                             PirType agg_ty, PirAbiArgInfo *out) {
-    memset(out, 0, sizeof(*out));
-    PirTypeLayout ly = pir_type_layout(mod, target, agg_ty);
-    if (ly.size == 0u) {
-        out->kind      = PIR_ABI_DIRECT;
-        out->reg_count = 0u;
-        return true;
-    }
     /* Hidden sret pointer lives at [%sp+64], consuming 0 GP arg registers (%o0..%o5). */
-    out->kind    = PIR_ABI_INDIRECT;
-    out->gp_used = 0u;
-    return true;
+    return pir_abi_retbuf_indirect(mod, target, agg_ty, false, 0u, out);
 }

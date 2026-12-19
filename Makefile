@@ -18,7 +18,7 @@ SAN_LDFLAGS := -fsanitize=address,undefined -g $(LDFLAGS)
 DEPFLAGS    := -MMD -MP
 
 COMMON_SRCS   := src/common/arena.c src/common/diag.c
-TARGET_SRCS   := src/target/target.c src/target/abi_sysv_x64.c src/target/abi_aapcs64.c src/target/abi_win64.c src/target/abi_rv32.c src/target/abi_rv64.c src/target/abi_ppc32.c src/target/abi_ppc64.c src/target/abi_avr.c src/target/abi_msp430.c src/target/abi_m68k.c src/target/abi_sparc32.c src/target/abi_sparc64.c src/target/abi_mips32.c src/target/abi_mips64.c src/target/abi_s390x.c src/target/abi_arm32.c src/target/abi_i386.c src/target/abi_xtensa.c src/target/abi_pic.c src/target/abi_i8051.c src/target/abi_z80.c src/target/abi_stm8.c src/target/abi_wasm32.c
+TARGET_SRCS   := src/target/target.c src/target/abi_sysv_x64.c src/target/abi_aapcs64.c src/target/abi_win64.c src/target/abi_rv32.c src/target/abi_rv64.c src/target/abi_ppc32.c src/target/abi_ppc64.c src/target/abi_avr.c src/target/abi_m68k.c src/target/abi_sparc32.c src/target/abi_sparc64.c src/target/abi_mips32.c src/target/abi_mips64.c src/target/abi_s390x.c src/target/abi_arm32.c src/target/abi_i386.c src/target/abi_xtensa.c src/target/abi_wasm32.c
 ANALYSIS_SRCS := src/analysis/cfg.c src/analysis/dom.c src/analysis/loops.c src/analysis/alias.c
 IR_SRCS       := src/ir/lexer.c src/ir/parser.c src/ir/printer.c src/ir/verify.c
 LOWER_SRCS    := src/lower/lower.c src/lower/exceptions.c src/lower/varargs.c src/lower/cabi.c \
@@ -67,28 +67,18 @@ BACKEND_SRCS  := src/backend/mir.c src/backend/regalloc.c src/backend/sched.c sr
                  src/backend/i386/i386_asm.c src/backend/i386/i386_encode.c \
                  src/backend/xtensa/xtensa_isel.c src/backend/xtensa/xtensa_frame.c \
                  src/backend/xtensa/xtensa_asm.c src/backend/xtensa/xtensa_encode.c \
-                 src/backend/pic18/pic_isel.c src/backend/pic18/pic_frame.c \
+                 src/backend/emb16_isel.c src/backend/emb16_frame.c \
                  src/backend/pic18/pic18_asm.c src/backend/pic18/pic18_encode.c \
                  src/backend/pic16/pic16_asm.c src/backend/pic16/pic16_encode.c \
                  src/backend/i8051/i8051_isel.c src/backend/i8051/i8051_frame.c \
                  src/backend/i8051/i8051_asm.c src/backend/i8051/i8051_encode.c \
-                 src/backend/z80/z80_isel.c src/backend/z80/z80_frame.c \
                  src/backend/z80/z80_asm.c src/backend/z80/z80_encode.c \
-                 src/backend/stm8/stm8_isel.c src/backend/stm8/stm8_frame.c \
+                 src/backend/stm8/stm8_frame.c \
                  src/backend/stm8/stm8_asm.c src/backend/stm8/stm8_encode.c \
-                 src/backend/mos65/mos65_isel.c src/backend/mos65/mos65_frame.c \
                  src/backend/mos65/mos6502_emit.c src/backend/mos65/mos65816_emit.c \
                  src/backend/wasm/wasm_lower.c src/backend/wasm/wasm_wat.c \
                  src/backend/wasm/wasm_bin.c
 CORE_SRCS     := $(COMMON_SRCS) $(TARGET_SRCS) $(ANALYSIS_SRCS) $(IR_SRCS) $(LOWER_SRCS) $(OPT_SRCS) $(INTERP_SRCS) $(OBJ_SRCS) $(LD_SRCS) $(BACKEND_SRCS)
-HEADERS       := src/common/arena.h src/common/vec.h src/common/diag.h src/common/symset.h \
-                 src/target/target.h src/target/abi.h \
-                 src/analysis/cfg.h src/analysis/dom.h src/analysis/loops.h src/analysis/alias.h \
-                 src/ir/ir.h src/ir/lexer.h src/ir/parser.h src/ir/printer.h src/ir/verify.h \
-                 src/lower/lower.h src/opt/opt.h src/interp/interp.h \
-                 src/obj/obj_fmt.h src/obj/obj.h src/ld/ld.h \
-                 src/backend/mir.h src/backend/backend.h src/backend/asm_common.h src/backend/isel_common.h \
-                 src/backend/wasm/wasm_ir.h
 
 BUILD_DIR     := build
 OBJ_DIR       := $(BUILD_DIR)/obj
@@ -126,7 +116,7 @@ $(LD_BIN): $(LD_OBJS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(LD_OBJS)
 
 $(LD_BIN_SAN): $(LD_SAN_OBJS) | $(BUILD_DIR)
-	$(CC) $(STD) $(WARN) $(SAN_FLAGS) -Isrc -o $@ $(LD_SAN_OBJS) $(SAN_FLAGS)
+	$(CC) -o $@ $(LD_SAN_OBJS) $(SAN_LDFLAGS)
 
 pirld: $(LD_BIN)
 pirld-san: $(LD_BIN_SAN)

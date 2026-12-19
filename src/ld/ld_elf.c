@@ -158,7 +158,6 @@ bool pir_ld_elf_parse_obj(PirLdCtx *ctx, PirLdObj *obj) {
         s->align     = salign > 0u ? salign : 1u;
         s->fmt_type  = stype;
         s->fmt_flags = sflags;
-        s->orig_idx  = i;
         s->out_sec   = -1;
 
         uint32_t fl = 0u;
@@ -296,7 +295,6 @@ bool pir_ld_elf_parse_obj(PirLdCtx *ctx, PirLdObj *obj) {
             const uint8_t *re = raw + rs->sh_offset + ri * entsz;
             PirLdReloc r;
             memset(&r, 0, sizeof(r));
-            r.sub_sym_idx = UINT32_MAX;
             r.has_addend  = is_rela;
             if (is_64) {
                 r.offset = pir_buf_read_u64(re + 0u, be);
@@ -660,37 +658,56 @@ static uint32_t elf_append_new_out_sec(PirLdCtx *ctx, const char *name, uint32_t
 
 /* Place any remaining unmatched allocatable sections or GOT after script/default layout */
 static void place_unmatched_and_got(PirLdCtx *ctx, ElfGotTable *gt) {
-    /* Place any remaining allocatable input sections not matched by script */
-    for (uint32_t oi = 0u; oi < ctx->obj_len; ++oi) {
-        PirLdObj *o = &ctx->objs[oi];
-        for (uint32_t si = 0u; si < o->sec_len; ++si) {
-            PirLdInSec *s = &o->secs[si];
-            if (s->out_sec >= 0 || (s->flags & LD_SEC_DISCARD)) continue;
-            if ((s->flags & LD_SEC_ALLOC) == 0u || s->size == 0u) continue;
-            const char *target_name = (s->flags & LD_SEC_NOBITS) ? ".bss"
-                                    : (s->flags & LD_SEC_EXEC)   ? ".text"
-                                    : (s->flags & LD_SEC_WRITE)  ? ".data"
-                                                                 : ".rodata";
-            int32_t ti = pir_ld_find_out_sec(ctx, target_name);
-            if (ti >= 0 && osec_append_collides(ctx, ti, s->size, s->align)) {
-                ti = -1;
-            }
-            if (ti < 0) {
-                /* Reuse existing orphan section with the same name if safe, else append new one */
-                int32_t ex = pir_ld_find_out_sec(ctx, s->name);
-                if (ex >= 0 && !osec_append_collides(ctx, ex, s->size, s->align)) {
-                    ti = ex;
+    /* Place any remaining allocatable input sections not matched by script.
+     * Pass 0 places non-TBSS sections (including .tdata) before Pass 1 (.tbss)
+     * so .tdata precedes .tbss contiguously for PT_TLS / elf_tls_layout. */
+    for (int pass = 0; pass < 2; ++pass) {
+        for (uint32_t oi = 0u; oi < ctx->obj_len; ++oi) {
+            PirLdObj *o = &ctx->objs[oi];
+            for (uint32_t si = 0u; si < o->sec_len; ++si) {
+                PirLdInSec *s = &o->secs[si];
+                if (s->out_sec >= 0 || (s->flags & LD_SEC_DISCARD)) continue;
+                if ((s->flags & LD_SEC_ALLOC) == 0u || s->size == 0u) continue;
+                bool is_tbss = (s->flags & LD_SEC_TLS) != 0u && (s->flags & LD_SEC_NOBITS) != 0u;
+                if ((pass == 0) == is_tbss) continue;
+
+                const char *target_name;
+                if (s->flags & LD_SEC_TLS) {
+                    target_name = (s->flags & LD_SEC_NOBITS) ? ".tbss" : ".tdata";
                 } else {
-                    ti = (int32_t)elf_append_new_out_sec(ctx, s->name, s->flags, s->align);
+                    target_name = (s->flags & LD_SEC_NOBITS) ? ".bss"
+                                : (s->flags & LD_SEC_EXEC)   ? ".text"
+                                : (s->flags & LD_SEC_WRITE)  ? ".data"
+                                                             : ".rodata";
                 }
+                int32_t ti = pir_ld_find_out_sec(ctx, target_name);
+                if (ti >= 0 && osec_append_collides(ctx, ti, s->size, s->align)) {
+                    ti = -1;
+                }
+                if (ti < 0) {
+                    if (s->flags & LD_SEC_TLS) {
+                        uint32_t tflags = LD_SEC_ALLOC | LD_SEC_WRITE | LD_SEC_TLS |
+                                          ((s->flags & LD_SEC_NOBITS) ? LD_SEC_NOBITS : 0u);
+                        ti = (int32_t)elf_append_new_out_sec(ctx, target_name, tflags, s->align);
+                    } else {
+                        /* Reuse existing orphan section with the same name if safe, else append new one */
+                        int32_t ex = pir_ld_find_out_sec(ctx, s->name);
+                        if (ex >= 0 && !osec_append_collides(ctx, ex, s->size, s->align)) {
+                            ti = ex;
+                        } else {
+                            ti = (int32_t)elf_append_new_out_sec(ctx, s->name, s->flags, s->align);
+                        }
+                    }
+                }
+                PirLdOutSec *os = &ctx->out_secs[ti];
+                uint64_t off = pir_ld_osec_append(os, os->is_noload ? NULL : s->data,
+                                                  s->size, s->align, os->is_noload);
+                os->flags |= (s->flags & (LD_SEC_WRITE | LD_SEC_EXEC | LD_SEC_TLS));
+                s->out_sec = ti;
+                s->out_off = off;
+                s->vaddr   = os->vaddr + off;
+                s->lma     = os->lma   + off;
             }
-            PirLdOutSec *os = &ctx->out_secs[ti];
-            uint64_t off = pir_ld_osec_append(os, os->is_noload ? NULL : s->data,
-                                              s->size, s->align, os->is_noload);
-            s->out_sec = ti;
-            s->out_off = off;
-            s->vaddr   = os->vaddr + off;
-            s->lma     = os->lma   + off;
         }
     }
 
@@ -1151,17 +1168,7 @@ bool pir_ld_elf_link(PirLdCtx *ctx) {
     place_unmatched_and_got(ctx, &got);
 
     /* Finalize all global symbol addresses */
-    for (uint32_t i = 0u; i < ctx->global_len; ++i) {
-        PirLdGlobal *g = &ctx->globals[i];
-        if (g->state == LD_G_DEFINED && g->obj_idx < ctx->obj_len) {
-            const PirLdObj *o = &ctx->objs[g->obj_idx];
-            if (g->sec_idx < o->sec_len && o->secs[g->sec_idx].out_sec >= 0) {
-                g->value = o->secs[g->sec_idx].vaddr + o->syms[g->sym_idx].value;
-            }
-        } else if (g->state == LD_G_COMMON && g->out_sec >= 0) {
-            g->value = ctx->out_secs[g->out_sec].vaddr + g->out_off;
-        }
-    }
+    pir_ld_finalize_global_addrs(ctx, false);
 
     /* Compute TLS layout, GOT, TOC, GP */
     uint64_t tls_base = 0u, tls_size = 0u, tp = 0u;
@@ -1229,6 +1236,17 @@ bool pir_ld_elf_link(PirLdCtx *ctx) {
             PirLdOutSec *os = &ctx->out_secs[ts->out_sec];
             if (os->is_noload || !os->buf) continue;
 
+            bool relocs_sorted = false;
+            if (ctx->elf_machine == ELF_EM_RISCV && ts->reloc_len > 1u) {
+                relocs_sorted = true;
+                for (uint32_t k = 1u; k < ts->reloc_len; ++k) {
+                    if (ts->relocs[k].offset < ts->relocs[k - 1u].offset) {
+                        relocs_sorted = false;
+                        break;
+                    }
+                }
+            }
+
             for (uint32_t ri = 0u; ri < ts->reloc_len; ++ri) {
                 const PirLdReloc *r = &ts->relocs[ri];
                 if (r->offset > ts->size) {
@@ -1258,27 +1276,58 @@ bool pir_ld_elf_link(PirLdCtx *ctx) {
                 /* RISC-V PCREL_LO12_I / PCREL_LO12_S: look up paired AUIPC relocation at address S */
                 if (ctx->elf_machine == ELF_EM_RISCV && (r->type == 24u || r->type == 25u)) {
                     uint64_t auipc_va = (uint64_t)((int64_t)S + A);
+                    const PirLdReloc *hr = NULL;
+                    if (auipc_va >= ts->vaddr) {
+                        uint64_t target_off = auipc_va - ts->vaddr;
+                        if (relocs_sorted) {
+                            uint32_t lo = 0u, hi = ts->reloc_len;
+                            while (lo < hi) {
+                                uint32_t mid = lo + (hi - lo) / 2u;
+                                if (ts->relocs[mid].offset < target_off) lo = mid + 1u;
+                                else                                     hi = mid;
+                            }
+                            for (uint32_t k = lo; k < ts->reloc_len && ts->relocs[k].offset == target_off; ++k) {
+                                if (ts->relocs[k].type == 23u || ts->relocs[k].type == 20u) {
+                                    hr = &ts->relocs[k];
+                                    break;
+                                }
+                            }
+                        } else {
+                            for (uint32_t k = ri; k > 0u; --k) {
+                                const PirLdReloc *cand = &ts->relocs[k - 1u];
+                                if (cand->offset == target_off && (cand->type == 23u || cand->type == 20u)) {
+                                    hr = cand;
+                                    break;
+                                }
+                            }
+                            if (!hr) {
+                                for (uint32_t k = ri; k < ts->reloc_len; ++k) {
+                                    const PirLdReloc *cand = &ts->relocs[k];
+                                    if (cand->offset == target_off && (cand->type == 23u || cand->type == 20u)) {
+                                        hr = cand;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     bool found_hi = false;
-                    for (uint32_t hi = 0u; hi < ts->reloc_len; ++hi) {
-                        const PirLdReloc *hr = &ts->relocs[hi];
-                        if (ts->vaddr + hr->offset != auipc_va) continue;
+                    if (hr) {
                         if (hr->type == 23u /* R_RISCV_PCREL_HI20 */) {
                             uint64_t hs = elf_resolve_in_sym(ctx, o, hr->sym_idx, NULL, &ok);
                             S = (uint64_t)((int64_t)hs + hr->addend - (int64_t)auipc_va);
                             found_hi = true;
-                            break;
                         } else if (hr->type == 20u /* R_RISCV_GOT_HI20 */) {
                             if (hr->sym_idx >= o->sym_len) {
                                 pir_ld_error(ctx, "'%s': R_RISCV_GOT_HI20 invalid symbol index %u", o->path, hr->sym_idx);
                                 ok = false;
-                                break;
+                            } else {
+                                const PirLdInSym *hsy = &o->syms[hr->sym_idx];
+                                uint32_t slot = got_get_or_add(&got, oi, hr->sym_idx, hsy->global_idx, false);
+                                uint64_t hg = got.vaddr + (uint64_t)slot * ptr_sz;
+                                S = (uint64_t)((int64_t)hg - (int64_t)auipc_va);
+                                found_hi = true;
                             }
-                            const PirLdInSym *hsy = &o->syms[hr->sym_idx];
-                            uint32_t slot = got_get_or_add(&got, oi, hr->sym_idx, hsy->global_idx, false);
-                            uint64_t hg = got.vaddr + (uint64_t)slot * ptr_sz;
-                            S = (uint64_t)((int64_t)hg - (int64_t)auipc_va);
-                            found_hi = true;
-                            break;
                         }
                     }
                     if (!found_hi) {

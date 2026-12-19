@@ -329,9 +329,7 @@ static bool parse_op_expr(PegParser *p, uint32_t op_idx, int32_t min_prec,
 
     /* 2. Otherwise parse atom rule */
     if (!got_lhs) {
-        int32_t atom_id = find_rule_id(p->spec, ot->atom_rule);
-        if (atom_id < 0) atom_id = find_rule_id(p->spec, "atom");
-        if (atom_id < 0) atom_id = find_rule_id(p->spec, "primary");
+        int32_t atom_id = ot->atom_rule_id;
         if (atom_id < 0 || !parse_rule_by_id(p, (uint32_t)atom_id, &cur, &lhs)) {
             if (can_memo) memo_store(p, key, false, start, NULL);
             return false;
@@ -452,6 +450,7 @@ static bool parse_peg(PegParser *p, const PegExpr *e, uint32_t *pos,
             if (tok->kind == TOK_INT) {
                 (*pos)++;
                 val = node_int(&p->spec->arena, tok->ival);
+                val->is_unsigned_lit = tok->is_unsigned_lit;
                 val->line = tok->line;
                 val->col = tok->col;
                 ok = true;
@@ -812,8 +811,4 @@ Node *boot_parse_source_with_types(PmlSpec *spec, const TokenStream *ts, const c
     free(p.memo);
     free(local_types.names);
     return root;
-}
-
-Node *boot_parse_source(PmlSpec *spec, const TokenStream *ts, const char *filename, FILE *err) {
-    return boot_parse_source_with_types(spec, ts, filename, NULL, err);
 }

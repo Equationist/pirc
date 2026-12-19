@@ -246,10 +246,6 @@ static bool get_elf_arch_info(const PirTargetSpec *target, ElfArchInfo *out) {
     }
 }
 
-static uint32_t strtab_add(PirByteBuf *st, const char *s) {
-    return pir_bb_strtab_add(st, s);
-}
-
 static uint32_t strtab_add_concat(PirByteBuf *st, const char *a, const char *b) {
     if (st->len == 0u) pir_bb_u8(st, 0u);
     uint32_t off = (uint32_t)st->len;
@@ -386,8 +382,8 @@ bool pir_obj_write_elf(const PirObj *obj, const PirTargetSpec *target, const cha
     PirByteBuf symtab_shndx_bb = { 0 };
     bool need_symtab_shndx = (nsec >= ELF_SHN_LORESERVE);
     PirByteBuf *shndx_out  = need_symtab_shndx ? &symtab_shndx_bb : NULL;
-    strtab_add(&shstrtab, "");
-    strtab_add(&strtab, "");
+    pir_bb_strtab_add(&shstrtab, "");
+    pir_bb_strtab_add(&strtab, "");
 
     /* Build ELF symbol table:
      *   [0] NULL
@@ -416,7 +412,7 @@ bool pir_obj_write_elf(const PirObj *obj, const PirTargetSpec *target, const cha
             reloc_ok = false;
             break;
         }
-        uint32_t name_off = strtab_add(&strtab, sy->name);
+        uint32_t name_off = pir_bb_strtab_add(&strtab, sy->name);
         uint8_t stt = (sy->type == PIR_SYM_FUNC)   ? ELF_STT_FUNC
                     : (sy->type == PIR_SYM_OBJECT) ? ELF_STT_OBJECT
                     : (sy->type == PIR_SYM_TLS)    ? ELF_STT_TLS : ELF_STT_NOTYPE;
@@ -438,7 +434,7 @@ bool pir_obj_write_elf(const PirObj *obj, const PirTargetSpec *target, const cha
             reloc_ok = false;
             break;
         }
-        uint32_t name_off = strtab_add(&strtab, sy->name);
+        uint32_t name_off = pir_bb_strtab_add(&strtab, sy->name);
         uint8_t stb = ELF_STB_GLOBAL;
         uint8_t stv = ELF_STV_DEFAULT;
         if (sy->bind == PIR_SYM_WEAK || sy->bind == PIR_SYM_WEAK_UNDEF) {
@@ -585,19 +581,19 @@ bool pir_obj_write_elf(const PirObj *obj, const PirTargetSpec *target, const cha
 
         /* Populate shstrtab names */
         for (uint32_t i = 0u; i < nsec; ++i) {
-            sec_name_off[i] = strtab_add(&shstrtab, obj->secs[i].name);
+            sec_name_off[i] = pir_bb_strtab_add(&shstrtab, obj->secs[i].name);
         }
-        uint32_t note_name_off = emit_note ? strtab_add(&shstrtab, ".note.GNU-stack") : 0u;
+        uint32_t note_name_off = emit_note ? pir_bb_strtab_add(&shstrtab, ".note.GNU-stack") : 0u;
         const char *rel_pfx = (!is_64 && ai.use_rel) ? ".rel" : ".rela";
         for (uint32_t i = 0u; i < nsec; ++i) {
             if (rel_bufs[i].len > 0u) {
                 rel_name_off[i] = strtab_add_concat(&shstrtab, rel_pfx, obj->secs[i].name);
             }
         }
-        uint32_t symtab_name_off      = strtab_add(&shstrtab, ".symtab");
-        uint32_t symtab_xidx_name_off = need_symtab_shndx ? strtab_add(&shstrtab, ".symtab_shndx") : 0u;
-        uint32_t strtab_name_off      = strtab_add(&shstrtab, ".strtab");
-        uint32_t shstrtab_name_off    = strtab_add(&shstrtab, ".shstrtab");
+        uint32_t symtab_name_off      = pir_bb_strtab_add(&shstrtab, ".symtab");
+        uint32_t symtab_xidx_name_off = need_symtab_shndx ? pir_bb_strtab_add(&shstrtab, ".symtab_shndx") : 0u;
+        uint32_t strtab_name_off      = pir_bb_strtab_add(&shstrtab, ".strtab");
+        uint32_t shstrtab_name_off    = pir_bb_strtab_add(&shstrtab, ".shstrtab");
 
         /* Assemble final ELF file buffer */
         uint16_t ehdr_sz = is_64 ? 64u : 52u;

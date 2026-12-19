@@ -11,6 +11,5 @@
 #include "ir/ir.h"
 
 void pir_print_module(const PirModule *mod, FILE *out);
-void pir_print_type(const PirModule *mod, PirType ty, FILE *out);
 
 #endif /* PIR_IR_PRINTER_H */

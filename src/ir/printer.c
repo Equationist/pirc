@@ -51,17 +51,22 @@ static void print_escaped_string(const uint8_t *bytes, size_t len, FILE *out) {
     fputc('"', out);
 }
 
+static void print_escaped_cstr(const char *s, FILE *out) {
+    if (!s) s = "";
+    print_escaped_string((const uint8_t *)s, strlen(s), out);
+}
+
 static void print_global_sym(const char *name, FILE *out) {
     if (pir_sym_is_raw(name)) {
         fputs("@raw", out);
-        print_escaped_string((const uint8_t *)(name + 1), strlen(name + 1), out);
+        print_escaped_cstr(name + 1, out);
         return;
     }
     fputc('@', out);
     if (is_bare_sym(name)) {
         fputs(name, out);
     } else {
-        print_escaped_string((const uint8_t *)name, strlen(name), out);
+        print_escaped_cstr(name, out);
     }
 }
 
@@ -122,63 +127,16 @@ static bool print_float_bits(uint64_t bits, PirType ty, FILE *out) {
     return false;
 }
 
-static const char *scalar_name(PirScalarType s) {
-    switch (s) {
-        case PIR_SCALAR_VOID:   return "void";
-        case PIR_SCALAR_I8:     return "i8";
-        case PIR_SCALAR_I16:    return "i16";
-        case PIR_SCALAR_I32:    return "i32";
-        case PIR_SCALAR_I64:    return "i64";
-        case PIR_SCALAR_I128:   return "i128";
-        case PIR_SCALAR_IPTR:   return "iptr";
-        case PIR_SCALAR_F16:    return "f16";
-        case PIR_SCALAR_F32:    return "f32";
-        case PIR_SCALAR_F64:    return "f64";
-        case PIR_SCALAR_PTR:    return "ptr";
-        case PIR_SCALAR_VALIST: return "va_list";
-    }
-    return "void";
-}
-
-static const char *vec_name(PirVecType v) {
-    switch (v) {
-        case PIR_VEC_NONE:   return "none";
-        case PIR_VEC_V8I8:   return "v8i8";
-        case PIR_VEC_V4I16:  return "v4i16";
-        case PIR_VEC_V2I32:  return "v2i32";
-        case PIR_VEC_V2F32:  return "v2f32";
-        case PIR_VEC_V16I8:  return "v16i8";
-        case PIR_VEC_V8I16:  return "v8i16";
-        case PIR_VEC_V4I32:  return "v4i32";
-        case PIR_VEC_V2I64:  return "v2i64";
-        case PIR_VEC_V4F32:  return "v4f32";
-        case PIR_VEC_V2F64:  return "v2f64";
-        case PIR_VEC_V32I8:  return "v32i8";
-        case PIR_VEC_V16I16: return "v16i16";
-        case PIR_VEC_V8I32:  return "v8i32";
-        case PIR_VEC_V4I64:  return "v4i64";
-        case PIR_VEC_V8F32:  return "v8f32";
-        case PIR_VEC_V4F64:  return "v4f64";
-        case PIR_VEC_V64I8:  return "v64i8";
-        case PIR_VEC_V32I16: return "v32i16";
-        case PIR_VEC_V16I32: return "v16i32";
-        case PIR_VEC_V8I64:  return "v8i64";
-        case PIR_VEC_V16F32: return "v16f32";
-        case PIR_VEC_V8F64:  return "v8f64";
-    }
-    return "none";
-}
-
-void pir_print_type(const PirModule *mod, PirType ty, FILE *out) {
+static void pir_print_type(const PirModule *mod, PirType ty, FILE *out) {
     switch (ty.kind) {
         case PIR_TYPE_SCALAR:
-            fputs(scalar_name(ty.u.scalar), out);
+            fputs(pir_scalar_type_name(ty.u.scalar), out);
             if (ty.u.scalar == PIR_SCALAR_PTR && ty.addrspace != 0u) {
                 fprintf(out, "(%u)", (unsigned)ty.addrspace);
             }
             break;
         case PIR_TYPE_VECTOR:
-            fputs(vec_name(ty.u.vec), out);
+            fputs(pir_vec_type_name(ty.u.vec), out);
             break;
         case PIR_TYPE_NAMED_AGG: {
             if (ty.u.agg_id >= mod->agg_types.len) {
@@ -400,6 +358,19 @@ static void print_flags(uint32_t flags, FILE *out) {
     fputc(']', out);
 }
 
+static void print_cabi_attrs(uint32_t attrs, uint64_t byval_size,
+                             uint32_t byval_align, uint32_t stack_align,
+                             bool force_stack, uint8_t group_words, FILE *out) {
+    if (attrs & PIR_PATTR_NOALIAS) fputs(" noalias", out);
+    if (attrs & PIR_PATTR_SIGNEXT) fputs(" signext", out);
+    if (attrs & PIR_PATTR_ZEROEXT) fputs(" zeroext", out);
+    if (byval_size > 0u)   fprintf(out, " byval_size %" PRIu64, byval_size);
+    if (byval_align > 0u)  fprintf(out, " byval_align %u", byval_align);
+    if (stack_align > 0u)  fprintf(out, " stack_align %u", stack_align);
+    if (force_stack)       fputs(" force_stack", out);
+    if (group_words > 0u)  fprintf(out, " group_words %u", (unsigned)group_words);
+}
+
 static void print_operand_ex(const PirModule *mod, const PirFunction *fn,
                              const PirOperand *op, bool allow_colon_type, FILE *out) {
     bool self_typed_bits = false;
@@ -466,27 +437,8 @@ static void print_operand_ex(const PirModule *mod, const PirFunction *fn,
         fputs(": ", out);
         pir_print_type(mod, op->type, out);
     }
-    if (op->call_attrs & PIR_PATTR_SIGNEXT) {
-        fputs(" signext", out);
-    }
-    if (op->call_attrs & PIR_PATTR_ZEROEXT) {
-        fputs(" zeroext", out);
-    }
-    if (op->call_byval_size > 0u) {
-        fprintf(out, " byval_size %" PRIu64, op->call_byval_size);
-    }
-    if (op->call_byval_align > 0u) {
-        fprintf(out, " byval_align %u", op->call_byval_align);
-    }
-    if (op->call_stack_align > 0u) {
-        fprintf(out, " stack_align %u", op->call_stack_align);
-    }
-    if (op->call_force_stack) {
-        fputs(" force_stack", out);
-    }
-    if (op->call_group_words > 0u) {
-        fprintf(out, " group_words %u", (unsigned)op->call_group_words);
-    }
+    print_cabi_attrs(op->call_attrs, op->call_byval_size, op->call_byval_align,
+                     op->call_stack_align, op->call_force_stack, op->call_group_words, out);
 }
 
 static void print_operand(const PirModule *mod, const PirFunction *fn,
@@ -539,24 +491,9 @@ static void print_param_list(const PirModule *mod, const PirParamDecl *params,
                 fputc(')', out);
                 break;
         }
-        if (params[i].attrs & PIR_PATTR_NOALIAS)  fputs(" noalias", out);
-        if (params[i].attrs & PIR_PATTR_SIGNEXT)  fputs(" signext", out);
-        if (params[i].attrs & PIR_PATTR_ZEROEXT)  fputs(" zeroext", out);
-        if (params[i].abi_byval_size > 0u) {
-            fprintf(out, " byval_size %" PRIu64, params[i].abi_byval_size);
-        }
-        if (params[i].abi_byval_align > 0u) {
-            fprintf(out, " byval_align %u", params[i].abi_byval_align);
-        }
-        if (params[i].abi_stack_align > 0u) {
-            fprintf(out, " stack_align %u", params[i].abi_stack_align);
-        }
-        if (params[i].abi_force_stack) {
-            fputs(" force_stack", out);
-        }
-        if (params[i].abi_group_words > 0u) {
-            fprintf(out, " group_words %u", (unsigned)params[i].abi_group_words);
-        }
+        print_cabi_attrs(params[i].attrs, params[i].abi_byval_size, params[i].abi_byval_align,
+                         params[i].abi_stack_align, params[i].abi_force_stack,
+                         params[i].abi_group_words, out);
     }
     if (is_variadic) {
         if (count > 0u) fputs(", ", out);
@@ -599,7 +536,7 @@ static void print_proc_attrs(PirCallingConv cc, uint32_t attrs,
     }
     if (sec) {
         fputs(", section ", out);
-        print_escaped_string((const uint8_t *)sec, strlen(sec), out);
+        print_escaped_cstr(sec, out);
     }
     static const struct { uint32_t bit; const char *text; } ATTR_STRS[] = {
         { PIR_FATTR_NOUNWIND,      ", nounwind"      },
@@ -832,6 +769,32 @@ static void print_agg_on_union_reloc(const PirGlobalItem *it, void *ctx) {
  * Instructions
  * ========================================================================= */
 
+static void print_call_head_and_args(const PirModule *mod, const PirFunction *fn,
+                                     const PirInst *inst, bool is_indirect, FILE *out) {
+    fputc(' ', out);
+    if (is_indirect) {
+        if (inst->sig_id < mod->sigs.len) {
+            print_global_sym(mod->sigs.data[inst->sig_id].name, out);
+        } else {
+            fputs("@<invalid_sig>", out);
+        }
+        fputs(", ", out);
+        print_operand(mod, fn, &inst->operands[0], out);
+    } else {
+        print_operand(mod, fn, &inst->operands[0], out);
+        if (inst->sig_id != PIR_INVALID_ID && inst->sig_id < mod->sigs.len) {
+            fputs(" : ", out);
+            print_global_sym(mod->sigs.data[inst->sig_id].name, out);
+        }
+    }
+    fputc('(', out);
+    for (uint32_t k = 1u; k < inst->operand_count; ++k) {
+        if (k > 1u) fputs(", ", out);
+        print_operand_tagged(mod, fn, &inst->operands[k], out);
+    }
+    fputc(')', out);
+}
+
 static void print_inst(const PirModule *mod, const PirFunction *fn,
                        const PirInst *inst, FILE *out) {
     fputs("    ", out);
@@ -1043,36 +1006,11 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
             break;
         case PIR_OP_CALL:
         case PIR_OP_TAILCALL:
-            fputc(' ', out);
-            print_operand(mod, fn, &inst->operands[0], out);
-            if (inst->sig_id != PIR_INVALID_ID && inst->sig_id < mod->sigs.len) {
-                fputs(" : ", out);
-                print_global_sym(mod->sigs.data[inst->sig_id].name, out);
-            }
-            fputc('(', out);
-            for (uint32_t k = 1u; k < inst->operand_count; ++k) {
-                if (k > 1u) fputs(", ", out);
-                print_operand_tagged(mod, fn, &inst->operands[k], out);
-            }
-            fputc(')', out);
-            print_flags(inst->flags, out);
-            break;
         case PIR_OP_CALL_INDIRECT:
         case PIR_OP_TAILCALL_INDIRECT:
-            fputc(' ', out);
-            if (inst->sig_id < mod->sigs.len) {
-                print_global_sym(mod->sigs.data[inst->sig_id].name, out);
-            } else {
-                fputs("@<invalid_sig>", out);
-            }
-            fputs(", ", out);
-            print_operand(mod, fn, &inst->operands[0], out);
-            fputc('(', out);
-            for (uint32_t k = 1u; k < inst->operand_count; ++k) {
-                if (k > 1u) fputs(", ", out);
-                print_operand_tagged(mod, fn, &inst->operands[k], out);
-            }
-            fputc(')', out);
+            print_call_head_and_args(mod, fn, inst,
+                                     inst->op == PIR_OP_CALL_INDIRECT ||
+                                     inst->op == PIR_OP_TAILCALL_INDIRECT, out);
             print_flags(inst->flags, out);
             break;
         case PIR_OP_TRAP_IF:
@@ -1102,37 +1040,9 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
             }
             break;
         case PIR_OP_INVOKE:
-            fputc(' ', out);
-            print_operand(mod, fn, &inst->operands[0], out);
-            if (inst->sig_id != PIR_INVALID_ID && inst->sig_id < mod->sigs.len) {
-                fputs(" : ", out);
-                print_global_sym(mod->sigs.data[inst->sig_id].name, out);
-            }
-            fputc('(', out);
-            for (uint32_t k = 1u; k < inst->operand_count; ++k) {
-                if (k > 1u) fputs(", ", out);
-                print_operand_tagged(mod, fn, &inst->operands[k], out);
-            }
-            fputs("), then ", out);
-            print_branch_target(mod, fn, &inst->targets[0], out);
-            fputs(", unwind ", out);
-            print_branch_target(mod, fn, &inst->targets[1], out);
-            break;
         case PIR_OP_INVOKE_INDIRECT:
-            fputc(' ', out);
-            if (inst->sig_id < mod->sigs.len) {
-                print_global_sym(mod->sigs.data[inst->sig_id].name, out);
-            } else {
-                fputs("@<invalid_sig>", out);
-            }
-            fputs(", ", out);
-            print_operand(mod, fn, &inst->operands[0], out);
-            fputc('(', out);
-            for (uint32_t k = 1u; k < inst->operand_count; ++k) {
-                if (k > 1u) fputs(", ", out);
-                print_operand_tagged(mod, fn, &inst->operands[k], out);
-            }
-            fputs("), then ", out);
+            print_call_head_and_args(mod, fn, inst, inst->op == PIR_OP_INVOKE_INDIRECT, out);
+            fputs(", then ", out);
             print_branch_target(mod, fn, &inst->targets[0], out);
             fputs(", unwind ", out);
             print_branch_target(mod, fn, &inst->targets[1], out);
@@ -1276,30 +1186,25 @@ static bool print_dbg_recs(const PirModule *mod, bool emitted_any, FILE *out) {
                 break;
             case PIR_DBG_CU:
                 fprintf(out, ".dbg_cu !%s, producer=", r->id_name);
-                print_escaped_string((const uint8_t *)(r->u.cu.producer ? r->u.cu.producer : ""),
-                                     r->u.cu.producer ? strlen(r->u.cu.producer) : 0u, out);
+                print_escaped_cstr(r->u.cu.producer, out);
                 fputs(", lang=", out);
-                print_escaped_string((const uint8_t *)(r->u.cu.lang ? r->u.cu.lang : ""),
-                                     r->u.cu.lang ? strlen(r->u.cu.lang) : 0u, out);
+                print_escaped_cstr(r->u.cu.lang, out);
                 fputs(", dir=", out);
-                print_escaped_string((const uint8_t *)(r->u.cu.dir ? r->u.cu.dir : ""),
-                                     r->u.cu.dir ? strlen(r->u.cu.dir) : 0u, out);
+                print_escaped_cstr(r->u.cu.dir, out);
                 fprintf(out, ", opt=%u\n", r->u.cu.opt);
                 break;
             case PIR_DBG_NAMESPACE:
                 fprintf(out, ".dbg_namespace !%s, name=", r->id_name);
-                print_escaped_string((const uint8_t *)(r->u.ns.name ? r->u.ns.name : ""),
-                                     r->u.ns.name ? strlen(r->u.ns.name) : 0u, out);
+                print_escaped_cstr(r->u.ns.name, out);
                 fprintf(out, ", parent=!%s, file=%u, line=%u\n",
                         dbg_id_name(mod, r->u.ns.parent), r->u.ns.file, r->u.ns.line);
                 break;
             case PIR_DBG_FUNC:
                 fprintf(out, ".dbg_proc !%s, name=", r->id_name);
-                print_escaped_string((const uint8_t *)(r->u.func.name ? r->u.func.name : ""),
-                                     r->u.func.name ? strlen(r->u.func.name) : 0u, out);
+                print_escaped_cstr(r->u.func.name, out);
                 if (r->u.func.link) {
                     fputs(", link=", out);
-                    print_escaped_string((const uint8_t *)r->u.func.link, strlen(r->u.func.link), out);
+                    print_escaped_cstr(r->u.func.link, out);
                 }
                 fprintf(out, ", file=%u, line=%u, type=!%s, scope=!%s\n",
                         r->u.func.file, r->u.func.line,
@@ -1323,8 +1228,7 @@ static bool print_dbg_recs(const PirModule *mod, bool emitted_any, FILE *out) {
             case PIR_DBG_BASE: {
                 static const char *const encs[] = { "signed", "unsigned", "float", "bool", "char", "utf", "address" };
                 fprintf(out, ".dbg_base !%s, name=", r->id_name);
-                print_escaped_string((const uint8_t *)(r->u.base.name ? r->u.base.name : ""),
-                                     r->u.base.name ? strlen(r->u.base.name) : 0u, out);
+                print_escaped_cstr(r->u.base.name, out);
                 fprintf(out, ", bits=%u, enc=%s\n", r->u.base.bits, encs[r->u.base.enc]);
                 break;
             }
@@ -1338,7 +1242,7 @@ static bool print_dbg_recs(const PirModule *mod, bool emitted_any, FILE *out) {
                 }
                 if (r->u.derived.name) {
                     fputs(", name=", out);
-                    print_escaped_string((const uint8_t *)r->u.derived.name, strlen(r->u.derived.name), out);
+                    print_escaped_cstr(r->u.derived.name, out);
                 }
                 if (r->u.derived.bits > 0u) fprintf(out, ", bits=%u", r->u.derived.bits);
                 fputc('\n', out);
@@ -1353,16 +1257,14 @@ static bool print_dbg_recs(const PirModule *mod, bool emitted_any, FILE *out) {
             case PIR_DBG_COMPOSITE: {
                 static const char *const cks[] = { "struct", "union", "class", "tuple" };
                 fprintf(out, ".dbg_composite !%s, kind=%s, name=", r->id_name, cks[r->u.composite.ckind]);
-                print_escaped_string((const uint8_t *)(r->u.composite.name ? r->u.composite.name : ""),
-                                     r->u.composite.name ? strlen(r->u.composite.name) : 0u, out);
+                print_escaped_cstr(r->u.composite.name, out);
                 fprintf(out, ", bytes=%" PRIu64 ", align=%u, file=%u, line=%u\n",
                         r->u.composite.bytes, r->u.composite.align,
                         r->u.composite.file, r->u.composite.line);
                 for (uint32_t m = 0u; m < r->u.composite.member_count; ++m) {
                     const PirDbgMember *mb = &r->u.composite.members[m];
                     fputs("    .dbg_member name=", out);
-                    print_escaped_string((const uint8_t *)(mb->name ? mb->name : ""),
-                                         mb->name ? strlen(mb->name) : 0u, out);
+                    print_escaped_cstr(mb->name, out);
                     fprintf(out, ", type=!%s, offset=%" PRIu64,
                             dbg_id_name(mod, mb->type_id), mb->offset);
                     if (mb->has_bitfield) {
@@ -1375,16 +1277,14 @@ static bool print_dbg_recs(const PirModule *mod, bool emitted_any, FILE *out) {
             }
             case PIR_DBG_ENUM:
                 fprintf(out, ".dbg_enum !%s, name=", r->id_name);
-                print_escaped_string((const uint8_t *)(r->u.en.name ? r->u.en.name : ""),
-                                     r->u.en.name ? strlen(r->u.en.name) : 0u, out);
+                print_escaped_cstr(r->u.en.name, out);
                 fprintf(out, ", base=!%s, bytes=%" PRIu64 ", file=%u, line=%u\n",
                         dbg_id_name(mod, r->u.en.base), r->u.en.bytes,
                         r->u.en.file, r->u.en.line);
                 for (uint32_t v = 0u; v < r->u.en.variant_count; ++v) {
                     const PirDbgVariant *vr = &r->u.en.variants[v];
                     fputs("    .dbg_variant name=", out);
-                    print_escaped_string((const uint8_t *)(vr->name ? vr->name : ""),
-                                         vr->name ? strlen(vr->name) : 0u, out);
+                    print_escaped_cstr(vr->name, out);
                     if (vr->is_tagged) {
                         fprintf(out, ", disc=%" PRId64 ", type=!%s, offset=%" PRIu64 "\n",
                                 vr->value, dbg_id_name(mod, vr->type_id), vr->offset);
@@ -1396,8 +1296,7 @@ static bool print_dbg_recs(const PirModule *mod, bool emitted_any, FILE *out) {
                 break;
             case PIR_DBG_SUBRANGE:
                 fprintf(out, ".dbg_subrange !%s, name=", r->id_name);
-                print_escaped_string((const uint8_t *)(r->u.subrange.name ? r->u.subrange.name : ""),
-                                     r->u.subrange.name ? strlen(r->u.subrange.name) : 0u, out);
+                print_escaped_cstr(r->u.subrange.name, out);
                 fprintf(out, ", base=!%s, lo=%" PRId64 ", hi=%" PRId64 "\n",
                         dbg_id_name(mod, r->u.subrange.base),
                         r->u.subrange.lo, r->u.subrange.hi);
@@ -1418,8 +1317,7 @@ static bool print_dbg_recs(const PirModule *mod, bool emitted_any, FILE *out) {
                 break;
             case PIR_DBG_GLOBAL:
                 fprintf(out, ".dbg_global !%s, name=", r->id_name);
-                print_escaped_string((const uint8_t *)(r->u.global.name ? r->u.global.name : ""),
-                                     r->u.global.name ? strlen(r->u.global.name) : 0u, out);
+                print_escaped_cstr(r->u.global.name, out);
                 fprintf(out, ", type=!%s, file=%u, line=%u, scope=!%s\n",
                         dbg_id_name(mod, r->u.global.type_id),
                         r->u.global.file, r->u.global.line,
@@ -1427,8 +1325,7 @@ static bool print_dbg_recs(const PirModule *mod, bool emitted_any, FILE *out) {
                 break;
             case PIR_DBG_VAR:
                 fprintf(out, ".dbg_var !%s, name=", r->id_name);
-                print_escaped_string((const uint8_t *)(r->u.var.name ? r->u.var.name : ""),
-                                     r->u.var.name ? strlen(r->u.var.name) : 0u, out);
+                print_escaped_cstr(r->u.var.name, out);
                 fprintf(out, ", type=!%s, file=%u, line=%u, scope=!%s",
                         dbg_id_name(mod, r->u.var.type_id),
                         r->u.var.file, r->u.var.line,
@@ -1450,15 +1347,14 @@ void pir_print_module(const PirModule *mod, FILE *out) {
 
     if (mod->target_triple) {
         fputs(".target ", out);
-        print_escaped_string((const uint8_t *)mod->target_triple, strlen(mod->target_triple), out);
+        print_escaped_cstr(mod->target_triple, out);
         fputc('\n', out);
         emitted_any = true;
     }
 
     for (uint32_t i = 0u; i < mod->files.len; ++i) {
         fprintf(out, ".file %u, ", mod->files.data[i].id);
-        print_escaped_string((const uint8_t *)mod->files.data[i].path,
-                             strlen(mod->files.data[i].path), out);
+        print_escaped_cstr(mod->files.data[i].path, out);
         fputc('\n', out);
         emitted_any = true;
     }
@@ -1572,7 +1468,7 @@ void pir_print_module(const PirModule *mod, FILE *out) {
             }
             if (g->section) {
                 fputs(", section ", out);
-                print_escaped_string((const uint8_t *)g->section, strlen(g->section), out);
+                print_escaped_cstr(g->section, out);
             }
             if (g->align > 0u) {
                 fprintf(out, ", align %u", g->align);
@@ -1651,8 +1547,7 @@ void pir_print_module(const PirModule *mod, FILE *out) {
         emitted_any = true;
         for (uint32_t i = 0u; i < mod->module_asms.len; ++i) {
             fputs(".asm ", out);
-            print_escaped_string((const uint8_t *)mod->module_asms.data[i],
-                                 strlen(mod->module_asms.data[i]), out);
+            print_escaped_cstr(mod->module_asms.data[i], out);
             fputc('\n', out);
         }
     }
@@ -1681,7 +1576,7 @@ void pir_print_module(const PirModule *mod, FILE *out) {
         }
         if (fn->naked_asm != NULL) {
             fputs("    .asm ", out);
-            print_escaped_string((const uint8_t *)fn->naked_asm, strlen(fn->naked_asm), out);
+            print_escaped_cstr(fn->naked_asm, out);
             fputs("\n.endproc\n", out);
             continue;
         }

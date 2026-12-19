@@ -117,11 +117,13 @@ bool pir_dom_dominates(const PirDom *dom, PirBlockId a, PirBlockId b) {
     return ta <= tb && tb <= dom->tout[a];
 }
 
-static void add_unique_blk(PirBlockIdVec *v, PirBlockId b) {
-    for (uint32_t i = 0u; i < v->len; ++i) {
-        if (v->data[i] == b) return;
+static bool add_unique_blk(PirBlockIdVec *v, PirBlockId b) {
+    /* Outer loop processes each block b in RPO once, so any duplicate of b is at the tail. */
+    if (v->len > 0u && v->data[v->len - 1u] == b) {
+        return false;
     }
     PIR_VEC_PUSH(v, b);
+    return true;
 }
 
 void pir_dom_compute_frontiers(const PirCfg *cfg, const PirDom *dom, PirBlockIdVec *df_out) {
@@ -132,7 +134,7 @@ void pir_dom_compute_frontiers(const PirCfg *cfg, const PirDom *dom, PirBlockIdV
             PirBlockId runner = cfg->preds[b].data[i];
             if (!cfg->reachable[runner]) continue;
             while (runner != dom->idom[b] && runner != PIR_INVALID_ID) {
-                add_unique_blk(&df_out[runner], b);
+                if (!add_unique_blk(&df_out[runner], b)) break;
                 if (runner == 0u) break;
                 runner = dom->idom[runner];
             }

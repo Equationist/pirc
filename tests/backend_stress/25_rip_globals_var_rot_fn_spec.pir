@@ -42,8 +42,8 @@
     .i32 10
 .enddata
 
-.data @g_fp_slot, ptr
-    .zero 8
+.data @g_fp_slot, ptr, align 8
+    .zero
 .enddata
 
 .proc @op_add (%a: i32, %b: i32) : i32, cc "c"

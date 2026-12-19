@@ -250,8 +250,7 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_A64_ADD_RR: case MI_A64_ADDS_RR:
         case MI_A64_SUB_RR: case MI_A64_SUBS_RR:
-        case MI_A64_ADC:    case MI_A64_ADCS:
-        case MI_A64_SBC:    case MI_A64_SBCS:
+        case MI_A64_ADCS:   case MI_A64_SBCS:
         case MI_A64_MUL:    case MI_A64_SDIV:   case MI_A64_UDIV:
         case MI_A64_AND_RR: case MI_A64_ORR_RR: case MI_A64_EOR_RR:
         case MI_A64_LSL_RR: case MI_A64_LSR_RR: case MI_A64_ASR_RR:
@@ -260,9 +259,7 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                           : (ins->op == MI_A64_ADDS_RR) ? "adds"
                           : (ins->op == MI_A64_SUB_RR)  ? "sub"
                           : (ins->op == MI_A64_SUBS_RR) ? "subs"
-                          : (ins->op == MI_A64_ADC)     ? "adc"
                           : (ins->op == MI_A64_ADCS)    ? "adcs"
-                          : (ins->op == MI_A64_SBC)     ? "sbc"
                           : (ins->op == MI_A64_SBCS)    ? "sbcs"
                           : (ins->op == MI_A64_MUL)     ? "mul"
                           : (ins->op == MI_A64_SDIV)    ? "sdiv"
@@ -362,10 +359,9 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             fprintf(out, "\t%s %s, %s, %s\n", ins->op == MI_A64_SMULH ? "smulh" : "umulh", r0, r1, r2);
             return;
 
-        case MI_A64_MVN: case MI_A64_CLZ: case MI_A64_RBIT:
+        case MI_A64_CLZ: case MI_A64_RBIT:
         case MI_A64_REV: case MI_A64_REV16: {
-            const char *m = (ins->op == MI_A64_MVN)   ? "mvn"
-                          : (ins->op == MI_A64_CLZ)   ? "clz"
+            const char *m = (ins->op == MI_A64_CLZ)   ? "clz"
                           : (ins->op == MI_A64_RBIT)  ? "rbit"
                           : (ins->op == MI_A64_REV)   ? "rev" : "rev16";
             fmt_gp(r0, sizeof(r0), ins->ops[0].u.preg, ins->width);
@@ -386,10 +382,10 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             return;
         }
 
-        case MI_A64_CMP_RR: case MI_A64_TST_RR:
+        case MI_A64_CMP_RR:
             fmt_gp(r0, sizeof(r0), ins->ops[0].u.preg, ins->width);
             fmt_gp(r1, sizeof(r1), ins->ops[1].u.preg, ins->width);
-            fprintf(out, "\t%s %s, %s\n", ins->op == MI_A64_CMP_RR ? "cmp" : "tst", r0, r1);
+            fprintf(out, "\tcmp %s, %s\n", r0, r1);
             return;
 
         case MI_A64_CMP_RI:
@@ -768,9 +764,8 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         /* NEON SIMD */
         case MI_A64_VADD:  case MI_A64_VSUB:  case MI_A64_VMUL:
-        case MI_A64_VAND:  case MI_A64_VORR:  case MI_A64_VEOR:  case MI_A64_VBSL: case MI_A64_VBIT:
+        case MI_A64_VAND:  case MI_A64_VORR:  case MI_A64_VEOR:  case MI_A64_VBIT:
         case MI_A64_VFADD: case MI_A64_VFSUB: case MI_A64_VFMUL: case MI_A64_VFMLA: case MI_A64_VFDIV:
-        case MI_A64_VFMIN: case MI_A64_VFMAX:
         case MI_A64_VCMEQ: case MI_A64_VCMGT: case MI_A64_VCMGE: case MI_A64_VCMHI: case MI_A64_VCMHS:
         case MI_A64_VFCMEQ: case MI_A64_VFCMGT: case MI_A64_VFCMGE:
         case MI_A64_VSHL_S: case MI_A64_VSHL_U: {
@@ -780,15 +775,12 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                           : (ins->op == MI_A64_VAND)   ? "and"
                           : (ins->op == MI_A64_VORR)   ? "orr"
                           : (ins->op == MI_A64_VEOR)   ? "eor"
-                          : (ins->op == MI_A64_VBSL)   ? "bsl"
                           : (ins->op == MI_A64_VBIT)   ? "bit"
                           : (ins->op == MI_A64_VFADD)  ? "fadd"
                           : (ins->op == MI_A64_VFSUB)  ? "fsub"
                           : (ins->op == MI_A64_VFMUL)  ? "fmul"
                           : (ins->op == MI_A64_VFMLA)  ? (ins->aux_id ? "fmls" : "fmla")
                           : (ins->op == MI_A64_VFDIV)  ? "fdiv"
-                          : (ins->op == MI_A64_VFMIN)  ? "fmin"
-                          : (ins->op == MI_A64_VFMAX)  ? "fmax"
                           : (ins->op == MI_A64_VCMEQ)  ? "cmeq"
                           : (ins->op == MI_A64_VCMGT)  ? "cmgt"
                           : (ins->op == MI_A64_VCMGE)  ? "cmge"

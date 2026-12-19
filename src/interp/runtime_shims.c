@@ -32,6 +32,8 @@
 extern char **environ;
 
 static uint32_t shim_pair_u32(const PirInterp *it, const PirVal *a, const PirVal *b);
+static uint64_t shim_pair_u64(const PirInterp *it, const PirVal *a, const PirVal *b);
+static uint64_t shim_quad16_u64(const PirInterp *it, const PirVal *a);
 static uint32_t shim_max_int_bits(const PirInterp *it);
 
 static uint32_t shim_printf_min_rem_args(const PirInterp *it, const char *p, bool in_spec) {
@@ -342,26 +344,15 @@ static bool shim_printf(PirInterp *it, const PirVal *args, uint32_t arg_count, i
         bool split_val = false;
         uint64_t split_64_val = 0u;
         if (split_64_32) {
-            uint64_t u0 = (uint32_t)pir_val_get_u64(av);
-            uint64_t u1 = (uint32_t)pir_val_get_u64(&args[ai++]);
-            split_64_val = (it->target && it->target->is_big_endian)
-                           ? ((u0 << 32u) | u1) : (u0 | (u1 << 32u));
+            split_64_val = shim_pair_u64(it, av, &args[ai++]);
             split_val = true;
         } else if (split_64_16) {
-            uint64_t w0 = (uint16_t)pir_val_get_u64(av);
-            uint64_t w1 = (uint16_t)pir_val_get_u64(&args[ai++]);
-            uint64_t w2 = (uint16_t)pir_val_get_u64(&args[ai++]);
-            uint64_t w3 = (uint16_t)pir_val_get_u64(&args[ai++]);
-            split_64_val = (it->target && it->target->is_big_endian)
-                           ? ((w0 << 48u) | (w1 << 32u) | (w2 << 16u) | w3)
-                           : (w0 | (w1 << 16u) | (w2 << 32u) | (w3 << 48u));
+            split_64_val = shim_quad16_u64(it, av);
+            ai += 3u;
             split_val = true;
         } else if (is_32_on_16 && (spec == 'd' || spec == 'i' || spec == 'u' ||
                                    spec == 'o' || spec == 'x' || spec == 'X' || spec == 'c')) {
-            uint32_t w0 = (uint16_t)pir_val_get_u64(av);
-            uint32_t w1 = (uint16_t)pir_val_get_u64(&args[ai++]);
-            split_64_val = (uint64_t)((it->target && it->target->is_big_endian)
-                                      ? ((w0 << 16u) | w1) : (w0 | (w1 << 16u)));
+            split_64_val = (uint64_t)shim_pair_u32(it, av, &args[ai++]);
             split_val = true;
         }
         bool is_16 = (lmod == LEN_H ||
@@ -443,20 +434,12 @@ static bool shim_printf(PirInterp *it, const PirVal *args, uint32_t arg_count, i
                     dv = (double)fv;
                 } else if (av->ty.kind == PIR_TYPE_SCALAR && av->ty.u.scalar == PIR_SCALAR_I16 &&
                            it->target && it->target->caps.max_int_bits == 16u && ai + 2u < arg_count) {
-                    uint64_t w0 = (uint16_t)pir_val_get_u64(av);
-                    uint64_t w1 = (uint16_t)pir_val_get_u64(&args[ai++]);
-                    uint64_t w2 = (uint16_t)pir_val_get_u64(&args[ai++]);
-                    uint64_t w3 = (uint16_t)pir_val_get_u64(&args[ai++]);
-                    uint64_t bits = (it->target && it->target->is_big_endian)
-                                    ? ((w0 << 48u) | (w1 << 32u) | (w2 << 16u) | w3)
-                                    : (w0 | (w1 << 16u) | (w2 << 32u) | (w3 << 48u));
+                    uint64_t bits = shim_quad16_u64(it, av);
+                    ai += 3u;
                     memcpy(&dv, &bits, sizeof(dv));
                 } else if (av->ty.kind == PIR_TYPE_SCALAR && av->ty.u.scalar == PIR_SCALAR_I32 &&
                            it->target && it->target->caps.max_int_bits == 32u && ai < arg_count) {
-                    uint64_t u0 = (uint32_t)pir_val_get_u64(av);
-                    uint64_t u1 = (uint32_t)pir_val_get_u64(&args[ai++]);
-                    uint64_t bits = (it->target && it->target->is_big_endian)
-                                    ? ((u0 << 32u) | u1) : (u0 | (u1 << 32u));
+                    uint64_t bits = shim_pair_u64(it, av, &args[ai++]);
                     memcpy(&dv, &bits, sizeof(dv));
                 } else {
                     memcpy(&dv, av->bytes, sizeof(dv));
@@ -1005,7 +988,7 @@ static void shim_heap_alloc(PirInterp *it, uint64_t sz, bool zero_init,
                             PirVal *out_rets, uint32_t out_ret_cap) {
     PirPtr p = { 0u, 0 };
     if (sz <= (UINT64_C(1) << 30)) {
-        p.alloc_id = pir_interp_alloc_new(it, (size_t)sz, 16u, false, true, false, zero_init);
+        p.alloc_id = pir_interp_alloc_new(it, (size_t)sz, 16u, false, true, zero_init);
     }
     shim_return_ptr(p, out_rets, out_ret_cap);
 }
@@ -1061,7 +1044,7 @@ static void shim_heap_realloc(PirInterp *it, PirPtr p, uint64_t new_sz_u64,
     }
     size_t new_sz = (!free_on_zero && new_sz_u64 == 0u) ? 1u : (size_t)new_sz_u64;
     size_t old_sz = old_a->size;
-    uint32_t new_id = pir_interp_alloc_new(it, new_sz, 16u, false, true, false, false);
+    uint32_t new_id = pir_interp_alloc_new(it, new_sz, 16u, false, true, false);
     if (new_id == 0u) {
         /* Keep old allocation alive on allocation failure. */
         shim_return_ptr(null_ptr, out_rets, out_ret_cap);
@@ -1299,6 +1282,24 @@ typedef struct InterpProcSlot {
 
 static InterpDirSlot  g_interp_dirs[INTERP_OS_MAX_HANDLES];
 static InterpProcSlot g_interp_procs[INTERP_OS_MAX_HANDLES];
+
+void pir_interp_shims_cleanup(void) {
+    for (uint32_t i = 0u; i < INTERP_OS_MAX_HANDLES; ++i) {
+        if (g_interp_dirs[i].in_use) {
+            if (g_interp_dirs[i].dp) (void)closedir(g_interp_dirs[i].dp);
+            free(g_interp_dirs[i].base_path);
+        }
+        if (g_interp_procs[i].in_use) {
+            if (g_interp_procs[i].out_fd >= 0) (void)close(g_interp_procs[i].out_fd);
+            if (!g_interp_procs[i].exited && g_interp_procs[i].pid > 0) {
+                int st = 0;
+                (void)waitpid(g_interp_procs[i].pid, &st, WNOHANG);
+            }
+        }
+    }
+    memset(g_interp_dirs, 0, sizeof(g_interp_dirs));
+    memset(g_interp_procs, 0, sizeof(g_interp_procs));
+}
 
 static bool interp_lookup_dir(PirInterp *it, PirPtr p, InterpDirSlot **out_slot) {
     InterpHandleTag tag;
@@ -2199,7 +2200,7 @@ static bool shim_try_pir_os(PirInterp *it, const char *name,
         }
         size_t blen = strlen(path);
         while (blen > 1u && path[blen - 1u] == '/') path[--blen] = '\0';
-        uint32_t aid = pir_interp_alloc_new(it, sizeof(InterpHandleTag), 8u, false, true, false, true);
+        uint32_t aid = pir_interp_alloc_new(it, sizeof(InterpHandleTag), 8u, false, true, true);
         if (aid == 0u) {
             closedir(dp);
             free(path);
@@ -2562,7 +2563,7 @@ static bool shim_try_pir_os(PirInterp *it, const char *name,
         if (has_pipe) close(pfd[1]);
         interp_free_argv(argv, argc);
         free(prog);
-        uint32_t aid = pir_interp_alloc_new(it, sizeof(InterpHandleTag), 8u, false, true, false, true);
+        uint32_t aid = pir_interp_alloc_new(it, sizeof(InterpHandleTag), 8u, false, true, true);
         if (aid == 0u) {
             if (has_pipe) close(pfd[0]);
             int st = 0;
@@ -2927,31 +2928,16 @@ static bool shim_try_pir_os(PirInterp *it, const char *name,
         free(raw);
         if (ok) shim_return_u64(it->target, (uint64_t)len, out_rets, out_ret_cap);
         return true;
-#elif defined(__linux__)
-        size_t len = 0u;
-        char *target = interp_readlink_alloc("/proc/self/exe", &len);
-        if (!target) {
-            shim_return_u64(it->target, (uint64_t)(int64_t)interp_map_errno(errno), out_rets, out_ret_cap);
-            return true;
-        }
-        bool ok = interp_write_str_trunc(it, out_p, (int64_t)cap_u, target, len);
-        free(target);
-        if (ok) shim_return_u64(it->target, (uint64_t)len, out_rets, out_ret_cap);
-        return true;
-#elif defined(__FreeBSD__) || defined(__DragonFly__)
-        size_t len = 0u;
-        char *target = interp_readlink_alloc("/proc/curproc/file", &len);
-        if (!target) {
-            shim_return_u64(it->target, (uint64_t)(int64_t)interp_map_errno(errno), out_rets, out_ret_cap);
-            return true;
-        }
-        bool ok = interp_write_str_trunc(it, out_p, (int64_t)cap_u, target, len);
-        free(target);
-        if (ok) shim_return_u64(it->target, (uint64_t)len, out_rets, out_ret_cap);
-        return true;
+#elif defined(__linux__) || defined(__FreeBSD__) || defined(__DragonFly__) || defined(__NetBSD__)
+#if defined(__linux__)
+        const char *proc_exe = "/proc/self/exe";
 #elif defined(__NetBSD__)
+        const char *proc_exe = "/proc/curproc/exe";
+#else
+        const char *proc_exe = "/proc/curproc/file";
+#endif
         size_t len = 0u;
-        char *target = interp_readlink_alloc("/proc/curproc/exe", &len);
+        char *target = interp_readlink_alloc(proc_exe, &len);
         if (!target) {
             shim_return_u64(it->target, (uint64_t)(int64_t)interp_map_errno(errno), out_rets, out_ret_cap);
             return true;
@@ -3062,7 +3048,7 @@ static bool shim_try_pir_os(PirInterp *it, const char *name,
             pir_interp_fail(it, PIR_INTERP_UB, "__pir_os_mutex_new arity");
             return true;
         }
-        uint32_t aid = pir_interp_alloc_new(it, 16u, 8u, false, true, false, true);
+        uint32_t aid = pir_interp_alloc_new(it, 16u, 8u, false, true, true);
         PirPtr p = { aid, 0 };
         if (aid != 0u) {
             uint32_t state[2] = { (rec_u != 0u) ? 1u : 0u, 0u };
@@ -3072,7 +3058,7 @@ static bool shim_try_pir_os(PirInterp *it, const char *name,
         return true;
     }
     if (strcmp(sub, "cond_new") == 0 || strcmp(sub, "tls_key_new") == 0) {
-        PirPtr p = { pir_interp_alloc_new(it, 16u, 8u, false, true, false, true), 0 };
+        PirPtr p = { pir_interp_alloc_new(it, 16u, 8u, false, true, true), 0 };
         shim_return_ptr(p, out_rets, out_ret_cap);
         return true;
     }
@@ -3197,7 +3183,12 @@ static uint64_t shim_decode_atomic_val(const PirInterp *it, const PirVal *args,
         return (uint64_t)(uint16_t)pir_val_get_u64(&args[0]) |
                ((uint64_t)(uint16_t)pir_val_get_u64(&args[1]) << 16u);
     }
-    if (is_quad16) return shim_quad16_u64(it, args);
+    if (is_quad16) {
+        /* emit_atomic_pair passes (vlo: i32, vhi: i32) lo-first; pir_legalize_i32 then splits
+         * each i32 into two i16s respecting target endianness (BE: vlo_hi16, vlo_lo16, vhi_hi16, vhi_lo16). */
+        return (uint64_t)shim_pair_u32(it, &args[0], &args[1]) |
+               ((uint64_t)shim_pair_u32(it, &args[2], &args[3]) << 32u);
+    }
     return (uint64_t)(uint32_t)pir_val_get_u64(&args[0]) |
            ((uint64_t)(uint32_t)pir_val_get_u64(&args[1]) << 32u);
 }
@@ -3335,6 +3326,27 @@ static bool shim_pir_atomic(PirInterp *it, const char *name, const PirVal *args,
     return false;
 }
 
+static bool shim_read_size_arg(const PirInterp *it, const PirVal *args, uint32_t count,
+                               uint32_t mib, uint64_t *out_sz) {
+    if (count == 1u) {
+        *out_sz = pir_val_get_u64(&args[0]);
+        return true;
+    }
+    if (count == 2u && mib == 32u) {
+        *out_sz = shim_pair_u64(it, &args[0], &args[1]);
+        return true;
+    }
+    if (count == 2u && mib == 16u) {
+        *out_sz = (uint64_t)shim_pair_u32(it, &args[0], &args[1]);
+        return true;
+    }
+    if (count == 4u && mib == 16u) {
+        *out_sz = shim_quad16_u64(it, &args[0]);
+        return true;
+    }
+    return false;
+}
+
 bool pir_interp_try_shim(PirInterp *it, const char *name,
                          const PirVal *args, uint32_t arg_count,
                          PirType ret_ty, PirVal *out_rets, uint32_t out_ret_cap) {
@@ -3355,15 +3367,7 @@ bool pir_interp_try_shim(PirInterp *it, const char *name,
 
     if (strcmp(name, "malloc") == 0) {
         uint64_t sz = 0u;
-        if (arg_count == 1u) {
-            sz = pir_val_get_u64(&args[0]);
-        } else if (arg_count == 2u && mib == 32u) {
-            sz = shim_pair_u64(it, &args[0], &args[1]);
-        } else if (arg_count == 2u && mib == 16u) {
-            sz = (uint64_t)shim_pair_u32(it, &args[0], &args[1]);
-        } else if (arg_count == 4u && mib == 16u) {
-            sz = shim_quad16_u64(it, &args[0]);
-        } else {
+        if (!shim_read_size_arg(it, args, arg_count, mib, &sz)) {
             pir_interp_fail(it, PIR_INTERP_UB, "malloc arity");
             return true;
         }
@@ -3372,15 +3376,10 @@ bool pir_interp_try_shim(PirInterp *it, const char *name,
     }
     if (strcmp(name, "calloc") == 0) {
         uint64_t n = 0u, s = 0u;
-        if (arg_count == 2u) {
-            n = pir_val_get_u64(&args[0]); s = pir_val_get_u64(&args[1]);
-        } else if (arg_count == 4u && mib == 32u) {
-            n = shim_pair_u64(it, &args[0], &args[1]); s = shim_pair_u64(it, &args[2], &args[3]);
-        } else if (arg_count == 4u && mib == 16u) {
-            n = shim_pair_u32(it, &args[0], &args[1]); s = shim_pair_u32(it, &args[2], &args[3]);
-        } else if (arg_count == 8u && mib == 16u) {
-            n = shim_quad16_u64(it, &args[0]); s = shim_quad16_u64(it, &args[4]);
-        } else {
+        uint32_t half = arg_count / 2u;
+        if ((arg_count & 1u) != 0u ||
+            !shim_read_size_arg(it, args, half, mib, &n) ||
+            !shim_read_size_arg(it, args + half, half, mib, &s)) {
             pir_interp_fail(it, PIR_INTERP_UB, "calloc arity");
             return true;
         }
@@ -3398,15 +3397,7 @@ bool pir_interp_try_shim(PirInterp *it, const char *name,
     }
     if (strcmp(name, "realloc") == 0) {
         uint64_t new_sz_u64 = 0u;
-        if (arg_count == 2u) {
-            new_sz_u64 = pir_val_get_u64(&args[1]);
-        } else if (arg_count == 3u && mib == 32u) {
-            new_sz_u64 = shim_pair_u64(it, &args[1], &args[2]);
-        } else if (arg_count == 3u && mib == 16u) {
-            new_sz_u64 = shim_pair_u32(it, &args[1], &args[2]);
-        } else if (arg_count == 5u && mib == 16u) {
-            new_sz_u64 = shim_quad16_u64(it, &args[1]);
-        } else {
+        if (arg_count < 2u || !shim_read_size_arg(it, args + 1u, arg_count - 1u, mib, &new_sz_u64)) {
             pir_interp_fail(it, PIR_INTERP_UB, "realloc arity");
             return true;
         }
@@ -3414,13 +3405,12 @@ bool pir_interp_try_shim(PirInterp *it, const char *name,
         return true;
     }
     if (strcmp(name, "memcpy") == 0 || strcmp(name, "memmove") == 0) {
-        size_t len = 0u;
-        if (arg_count == 3u) len = (size_t)pir_val_get_u64(&args[2]);
-        else if (arg_count == 4u && mib == 32u) len = (size_t)shim_pair_u64(it, &args[2], &args[3]);
-        else if (arg_count == 4u && mib == 16u) len = (size_t)shim_pair_u32(it, &args[2], &args[3]);
-        else if (arg_count == 6u && mib == 16u) len = (size_t)shim_quad16_u64(it, &args[2]);
-        else { pir_interp_fail(it, PIR_INTERP_UB, "memcpy/memmove arity"); return true; }
-        pir_interp_mem_copy(it, args[0].ptr, args[1].ptr, len, strcmp(name, "memmove") == 0);
+        uint64_t len64 = 0u;
+        if (arg_count < 3u || !shim_read_size_arg(it, args + 2u, arg_count - 2u, mib, &len64)) {
+            pir_interp_fail(it, PIR_INTERP_UB, "memcpy/memmove arity");
+            return true;
+        }
+        pir_interp_mem_copy(it, args[0].ptr, args[1].ptr, (size_t)len64, strcmp(name, "memmove") == 0);
         shim_return_ptr(args[0].ptr, out_rets, out_ret_cap);
         return true;
     }
@@ -3466,12 +3456,12 @@ bool pir_interp_try_shim(PirInterp *it, const char *name,
         return true;
     }
     if (strcmp(name, "memcmp") == 0) {
-        size_t len = 0u;
-        if (arg_count == 3u) len = (size_t)pir_val_get_u64(&args[2]);
-        else if (arg_count == 4u && mib == 32u) len = (size_t)shim_pair_u64(it, &args[2], &args[3]);
-        else if (arg_count == 4u && mib == 16u) len = (size_t)shim_pair_u32(it, &args[2], &args[3]);
-        else if (arg_count == 6u && mib == 16u) len = (size_t)shim_quad16_u64(it, &args[2]);
-        else { pir_interp_fail(it, PIR_INTERP_UB, "memcmp arity"); return true; }
+        uint64_t len64 = 0u;
+        if (arg_count < 3u || !shim_read_size_arg(it, args + 2u, arg_count - 2u, mib, &len64)) {
+            pir_interp_fail(it, PIR_INTERP_UB, "memcmp arity");
+            return true;
+        }
+        size_t len = (size_t)len64;
         int res = 0;
         if (len > 0u &&
             pir_interp_check_access(it, args[0].ptr, len, 1u, false, true) &&
@@ -3565,28 +3555,51 @@ bool pir_interp_try_shim(PirInterp *it, const char *name,
         if (!pir_interp_mem_read_ptr(it, head_p, &frame_p, it->ptr_bytes)) {
             return true;
         }
-        if (frame_p.alloc_id == 0u) {
-            pir_interp_fail(it, PIR_INTERP_TRAP, "unhandled exception (empty shadow stack)");
-            return true;
+        while (frame_p.alloc_id != 0u) {
+            PirPtr prev_p = { 0u, 0 };
+            if (!pir_interp_mem_read_ptr(it, frame_p, &prev_p, it->ptr_bytes)) {
+                return true;
+            }
+            uint64_t prev_raw = pir_interp_ptr_to_int(it, prev_p);
+            bool is_table = (prev_raw & 1u) != 0u;
+            if (is_table) {
+                prev_p.offset = (int64_t)((uint64_t)prev_p.offset & ~(uint64_t)1u);
+            }
+            PirPtr exn_slot, jb_slot;
+            if (!pir_ptr_offset_checked(it, frame_p, (int64_t)it->ptr_bytes, &exn_slot) ||
+                !pir_ptr_offset_checked(it, frame_p, (int64_t)(2u * it->ptr_bytes), &jb_slot)) {
+                return true;
+            }
+            if (!is_table) {
+                /* Standard shadow-stack frame: pop and jump to landing pad (matching runtime/pir_rt.c). */
+                if (!pir_interp_mem_write_ptr(it, head_p, prev_p, it->ptr_bytes) ||
+                    !pir_interp_mem_write_ptr(it, exn_slot, exn, it->ptr_bytes)) {
+                    return true;
+                }
+                it->unwinding        = true;
+                it->unwind_target_jb = jb_slot;
+                it->unwind_val       = 1u;
+                return true;
+            }
+            /* Table-based unwind frame: look up active invoke lpad_id in this frame. */
+            uint32_t lpad_id = pir_interp_find_table_lpad(it, jb_slot);
+            if (lpad_id > 0u) {
+                /* Keep table frame linked on @__pir_exc_head (matching runtime/pir_rt.c). */
+                if (!pir_interp_mem_write_ptr(it, exn_slot, exn, it->ptr_bytes)) {
+                    return true;
+                }
+                it->unwinding        = true;
+                it->unwind_target_jb = jb_slot;
+                it->unwind_val       = lpad_id;
+                return true;
+            }
+            /* Unmatched (e.g. resume inside catch block): pop and continue walking up. */
+            if (!pir_interp_mem_write_ptr(it, head_p, prev_p, it->ptr_bytes)) {
+                return true;
+            }
+            frame_p = prev_p;
         }
-        /* Pop @__pir_exc_head = frame->prev (matching native runtime/pir_rt.c). */
-        PirPtr prev_p = { 0u, 0 };
-        if (!pir_interp_mem_read_ptr(it, frame_p, &prev_p, it->ptr_bytes) ||
-            !pir_interp_mem_write_ptr(it, head_p, prev_p, it->ptr_bytes)) {
-            return true;
-        }
-        /* Store exception payload at frame.exn (offset = ptr_bytes). */
-        PirPtr exn_slot, jb_slot;
-        if (!pir_ptr_offset_checked(it, frame_p, (int64_t)it->ptr_bytes, &exn_slot) ||
-            !pir_ptr_offset_checked(it, frame_p, (int64_t)(2u * it->ptr_bytes), &jb_slot)) {
-            return true;
-        }
-        if (!pir_interp_mem_write_ptr(it, exn_slot, exn, it->ptr_bytes)) {
-            return true;
-        }
-        it->unwinding        = true;
-        it->unwind_target_jb = jb_slot;
-        it->unwind_exn       = exn;
+        pir_interp_fail(it, PIR_INTERP_TRAP, "unhandled exception (empty shadow stack)");
         return true;
     }
     if (strcmp(name, "__divhi3") == 0 || strcmp(name, "__udivhi3") == 0 ||

@@ -23,7 +23,9 @@
  *   and re-mask outputs.
  */
 
+#include "backend/isel_common.h"
 #include "backend/wasm/wasm_ir.h"
+#include "common/symset.h"
 #include "lower/lower.h"
 #include "target/target.h"
 
@@ -62,13 +64,7 @@ void wasm_module_destroy(WasmModule *wm) {
 }
 
 static uint32_t align_up_u32(uint32_t v, uint32_t al) {
-    if (al <= 1u) return v;
-    return (v + al - 1u) & ~(al - 1u);
-}
-
-static uint64_t align_up_u64(uint64_t v, uint64_t al) {
-    if (al <= 1u) return v;
-    return (v + al - 1u) & ~(al - 1u);
+    return (uint32_t)pir_frame_align_up_u64((uint64_t)v, (uint64_t)al);
 }
 
 static inline WasmValType ptr_val_type(bool is_mem64) {
@@ -155,34 +151,6 @@ static uint32_t wasm_add_global_def(WasmModule *wm, const char *name, WasmValTyp
     gd->init_val   = init_val;
     gd->global_idx = wm->import_global_count + didx;
     return gd->global_idx;
-}
-
-static bool wasm_add_export(WasmModule *wm, PirDiag *diag, const char *name,
-                            WasmExportKind kind, uint32_t index, uint32_t src_line) {
-    const char *clean = strip_raw_prefix(name);
-    for (uint32_t i = 0u; i < wm->export_count; ++i) {
-        if (strcmp(wm->exports[i].name, clean) == 0) {
-            if (wm->exports[i].kind == kind && wm->exports[i].index == index) {
-                return true;
-            }
-            pir_diag_error(diag, src_line, 0u,
-                           "%s: export name '%s' conflicts with existing export",
-                           wasm_arch_tag(wm->is_mem64), clean);
-            return false;
-        }
-    }
-    if (wm->export_count == wm->export_cap) {
-        uint32_t ncap = wm->export_cap ? (wm->export_cap * 2u) : 16u;
-        WasmExport *nd = (WasmExport *)realloc(wm->exports, (size_t)ncap * sizeof(WasmExport));
-        if (!nd) abort();
-        wm->exports    = nd;
-        wm->export_cap = ncap;
-    }
-    WasmExport *e = &wm->exports[wm->export_count++];
-    e->name  = clean;
-    e->kind  = kind;
-    e->index = index;
-    return true;
 }
 
 static void wasm_append_data(WasmModule *wm, uint64_t mem_offset, const uint8_t *bytes, uint32_t len) {
@@ -369,43 +337,86 @@ typedef struct {
     uint32_t *global_import_idx;/* PirGlobalId -> Wasm imported global index (UINT32_MAX if none) */
     uint32_t *global_wasm_idx;  /* PirGlobalId -> Wasm defined global index for export (UINT32_MAX if none) */
     uint64_t  mem_cursor;
+
+    PirSymMap alias_map;        /* alias name -> index in mod->aliases.data */
+    PirSymMap func_map;         /* func name -> PirFuncId */
+    PirSymMap global_map;       /* global name -> PirGlobalId */
+    PirSymMap export_map;       /* stripped export name -> index in wm->exports */
 } WasmLowerMod;
 
-static const char *resolve_alias_name(const PirModule *mod, const char *name) {
+static void wasm_lower_mod_destroy(WasmLowerMod *lm) {
+    free(lm->func_wasm_idx);
+    free(lm->func_type_idx);
+    free(lm->func_table_slot);
+    free(lm->func_used);
+    free(lm->func_addr_taken);
+    free(lm->func_wasi_imp);
+    free(lm->func_wasi_shim);
+    free(lm->func_shim_def_idx);
+    free(lm->sig_type_idx);
+    free(lm->global_addr);
+    free(lm->global_used);
+    free(lm->global_import_idx);
+    free(lm->global_wasm_idx);
+    pir_symmap_destroy(&lm->alias_map);
+    pir_symmap_destroy(&lm->func_map);
+    pir_symmap_destroy(&lm->global_map);
+    pir_symmap_destroy(&lm->export_map);
+}
+
+static bool wasm_add_export(WasmLowerMod *lm, const char *name,
+                            WasmExportKind kind, uint32_t index, uint32_t src_line) {
+    WasmModule *wm = lm->wm;
+    const char *clean = strip_raw_prefix(name);
+    uint32_t existing = 0u;
+    if (pir_symmap_get(&lm->export_map, clean, &existing)) {
+        if (wm->exports[existing].kind == kind && wm->exports[existing].index == index) {
+            return true;
+        }
+        pir_diag_error(lm->diag, src_line, 0u,
+                       "%s: export name '%s' conflicts with existing export",
+                       wasm_arch_tag(wm->is_mem64), clean);
+        return false;
+    }
+    if (wm->export_count == wm->export_cap) {
+        uint32_t ncap = wm->export_cap ? (wm->export_cap * 2u) : 16u;
+        WasmExport *nd = (WasmExport *)realloc(wm->exports, (size_t)ncap * sizeof(WasmExport));
+        if (!nd) abort();
+        wm->exports    = nd;
+        wm->export_cap = ncap;
+    }
+    uint32_t eidx = wm->export_count++;
+    WasmExport *e = &wm->exports[eidx];
+    e->name  = clean;
+    e->kind  = kind;
+    e->index = index;
+    pir_symmap_put_if_absent(&lm->export_map, clean, eidx);
+    return true;
+}
+
+static const char *resolve_alias_name(const WasmLowerMod *lm, const char *name) {
     const char *cur = name;
     for (uint32_t depth = 0u; depth <= 16u && cur; ++depth) {
-        const char *next = NULL;
-        for (uint32_t i = 0u; i < mod->aliases.len; ++i) {
-            if (mod->aliases.data[i].name && strcmp(mod->aliases.data[i].name, cur) == 0) {
-                next = mod->aliases.data[i].target;
-                break;
-            }
-        }
+        uint32_t ai = 0u;
+        if (!pir_symmap_get(&lm->alias_map, cur, &ai)) break;
+        const char *next = lm->mod->aliases.data[ai].target;
         if (!next) break;
         cur = next;
     }
     return cur;
 }
 
-static uint32_t find_func_id_by_name(const PirModule *mod, const char *name) {
-    const char *res = resolve_alias_name(mod, name);
-    if (!res) return PIR_INVALID_ID;
-    for (uint32_t i = 0u; i < mod->funcs.len; ++i) {
-        if (mod->funcs.data[i].name && strcmp(mod->funcs.data[i].name, res) == 0) {
-            return i;
-        }
-    }
+static uint32_t find_func_id_by_name(const WasmLowerMod *lm, const char *name) {
+    const char *res = resolve_alias_name(lm, name);
+    uint32_t fi = 0u;
+    if (res && pir_symmap_get(&lm->func_map, res, &fi)) return fi;
     return PIR_INVALID_ID;
 }
 
-static uint32_t find_global_id_by_name(const PirModule *mod, const char *name) {
-    const char *res = resolve_alias_name(mod, name);
-    if (!res) return PIR_INVALID_ID;
-    for (uint32_t i = 0u; i < mod->globals.len; ++i) {
-        if (mod->globals.data[i].name && strcmp(mod->globals.data[i].name, res) == 0) {
-            return i;
-        }
-    }
+static uint32_t find_global_id_by_name(const WasmLowerMod *lm, const char *name) {
+    const char *res = resolve_alias_name(lm, name);
+    uint32_t gi = 0u;
+    if (res && pir_symmap_get(&lm->global_map, res, &gi)) return gi;
     return PIR_INVALID_ID;
 }
 
@@ -421,7 +432,7 @@ static const char *sym_operand_name(const PirModule *mod, const PirOperand *op) 
 
 static bool resolve_static_sym_addr(const WasmLowerMod *lm, const char *name, int64_t offset,
                                     uint32_t src_line, uint64_t *out_addr) {
-    uint32_t gi = name ? find_global_id_by_name(lm->mod, name) : PIR_INVALID_ID;
+    uint32_t gi = name ? find_global_id_by_name(lm, name) : PIR_INVALID_ID;
     if (gi != PIR_INVALID_ID) {
         const PirGlobal *tg = &lm->mod->globals.data[gi];
         if (lm->global_import_idx[gi] != UINT32_MAX ||
@@ -434,7 +445,7 @@ static bool resolve_static_sym_addr(const WasmLowerMod *lm, const char *name, in
         *out_addr = lm->global_addr[gi] + (uint64_t)offset;
         return true;
     }
-    uint32_t fi = name ? find_func_id_by_name(lm->mod, name) : PIR_INVALID_ID;
+    uint32_t fi = name ? find_func_id_by_name(lm, name) : PIR_INVALID_ID;
     if (fi != PIR_INVALID_ID) {
         *out_addr = (uint64_t)lm->func_table_slot[fi] + (uint64_t)offset;
         return true;
@@ -895,7 +906,7 @@ static void emit_store_typed(WasmFuncCtx *fc, PirType ty, uint32_t align, uint64
 }
 
 static void emit_sym_addr(WasmFuncCtx *fc, const char *name, int64_t offset) {
-    uint32_t gi = name ? find_global_id_by_name(fc->lm->mod, name) : PIR_INVALID_ID;
+    uint32_t gi = name ? find_global_id_by_name(fc->lm, name) : PIR_INVALID_ID;
     if (gi != PIR_INVALID_ID) {
         uint32_t imp_idx = fc->lm->global_import_idx[gi];
         if (imp_idx != UINT32_MAX) {
@@ -910,7 +921,7 @@ static void emit_sym_addr(WasmFuncCtx *fc, const char *name, int64_t offset) {
         emit_ptr_const(fc, addr);
         return;
     }
-    uint32_t fi = name ? find_func_id_by_name(fc->lm->mod, name) : PIR_INVALID_ID;
+    uint32_t fi = name ? find_func_id_by_name(fc->lm, name) : PIR_INVALID_ID;
     if (fi != PIR_INVALID_ID) {
         uint64_t addr = (uint64_t)fc->lm->func_table_slot[fi] + (uint64_t)offset;
         emit_ptr_const(fc, addr);
@@ -1620,7 +1631,7 @@ static void emit_call_inst(WasmFuncCtx *fc, const PirInst *inst) {
     PirType ret_ty = inst->ty;
 
     if (!is_indirect) {
-        uint32_t fi = find_func_id_by_name(fc->lm->mod, sym_operand_name(fc->lm->mod, &inst->operands[0]));
+        uint32_t fi = find_func_id_by_name(fc->lm, sym_operand_name(fc->lm->mod, &inst->operands[0]));
         if (fi != PIR_INVALID_ID) {
             const PirFunction *callee = &fc->lm->mod->funcs.data[fi];
             cal_params      = callee->params;
@@ -2275,7 +2286,7 @@ static bool emit_lir_inst(WasmFuncCtx *fc, PirInstId iid) {
                         jt_vals[idx] = sc->target.target;
                     }
                 }
-                fc->lm->mem_cursor = align_up_u64(fc->lm->mem_cursor, 4u);
+                fc->lm->mem_cursor = pir_frame_align_up_u64(fc->lm->mem_cursor, 4u);
                 uint64_t jt_addr = fc->lm->mem_cursor;
                 uint8_t *jt_bytes = (uint8_t *)malloc((size_t)span * 4u);
                 if (!jt_bytes) abort();
@@ -2661,7 +2672,20 @@ static bool type_matches_wasi_import(const WasmTypeSig *t, WasiImportKind k) {
     return true;
 }
 
+static bool is_wasm_int_type(WasmValType vt) {
+    return vt == WASM_VAL_I32 || vt == WASM_VAL_I64;
+}
+
+static bool sig_all_int_types(const WasmTypeSig *t) {
+    if (t->has_result && !is_wasm_int_type(t->result)) return false;
+    for (uint32_t i = 0u; i < t->param_count; ++i) {
+        if (!is_wasm_int_type(t->params[i])) return false;
+    }
+    return true;
+}
+
 static WasiShimKind classify_wasi_shim(const char *name, const WasmTypeSig *t) {
+    if (!sig_all_int_types(t)) return WASI_SHIM_NONE;
     if (strcmp(name, "putchar") == 0 || strcmp(name, "__pir_putc") == 0) {
         return (t->param_count == 1u) ? WASI_SHIM_PUTCHAR : WASI_SHIM_NONE;
     }
@@ -2781,6 +2805,24 @@ static void shim_sp_free(WasmFuncCtx *fc, uint32_t bytes, uint32_t sp_loc) {
     emit_ptr_const(fc, (uint64_t)bytes);
     emit_ptr_op(fc, WASM_OP_I32_ADD, WASM_OP_I64_ADD);
     emit_u32(fc, WASM_OP_GLOBAL_SET, fc->lm->wm->sp_global_idx);
+}
+
+static void shim_emit_sp_off_i32(WasmFuncCtx *fc, uint32_t sp_loc, uint64_t off) {
+    emit_u32(fc, WASM_OP_LOCAL_GET, sp_loc);
+    if (off != 0u) {
+        emit_ptr_const(fc, off);
+        emit_ptr_op(fc, WASM_OP_I32_ADD, WASM_OP_I64_ADD);
+    }
+    shim_ptr_to_i32(fc);
+}
+
+/* Call WASI fd_write(fd_on_stack, sp, iov_cnt, sp + nwritten_off) -> i32 errno. */
+static void shim_emit_fd_write(WasmFuncCtx *fc, uint32_t sp_loc, int32_t iov_cnt,
+                               uint64_t nwritten_off) {
+    shim_emit_sp_off_i32(fc, sp_loc, 0u);
+    emit_i32_const(fc, iov_cnt);
+    shim_emit_sp_off_i32(fc, sp_loc, nwritten_off);
+    emit_u32(fc, WASM_OP_CALL, fc->lm->wasi_imp_func_idx[WASI_IMP_FD_WRITE]);
 }
 
 /* Internal bump allocator: $__wasi_alloc(req: ptr) -> ptr.
@@ -2905,9 +2947,22 @@ static void emit_wasi_shim_body(WasmLowerMod *lm, uint32_t fi, WasmFuncDef *wf) 
             emit_u32(&fc, WASM_OP_CALL, lm->wasi_imp_func_idx[ik]);
             if (d->has_result && !t->has_result) {
                 emit_op(&fc, WASM_OP_DROP);
+            } else if (!d->has_result && t->has_result) {
+                if (ik == WASI_IMP_PROC_EXIT) {
+                    emit_op(&fc, WASM_OP_UNREACHABLE);
+                } else {
+                    switch (t->result) {
+                        case WASM_VAL_I32: emit_i32_const(&fc, 0);  break;
+                        case WASM_VAL_I64: emit_i64_const(&fc, 0u); break;
+                        case WASM_VAL_F32: emit_f32_const(&fc, 0u); break;
+                        case WASM_VAL_F64: emit_f64_const(&fc, 0u); break;
+                    }
+                }
             } else if (d->has_result && t->has_result) {
                 if (d->result == WASM_VAL_I32 && t->result == WASM_VAL_I64) {
                     emit_op(&fc, WASM_OP_I64_EXTEND_I32_S);
+                } else if (d->result == WASM_VAL_I64 && t->result == WASM_VAL_I32) {
+                    emit_op(&fc, WASM_OP_I32_WRAP_I64);
                 }
             }
             return;
@@ -2924,24 +2979,14 @@ static void emit_wasi_shim_body(WasmLowerMod *lm, uint32_t fi, WasmFuncDef *wf) 
             emit_mem(&fc, WASM_OP_I32_STORE8, 1u, 1u, 12u);
             /* iov.buf = sp+12, iov.len = 1 */
             emit_u32(&fc, WASM_OP_LOCAL_GET, sp);
-            emit_u32(&fc, WASM_OP_LOCAL_GET, sp);
-            emit_ptr_const(&fc, 12u);
-            emit_ptr_op(&fc, WASM_OP_I32_ADD, WASM_OP_I64_ADD);
-            shim_ptr_to_i32(&fc);
+            shim_emit_sp_off_i32(&fc, sp, 12u);
             emit_mem(&fc, WASM_OP_I32_STORE, 4u, 4u, 0u);
             emit_u32(&fc, WASM_OP_LOCAL_GET, sp);
             emit_i32_const(&fc, 1);
             emit_mem(&fc, WASM_OP_I32_STORE, 4u, 4u, 4u);
             /* fd_write(1, sp, 1, sp+8) */
             emit_i32_const(&fc, 1);
-            emit_u32(&fc, WASM_OP_LOCAL_GET, sp);
-            shim_ptr_to_i32(&fc);
-            emit_i32_const(&fc, 1);
-            emit_u32(&fc, WASM_OP_LOCAL_GET, sp);
-            emit_ptr_const(&fc, 8u);
-            emit_ptr_op(&fc, WASM_OP_I32_ADD, WASM_OP_I64_ADD);
-            shim_ptr_to_i32(&fc);
-            emit_u32(&fc, WASM_OP_CALL, lm->wasi_imp_func_idx[WASI_IMP_FD_WRITE]);
+            shim_emit_fd_write(&fc, sp, 1, 8u);
             emit_u32(&fc, WASM_OP_LOCAL_SET, err);
             shim_sp_free(&fc, 16u, sp);
             if (t->has_result) {
@@ -2959,12 +3004,15 @@ static void emit_wasi_shim_body(WasmLowerMod *lm, uint32_t fi, WasmFuncDef *wf) 
         }
 
         case WASI_SHIM_PUTS: {
-            uint32_t sp  = wf_alloc_local(&fc, pvt);
-            uint32_t cur = wf_alloc_local(&fc, pvt);
-            uint32_t len = wf_alloc_local(&fc, pvt);
-            uint32_t err = wf_alloc_local(&fc, WASM_VAL_I32);
+            uint32_t s_ptr = wf_alloc_local(&fc, pvt);
+            uint32_t sp    = wf_alloc_local(&fc, pvt);
+            uint32_t cur   = wf_alloc_local(&fc, pvt);
+            uint32_t len   = wf_alloc_local(&fc, pvt);
+            uint32_t err   = wf_alloc_local(&fc, WASM_VAL_I32);
             /* Compute strlen(s) */
             emit_u32(&fc, WASM_OP_LOCAL_GET, 0u);
+            shim_to_ptr(&fc, t->params[0]);
+            emit_u32(&fc, WASM_OP_LOCAL_TEE, s_ptr);
             emit_u32(&fc, WASM_OP_LOCAL_SET, cur);
             emit_block_start(&fc, WASM_OP_BLOCK, WASM_BLOCK_VOID);
             emit_block_start(&fc, WASM_OP_LOOP, WASM_BLOCK_VOID);
@@ -2980,14 +3028,14 @@ static void emit_wasi_shim_body(WasmLowerMod *lm, uint32_t fi, WasmFuncDef *wf) 
             emit_op(&fc, WASM_OP_END);
             emit_op(&fc, WASM_OP_END);
             emit_u32(&fc, WASM_OP_LOCAL_GET, cur);
-            emit_u32(&fc, WASM_OP_LOCAL_GET, 0u);
+            emit_u32(&fc, WASM_OP_LOCAL_GET, s_ptr);
             emit_ptr_op(&fc, WASM_OP_I32_SUB, WASM_OP_I64_SUB);
             emit_u32(&fc, WASM_OP_LOCAL_SET, len);
 
             /* 2 iovecs + nwritten + '\n' in 32-byte scratch frame */
             shim_sp_alloc(&fc, 32u, sp);
             emit_u32(&fc, WASM_OP_LOCAL_GET, sp);
-            emit_u32(&fc, WASM_OP_LOCAL_GET, 0u);
+            emit_u32(&fc, WASM_OP_LOCAL_GET, s_ptr);
             shim_ptr_to_i32(&fc);
             emit_mem(&fc, WASM_OP_I32_STORE, 4u, 4u, 0u);
             emit_u32(&fc, WASM_OP_LOCAL_GET, sp);
@@ -2998,24 +3046,14 @@ static void emit_wasi_shim_body(WasmLowerMod *lm, uint32_t fi, WasmFuncDef *wf) 
             emit_i32_const(&fc, 10);
             emit_mem(&fc, WASM_OP_I32_STORE8, 1u, 1u, 24u);
             emit_u32(&fc, WASM_OP_LOCAL_GET, sp);
-            emit_u32(&fc, WASM_OP_LOCAL_GET, sp);
-            emit_ptr_const(&fc, 24u);
-            emit_ptr_op(&fc, WASM_OP_I32_ADD, WASM_OP_I64_ADD);
-            shim_ptr_to_i32(&fc);
+            shim_emit_sp_off_i32(&fc, sp, 24u);
             emit_mem(&fc, WASM_OP_I32_STORE, 4u, 4u, 8u);
             emit_u32(&fc, WASM_OP_LOCAL_GET, sp);
             emit_i32_const(&fc, 1);
             emit_mem(&fc, WASM_OP_I32_STORE, 4u, 4u, 12u);
 
             emit_i32_const(&fc, 1);
-            emit_u32(&fc, WASM_OP_LOCAL_GET, sp);
-            shim_ptr_to_i32(&fc);
-            emit_i32_const(&fc, 2);
-            emit_u32(&fc, WASM_OP_LOCAL_GET, sp);
-            emit_ptr_const(&fc, 16u);
-            emit_ptr_op(&fc, WASM_OP_I32_ADD, WASM_OP_I64_ADD);
-            shim_ptr_to_i32(&fc);
-            emit_u32(&fc, WASM_OP_CALL, lm->wasi_imp_func_idx[WASI_IMP_FD_WRITE]);
+            shim_emit_fd_write(&fc, sp, 2, 16u);
             emit_u32(&fc, WASM_OP_LOCAL_SET, err);
             shim_sp_free(&fc, 32u, sp);
             if (t->has_result) {
@@ -3061,6 +3099,7 @@ static void emit_wasi_shim_body(WasmLowerMod *lm, uint32_t fi, WasmFuncDef *wf) 
             shim_sp_alloc(&fc, 16u, sp);
             emit_u32(&fc, WASM_OP_LOCAL_GET, sp);
             emit_u32(&fc, WASM_OP_LOCAL_GET, 1u);
+            shim_to_ptr(&fc, t->params[1]);
             shim_ptr_to_i32(&fc);
             emit_mem(&fc, WASM_OP_I32_STORE, 4u, 4u, 0u);
             emit_u32(&fc, WASM_OP_LOCAL_GET, sp);
@@ -3073,14 +3112,7 @@ static void emit_wasi_shim_body(WasmLowerMod *lm, uint32_t fi, WasmFuncDef *wf) 
 
             emit_u32(&fc, WASM_OP_LOCAL_GET, 0u);
             shim_to_i32(&fc, t->params[0]);
-            emit_u32(&fc, WASM_OP_LOCAL_GET, sp);
-            shim_ptr_to_i32(&fc);
-            emit_i32_const(&fc, 1);
-            emit_u32(&fc, WASM_OP_LOCAL_GET, sp);
-            emit_ptr_const(&fc, 8u);
-            emit_ptr_op(&fc, WASM_OP_I32_ADD, WASM_OP_I64_ADD);
-            shim_ptr_to_i32(&fc);
-            emit_u32(&fc, WASM_OP_CALL, lm->wasi_imp_func_idx[WASI_IMP_FD_WRITE]);
+            shim_emit_fd_write(&fc, sp, 1, 8u);
             emit_u32(&fc, WASM_OP_LOCAL_SET, err);
             emit_u32(&fc, WASM_OP_LOCAL_GET, sp);
             emit_mem(&fc, WASM_OP_I32_LOAD, 4u, 4u, 8u);
@@ -3182,14 +3214,7 @@ static void emit_wasi_shim_body(WasmLowerMod *lm, uint32_t fi, WasmFuncDef *wf) 
             emit_mem(&fc, WASM_OP_I32_STORE, 4u, 4u, 4u);
 
             emit_i32_const(&fc, 1);
-            emit_u32(&fc, WASM_OP_LOCAL_GET, sp);
-            shim_ptr_to_i32(&fc);
-            emit_i32_const(&fc, 1);
-            emit_u32(&fc, WASM_OP_LOCAL_GET, sp);
-            emit_ptr_const(&fc, 8u);
-            emit_ptr_op(&fc, WASM_OP_I32_ADD, WASM_OP_I64_ADD);
-            shim_ptr_to_i32(&fc);
-            emit_u32(&fc, WASM_OP_CALL, lm->wasi_imp_func_idx[WASI_IMP_FD_WRITE]);
+            shim_emit_fd_write(&fc, sp, 1, 8u);
             emit_op(&fc, WASM_OP_DROP);
             shim_sp_free(&fc, 48u, sp);
 
@@ -3277,17 +3302,21 @@ static void emit_wasi_shim_body(WasmLowerMod *lm, uint32_t fi, WasmFuncDef *wf) 
         }
 
         case WASI_SHIM_REALLOC: {
+            uint32_t old_p    = wf_alloc_local(&fc, pvt);
             uint32_t new_sz   = wf_alloc_local(&fc, pvt);
             uint32_t old_sz   = wf_alloc_local(&fc, pvt);
             uint32_t new_p    = wf_alloc_local(&fc, pvt);
             uint32_t copy_len = wf_alloc_local(&fc, pvt);
 
+            emit_u32(&fc, WASM_OP_LOCAL_GET, 0u);
+            shim_to_ptr(&fc, t->params[0]);
+            emit_u32(&fc, WASM_OP_LOCAL_SET, old_p);
             emit_u32(&fc, WASM_OP_LOCAL_GET, 1u);
             shim_to_ptr(&fc, t->params[1]);
             emit_u32(&fc, WASM_OP_LOCAL_SET, new_sz);
 
             /* if (old_p == 0) return __wasi_alloc(new_sz) */
-            emit_u32(&fc, WASM_OP_LOCAL_GET, 0u);
+            emit_u32(&fc, WASM_OP_LOCAL_GET, old_p);
             emit_ptr_op(&fc, WASM_OP_I32_EQZ, WASM_OP_I64_EQZ);
             emit_block_start(&fc, WASM_OP_IF, WASM_BLOCK_VOID);
             emit_u32(&fc, WASM_OP_LOCAL_GET, new_sz);
@@ -3297,7 +3326,7 @@ static void emit_wasi_shim_body(WasmLowerMod *lm, uint32_t fi, WasmFuncDef *wf) 
             emit_op(&fc, WASM_OP_END);
 
             /* old_sz = *(i64*)(old_p - 16) */
-            emit_u32(&fc, WASM_OP_LOCAL_GET, 0u);
+            emit_u32(&fc, WASM_OP_LOCAL_GET, old_p);
             emit_ptr_const(&fc, 16u);
             emit_ptr_op(&fc, WASM_OP_I32_SUB, WASM_OP_I64_SUB);
             emit_mem(&fc, WASM_OP_I64_LOAD, 8u, 8u, 0u);
@@ -3326,7 +3355,7 @@ static void emit_wasi_shim_body(WasmLowerMod *lm, uint32_t fi, WasmFuncDef *wf) 
             emit_ptr_op(&fc, WASM_OP_I32_NE, WASM_OP_I64_NE);
             emit_block_start(&fc, WASM_OP_IF, WASM_BLOCK_VOID);
             emit_u32(&fc, WASM_OP_LOCAL_GET, new_p);
-            emit_u32(&fc, WASM_OP_LOCAL_GET, 0u);
+            emit_u32(&fc, WASM_OP_LOCAL_GET, old_p);
             emit_u32(&fc, WASM_OP_LOCAL_GET, copy_len);
             emit_op(&fc, WASM_OP_MEMORY_COPY);
             emit_op(&fc, WASM_OP_END);
@@ -3342,18 +3371,22 @@ static void emit_wasi_shim_body(WasmLowerMod *lm, uint32_t fi, WasmFuncDef *wf) 
 
         case WASI_SHIM_MEMCPY:
             emit_u32(&fc, WASM_OP_LOCAL_GET, 0u);
+            shim_to_ptr(&fc, t->params[0]);
             emit_u32(&fc, WASM_OP_LOCAL_GET, 1u);
+            shim_to_ptr(&fc, t->params[1]);
             emit_u32(&fc, WASM_OP_LOCAL_GET, 2u);
             shim_to_ptr(&fc, t->params[2]);
             emit_op(&fc, WASM_OP_MEMORY_COPY);
             if (t->has_result) {
                 emit_u32(&fc, WASM_OP_LOCAL_GET, 0u);
+                shim_to_ptr(&fc, t->params[0]);
                 shim_from_ptr(&fc, t->result);
             }
             return;
 
         case WASI_SHIM_MEMSET:
             emit_u32(&fc, WASM_OP_LOCAL_GET, 0u);
+            shim_to_ptr(&fc, t->params[0]);
             emit_u32(&fc, WASM_OP_LOCAL_GET, 1u);
             shim_to_i32(&fc, t->params[1]);
             emit_u32(&fc, WASM_OP_LOCAL_GET, 2u);
@@ -3361,16 +3394,25 @@ static void emit_wasi_shim_body(WasmLowerMod *lm, uint32_t fi, WasmFuncDef *wf) 
             emit_op(&fc, WASM_OP_MEMORY_FILL);
             if (t->has_result) {
                 emit_u32(&fc, WASM_OP_LOCAL_GET, 0u);
+                shim_to_ptr(&fc, t->params[0]);
                 shim_from_ptr(&fc, t->result);
             }
             return;
 
         case WASI_SHIM_MEMCMP: {
+            uint32_t pa = wf_alloc_local(&fc, pvt);
+            uint32_t pb = wf_alloc_local(&fc, pvt);
             uint32_t i  = wf_alloc_local(&fc, pvt);
             uint32_t n  = wf_alloc_local(&fc, pvt);
             uint32_t ca = wf_alloc_local(&fc, WASM_VAL_I32);
             uint32_t cb = wf_alloc_local(&fc, WASM_VAL_I32);
 
+            emit_u32(&fc, WASM_OP_LOCAL_GET, 0u);
+            shim_to_ptr(&fc, t->params[0]);
+            emit_u32(&fc, WASM_OP_LOCAL_SET, pa);
+            emit_u32(&fc, WASM_OP_LOCAL_GET, 1u);
+            shim_to_ptr(&fc, t->params[1]);
+            emit_u32(&fc, WASM_OP_LOCAL_SET, pb);
             emit_u32(&fc, WASM_OP_LOCAL_GET, 2u);
             shim_to_ptr(&fc, t->params[2]);
             emit_u32(&fc, WASM_OP_LOCAL_SET, n);
@@ -3382,13 +3424,13 @@ static void emit_wasi_shim_body(WasmLowerMod *lm, uint32_t fi, WasmFuncDef *wf) 
             emit_ptr_op(&fc, WASM_OP_I32_GE_U, WASM_OP_I64_GE_U);
             emit_u32(&fc, WASM_OP_BR_IF, 1u);
 
-            emit_u32(&fc, WASM_OP_LOCAL_GET, 0u);
+            emit_u32(&fc, WASM_OP_LOCAL_GET, pa);
             emit_u32(&fc, WASM_OP_LOCAL_GET, i);
             emit_ptr_op(&fc, WASM_OP_I32_ADD, WASM_OP_I64_ADD);
             emit_mem(&fc, WASM_OP_I32_LOAD8_U, 1u, 1u, 0u);
             emit_u32(&fc, WASM_OP_LOCAL_SET, ca);
 
-            emit_u32(&fc, WASM_OP_LOCAL_GET, 1u);
+            emit_u32(&fc, WASM_OP_LOCAL_GET, pb);
             emit_u32(&fc, WASM_OP_LOCAL_GET, i);
             emit_ptr_op(&fc, WASM_OP_I32_ADD, WASM_OP_I64_ADD);
             emit_mem(&fc, WASM_OP_I32_LOAD8_U, 1u, 1u, 0u);
@@ -3419,8 +3461,11 @@ static void emit_wasi_shim_body(WasmLowerMod *lm, uint32_t fi, WasmFuncDef *wf) 
         }
 
         case WASI_SHIM_STRLEN: {
-            uint32_t p = wf_alloc_local(&fc, pvt);
+            uint32_t s_ptr = wf_alloc_local(&fc, pvt);
+            uint32_t p     = wf_alloc_local(&fc, pvt);
             emit_u32(&fc, WASM_OP_LOCAL_GET, 0u);
+            shim_to_ptr(&fc, t->params[0]);
+            emit_u32(&fc, WASM_OP_LOCAL_TEE, s_ptr);
             emit_u32(&fc, WASM_OP_LOCAL_SET, p);
             emit_block_start(&fc, WASM_OP_BLOCK, WASM_BLOCK_VOID);
             emit_block_start(&fc, WASM_OP_LOOP, WASM_BLOCK_VOID);
@@ -3436,7 +3481,7 @@ static void emit_wasi_shim_body(WasmLowerMod *lm, uint32_t fi, WasmFuncDef *wf) 
             emit_op(&fc, WASM_OP_END);
             emit_op(&fc, WASM_OP_END);
             emit_u32(&fc, WASM_OP_LOCAL_GET, p);
-            emit_u32(&fc, WASM_OP_LOCAL_GET, 0u);
+            emit_u32(&fc, WASM_OP_LOCAL_GET, s_ptr);
             emit_ptr_op(&fc, WASM_OP_I32_SUB, WASM_OP_I64_SUB);
             shim_from_ptr(&fc, t->result);
             return;
@@ -3449,8 +3494,10 @@ static void emit_wasi_shim_body(WasmLowerMod *lm, uint32_t fi, WasmFuncDef *wf) 
             uint32_t cb = wf_alloc_local(&fc, WASM_VAL_I32);
 
             emit_u32(&fc, WASM_OP_LOCAL_GET, 0u);
+            shim_to_ptr(&fc, t->params[0]);
             emit_u32(&fc, WASM_OP_LOCAL_SET, pa);
             emit_u32(&fc, WASM_OP_LOCAL_GET, 1u);
+            shim_to_ptr(&fc, t->params[1]);
             emit_u32(&fc, WASM_OP_LOCAL_SET, pb);
 
             emit_block_start(&fc, WASM_OP_LOOP, WASM_BLOCK_VOID);
@@ -3499,8 +3546,10 @@ static void emit_wasi_shim_body(WasmLowerMod *lm, uint32_t fi, WasmFuncDef *wf) 
             uint32_t cb  = wf_alloc_local(&fc, WASM_VAL_I32);
 
             emit_u32(&fc, WASM_OP_LOCAL_GET, 0u);
+            shim_to_ptr(&fc, t->params[0]);
             emit_u32(&fc, WASM_OP_LOCAL_SET, pa);
             emit_u32(&fc, WASM_OP_LOCAL_GET, 1u);
+            shim_to_ptr(&fc, t->params[1]);
             emit_u32(&fc, WASM_OP_LOCAL_SET, pb);
             emit_u32(&fc, WASM_OP_LOCAL_GET, 2u);
             shim_to_ptr(&fc, t->params[2]);
@@ -3560,8 +3609,10 @@ static void emit_wasi_shim_body(WasmLowerMod *lm, uint32_t fi, WasmFuncDef *wf) 
             uint32_t c = wf_alloc_local(&fc, WASM_VAL_I32);
 
             emit_u32(&fc, WASM_OP_LOCAL_GET, 0u);
+            shim_to_ptr(&fc, t->params[0]);
             emit_u32(&fc, WASM_OP_LOCAL_SET, d);
             emit_u32(&fc, WASM_OP_LOCAL_GET, 1u);
+            shim_to_ptr(&fc, t->params[1]);
             emit_u32(&fc, WASM_OP_LOCAL_SET, s);
 
             emit_block_start(&fc, WASM_OP_BLOCK, WASM_BLOCK_VOID);
@@ -3588,6 +3639,7 @@ static void emit_wasi_shim_body(WasmLowerMod *lm, uint32_t fi, WasmFuncDef *wf) 
 
             if (t->has_result) {
                 emit_u32(&fc, WASM_OP_LOCAL_GET, 0u);
+                shim_to_ptr(&fc, t->params[0]);
                 shim_from_ptr(&fc, t->result);
             }
             return;
@@ -3694,13 +3746,13 @@ static uint32_t wasm_push_func_def(WasmModule *wm, const char *name, uint32_t ty
 
 static void mark_sym_ref(WasmLowerMod *lm, const char *name, bool is_direct_call) {
     if (!name) return;
-    uint32_t fi = find_func_id_by_name(lm->mod, name);
+    uint32_t fi = find_func_id_by_name(lm, name);
     if (fi != PIR_INVALID_ID) {
         lm->func_used[fi] = true;
         if (!is_direct_call) lm->func_addr_taken[fi] = true;
         return;
     }
-    uint32_t gi = find_global_id_by_name(lm->mod, name);
+    uint32_t gi = find_global_id_by_name(lm, name);
     if (gi != PIR_INVALID_ID) {
         lm->global_used[gi] = true;
     }
@@ -3782,6 +3834,20 @@ bool pir_wasm_lower_module(const PirModule *mod, const PirTargetSpec *target,
         lm.global_wasm_idx[i]   = UINT32_MAX;
     }
 
+    pir_symmap_init(&lm.alias_map, mod->aliases.len);
+    for (uint32_t i = 0u; i < mod->aliases.len; ++i) {
+        pir_symmap_put_if_absent(&lm.alias_map, mod->aliases.data[i].name, i);
+    }
+    pir_symmap_init(&lm.func_map, mod->funcs.len);
+    for (uint32_t i = 0u; i < mod->funcs.len; ++i) {
+        pir_symmap_put_if_absent(&lm.func_map, mod->funcs.data[i].name, i);
+    }
+    pir_symmap_init(&lm.global_map, mod->globals.len);
+    for (uint32_t i = 0u; i < mod->globals.len; ++i) {
+        pir_symmap_put_if_absent(&lm.global_map, mod->globals.data[i].name, i);
+    }
+    pir_symmap_init(&lm.export_map, mod->funcs.len + mod->globals.len + mod->aliases.len + 4u);
+
     /* Phase 1: Scan references to mark used externs and address-taken functions */
     for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
         const PirFunction *fn = &mod->funcs.data[fi];
@@ -3842,11 +3908,11 @@ bool pir_wasm_lower_module(const PirModule *mod, const PirTargetSpec *target,
     for (uint32_t ai = 0u; ai < mod->aliases.len; ++ai) {
         const PirAlias *al = &mod->aliases.data[ai];
         if (al->linkage != PIR_LINK_EXPORT && al->linkage != PIR_LINK_WEAK) continue;
-        uint32_t gi = find_global_id_by_name(mod, al->target);
+        uint32_t gi = find_global_id_by_name(&lm, al->target);
         if (gi != PIR_INVALID_ID) {
             lm.global_used[gi] = true;
         }
-        uint32_t fi = find_func_id_by_name(mod, al->target);
+        uint32_t fi = find_func_id_by_name(&lm, al->target);
         if (fi != PIR_INVALID_ID) {
             lm.func_used[fi] = true;
         }
@@ -3862,8 +3928,8 @@ bool pir_wasm_lower_module(const PirModule *mod, const PirTargetSpec *target,
     }
 
     if (lm.is_wasi) {
-        uint32_t main_fi  = find_func_id_by_name(mod, "main");
-        uint32_t start_fi = find_func_id_by_name(mod, "_start");
+        uint32_t main_fi  = find_func_id_by_name(&lm, "main");
+        uint32_t start_fi = find_func_id_by_name(&lm, "_start");
         if (main_fi != PIR_INVALID_ID && mod->funcs.data[main_fi].is_defined &&
             (start_fi == PIR_INVALID_ID || !mod->funcs.data[start_fi].is_defined)) {
             lm.need_wasi_start = true;
@@ -3881,11 +3947,18 @@ bool pir_wasm_lower_module(const PirModule *mod, const PirTargetSpec *target,
             const WasmTypeSig *ts = &out_wm->types[lm.func_type_idx[fi]];
             int ik = match_wasi_import_name(clean);
             if (ik >= 0) {
-                lm.func_wasi_imp[fi] = ik;
-                lm.wasi_imp_needed[ik] = true;
-                if (!type_matches_wasi_import(ts, (WasiImportKind)ik)) {
-                    lm.func_wasi_shim[fi] = (uint8_t)WASI_SHIM_WRAP_WASI_IMP;
+                if (type_matches_wasi_import(ts, (WasiImportKind)ik)) {
+                    lm.func_wasi_imp[fi] = ik;
+                    lm.wasi_imp_needed[ik] = true;
+                    continue;
                 }
+                if (sig_all_int_types(ts)) {
+                    lm.func_wasi_imp[fi] = ik;
+                    lm.wasi_imp_needed[ik] = true;
+                    lm.func_wasi_shim[fi] = (uint8_t)WASI_SHIM_WRAP_WASI_IMP;
+                    continue;
+                }
+                /* Incompatible float signature: fall back to regular "env" import. */
                 continue;
             }
             if (!fn->is_variadic) {
@@ -3982,7 +4055,7 @@ bool pir_wasm_lower_module(const PirModule *mod, const PirTargetSpec *target,
             for (uint32_t j = 0u; j < blk->insts.len; ++j) {
                 const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
                 if (ins->op != PIR_OP_CALL || ins->sig_id >= mod->sigs.len) continue;
-                uint32_t cfi = find_func_id_by_name(mod, sym_operand_name(mod, &ins->operands[0]));
+                uint32_t cfi = find_func_id_by_name(&lm, sym_operand_name(mod, &ins->operands[0]));
                 if (cfi != PIR_INVALID_ID &&
                     lm.func_wasm_idx[cfi] != UINT32_MAX &&
                     lm.func_type_idx[cfi] != lm.sig_type_idx[ins->sig_id]) {
@@ -4051,7 +4124,7 @@ bool pir_wasm_lower_module(const PirModule *mod, const PirTargetSpec *target,
             }
         }
         uint32_t sz = wasm_compute_global_bytes(mod, target, g);
-        lm.mem_cursor      = align_up_u64(lm.mem_cursor, (uint64_t)al);
+        lm.mem_cursor      = pir_frame_align_up_u64(lm.mem_cursor, (uint64_t)al);
         lm.global_addr[gi] = lm.mem_cursor;
         lm.mem_cursor     += (uint64_t)sz;
     }
@@ -4084,9 +4157,9 @@ bool pir_wasm_lower_module(const PirModule *mod, const PirTargetSpec *target,
     }
 
     /* Phase 8: Exports (memory, _start, exported/weak functions & data globals, exported aliases) */
-    if (!wasm_add_export(out_wm, diag, "memory", WASM_EXPORT_MEMORY, 0u, 0u)) goto fail;
+    if (!wasm_add_export(&lm, "memory", WASM_EXPORT_MEMORY, 0u, 0u)) goto fail;
     if (lm.need_wasi_start) {
-        if (!wasm_add_export(out_wm, diag, "_start", WASM_EXPORT_FUNC,
+        if (!wasm_add_export(&lm, "_start", WASM_EXPORT_FUNC,
                              lm.wasi_start_func_idx, 0u)) {
             goto fail;
         }
@@ -4095,7 +4168,7 @@ bool pir_wasm_lower_module(const PirModule *mod, const PirTargetSpec *target,
         const PirFunction *fn = &mod->funcs.data[fi];
         if (!fn->is_defined) continue;
         if (fn->linkage == PIR_LINK_EXPORT || fn->linkage == PIR_LINK_WEAK) {
-            if (!wasm_add_export(out_wm, diag, fn->name, WASM_EXPORT_FUNC,
+            if (!wasm_add_export(&lm, fn->name, WASM_EXPORT_FUNC,
                                  lm.func_wasm_idx[fi], fn->src_line)) {
                 goto fail;
             }
@@ -4107,7 +4180,7 @@ bool pir_wasm_lower_module(const PirModule *mod, const PirTargetSpec *target,
         if (g->linkage == PIR_LINK_EXPORT || g->linkage == PIR_LINK_WEAK) {
             uint32_t gidx = 0u;
             if (!wasm_ensure_global_export_idx(&lm, gi, g->src_line, &gidx)) goto fail;
-            if (!wasm_add_export(out_wm, diag, g->name, WASM_EXPORT_GLOBAL, gidx, g->src_line)) {
+            if (!wasm_add_export(&lm, g->name, WASM_EXPORT_GLOBAL, gidx, g->src_line)) {
                 goto fail;
             }
         }
@@ -4115,7 +4188,7 @@ bool pir_wasm_lower_module(const PirModule *mod, const PirTargetSpec *target,
     for (uint32_t ai = 0u; ai < mod->aliases.len; ++ai) {
         const PirAlias *al = &mod->aliases.data[ai];
         if (al->linkage != PIR_LINK_EXPORT && al->linkage != PIR_LINK_WEAK) continue;
-        uint32_t fi = find_func_id_by_name(mod, al->target);
+        uint32_t fi = find_func_id_by_name(&lm, al->target);
         if (fi != PIR_INVALID_ID) {
             if (lm.func_wasm_idx[fi] == UINT32_MAX) {
                 pir_diag_error(diag, al->src_line, 0u,
@@ -4124,17 +4197,17 @@ bool pir_wasm_lower_module(const PirModule *mod, const PirTargetSpec *target,
                                strip_raw_prefix(al->name), strip_raw_prefix(al->target));
                 goto fail;
             }
-            if (!wasm_add_export(out_wm, diag, al->name, WASM_EXPORT_FUNC,
+            if (!wasm_add_export(&lm, al->name, WASM_EXPORT_FUNC,
                                  lm.func_wasm_idx[fi], al->src_line)) {
                 goto fail;
             }
             continue;
         }
-        uint32_t gi = find_global_id_by_name(mod, al->target);
+        uint32_t gi = find_global_id_by_name(&lm, al->target);
         if (gi != PIR_INVALID_ID) {
             uint32_t gidx = 0u;
             if (!wasm_ensure_global_export_idx(&lm, gi, al->src_line, &gidx)) goto fail;
-            if (!wasm_add_export(out_wm, diag, al->name, WASM_EXPORT_GLOBAL, gidx, al->src_line)) {
+            if (!wasm_add_export(&lm, al->name, WASM_EXPORT_GLOBAL, gidx, al->src_line)) {
                 goto fail;
             }
             continue;
@@ -4147,9 +4220,9 @@ bool pir_wasm_lower_module(const PirModule *mod, const PirTargetSpec *target,
     }
 
     /* Phase 9: Finalize linear memory pages and shadow-stack top (1 MiB stack above data) */
-    out_wm->data_end            = align_up_u64(lm.mem_cursor, 16u);
+    out_wm->data_end            = pir_frame_align_up_u64(lm.mem_cursor, 16u);
     uint64_t stack_bytes        = UINT64_C(1024) * UINT64_C(1024); /* 1 MiB shadow stack */
-    out_wm->stack_top           = align_up_u64(out_wm->data_end + stack_bytes, 16u);
+    out_wm->stack_top           = pir_frame_align_up_u64(out_wm->data_end + stack_bytes, 16u);
     out_wm->globals[0].init_val = (int64_t)out_wm->stack_top;
     if (lm.need_wasi_alloc) {
         out_wm->globals[lm.heap_def_idx].init_val = (int64_t)out_wm->stack_top;
@@ -4157,35 +4230,11 @@ bool pir_wasm_lower_module(const PirModule *mod, const PirTargetSpec *target,
     out_wm->init_mem_pages      = (out_wm->stack_top + UINT64_C(65535)) / UINT64_C(65536);
     if (out_wm->init_mem_pages < 1u) out_wm->init_mem_pages = 1u;
 
-    free(lm.func_wasm_idx);
-    free(lm.func_type_idx);
-    free(lm.func_table_slot);
-    free(lm.func_used);
-    free(lm.func_addr_taken);
-    free(lm.func_wasi_imp);
-    free(lm.func_wasi_shim);
-    free(lm.func_shim_def_idx);
-    free(lm.sig_type_idx);
-    free(lm.global_addr);
-    free(lm.global_used);
-    free(lm.global_import_idx);
-    free(lm.global_wasm_idx);
+    wasm_lower_mod_destroy(&lm);
     return true;
 
 fail:
-    free(lm.func_wasm_idx);
-    free(lm.func_type_idx);
-    free(lm.func_table_slot);
-    free(lm.func_used);
-    free(lm.func_addr_taken);
-    free(lm.func_wasi_imp);
-    free(lm.func_wasi_shim);
-    free(lm.func_shim_def_idx);
-    free(lm.sig_type_idx);
-    free(lm.global_addr);
-    free(lm.global_used);
-    free(lm.global_import_idx);
-    free(lm.global_wasm_idx);
+    wasm_lower_mod_destroy(&lm);
     wasm_module_destroy(out_wm);
     return false;
 }

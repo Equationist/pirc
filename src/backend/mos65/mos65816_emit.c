@@ -1118,36 +1118,17 @@ static bool mos65816_emit_function(PirCodeEmitter *em, const PirModule *mod, con
     uint32_t nb = mf->blocks.len;
     if (nb == 0u) return true;
 
-    uint32_t *blk_redir = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint32_t *blk_redir = NULL;
+    bool     *blk_skip  = NULL;
+    pir_asm_build_blk_redir(mf, MI_AVR_JMP, &blk_redir, &blk_skip);
     uint32_t *est_off   = (uint32_t *)malloc(((size_t)nb + 1u) * sizeof(uint32_t));
     uint64_t *blk_off   = c->obj ? (uint64_t *)calloc((size_t)nb + 1u, sizeof(uint64_t)) : NULL;
-    if (!blk_redir || !est_off || (c->obj && !blk_off)) abort();
-
-    for (uint32_t b = 0u; b < nb; ++b) blk_redir[b] = b;
-    for (uint32_t b = 1u; b < nb; ++b) {
-        const MBlock *blk = &mf->blocks.data[b];
-        uint32_t real_cnt = 0u, jmp_tgt = UINT32_MAX;
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            if (blk->insts.data[j].op == MI_NOP) continue;
-            real_cnt++;
-            if (real_cnt == 1u && blk->insts.data[j].op == MI_AVR_JMP) {
-                jmp_tgt = blk->insts.data[j].ops[0].u.block_id;
-            }
-        }
-        if (real_cnt == 1u && jmp_tgt < nb && jmp_tgt != b) {
-            blk_redir[b] = jmp_tgt;
-        }
-    }
-    for (uint32_t b = 0u; b < nb; ++b) {
-        uint32_t cur = blk_redir[b];
-        for (uint32_t step = 0u; step < nb && blk_redir[cur] != cur; ++step) cur = blk_redir[cur];
-        blk_redir[b] = cur;
-    }
+    if (!est_off || (c->obj && !blk_off)) abort();
 
     uint32_t acc = 0u;
     for (uint32_t b = 0u; b < nb; ++b) {
         est_off[b] = acc;
-        if (b > 0u && blk_redir[b] != b) continue;
+        if (blk_skip[b]) continue;
         const MBlock *blk = &mf->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             acc += mos65816_est_inst_bytes(mf, &blk->insts.data[j]);
@@ -1183,12 +1164,12 @@ static bool mos65816_emit_function(PirCodeEmitter *em, const PirModule *mod, con
         fputs(":\n", c->out);
 
         for (uint32_t b = 0u; b < nb; ++b) {
-            if (b > 0u && blk_redir[b] != b) continue;
+            if (blk_skip[b]) continue;
             c->cur_blk = b;
             y_reset(c);
             if (b > 0u) fprintf(c->out, ".LF%u_B%u:\n", mf->fn_index, b);
             uint32_t next_b = b + 1u;
-            while (next_b < nb && blk_redir[next_b] != next_b) next_b++;
+            while (next_b < nb && blk_skip[next_b]) next_b++;
             const MBlock *blk = &mf->blocks.data[b];
             Mos65TailPlan tp = mos65_plan_block_tail(blk, blk_redir, next_b, nb);
             for (uint32_t j = 0u; j < blk->insts.len; ++j) {
@@ -1226,12 +1207,12 @@ static bool mos65816_emit_function(PirCodeEmitter *em, const PirModule *mod, con
             uint32_t rel_base = c->obj->secs[sec].reloc_len;
 
             for (uint32_t b = 0u; b < nb; ++b) {
-                if (b > 0u && blk_redir[b] != b) continue;
+                if (blk_skip[b]) continue;
                 blk_off[b] = cur_pos(c);
                 c->cur_blk = b;
                 y_reset(c);
                 uint32_t next_b = b + 1u;
-                while (next_b < nb && blk_redir[next_b] != next_b) next_b++;
+                while (next_b < nb && blk_skip[next_b]) next_b++;
                 const MBlock *blk = &mf->blocks.data[b];
                 Mos65TailPlan tp = mos65_plan_block_tail(blk, blk_redir, next_b, nb);
                 for (uint32_t j = 0u; j < blk->insts.len && !c->encode_err; ++j) {
@@ -1274,6 +1255,7 @@ static bool mos65816_emit_function(PirCodeEmitter *em, const PirModule *mod, con
     }
 
     free(blk_redir);
+    free(blk_skip);
     free(est_off);
     free(blk_off);
     return !c->encode_err;

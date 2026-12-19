@@ -34,6 +34,14 @@ bool        pir_abi_ret_uses_hidden_sret(const PirTargetSpec *target, PirType re
 bool        pir_target_cabi_f16_in_fp_reg(const PirTargetSpec *target);
 uint64_t    pir_abi_align_up(uint64_t v, uint32_t al);
 
+/* True for 16-bit MCU targets sharing 2-byte alignment and pir_abi_mcu16_*. */
+static inline bool pir_arch_is_mcu16(PirArch arch) {
+    return arch == PIR_ARCH_MSP430 || arch == PIR_ARCH_PIC18 ||
+           arch == PIR_ARCH_PIC16  || arch == PIR_ARCH_I8051 ||
+           arch == PIR_ARCH_Z80    || arch == PIR_ARCH_STM8  ||
+           pir_arch_is_mos65(arch);
+}
+
 /* Unified switch case decoding & per-target jump-table planning. */
 typedef struct {
     bool     use_jtable;
@@ -100,12 +108,6 @@ static inline bool pir_arm_has_ldrex(const PirTargetSpec *target) {
 
 static inline bool pir_arm_has_ldrex_subword(const PirTargetSpec *target) {
     return pir_arm_has_mls(target);
-}
-
-static inline bool pir_arm_has_clz(const PirTargetSpec *target) {
-    PirArmIsa isa = pir_arm_effective_isa(target);
-    return isa == PIR_ARM_ISA_V5TE || isa == PIR_ARM_ISA_V6 || isa == PIR_ARM_ISA_V7A ||
-           isa == PIR_ARM_ISA_V7M || isa == PIR_ARM_ISA_V7EM || isa == PIR_ARM_ISA_V8M_MAIN;
 }
 
 static inline bool pir_arm_has_blx(const PirTargetSpec *target) {

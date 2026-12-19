@@ -238,7 +238,7 @@ void pir_frame_emit_rv_add_off(MInstVec *out, uint8_t ptr_w, int64_t simm_min, i
                                MPReg dst, MPReg base, int64_t off, MPReg scratch, uint32_t loc);
 void pir_frame_emit_rv_mem_off(MInstVec *out, uint8_t ptr_w, int64_t simm_min, int64_t simm_max,
                                bool is_load, bool is_fp, MPReg reg, MPReg base, int64_t off,
-                               uint8_t width, MPReg addr_scratch, uint32_t loc);
+                               uint8_t width, bool is_signed, MPReg addr_scratch, uint32_t loc);
 
 /* Shared SPARCv8 (32-bit) / SPARCv9 (64-bit) register-window frame lowering. */
 bool pir_frame_lower_sparc(MFunc *mf, bool is_64);
@@ -246,6 +246,45 @@ bool pir_frame_lower_sparc(MFunc *mf, bool is_64);
 /* Shared ARM64 movz/movn + movk immediate materialization (works for vregs or pregs). */
 void pir_a64_emit_mov_imm(MInstVec *out, MOperand dst_def, MOperand dst_defuse,
                           uint64_t val, uint8_t width, uint32_t loc);
+
+/* Shared Tier-1 fast-path leaf shrink-wrapping (ARM64, x86-64, RV64). */
+#define PIR_SW_MPREG_NONE ((MPReg)0xFFu)
+#define PIR_SW_MAX_B0     32u
+#define PIR_SW_MAX_EARLY  8u
+#define PIR_SW_MAX_COPIES 10u
+#define PIR_SW_MAX_CHAIN  4u
+
+typedef struct PirShrinkWrapSpec {
+    const void *ctx;
+    uint32_t    max_b0;
+    uint32_t    max_early;
+    uint32_t    max_copies;
+    uint32_t    max_chain;
+    uint32_t    max_gp_regs;
+    MOpcode     mov_rr_op;
+    bool        check_copy_width;
+    MOpcode     uncond_br_op;
+    uint8_t     uncond_br_width;
+    MOpcode     li_retarget_op;
+    MPReg       li_retarget_scratch;
+
+    bool     (*is_fp_preg)(MPReg p);
+    uint32_t (*reg_num)(MPReg p);
+    bool     (*is_cs_gp)(MPReg p, const void *ctx);
+    bool     (*is_cs_fp)(MPReg p, const void *ctx);
+    bool     (*is_safe_arg_gp)(MPReg p, const void *ctx);
+    bool     (*check_gp_reg)(MPReg p, bool is_def, MOpcode op, const void *ctx);
+    bool     (*op_needs_64)(const MInst *ins, uint32_t op_idx);
+    bool     (*inst_allowed)(const MInst *ins, bool allow_branch);
+    bool     (*match_cond_br)(const MInst *ins, uint32_t *out_tgt_op_idx);
+    bool     (*is_early_term)(const MInst *ins);
+    bool     (*is_uncond_term)(MOpcode op);
+    bool     (*reject_func_inst)(const MInst *ins);
+    bool     (*reg_dead_on_entry)(const MFunc *mf, uint32_t blk_id, MPReg reg);
+} PirShrinkWrapSpec;
+
+bool pir_frame_try_shrink_wrap(MFunc *mf, const PirShrinkWrapSpec *spec,
+                               uint32_t *out_prologue_blk, uint32_t *out_first_early_blk);
 
 /* =========================================================================
  * Shared Integer Value-Extension & Signed-Load Analysis (64-bit / 32-bit ISel)
@@ -274,14 +313,6 @@ static inline bool pir_vprop_has_sext(uint8_t p, uint8_t w) {
     if (w == 4u) return (p & PIR_VPROP_SEXT32) != 0u;
     return true;
 }
-
-/* Compute per-PIR-value integer extension properties (props[fn->values.len]) and
- * per-PIR-instruction signed-load flags (load_signed_ext[fn->insts.len], optional).
- * When native_32bit_sext is true (MIPS64/RV64), 32-bit ALU ops produce SEXT32. */
-void pir_isel_analyze_int_props(const PirFunction *fn,
-                                uint8_t *props, uint32_t props_len,
-                                uint8_t *load_signed_ext, uint32_t insts_len,
-                                bool native_32bit_sext);
 
 /* Unified pre-ISel integer analysis bundle:
  *   - signed-load fusion (load_signed_ext[])
@@ -440,10 +471,6 @@ static inline uint8_t pir_isel_vec_arr_mem_bytes(MVecArr arr) {
     return 16u;
 }
 
-/* Expand lane-level PIR shuffle mask into 16 byte indices (0..31) packed into two 64-bit words. */
-void pir_isel_shuffle_mask_u64(PirVecType vt, const uint8_t *lane_mask,
-                               int64_t *out_lo, int64_t *out_hi);
-
 typedef void (*PirVecScalarDivRemFn)(void *ctx, PirOpcode op, PirType el_ty, uint32_t flags,
                                      MVReg la, MVReg lb, MVReg dst, uint32_t loc);
 typedef void (*PirVecScalarFptoiFn)(void *ctx, bool is_signed, PirType src_ty, PirType dst_ty,
@@ -466,5 +493,18 @@ typedef struct {
  * Returns true if handled, false if caller should handle as scalar. */
 bool pir_isel_emit_vec_inst(const PirVecIselHooks *h, const PirInst *inst,
                             MVReg dst0, uint32_t loc);
+
+/* Shared PIR pattern matchers (ARM64 & x86-64 ISel). */
+bool pir_isel_is_already_zext_subword(const PirFunction *fn, const uint8_t *load_sign_ext,
+                                      const PirOperand *op, PirType ty);
+bool pir_isel_try_match_vec_abs(const PirFunction *fn, const uint32_t *val_uses,
+                                PirBlockId bid, const PirInst *sel, uint32_t allowed_vt_mask,
+                                PirInstId *out_cmp_id, PirInstId *out_neg_id,
+                                PirOperand *out_d);
+bool pir_isel_try_match_vec_u8_sad(const PirFunction *fn, const uint32_t *val_uses,
+                                   PirBlockId bid, const PirOperand *d_op,
+                                   PirInstId *out_sub_id, PirInstId *out_za_id,
+                                   PirInstId *out_zb_id, PirOperand *out_a8,
+                                   PirOperand *out_b8);
 
 #endif /* PIR_BACKEND_ISEL_COMMON_H */

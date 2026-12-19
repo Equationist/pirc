@@ -40,7 +40,7 @@ bool pir_abi_ppc64_retbuf(const PirModule *mod, const PirTargetSpec *target,
                           PirType agg_ty, PirAbiArgInfo *out) {
     memset(out, 0, sizeof(*out));
     PirTypeLayout ly = pir_type_layout(mod, target, agg_ty);
-    if (ly.size == 0u || pir_abi_is_pad_only_agg(mod, agg_ty)) {
+    if (ly.size == 0u || pir_agg_is_pad_only(mod, agg_ty)) {
         out->kind      = PIR_ABI_DIRECT;
         out->reg_count = 0u;
         return true;
@@ -90,7 +90,7 @@ bool pir_abi_ppc64_param(const PirModule *mod, const PirTargetSpec *target,
     if (pd->abi_kind == PIR_PARAM_BYVAL) {
         PirType agg_ty = pd->abi_type;
         PirTypeLayout ly = pir_type_layout(mod, target, agg_ty);
-        if (ly.size == 0u || pir_abi_is_pad_only_agg(mod, agg_ty)) {
+        if (ly.size == 0u || pir_agg_is_pad_only(mod, agg_ty)) {
             out->kind      = PIR_ABI_DIRECT;
             out->reg_count = 0u;
             return true;
@@ -179,7 +179,6 @@ bool pir_abi_ppc64_param(const PirModule *mod, const PirTargetSpec *target,
             }
             uint32_t nslots = (ly.size >= 16u) ? 2u : 1u;
             if (st->vec_used < 12u) {
-                out->vec_used = 1u;
                 st->vec_used += 1u;
             }
             st->gp_used += nslots;

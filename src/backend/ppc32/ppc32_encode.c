@@ -745,17 +745,6 @@ static bool encode_inst_rec(Ppc32EncCtx *ctx, const MFunc *mf, const MInst *ins,
                               fp_num(ins->ops[1].u.preg), 40u, 0u));
             return true;
 
-        case MI_PPC_FABS:
-            emit32(ctx, ppc_x(63u, fp_num(ins->ops[0].u.preg), 0u,
-                              fp_num(ins->ops[1].u.preg), 264u, 0u));
-            return true;
-
-        case MI_PPC_FSQRT:
-            emit32(ctx, ppc_a((ins->width == 4u) ? 59u : 63u,
-                              fp_num(ins->ops[0].u.preg), 0u,
-                              fp_num(ins->ops[1].u.preg), 0u, 22u, 0u));
-            return true;
-
         case MI_PPC_FRSP:
             emit32(ctx, ppc_x(63u, fp_num(ins->ops[0].u.preg), 0u,
                               fp_num(ins->ops[1].u.preg), 12u, 0u));

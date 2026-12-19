@@ -40,8 +40,14 @@ typedef struct {
     const PirDom        *dom;
     PirValueId          *alias;
     uint32_t             nvals;
-    const bool          *blk_may_write;
+    const bool          *block_is_readonly;
     bool                 fn_has_writes;
+    uint32_t            *bfs_vis;
+    uint32_t             bfs_stamp;
+    PirBlockId          *bfs_q;
+    bool                *dead_buf;
+    uint32_t             dead_cap;
+    bool                 changed;
 } DseCtx;
 
 static bool dse_inst_may_write(const PirModule *mod, const PirFunction *fn, const PirInst *ins) {
@@ -55,35 +61,37 @@ static bool dse_inst_may_write(const PirModule *mod, const PirFunction *fn, cons
 
 /* Return true if every CFG path from idom[b] (exclusive) to b (exclusive) is
  * free of any memory write / barrier, so b can safely inherit idom[b]'s loads. */
-static bool dse_idom_path_is_readonly(const DseCtx *ctx, PirBlockId b) {
+static bool dse_idom_path_is_readonly(DseCtx *ctx, PirBlockId b) {
     PirBlockId dom_b = ctx->dom->idom[b];
     if (dom_b == PIR_INVALID_ID) return false;
     if (ctx->cfg->preds[b].len == 1u && ctx->cfg->preds[b].data[0] == dom_b) return true;
     if (!ctx->fn_has_writes) return true;
     uint32_t nb = ctx->fn->blocks.len;
-    bool *vis = (bool *)calloc(nb, sizeof(bool));
-    PirBlockId *q = (PirBlockId *)malloc(nb * sizeof(PirBlockId));
-    if (!vis || !q) abort();
+    if (++ctx->bfs_stamp == 0u) {
+        memset(ctx->bfs_vis, 0, nb * sizeof(uint32_t));
+        ctx->bfs_stamp = 1u;
+    }
+    uint32_t stamp = ctx->bfs_stamp;
+    uint32_t *vis = ctx->bfs_vis;
+    PirBlockId *q = ctx->bfs_q;
     uint32_t qh = 0u, qt = 0u;
-    /* Do NOT mark vis[b]=true up front: if b is a loop header reachable from its own
+    /* Do NOT mark vis[b]=stamp up front: if b is a loop header reachable from its own
      * predecessors (backedge or self-loop), b's own writes execute before re-entering b! */
     for (uint32_t i = 0u; i < ctx->cfg->preds[b].len; ++i) {
         PirBlockId p = ctx->cfg->preds[b].data[i];
         if (p == dom_b) continue;
-        if (!vis[p]) { vis[p] = true; q[qt++] = p; }
+        if (vis[p] != stamp) { vis[p] = stamp; q[qt++] = p; }
     }
     bool ok = true;
     while (qh < qt && ok) {
         PirBlockId cur = q[qh++];
-        if (ctx->blk_may_write[cur]) { ok = false; break; }
+        if (!ctx->block_is_readonly[cur]) { ok = false; break; }
         for (uint32_t i = 0u; i < ctx->cfg->preds[cur].len; ++i) {
             PirBlockId p = ctx->cfg->preds[cur].data[i];
             if (p == dom_b) continue;
-            if (!vis[p]) { vis[p] = true; q[qt++] = p; }
+            if (vis[p] != stamp) { vis[p] = stamp; q[qt++] = p; }
         }
     }
-    free(vis);
-    free(q);
     return ok;
 }
 
@@ -132,22 +140,8 @@ static bool dse_ro_alloca_filter(const PirModule *mod, const PirFunction *fn,
     uint32_t gid = pir_mod_find_global(mod, &src_op);
     if (gid == PIR_INVALID_ID) return false;
     const PirGlobal *g = &mod->globals.data[gid];
-    uint64_t gsz = g->flat_size;
-    if (gsz == 0u && g->has_type) {
-        uint8_t ptr_b = rctx->target ? rctx->target->ptr_bytes : 8u;
-        gsz = (uint64_t)(pir_type_bits(g->type, ptr_b) / 8u);
-    }
-    if (gsz == 0u && g->is_braced) {
-        for (uint32_t gi = 0u; gi < g->item_count; ++gi) {
-            const PirGlobalItem *it = &g->items[gi];
-            if (it->kind == PIR_GITEM_BYTES || it->kind == PIR_GITEM_ZERO) {
-                gsz += it->len;
-            } else {
-                gsz = 0u;
-                break;
-            }
-        }
-    }
+    uint8_t ptr_b = rctx->target ? rctx->target->ptr_bytes : 8u;
+    uint64_t gsz = pir_global_byte_size(g, ptr_b);
     uint64_t asz = fn->insts.data[dst_a].imm_u64;
     uint32_t aalign = fn->insts.data[dst_a].align ? fn->insts.data[dst_a].align : 1u;
     uint32_t galign = g->align ? g->align : 1u;
@@ -169,11 +163,11 @@ static bool dse_ro_alloca_filter(const PirModule *mod, const PirFunction *fn,
 
 /* Promote read-only local allocas initialized solely by a full-size memcpy/memmove
  * from a constant global directly to the constant global address. */
-static void dse_promote_readonly_allocas(PirModule *mod, PirFunction *fn, const PirDom *dom,
+static bool dse_promote_readonly_allocas(PirModule *mod, PirFunction *fn, const PirDom *dom,
                                          const PirTargetSpec *target) {
     uint32_t nvals = fn->values.len;
     uint32_t ninsts = fn->insts.len;
-    if (nvals == 0u || ninsts == 0u) return;
+    if (nvals == 0u || ninsts == 0u) return false;
 
     /* Quick scan: find if function has any call to external C memcpy/memmove. */
     bool has_mem_call = false;
@@ -188,7 +182,7 @@ static void dse_promote_readonly_allocas(PirModule *mod, PirFunction *fn, const 
             }
         }
     }
-    if (!has_mem_call) return;
+    if (!has_mem_call) return false;
 
     PirInstId  *init_call = (PirInstId *)malloc(ninsts * sizeof(PirInstId));
     PirBlockId *init_blk  = (PirBlockId *)malloc(ninsts * sizeof(PirBlockId));
@@ -253,6 +247,7 @@ static void dse_promote_readonly_allocas(PirModule *mod, PirFunction *fn, const 
         ains->operand_count = 1u;
         del_inst[init_call[i]] = true;
     }
+    bool promoted = (del_inst != NULL);
     if (del_inst) {
         for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
             PirBlock *blk = &fn->blocks.data[b];
@@ -274,6 +269,7 @@ static void dse_promote_readonly_allocas(PirModule *mod, PirFunction *fn, const 
     free(init_blk);
     free(init_pos);
     free(init_sym);
+    return promoted;
 }
 
 static void dse_process_block(DseCtx *ctx, PirBlockId b, const ActiveLoadVec *parent_loads,
@@ -294,8 +290,14 @@ static void dse_process_block(DseCtx *ctx, PirBlockId b, const ActiveLoadVec *pa
     }
 
     if (n > 0u) {
-        bool *dead = (bool *)calloc(n, sizeof(bool));
-        if (!dead) abort();
+        if (n > ctx->dead_cap) {
+            free(ctx->dead_buf);
+            ctx->dead_buf = (bool *)malloc(n * sizeof(bool));
+            if (!ctx->dead_buf) abort();
+            ctx->dead_cap = n;
+        }
+        bool *dead = ctx->dead_buf;
+        memset(dead, 0, n * sizeof(bool));
 
         for (uint32_t j = 0u; j < n; ++j) {
             PirInst *ins = &fn->insts.data[blk->insts.data[j]];
@@ -377,6 +379,7 @@ static void dse_process_block(DseCtx *ctx, PirBlockId b, const ActiveLoadVec *pa
                                 dead[j] = true;
                             } else {
                                 pir_init_materialize_inst(ctx->mod, ins, ins->ty, as->val);
+                                ctx->changed = true;
                             }
                             forwarded = true;
                             break;
@@ -428,8 +431,8 @@ static void dse_process_block(DseCtx *ctx, PirBlockId b, const ActiveLoadVec *pa
                 blk->insts.data[out++] = blk->insts.data[j];
             }
         }
+        if (out != n) ctx->changed = true;
         blk->insts.len = out;
-        free(dead);
     }
 
     PIR_VEC_FREE(&active);
@@ -471,29 +474,33 @@ static void dse_walk_dom_tree(DseCtx *ctx, PirBlockId root_b) {
     PIR_VEC_FREE(&stk);
 }
 
-void pir_opt_dse(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) {
-    if (!mod || !fn || !target || fn->blocks.len == 0u || fn->values.len == 0u) return;
+bool pir_opt_dse(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) {
+    if (!mod || !fn || !target || fn->blocks.len == 0u || fn->values.len == 0u) return false;
 
     PirCfg cfg;
     PirDom dom;
     pir_cfg_build(&cfg, fn);
     pir_dom_build(&dom, &cfg);
 
-    dse_promote_readonly_allocas(mod, fn, &dom, target);
+    bool promoted = dse_promote_readonly_allocas(mod, fn, &dom, target);
 
     uint32_t nb = fn->blocks.len;
-    bool *blk_may_write = (bool *)calloc(nb, sizeof(bool));
-    if (!blk_may_write) abort();
+    bool *block_is_readonly = (bool *)malloc(nb * sizeof(bool));
+    uint32_t *bfs_vis       = (uint32_t *)calloc(nb, sizeof(uint32_t));
+    PirBlockId *bfs_q       = (PirBlockId *)malloc(nb * sizeof(PirBlockId));
+    if (!block_is_readonly || !bfs_vis || !bfs_q) abort();
     bool fn_has_writes = false;
     for (uint32_t b = 0u; b < nb; ++b) {
         const PirBlock *blk = &fn->blocks.data[b];
+        bool ro = true;
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             if (dse_inst_may_write(mod, fn, &fn->insts.data[blk->insts.data[j]])) {
-                blk_may_write[b] = true;
-                fn_has_writes    = true;
+                ro            = false;
+                fn_has_writes = true;
                 break;
             }
         }
+        block_is_readonly[b] = ro;
     }
 
     uint32_t nvals = fn->values.len;
@@ -502,23 +509,34 @@ void pir_opt_dse(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) {
     for (uint32_t v = 0u; v < nvals; ++v) alias[v] = PIR_INVALID_ID;
 
     DseCtx ctx;
-    ctx.mod           = mod;
-    ctx.fn            = fn;
-    ctx.target        = target;
-    ctx.cfg           = &cfg;
-    ctx.dom           = &dom;
-    ctx.alias         = alias;
-    ctx.nvals         = nvals;
-    ctx.blk_may_write = blk_may_write;
-    ctx.fn_has_writes = fn_has_writes;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.mod               = mod;
+    ctx.fn                = fn;
+    ctx.target            = target;
+    ctx.cfg               = &cfg;
+    ctx.dom               = &dom;
+    ctx.alias             = alias;
+    ctx.nvals             = nvals;
+    ctx.block_is_readonly = block_is_readonly;
+    ctx.fn_has_writes     = fn_has_writes;
+    ctx.bfs_vis           = bfs_vis;
+    ctx.bfs_q             = bfs_q;
+    ctx.changed           = promoted;
 
     dse_walk_dom_tree(&ctx, 0u);
 
     /* Apply forwarded load aliases across all blocks. */
-    pir_fn_apply_val_alias(fn, alias, nvals);
+    if (ctx.changed) {
+        pir_fn_apply_val_alias(fn, alias, nvals);
+    }
 
-    free(blk_may_write);
+    bool changed = ctx.changed;
+    free(ctx.dead_buf);
+    free(bfs_q);
+    free(bfs_vis);
+    free(block_is_readonly);
     free(alias);
     pir_dom_destroy(&dom);
     pir_cfg_destroy(&cfg);
+    return changed;
 }

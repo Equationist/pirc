@@ -5041,6 +5041,12 @@ static void rv64_opt_lsr(MFunc *mf, const uint8_t *vreg_sext32, const uint8_t *v
     uint32_t nb = mf->blocks.len;
     if (nb < 2u) return;
 
+    uint32_t *def_cnt         = NULL;
+    uint32_t *def_in_loop_gen = NULL;
+    uint32_t  def_cap         = 0u;
+    uint32_t  cur_gen         = 0u;
+    bool      def_cnt_dirty   = true;
+
     for (uint32_t h = 1u; h < nb; ++h) {
         MBlock *hb = &mf->blocks.data[h];
         if (hb->preds.len != 2u || hb->insts.len < 4u) continue;
@@ -5077,30 +5083,62 @@ static void rv64_opt_lsr(MFunc *mf, const uint8_t *vreg_sext32, const uint8_t *v
         if (!ok_body) continue;
 
         uint32_t nv = mf->vregs.len;
-        uint32_t *def_cnt = (uint32_t *)calloc((size_t)nv + 1u, sizeof(uint32_t));
-        uint8_t  *def_in_loop = (uint8_t *)calloc((size_t)nv + 1u, sizeof(uint8_t));
-        if (!def_cnt || !def_in_loop) abort();
-
-        for (uint32_t b = 0u; b < nb; ++b) {
-            const MBlock *blk = &mf->blocks.data[b];
-            bool in_lp = (b == h || b == latch);
+        if (nv + 1u > def_cap) {
+            uint32_t ncap = nv + 1u + 32u;
+            def_cnt         = (uint32_t *)realloc(def_cnt, (size_t)ncap * sizeof(uint32_t));
+            def_in_loop_gen = (uint32_t *)realloc(def_in_loop_gen, (size_t)ncap * sizeof(uint32_t));
+            if (!def_cnt || !def_in_loop_gen) abort();
+            memset(def_in_loop_gen, 0, (size_t)ncap * sizeof(uint32_t));
+            def_cap       = ncap;
+            cur_gen       = 0u;
+            def_cnt_dirty = true;
+        }
+        if (def_cnt_dirty) {
+            memset(def_cnt, 0, ((size_t)nv + 1u) * sizeof(uint32_t));
+            for (uint32_t b = 0u; b < nb; ++b) {
+                const MBlock *blk = &mf->blocks.data[b];
+                for (uint32_t i = 0u; i < blk->insts.len; ++i) {
+                    const MInst *ins = &blk->insts.data[i];
+                    if (ins->op == MI_NOP) continue;
+                    if (ins->op == MI_PCOPY) {
+                        const MPCopyBundle *pb = &mf->pcopies.data[ins->aux_id];
+                        for (uint32_t e = 0u; e < pb->count; ++e) {
+                            if (pb->entries[e].dst < nv) def_cnt[pb->entries[e].dst]++;
+                        }
+                        continue;
+                    }
+                    for (uint32_t k = 0u; k < ins->op_count; ++k) {
+                        if (ins->ops[k].kind == MOP_VREG && ins->ops[k].is_def &&
+                            ins->ops[k].u.vreg < nv) {
+                            def_cnt[ins->ops[k].u.vreg]++;
+                        }
+                    }
+                }
+            }
+            def_cnt_dirty = false;
+        }
+        cur_gen++;
+        if (cur_gen == 0u) {
+            memset(def_in_loop_gen, 0, (size_t)def_cap * sizeof(uint32_t));
+            cur_gen = 1u;
+        }
+        const uint32_t lp_blks[2] = { h, latch };
+        for (uint32_t bi = 0u; bi < 2u; ++bi) {
+            const MBlock *blk = &mf->blocks.data[lp_blks[bi]];
             for (uint32_t i = 0u; i < blk->insts.len; ++i) {
                 const MInst *ins = &blk->insts.data[i];
                 if (ins->op == MI_NOP) continue;
                 if (ins->op == MI_PCOPY) {
                     const MPCopyBundle *pb = &mf->pcopies.data[ins->aux_id];
                     for (uint32_t e = 0u; e < pb->count; ++e) {
-                        if (pb->entries[e].dst < nv) {
-                            def_cnt[pb->entries[e].dst]++;
-                            if (in_lp) def_in_loop[pb->entries[e].dst] = 1u;
-                        }
+                        if (pb->entries[e].dst < nv) def_in_loop_gen[pb->entries[e].dst] = cur_gen;
                     }
                     continue;
                 }
                 for (uint32_t k = 0u; k < ins->op_count; ++k) {
-                    if (ins->ops[k].kind == MOP_VREG && ins->ops[k].is_def && ins->ops[k].u.vreg < nv) {
-                        def_cnt[ins->ops[k].u.vreg]++;
-                        if (in_lp) def_in_loop[ins->ops[k].u.vreg] = 1u;
+                    if (ins->ops[k].kind == MOP_VREG && ins->ops[k].is_def &&
+                        ins->ops[k].u.vreg < nv) {
+                        def_in_loop_gen[ins->ops[k].u.vreg] = cur_gen;
                     }
                 }
             }
@@ -5163,7 +5201,7 @@ static void rv64_opt_lsr(MFunc *mf, const uint8_t *vreg_sext32, const uint8_t *v
                         tbcc->op_count >= 4u && tjmp->op_count >= 1u &&
                         tbcc->ops[0].kind == MOP_VREG && tbcc->ops[0].u.vreg == cand_next &&
                         tbcc->ops[1].kind == MOP_VREG && tbcc->ops[1].u.vreg < nv &&
-                        !def_in_loop[tbcc->ops[1].u.vreg]) {
+                        def_in_loop_gen[tbcc->ops[1].u.vreg] != cur_gen) {
                         MCond tcc = tbcc->ops[2].u.cond;
                         bool signed_exit = (tcc == MCOND_LT && tbcc->ops[3].u.block_id == latch) ||
                                            (tcc == MCOND_GE && tjmp->ops[0].u.block_id == latch);
@@ -5181,11 +5219,7 @@ static void rv64_opt_lsr(MFunc *mf, const uint8_t *vreg_sext32, const uint8_t *v
             iv_step = st;
         }
 
-        if (iv == MVREG_NONE) {
-            free(def_cnt);
-            free(def_in_loop);
-            continue;
-        }
+        if (iv == MVREG_NONE) continue;
 
         /* Collect derived 64-bit pointer address expressions in H to strength-reduce:
          *   1. base + (iv << sh)
@@ -5242,7 +5276,7 @@ static void rv64_opt_lsr(MFunc *mf, const uint8_t *vreg_sext32, const uint8_t *v
             for (uint32_t side = 0u; side < 2u; ++side) {
                 MVReg base = (side == 0u) ? op1 : op2;
                 MVReg raw_off = (side == 0u) ? op2 : op1;
-                if (base >= nv || def_in_loop[base]) continue;
+                if (base >= nv || def_in_loop_gen[base] == cur_gen) continue;
 
                 MVReg cur = rv64_unwrap_copy_in_blk(hb, def_cnt, nv, raw_off, i);
 
@@ -5289,8 +5323,8 @@ static void rv64_opt_lsr(MFunc *mf, const uint8_t *vreg_sext32, const uint8_t *v
                             ai->ops[1].kind == MOP_VREG && ai->ops[2].kind == MOP_VREG) {
                             MVReg a1 = rv64_unwrap_copy_in_blk(hb, def_cnt, nv, ai->ops[1].u.vreg, di);
                             MVReg a2 = rv64_unwrap_copy_in_blk(hb, def_cnt, nv, ai->ops[2].u.vreg, di);
-                            bool a1_inv = (a1 < nv && !def_in_loop[a1]);
-                            bool a2_inv = (a2 < nv && !def_in_loop[a2]);
+                            bool a1_inv = (a1 < nv && def_in_loop_gen[a1] != cur_gen);
+                            bool a2_inv = (a2 < nv && def_in_loop_gen[a2] != cur_gen);
                             if (a1_inv && !a2_inv) {
                                 inv_off = a1;
                                 cur = a2;
@@ -5321,12 +5355,12 @@ static void rv64_opt_lsr(MFunc *mf, const uint8_t *vreg_sext32, const uint8_t *v
                             mi->ops[1].kind == MOP_VREG && mi->ops[2].kind == MOP_VREG) {
                             MVReg m1 = rv64_unwrap_copy_in_blk(hb, def_cnt, nv, mi->ops[1].u.vreg, di);
                             MVReg m2 = rv64_unwrap_copy_in_blk(hb, def_cnt, nv, mi->ops[2].u.vreg, di);
-                            if (m1 == iv && m2 < nv && !def_in_loop[m2]) {
+                            if (m1 == iv && m2 < nv && def_in_loop_gen[m2] != cur_gen) {
                                 cands[ncands++] = (LsrCand64){ base, inv_off, m2, sh, i,
                                                                addr, MVREG_NONE, MVREG_NONE, MVREG_NONE, MVREG_NONE };
                                 break;
                             }
-                            if (m2 == iv && m1 < nv && !def_in_loop[m1]) {
+                            if (m2 == iv && m1 < nv && def_in_loop_gen[m1] != cur_gen) {
                                 cands[ncands++] = (LsrCand64){ base, inv_off, m1, sh, i,
                                                                addr, MVREG_NONE, MVREG_NONE, MVREG_NONE, MVREG_NONE };
                                 break;
@@ -5337,11 +5371,7 @@ static void rv64_opt_lsr(MFunc *mf, const uint8_t *vreg_sext32, const uint8_t *v
             }
         }
 
-        if (ncands == 0u) {
-            free(def_cnt);
-            free(def_in_loop);
-            continue;
-        }
+        if (ncands == 0u) continue;
 
         /* Apply pointer IV promotion for every candidate. */
         MPCopyEntry pre_extras[8];
@@ -5472,7 +5502,7 @@ static void rv64_opt_lsr(MFunc *mf, const uint8_t *vreg_sext32, const uint8_t *v
                                   rv64_is_pos_const_vreg(mf, limit, def_cnt);
                 bool lim_nonneg = (limit < init_vregs && vreg_nonneg[limit]) ||
                                   rv64_is_pos_const_vreg(mf, limit, def_cnt);
-                if ((ge_exit || lt_cont) && limit < nv && !def_in_loop[limit] && lim_sext32 &&
+                if ((ge_exit || lt_cont) && limit < nv && def_in_loop_gen[limit] != cur_gen && lim_sext32 &&
                     (!is_unsigned_cmp || lim_nonneg) &&
                     !rv64_vreg_in_block_uses(mf, h, iv, iv_add_idx, true) &&
                     !rv64_vreg_used_outside(mf, iv, h, UINT32_MAX) &&
@@ -5521,10 +5551,10 @@ static void rv64_opt_lsr(MFunc *mf, const uint8_t *vreg_sext32, const uint8_t *v
 
         rv64_append_pcopy(mf, &mf->blocks.data[pre], pre_extras, ncands, elim_iv, hdr_loc);
         rv64_append_pcopy(mf, &mf->blocks.data[latch], latch_extras, ncands, elim_iv, hdr_loc);
-
-        free(def_cnt);
-        free(def_in_loop);
+        def_cnt_dirty = true;
     }
+    free(def_cnt);
+    free(def_in_loop_gen);
 }
 
 /* =========================================================================

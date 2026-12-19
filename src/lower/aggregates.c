@@ -59,13 +59,7 @@ static PirTypeLayout pir_type_layout_rec(const PirModule *mod, const PirTargetSp
             }
             if (target->arch == PIR_ARCH_AVR) {
                 res.align = 1u;
-            } else if (target->arch == PIR_ARCH_MSP430 ||
-                       target->arch == PIR_ARCH_PIC18 ||
-                       target->arch == PIR_ARCH_PIC16 ||
-                       target->arch == PIR_ARCH_I8051 ||
-                       target->arch == PIR_ARCH_Z80 ||
-                       target->arch == PIR_ARCH_STM8 ||
-                       pir_arch_is_mos65(target->arch)) {
+            } else if (pir_arch_is_mcu16(target->arch)) {
                 if (res.align > 2u) res.align = 2u;
             } else if (target->arch == PIR_ARCH_I386 &&
                        (ty.u.scalar == PIR_SCALAR_I64 || ty.u.scalar == PIR_SCALAR_F64)) {
@@ -190,11 +184,11 @@ PirTypeLayout pir_type_layout(const PirModule *mod, const PirTargetSpec *target,
         return pir_type_layout_rec(mod, target, ty, NULL, NULL, 0u);
     }
     uint32_t n = mod->agg_types.len;
-    PirTypeLayout stack_cache[64];
-    uint8_t stack_done[64];
+    PirTypeLayout stack_cache[256];
+    uint8_t stack_done[256];
     PirTypeLayout *cache = stack_cache;
     uint8_t *done = stack_done;
-    if (n > 64u) {
+    if (n > 256u) {
         cache = (PirTypeLayout *)calloc(n, sizeof(PirTypeLayout));
         done  = (uint8_t *)calloc(n, sizeof(uint8_t));
         if (!cache || !done) abort();
@@ -202,11 +196,57 @@ PirTypeLayout pir_type_layout(const PirModule *mod, const PirTargetSpec *target,
         memset(done, 0, n);
     }
     PirTypeLayout res = pir_type_layout_rec(mod, target, ty, cache, done, 0u);
-    if (n > 64u) {
+    if (n > 256u) {
         free(cache);
         free(done);
     }
     return res;
+}
+
+static uint64_t pir_field_offset_cached(const PirModule *mod, const PirTargetSpec *target,
+                                        PirTypeId agg_id, uint32_t field_idx,
+                                        PirTypeLayout *ly_cache, uint8_t *ly_done,
+                                        uint64_t **field_offs) {
+    const PirAggDef *agg = &mod->agg_types.data[agg_id];
+    if (agg->kind == PIR_AGG_UNION || agg->kind == PIR_AGG_ARRAY) {
+        return 0u;
+    }
+    if (agg->kind == PIR_AGG_LAYOUT) {
+        return (field_idx < agg->field_count && agg->field_offsets) ? agg->field_offsets[field_idx] : 0u;
+    }
+    if (field_idx >= agg->field_count) {
+        return 0u;
+    }
+    if (field_offs && agg_id < mod->agg_types.len) {
+        if (!field_offs[agg_id]) {
+            uint64_t *offs = (uint64_t *)malloc((size_t)agg->field_count * sizeof(uint64_t));
+            if (!offs) abort();
+            uint64_t pos = 0u;
+            for (uint32_t i = 0u; i < agg->field_count; ++i) {
+                PirTypeLayout fl = pir_type_layout_rec(mod, target, agg->fields[i], ly_cache, ly_done, 0u);
+                if (agg->kind == PIR_AGG_STRUCT) {
+                    pos = pir_abi_align_up(pos, fl.align);
+                }
+                offs[i] = pos;
+                pos += fl.size;
+            }
+            field_offs[agg_id] = offs;
+        }
+        return field_offs[agg_id][field_idx];
+    }
+    uint64_t off = 0u;
+    for (uint32_t i = 0u; i < field_idx; ++i) {
+        PirTypeLayout fl = pir_type_layout_rec(mod, target, agg->fields[i], ly_cache, ly_done, 0u);
+        if (agg->kind == PIR_AGG_STRUCT) {
+            off = pir_abi_align_up(off, fl.align);
+        }
+        off += fl.size;
+    }
+    if (agg->kind == PIR_AGG_STRUCT) {
+        PirTypeLayout fl = pir_type_layout_rec(mod, target, agg->fields[field_idx], ly_cache, ly_done, 0u);
+        off = pir_abi_align_up(off, fl.align);
+    }
+    return off;
 }
 
 uint64_t pir_field_offset(const PirModule *mod, const PirTargetSpec *target,
@@ -218,17 +258,22 @@ uint64_t pir_field_offset(const PirModule *mod, const PirTargetSpec *target,
     if (agg->kind == PIR_AGG_LAYOUT) {
         return (field_idx < agg->field_count && agg->field_offsets) ? agg->field_offsets[field_idx] : 0u;
     }
-    uint64_t off = 0u;
-    for (uint32_t i = 0u; i < field_idx; ++i) {
-        PirTypeLayout fl = pir_type_layout(mod, target, agg->fields[i]);
-        if (agg->kind == PIR_AGG_STRUCT) {
-            off = pir_abi_align_up(off, fl.align);
-        }
-        off += fl.size;
+    uint32_t n = mod->agg_types.len;
+    PirTypeLayout stack_cache[256];
+    uint8_t stack_done[256];
+    PirTypeLayout *cache = stack_cache;
+    uint8_t *done = stack_done;
+    if (n > 256u) {
+        cache = (PirTypeLayout *)calloc(n, sizeof(PirTypeLayout));
+        done  = (uint8_t *)calloc(n, sizeof(uint8_t));
+        if (!cache || !done) abort();
+    } else if (n > 0u) {
+        memset(done, 0, n);
     }
-    if (agg->kind == PIR_AGG_STRUCT && field_idx < agg->field_count) {
-        PirTypeLayout fl = pir_type_layout(mod, target, agg->fields[field_idx]);
-        off = pir_abi_align_up(off, fl.align);
+    uint64_t off = pir_field_offset_cached(mod, target, agg_id, field_idx, cache, done, NULL);
+    if (n > 256u) {
+        free(cache);
+        free(done);
     }
     return off;
 }
@@ -899,14 +944,33 @@ static void flatten_agg_global(PirModule *mod, const PirTargetSpec *target, PirT
 
 bool pir_lower_aggregates(PirModule *mod, const PirTargetSpec *target, PirDiag *diag) {
     PirType ptr_int_ty = pir_type_scalar(pir_ptr_int_scalar(target->ptr_bytes));
+    uint32_t n_aggs = mod->agg_types.len;
+    PirTypeLayout stack_ly_cache[256];
+    uint8_t stack_ly_done[256];
+    PirTypeLayout *ly_cache = stack_ly_cache;
+    uint8_t *ly_done = stack_ly_done;
+    uint64_t **field_offs = NULL;
+    if (n_aggs > 256u) {
+        ly_cache = (PirTypeLayout *)calloc(n_aggs, sizeof(PirTypeLayout));
+        ly_done  = (uint8_t *)calloc(n_aggs, sizeof(uint8_t));
+        if (!ly_cache || !ly_done) abort();
+    } else if (n_aggs > 0u) {
+        memset(ly_done, 0, n_aggs);
+    }
+    if (n_aggs > 0u) {
+        field_offs = (uint64_t **)calloc(n_aggs, sizeof(uint64_t *));
+        if (!field_offs) abort();
+    }
+    bool ok = true;
 
     /* 1. Lower aggregate/memory instructions in every defined function. */
-    for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
+    for (uint32_t fi = 0u; fi < mod->funcs.len && ok; ++fi) {
         if (!mod->funcs.data[fi].is_defined) continue;
 
+        PIR_VEC(PirAliasPair) aliases = {0};
         /* Note: lower_mem_intrinsic may append extern funcs and reallocate mod->funcs.data,
          * so index mod->funcs.data[fi] fresh when needed. */
-        for (uint32_t b = 0u; b < mod->funcs.data[fi].blocks.len; ++b) {
+        for (uint32_t b = 0u; b < mod->funcs.data[fi].blocks.len && ok; ++b) {
             PirInstIdVec new_insts = {0};
             uint32_t old_len = mod->funcs.data[fi].blocks.data[b].insts.len;
 
@@ -916,11 +980,12 @@ bool pir_lower_aggregates(PirModule *mod, const PirTargetSpec *target, PirDiag *
                 PirFunction *fn = &mod->funcs.data[fi];
 
                 if (copy.op == PIR_OP_ALLOCA) {
-                    PirTypeLayout ly = pir_type_layout(mod, target, copy.aux_type);
+                    PirTypeLayout ly = pir_type_layout_rec(mod, target, copy.aux_type, ly_cache, ly_done, 0u);
                     if (ly.overflow) {
                         pir_diag_error(diag, copy.src_line, 0u, "alloca type size overflow");
                         PIR_VEC_FREE(&new_insts);
-                        return false;
+                        ok = false;
+                        break;
                     }
                     uint32_t al = (copy.align > ly.align) ? copy.align : ly.align;
                     PirInst *slot = &fn->insts.data[iid];
@@ -931,12 +996,14 @@ bool pir_lower_aggregates(PirModule *mod, const PirTargetSpec *target, PirDiag *
                     slot->align    = al > 0u ? al : 1u;
                     PIR_VEC_PUSH(&new_insts, iid);
                 } else if (copy.op == PIR_OP_FIELD_PTR) {
-                    uint64_t off = pir_field_offset(mod, target, copy.aux_type.u.agg_id,
-                                                    (uint32_t)copy.imm_u64);
+                    uint64_t off = pir_field_offset_cached(mod, target, copy.aux_type.u.agg_id,
+                                                           (uint32_t)copy.imm_u64,
+                                                           ly_cache, ly_done, field_offs);
                     off &= pir_ptr_int_mask(target->ptr_bytes);
                     if (off == 0u && copy.operands[0].kind == PIR_OPER_VAL &&
                         copy.results[0] != copy.operands[0].u.val) {
-                        pir_fn_replace_val_uses(fn, copy.results[0], copy.operands[0].u.val);
+                        PirAliasPair ap = { copy.results[0], copy.operands[0].u.val };
+                        PIR_VEC_PUSH(&aliases, ap);
                     } else {
                         PirInst *slot = &fn->insts.data[iid];
                         slot->op            = PIR_OP_PTR_ADD;
@@ -954,10 +1021,10 @@ bool pir_lower_aggregates(PirModule *mod, const PirTargetSpec *target, PirDiag *
                     uint64_t stride = 0u;
                     if (copy.aux_type.kind == PIR_TYPE_NAMED_AGG &&
                         mod->agg_types.data[copy.aux_type.u.agg_id].kind == PIR_AGG_ARRAY) {
-                        PirTypeLayout ly = pir_type_layout(mod, target, copy.aux_type);
+                        PirTypeLayout ly = pir_type_layout_rec(mod, target, copy.aux_type, ly_cache, ly_done, 0u);
                         stride = ly.stride;
                     } else {
-                        PirTypeLayout ly = pir_type_layout(mod, target, copy.aux_type);
+                        PirTypeLayout ly = pir_type_layout_rec(mod, target, copy.aux_type, ly_cache, ly_done, 0u);
                         stride = pir_abi_align_up(ly.size, ly.align);
                     }
                     PirOperand idx = copy.operands[1];
@@ -989,7 +1056,8 @@ bool pir_lower_aggregates(PirModule *mod, const PirTargetSpec *target, PirDiag *
                         if (off == 0u) neg = false;
                         if (off == 0u && copy.operands[0].kind == PIR_OPER_VAL &&
                             copy.results[0] != copy.operands[0].u.val) {
-                            pir_fn_replace_val_uses(fn, copy.results[0], copy.operands[0].u.val);
+                            PirAliasPair ap = { copy.results[0], copy.operands[0].u.val };
+                            PIR_VEC_PUSH(&aliases, ap);
                         } else {
                             PirInst *slot = &fn->insts.data[iid];
                             slot->op            = PIR_OP_PTR_ADD;
@@ -1047,76 +1115,95 @@ bool pir_lower_aggregates(PirModule *mod, const PirTargetSpec *target, PirDiag *
                     }
                     if (!lower_mem_intrinsic(mod, target, fi, b, &new_insts, &copy, diag)) {
                         PIR_VEC_FREE(&new_insts);
-                        return false;
+                        ok = false;
+                        break;
                     }
                 } else {
                     PIR_VEC_PUSH(&new_insts, iid);
                 }
             }
-            PIR_VEC_FREE(&mod->funcs.data[fi].blocks.data[b].insts);
-            mod->funcs.data[fi].blocks.data[b].insts = new_insts;
+            if (ok) {
+                PIR_VEC_FREE(&mod->funcs.data[fi].blocks.data[b].insts);
+                mod->funcs.data[fi].blocks.data[b].insts = new_insts;
+            }
         }
+        if (ok) {
+            pir_lower_apply_alias_pairs(&mod->funcs.data[fi], aliases.data, aliases.len);
+        }
+        PIR_VEC_FREE(&aliases);
     }
 
-    /* 2. Flatten typed aggregate globals into byte-count zeroinit / raw data. */
-    int8_t *pad_cache = (int8_t *)malloc(mod->agg_types.len + 1u);
-    if (!pad_cache) abort();
-    memset(pad_cache, -1, mod->agg_types.len + 1u);
-    for (uint32_t i = 0u; i < mod->globals.len; ++i) {
-        PirGlobal *g = &mod->globals.data[i];
-        if (g->has_type && g->type.kind == PIR_TYPE_NAMED_AGG) {
-            PirType orig_ty = g->type;
-            PirTypeLayout ly = pir_type_layout(mod, target, orig_ty);
-            if (ly.overflow) {
-                pir_diag_error(diag, g->src_line, 0u, "global aggregate type size overflow");
-                free(pad_cache);
-                return false;
-            }
-            if (g->align < ly.align) g->align = ly.align;
-            g->flat_size = ly.size;
-            if (g->linkage == PIR_LINK_EXTERN) {
-                g->has_type    = true;
-                g->type        = pir_type_scalar(PIR_SCALAR_I8);
-                g->is_zeroinit = false;
-                g->is_braced   = false;
-                g->item_count  = 0u;
-                g->items       = NULL;
-                continue;
-            }
-            g->has_type = false;
-            g->type     = pir_type_scalar(PIR_SCALAR_VOID);
-            if (g->is_zeroinit || g->item_count == 0u ||
-                (g->item_count == 1u && g->items[0].kind == PIR_GITEM_ZERO &&
-                 (g->items[0].len == 0u || g->items[0].len == ly.size))) {
-                g->is_zeroinit = true;
-                g->is_braced   = false;
-                g->item_count  = 1u;
-                g->items       = PIR_ARENA_NEW_ARRAY(&mod->arena, PirGlobalItem, 1u);
-                memset(&g->items[0], 0, sizeof(PirGlobalItem));
-                g->items[0].kind = PIR_GITEM_ZERO;
-                g->items[0].len  = ly.size > 0u ? ly.size : 1u;
-            } else {
-                GItemVec flat = {0};
-                flatten_agg_global(mod, target, orig_ty, g->items, g->item_count, &flat, pad_cache);
-                if (flat.len == 0u) {
-                    emit_zero_gitem(&flat, 1u);
+    if (ok) {
+        /* 2. Flatten typed aggregate globals into byte-count zeroinit / raw data. */
+        int8_t *pad_cache = (int8_t *)malloc(n_aggs + 1u);
+        if (!pad_cache) abort();
+        memset(pad_cache, -1, n_aggs + 1u);
+        for (uint32_t i = 0u; i < mod->globals.len; ++i) {
+            PirGlobal *g = &mod->globals.data[i];
+            if (g->has_type && g->type.kind == PIR_TYPE_NAMED_AGG) {
+                PirType orig_ty = g->type;
+                PirTypeLayout ly = pir_type_layout_rec(mod, target, orig_ty, ly_cache, ly_done, 0u);
+                if (ly.overflow) {
+                    pir_diag_error(diag, g->src_line, 0u, "global aggregate type size overflow");
+                    ok = false;
+                    break;
                 }
-                g->is_braced  = true;
-                g->item_count = flat.len;
-                g->items = PIR_ARENA_NEW_ARRAY(&mod->arena, PirGlobalItem, flat.len);
-                memcpy(g->items, flat.data, flat.len * sizeof(PirGlobalItem));
-                PIR_VEC_FREE(&flat);
-            }
-        } else if (!g->has_type && g->linkage != PIR_LINK_EXTERN) {
-            if (g->item_count == 1u && g->items[0].kind == PIR_GITEM_ZERO && g->items[0].len > 0u) {
-                g->is_zeroinit = true;
-                g->is_braced   = false;
-            } else if (g->item_count > 0u && !g->is_zeroinit) {
-                g->is_braced = true;
+                if (g->align < ly.align) g->align = ly.align;
+                g->flat_size = ly.size;
+                if (g->linkage == PIR_LINK_EXTERN) {
+                    g->has_type    = true;
+                    g->type        = pir_type_scalar(PIR_SCALAR_I8);
+                    g->is_zeroinit = false;
+                    g->is_braced   = false;
+                    g->item_count  = 0u;
+                    g->items       = NULL;
+                    continue;
+                }
+                g->has_type = false;
+                g->type     = pir_type_scalar(PIR_SCALAR_VOID);
+                if (g->is_zeroinit || g->item_count == 0u ||
+                    (g->item_count == 1u && g->items[0].kind == PIR_GITEM_ZERO &&
+                     (g->items[0].len == 0u || g->items[0].len == ly.size))) {
+                    g->is_zeroinit = true;
+                    g->is_braced   = false;
+                    g->item_count  = 1u;
+                    g->items       = PIR_ARENA_NEW_ARRAY(&mod->arena, PirGlobalItem, 1u);
+                    memset(&g->items[0], 0, sizeof(PirGlobalItem));
+                    g->items[0].kind = PIR_GITEM_ZERO;
+                    g->items[0].len  = ly.size > 0u ? ly.size : 1u;
+                } else {
+                    GItemVec flat = {0};
+                    flatten_agg_global(mod, target, orig_ty, g->items, g->item_count, &flat, pad_cache);
+                    if (flat.len == 0u) {
+                        emit_zero_gitem(&flat, 1u);
+                    }
+                    g->is_braced  = true;
+                    g->item_count = flat.len;
+                    g->items = PIR_ARENA_NEW_ARRAY(&mod->arena, PirGlobalItem, flat.len);
+                    memcpy(g->items, flat.data, flat.len * sizeof(PirGlobalItem));
+                    PIR_VEC_FREE(&flat);
+                }
+            } else if (!g->has_type && g->linkage != PIR_LINK_EXTERN) {
+                if (g->item_count == 1u && g->items[0].kind == PIR_GITEM_ZERO && g->items[0].len > 0u) {
+                    g->is_zeroinit = true;
+                    g->is_braced   = false;
+                } else if (g->item_count > 0u && !g->is_zeroinit) {
+                    g->is_braced = true;
+                }
             }
         }
+        free(pad_cache);
     }
-    free(pad_cache);
+
+    if (field_offs) {
+        for (uint32_t i = 0u; i < n_aggs; ++i) free(field_offs[i]);
+        free(field_offs);
+    }
+    if (n_aggs > 256u) {
+        free(ly_cache);
+        free(ly_done);
+    }
+    if (!ok) return false;
 
     /* 3. Remove all HIR aggregate type declarations. */
     mod->agg_types.len = 0u;

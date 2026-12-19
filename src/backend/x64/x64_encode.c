@@ -1328,7 +1328,6 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_X64_PAND: case MI_X64_POR: case MI_X64_PXOR: case MI_X64_PANDN:
         case MI_X64_ADDPS: case MI_X64_ADDPD: case MI_X64_SUBPS: case MI_X64_SUBPD:
         case MI_X64_MULPS: case MI_X64_MULPD: case MI_X64_DIVPS: case MI_X64_DIVPD:
-        case MI_X64_MINPS: case MI_X64_MINPD: case MI_X64_MAXPS: case MI_X64_MAXPD:
         case MI_X64_PCMPEQB: case MI_X64_PCMPEQW: case MI_X64_PCMPEQD: case MI_X64_PCMPEQQ:
         case MI_X64_PCMPGTB: case MI_X64_PCMPGTW: case MI_X64_PCMPGTD: case MI_X64_PCMPGTQ:
         case MI_X64_PUNPCKLBW: case MI_X64_PUNPCKLWD: case MI_X64_PUNPCKLDQ: case MI_X64_PUNPCKLQDQ:
@@ -1385,10 +1384,6 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 case MI_X64_MULPD:      pp = 1u; op = 0x59u; evex_w = true; break;
                 case MI_X64_DIVPS:      pp = 0u; op = 0x5Eu; break;
                 case MI_X64_DIVPD:      pp = 1u; op = 0x5Eu; evex_w = true; break;
-                case MI_X64_MINPS:      pp = 0u; op = 0x5Du; break;
-                case MI_X64_MINPD:      pp = 1u; op = 0x5Du; evex_w = true; break;
-                case MI_X64_MAXPS:      pp = 0u; op = 0x5Fu; break;
-                case MI_X64_MAXPD:      pp = 1u; op = 0x5Fu; evex_w = true; break;
                 case MI_X64_PCMPEQB:    pp = 1u; op = 0x74u; break;
                 case MI_X64_PCMPEQW:    pp = 1u; op = 0x75u; break;
                 case MI_X64_PCMPEQD:    pp = 1u; op = 0x76u; break;

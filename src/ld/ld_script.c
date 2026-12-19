@@ -207,12 +207,8 @@ typedef struct {
     bool        err;
 } ScParser;
 
-static bool is_ident_char(char c, bool first) {
-    if (isalpha((unsigned char)c) || c == '_' || c == '.' || c == '$') return true;
-    if (!first && (isdigit((unsigned char)c) || c == '-' || c == '*' || c == '?' || c == '/')) {
-        return true;
-    }
-    return false;
+static bool is_ident_char(char c) {
+    return isalpha((unsigned char)c) || c == '_' || c == '.' || c == '$';
 }
 
 static void sc_skip_ws(ScParser *p) {
@@ -340,7 +336,7 @@ static void sc_next_mode(ScParser *p, bool allow_glob_ident) {
         return;
     }
 
-    if (is_ident_char(c, true)) {
+    if (is_ident_char(c)) {
         size_t start = p->pos++;
         while (p->pos < p->len) {
             char ch = p->src[p->pos];
@@ -1028,7 +1024,12 @@ static bool place_commons_into(PirLdCtx *ctx, uint32_t osec_idx, uint64_t sec_va
         PirLdGlobal *g = &ctx->globals[i];
         if (g->state != LD_G_COMMON || g->out_sec >= 0) continue;
         uint64_t al = g->common_align > 0u ? g->common_align : 1u;
-        uint64_t off = pir_ld_osec_append(os, NULL, g->common_size, al, os->is_noload);
+        uint64_t cur_va = sec_vaddr + os->len;
+        uint64_t aligned_va = pir_align_up_u64(cur_va, al);
+        uint64_t pad = aligned_va - cur_va;
+        if (pad > 0u) (void)pir_ld_osec_append(os, NULL, pad, 1u, os->is_noload);
+        if (al > os->align) os->align = al;
+        uint64_t off = pir_ld_osec_append(os, NULL, g->common_size, 1u, os->is_noload);
         g->out_sec = (int32_t)osec_idx;
         g->out_off = off;
         g->value   = sec_vaddr + off;
@@ -1142,11 +1143,26 @@ bool pir_ld_script_layout(PirLdCtx *ctx, PirLdScript *sc) {
         uint64_t req_align = st->align_expr ? eval_expr(ctx, sc, st->align_expr, sec_vma) : 1u;
         if (req_align < 1u) req_align = 1u;
 
-        /* Pre-scan max alignment of matching input sections */
+        /* Pre-scan max alignment of matching input sections & COMMON symbols */
         uint64_t max_in_align = req_align;
         for (uint32_t ii = 0u; ii < st->item_len; ++ii) {
             const ScSecItem *it = &st->items[ii];
             if (it->kind != SITEM_INPUT_SEC) continue;
+            bool has_common = false;
+            for (uint32_t p = 0u; p < it->pat_len; ++p) {
+                if (strcmp(it->patterns[p], "COMMON") == 0) {
+                    has_common = true;
+                    break;
+                }
+            }
+            if (has_common) {
+                for (uint32_t gi = 0u; gi < ctx->global_len; ++gi) {
+                    const PirLdGlobal *g = &ctx->globals[gi];
+                    if (g->state == LD_G_COMMON && g->out_sec < 0 && g->common_align > max_in_align) {
+                        max_in_align = g->common_align;
+                    }
+                }
+            }
             for (uint32_t oi = 0u; oi < ctx->obj_len; ++oi) {
                 PirLdObj *o = &ctx->objs[oi];
                 for (uint32_t k = 0u; k < o->sec_len; ++k) {
@@ -1173,9 +1189,7 @@ bool pir_ld_script_layout(PirLdCtx *ctx, PirLdScript *sc) {
             have_lma_delta = true;
         } else if (lreg) {
             sec_lma = pir_align_up_u64(lreg->cur_lma, max_in_align);
-        } else if (have_lma_delta && !vreg) {
-            sec_lma = sec_vma - (uint64_t)cur_lma_delta;
-        } else if (have_lma_delta && vreg && !lreg) {
+        } else if (have_lma_delta) {
             sec_lma = sec_vma - (uint64_t)cur_lma_delta;
         } else {
             sec_lma = sec_vma;
@@ -1249,7 +1263,8 @@ bool pir_ld_script_layout(PirLdCtx *ctx, PirLdScript *sc) {
         /* Place orphan allocatable input sections whose class matches this output section
          * BEFORE advancing dot / region cursors so subsequent sections & __heap_start never collide. */
         if (strcmp(st->sec_name, ".text") == 0 || strcmp(st->sec_name, ".rodata") == 0 ||
-            strcmp(st->sec_name, ".data") == 0 || strcmp(st->sec_name, ".bss") == 0) {
+            strcmp(st->sec_name, ".data") == 0 || strcmp(st->sec_name, ".bss") == 0 ||
+            strcmp(st->sec_name, ".tdata") == 0 || strcmp(st->sec_name, ".tbss") == 0) {
             for (uint32_t oi = 0u; oi < ctx->obj_len; ++oi) {
                 PirLdObj *o = &ctx->objs[oi];
                 for (uint32_t k = 0u; k < o->sec_len; ++k) {

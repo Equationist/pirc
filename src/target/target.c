@@ -373,10 +373,7 @@ static void populate_target_abi_flags(PirTargetSpec *out) {
                                    pir_arch_is_wasm(out->arch));
     out->caps.has_hw_bitrev     = (out->arch == PIR_ARCH_ARM64);
     out->abi_supports_byval_size =
-        (out->arch == PIR_ARCH_I386 || out->arch == PIR_ARCH_MSP430 ||
-         out->arch == PIR_ARCH_PIC18 || out->arch == PIR_ARCH_PIC16 ||
-         out->arch == PIR_ARCH_I8051 || out->arch == PIR_ARCH_Z80 ||
-         out->arch == PIR_ARCH_STM8 || pir_arch_is_mos65(out->arch) ||
+        (out->arch == PIR_ARCH_I386 || pir_arch_is_mcu16(out->arch) ||
          out->arch == PIR_ARCH_M68K || out->arch == PIR_ARCH_MIPS32 ||
          out->arch == PIR_ARCH_MIPS64 || out->arch == PIR_ARCH_PPC64 ||
          (out->arch == PIR_ARCH_X86_64 && !pir_os_is_win_abi(out->os)));
@@ -1172,8 +1169,18 @@ const char *pir_target_validate_section(const PirTargetSpec *target, const char 
     return NULL;
 }
 
-bool pir_abi_is_pad_only_agg(const PirModule *mod, PirType ty) {
-    return pir_agg_is_pad_only(mod, ty);
+bool pir_abi_retbuf_indirect(const PirModule *mod, const PirTargetSpec *target,
+                             PirType agg_ty, bool check_pad_only, uint32_t sret_gp_used,
+                             PirAbiArgInfo *out) {
+    memset(out, 0, sizeof(*out));
+    PirTypeLayout ly = pir_type_layout(mod, target, agg_ty);
+    if (ly.size == 0u || (check_pad_only && pir_agg_is_pad_only(mod, agg_ty))) {
+        pir_abi_set_empty(out);
+        return true;
+    }
+    out->kind    = PIR_ABI_INDIRECT;
+    out->gp_used = sret_gp_used;
+    return true;
 }
 
 static bool pir_abi_is_forced_memory_rec(const PirModule *mod, PirType ty, uint8_t *seen) {
@@ -1308,7 +1315,6 @@ static bool pir_abi_lookup_ops(const PirTargetSpec *target, PirAbiOps *ops) {
         case PIR_ARCH_PPC32:       ops->param = pir_abi_ppc32_param;   ops->retbuf = pir_abi_ppc32_retbuf;   return true;
         case PIR_ARCH_PPC64:       ops->param = pir_abi_ppc64_param;   ops->retbuf = pir_abi_ppc64_retbuf;   return true;
         case PIR_ARCH_AVR:         ops->param = pir_abi_avr_param;     ops->retbuf = pir_abi_avr_retbuf;     return true;
-        case PIR_ARCH_MSP430:      ops->param = pir_abi_msp430_param;  ops->retbuf = pir_abi_msp430_retbuf;  return true;
         case PIR_ARCH_M68K:        ops->param = pir_abi_m68k_param;    ops->retbuf = pir_abi_m68k_retbuf;    return true;
         case PIR_ARCH_SPARC32:     ops->param = pir_abi_sparc32_param; ops->retbuf = pir_abi_sparc32_retbuf; return true;
         case PIR_ARCH_SPARC64:     ops->param = pir_abi_sparc64_param; ops->retbuf = pir_abi_sparc64_retbuf; return true;
@@ -1320,11 +1326,12 @@ static bool pir_abi_lookup_ops(const PirTargetSpec *target, PirAbiOps *ops) {
         case PIR_ARCH_ARM32:       ops->param = pir_abi_arm32_param;   ops->retbuf = pir_abi_arm32_retbuf;   return true;
         case PIR_ARCH_I386:        ops->param = pir_abi_i386_param;    ops->retbuf = pir_abi_i386_retbuf;    return true;
         case PIR_ARCH_XTENSA:      ops->param = pir_abi_xtensa_param;  ops->retbuf = pir_abi_xtensa_retbuf;  return true;
+        case PIR_ARCH_MSP430:
         case PIR_ARCH_PIC18:
-        case PIR_ARCH_PIC16:       ops->param = pir_abi_pic_param;     ops->retbuf = pir_abi_pic_retbuf;     return true;
-        case PIR_ARCH_I8051:       ops->param = pir_abi_i8051_param;   ops->retbuf = pir_abi_i8051_retbuf;   return true;
-        case PIR_ARCH_Z80:         ops->param = pir_abi_z80_param;     ops->retbuf = pir_abi_z80_retbuf;     return true;
-        case PIR_ARCH_STM8:        ops->param = pir_abi_stm8_param;    ops->retbuf = pir_abi_stm8_retbuf;    return true;
+        case PIR_ARCH_PIC16:
+        case PIR_ARCH_I8051:
+        case PIR_ARCH_Z80:
+        case PIR_ARCH_STM8:
         case PIR_ARCH_MOS6502:
         case PIR_ARCH_MOS65C02:
         case PIR_ARCH_MOS65816:    ops->param = pir_abi_mcu16_param;   ops->retbuf = pir_abi_mcu16_retbuf;   return true;
@@ -1510,10 +1517,7 @@ bool pir_target_has_hw_cmov(const PirTargetSpec *target) {
 uint32_t pir_i128_align(const PirTargetSpec *target) {
     if (!target) return 16u;
     if (target->arch == PIR_ARCH_AVR) return 1u;
-    if (target->arch == PIR_ARCH_MSP430 || target->arch == PIR_ARCH_PIC18 ||
-        target->arch == PIR_ARCH_PIC16  || target->arch == PIR_ARCH_I8051 ||
-        target->arch == PIR_ARCH_Z80    || target->arch == PIR_ARCH_STM8 ||
-        pir_arch_is_mos65(target->arch)) {
+    if (pir_arch_is_mcu16(target->arch)) {
         return 2u;
     }
     if (target->arch == PIR_ARCH_S390X) return 8u;
@@ -1563,7 +1567,6 @@ typedef struct {
     bool     has_base;
     PirType  base_ty;
     uint32_t count;
-    uint32_t req_align;
     uint64_t offsets[PIR_ABI_MAX_REGS];
 } HfaWalkState;
 
@@ -1617,7 +1620,6 @@ static void hfa_walk_rec(const PirModule *mod, const PirTargetSpec *target,
             w->valid = false;
             return;
         }
-        if (ly.align > w->req_align) w->req_align = ly.align;
         if (w->count >= cfg->max_elems || w->count >= PIR_ABI_MAX_REGS) {
             w->valid = false;
             return;
@@ -1652,17 +1654,15 @@ static void hfa_walk_rec(const PirModule *mod, const PirTargetSpec *target,
         bool has_any = false;
         PirType u_base = pir_type_scalar(PIR_SCALAR_VOID);
         bool u_has_base = false;
-        uint32_t u_align = 1u;
         for (uint32_t i = 0u; i < agg->field_count && w->valid; ++i) {
             PirType fty = agg->fields[i];
             if (hfa_is_zero_len_array(mod, fty)) { w->valid = false; return; }
-            if (pir_abi_is_pad_only_agg(mod, fty)) continue;
+            if (pir_agg_is_pad_only(mod, fty)) continue;
             has_any = true;
             HfaWalkState mw;
             memset(&mw, 0, sizeof(mw));
-            mw.valid     = true;
-            mw.base_ty   = pir_type_scalar(PIR_SCALAR_VOID);
-            mw.req_align = 1u;
+            mw.valid   = true;
+            mw.base_ty = pir_type_scalar(PIR_SCALAR_VOID);
             hfa_walk_rec(mod, target, cfg, fty, 0u, in_packed, depth + 1u, &mw);
             if (!mw.valid || !mw.has_base || mw.count < 1u || mw.count > cfg->max_elems) {
                 w->valid = false;
@@ -1687,10 +1687,14 @@ static void hfa_walk_rec(const PirModule *mod, const PirTargetSpec *target,
                 w->valid = false;
                 return;
             }
-            if (mw.req_align > u_align) u_align = mw.req_align;
             if (mw.count > max_cnt) max_cnt = mw.count;
         }
-        if (!has_any || !u_has_base || (u_align > 1u && (base_off % u_align) != 0u)) {
+        if (!has_any || !u_has_base) {
+            w->valid = false;
+            return;
+        }
+        PirTypeLayout bl = pir_type_layout(mod, target, u_base);
+        if (bl.align > 1u && (base_off % bl.align) != 0u) {
             w->valid = false;
             return;
         }
@@ -1701,12 +1705,10 @@ static void hfa_walk_rec(const PirModule *mod, const PirTargetSpec *target,
             w->valid = false;
             return;
         }
-        if (u_align > w->req_align) w->req_align = u_align;
         if (w->count + max_cnt > cfg->max_elems || w->count + max_cnt > PIR_ABI_MAX_REGS) {
             w->valid = false;
             return;
         }
-        PirTypeLayout bl = pir_type_layout(mod, target, u_base);
         for (uint32_t k = 0u; k < max_cnt; ++k) {
             w->offsets[w->count++] = base_off + (uint64_t)k * bl.size;
         }
@@ -1729,7 +1731,7 @@ static void hfa_walk_rec(const PirModule *mod, const PirTargetSpec *target,
             w->valid = false;
             return;
         }
-        if (!pir_abi_is_pad_only_agg(mod, fty)) {
+        if (!pir_agg_is_pad_only(mod, fty)) {
             hfa_walk_rec(mod, target, cfg, fty, base_off + foff, packed, depth + 1u, w);
         }
         pos = foff + fl.size;
@@ -1742,14 +1744,13 @@ bool pir_abi_walk_hfa(const PirModule *mod, const PirTargetSpec *target,
                       PirAbiHfaInfo *out) {
     if (out) memset(out, 0, sizeof(*out));
     PirTypeLayout ly = pir_type_layout(mod, target, agg_ty);
-    if (ly.size == 0u || pir_abi_is_pad_only_agg(mod, agg_ty)) return false;
+    if (ly.size == 0u || pir_agg_is_pad_only(mod, agg_ty)) return false;
 
     HfaCfg cfg = { max_elems, min_vec_bits, allow_union, reject_packed };
     HfaWalkState w;
     memset(&w, 0, sizeof(w));
-    w.valid     = true;
-    w.base_ty   = pir_type_scalar(PIR_SCALAR_VOID);
-    w.req_align = 1u;
+    w.valid   = true;
+    w.base_ty = pir_type_scalar(PIR_SCALAR_VOID);
     hfa_walk_rec(mod, target, &cfg, agg_ty, 0u, false, 0u, &w);
     if (!w.valid || !w.has_base || w.count < 1u || w.count > max_elems) return false;
 
@@ -1841,16 +1842,7 @@ bool pir_abi_mcu16_param(const PirModule *mod, const PirTargetSpec *target,
 
 bool pir_abi_mcu16_retbuf(const PirModule *mod, const PirTargetSpec *target,
                           PirType agg_ty, PirAbiArgInfo *out) {
-    memset(out, 0, sizeof(*out));
-    PirTypeLayout ly = pir_type_layout(mod, target, agg_ty);
-    if (ly.size == 0u) {
-        out->kind      = PIR_ABI_DIRECT;
-        out->reg_count = 0u;
-        return true;
-    }
-    out->kind    = PIR_ABI_INDIRECT;
-    out->gp_used = 1u;
-    return true;
+    return pir_abi_retbuf_indirect(mod, target, agg_ty, false, 1u, out);
 }
 
 bool pir_target_cabi_f16_in_fp_reg(const PirTargetSpec *target) {

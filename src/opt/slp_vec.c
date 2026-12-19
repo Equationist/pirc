@@ -53,7 +53,6 @@ typedef struct {
     PirOpcode   op;
     uint32_t    flags;
     uint32_t    vf;
-    uint32_t    elem_bytes;
     uint32_t    op_count;
     PirOperand  lanes[SLP_MAX_VF];
     PirInstId   insts[SLP_MAX_VF];
@@ -79,14 +78,6 @@ typedef struct {
     bool                *pos_in_tree;
     bool                *pos_replaced;
 } SlpCtx;
-
-static inline bool slp_is_dbg_inst(const PirInst *ins) {
-    return ins->op == PIR_OP_DBG_VALUE || ins->op == PIR_OP_DBG_DECLARE;
-}
-
-static inline uint32_t clamp_vec_align(uint32_t align, uint32_t elem_bytes) {
-    return (align > 0u && align < elem_bytes) ? align : elem_bytes;
-}
 
 static bool slp_vec_for_scalar(const PirTargetSpec *target, PirType ty,
                                uint32_t *out_vf, uint32_t *out_eb, PirVecType *out_vt) {
@@ -325,7 +316,6 @@ static int32_t slp_build_node(SlpCtx *ctx, const PirOperand *ops, uint32_t vf,
         n->vec_ty     = vty;
         n->res_vec_ty = vty;
         n->vf         = vf;
-        n->elem_bytes = eb;
         for (uint32_t k = 0u; k < vf; ++k) n->lanes[k] = ops[k];
         n->children[0] = n->children[1] = n->children[2] = -1;
         return (int32_t)nid;
@@ -379,7 +369,7 @@ static int32_t slp_build_node(SlpCtx *ctx, const PirOperand *ops, uint32_t vf,
             }
             if (lane_pos[k] < min_p) min_p = lane_pos[k];
             if (lane_pos[k] > max_p) max_p = lane_pos[k];
-            uint32_t al = clamp_vec_align(li->align, eb);
+            uint32_t al = pir_clamp_vec_align(li->align, eb);
             if (al < min_al) min_al = al;
         }
         if (all_ld && slp_mem_range_no_write_alias(ctx, min_p, max_p, ptrs, lane_pos, vf, eb)) {
@@ -393,7 +383,6 @@ static int32_t slp_build_node(SlpCtx *ctx, const PirOperand *ops, uint32_t vf,
             n->res_vec_ty = vty;
             n->op         = PIR_OP_LOAD;
             n->vf         = vf;
-            n->elem_bytes = eb;
             n->load_align = min_al;
             n->children[0] = n->children[1] = n->children[2] = -1;
             for (uint32_t k = 0u; k < vf; ++k) {
@@ -448,7 +437,6 @@ static int32_t slp_build_node(SlpCtx *ctx, const PirOperand *ops, uint32_t vf,
             n->op         = i0->op;
             n->flags      = shared_flags;
             n->vf         = vf;
-            n->elem_bytes = eb;
             n->op_count   = i0->operand_count;
             n->children[0] = n->children[1] = n->children[2] = -1;
             for (uint32_t k = 0u; k < vf; ++k) {
@@ -517,7 +505,6 @@ static int32_t slp_build_node(SlpCtx *ctx, const PirOperand *ops, uint32_t vf,
     n->vec_ty     = vty;
     n->res_vec_ty = vty;
     n->vf         = vf;
-    n->elem_bytes = eb;
     for (uint32_t k = 0u; k < vf; ++k) n->lanes[k] = ops[k];
     n->children[0] = n->children[1] = n->children[2] = -1;
     return (int32_t)nid;
@@ -604,7 +591,7 @@ static bool slp_compute_schedule_and_cost(SlpCtx *ctx, const int32_t *root_ids, 
             uint32_t in_uses = 0u;
             for (uint32_t p = n->pos[k] + 1u; p < ctx->ninst; ++p) {
                 const PirInst *u = &ctx->fn->insts.data[blk->insts.data[p]];
-                if (slp_is_dbg_inst(u)) continue;
+                if (pir_inst_is_dbg(u)) continue;
                 uint32_t ucnt = 0u;
                 for (uint32_t oi = 0u; oi < u->operand_count; ++oi) {
                     if (u->operands[oi].kind == PIR_OPER_VAL && u->operands[oi].u.val == lv) {
@@ -873,7 +860,7 @@ static bool slp_try_store_seeds(SlpCtx *ctx) {
         svals[0] = s0->operands[0];
         sptrs[0] = s0->operands[1];
         uint32_t found_mask = 1u;
-        uint32_t min_al = clamp_vec_align(s0->align, eb);
+        uint32_t min_al = pir_clamp_vec_align(s0->align, eb);
 
         for (uint32_t p = 0u; p < ctx->ninst && found_mask != ((1u << vf) - 1u); ++p) {
             if (p == p0) continue;
@@ -898,7 +885,7 @@ static bool slp_try_store_seeds(SlpCtx *ctx) {
             svals[lane] = sp->operands[0];
             sptrs[lane] = sp->operands[1];
             found_mask |= (1u << lane);
-            uint32_t al = clamp_vec_align(sp->align, eb);
+            uint32_t al = pir_clamp_vec_align(sp->align, eb);
             if (al < min_al) min_al = al;
         }
         if (found_mask != ((1u << vf) - 1u)) continue;
@@ -1074,10 +1061,7 @@ static bool slp_optimize_block(PirModule *mod, PirFunction *fn, const PirTargetS
     for (uint32_t iter = 0u; iter < 16u; ++iter) {
         const PirBlock *blk = &fn->blocks.data[bid];
         uint32_t ninst = blk->insts.len;
-        uint32_t real_ninst = 0u;
-        for (uint32_t p = 0u; p < ninst; ++p) {
-            if (!slp_is_dbg_inst(&fn->insts.data[blk->insts.data[p]])) real_ninst++;
-        }
+        uint32_t real_ninst = pir_block_non_dbg_count(fn, blk);
         if (real_ninst < 4u || real_ninst > 1024u) break;
 
         SlpCtx ctx;

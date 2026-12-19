@@ -291,7 +291,6 @@ static void stm8_asm_emit_inst(Stm8AsmCtx *ctx, const MFunc *mf, const MInst *in
                 if (w == 1u) {
                     fprintf(out, "\tld a, (0x%02x, sp)\n\tld 0x%02x, a\n",
                             (unsigned)(uint8_t)disp, (unsigned)stm8_zp_lo(d));
-                    if (ins->is_signed) emit_sext_a_to_hi(ctx, stm8_zp_hi(d));
                     stm8_cache_kill_reg(&ctx->cache, d);
                 } else {
                     fprintf(out, "\tldw x, (0x%02x, sp)\n", (unsigned)(uint8_t)disp);
@@ -307,7 +306,6 @@ static void stm8_asm_emit_inst(Stm8AsmCtx *ctx, const MFunc *mf, const MInst *in
                     fputs("\tld a, ", out);
                     emit_sym_off(ctx, sym, soff);
                     fprintf(out, "\n\tld 0x%02x, a\n", (unsigned)stm8_zp_lo(d));
-                    if (ins->is_signed) emit_sext_a_to_hi(ctx, stm8_zp_hi(d));
                     stm8_cache_kill_reg(&ctx->cache, d);
                 } else {
                     fputs("\tldw x, ", out);
@@ -332,7 +330,6 @@ static void stm8_asm_emit_inst(Stm8AsmCtx *ctx, const MFunc *mf, const MInst *in
                 else if (eff <= 255u) fprintf(out, "\tld a, (0x%02x, x)\n", (unsigned)eff);
                 else                  fprintf(out, "\tld a, (0x%04x, x)\n", (unsigned)eff);
                 fprintf(out, "\tld 0x%02x, a\n", (unsigned)stm8_zp_lo(d));
-                if (ins->is_signed) emit_sext_a_to_hi(ctx, stm8_zp_hi(d));
                 stm8_cache_kill_reg(&ctx->cache, d);
             } else {
                 if (eff == 0u)        fputs("\tldw x, (x)\n", out);

@@ -34,7 +34,6 @@ void boot_arena_init(BootArena *a, size_t chunk_size);
 void boot_arena_destroy(BootArena *a);
 void *boot_arena_alloc(BootArena *a, size_t size, size_t align);
 char *boot_arena_strndup(BootArena *a, const char *s, size_t len);
-char *boot_arena_strdup(BootArena *a, const char *s);
 
 typedef struct InternEntry {
     const char *str;
@@ -169,7 +168,6 @@ typedef struct LexerSpec {
     const char *ident_re;
     const char *int_re;
     const char *float_re;
-    char string_quote;
     EscapeMode string_escape;
     bool string_pascal_hash;
     StringLitSpec string_lits[8];
@@ -314,7 +312,7 @@ typedef struct Node {
     double fval;            /* Value for NODE_FLOAT */
     uint32_t line;
     uint32_t col;
-    Type *resolved_ty;      /* Filled lazily during type-aware rewrite / emission */
+    bool is_unsigned_lit;   /* True if integer literal exceeded INT64_MAX (u64) */
     struct Node **kids;
     uint32_t nkids;
 } Node;
@@ -495,6 +493,7 @@ typedef struct OpArm {
 typedef struct OpTable {
     const char *rule_name;  /* e.g., "expr" */
     const char *atom_rule;  /* e.g., "expr_atom" */
+    int32_t atom_rule_id;   /* Cached rule index (-1 if not found) */
     OpArm *arms;
     uint32_t narms;
 } OpTable;
@@ -639,6 +638,7 @@ typedef struct Token {
     uint32_t line;
     uint32_t col;
     uint32_t type_idx;      /* Index into spec->types for TOK_TYPE_KW or spec->lexer.custom_tokens for TOK_CUSTOM */
+    bool is_unsigned_lit;   /* True if TOK_INT value exceeded INT64_MAX (u64) */
 } Token;
 
 typedef struct TokenStream {
@@ -680,6 +680,8 @@ typedef struct Scope {
     SymEntry *entries;
     uint32_t nentries;
     uint32_t cap;
+    uint32_t *ht;           /* Open-addressing hash table (slot -> entry idx + 1) */
+    uint32_t ht_cap;
 } Scope;
 
 typedef struct SemaCtx {
@@ -713,8 +715,6 @@ typedef struct SemaCtx {
     bool defer_layout;      /* Defer struct/union/array layout during decl collection */
     bool types_ready;       /* True once TypeAlias/Struct/Union shells & initial layouts exist */
     bool unresolved_array_bound; /* Set if an array bound failed to eval during type resolution */
-    const char *cur_func_name;
-    Type *cur_func_ret;
 } SemaCtx;
 
 /* ========================================================================= */
@@ -763,7 +763,6 @@ typedef struct TypeNameSet {
     uint32_t cap;
 } TypeNameSet;
 
-Node *boot_parse_source(PmlSpec *spec, const TokenStream *ts, const char *filename, FILE *err);
 Node *boot_parse_source_with_types(PmlSpec *spec, const TokenStream *ts, const char *filename,
                                    TypeNameSet *known_types, FILE *err);
 
@@ -787,6 +786,7 @@ bool boot_hoist_nested(PmlSpec *spec, Node **root, FILE *err);
 bool boot_verify_no_sugar(const Node *root, FILE *err);
 
 /* sema.c */
+const char *boot_legacy_pascal_intrinsic(const char *nm, int8_t *out_req_args);
 void sema_init(SemaCtx *sc, PmlSpec *spec, uint32_t ptr_bytes);
 const char *sema_canon(const SemaCtx *sc, const char *name);
 Scope *sema_push_scope(SemaCtx *sc);

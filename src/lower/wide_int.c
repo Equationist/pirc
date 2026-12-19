@@ -144,10 +144,7 @@ static bool is_wide(const WideIntSpec *spec, PirType t) {
 }
 
 static bool is_16bit_mcu(PirArch arch) {
-    return arch == PIR_ARCH_AVR   || arch == PIR_ARCH_MSP430 ||
-           arch == PIR_ARCH_PIC18 || arch == PIR_ARCH_PIC16  ||
-           arch == PIR_ARCH_I8051 || arch == PIR_ARCH_Z80    ||
-           arch == PIR_ARCH_STM8  || pir_arch_is_mos65(arch);
+    return arch == PIR_ARCH_AVR || pir_arch_is_mcu16(arch);
 }
 
 static bool i64_needs_align8(PirArch arch) {
@@ -1823,9 +1820,7 @@ static void emit_wide_switch(WideCtx *ctx, PirInst sw_copy, PirInstIdVec *orig_o
     PirOperand vlo, vhi;
     operand_to_pair(ctx->spec, &sw_copy.operands[0], ctx->map, &vlo, &vhi);
     if (sw_copy.switch_case_count == 0u) {
-        PirInst jm = pir_make_inst(PIR_OP_JMP, ctx->tvoid, ctx->ln, ctx->lc);
-        jm.targets[0] = sw_copy.targets[0];
-        pir_fn_append_inst(ctx->fn, ctx->out, jm);
+        pir_lower_emit_jmp_target(ctx->fn, ctx->out, sw_copy.targets[0], ctx->ln, ctx->lc);
         return;
     }
     PirBlockId orig_blk = ctx->blk;
@@ -1857,20 +1852,20 @@ static void emit_wide_switch(WideCtx *ctx, PirInst sw_copy, PirInstIdVec *orig_o
             matched = w_bin(ctx, PIR_OP_AND, t8, 0u, pir_op_val(ge_lo, t8), pir_op_val(le_hi, t8), PIR_INVALID_ID);
         }
 
-        PirInst br = pir_make_inst(PIR_OP_BR, ctx->tvoid, ctx->ln, ctx->lc);
-        br.operand_count = 1u; br.operands = pir_alloc_ops(ctx->mod, 1u);
-        br.operands[0] = pir_op_val(matched, t8);
-        br.targets[0]  = sc->target;
+        PirBranchTarget f_bt;
+        memset(&f_bt, 0, sizeof(f_bt));
         if (c + 1u < sw_copy.switch_case_count) {
             PirBlockId next_b = pir_fn_new_block(ctx->mod, ctx->fn, "sww", ctx->ln);
             cur_out = (cur_blk == orig_blk) ? orig_out : &ctx->fn->blocks.data[cur_blk].insts;
-            br.targets[1].target = next_b;
-            pir_fn_append_inst(ctx->fn, cur_out, br);
+            f_bt.target = next_b;
+            pir_lower_emit_br_targets(ctx->mod, ctx->fn, cur_out,
+                                      pir_op_val(matched, t8), sc->target, f_bt, ctx->ln, ctx->lc);
             cur_blk = next_b;
             cur_out = &ctx->fn->blocks.data[next_b].insts;
         } else {
-            br.targets[1] = sw_copy.targets[0];
-            pir_fn_append_inst(ctx->fn, cur_out, br);
+            pir_lower_emit_br_targets(ctx->mod, ctx->fn, cur_out,
+                                      pir_op_val(matched, t8), sc->target, sw_copy.targets[0],
+                                      ctx->ln, ctx->lc);
         }
     }
     ctx->blk = orig_blk;
@@ -2255,11 +2250,8 @@ static bool legalize_wide_func(PirModule *mod, const PirTargetSpec *target,
                 operand_to_pair(spec, &copy.operands[0], map, &vlo, &vhi);
                 PirValueId slot = w_alloca(&ctx, "bcw", spec->wide_bytes, spec->wide_bytes);
                 emit_pair_store(&ctx, pir_op_val(slot, tptr), vlo, vhi, spec->half_bytes, 0u);
-                PirInst ld = pir_make_inst(PIR_OP_LOAD, copy.ty, ctx.ln, ctx.lc);
-                ld.align = spec->wide_bytes; ld.operand_count = 1u; ld.operands = pir_alloc_ops(mod, 1u);
-                ld.operands[0] = pir_op_val(slot, tptr);
-                ld.results[0]  = copy.results[0];
-                pir_fn_append_inst(ctx.fn, &new_insts, ld);
+                (void)pir_lower_emit_load(mod, ctx.fn, b, &new_insts, copy.ty, slot,
+                                          spec->wide_bytes, 0u, ctx.ln, ctx.lc, copy.results[0]);
                 continue;
             }
 
@@ -2394,11 +2386,8 @@ static bool legalize_wide_func(PirModule *mod, const PirTargetSpec *target,
                     PirValueId slot = w_alloca(&ctx, "bcwi", spec->wide_bytes, spec->wide_bytes);
                     PirOperand st_op = copy.operands[0];
                     st_op.has_explicit_type = false;
-                    PirInst st = pir_make_inst(PIR_OP_STORE, copy.operands[0].type, ctx.ln, ctx.lc);
-                    st.align = spec->wide_bytes; st.operand_count = 2u; st.operands = pir_alloc_ops(mod, 2u);
-                    st.operands[0] = st_op;
-                    st.operands[1] = pir_op_val(slot, tptr);
-                    pir_fn_append_inst(ctx.fn, &new_insts, st);
+                    pir_lower_emit_store(mod, ctx.fn, &new_insts, copy.operands[0].type, st_op,
+                                         slot, spec->wide_bytes, 0u, ctx.ln, ctx.lc);
                     emit_pair_load(&ctx, pir_op_val(slot, tptr), spec->half_bytes, 0u, rlo, rhi);
                 }
             } else if (copy.op == PIR_OP_FPTOSI || copy.op == PIR_OP_FPTOUI) {

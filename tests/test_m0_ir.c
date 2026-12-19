@@ -7,7 +7,80 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "common/diag.h"
 #include "ir/ir.h"
+#include "ir/verify.h"
+#include "target/target.h"
+
+/* Regression test: 0-operand variadic call_indirect must fail verification cleanly
+ * without unsigned underflow or out-of-bounds reads in resolve_call_callee / check_call_args. */
+static void test_zero_operand_variadic_call_indirect(void) {
+    PirModule mod;
+    pir_module_init(&mod);
+    mod.target_triple = pir_arena_strdup(&mod.arena, "x86_64-unknown-linux-gnu");
+
+    PirSigDef sig;
+    memset(&sig, 0, sizeof(sig));
+    sig.name        = pir_arena_strdup(&mod.arena, "VarSig");
+    sig.cc          = PIR_CC_C;
+    sig.is_variadic = true;
+    sig.ret_type    = pir_type_scalar(PIR_SCALAR_VOID);
+    PIR_VEC_PUSH(&mod.sigs, sig);
+
+    PirFunction fn;
+    memset(&fn, 0, sizeof(fn));
+    fn.name       = pir_arena_strdup(&mod.arena, "bad_ind");
+    fn.linkage    = PIR_LINK_INTERNAL;
+    fn.cc         = PIR_CC_INTERNAL;
+    fn.ret_type   = pir_type_scalar(PIR_SCALAR_VOID);
+    fn.is_defined = true;
+    fn.dbg_id     = PIR_INVALID_ID;
+
+    PirBlock entry;
+    memset(&entry, 0, sizeof(entry));
+    entry.label = pir_arena_strdup(&mod.arena, "entry");
+    PIR_VEC_PUSH(&fn.blocks, entry);
+
+    /* Malformed call_indirect with sig_id=0 (variadic) and operand_count=0 (missing callee ptr). */
+    PirInst ci;
+    memset(&ci, 0, sizeof(ci));
+    ci.op            = PIR_OP_CALL_INDIRECT;
+    ci.ty            = pir_type_scalar(PIR_SCALAR_VOID);
+    ci.aux_type      = pir_type_scalar(PIR_SCALAR_VOID);
+    ci.results[0]    = PIR_INVALID_ID;
+    ci.results[1]    = PIR_INVALID_ID;
+    ci.sig_id        = 0u;
+    ci.operands      = NULL;
+    ci.operand_count = 0u;
+    ci.dbg_var       = PIR_INVALID_ID;
+    ci.src_line      = 1u;
+    PIR_VEC_PUSH(&fn.insts, ci);
+    PIR_VEC_PUSH(&fn.blocks.data[0].insts, 0u);
+
+    PirInst ri;
+    memset(&ri, 0, sizeof(ri));
+    ri.op         = PIR_OP_RET;
+    ri.ty         = pir_type_scalar(PIR_SCALAR_VOID);
+    ri.aux_type   = pir_type_scalar(PIR_SCALAR_VOID);
+    ri.results[0] = PIR_INVALID_ID;
+    ri.results[1] = PIR_INVALID_ID;
+    ri.sig_id     = PIR_INVALID_ID;
+    ri.dbg_var    = PIR_INVALID_ID;
+    ri.src_line   = 2u;
+    PIR_VEC_PUSH(&fn.insts, ri);
+    PIR_VEC_PUSH(&fn.blocks.data[0].insts, 1u);
+
+    PIR_VEC_PUSH(&mod.funcs, fn);
+
+    PirTargetSpec target;
+    assert(pir_target_from_triple("x86_64-unknown-linux-gnu", &target));
+    PirDiag diag;
+    pir_diag_init(&diag, "<test_zero_op_call_indirect>");
+    assert(!pir_verify_module(&mod, PIR_VERIFY_HIR, &target, &diag));
+    assert(pir_diag_has_errors(&diag));
+
+    pir_module_destroy(&mod);
+}
 
 /* M0 smoke test: construct an in-memory HIR module matching PIR v1.0.0
  * and exercise arena allocation, dense handles, and clean teardown (ASan/UBSan). */
@@ -103,6 +176,7 @@ int main(void) {
     assert(strcmp(mod.target_triple, "x86_64-unknown-linux-gnu") == 0);
 
     pir_module_destroy(&mod);
+    test_zero_operand_variadic_call_indirect();
     printf("PASS: test_m0_ir\n");
     return 0;
 }

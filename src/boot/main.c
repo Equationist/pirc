@@ -24,14 +24,18 @@ static uint32_t ptr_bytes_for_target(const char *triple) {
     /* Aligned with ARCH_TABLE / match_arch_token in src/target/target.c. */
     static const char *const PTR2_ARCHS[] = {
         "avr", "msp430", "pic18", "pic18f", "pic16", "pic16f",
-        "i8051", "mcs51", "8051"
+        "i8051", "mcs51", "8051",
+        "z80", "stm8", "mos6502", "mos65c02", "mos65816"
     };
     static const char *const PTR4_ARCHS[] = {
         "wasm32",
         "i386", "i486", "i586", "i686", "x86",
-        "riscv32", "powerpc", "ppc", "ppc32",
-        "arm", "armv7", "armv7a", "armv7em", "armv6m",
+        "riscv32", "riscv32ec", "rv32ec", "riscv32e", "rv32e",
+        "powerpc", "ppc", "ppc32",
+        "arm", "armv4t", "armv5te", "armv5t", "armv6", "armv6k", "armv6kz", "armv6j",
+        "armv7", "armv7a", "armv7em", "armv6m",
         "thumbv7", "thumbv7m", "thumbv7em", "thumbv6m",
+        "thumbv8m.main", "armv8m.main", "thumbv8m.base", "armv8m.base",
         "mips", "mipsel", "sparc", "sparcv8", "m68k", "xtensa"
     };
     for (size_t i = 0; i < sizeof(PTR2_ARCHS) / sizeof(PTR2_ARCHS[0]); i++) {
@@ -122,141 +126,94 @@ int main(int argc, char **argv) {
     TypeNameSet shared_types;
     memset(&shared_types, 0, sizeof(shared_types));
 
-    if (n_src_paths == 1) {
-        char *raw_src = boot_read_file(src_paths[0], stderr);
+    Node **all_decls = NULL;
+    uint32_t total_decls = 0;
+    uint32_t cap_decls = 0;
+
+    for (uint32_t fi = 0; fi < n_src_paths; fi++) {
+        char *raw_src = boot_read_file(src_paths[fi], stderr);
         if (!raw_src) {
+            free(all_decls);
+            free(shared_types.names);
             pml_spec_destroy(&spec);
             return 1;
         }
-        char *src = boot_preprocess_source(&spec, raw_src, src_paths[0], &pp_opts, stderr);
+        char *src = boot_preprocess_source(&spec, raw_src, src_paths[fi], &pp_opts, stderr);
         free(raw_src);
         if (!src) {
+            free(all_decls);
+            free(shared_types.names);
             pml_spec_destroy(&spec);
             return 1;
         }
-
         TokenStream ts;
         memset(&ts, 0, sizeof(ts));
-        if (!boot_lex_source(&spec, src, src_paths[0], &ts, stderr)) {
+        if (!boot_lex_source(&spec, src, src_paths[fi], &ts, stderr)) {
             free(src);
+            free(all_decls);
+            free(shared_types.names);
             pml_spec_destroy(&spec);
             return 1;
         }
         free(src);
 
         if (dump_tokens) {
+            if (n_src_paths > 1) printf("=== %s ===\n", src_paths[fi]);
             for (uint32_t i = 0; i < ts.ntoks; i++) {
                 const Token *t = &ts.toks[i];
                 printf("%u:%u kind=%d text='%s'\n", t->line, t->col, (int)t->kind, t->text ? t->text : "");
             }
-            pml_spec_destroy(&spec);
-            return 0;
+            continue;
         }
 
-        ast = boot_parse_source_with_types(&spec, &ts, src_paths[0], &shared_types, stderr);
-        free(shared_types.names);
-        if (!ast) {
-            pml_spec_destroy(&spec);
-            return 1;
-        }
-
-        if (dump_ast) {
-            node_dump(ast, stdout, 0);
-            pml_spec_destroy(&spec);
-            return 0;
-        }
-
-        /* Phase 1: Pure structural rewrites (fixed point) */
-        if (!boot_rewrite_structural(&spec, &ast, stderr)) {
-            pml_spec_destroy(&spec);
-            return 1;
-        }
-    } else {
-        /* Multi-file compilation: parse + structural rewrite each unit, then merge Modules */
-        Node **all_decls = NULL;
-        uint32_t total_decls = 0;
-        uint32_t cap_decls = 0;
-
-        for (uint32_t fi = 0; fi < n_src_paths; fi++) {
-            char *raw_src = boot_read_file(src_paths[fi], stderr);
-            if (!raw_src) {
-                free(all_decls);
-                free(shared_types.names);
-                pml_spec_destroy(&spec);
-                return 1;
-            }
-            char *src = boot_preprocess_source(&spec, raw_src, src_paths[fi], &pp_opts, stderr);
-            free(raw_src);
-            if (!src) {
-                free(all_decls);
-                free(shared_types.names);
-                pml_spec_destroy(&spec);
-                return 1;
-            }
-            TokenStream ts;
-            memset(&ts, 0, sizeof(ts));
-            if (!boot_lex_source(&spec, src, src_paths[fi], &ts, stderr)) {
-                free(src);
-                free(all_decls);
-                free(shared_types.names);
-                pml_spec_destroy(&spec);
-                return 1;
-            }
-            free(src);
-
-            if (dump_tokens) {
-                printf("=== %s ===\n", src_paths[fi]);
-                for (uint32_t i = 0; i < ts.ntoks; i++) {
-                    const Token *t = &ts.toks[i];
-                    printf("%u:%u kind=%d text='%s'\n", t->line, t->col, (int)t->kind, t->text ? t->text : "");
-                }
-                continue;
-            }
-
-            Node *unit = boot_parse_source_with_types(&spec, &ts, src_paths[fi], &shared_types, stderr);
-            if (!unit) {
-                free(all_decls);
-                free(shared_types.names);
-                pml_spec_destroy(&spec);
-                return 1;
-            }
-            if (dump_ast) {
-                printf("=== %s ===\n", src_paths[fi]);
-                node_dump(unit, stdout, 0);
-                continue;
-            }
-            if (!boot_rewrite_structural(&spec, &unit, stderr)) {
-                free(all_decls);
-                free(shared_types.names);
-                pml_spec_destroy(&spec);
-                return 1;
-            }
-            if (unit->kind == NODE_MODULE && unit->nkids > 0 && unit->kids[0] &&
-                unit->kids[0]->kind == NODE_LIST) {
-                Node *dl = unit->kids[0];
-                if (total_decls + dl->nkids > cap_decls) {
-                    cap_decls = (total_decls + dl->nkids) * 2 + 16;
-                    all_decls = (Node **)realloc(all_decls, sizeof(Node *) * cap_decls);
-                    if (!all_decls) abort();
-                }
-                for (uint32_t k = 0; k < dl->nkids; k++) {
-                    all_decls[total_decls++] = dl->kids[k];
-                }
-            } else if (unit->kind != NODE_NONE) {
-                if (total_decls + 1 > cap_decls) {
-                    cap_decls = (total_decls + 1) * 2 + 16;
-                    all_decls = (Node **)realloc(all_decls, sizeof(Node *) * cap_decls);
-                    if (!all_decls) abort();
-                }
-                all_decls[total_decls++] = unit;
-            }
-        }
-        free(shared_types.names);
-        if (dump_tokens || dump_ast) {
+        Node *unit = boot_parse_source_with_types(&spec, &ts, src_paths[fi], &shared_types, stderr);
+        if (!unit) {
             free(all_decls);
+            free(shared_types.names);
             pml_spec_destroy(&spec);
-            return 0;
+            return 1;
         }
+        if (dump_ast) {
+            if (n_src_paths > 1) printf("=== %s ===\n", src_paths[fi]);
+            node_dump(unit, stdout, 0);
+            continue;
+        }
+        /* Phase 1: Pure structural rewrites (fixed point) */
+        if (!boot_rewrite_structural(&spec, &unit, stderr)) {
+            free(all_decls);
+            free(shared_types.names);
+            pml_spec_destroy(&spec);
+            return 1;
+        }
+        if (n_src_paths == 1) {
+            ast = unit;
+        } else if (unit->kind == NODE_MODULE && unit->nkids > 0 && unit->kids[0] &&
+                   unit->kids[0]->kind == NODE_LIST) {
+            Node *dl = unit->kids[0];
+            if (total_decls + dl->nkids > cap_decls) {
+                cap_decls = (total_decls + dl->nkids) * 2 + 16;
+                all_decls = (Node **)realloc(all_decls, sizeof(Node *) * cap_decls);
+                if (!all_decls) abort();
+            }
+            for (uint32_t k = 0; k < dl->nkids; k++) {
+                all_decls[total_decls++] = dl->kids[k];
+            }
+        } else if (unit->kind != NODE_NONE) {
+            if (total_decls + 1 > cap_decls) {
+                cap_decls = (total_decls + 1) * 2 + 16;
+                all_decls = (Node **)realloc(all_decls, sizeof(Node *) * cap_decls);
+                if (!all_decls) abort();
+            }
+            all_decls[total_decls++] = unit;
+        }
+    }
+    free(shared_types.names);
+    if (dump_tokens || dump_ast) {
+        free(all_decls);
+        pml_spec_destroy(&spec);
+        return 0;
+    }
+    if (n_src_paths > 1) {
         Node *merged_list = node_new(&spec.arena, NODE_LIST, total_decls);
         if (total_decls > 0) memcpy(merged_list->kids, all_decls, sizeof(Node *) * total_decls);
         free(all_decls);

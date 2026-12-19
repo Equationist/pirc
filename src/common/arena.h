@@ -14,7 +14,6 @@ typedef struct PirArenaBlock PirArenaBlock;
 typedef struct {
     PirArenaBlock *head;
     size_t         default_block_size;
-    size_t         total_allocated;
 } PirArena;
 
 void   pir_arena_init(PirArena *arena, size_t block_size);
@@ -26,9 +25,6 @@ char  *pir_arena_strdup(PirArena *arena, const char *s);
 char  *pir_arena_strndup(PirArena *arena, const char *s, size_t len);
 
 #define PIR_ALIGNOF(T) offsetof(struct { char pir_a_c; T pir_a_t; }, pir_a_t)
-
-#define PIR_ARENA_NEW(arena, T) \
-    ((T *)pir_arena_alloc_aligned((arena), sizeof(T), PIR_ALIGNOF(T)))
 
 #define PIR_ARENA_NEW_ARRAY(arena, T, count) \
     ((T *)pir_arena_alloc_array((arena), (size_t)(count), sizeof(T), PIR_ALIGNOF(T)))

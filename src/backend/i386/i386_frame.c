@@ -154,45 +154,18 @@ static uint32_t i386_resolve_tramp(const MFunc *mf, uint32_t bid) {
     return bid;
 }
 
-static bool i386_blk_dominates(const MFunc *mf, uint32_t dom_b, uint32_t target_b) {
-    uint32_t nb = mf->blocks.len;
+static bool i386_idom_dominates(const uint32_t *idom, uint32_t dom_b, uint32_t target_b) {
     if (dom_b == target_b || dom_b == 0u) return true;
     if (target_b == 0u) return false;
-    uint8_t  *vis = (uint8_t *)calloc(nb, sizeof(uint8_t));
-    uint32_t *stk = (uint32_t *)malloc(nb * sizeof(uint32_t));
-    if (!vis || !stk) abort();
-    uint32_t sp = 0u;
-    vis[0] = 1u;
-    vis[dom_b] = 1u;
-    stk[sp++] = 0u;
-    bool avoids = false;
-    while (sp > 0u && !avoids) {
-        uint32_t b = stk[--sp];
-        const MBlock *blk = &mf->blocks.data[b];
-        bool ends_uncond = false;
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            const MInst *ins = &blk->insts.data[j];
-            if (ins->op == MI_NOP) continue;
-            if (ins->op == MI_X64_JMP || ins->op == MI_X64_RET || ins->op == MI_X64_UD2 ||
-                ins->op == MI_X64_SWITCH_TBL) ends_uncond = true;
-            for (uint8_t k = 0u; k < ins->op_count; ++k) {
-                if (ins->ops[k].kind == MOP_BLOCK) {
-                    uint32_t t = i386_resolve_tramp(mf, ins->ops[k].u.block_id);
-                    if (t == target_b) { avoids = true; break; }
-                    if (t < nb && !vis[t]) { vis[t] = 1u; stk[sp++] = t; }
-                }
-            }
-            if (avoids) break;
-        }
-        if (!avoids && !ends_uncond && b + 1u < nb) {
-            uint32_t t = i386_resolve_tramp(mf, b + 1u);
-            if (t == target_b) avoids = true;
-            else if (t < nb && !vis[t]) { vis[t] = 1u; stk[sp++] = t; }
-        }
+    if (idom[target_b] == UINT32_MAX) return true; /* unreachable target */
+    uint32_t cur = target_b;
+    while (cur != 0u && cur != UINT32_MAX) {
+        if (cur == dom_b) return true;
+        uint32_t next = idom[cur];
+        if (next == cur) break;
+        cur = next;
     }
-    free(vis);
-    free(stk);
-    return !avoids;
+    return cur == dom_b;
 }
 
 static void i386_compute_blk_weights(const MFunc *mf, uint32_t *weights) {
@@ -200,8 +173,12 @@ static void i386_compute_blk_weights(const MFunc *mf, uint32_t *weights) {
     for (uint32_t b = 0u; b < nb; ++b) weights[b] = 1u;
     if (nb == 0u) return;
 
+    uint32_t *tramp    = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
     uint32_t *pred_off = (uint32_t *)calloc((size_t)nb + 1u, sizeof(uint32_t));
-    if (!pred_off) abort();
+    uint32_t *succ_off = (uint32_t *)calloc((size_t)nb + 1u, sizeof(uint32_t));
+    if (!tramp || !pred_off || !succ_off) abort();
+    for (uint32_t b = 0u; b < nb; ++b) tramp[b] = i386_resolve_tramp(mf, b);
+
     for (uint32_t b = 0u; b < nb; ++b) {
         const MBlock *blk = &mf->blocks.data[b];
         bool ends_uncond = false;
@@ -211,25 +188,38 @@ static void i386_compute_blk_weights(const MFunc *mf, uint32_t *weights) {
             if (ins->op == MI_X64_JMP || ins->op == MI_X64_RET || ins->op == MI_X64_UD2 ||
                 ins->op == MI_X64_SWITCH_TBL) ends_uncond = true;
             for (uint8_t k = 0u; k < ins->op_count; ++k) {
-                if (ins->ops[k].kind == MOP_BLOCK) {
-                    uint32_t t = i386_resolve_tramp(mf, ins->ops[k].u.block_id);
-                    if (t < nb) pred_off[t + 1u]++;
+                if (ins->ops[k].kind == MOP_BLOCK && ins->ops[k].u.block_id < nb) {
+                    uint32_t t = tramp[ins->ops[k].u.block_id];
+                    if (t < nb) {
+                        pred_off[t + 1u]++;
+                        succ_off[b + 1u]++;
+                    }
                 }
             }
         }
         if (!ends_uncond && b + 1u < nb) {
-            uint32_t t = i386_resolve_tramp(mf, b + 1u);
-            if (t < nb) pred_off[t + 1u]++;
+            uint32_t t = tramp[b + 1u];
+            if (t < nb) {
+                pred_off[t + 1u]++;
+                succ_off[b + 1u]++;
+            }
         }
     }
-    for (uint32_t b = 0u; b < nb; ++b) pred_off[b + 1u] += pred_off[b];
+    for (uint32_t b = 0u; b < nb; ++b) {
+        pred_off[b + 1u] += pred_off[b];
+        succ_off[b + 1u] += succ_off[b];
+    }
     uint32_t te = pred_off[nb];
-    uint32_t *preds = te ? (uint32_t *)malloc(te * sizeof(uint32_t)) : NULL;
-    uint32_t *cur   = (uint32_t *)calloc(nb, sizeof(uint32_t));
-    uint8_t  *in_lp = (uint8_t *)malloc(nb);
-    uint32_t *stk   = (uint32_t *)malloc(nb * sizeof(uint32_t));
-    if ((te && !preds) || !cur || !in_lp || !stk) abort();
-    memcpy(cur, pred_off, nb * sizeof(uint32_t));
+    uint32_t *preds = te ? (uint32_t *)malloc((size_t)te * sizeof(uint32_t)) : NULL;
+    uint32_t *succs = te ? (uint32_t *)malloc((size_t)te * sizeof(uint32_t)) : NULL;
+    uint32_t *pcur  = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint32_t *scur  = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint8_t  *in_lp = (uint8_t *)malloc((size_t)nb);
+    uint32_t *stk   = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    if ((te && (!preds || !succs)) || !pcur || !scur || !in_lp || !stk) abort();
+    memcpy(pcur, pred_off, (size_t)nb * sizeof(uint32_t));
+    memcpy(scur, succ_off, (size_t)nb * sizeof(uint32_t));
+
     for (uint32_t b = 0u; b < nb; ++b) {
         const MBlock *blk = &mf->blocks.data[b];
         bool ends_uncond = false;
@@ -239,15 +229,95 @@ static void i386_compute_blk_weights(const MFunc *mf, uint32_t *weights) {
             if (ins->op == MI_X64_JMP || ins->op == MI_X64_RET || ins->op == MI_X64_UD2 ||
                 ins->op == MI_X64_SWITCH_TBL) ends_uncond = true;
             for (uint8_t k = 0u; k < ins->op_count; ++k) {
-                if (ins->ops[k].kind == MOP_BLOCK) {
-                    uint32_t t = i386_resolve_tramp(mf, ins->ops[k].u.block_id);
-                    if (t < nb) preds[cur[t]++] = b;
+                if (ins->ops[k].kind == MOP_BLOCK && ins->ops[k].u.block_id < nb) {
+                    uint32_t t = tramp[ins->ops[k].u.block_id];
+                    if (t < nb) {
+                        preds[pcur[t]++] = b;
+                        succs[scur[b]++] = t;
+                    }
                 }
             }
         }
         if (!ends_uncond && b + 1u < nb) {
-            uint32_t t = i386_resolve_tramp(mf, b + 1u);
-            if (t < nb) preds[cur[t]++] = b;
+            uint32_t t = tramp[b + 1u];
+            if (t < nb) {
+                preds[pcur[t]++] = b;
+                succs[scur[b]++] = t;
+            }
+        }
+    }
+
+    /* Compute reverse post-order from block 0 via iterative DFS. */
+    uint32_t *rpo_order = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint32_t *rpo_num   = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint32_t *idom      = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint32_t *dfs_edge  = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    if (!rpo_order || !rpo_num || !idom || !dfs_edge) abort();
+    for (uint32_t b = 0u; b < nb; ++b) {
+        rpo_num[b] = UINT32_MAX;
+        idom[b]    = UINT32_MAX;
+    }
+    memset(in_lp, 0, (size_t)nb);
+    uint32_t nreach = 0u;
+    {
+        uint32_t sp = 0u;
+        in_lp[0]    = 1u;
+        stk[sp]     = 0u;
+        dfs_edge[sp] = succ_off[0];
+        sp++;
+        while (sp > 0u) {
+            uint32_t b = stk[sp - 1u];
+            uint32_t e = dfs_edge[sp - 1u];
+            if (e < succ_off[b + 1u]) {
+                dfs_edge[sp - 1u] = e + 1u;
+                uint32_t t = succs[e];
+                if (!in_lp[t]) {
+                    in_lp[t]     = 1u;
+                    stk[sp]      = t;
+                    dfs_edge[sp] = succ_off[t];
+                    sp++;
+                }
+            } else {
+                sp--;
+                rpo_order[nreach++] = b; /* post-order; reversed below */
+            }
+        }
+        for (uint32_t l = 0u, r = nreach; l + 1u < r; ++l, --r) {
+            uint32_t tmp = rpo_order[l];
+            rpo_order[l] = rpo_order[r - 1u];
+            rpo_order[r - 1u] = tmp;
+        }
+        for (uint32_t ri = 0u; ri < nreach; ++ri) {
+            rpo_num[rpo_order[ri]] = ri;
+        }
+    }
+
+    /* Cooper-Harvey-Kennedy iterative dominator tree (computed once in ~O(V + E)). */
+    idom[0] = 0u;
+    bool dom_changed = true;
+    while (dom_changed) {
+        dom_changed = false;
+        for (uint32_t ri = 1u; ri < nreach; ++ri) {
+            uint32_t b = rpo_order[ri];
+            uint32_t new_idom = UINT32_MAX;
+            for (uint32_t e = pred_off[b]; e < pred_off[b + 1u]; ++e) {
+                uint32_t p = preds[e];
+                if (p == b || idom[p] == UINT32_MAX) continue;
+                if (new_idom == UINT32_MAX) {
+                    new_idom = p;
+                } else {
+                    uint32_t f1 = p, f2 = new_idom;
+                    while (f1 != f2) {
+                        while (rpo_num[f1] > rpo_num[f2]) f1 = idom[f1];
+                        while (rpo_num[f2] > rpo_num[f1]) f2 = idom[f2];
+                    }
+                    new_idom = f1;
+                }
+            }
+            if (new_idom != UINT32_MAX && idom[b] != new_idom) {
+                idom[b] = new_idom;
+                dom_changed = true;
+            }
         }
     }
 
@@ -256,9 +326,9 @@ static void i386_compute_blk_weights(const MFunc *mf, uint32_t *weights) {
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const MInst *ins = &blk->insts.data[j];
             for (uint8_t k = 0u; k < ins->op_count; ++k) {
-                if (ins->ops[k].kind == MOP_BLOCK) {
-                    uint32_t hdr = i386_resolve_tramp(mf, ins->ops[k].u.block_id);
-                    if (hdr < nb && i386_blk_dominates(mf, hdr, b)) {
+                if (ins->ops[k].kind == MOP_BLOCK && ins->ops[k].u.block_id < nb) {
+                    uint32_t hdr = tramp[ins->ops[k].u.block_id];
+                    if (hdr < nb && i386_idom_dominates(idom, hdr, b)) {
                         memset(in_lp, 0, nb);
                         in_lp[hdr] = 1u;
                         uint32_t sp = 0u;
@@ -279,7 +349,9 @@ static void i386_compute_blk_weights(const MFunc *mf, uint32_t *weights) {
         }
     }
 
-    free(pred_off); free(preds); free(cur); free(in_lp); free(stk);
+    free(tramp); free(pred_off); free(succ_off); free(preds); free(succs);
+    free(pcur); free(scur); free(in_lp); free(stk);
+    free(rpo_order); free(rpo_num); free(idom); free(dfs_edge);
 }
 
 static bool i386_is_2addr_alu(MOpcode op) {

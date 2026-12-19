@@ -306,6 +306,31 @@ PirLdGlobal *pir_ld_define_linker_sym(PirLdCtx *ctx, const char *name, uint64_t 
     return g;
 }
 
+void pir_ld_finalize_global_addrs(PirLdCtx *ctx, bool update_insec_vaddr) {
+    if (update_insec_vaddr) {
+        for (uint32_t oi = 0u; oi < ctx->obj_len; ++oi) {
+            PirLdObj *o = &ctx->objs[oi];
+            for (uint32_t si = 0u; si < o->sec_len; ++si) {
+                PirLdInSec *s = &o->secs[si];
+                if (s->out_sec >= 0) {
+                    s->vaddr = ctx->out_secs[s->out_sec].vaddr + s->out_off;
+                }
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < ctx->global_len; ++i) {
+        PirLdGlobal *g = &ctx->globals[i];
+        if (g->state == LD_G_DEFINED && g->obj_idx < ctx->obj_len) {
+            const PirLdObj *o = &ctx->objs[g->obj_idx];
+            if (g->sec_idx < o->sec_len && o->secs[g->sec_idx].out_sec >= 0) {
+                g->value = o->secs[g->sec_idx].vaddr + o->syms[g->sym_idx].value;
+            }
+        } else if (g->state == LD_G_COMMON && g->out_sec >= 0) {
+            g->value = ctx->out_secs[g->out_sec].vaddr + g->out_off;
+        }
+    }
+}
+
 /* =========================================================================
  * Dylib / DLL Export Registry
  * ========================================================================= */
@@ -732,9 +757,14 @@ bool pir_ld_load_object_buf(PirLdCtx *ctx, const char *path,
  * ========================================================================= */
 
 static void ar_add_member(PirLdArchive *ar, uint64_t offset, uint64_t size, const char *name) {
+    if (ar->member_len == ar->member_cap) {
+        uint32_t nc = ar->member_cap ? ar->member_cap * 2u : 16u;
+        PirLdArMember *nm = (PirLdArMember *)realloc(ar->members, (size_t)nc * sizeof(PirLdArMember));
+        if (!nm) abort();
+        ar->members    = nm;
+        ar->member_cap = nc;
+    }
     uint32_t idx = ar->member_len++;
-    ar->members = (PirLdArMember *)realloc(ar->members, (size_t)ar->member_len * sizeof(PirLdArMember));
-    if (!ar->members) abort();
     ar->members[idx].offset    = offset;
     ar->members[idx].size      = size;
     ar->members[idx].name      = pir_ld_strdup(name);
@@ -742,16 +772,25 @@ static void ar_add_member(PirLdArchive *ar, uint64_t offset, uint64_t size, cons
 }
 
 static void ar_add_sym(PirLdArchive *ar, const char *name, uint32_t member_idx) {
+    if (ar->sym_len == ar->sym_cap) {
+        uint32_t nc = ar->sym_cap ? ar->sym_cap * 2u : 64u;
+        PirLdArSym *ns = (PirLdArSym *)realloc(ar->syms, (size_t)nc * sizeof(PirLdArSym));
+        if (!ns) abort();
+        ar->syms    = ns;
+        ar->sym_cap = nc;
+    }
     uint32_t idx = ar->sym_len++;
-    ar->syms = (PirLdArSym *)realloc(ar->syms, (size_t)ar->sym_len * sizeof(PirLdArSym));
-    if (!ar->syms) abort();
     ar->syms[idx].name       = pir_ld_strdup(name);
     ar->syms[idx].member_idx = member_idx;
 }
 
 static uint32_t ar_find_member_by_hdr_off(const uint64_t *hdr_offs, uint32_t member_len, uint64_t hdr_off) {
-    for (uint32_t i = 0u; i < member_len; ++i) {
-        if (hdr_offs[i] == hdr_off) return i;
+    uint32_t lo = 0u, hi = member_len;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2u;
+        if (hdr_offs[mid] == hdr_off) return mid;
+        if (hdr_offs[mid] < hdr_off) lo = mid + 1u;
+        else                         hi = mid;
     }
     return UINT32_MAX;
 }

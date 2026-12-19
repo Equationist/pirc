@@ -4,24 +4,16 @@
  */
 
 /*
- * MOS 6502 / WDC 65C02 / WDC 65816 Shared Frame Lowering & Post-RA Peepholes.
+ * Shared 16-bit Frame Layout, Prologue/Epilogue Lowering, & Post-RA Peepholes for
+ * Microchip PIC18/PIC16, Zilog Z80, and MOS 6502/65C02/65816.
  *
- * JSR/RTS uses the hardware stack ($0100-$01FF on 6502/65C02, 16-bit S on 65816),
- * completely separate from the 16-bit software data stack SP (ZP $1E:$1F)!
- *
- * Frame layout without FP (!use_fp — common fast path, single ADJ_SP in prolog/epilog!):
- *   [SP + sub_sp_sz + saved_cs_sz ..]      : incoming stack arguments
- *   [SP + sub_sp_sz .. + saved_cs_sz - 2]  : saved callee-saved regs (r4..r9)
- *   [SP + static_out .. SP + sub_sp_sz - 2]: local allocas & spill slots
- *       (small slots <= 64B placed closest to SP for direct (SP),Y indexed access!)
- *   [SP + 0 .. SP + static_out - 2]        : outgoing stack arguments
- *
- * Frame layout with FP (use_fp: has_alloca_dyn || is_variadic || has_va):
- *   [FP + 2 ..]                            : incoming stack arguments
- *   [FP + 0]                               : saved FP (2 bytes)
- *   [FP - 2 .. FP - saved_cs_sz]           : saved callee-saved regs (r4..r9)
- *   [FP - saved_cs_sz - local_sz .. -2]    : local allocas & spill slots
- *   [SP + 0 .. SP + static_out - 2]        : outgoing stack arguments
+ * All three targets share the MI_AVR_* 16-bit/8-bit MIR representation and 6-pattern
+ * post-RA local peephole optimizer, parameterized by Emb16FrameCfg for:
+ *   - Physical register IDs (R0..R3, callee-saved range, T0..T2, FP, SP, extra caller-saved)
+ *   - Stack return-address placement (unified HW stack on Z80 vs separate return stack on PIC/65xx)
+ *   - Slot alignment / 8-byte SP alignment (PIC) vs 2-byte alignment (Z80/65xx)
+ *   - Combined single ADJ_SP + ST/LD callee-saved sequence when !use_fp (MOS 65xx)
+ *   - Target-specific peephole displacement bounds and base/operand constraints
  */
 
 #include "backend/backend.h"
@@ -29,6 +21,29 @@
 
 #include <stdlib.h>
 #include <string.h>
+
+typedef struct {
+    MPReg    r_fp;
+    MPReg    r_sp;
+    MPReg    r_t0;
+    MPReg    r_t1;
+    MPReg    r_t2;
+    MPReg    cs_first;
+    MPReg    cs_last;
+    uint16_t call_read_mask;
+    uint16_t call_write_mask;
+    uint16_t ret_read_mask;
+    uint16_t scratch_mask;
+    uint64_t retaddr_on_data_stack;
+    uint64_t small_slot_thresh;
+    int64_t  pat6_disp_min;
+    int64_t  pat6_disp_max;
+    bool     push_pop_write_sp;
+    bool     pat1_forbid_sp_fp;
+    bool     pat6_only_sp_fp;
+    bool     align8_slots_and_frame;
+    bool     nofp_combined_sp_adj;
+} Emb16FrameCfg;
 
 static void emit_add_imm(MInstVec *out, MPReg dst, MPReg base, int64_t off, uint32_t loc) {
     if (off == 0) {
@@ -41,7 +56,7 @@ static void emit_add_imm(MInstVec *out, MPReg dst, MPReg base, int64_t off, uint
         mop_preg_def(dst), mop_preg_use(base), mop_imm((int64_t)(int16_t)off)));
 }
 
-static uint16_t mos65_inst_reads(const MInst *ins) {
+static uint16_t emb16_inst_reads(const Emb16FrameCfg *cfg, const MInst *ins) {
     if (ins->op == MI_NOP) return 0u;
     uint16_t mask = 0u;
     for (uint8_t k = 0u; k < ins->op_count; ++k) {
@@ -52,20 +67,16 @@ static uint16_t mos65_inst_reads(const MInst *ins) {
     switch ((unsigned)ins->op) {
         case MI_AVR_CALL:
         case MI_AVR_ICALL:
-            mask |= (uint16_t)((1u << MOS65_R0) | (1u << MOS65_R1) | (1u << MOS65_R2) |
-                               (1u << MOS65_R3) | (1u << MOS65_SP));
+            mask |= cfg->call_read_mask;
             break;
         case MI_AVR_RET:
-            mask |= (uint16_t)((1u << MOS65_R0) | (1u << MOS65_R1) | (1u << MOS65_R2) |
-                               (1u << MOS65_R3) | (1u << MOS65_R4) | (1u << MOS65_R5) |
-                               (1u << MOS65_R6) | (1u << MOS65_R7) | (1u << MOS65_R8) |
-                               (1u << MOS65_R9) | (1u << MOS65_FP) | (1u << MOS65_SP));
+            mask |= cfg->ret_read_mask;
             break;
         case MI_AVR_PUSH:
         case MI_AVR_POP:
         case MI_AVR_ADJ_SP:
         case MI_AVR_IN_SP:
-            mask |= (uint16_t)(1u << MOS65_SP);
+            mask |= (uint16_t)(1u << cfg->r_sp);
             break;
         case MI_AVR_TRAP:
             mask = 0xFFFFu;
@@ -76,7 +87,7 @@ static uint16_t mos65_inst_reads(const MInst *ins) {
     return mask;
 }
 
-static uint16_t mos65_inst_writes(const MInst *ins) {
+static uint16_t emb16_inst_writes(const Emb16FrameCfg *cfg, const MInst *ins) {
     if (ins->op == MI_NOP) return 0u;
     uint16_t mask = 0u;
     for (uint8_t k = 0u; k < ins->op_count; ++k) {
@@ -87,13 +98,17 @@ static uint16_t mos65_inst_writes(const MInst *ins) {
     switch ((unsigned)ins->op) {
         case MI_AVR_CALL:
         case MI_AVR_ICALL:
-            mask |= (uint16_t)((1u << MOS65_R0) | (1u << MOS65_R1) | (1u << MOS65_R2) |
-                               (1u << MOS65_R3) | (1u << MOS65_R10) |
-                               (1u << MOS65_T0) | (1u << MOS65_T1) | (1u << MOS65_T2));
+            mask |= cfg->call_write_mask;
+            break;
+        case MI_AVR_PUSH:
+        case MI_AVR_POP:
+            if (cfg->push_pop_write_sp) {
+                mask |= (uint16_t)(1u << cfg->r_sp);
+            }
             break;
         case MI_AVR_OUT_SP:
         case MI_AVR_ADJ_SP:
-            mask |= (uint16_t)(1u << MOS65_SP);
+            mask |= (uint16_t)(1u << cfg->r_sp);
             break;
         default:
             break;
@@ -101,7 +116,7 @@ static uint16_t mos65_inst_writes(const MInst *ins) {
     return mask;
 }
 
-static bool mos65_is_pure_reg_def(MOpcode op) {
+static bool emb16_is_pure_reg_def(MOpcode op) {
     switch ((unsigned)op) {
         case MI_AVR_LI: case MI_AVR_MOV: case MI_AVR_SYM_ADDR:
         case MI_AVR_ADD: case MI_AVR_SUB: case MI_AVR_ADDI:
@@ -115,7 +130,7 @@ static bool mos65_is_pure_reg_def(MOpcode op) {
     }
 }
 
-static void mos65_peephole_block(MBlock *blk) {
+static void emb16_peephole_block(const Emb16FrameCfg *cfg, MBlock *blk) {
     uint32_t n = blk->insts.len;
     if (n == 0u) return;
     uint16_t *live_after = (uint16_t *)malloc((size_t)n * sizeof(uint16_t));
@@ -123,13 +138,14 @@ static void mos65_peephole_block(MBlock *blk) {
 
     for (uint32_t iter = 0u; iter < 3u; ++iter) {
         bool changed = false;
-        uint16_t live = (uint16_t)(0xFFFFu & ~((1u << MOS65_T0) | (1u << MOS65_T1) | (1u << MOS65_T2)));
+        /* Scratches T0, T1, T2 are never live across block boundaries. */
+        uint16_t live = (uint16_t)(0xFFFFu & ~(unsigned)cfg->scratch_mask);
         for (uint32_t j = n; j-- > 0u; ) {
             const MInst *ins = &blk->insts.data[j];
             live_after[j] = live;
             if (ins->op == MI_NOP) continue;
-            uint16_t w = mos65_inst_writes(ins);
-            uint16_t r = mos65_inst_reads(ins);
+            uint16_t w = emb16_inst_writes(cfg, ins);
+            uint16_t r = emb16_inst_reads(cfg, ins);
             live = (uint16_t)((live & (uint16_t)~w) | r);
         }
 
@@ -137,10 +153,10 @@ static void mos65_peephole_block(MBlock *blk) {
             MInst *ins = &blk->insts.data[j];
             if (ins->op == MI_NOP) continue;
 
-            if (mos65_is_pure_reg_def(ins->op) && ins->op_count >= 1u &&
+            if (emb16_is_pure_reg_def(ins->op) && ins->op_count >= 1u &&
                 ins->ops[0].kind == MOP_PREG && ins->ops[0].is_def) {
                 MPReg d = ins->ops[0].u.preg;
-                if (d != MOS65_SP && d != MOS65_FP &&
+                if (d != cfg->r_sp && d != cfg->r_fp &&
                     (live_after[j] & (uint16_t)(1u << ((uint32_t)d & 15u))) == 0u) {
                     ins->op = MI_NOP;
                     changed = true;
@@ -157,7 +173,8 @@ static void mos65_peephole_block(MBlock *blk) {
             if (ins->op == MI_AVR_MOV && nxt->op == MI_AVR_ST) {
                 MPReg rT = ins->ops[0].u.preg, rS = ins->ops[1].u.preg;
                 MPReg st_s = nxt->ops[0].u.preg, st_b = nxt->ops[1].u.preg;
-                if (st_s == rT && st_b != rT &&
+                bool ok_rs = !cfg->pat1_forbid_sp_fp || (rS != cfg->r_sp && rS != cfg->r_fp);
+                if (st_s == rT && st_b != rT && ok_rs &&
                     (live_after[k] & (uint16_t)(1u << ((uint32_t)rT & 15u))) == 0u) {
                     nxt->ops[0].u.preg = rS;
                     ins->op = MI_NOP;
@@ -170,7 +187,7 @@ static void mos65_peephole_block(MBlock *blk) {
             if (ins->op == MI_AVR_LD && nxt->op == MI_AVR_MOV) {
                 MPReg rT = ins->ops[0].u.preg;
                 MPReg rD = nxt->ops[0].u.preg, mv_s = nxt->ops[1].u.preg;
-                if (mv_s == rT && rD != MOS65_SP && rD != MOS65_FP &&
+                if (mv_s == rT && rD != cfg->r_sp && rD != cfg->r_fp &&
                     (live_after[k] & (uint16_t)(1u << ((uint32_t)rT & 15u))) == 0u) {
                     ins->ops[0].u.preg = rD;
                     nxt->op = MI_NOP;
@@ -211,7 +228,7 @@ static void mos65_peephole_block(MBlock *blk) {
                 continue;
             }
 
-            /* Pattern 5: Redundant ZEXT8 after op already producing 0..255. */
+            /* Pattern 5: Redundant ZEXT8 rD, rD after an op already producing 0..255. */
             if (nxt->op == MI_AVR_ZEXT8 &&
                 ins->op_count >= 1u && ins->ops[0].kind == MOP_PREG && ins->ops[0].is_def &&
                 ins->ops[0].u.preg == nxt->ops[0].u.preg &&
@@ -233,18 +250,21 @@ static void mos65_peephole_block(MBlock *blk) {
                 }
             }
 
-            /* Pattern 6: ADDI(w=2) rT, rB, k (or MOV rT, rB); LD/ST ..., rT, disp with rT dead
-             * -> direct LD/ST ..., rB, k+disp (hits (rB),Y directly on 6502/65C02/65816!). */
+            /* Pattern 6: ADDI(w=2) rT, base, k (or MOV rT, base); LD/ST ..., rT, disp with rT dead
+             * -> direct LD/ST ..., base, k+disp. */
             if (((ins->op == MI_AVR_ADDI && ins->width == 2u) || ins->op == MI_AVR_MOV) &&
+                (!cfg->pat6_only_sp_fp ||
+                 ins->ops[1].u.preg == cfg->r_sp || ins->ops[1].u.preg == cfg->r_fp) &&
                 (nxt->op == MI_AVR_LD || nxt->op == MI_AVR_ST)) {
-                MPReg rT    = ins->ops[0].u.preg;
-                MPReg base  = ins->ops[1].u.preg;
-                int64_t k0  = (ins->op == MI_AVR_ADDI) ? ins->ops[2].u.imm : 0;
+                MPReg rT   = ins->ops[0].u.preg;
+                MPReg base = ins->ops[1].u.preg;
+                int64_t k0 = (ins->op == MI_AVR_ADDI) ? ins->ops[2].u.imm : 0;
                 MPReg mem_b = nxt->ops[1].u.preg;
                 bool rT_dead = (live_after[k] & (uint16_t)(1u << ((uint32_t)rT & 15u))) == 0u;
                 bool st_uses_rT_val = (nxt->op == MI_AVR_ST && nxt->ops[0].u.preg == rT);
                 int64_t ndisp = k0 + nxt->ops[2].u.imm;
-                if (mem_b == rT && rT_dead && !st_uses_rT_val && ndisp >= 0 && ndisp <= 254) {
+                if (mem_b == rT && rT_dead && !st_uses_rT_val &&
+                    ndisp >= cfg->pat6_disp_min && ndisp <= cfg->pat6_disp_max) {
                     nxt->ops[1].u.preg = base;
                     nxt->ops[2].u.imm  = ndisp;
                     ins->op = MI_NOP;
@@ -259,7 +279,7 @@ static void mos65_peephole_block(MBlock *blk) {
     free(live_after);
 }
 
-bool pir_mos65_frame_lower(MFunc *mf, PirDiag *diag) {
+static bool emb16_frame_lower(const Emb16FrameCfg *cfg, MFunc *mf, PirDiag *diag) {
     (void)diag;
     if (mf->blocks.len == 0u) return true;
 
@@ -273,7 +293,7 @@ bool pir_mos65_frame_lower(MFunc *mf, PirDiag *diag) {
             for (uint8_t k = 0u; k < ins->op_count; ++k) {
                 if (ins->ops[k].kind == MOP_PREG) {
                     MPReg r = ins->ops[k].u.preg;
-                    if (r >= MOS65_R4 && r <= MOS65_R9) {
+                    if (r >= cfg->cs_first && r <= cfg->cs_last) {
                         mf->used_callee_gp_mask |= (1u << r);
                     }
                 }
@@ -281,16 +301,16 @@ bool pir_mos65_frame_lower(MFunc *mf, PirDiag *diag) {
         }
     }
 
-    MPReg cs_gp[6];
+    MPReg cs_gp[8];
     uint32_t n_cs_gp = 0u;
-    for (uint32_t r = MOS65_R4; r <= MOS65_R9; ++r) {
+    for (uint32_t r = (uint32_t)cfg->cs_first; r <= (uint32_t)cfg->cs_last; ++r) {
         if ((mf->used_callee_gp_mask & (1u << r)) != 0u) {
-            cs_gp[n_cs_gp++] = MOS65_GP(r);
+            cs_gp[n_cs_gp++] = (MPReg)r;
         }
     }
 
     bool use_fp = mf->has_alloca_dyn || mf->is_variadic || has_va;
-    MPReg frame_base = use_fp ? MOS65_FP : MOS65_SP;
+    MPReg frame_base = use_fp ? cfg->r_fp : cfg->r_sp;
 
     uint64_t saved_cs_sz = (uint64_t)n_cs_gp * 2u;
     uint64_t static_out  = mf->has_alloca_dyn ? 0u : pir_frame_align_up_u64(mf->max_out_args_bytes, 2u);
@@ -298,63 +318,99 @@ bool pir_mos65_frame_lower(MFunc *mf, PirDiag *diag) {
     uint64_t sub_sp_sz   = 0u;
     int64_t  inarg_base  = 0;
 
+    bool need_align8 = false;
+    if (cfg->align8_slots_and_frame) {
+        uint32_t max_slot_al = 2u;
+        for (uint32_t s = 0u; s < mf->slots.len; ++s) {
+            uint32_t al = mf->slots.data[s].align;
+            if (al > 8u) al = 8u;
+            if (al > max_slot_al) max_slot_al = al;
+        }
+        need_align8 = mf->has_calls || (max_slot_al > 2u);
+    }
+
     if (use_fp) {
         uint64_t cur = saved_cs_sz;
         for (uint32_t pass = 0u; pass < 2u; ++pass) {
             for (uint32_t s = 0u; s < mf->slots.len; ++s) {
                 MStackSlot *sl = &mf->slots.data[s];
                 uint64_t sz = pir_frame_align_up_u64(sl->size > 0u ? sl->size : 2u, 2u);
-                if ((pass == 0u) != (sz <= 64u)) continue;
-                cur += sz;
-                sl->fp_offset = -(int64_t)cur;
+                if ((pass == 0u) != (sz <= cfg->small_slot_thresh)) continue;
+                if (cfg->align8_slots_and_frame) {
+                    /* Entry SP is 8B-aligned; FP = entry_SP - 2, so (FP - off) = entry_SP - (off + 2). */
+                    uint64_t al = (sl->align > 2u) ? (sl->align > 8u ? 8u : sl->align) : 2u;
+                    uint64_t off = pir_frame_align_up_u64(cur + sz + 2u, al) - 2u;
+                    sl->fp_offset = -(int64_t)off;
+                    cur = off;
+                } else {
+                    cur += sz;
+                    sl->fp_offset = -(int64_t)cur;
+                }
             }
         }
-        local_sz   = pir_frame_align_up_u64(cur - saved_cs_sz, 2u);
-        sub_sp_sz  = local_sz + static_out;
-        inarg_base = 2; /* [FP + 0] = saved FP, [FP + 2] = inarg 0 (retaddr is on HW stack) */
+        local_sz  = pir_frame_align_up_u64(cur - saved_cs_sz, 2u);
+        sub_sp_sz = local_sz + static_out;
+        if (need_align8) {
+            uint64_t tot = pir_frame_align_up_u64(2u + saved_cs_sz + sub_sp_sz, 8u);
+            sub_sp_sz = tot - (2u + saved_cs_sz);
+            local_sz  = sub_sp_sz - static_out;
+        }
+        inarg_base = (int64_t)(2u + cfg->retaddr_on_data_stack);
     } else {
         uint64_t pos = static_out;
         for (uint32_t pass = 0u; pass < 2u; ++pass) {
             for (uint32_t s = 0u; s < mf->slots.len; ++s) {
                 MStackSlot *sl = &mf->slots.data[s];
                 uint64_t sz = pir_frame_align_up_u64(sl->size > 0u ? sl->size : 2u, 2u);
-                if ((pass == 0u) != (sz <= 64u)) continue;
+                if ((pass == 0u) != (sz <= cfg->small_slot_thresh)) continue;
+                if (cfg->align8_slots_and_frame) {
+                    uint64_t al = (sl->align > 2u) ? (sl->align > 8u ? 8u : sl->align) : 2u;
+                    pos = pir_frame_align_up_u64(pos, al);
+                }
                 sl->fp_offset = (int64_t)pos;
                 pos += sz;
             }
         }
-        sub_sp_sz  = pir_frame_align_up_u64(pos, 2u);
+        sub_sp_sz = pir_frame_align_up_u64(pos, 2u);
+        if (need_align8 && (sub_sp_sz + saved_cs_sz) > 0u) {
+            uint64_t tot = pir_frame_align_up_u64(sub_sp_sz + saved_cs_sz, 8u);
+            sub_sp_sz = tot - saved_cs_sz;
+        }
         local_sz   = sub_sp_sz - static_out;
-        inarg_base = (int64_t)(sub_sp_sz + saved_cs_sz);
+        inarg_base = (int64_t)(sub_sp_sz + saved_cs_sz + cfg->retaddr_on_data_stack);
     }
     mf->local_frame_size = local_sz;
 
     uint64_t total_nofp_sp = sub_sp_sz + saved_cs_sz;
+    uint64_t call_adj_align = cfg->align8_slots_and_frame ? 8u : 2u;
 
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
         MBlock *blk = &mf->blocks.data[b];
         MInstVec out = {0};
 
         if (b == 0u) {
-            if (use_fp) {
-                PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_PUSH, 2u, 0u, mop_preg_use(MOS65_FP)));
-                PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_IN_SP, 2u, 0u, mop_preg_def(MOS65_FP)));
+            if (!use_fp && cfg->nofp_combined_sp_adj) {
+                if (total_nofp_sp > 0u) {
+                    PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_ADJ_SP, 2u, 0u,
+                                                    mop_imm(-(int64_t)total_nofp_sp)));
+                }
+                for (uint32_t i = 0u; i < n_cs_gp; ++i) {
+                    MInst st = minst_make_3(MI_AVR_ST, 2u, 0u,
+                        mop_preg_use(cs_gp[i]), mop_preg_use(cfg->r_sp),
+                        mop_imm((int64_t)(sub_sp_sz + (uint64_t)i * 2u)));
+                    st.aux_width = 2u;
+                    PIR_VEC_PUSH(&out, st);
+                }
+            } else {
+                if (use_fp) {
+                    PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_PUSH, 2u, 0u, mop_preg_use(cfg->r_fp)));
+                    PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_IN_SP, 2u, 0u, mop_preg_def(cfg->r_fp)));
+                }
                 for (uint32_t i = 0u; i < n_cs_gp; ++i) {
                     PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_PUSH, 2u, 0u, mop_preg_use(cs_gp[i])));
                 }
                 if (sub_sp_sz > 0u) {
                     PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_ADJ_SP, 2u, 0u, mop_imm(-(int64_t)sub_sp_sz)));
-                }
-            } else {
-                if (total_nofp_sp > 0u) {
-                    PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_ADJ_SP, 2u, 0u, mop_imm(-(int64_t)total_nofp_sp)));
-                }
-                for (uint32_t i = 0u; i < n_cs_gp; ++i) {
-                    MInst st = minst_make_3(MI_AVR_ST, 2u, 0u,
-                        mop_preg_use(cs_gp[i]), mop_preg_use(MOS65_SP),
-                        mop_imm((int64_t)(sub_sp_sz + (uint64_t)i * 2u)));
-                    st.aux_width = 2u;
-                    PIR_VEC_PUSH(&out, st);
                 }
             }
         }
@@ -413,7 +469,7 @@ bool pir_mos65_frame_lower(MFunc *mf, PirDiag *diag) {
             }
             if (ins.op == MI_STORE_OUTARG) {
                 MInst st = minst_make_3(MI_AVR_ST, 2u, loc,
-                    mop_preg_use(ins.ops[0].u.preg), mop_preg_use(MOS65_SP), mop_imm(ins.ops[1].u.imm));
+                    mop_preg_use(ins.ops[0].u.preg), mop_preg_use(cfg->r_sp), mop_imm(ins.ops[1].u.imm));
                 st.aux_width = 2u;
                 PIR_VEC_PUSH(&out, st);
                 continue;
@@ -422,7 +478,7 @@ bool pir_mos65_frame_lower(MFunc *mf, PirDiag *diag) {
                 MPReg src_p = ins.ops[0].u.preg;
                 int64_t out_off = ins.ops[1].u.imm;
                 uint32_t sz = ins.aux_id;
-                MPReg tmp = (src_p == MOS65_T0) ? MOS65_T1 : MOS65_T0;
+                MPReg tmp = (src_p == cfg->r_t0) ? cfg->r_t1 : cfg->r_t0;
                 uint32_t k = 0u;
                 while (k + 2u <= sz) {
                     MInst ld = minst_make_3(MI_AVR_LD, 2u, loc,
@@ -430,7 +486,7 @@ bool pir_mos65_frame_lower(MFunc *mf, PirDiag *diag) {
                     ld.aux_width = 2u;
                     PIR_VEC_PUSH(&out, ld);
                     MInst st = minst_make_3(MI_AVR_ST, 2u, loc,
-                        mop_preg_use(tmp), mop_preg_use(MOS65_SP), mop_imm(out_off + (int64_t)k));
+                        mop_preg_use(tmp), mop_preg_use(cfg->r_sp), mop_imm(out_off + (int64_t)k));
                     st.aux_width = 2u;
                     PIR_VEC_PUSH(&out, st);
                     k += 2u;
@@ -441,15 +497,15 @@ bool pir_mos65_frame_lower(MFunc *mf, PirDiag *diag) {
                     ld.aux_width = 1u;
                     PIR_VEC_PUSH(&out, ld);
                     MInst st = minst_make_3(MI_AVR_ST, 1u, loc,
-                        mop_preg_use(tmp), mop_preg_use(MOS65_SP), mop_imm(out_off + (int64_t)k));
+                        mop_preg_use(tmp), mop_preg_use(cfg->r_sp), mop_imm(out_off + (int64_t)k));
                     st.aux_width = 1u;
                     PIR_VEC_PUSH(&out, st);
                 }
                 continue;
             }
             if (ins.op == MI_VA_START) {
-                MPReg ap  = ins.ops[0].u.preg;
-                MPReg tmp = (ap == MOS65_T0) ? MOS65_T1 : MOS65_T0;
+                MPReg ap = ins.ops[0].u.preg;
+                MPReg tmp = (ap == cfg->r_t0) ? cfg->r_t1 : cfg->r_t0;
                 emit_add_imm(&out, tmp, frame_base, inarg_base + (int64_t)mf->va_fixed_stack_bytes, loc);
                 MInst st = minst_make_3(MI_AVR_ST, 2u, loc, mop_preg_use(tmp), mop_preg_use(ap), mop_imm(0));
                 st.aux_width = 2u;
@@ -458,25 +514,37 @@ bool pir_mos65_frame_lower(MFunc *mf, PirDiag *diag) {
             }
             if (ins.op == MI_CALL_ADJ_DOWN) {
                 if (mf->has_alloca_dyn && ins.ops[0].u.imm > 0) {
-                    int64_t adj = (int64_t)pir_frame_align_up_u64((uint64_t)ins.ops[0].u.imm, 2u);
+                    int64_t adj = (int64_t)pir_frame_align_up_u64((uint64_t)ins.ops[0].u.imm, call_adj_align);
                     PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_ADJ_SP, 2u, loc, mop_imm(-adj)));
                 }
                 continue;
             }
             if (ins.op == MI_CALL_ADJ_UP) {
                 if (mf->has_alloca_dyn && ins.ops[0].u.imm > 0) {
-                    int64_t adj = (int64_t)pir_frame_align_up_u64((uint64_t)ins.ops[0].u.imm, 2u);
+                    int64_t adj = (int64_t)pir_frame_align_up_u64((uint64_t)ins.ops[0].u.imm, call_adj_align);
                     PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_ADJ_SP, 2u, loc, mop_imm(adj)));
                 }
                 continue;
             }
             if (ins.op == MI_AVR_RET) {
-                if (use_fp) {
-                    if (mf->has_alloca_dyn) {
+                if (!use_fp && cfg->nofp_combined_sp_adj) {
+                    for (uint32_t i = 0u; i < n_cs_gp; ++i) {
+                        MInst ld = minst_make_3(MI_AVR_LD, 2u, loc,
+                            mop_preg_def(cs_gp[i]), mop_preg_use(cfg->r_sp),
+                            mop_imm((int64_t)(sub_sp_sz + (uint64_t)i * 2u)));
+                        ld.aux_width = 2u;
+                        PIR_VEC_PUSH(&out, ld);
+                    }
+                    if (total_nofp_sp > 0u) {
+                        PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_ADJ_SP, 2u, loc,
+                                                        mop_imm((int64_t)total_nofp_sp)));
+                    }
+                } else {
+                    if (use_fp && mf->has_alloca_dyn) {
                         if (saved_cs_sz > 0u) {
-                            emit_add_imm(&out, MOS65_SP, MOS65_FP, -(int64_t)saved_cs_sz, loc);
+                            emit_add_imm(&out, cfg->r_sp, cfg->r_fp, -(int64_t)saved_cs_sz, loc);
                         } else {
-                            PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_OUT_SP, 2u, loc, mop_preg_use(MOS65_FP)));
+                            PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_OUT_SP, 2u, loc, mop_preg_use(cfg->r_fp)));
                         }
                     } else if (sub_sp_sz > 0u) {
                         PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_ADJ_SP, 2u, loc, mop_imm((int64_t)sub_sp_sz)));
@@ -484,17 +552,8 @@ bool pir_mos65_frame_lower(MFunc *mf, PirDiag *diag) {
                     for (uint32_t i = n_cs_gp; i > 0u; --i) {
                         PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_POP, 2u, loc, mop_preg_def(cs_gp[i - 1u])));
                     }
-                    PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_POP, 2u, loc, mop_preg_def(MOS65_FP)));
-                } else {
-                    for (uint32_t i = 0u; i < n_cs_gp; ++i) {
-                        MInst ld = minst_make_3(MI_AVR_LD, 2u, loc,
-                            mop_preg_def(cs_gp[i]), mop_preg_use(MOS65_SP),
-                            mop_imm((int64_t)(sub_sp_sz + (uint64_t)i * 2u)));
-                        ld.aux_width = 2u;
-                        PIR_VEC_PUSH(&out, ld);
-                    }
-                    if (total_nofp_sp > 0u) {
-                        PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_ADJ_SP, 2u, loc, mop_imm((int64_t)total_nofp_sp)));
+                    if (use_fp) {
+                        PIR_VEC_PUSH(&out, minst_make_1(MI_AVR_POP, 2u, loc, mop_preg_def(cfg->r_fp)));
                     }
                 }
                 PIR_VEC_PUSH(&out, ins);
@@ -505,8 +564,108 @@ bool pir_mos65_frame_lower(MFunc *mf, PirDiag *diag) {
 
         PIR_VEC_FREE(&blk->insts);
         blk->insts = out;
-        mos65_peephole_block(blk);
+        emb16_peephole_block(cfg, blk);
     }
 
     return true;
+}
+
+/* =========================================================================
+ * Target-Specific Entry Points
+ * ========================================================================= */
+
+bool pir_pic_frame_lower(MFunc *mf, PirDiag *diag) {
+    static const Emb16FrameCfg pic_cfg = {
+        .r_fp                   = PIC_FP,
+        .r_sp                   = PIC_SP,
+        .r_t0                   = PIC_T0,
+        .r_t1                   = PIC_T1,
+        .r_t2                   = PIC_T2,
+        .cs_first               = PIC_R4,
+        .cs_last                = PIC_R7,
+        .call_read_mask         = (uint16_t)((1u << PIC_R0) | (1u << PIC_R1) | (1u << PIC_R2) |
+                                             (1u << PIC_R3) | (1u << PIC_SP)),
+        .call_write_mask        = (uint16_t)((1u << PIC_R0) | (1u << PIC_R1) | (1u << PIC_R2) |
+                                             (1u << PIC_R3) | (1u << PIC_T0) | (1u << PIC_T1) |
+                                             (1u << PIC_T2)),
+        .ret_read_mask          = (uint16_t)((1u << PIC_R0) | (1u << PIC_R1) | (1u << PIC_R2) |
+                                             (1u << PIC_R3) | (1u << PIC_R4) | (1u << PIC_R5) |
+                                             (1u << PIC_R6) | (1u << PIC_R7) | (1u << PIC_FP) |
+                                             (1u << PIC_SP)),
+        .scratch_mask           = (uint16_t)((1u << PIC_T0) | (1u << PIC_T1) | (1u << PIC_T2)),
+        .retaddr_on_data_stack  = 0u,
+        .small_slot_thresh      = 32u,
+        .pat6_disp_min          = -128,
+        .pat6_disp_max          = 126,
+        .push_pop_write_sp      = false,
+        .pat1_forbid_sp_fp      = false,
+        .pat6_only_sp_fp        = true,
+        .align8_slots_and_frame = true,
+        .nofp_combined_sp_adj   = false,
+    };
+    return emb16_frame_lower(&pic_cfg, mf, diag);
+}
+
+bool pir_z80_frame_lower(MFunc *mf, PirDiag *diag) {
+    static const Emb16FrameCfg z80_cfg = {
+        .r_fp                   = Z80_FP,
+        .r_sp                   = Z80_SP,
+        .r_t0                   = Z80_T0,
+        .r_t1                   = Z80_T1,
+        .r_t2                   = Z80_T2,
+        .cs_first               = Z80_R4,
+        .cs_last                = Z80_R9,
+        .call_read_mask         = (uint16_t)((1u << Z80_R0) | (1u << Z80_R1) | (1u << Z80_R2) |
+                                             (1u << Z80_R3) | (1u << Z80_SP)),
+        .call_write_mask        = (uint16_t)((1u << Z80_R0) | (1u << Z80_R1) | (1u << Z80_R2) |
+                                             (1u << Z80_R3) | (1u << Z80_T0) | (1u << Z80_T1) |
+                                             (1u << Z80_T2)),
+        .ret_read_mask          = (uint16_t)((1u << Z80_R0) | (1u << Z80_R1) | (1u << Z80_R2) |
+                                             (1u << Z80_R3) | (1u << Z80_R4) | (1u << Z80_R5) |
+                                             (1u << Z80_R6) | (1u << Z80_R7) | (1u << Z80_R8) |
+                                             (1u << Z80_R9) | (1u << Z80_FP) | (1u << Z80_SP)),
+        .scratch_mask           = (uint16_t)((1u << Z80_T0) | (1u << Z80_T1) | (1u << Z80_T2)),
+        .retaddr_on_data_stack  = 2u,
+        .small_slot_thresh      = 32u,
+        .pat6_disp_min          = -32768,
+        .pat6_disp_max          = 32767,
+        .push_pop_write_sp      = true,
+        .pat1_forbid_sp_fp      = true,
+        .pat6_only_sp_fp        = false,
+        .align8_slots_and_frame = false,
+        .nofp_combined_sp_adj   = false,
+    };
+    return emb16_frame_lower(&z80_cfg, mf, diag);
+}
+
+bool pir_mos65_frame_lower(MFunc *mf, PirDiag *diag) {
+    static const Emb16FrameCfg mos65_cfg = {
+        .r_fp                   = MOS65_FP,
+        .r_sp                   = MOS65_SP,
+        .r_t0                   = MOS65_T0,
+        .r_t1                   = MOS65_T1,
+        .r_t2                   = MOS65_T2,
+        .cs_first               = MOS65_R4,
+        .cs_last                = MOS65_R9,
+        .call_read_mask         = (uint16_t)((1u << MOS65_R0) | (1u << MOS65_R1) | (1u << MOS65_R2) |
+                                             (1u << MOS65_R3) | (1u << MOS65_SP)),
+        .call_write_mask        = (uint16_t)((1u << MOS65_R0) | (1u << MOS65_R1) | (1u << MOS65_R2) |
+                                             (1u << MOS65_R3) | (1u << MOS65_R10) | (1u << MOS65_T0) |
+                                             (1u << MOS65_T1) | (1u << MOS65_T2)),
+        .ret_read_mask          = (uint16_t)((1u << MOS65_R0) | (1u << MOS65_R1) | (1u << MOS65_R2) |
+                                             (1u << MOS65_R3) | (1u << MOS65_R4) | (1u << MOS65_R5) |
+                                             (1u << MOS65_R6) | (1u << MOS65_R7) | (1u << MOS65_R8) |
+                                             (1u << MOS65_R9) | (1u << MOS65_FP) | (1u << MOS65_SP)),
+        .scratch_mask           = (uint16_t)((1u << MOS65_T0) | (1u << MOS65_T1) | (1u << MOS65_T2)),
+        .retaddr_on_data_stack  = 0u,
+        .small_slot_thresh      = 64u,
+        .pat6_disp_min          = 0,
+        .pat6_disp_max          = 254,
+        .push_pop_write_sp      = false,
+        .pat1_forbid_sp_fp      = false,
+        .pat6_only_sp_fp        = false,
+        .align8_slots_and_frame = false,
+        .nofp_combined_sp_adj   = true,
+    };
+    return emb16_frame_lower(&mos65_cfg, mf, diag);
 }

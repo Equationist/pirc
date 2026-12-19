@@ -14,6 +14,7 @@
  */
 
 #include "backend/backend.h"
+#include "target/target.h"
 
 #include <string.h>
 
@@ -44,7 +45,8 @@ static uint64_t sched_t2_reg_bit(MPReg r, bool wide_fp) {
     return 0u;
 }
 
-static bool sched_analyze_t2(const MInst *ins, PirArch arch, SchedNode *nd) {
+static bool sched_analyze_t2(const MInst *ins, const PirTargetSpec *target, SchedNode *nd) {
+    PirArch arch = target->arch;
     memset(nd, 0, sizeof(*nd));
     if (ins->is_call || ins->is_volatile) return false;
 
@@ -146,14 +148,40 @@ static bool sched_analyze_t2(const MInst *ins, PirArch arch, SchedNode *nd) {
             break;
         case MI_T2_MUL:
             nd->lat = (arch == PIR_ARCH_THUMB2) ? 1u : 3u;
+            if (arch == PIR_ARCH_ARM32 && ins->aux_id != 1u && !pir_arm_has_sxt_uxt(target) &&
+                ins->op_count >= 3u && ins->ops[0].kind == MOP_PREG &&
+                ins->ops[1].kind == MOP_PREG && ins->ops[2].kind == MOP_PREG &&
+                ins->ops[0].u.preg == ins->ops[1].u.preg &&
+                ins->ops[0].u.preg == ins->ops[2].u.preg) {
+                nd->def_mask |= scratch;
+            }
             break;
-        case MI_T2_MLA: case MI_T2_MLS:
+        case MI_T2_MLA:
+            nd->lat = (arch == PIR_ARCH_THUMB2) ? 2u : 3u;
+            if (arch == PIR_ARCH_ARM32 && ins->aux_id != 1u && !pir_arm_has_sxt_uxt(target) &&
+                ins->op_count >= 3u && ins->ops[0].kind == MOP_PREG &&
+                ins->ops[1].kind == MOP_PREG && ins->ops[2].kind == MOP_PREG &&
+                ins->ops[0].u.preg == ins->ops[1].u.preg &&
+                ins->ops[0].u.preg == ins->ops[2].u.preg) {
+                nd->def_mask |= scratch;
+            }
+            break;
+        case MI_T2_MLS:
             nd->lat = (arch == PIR_ARCH_THUMB2) ? 2u : 3u;
             break;
         case MI_T2_MUL_WIDE:
             nd->lat = (arch == PIR_ARCH_THUMB2) ? 1u : 3u;
             if (ins->op_count >= 2u && ins->ops[0].u.preg == ins->ops[1].u.preg) {
                 nd->def_mask |= scratch;
+            } else if (arch == PIR_ARCH_ARM32 && !pir_arm_has_sxt_uxt(target) &&
+                       ins->op_count >= 4u && ins->ops[0].kind == MOP_PREG &&
+                       ins->ops[1].kind == MOP_PREG && ins->ops[2].kind == MOP_PREG &&
+                       ins->ops[3].kind == MOP_PREG) {
+                MPReg dlo = ins->ops[0].u.preg, dhi = ins->ops[1].u.preg;
+                MPReg lhs = ins->ops[2].u.preg, rhs = ins->ops[3].u.preg;
+                if ((lhs == dlo || lhs == dhi) && (rhs == dlo || rhs == dhi)) {
+                    nd->def_mask |= scratch;
+                }
             }
             break;
         case MI_T2_DIV:
@@ -216,6 +244,9 @@ static bool sched_analyze_t2(const MInst *ins, PirArch arch, SchedNode *nd) {
         case MI_T2_BITOP:
             if (ins->aux_id == 4u) return false; /* popcnt clobbers multiple scratches */
             nd->lat = 1u;
+            if (arch == PIR_ARCH_ARM32 && ins->aux_id == 1u && !pir_arm_has_rbit(target)) {
+                nd->def_mask |= scratch;
+            }
             break;
         default:
             return false;
@@ -485,7 +516,7 @@ void pir_sched_run(MFunc *mf) {
             uint32_t rlen = 0u;
             while (i + rlen < ninst && rlen < SCHED_MAX_REGION) {
                 const MInst *ins = &blk->insts.data[i + rlen];
-                bool ok = is_t2 ? sched_analyze_t2(ins, arch, &nodes[rlen])
+                bool ok = is_t2 ? sched_analyze_t2(ins, mf->target, &nodes[rlen])
                                 : sched_analyze_rv(ins, arch, &nodes[rlen]);
                 if (!ok) break;
                 rlen++;

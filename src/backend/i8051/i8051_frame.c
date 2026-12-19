@@ -630,7 +630,26 @@ bool pir_i8051_frame_lower(MFunc *mf, PirDiag *diag) {
     uint32_t nb = mf->blocks.len;
     uint16_t *live_in  = (uint16_t *)calloc(nb, sizeof(uint16_t));
     uint16_t *live_out = (uint16_t *)calloc(nb, sizeof(uint16_t));
-    if (!live_in || !live_out) abort();
+    uint16_t *blk_use  = (uint16_t *)calloc(nb, sizeof(uint16_t));
+    uint16_t *blk_def  = (uint16_t *)calloc(nb, sizeof(uint16_t));
+    if (!live_in || !live_out || !blk_use || !blk_def) abort();
+
+    for (uint32_t b = 0u; b < nb; ++b) {
+        const MBlock *blk = &mf->blocks.data[b];
+        uint16_t u = 0u, d = 0u;
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const MInst *ins = &blk->insts.data[j];
+            if (ins->op == MI_NOP) continue;
+            uint16_t r = i8051_inst_reads(mf, ins);
+            uint16_t w = i8051_inst_writes(ins);
+            u |= (uint16_t)(r & (uint16_t)~d);
+            d |= w;
+        }
+        blk_use[b] = u;
+        blk_def[b] = d;
+        live_in[b] = u;
+    }
+
     bool changed = true;
     while (changed) {
         changed = false;
@@ -641,15 +660,10 @@ bool pir_i8051_frame_lower(MFunc *mf, PirDiag *diag) {
                 uint32_t sb = blk->succs.data[si];
                 if (sb < nb) lo |= live_in[sb];
             }
-            live_out[b] = lo;
-            uint16_t li = lo;
-            for (uint32_t j = blk->insts.len; j-- > 0u; ) {
-                const MInst *ins = &blk->insts.data[j];
-                if (ins->op == MI_NOP) continue;
-                li = (uint16_t)((li & (uint16_t)~i8051_inst_writes(ins)) | i8051_inst_reads(mf, ins));
-            }
-            if (li != live_in[b]) {
-                live_in[b] = li;
+            uint16_t li = (uint16_t)(blk_use[b] | (lo & (uint16_t)~blk_def[b]));
+            if (lo != live_out[b] || li != live_in[b]) {
+                live_out[b] = lo;
+                live_in[b]  = li;
                 changed = true;
             }
         }
@@ -659,6 +673,8 @@ bool pir_i8051_frame_lower(MFunc *mf, PirDiag *diag) {
     }
     free(live_in);
     free(live_out);
+    free(blk_use);
+    free(blk_def);
 
     return true;
 }

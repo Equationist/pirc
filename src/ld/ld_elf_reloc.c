@@ -458,6 +458,26 @@ static bool reloc_riscv(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
             pir_buf_patch_u16(loc, insn, false);
             return true;
         }
+        case 52u: /* R_RISCV_SUB6 */
+            if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
+            loc[0] = (uint8_t)((loc[0] & 0xC0u) | (((uint8_t)(loc[0] - (uint8_t)SA)) & 0x3Fu));
+            return true;
+        case 53u: /* R_RISCV_SET6 */
+            if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
+            loc[0] = (uint8_t)((loc[0] & 0xC0u) | ((uint8_t)SA & 0x3Fu));
+            return true;
+        case 54u: /* R_RISCV_SET8 */
+            if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
+            loc[0] = (uint8_t)SA;
+            return true;
+        case 55u: /* R_RISCV_SET16 */
+            if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
+            pir_buf_patch_u16(loc, (uint16_t)SA, false);
+            return true;
+        case 56u: /* R_RISCV_SET32 */
+            if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
+            pir_buf_patch_u32(loc, (uint32_t)SA, false);
+            return true;
         case 57u: /* R_RISCV_32_PCREL */ {
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
             int64_t diff = SA - (int64_t)P;
@@ -782,7 +802,7 @@ static bool reloc_arm32(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype, bool
             bool target_is_thumb = (S & 1u) != 0u;
             uint64_t target = S & ~UINT64_C(1);
             int64_t diff = (int64_t)target + add - (int64_t)P;
-            if (rtype == 28u && target_is_thumb && (insn & 0xFE000000u) == 0xEA000000u) {
+            if (rtype == 28u && target_is_thumb && (insn & 0xFF000000u) == 0xEB000000u) {
                 /* BL -> BLX (imm) */
                 if (!pir_ld_check_srange(ctx, obj, diff, 26u, 1u)) return false;
                 uint32_t h = (uint32_t)((diff >> 1) & 1);
