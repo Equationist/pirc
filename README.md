@@ -1,6 +1,6 @@
 # PIRC — Portable Intermediate Representation (PIR) Compiler
 
-PIRC is a permissively licensed optimizing compiler backend and linker built around the PIR intermediate representation ([`docs/PIR.md`](./docs/PIR.md)), supporting 31 target architectures (119 canonical target triples) and bundled with frontends for C, Ada 83, Fortran 77, Pascal (ISO 7185), Oberon-07, Modula-2, and Algol 68RS (with separate source-only bridges for additional upstream compilers).
+PIRC is a permissively licensed optimizing compiler backend and linker built around the PIR intermediate representation ([`docs/PIR.md`](./docs/PIR.md)), supporting 29 target architectures (115 canonical target triples) and bundled with frontends for C, Ada 83, Fortran 77, Pascal (ISO 7185), Oberon-07, Modula-2, and Algol 68RS (with separate source-only bridges for additional upstream compilers).
 
 ## Motivation
 
@@ -13,7 +13,7 @@ None of the existing compilation target options met this gap:
 - **WebAssembly** is portable, but doesn't provide the close-to-the-metal native compilation needed for systems and embedded targets.
 - **Lightweight backends** (such as QBE) are simple to target, but leave significant optimization performance on the table and support only a limited set of architectures.
 
-Crucially, because PIR has a small, well-defined specification ([`docs/PIR.md`](./docs/PIR.md)), it gives language implementers a stable target: you can target PIR to bootstrap and ship across 31 architectures with PIRC today, and remain free to build your own optimizer or native backend for PIR in the future without rewriting your front-end.
+Crucially, because PIR has a small, well-defined specification ([`docs/PIR.md`](./docs/PIR.md)), it gives language implementers a stable target: you can target PIR to bootstrap and ship across 29 architectures with PIRC today, and remain free to build your own optimizer or native backend for PIR in the future without rewriting your front-end.
 
 ## Features
 
@@ -176,7 +176,7 @@ make fbc-pir    && make test-fbc
 
 ## AI Use
 
-This project was undergoing planning / design for years, but was finally built with extensive assistance from AI coding agents. A compiler suite of this scope (an optimizing middle-end, 31 target backends, a universal linker, and 11 language frontends) would have been a gargantuan undertaking otherwise, and those likely to benefit from it (language implementers) are unlikely to have the requisite sustained interest in writing such a project in C. To maximize robustness and catch subtle bugs, PIRC and its frontends have been extensively fuzzed, verified after every IR pass under ASan/UBSan, and differentially tested against the reference LIR interpreter and upstream compilers across conformance suites and self-hosting bootstraps.
+This project was undergoing planning / design for years, but was finally built with extensive assistance from AI coding agents. A compiler suite of this scope (an optimizing middle-end, 29 target backends, a universal linker, and 11 language frontends) would have been a gargantuan undertaking otherwise, and those likely to benefit from it (language implementers) are unlikely to have the requisite sustained interest in writing such a project in C. To maximize robustness and catch subtle bugs, PIRC and its frontends have been extensively fuzzed, verified after every IR pass under ASan/UBSan, and differentially tested against the reference LIR interpreter and upstream compilers across conformance suites and self-hosting bootstraps.
 
 Because PIR is defined by an independent specification ([`docs/PIR.md`](./docs/PIR.md)), PIRC does not have to be the only implementation. Indeed, the author plans to hand-write an alternative backend for PIR after finishing the design of a new own programming language, and you are encouraged to write your own PIR backend or optimizer as well if that interests you!
 
