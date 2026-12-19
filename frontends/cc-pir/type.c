@@ -1567,6 +1567,13 @@ void _add_type(Node *node) {
     node->ty = u_lhs;
     return;
   }
+  case ND_ATOMIC_RMW: {
+    add_type(node->m.lhs);
+    add_type(node->m.rhs);
+    if (!node->ty)
+      node->ty = unqual(node->m.lhs->ty->base);
+    return;
+  }
   case ND_VA_START:
     add_type(node->m.lhs);
     node->ty = ty_void;
@@ -1596,7 +1603,31 @@ void _add_type(Node *node) {
     node->ty = ty_int;
     return;
   case ND_BSWAP:
+  case ND_BITREV:
+  case ND_ABS:
+  case ND_FABS:
+  case ND_FSQRT:
+  case ND_FLOOR:
+  case ND_CEIL:
+  case ND_FTRUNC:
+  case ND_ROUND:
     add_type(node->m.lhs);
+    if (!node->ty)
+      node->ty = unqual(node->m.lhs->ty);
+    return;
+  case ND_ROTL:
+  case ND_ROTR:
+  case ND_FMIN:
+  case ND_FMAX:
+    add_type(node->m.lhs);
+    add_type(node->m.rhs);
+    if (!node->ty)
+      node->ty = unqual(node->m.lhs->ty);
+    return;
+  case ND_FMA:
+    add_type(node->m.lhs);
+    add_type(node->m.rhs);
+    add_type(node->m.target);
     if (!node->ty)
       node->ty = unqual(node->m.lhs->ty);
     return;

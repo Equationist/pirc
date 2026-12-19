@@ -830,6 +830,8 @@ typedef struct {
   Obj *fn;
   SBuf entry_sb;   /* Entry-block allocas & param stores (strictly dominating!) */
   SBuf body_sb;    /* Function body blocks */
+  SBuf cold_sb;    /* Deferred out-of-line cold blocks (e.g. if (unlikely(...))) */
+  bool in_cold;
   int next_val;
   int next_blk;
   int next_loc_id;
@@ -1396,19 +1398,19 @@ static PirVal emit_cast_val_al(PirVal v, Type *from_ty, Type *to_ty, int32_t fro
   /* Float -> Int */
   if (is_flonum(from_ty) && !is_flonum(to_ty)) {
     bool is_u = to_ty->is_unsigned;
-    /* For i8/i16, convert to i32 first then truncate (matches C/ARM64/x86 fcvtzu w + uxtb) */
+    /* ISO C99/C17 §6.3.1.4p1: out-of-range/NaN float->int conversion is UB -> [unsafe].
+     * For i8/i16, convert to i32 first then truncate (matches C/ARM64/x86). */
     if (!strcmp(dst_t, "i8") || !strcmp(dst_t, "i16")) {
       int w = new_tid();
       int r = new_tid();
-      sb_printf(&fc->body_sb, "    %%t%d = %s.i32 %%t%d\n",
+      sb_printf(&fc->body_sb, "    %%t%d = %s.i32 %%t%d [unsafe]\n",
                 w, is_u ? "fptoui" : "fptosi", v.id);
       sb_printf(&fc->body_sb, "    %%t%d = trunc.%s %%t%d\n", r, dst_t, w);
       PirVal res = {r, dst_t};
       return emit_bitint_norm(res, to_ty);
     }
     int r = new_tid();
-    /* C standard float->int conversion (saturating is PIR v1.0.0 default) */
-    sb_printf(&fc->body_sb, "    %%t%d = %s.%s %%t%d\n",
+    sb_printf(&fc->body_sb, "    %%t%d = %s.%s %%t%d [unsafe]\n",
               r, is_u ? "fptoui" : "fptosi", dst_t, v.id);
     PirVal res = {r, dst_t};
     return emit_bitint_norm(res, to_ty);
@@ -1487,8 +1489,61 @@ static void emit_atomic_align_end(const AtomicAlignBlocks *ab, const char *pfx,
 
 typedef enum { AT_LOAD, AT_STORE, AT_EXCH } AtomicOp;
 
+static const char *pir_order_str(uint8_t ord, bool is_load, bool is_store) {
+  if (is_load && !is_store) {
+    if (ord == 1) return "relaxed";
+    if (ord == 2) return "acquire";
+    return "seq_cst";
+  }
+  if (is_store && !is_load) {
+    if (ord == 1) return "relaxed";
+    if (ord == 3) return "release";
+    return "seq_cst";
+  }
+  switch (ord) {
+  case 1: return "relaxed";
+  case 2: return "acquire";
+  case 3: return "release";
+  case 4: return "acq_rel";
+  default: return "seq_cst";
+  }
+}
+
+static const char *pir_cas_fail_order_str(uint8_t ord) {
+  if (ord == 1 || ord == 3) return "relaxed";
+  if (ord == 2 || ord == 4) return "acquire";
+  return "seq_cst";
+}
+
+static bool is_known_aligned_atomic_ptr(Node *ptr, int64_t sz);
+
+static bool is_known_aligned_atomic_lval(Node *n, int64_t sz) {
+  if (!n || sz <= 1 || sz > 8)
+    return false;
+  if (n->kind == ND_DEREF)
+    return is_known_aligned_atomic_ptr(n->m.lhs, sz);
+  if (n->kind == ND_VAR && n->m.var) {
+    Obj *v = n->m.var;
+    if (v->kind == OBJ_INDIR)
+      return false;
+    int32_t al = v->alt_align ? v->alt_align : (v->ty->align > 0 ? v->ty->align : 1);
+    if ((v->ty->qual & Q_ATOMIC) && al < (int32_t)sz)
+      al = (int32_t)sz;
+    return al >= sz;
+  }
+  return false;
+}
+
+static bool is_known_aligned_atomic_ptr(Node *ptr, int64_t sz) {
+  while (ptr && ptr->kind == ND_CAST && is_ptr(ptr->ty) && ptr->m.lhs)
+    ptr = ptr->m.lhs;
+  if (ptr && ptr->kind == ND_ADDR)
+    return is_known_aligned_atomic_lval(ptr->m.lhs, sz);
+  return false;
+}
+
 static void emit_atomic_scalar_raw(AtomicOp op, int dst_tid, const char *pt,
-                                   int val_tid, const char *addr_expr) {
+                                   int val_tid, const char *addr_expr, uint8_t order) {
   bool is_fp = !strcmp(pt, "f32") || !strcmp(pt, "f64");
   const char *it = is_fp ? (!strcmp(pt, "f32") ? "i32" : "i64") : pt;
   int raw_val = val_tid;
@@ -1498,12 +1553,14 @@ static void emit_atomic_scalar_raw(AtomicOp op, int dst_tid, const char *pt,
   }
   int raw_dst = (is_fp && op != AT_STORE) ? new_tid() : dst_tid;
   if (op == AT_LOAD)
-    sb_printf(&fc->body_sb, "    %%t%d = atomic_load.%s %s [seq_cst]\n", raw_dst, it, addr_expr);
+    sb_printf(&fc->body_sb, "    %%t%d = atomic_load.%s %s [%s]\n",
+              raw_dst, it, addr_expr, pir_order_str(order, true, false));
   else if (op == AT_STORE)
-    sb_printf(&fc->body_sb, "    atomic_store.%s %%t%d, %s [seq_cst]\n", it, raw_val, addr_expr);
+    sb_printf(&fc->body_sb, "    atomic_store.%s %%t%d, %s [%s]\n",
+              it, raw_val, addr_expr, pir_order_str(order, false, true));
   else
-    sb_printf(&fc->body_sb, "    %%t%d = atomic_rmw.xchg.%s %s, %%t%d [seq_cst]\n",
-              raw_dst, it, addr_expr, raw_val);
+    sb_printf(&fc->body_sb, "    %%t%d = atomic_rmw.xchg.%s %s, %%t%d [%s]\n",
+              raw_dst, it, addr_expr, raw_val, pir_order_str(order, true, true));
   if (is_fp && op != AT_STORE)
     sb_printf(&fc->body_sb, "    %%t%d = bitcast.%s %%t%d\n", dst_tid, pt, raw_dst);
 }
@@ -1523,14 +1580,15 @@ static void emit_atomic_lock_call(AtomicOp op, int addr_id, int src_id, int dst_
               addr_id, src_id, dst_id, sz_id);
 }
 
-static int emit_atomic_scalar_op(AtomicOp op, PirVal addr, int val_tid, const char *pt, int64_t sz) {
+static int emit_atomic_scalar_op(AtomicOp op, PirVal addr, int val_tid, const char *pt,
+                                 int64_t sz, uint8_t order, bool known_aligned) {
   char abuf[32];
   snprintf(abuf, sizeof(abuf), "%%t%d", addr.id);
   int r = (op != AT_STORE) ? new_tid() : -1;
-  if (sz > 1 && sz <= 16) {
+  if (sz > 1 && sz <= 16 && !known_aligned) {
     AtomicAlignBlocks ab = emit_atomic_align_begin(addr, sz, "at");
     int rf = (op != AT_STORE) ? new_tid() : -1;
-    emit_atomic_scalar_raw(op, rf, pt, val_tid, abuf);
+    emit_atomic_scalar_raw(op, rf, pt, val_tid, abuf, order);
     emit_atomic_align_slow(&ab, "at", rf);
     PirVal np = pir_void_val(), op_p = pir_void_val();
     if (op != AT_LOAD) {
@@ -1547,18 +1605,19 @@ static int emit_atomic_scalar_op(AtomicOp op, PirVal addr, int val_tid, const ch
     }
     emit_atomic_align_end(&ab, "at", rs, r, pt);
   } else {
-    emit_atomic_scalar_raw(op, r, pt, val_tid, abuf);
+    emit_atomic_scalar_raw(op, r, pt, val_tid, abuf, order);
   }
   return r;
 }
 
-static PirVal emit_load_scalar(PirVal addr, Type *ty, int32_t align_hint) {
+static PirVal emit_load_scalar_ex(PirVal addr, Type *ty, int32_t align_hint,
+                                  uint8_t order, bool known_aligned) {
   ensure_open_block();
   const char *pt = pir_scalar_ty_name(ty);
   int r;
   if (ty->qual & Q_ATOMIC) {
     int64_t sz = ty->size > 0 ? ty->size : (pir_ty_bits(pt) / 8);
-    r = emit_atomic_scalar_op(AT_LOAD, addr, -1, pt, sz);
+    r = emit_atomic_scalar_op(AT_LOAD, addr, -1, pt, sz, order, known_aligned);
   } else {
     int32_t p2 = align_floor_pow2(align_hint > 0 ? align_hint : pir_scalar_align(ty));
     r = new_tid();
@@ -1569,17 +1628,22 @@ static PirVal emit_load_scalar(PirVal addr, Type *ty, int32_t align_hint) {
   return emit_bitint_norm(res, ty);
 }
 
-static void emit_store_scalar(PirVal val, PirVal addr, Type *ty, int32_t align_hint) {
+static void emit_store_scalar_ex(PirVal val, PirVal addr, Type *ty, int32_t align_hint,
+                                 uint8_t order, bool known_aligned) {
   ensure_open_block();
   const char *pt = pir_scalar_ty_name(ty);
   if (ty->qual & Q_ATOMIC) {
     int64_t sz = ty->size > 0 ? ty->size : (pir_ty_bits(pt) / 8);
-    emit_atomic_scalar_op(AT_STORE, addr, val.id, pt, sz);
+    emit_atomic_scalar_op(AT_STORE, addr, val.id, pt, sz, order, known_aligned);
   } else {
     int32_t p2 = align_floor_pow2(align_hint > 0 ? align_hint : pir_scalar_align(ty));
     sb_printf(&fc->body_sb, "    store.%s %%t%d, %%t%d, align %d%s\n",
               pt, val.id, addr.id, p2, (ty->qual & Q_VOLATILE) ? " [volatile]" : "");
   }
+}
+
+static void emit_store_scalar(PirVal val, PirVal addr, Type *ty, int32_t align_hint) {
+  emit_store_scalar_ex(val, addr, ty, align_hint, 5, false);
 }
 
 static PirVal emit_ptr_add_imm(PirVal base, int64_t off) {
@@ -1662,10 +1726,120 @@ static PirVal emit_bitfield_result(int val64, Member *mem) {
   return res;
 }
 
-static PirVal emit_bitfield_load(PirVal addr, Member *mem, bool is_vol) {
+static bool span_overlaps_other_loc(Type *sty, Member *target, int64_t off, int32_t sz) {
+  if (!sty || sty->kind != TY_STRUCT)
+    return true;
+  /* Identify the maximal contiguous nonzero-width bitfield run containing target
+   * (ISO C11/C17 §3.14p3 memory location). Any member outside that run, or any
+   * other volatile bitfield, must not overlap [off, off + sz). */
+  Member *run_start = NULL, *run_end = NULL, *cur_start = NULL;
+  for (Member *m = sty->members; m; m = m->next) {
+    bool nz_bf = m->is_bitfield && m->bit_width > 0;
+    if (nz_bf) {
+      if (!cur_start)
+        cur_start = m;
+      if (m == target)
+        run_start = cur_start;
+    } else {
+      if (run_start && !run_end)
+        run_end = m;
+      cur_start = NULL;
+    }
+  }
+  if (!run_start)
+    return true;
+  bool in_run = false;
+  for (Member *m = sty->members; m; m = m->next) {
+    if (m == run_start)
+      in_run = true;
+    if (m == run_end)
+      in_run = false;
+    if (m == target)
+      continue;
+    if (in_run && !(m->ty->qual & Q_VOLATILE))
+      continue;
+    int64_t m_lo, m_hi;
+    if (m->is_bitfield) {
+      if (m->bit_width <= 0)
+        continue;
+      m_lo = m->offset + m->bit_offset / 8;
+      m_hi = m->offset + (m->bit_offset + m->bit_width + 7) / 8;
+    } else {
+      if (m->ty->size <= 0)
+        continue;
+      m_lo = m->offset;
+      m_hi = m->offset + m->ty->size;
+    }
+    if (m_lo < off + sz && m_hi > off)
+      return true;
+  }
+  return false;
+}
+
+/* Try selecting a single naturally aligned 1/2/4/8-byte word for a non-volatile,
+ * non-packed bitfield access without touching any separate C11/C17 §3.14p3
+ * memory location or volatile member, and without crossing struct bounds. */
+static bool pick_aligned_bf_unit(Node *bf_node, Member *mem, int32_t base_al,
+                                 int32_t *out_unit_sz, int64_t *out_delta, int *out_shift) {
+  if (!bf_node || !bf_node->m.lhs || !bf_node->m.lhs->ty || mem->is_packed)
+    return false;
+  Type *sty = bf_node->m.lhs->ty;
+  if (sty->kind != TY_STRUCT || sty->size <= 0)
+    return false;
+  int32_t byte_skip = mem->bit_offset / 8;
+  int32_t eff_off = mem->bit_offset % 8;
+  int32_t fp = (eff_off + mem->bit_width + 7) / 8;
+  if (fp > 8)
+    return false;
+  int64_t abs_byte = mem->offset + byte_skip;
+  static const int32_t sizes[4] = {1, 2, 4, 8};
+  for (int i = 0; i < 4; i++) {
+    int32_t usz = sizes[i];
+    if (usz < fp || usz > base_al)
+      continue;
+    int64_t aligned_off = abs_byte & ~((int64_t)usz - 1);
+    int64_t byte_in_word = abs_byte - aligned_off;
+    if (aligned_off < 0 || byte_in_word + fp > usz || aligned_off + usz > sty->size)
+      continue;
+    if (usz > fp && span_overlaps_other_loc(sty, mem, aligned_off, usz))
+      continue;
+    *out_unit_sz = usz;
+    *out_delta = aligned_off - mem->offset;
+    if (pir_tinfo.is_big_endian)
+      *out_shift = usz * 8 - (int)(byte_in_word * 8 + eff_off) - mem->bit_width;
+    else
+      *out_shift = (int)(byte_in_word * 8 + eff_off);
+    return true;
+  }
+  return false;
+}
+
+static PirVal emit_bitfield_load(PirVal addr, Member *mem, bool is_vol, Node *bf_node, int32_t base_al) {
   if (is_bitint_mem(mem->ty) || mem->bit_width > 64)
     error("wide _BitInt(>64) bit-field is not yet supported in PIR backend");
   ensure_open_block();
+
+  int32_t unit_sz = 0;
+  int64_t delta = 0;
+  int shift = 0;
+  if (!is_vol && pick_aligned_bf_unit(bf_node, mem, base_al, &unit_sz, &delta, &shift)) {
+    const char *ut = (unit_sz == 8) ? "i64" : (unit_sz == 4) ? "i32" : (unit_sz == 2) ? "i16" : "i8";
+    PirVal wp = emit_ptr_add_imm(addr, delta);
+    int raw = new_tid();
+    sb_printf(&fc->body_sb, "    %%t%d = load.%s %%t%d, align %d\n", raw, ut, wp.id, unit_sz);
+    int w64 = raw;
+    if (unit_sz < 8) {
+      w64 = new_tid();
+      sb_printf(&fc->body_sb, "    %%t%d = zext.i64 %%t%d\n", w64, raw);
+    }
+    if (shift > 0) {
+      int s = new_tid();
+      sb_printf(&fc->body_sb, "    %%t%d = shr.i64 %%t%d, %d\n", s, w64, shift);
+      w64 = s;
+    }
+    return emit_bitfield_result(w64, mem);
+  }
+
   const char *vsuf = is_vol ? " [volatile]" : "";
   int32_t byte_skip = mem->bit_offset / 8;
   int32_t eff_off = mem->bit_offset % 8;
@@ -1727,7 +1901,7 @@ static PirVal emit_bitfield_load(PirVal addr, Member *mem, bool is_vol) {
   return emit_bitfield_result(acc, mem);
 }
 
-static PirVal emit_bitfield_store(PirVal val, PirVal addr, Member *mem, bool is_vol) {
+static PirVal emit_bitfield_store(PirVal val, PirVal addr, Member *mem, bool is_vol, Node *bf_node, int32_t base_al) {
   if (is_bitint_mem(mem->ty) || mem->bit_width > 64)
     error("wide _BitInt(>64) bit-field is not yet supported in PIR backend");
   ensure_open_block();
@@ -1748,12 +1922,51 @@ static PirVal emit_bitfield_store(PirVal val, PirVal addr, Member *mem, bool is_
     sb_printf(&fc->body_sb, "    %%t%d = zext.i64 %%t%d\n", v64, nb);
   }
 
+  uint64_t val_mask = (mem->bit_width >= 64) ? ~UINT64_C(0) : ((UINT64_C(1) << mem->bit_width) - 1);
+
+  int32_t unit_sz = 0;
+  int64_t delta = 0;
+  int shift = 0;
+  if (!is_vol && pick_aligned_bf_unit(bf_node, mem, base_al, &unit_sz, &delta, &shift)) {
+    const char *ut = (unit_sz == 8) ? "i64" : (unit_sz == 4) ? "i32" : (unit_sz == 2) ? "i16" : "i8";
+    PirVal wp = emit_ptr_add_imm(addr, delta);
+    int merged;
+    if (shift == 0 && mem->bit_width == unit_sz * 8) {
+      merged = v64;
+    } else {
+      int raw = new_tid();
+      sb_printf(&fc->body_sb, "    %%t%d = load.%s %%t%d, align %d\n", raw, ut, wp.id, unit_sz);
+      int old64 = raw;
+      if (unit_sz < 8) {
+        old64 = new_tid();
+        sb_printf(&fc->body_sb, "    %%t%d = zext.i64 %%t%d\n", old64, raw);
+      }
+      uint64_t clear_mask = ~(val_mask << shift);
+      int cleared = new_tid();
+      sb_printf(&fc->body_sb, "    %%t%d = and.i64 %%t%d, 0x%" PRIx64 "\n", cleared, old64, clear_mask);
+      int masked = new_tid();
+      sb_printf(&fc->body_sb, "    %%t%d = and.i64 %%t%d, 0x%" PRIx64 "\n", masked, v64, val_mask);
+      int shifted = masked;
+      if (shift > 0) {
+        shifted = new_tid();
+        sb_printf(&fc->body_sb, "    %%t%d = shl.i64 %%t%d, %d\n", shifted, masked, shift);
+      }
+      merged = new_tid();
+      sb_printf(&fc->body_sb, "    %%t%d = or.i64 %%t%d, %%t%d\n", merged, cleared, shifted);
+    }
+    int st_v = merged;
+    if (unit_sz < 8) {
+      st_v = new_tid();
+      sb_printf(&fc->body_sb, "    %%t%d = trunc.%s %%t%d\n", st_v, ut, merged);
+    }
+    sb_printf(&fc->body_sb, "    store.%s %%t%d, %%t%d, align %d\n", ut, st_v, wp.id, unit_sz);
+    return emit_bitfield_result(v64, mem);
+  }
+
   int32_t byte_skip = mem->bit_offset / 8;
   int32_t eff_off = mem->bit_offset % 8;
   int32_t fp = (eff_off + mem->bit_width + 7) / 8;
   addr = emit_ptr_add_imm(addr, byte_skip);
-
-  uint64_t val_mask = (mem->bit_width >= 64) ? ~UINT64_C(0) : ((UINT64_C(1) << mem->bit_width) - 1);
 
   if (pir_tinfo.is_big_endian) {
     int32_t trail = fp * 8 - eff_off - mem->bit_width;
@@ -2072,7 +2285,8 @@ static PirVal emit_load_node(Node *node, PirVal addr) {
   if (is_bitfield(node)) {
     bool is_vol = ((node->ty->qual & Q_VOLATILE) != 0) ||
                   ((node->m.member->ty->qual & Q_VOLATILE) != 0);
-    return emit_bitfield_load(addr, node->m.member, is_vol);
+    int32_t base_al = node->m.lhs ? effective_lval_align(node->m.lhs) : 1;
+    return emit_bitfield_load(addr, node->m.member, is_vol, node, base_al);
   }
   if (is_mem_val_ty(node->ty) && (node->ty->qual & Q_ATOMIC) && node->ty->size > 0)
     return emit_atomic_mem_op(AT_LOAD, addr, pir_void_val(), 1, node->ty);
@@ -2088,7 +2302,9 @@ static PirVal emit_load_node(Node *node, PirVal addr) {
       node->ty->kind == TY_VLA || node->ty->kind == TY_FUNC)
     return addr;
   int32_t al = effective_lval_align(node);
-  return emit_load_scalar(addr, node->ty, al);
+  int64_t sz = node->ty->size > 0 ? node->ty->size : 1;
+  return emit_load_scalar_ex(addr, node->ty, al, node->mem_order,
+                             is_known_aligned_atomic_lval(node, sz));
 }
 
 static PirVal emit_store_node(Node *lhs, PirVal val, PirVal addr, Node *rhs_node) {
@@ -2096,7 +2312,8 @@ static PirVal emit_store_node(Node *lhs, PirVal val, PirVal addr, Node *rhs_node
   if (is_bitfield(lhs)) {
     bool is_vol = ((lhs->ty->qual & Q_VOLATILE) != 0) ||
                   ((lhs->m.member->ty->qual & Q_VOLATILE) != 0);
-    return emit_bitfield_store(val, addr, lhs->m.member, is_vol);
+    int32_t base_al = lhs->m.lhs ? effective_lval_align(lhs->m.lhs) : 1;
+    return emit_bitfield_store(val, addr, lhs->m.member, is_vol, lhs, base_al);
   }
   if (is_mem_val_ty(lhs->ty) && (lhs->ty->qual & Q_ATOMIC)) {
     int64_t orig_sz = atomic_unqual_size(lhs->ty);
@@ -2125,14 +2342,22 @@ static PirVal emit_store_node(Node *lhs, PirVal val, PirVal addr, Node *rhs_node
       if (is_vol) {
         emit_volatile_mem_chunks(addr, val, false, copy_sz, p2, false, true);
       } else {
-        sb_printf(&fc->body_sb, "    memmove %%t%d, %%t%d, %" PRIi64 ", align %d\n",
-                  addr.id, val.id, copy_sz, p2);
+        bool disjoint =
+            (rhs_node && (rhs_node->kind == ND_FUNCALL || rhs_node->kind == ND_EXCH ||
+                          (rhs_node->kind == ND_VAR &&
+                           (rhs_node->m.var->is_string_lit || rhs_node->m.var->is_compound_lit)) ||
+                          (lhs->kind == ND_VAR && rhs_node->kind == ND_VAR &&
+                           lhs->m.var != rhs_node->m.var)));
+        sb_printf(&fc->body_sb, "    %s %%t%d, %%t%d, %" PRIi64 ", align %d\n",
+                  disjoint ? "memcpy" : "memmove", addr.id, val.id, copy_sz, p2);
       }
     }
     return is_vol ? val : addr;
   }
   int32_t al = effective_lval_align(lhs);
-  emit_store_scalar(val, addr, lhs->ty, al);
+  int64_t sz = lhs->ty->size > 0 ? lhs->ty->size : 1;
+  emit_store_scalar_ex(val, addr, lhs->ty, al, lhs->mem_order,
+                       is_known_aligned_atomic_lval(lhs, sz));
   return val;
 }
 
@@ -2276,6 +2501,63 @@ static bool can_use_direct_call(Obj *direct, Type *fnty, Obj *call_args) {
   }
 }
 
+static bool try_lower_stdlib_call(Obj *direct, int arg_cnt, PirVal *arg_vals,
+                                  Type **arg_tys, Type *rty, PirVal *out) {
+  if (opt_no_builtin || !direct || direct->is_definition || direct->is_static ||
+      direct->is_weak || !direct->name)
+    return false;
+  const char *name = direct->name;
+  const char *op = NULL;
+  const char *want_ty = NULL;
+  int want_args = 0;
+
+  if (arg_cnt == 1) {
+    if (!strcmp(name, "fabs") && rty->kind == TY_DOUBLE)       { op = "fabs";   want_ty = "f64"; want_args = 1; }
+    else if (!strcmp(name, "fabsf") && rty->kind == TY_FLOAT)  { op = "fabs";   want_ty = "f32"; want_args = 1; }
+    else if (!strcmp(name, "floor") && rty->kind == TY_DOUBLE) { op = "floor";  want_ty = "f64"; want_args = 1; }
+    else if (!strcmp(name, "floorf") && rty->kind == TY_FLOAT) { op = "floor";  want_ty = "f32"; want_args = 1; }
+    else if (!strcmp(name, "ceil") && rty->kind == TY_DOUBLE)  { op = "ceil";   want_ty = "f64"; want_args = 1; }
+    else if (!strcmp(name, "ceilf") && rty->kind == TY_FLOAT)  { op = "ceil";   want_ty = "f32"; want_args = 1; }
+    else if (!strcmp(name, "trunc") && rty->kind == TY_DOUBLE) { op = "ftrunc"; want_ty = "f64"; want_args = 1; }
+    else if (!strcmp(name, "truncf") && rty->kind == TY_FLOAT) { op = "ftrunc"; want_ty = "f32"; want_args = 1; }
+    else if (!strcmp(name, "round") && rty->kind == TY_DOUBLE) { op = "round";  want_ty = "f64"; want_args = 1; }
+    else if (!strcmp(name, "roundf") && rty->kind == TY_FLOAT) { op = "round";  want_ty = "f32"; want_args = 1; }
+    else if (!opt_math_errno && !strcmp(name, "sqrt") && rty->kind == TY_DOUBLE)  { op = "fsqrt"; want_ty = "f64"; want_args = 1; }
+    else if (!opt_math_errno && !strcmp(name, "sqrtf") && rty->kind == TY_FLOAT)  { op = "fsqrt"; want_ty = "f32"; want_args = 1; }
+    else if (!strcmp(name, "abs") && rty->kind == TY_INT && !rty->is_unsigned)        { op = "abs"; want_ty = pir_scalar_ty_name(rty); want_args = 1; }
+    else if (!strcmp(name, "labs") && rty->kind == TY_LONG && !rty->is_unsigned)      { op = "abs"; want_ty = pir_scalar_ty_name(rty); want_args = 1; }
+    else if (!strcmp(name, "llabs") && rty->kind == TY_LONGLONG && !rty->is_unsigned) { op = "abs"; want_ty = pir_scalar_ty_name(rty); want_args = 1; }
+  } else if (arg_cnt == 2) {
+    if (!strcmp(name, "fmin") && rty->kind == TY_DOUBLE)       { op = "fmin"; want_ty = "f64"; want_args = 2; }
+    else if (!strcmp(name, "fminf") && rty->kind == TY_FLOAT)  { op = "fmin"; want_ty = "f32"; want_args = 2; }
+    else if (!strcmp(name, "fmax") && rty->kind == TY_DOUBLE)  { op = "fmax"; want_ty = "f64"; want_args = 2; }
+    else if (!strcmp(name, "fmaxf") && rty->kind == TY_FLOAT)  { op = "fmax"; want_ty = "f32"; want_args = 2; }
+  } else if (arg_cnt == 3 && !opt_math_errno) {
+    if (!strcmp(name, "fma") && rty->kind == TY_DOUBLE)        { op = "fma"; want_ty = "f64"; want_args = 3; }
+    else if (!strcmp(name, "fmaf") && rty->kind == TY_FLOAT)   { op = "fma"; want_ty = "f32"; want_args = 3; }
+  }
+  if (!op || arg_cnt != want_args)
+    return false;
+  for (int i = 0; i < want_args; i++) {
+    if (!arg_vals[i].ty || strcmp(arg_vals[i].ty, want_ty) != 0 ||
+        !arg_tys[i] || arg_tys[i]->kind != rty->kind ||
+        arg_tys[i]->is_unsigned != rty->is_unsigned)
+      return false;
+  }
+  ensure_open_block();
+  int r = new_tid();
+  if (want_args == 1)
+    sb_printf(&fc->body_sb, "    %%t%d = %s.%s %%t%d\n", r, op, want_ty, arg_vals[0].id);
+  else if (want_args == 2)
+    sb_printf(&fc->body_sb, "    %%t%d = %s.%s %%t%d, %%t%d\n", r, op, want_ty, arg_vals[0].id, arg_vals[1].id);
+  else
+    sb_printf(&fc->body_sb, "    %%t%d = %s.%s %%t%d, %%t%d, %%t%d%s\n",
+              r, op, want_ty, arg_vals[0].id, arg_vals[1].id, arg_vals[2].id,
+              opt_fast_math ? " [fast]" : "");
+  *out = (PirVal){r, want_ty};
+  return true;
+}
+
 static PirVal gen_funcall(Node *node) {
   ensure_open_block();
   Type *fnty = get_func_ty(node->call.expr);
@@ -2284,9 +2566,7 @@ static PirVal gen_funcall(Node *node) {
   bool use_direct_sig = !use_direct && direct != NULL;
 
   PirVal fn_ptr = pir_void_val();
-  if (use_direct || use_direct_sig) {
-    fc_add_ref(direct);
-  } else {
+  if (!use_direct && !use_direct_sig) {
     fn_ptr = gen_expr(node->call.expr);
   }
 
@@ -2379,6 +2659,18 @@ static PirVal gen_funcall(Node *node) {
   }
 
   Type *rty = node->ty;
+  if (use_direct) {
+    PirVal intrin_res;
+    if (try_lower_stdlib_call(direct, arg_cnt, arg_vals, arg_tys, rty, &intrin_res)) {
+      free(arg_vals);
+      free(arg_tys);
+      return intrin_res;
+    }
+    fc_add_ref(direct);
+  } else if (use_direct_sig) {
+    fc_add_ref(direct);
+  }
+
   bool has_retbuf = is_mem_val_ty(rty) && rty->size > 0;
   LocalInfo *rb_li = NULL;
   if (has_retbuf) {
@@ -2666,7 +2958,7 @@ static PirVal emit_load_local_slot(LocalInfo *li, Type *ty) {
   char lbuf[32];
   snprintf(lbuf, sizeof(lbuf), "%%loc_%d", li->slot_id);
   if (ty->qual & Q_ATOMIC) {
-    emit_atomic_scalar_raw(AT_LOAD, r, pt, -1, lbuf);
+    emit_atomic_scalar_raw(AT_LOAD, r, pt, -1, lbuf, 5);
   } else {
     sb_printf(&fc->body_sb, "    %%t%d = load.%s %s, align %d%s\n",
               r, pt, lbuf, p2, (ty->qual & Q_VOLATILE) ? " [volatile]" : "");
@@ -2683,7 +2975,7 @@ static void emit_store_local_slot(PirVal val, LocalInfo *li, Type *ty) {
   char lbuf[32];
   snprintf(lbuf, sizeof(lbuf), "%%loc_%d", li->slot_id);
   if (ty->qual & Q_ATOMIC) {
-    emit_atomic_scalar_raw(AT_STORE, -1, pt, val.id, lbuf);
+    emit_atomic_scalar_raw(AT_STORE, -1, pt, val.id, lbuf, 5);
   } else {
     sb_printf(&fc->body_sb, "    store.%s %%t%d, %s, align %d%s\n",
               pt, val.id, lbuf, p2, (ty->qual & Q_VOLATILE) ? " [volatile]" : "");
@@ -2694,7 +2986,7 @@ static int emit_cas_inline_attempt(PirVal addr, PirVal old_ptr, PirVal eff_old, 
                                    Node *new_node, const char *it, bool is_agg_cas, bool is_fp,
                                    bool pad_old, bool pad_new, int64_t old_sz, int32_t stage_al,
                                    int32_t p2_old, const char *done_pfx, int done_bid,
-                                   bool pass_ok_arg) {
+                                   bool pass_ok_arg, uint8_t order) {
   int exp_id = new_tid();
   sb_printf(&fc->body_sb, "    %%t%d = load.%s %%t%d, align %d\n", exp_id, it, eff_old.id, p2_old);
   int new_id = eff_new.id;
@@ -2709,8 +3001,9 @@ static int emit_cas_inline_attempt(PirVal addr, PirVal old_ptr, PirVal eff_old, 
   }
   int actual = new_tid(), ok = new_tid();
   sb_printf(&fc->body_sb,
-            "    %%t%d, %%t%d = atomic_cmpxchg.%s %%t%d, %%t%d, %%t%d [seq_cst, seq_cst]\n",
-            actual, ok, it, addr.id, exp_id, new_id);
+            "    %%t%d, %%t%d = atomic_cmpxchg.%s %%t%d, %%t%d, %%t%d [%s, %s]\n",
+            actual, ok, it, addr.id, exp_id, new_id,
+            pir_order_str(order, true, true), pir_cas_fail_order_str(order));
   int b_fail = new_bid();
   if (pass_ok_arg) {
     sb_printf(&fc->body_sb, "    br %%t%d, %s_%d(%%t%d), cas_fail_%d\n",
@@ -2797,21 +3090,64 @@ static PirVal gen_expr(Node *node) {
   case ND_CLZ:
   case ND_CTZ:
   case ND_POPCNT:
-  case ND_BSWAP: {
+  case ND_BSWAP:
+  case ND_BITREV:
+  case ND_ABS:
+  case ND_FABS:
+  case ND_FSQRT:
+  case ND_FLOOR:
+  case ND_CEIL:
+  case ND_FTRUNC:
+  case ND_ROUND: {
     PirVal lv = gen_expr(node->m.lhs);
     ensure_open_block();
     const char *op = node->kind == ND_CLZ ? "clz"
                    : node->kind == ND_CTZ ? "ctz"
-                   : node->kind == ND_POPCNT ? "popcnt" : "bswap";
+                   : node->kind == ND_POPCNT ? "popcnt"
+                   : node->kind == ND_BSWAP ? "bswap"
+                   : node->kind == ND_BITREV ? "bitrev"
+                   : node->kind == ND_ABS ? "abs"
+                   : node->kind == ND_FABS ? "fabs"
+                   : node->kind == ND_FSQRT ? "fsqrt"
+                   : node->kind == ND_FLOOR ? "floor"
+                   : node->kind == ND_CEIL ? "ceil"
+                   : node->kind == ND_FTRUNC ? "ftrunc" : "round";
+    const char *nz = (node->kind == ND_CLZ || node->kind == ND_CTZ) ? " [nonzero]" : "";
     int r = new_tid();
-    sb_printf(&fc->body_sb, "    %%t%d = %s.%s %%t%d\n", r, op, lv.ty, lv.id);
+    sb_printf(&fc->body_sb, "    %%t%d = %s.%s %%t%d%s\n", r, op, lv.ty, lv.id, nz);
     PirVal res = {r, lv.ty};
-    if (node->kind != ND_BSWAP) {
+    if (node->kind == ND_CLZ || node->kind == ND_CTZ || node->kind == ND_POPCNT) {
       const char *rt = pir_scalar_ty_name(node->ty);
       if (strcmp(res.ty, rt) != 0)
         res = emit_cast_val(res, node->m.lhs->ty, node->ty);
     }
     return res;
+  }
+
+  case ND_ROTL:
+  case ND_ROTR:
+  case ND_FMIN:
+  case ND_FMAX: {
+    PirVal lv = gen_expr(node->m.lhs);
+    PirVal rv = gen_expr(node->m.rhs);
+    ensure_open_block();
+    const char *op = node->kind == ND_ROTL ? "rotl"
+                   : node->kind == ND_ROTR ? "rotr"
+                   : node->kind == ND_FMIN ? "fmin" : "fmax";
+    int r = new_tid();
+    sb_printf(&fc->body_sb, "    %%t%d = %s.%s %%t%d, %%t%d\n", r, op, lv.ty, lv.id, rv.id);
+    return (PirVal){r, lv.ty};
+  }
+
+  case ND_FMA: {
+    PirVal av = gen_expr(node->m.lhs);
+    PirVal bv = gen_expr(node->m.rhs);
+    PirVal cv = gen_expr(node->m.target);
+    ensure_open_block();
+    int r = new_tid();
+    sb_printf(&fc->body_sb, "    %%t%d = fma.%s %%t%d, %%t%d, %%t%d%s\n",
+              r, av.ty, av.id, bv.id, cv.id, opt_fast_math ? " [fast]" : "");
+    return (PirVal){r, av.ty};
   }
 
   case ND_NUM: {
@@ -3247,8 +3583,79 @@ static PirVal gen_expr(Node *node) {
   }
 
   case ND_THREAD_FENCE:
-    sb_printf(&fc->body_sb, "    fence [seq_cst]\n");
+    if (node->mem_order == 1)
+      return pir_void_val();
+    sb_printf(&fc->body_sb, "    fence [%s]\n", pir_order_str(node->mem_order, true, true));
     return pir_void_val();
+
+  case ND_ATOMIC_RMW: {
+    PirVal addr = gen_expr(node->m.lhs);
+    PirVal val = gen_expr(node->m.rhs);
+    Type *ty = node->ty;
+    const char *it = pir_scalar_ty_name(ty);
+    int64_t sz = ty->size > 0 ? ty->size : (pir_ty_bits(it) / 8);
+    const char *rmw_name = node->arith_kind == ND_ADD ? "add"
+                         : node->arith_kind == ND_SUB ? "sub"
+                         : node->arith_kind == ND_BITAND ? "and"
+                         : node->arith_kind == ND_BITOR ? "or"
+                         : node->arith_kind == ND_BITXOR ? "xor" : "nand";
+    const char *ord_s = pir_order_str(node->mem_order, true, true);
+    bool aligned = is_known_aligned_atomic_ptr(node->m.lhs, sz);
+    ensure_open_block();
+
+    int old_id;
+    if (sz > 1 && !aligned) {
+      AtomicAlignBlocks ab = emit_atomic_align_begin(addr, sz, "rmw");
+      int rf = new_tid();
+      sb_printf(&fc->body_sb, "    %%t%d = atomic_rmw.%s.%s %%t%d, %%t%d [%s]\n",
+                rf, rmw_name, it, addr.id, val.id, ord_s);
+      emit_atomic_align_slow(&ab, "rmw", rf);
+      need_atomic_lock_helpers = true;
+      int lp = new_tid();
+      sb_printf(&fc->body_sb, "    %%t%d = call @__pir_atomic_lock(%%t%d)\n", lp, addr.id);
+      int b64 = emit_load_bytes(addr, (int32_t)sz, "", pir_tinfo.is_big_endian);
+      int rs = b64;
+      if (sz < 8) {
+        rs = new_tid();
+        sb_printf(&fc->body_sb, "    %%t%d = trunc.%s %%t%d\n", rs, it, b64);
+      }
+      int nv = new_tid();
+      if (node->arith_kind == ND_BITNOT) {
+        int a1 = new_tid();
+        sb_printf(&fc->body_sb, "    %%t%d = and.%s %%t%d, %%t%d\n", a1, it, rs, val.id);
+        sb_printf(&fc->body_sb, "    %%t%d = xor.%s %%t%d, -1\n", nv, it, a1);
+      } else {
+        sb_printf(&fc->body_sb, "    %%t%d = %s.%s %%t%d, %%t%d\n", nv, rmw_name, it, rs, val.id);
+      }
+      int nv64 = nv;
+      if (sz < 8) {
+        nv64 = new_tid();
+        sb_printf(&fc->body_sb, "    %%t%d = zext.i64 %%t%d\n", nv64, nv);
+      }
+      emit_store_bytes(addr, nv64, (int32_t)sz, "", pir_tinfo.is_big_endian);
+      int c0 = new_tid();
+      sb_printf(&fc->body_sb, "    %%t%d = const.i32 0\n", c0);
+      sb_printf(&fc->body_sb, "    atomic_store.i32 %%t%d, %%t%d [release]\n", c0, lp);
+      old_id = new_tid();
+      emit_atomic_align_end(&ab, "rmw", rs, old_id, it);
+    } else {
+      old_id = new_tid();
+      sb_printf(&fc->body_sb, "    %%t%d = atomic_rmw.%s.%s %%t%d, %%t%d [%s]\n",
+                old_id, rmw_name, it, addr.id, val.id, ord_s);
+    }
+
+    if (node->no_label)
+      return (PirVal){old_id, it};
+    int res_id = new_tid();
+    if (node->arith_kind == ND_BITNOT) {
+      int a1 = new_tid();
+      sb_printf(&fc->body_sb, "    %%t%d = and.%s %%t%d, %%t%d\n", a1, it, old_id, val.id);
+      sb_printf(&fc->body_sb, "    %%t%d = xor.%s %%t%d, -1\n", res_id, it, a1);
+    } else {
+      sb_printf(&fc->body_sb, "    %%t%d = %s.%s %%t%d, %%t%d\n", res_id, rmw_name, it, old_id, val.id);
+    }
+    return (PirVal){res_id, it};
+  }
 
   case ND_EXCH: {
     PirVal addr = gen_expr(node->m.lhs);
@@ -3269,7 +3676,8 @@ static PirVal gen_expr(Node *node) {
     }
     const char *pt = is_flonum(ty) ? ((ty->kind == TY_FLOAT) ? "f32" : "f64") : pir_scalar_ty_name(ty);
     int64_t sz = ty->size > 0 ? ty->size : (pir_ty_bits(pt) / 8);
-    int r = emit_atomic_scalar_op(AT_EXCH, addr, val.id, pt, sz);
+    int r = emit_atomic_scalar_op(AT_EXCH, addr, val.id, pt, sz, node->mem_order,
+                                  is_known_aligned_atomic_ptr(node->m.lhs, sz));
     PirVal v = {r, pt};
     return is_flonum(ty) ? v : emit_bitint_norm(v, node->ty);
   }
@@ -3324,11 +3732,11 @@ static PirVal gen_expr(Node *node) {
     int32_t p2_old = align_floor_pow2(old_al);
 
     int64_t cas_sz = ty->size > 0 ? ty->size : (pir_ty_bits(it) / 8);
-    if (cas_sz > 1 && cas_sz <= 16) {
+    if (cas_sz > 1 && cas_sz <= 16 && !is_known_aligned_atomic_ptr(node->cas.addr, cas_sz)) {
       AtomicAlignBlocks ab = emit_atomic_align_begin(addr, cas_sz, "cas");
       (void)emit_cas_inline_attempt(addr, old_ptr, eff_old, eff_new, node->cas.new_val,
                                     it, is_agg_cas, is_fp, pad_old, pad_new, old_sz,
-                                    stage_al, p2_old, "cas_merge", ab.b_done, true);
+                                    stage_al, p2_old, "cas_merge", ab.b_done, true, node->mem_order);
       sb_printf(&fc->body_sb, "\ncas_slow_%d:\n", ab.b_slow);
       fc->terminated = false;
       PirVal des_p = eff_new;
@@ -3350,7 +3758,7 @@ static PirVal gen_expr(Node *node) {
     int b_done = new_bid();
     int ok = emit_cas_inline_attempt(addr, old_ptr, eff_old, eff_new, node->cas.new_val,
                                      it, is_agg_cas, is_fp, pad_old, pad_new, old_sz,
-                                     stage_al, p2_old, "cas_ok", b_done, false);
+                                     stage_al, p2_old, "cas_ok", b_done, false, node->mem_order);
     sb_printf(&fc->body_sb, "\ncas_ok_%d:\n", b_done);
     fc->terminated = false;
     PirVal v = {ok, "i8"};
@@ -3459,8 +3867,8 @@ static PirVal gen_expr(Node *node) {
           }
         }
         int r = new_tid();
-        sb_printf(&fc->body_sb, "    %%t%d = fma.%s %%t%d, %%t%d, %%t%d\n",
-                  r, a.ty, a.id, b.id, cv.id);
+        sb_printf(&fc->body_sb, "    %%t%d = fma.%s %%t%d, %%t%d, %%t%d%s\n",
+                  r, a.ty, a.id, b.id, cv.id, opt_fast_math ? " [fast]" : "");
         PirVal v = {r, a.ty};
         return v;
       }
@@ -3473,13 +3881,14 @@ static PirVal gen_expr(Node *node) {
     Type *lty = node->m.lhs->ty;
     Type *rty = node->m.rhs->ty;
 
-    /* Pointer arithmetic */
+    /* Pointer arithmetic (C99/C17 §6.5.6p8: in-bounds within array or one-past-end) */
     const char *pit = pir_ptr_int_ty();
+    const char *ib = opt_fwrapv ? "" : " [inbounds]";
     if (node->kind == ND_ADD && (is_ptr(lty) || is_decay_ty(lty))) {
       if (strcmp(rv.ty, pit) != 0)
         rv = emit_cast_val(rv, rty, ty_ptrdiff_t);
       int r = new_tid();
-      sb_printf(&fc->body_sb, "    %%t%d = ptr_add.%s %%t%d, %%t%d\n", r, pit, lv.id, rv.id);
+      sb_printf(&fc->body_sb, "    %%t%d = ptr_add.%s %%t%d, %%t%d%s\n", r, pit, lv.id, rv.id, ib);
       PirVal v = {r, "ptr"};
       return v;
     }
@@ -3487,7 +3896,7 @@ static PirVal gen_expr(Node *node) {
       if (strcmp(lv.ty, pit) != 0)
         lv = emit_cast_val(lv, lty, ty_ptrdiff_t);
       int r = new_tid();
-      sb_printf(&fc->body_sb, "    %%t%d = ptr_add.%s %%t%d, %%t%d\n", r, pit, rv.id, lv.id);
+      sb_printf(&fc->body_sb, "    %%t%d = ptr_add.%s %%t%d, %%t%d%s\n", r, pit, rv.id, lv.id, ib);
       PirVal v = {r, "ptr"};
       return v;
     }
@@ -3507,7 +3916,7 @@ static PirVal gen_expr(Node *node) {
       int neg = new_tid();
       int r = new_tid();
       sb_printf(&fc->body_sb, "    %%t%d = sub.%s 0, %%t%d\n", neg, pit, rv.id);
-      sb_printf(&fc->body_sb, "    %%t%d = ptr_add.%s %%t%d, %%t%d\n", r, pit, lv.id, neg);
+      sb_printf(&fc->body_sb, "    %%t%d = ptr_add.%s %%t%d, %%t%d%s\n", r, pit, lv.id, neg, ib);
       PirVal v = {r, "ptr"};
       return v;
     }
@@ -3645,7 +4054,8 @@ static PirVal gen_expr(Node *node) {
                      : (node->kind == ND_SUB) ? "fsub"
                      : (node->kind == ND_MUL) ? "fmul" : "fdiv";
       int r = new_tid();
-      sb_printf(&fc->body_sb, "    %%t%d = %s.%s %%t%d, %%t%d\n", r, op, lv.ty, lv.id, rv.id);
+      sb_printf(&fc->body_sb, "    %%t%d = %s.%s %%t%d, %%t%d%s\n",
+                r, op, lv.ty, lv.id, rv.id, opt_fast_math ? " [fast]" : "");
       PirVal v = {r, lv.ty};
       return v;
     }
@@ -3766,6 +4176,32 @@ static void name_labels(Node *lbl) {
     lbl->lbl.id = ++fc->next_blk;
 }
 
+static int8_t expr_expect_hint(Node *n) {
+  int8_t flip = 1;
+  while (n) {
+    if (n->expect_hint != 0)
+      return (int8_t)(n->expect_hint * flip);
+    if (n->kind == ND_CAST && n->m.lhs) {
+      n = n->m.lhs;
+      continue;
+    }
+    if (n->kind == ND_NOT && n->m.lhs) {
+      flip = (int8_t)-flip;
+      n = n->m.lhs;
+      continue;
+    }
+    if ((n->kind == ND_NE || n->kind == ND_EQ) && n->m.lhs && n->m.rhs &&
+        n->m.rhs->kind == ND_NUM && n->m.rhs->num.val == 0) {
+      if (n->kind == ND_EQ)
+        flip = (int8_t)-flip;
+      n = n->m.lhs;
+      continue;
+    }
+    break;
+  }
+  return 0;
+}
+
 static void gen_stmt(Node *node) {
   if (!node)
     return;
@@ -3788,18 +4224,47 @@ static void gen_stmt(Node *node) {
 
   case ND_IF: {
     int c = new_bid();
+    int8_t hint = expr_expect_hint(node->ctrl.cond);
     PirVal cv = gen_expr(node->ctrl.cond);
     PirVal cb = emit_to_bool_i8_al(cv, node->ctrl.cond->ty, effective_lval_align(node->ctrl.cond));
     if (node->ctrl.els) {
       sb_printf(&fc->body_sb, "    br %%t%d, if_t_%d, if_e_%d\n", cb.id, c, c);
       fc->terminated = true;
+      if (hint < 0) {
+        sb_printf(&fc->body_sb, "\nif_e_%d:\n", c);
+        fc->terminated = false;
+        gen_stmt(node->ctrl.els);
+        emit_jmp_id("if_end", c);
+        sb_printf(&fc->body_sb, "\nif_t_%d:\n", c);
+        fc->terminated = false;
+        gen_stmt(node->ctrl.then);
+        emit_label_id("if_end", c);
+      } else {
+        sb_printf(&fc->body_sb, "\nif_t_%d:\n", c);
+        fc->terminated = false;
+        gen_stmt(node->ctrl.then);
+        emit_jmp_id("if_end", c);
+        sb_printf(&fc->body_sb, "\nif_e_%d:\n", c);
+        fc->terminated = false;
+        gen_stmt(node->ctrl.els);
+        emit_label_id("if_end", c);
+      }
+    } else if (hint < 0 && !fc->in_cold) {
+      sb_printf(&fc->body_sb, "    br %%t%d, if_t_%d, if_end_%d\n", cb.id, c, c);
+      fc->terminated = true;
+      SBuf saved_body = fc->body_sb;
+      fc->body_sb = fc->cold_sb;
+      fc->in_cold = true;
+      fc->last_file_no = -1;
       sb_printf(&fc->body_sb, "\nif_t_%d:\n", c);
       fc->terminated = false;
       gen_stmt(node->ctrl.then);
       emit_jmp_id("if_end", c);
-      sb_printf(&fc->body_sb, "\nif_e_%d:\n", c);
-      fc->terminated = false;
-      gen_stmt(node->ctrl.els);
+      fc->cold_sb = fc->body_sb;
+      fc->body_sb = saved_body;
+      fc->in_cold = false;
+      fc->last_file_no = -1;
+      fc->terminated = true;
       emit_label_id("if_end", c);
     } else {
       sb_printf(&fc->body_sb, "    br %%t%d, if_t_%d, if_end_%d\n", cb.id, c, c);
@@ -4482,6 +4947,8 @@ void emit_text(Obj *fn) {
     sb_printf(&hdr, ", noreturn");
   if (fn->returns_twice)
     sb_printf(&hdr, ", returns_twice");
+  if ((fn->is_pure || fn->is_const) && !ctx.has_retbuf && !fn->is_noreturn && !fn->returns_twice)
+    sb_printf(&hdr, ", readonly");
   if (fn->is_noinline)
     sb_printf(&hdr, ", noinline");
   else if (fn->is_inline || fn->is_always_inline)
@@ -4539,6 +5006,8 @@ void emit_text(Obj *fn) {
     sb_append(&full, ctx.entry_sb.buf, ctx.entry_sb.len);
   if (ctx.body_sb.len)
     sb_append(&full, ctx.body_sb.buf, ctx.body_sb.len);
+  if (ctx.cold_sb.len)
+    sb_append(&full, ctx.cold_sb.buf, ctx.cold_sb.len);
   sb_printf(&full, ".endproc\n\n");
 
   fn->output = calloc(1, sizeof(FuncObj));
@@ -4592,6 +5061,7 @@ void emit_text(Obj *fn) {
   sb_free(&hdr);
   sb_free(&ctx.entry_sb);
   sb_free(&ctx.body_sb);
+  sb_free(&ctx.cold_sb);
   free(ctx.locals);
   fc = NULL;
 }
@@ -4638,6 +5108,11 @@ static void emit_extern_decl(SBuf *sb, Obj *var) {
       sb_printf(sb, ", noreturn");
     if (var->returns_twice)
       sb_printf(sb, ", returns_twice");
+    if ((var->is_pure || var->is_const) && !var->is_noreturn && !var->returns_twice) {
+      Type *er = abi_ret_type(var->ty->return_ty);
+      if (!(is_mem_val_ty(er) && er->size > 0))
+        sb_printf(sb, ", readonly");
+    }
     sb_printf(sb, "\n");
   } else {
     int32_t al = var->alt_align ? var->alt_align : (var->ty->align > 0 ? var->ty->align : 1);
@@ -4962,7 +5437,7 @@ int codegen(Obj *prog, FILE *out) {
     const char *pit = pir_ptr_int_ty();
     fprintf(out,
       "\n"
-      ".proc @__pir_atomic_lock (%%addr: ptr) : ptr\n"
+      ".proc @__pir_atomic_lock (%%addr: ptr) : ptr, noinline\n"
       "entry:\n"
       "    %%pi = ptrtoint.%s %%addr\n"
       "    %%sh = shr.%s %%pi, 4\n"
@@ -4979,7 +5454,7 @@ int codegen(Obj *prog, FILE *out) {
       "done:\n"
       "    ret %%lp\n"
       ".endproc\n\n"
-      ".proc @__pir_atomic_copy_n (%%laddr: ptr, %%dst: ptr, %%src: ptr, %%sz: %s) : void\n"
+      ".proc @__pir_atomic_copy_n (%%laddr: ptr, %%dst: ptr, %%src: ptr, %%sz: %s) : void, noinline\n"
       "entry:\n"
       "    %%lp = call @__pir_atomic_lock(%%laddr)\n"
       "    %%z = const.%s 0\n"
@@ -4999,7 +5474,7 @@ int codegen(Obj *prog, FILE *out) {
       "    atomic_store.i32 %%c0, %%lp [release]\n"
       "    ret\n"
       ".endproc\n\n"
-      ".proc @__pir_atomic_exch_n (%%addr: ptr, %%newp: ptr, %%oldp: ptr, %%sz: %s) : void\n"
+      ".proc @__pir_atomic_exch_n (%%addr: ptr, %%newp: ptr, %%oldp: ptr, %%sz: %s) : void, noinline\n"
       "entry:\n"
       "    %%lp = call @__pir_atomic_lock(%%addr)\n"
       "    %%z = const.%s 0\n"
@@ -5022,7 +5497,7 @@ int codegen(Obj *prog, FILE *out) {
       "    atomic_store.i32 %%c0, %%lp [release]\n"
       "    ret\n"
       ".endproc\n\n"
-      ".proc @__pir_atomic_cas_n (%%addr: ptr, %%exp: ptr, %%des: ptr, %%sz: %s) : i8\n"
+      ".proc @__pir_atomic_cas_n (%%addr: ptr, %%exp: ptr, %%des: ptr, %%sz: %s) : i8, noinline\n"
       "entry:\n"
       "    %%lp = call @__pir_atomic_lock(%%addr)\n"
       "    %%z = const.%s 0\n"

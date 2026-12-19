@@ -237,5 +237,130 @@ EOF
 "$SLIMCC" --emit-pir "$TMPD/t5_gnu_i128.c" -o "$TMPD/t5_gnu_i128.pir"
 check "5c. GNU __atomic S3 / static i128 / switch u128 / ckd_sub u128->s32 (--interp -O2)" "$PIRC" --interp -O2 "$TMPD/t5_gnu_i128.pir"
 
+# ---------------------------------------------------------------------------
+# 6. Frontend optimization macros, PIR flags, builtins, atomics, bitfields
+# ---------------------------------------------------------------------------
+O3_MACROS="$("$SLIMCC" -O3 -E -dM -x c /dev/null)"
+O0_MACROS="$("$SLIMCC" -O0 -E -dM -x c /dev/null)"
+OS_MACROS="$("$SLIMCC" -Os -E -dM -x c /dev/null)"
+OF_MACROS="$("$SLIMCC" -Ofast -E -dM -x c /dev/null)"
+check "6a. -O3 defines __OPTIMIZE__ without __NO_INLINE__ or __GNUC__" bash -c '
+  grep -q "^#define __OPTIMIZE__ 1$" <<<"$1" &&
+  ! grep -q "^#define __NO_INLINE__" <<<"$1" &&
+  ! grep -q "^#define __GNUC__ " <<<"$1" &&
+  grep -q "^#define __NO_INLINE__ 1$" <<<"$2" &&
+  grep -q "^#define __OPTIMIZE_SIZE__ 1$" <<<"$3" &&
+  grep -q "^#define __FAST_MATH__ 1$" <<<"$4"
+' _ "$O3_MACROS" "$O0_MACROS" "$OS_MACROS" "$OF_MACROS"
+
+cat > "$TMPD/t6_flags.c" << 'EOF'
+#include <stdint.h>
+struct Pair { int a, b, c; };
+__attribute__((always_inline)) static int add1(int x) { return x + 1; }
+__attribute__((noinline, pure)) int rd_only(const int *p) { return *p; }
+int f2i(double d) { return (int)d; }
+int my_clz(unsigned x) { return __builtin_clz(x); }
+int ptr_idx(const struct Pair *p, int i) { return p[i].b; }
+int hot_cold(int x) {
+  if (__builtin_expect(x == 0, 0))
+    return -1;
+  return add1(x);
+}
+int copy_disjoint(void) { struct Pair a = {1, 2, 3}, b; b = a; return b.b; }
+void copy_alias(struct Pair *dst, const struct Pair *src) { *dst = *src; }
+double fmath(double a, double b) { return a * b + a; }
+EOF
+"$SLIMCC" -O3 --emit-pir "$TMPD/t6_flags.c" -o "$TMPD/t6_flags.pir"
+"$SLIMCC" -Ofast --emit-pir "$TMPD/t6_flags.c" -o "$TMPD/t6_flags_fast.pir"
+check "6b. PIR attributes, [unsafe]/[nonzero]/[inbounds]/[fast], memcpy/memmove verify" bash -c '
+  "$1" --verify-hir "$2" &&
+  "$1" --verify-hir "$3" &&
+  grep -q "@rd_only.*, readonly, noinline" "$2" &&
+  grep -q "fptosi.i32.*\[unsafe\]" "$2" &&
+  grep -q "clz.i32.*\[nonzero\]" "$2" &&
+  grep -q "ptr_add.i64.*\[inbounds\]" "$2" &&
+  grep -q "    memcpy " "$2" &&
+  grep -q "    memmove " "$2" &&
+  grep -q "\[fast\]" "$3"
+' _ "$PIRC" "$TMPD/t6_flags.pir" "$TMPD/t6_flags_fast.pir"
+
+cat > "$TMPD/t6_builtins.c" << 'EOF'
+#include <stdint.h>
+#include <stdlib.h>
+#include <math.h>
+int main(void) {
+  if (__builtin_bitreverse8(0x0du) != 0xb0u) return 1;
+  if (__builtin_bitreverse32(0x12345678u) != 0x1e6a2c48u) return 2;
+  if (__builtin_rotateleft32(0x12345678u, 8) != 0x34567812u) return 3;
+  if (__builtin_rotateright64(0x0123456789abcdefULL, 16) != 0xcdef0123456789abULL) return 4;
+  if (fabs(-3.5) != 3.5 || floor(2.9) != 2.0 || ceil(2.1) != 3.0) return 5;
+  if (trunc(-2.9) != -2.0 || round(-2.5) != -3.0) return 6;
+  if (fmin(4.0, 2.0) != 2.0 || fmax(4.0, 2.0) != 4.0) return 7;
+  if (abs(-42) != 42 || labs(-100L) != 100L || llabs(-200LL) != 200LL) return 8;
+  return 0;
+}
+EOF
+"$SLIMCC" -O2 --emit-pir "$TMPD/t6_builtins.c" -o "$TMPD/t6_builtins.pir"
+"$SLIMCC" -O2 -fno-builtin --emit-pir "$TMPD/t6_builtins.c" -o "$TMPD/t6_nobuiltin.pir"
+check "6c. Native bit/math/abs builtins & stdlib lowering (--interp -O2) + -fno-builtin" bash -c '
+  grep -q "bitrev.i32" "$2" && grep -q "rotl.i32" "$2" && grep -q "rotr.i64" "$2" &&
+  grep -q "floor.f64" "$2" && grep -q "round.f64" "$2" && grep -q "fmin.f64" "$2" &&
+  grep -q "call @floor" "$3" &&
+  "$1" --interp -O2 "$2"
+' _ "$PIRC" "$TMPD/t6_builtins.pir" "$TMPD/t6_nobuiltin.pir"
+
+cat > "$TMPD/t6_atomics.c" << 'EOF'
+#include <stdatomic.h>
+static _Atomic int g = 10;
+static int side = 0;
+static memory_order get_mo(memory_order m) { side += 7; return m; }
+int main(void) {
+  int old = atomic_fetch_add_explicit(&g, 5, memory_order_relaxed);
+  if (old != 10 || atomic_load_explicit(&g, memory_order_relaxed) != 15) return 1;
+  atomic_store_explicit(&g, 20, memory_order_release);
+  if (atomic_load_explicit(&g, memory_order_acquire) != 20) return 2;
+  atomic_thread_fence(memory_order_relaxed);
+  atomic_thread_fence(memory_order_acquire);
+  int v = atomic_fetch_sub_explicit(&g, 3, get_mo(memory_order_acq_rel));
+  if (v != 20 || atomic_load_explicit(&g, get_mo(memory_order_acquire)) != 17 || side != 14) return 3;
+  return 0;
+}
+EOF
+"$SLIMCC" -O2 --emit-pir "$TMPD/t6_atomics.c" -o "$TMPD/t6_atomics.pir"
+check "6d. Native atomic_rmw/load/store memory_order & side-effect eval (--interp -O2)" bash -c '
+  grep -q "atomic_rmw.add.i32.*\[relaxed\]" "$2" &&
+  grep -q "atomic_load.i32.*\[relaxed\]" "$2" &&
+  grep -q "atomic_store.i32.*\[release\]" "$2" &&
+  grep -q "fence \[acquire\]" "$2" &&
+  "$1" --interp -O2 "$2"
+' _ "$PIRC" "$TMPD/t6_atomics.pir"
+
+cat > "$TMPD/t6_bf.c" << 'EOF'
+struct BF { unsigned a:5, b:11, c:16; };
+struct ZeroBF { unsigned char a:5; unsigned char : 0; unsigned short b:11; };
+struct Mixed { char x; unsigned a:5, b:11; char y; };
+int main(void) {
+  struct BF s = { 19, 1357, 43210 };
+  if (s.a != 19 || s.b != 1357 || s.c != 43210) return 1;
+  s.b = 987;
+  if (s.a != 19 || s.b != 987 || s.c != 43210) return 2;
+  struct ZeroBF z = { 13, 777 };
+  z.b = 1234;
+  if (z.a != 13 || z.b != 1234) return 3;
+  struct Mixed m = { 7, 11, 555, 9 };
+  m.b = 888;
+  if (m.x != 7 || m.a != 11 || m.b != 888 || m.y != 9) return 4;
+  return 0;
+}
+EOF
+"$SLIMCC" -O2 --emit-pir "$TMPD/t6_bf.c" -o "$TMPD/t6_bf_le.pir"
+"$SLIMCC" -O2 --target=s390x-unknown-linux-gnu --emit-pir "$TMPD/t6_bf.c" -o "$TMPD/t6_bf_be.pir"
+check "6e. Aligned LE & BE (s390x) bitfields + zero-width/mixed safety (--interp -O2)" bash -c '
+  grep -q "load.i16.*align 2" "$2" &&
+  grep -q "store.i16.*align 2" "$2" &&
+  "$1" --interp -O2 "$2" &&
+  "$1" --target=s390x-unknown-linux-gnu --interp -O2 "$3"
+' _ "$PIRC" "$TMPD/t6_bf_le.pir" "$TMPD/t6_bf_be.pir"
+
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

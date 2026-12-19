@@ -245,8 +245,6 @@ static void pir_common_init_cc1(const char *host_default) {
     define_macro("__DYNAMIC__", "1");
     define_macro("__PIC__", "2");
     define_macro("__pic__", "2");
-    /* Prevent macOS SDK headers from trying to use clang blocks/availability/inline asm tricks */
-    define_macro("__NO_INLINE__", "1");
     define_macro("__DARWIN_NO_LONG_LONG", "0");
     /* macOS 15+ <math.h> unconditionally declares _Float16 prototypes */
     define_macro("_Float16", "float");
@@ -263,12 +261,10 @@ static void pir_common_init_cc1(const char *host_default) {
     }
     define_macro("__PIC__", "2");
     define_macro("__pic__", "2");
-    define_macro("__NO_INLINE__", "1");
   } else if (strcmp(os, "windows") == 0) {
     define_macro("_WIN32", "1");
     if (pir_ptr_size() == 8)
       define_macro("_WIN64", "1");
-    define_macro("__NO_INLINE__", "1");
   } else if (strcmp(os, "freebsd") == 0) {
     define_macro("__ELF__", "1");
     define_macro("__FreeBSD__", "14");
@@ -277,7 +273,6 @@ static void pir_common_init_cc1(const char *host_default) {
       define_macro("unix", "1");
     define_macro("__PIC__", "2");
     define_macro("__pic__", "2");
-    define_macro("__NO_INLINE__", "1");
   } else if (strcmp(os, "openbsd") == 0) {
     define_macro("__ELF__", "1");
     define_macro("__OpenBSD__", "1");
@@ -286,7 +281,6 @@ static void pir_common_init_cc1(const char *host_default) {
       define_macro("unix", "1");
     define_macro("__PIC__", "2");
     define_macro("__pic__", "2");
-    define_macro("__NO_INLINE__", "1");
   } else if (strcmp(os, "netbsd") == 0) {
     define_macro("__ELF__", "1");
     define_macro("__NetBSD__", "1");
@@ -295,11 +289,9 @@ static void pir_common_init_cc1(const char *host_default) {
       define_macro("unix", "1");
     define_macro("__PIC__", "2");
     define_macro("__pic__", "2");
-    define_macro("__NO_INLINE__", "1");
   } else {
     if (pir_tinfo.loaded && strcmp(pir_tinfo.obj_format, "elf") == 0)
       define_macro("__ELF__", "1");
-    define_macro("__NO_INLINE__", "1");
   }
 
   init_ty_for_target();

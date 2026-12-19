@@ -41,6 +41,8 @@ typedef struct {
   bool is_gnu_inline;
   bool is_always_inline;
   bool is_noinline;
+  bool is_pure;
+  bool is_const;
   bool is_noreturn;
   bool is_constructor;
   bool is_destructor;
@@ -1030,6 +1032,8 @@ static void tyspec_attr(Token *tok, VarAttr *attr, TokenKind kind) {
   bool_attr(tok, kind, "gnu_inline", &attr->is_gnu_inline);
   bool_attr(tok, kind, "always_inline", &attr->is_always_inline);
   bool_attr(tok, kind, "noinline", &attr->is_noinline);
+  bool_attr(tok, kind, "pure", &attr->is_pure);
+  bool_attr(tok, kind, "const", &attr->is_const);
   bool_attr(tok, kind, "noreturn", &attr->is_noreturn);
   bool_attr(tok, kind, "constructor", &attr->is_constructor);
   bool_attr(tok, kind, "destructor", &attr->is_destructor);
@@ -1083,6 +1087,12 @@ static void func_attr(Token *name, Token *tok, VarAttr *attr, Obj *fn) {
 
   fn->is_noinline |= attr->is_noinline;
   DeclAttr(bool_attr, "noinline", &fn->is_noinline);
+
+  fn->is_pure |= attr->is_pure;
+  DeclAttr(bool_attr, "pure", &fn->is_pure);
+
+  fn->is_const |= attr->is_const;
+  DeclAttr(bool_attr, "const", &fn->is_const);
 
   fn->is_constructor |= attr->is_constructor;
   DeclAttr(bool_attr, "constructor", &fn->is_constructor);
@@ -5846,7 +5856,53 @@ static void clean_bitint(BitBuf *val, Type *ty) {
     eval_bitint_sign_ext(ty->bit_cnt, val, buf_bits, ty->is_unsigned);
 }
 
-static Node *atomic_op(NodeKind kind, Node *lhs, Node *rhs, Token *tok, bool return_old) {
+static uint8_t eval_atomic_order(Node *ord_node, Node **se_out) {
+  if (se_out)
+    *se_out = NULL;
+  int64_t v = 5;
+  if (!ord_node)
+    return 5;
+  if (!is_const_expr(ord_node, &v)) {
+    if (se_out)
+      *se_out = ord_node;
+    return 5;
+  }
+  switch (v) {
+  case 0: return 1; // relaxed
+  case 1:
+  case 2: return 2; // consume/acquire -> acquire
+  case 3: return 3; // release
+  case 4: return 4; // acq_rel
+  default: return 5; // seq_cst
+  }
+}
+
+static Node *wrap_side_eff(Node *se, Node *expr) {
+  if (!se)
+    return expr;
+  return new_binary(ND_COMMA, new_cast(se, ty_void), expr, expr->tok);
+}
+
+static Node *atomic_op(NodeKind kind, Node *lhs, Node *rhs, Token *tok, bool return_old, uint8_t order) {
+  add_type(lhs);
+  add_type(rhs);
+  Type *base_ty = unqual(lhs->ty);
+
+  if (is_integer(base_ty) && is_integer(rhs->ty) &&
+      base_ty->kind != TY_BOOL && base_ty->kind != TY_BITINT && base_ty->kind != TY_INT128 &&
+      (base_ty->size == 1 || base_ty->size == 2 || base_ty->size == 4 || base_ty->size == 8) &&
+      (kind == ND_ADD || kind == ND_SUB || kind == ND_BITAND ||
+       kind == ND_BITOR || kind == ND_BITXOR || kind == ND_BITNOT)) {
+    Node *n = new_node(ND_ATOMIC_RMW, tok);
+    n->m.lhs = new_unary(ND_ADDR, lhs, tok);
+    n->m.rhs = new_cast(rhs, base_ty);
+    n->arith_kind = kind;
+    n->no_label = return_old;
+    n->mem_order = order;
+    n->ty = base_ty;
+    return n;
+  }
+
   // ({
   //   T *addr = &obj; T old = *addr; T new;
   //   do {
@@ -5858,9 +5914,6 @@ static Node *atomic_op(NodeKind kind, Node *lhs, Node *rhs, Token *tok, bool ret
   Node head = {0};
   Node *cur = &head;
 
-  add_type(lhs);
-  add_type(rhs);
-  Type *base_ty = unqual(lhs->ty);
   Obj *addr = new_lvar(pointer_to(lhs->ty));
   Obj *val = new_lvar(rhs->ty);
   Obj *old = new_lvar(base_ty);
@@ -5902,6 +5955,7 @@ static Node *atomic_op(NodeKind kind, Node *lhs, Node *rhs, Token *tok, bool ret
   cas->cas.addr = new_var_node(addr, tok);
   cas->cas.old_val = new_unary(ND_ADDR, new_var_node(old, tok), tok);
   cas->cas.new_val = new_var_node(new, tok);
+  cas->mem_order = order;
 
   loop->ctrl.cond = new_unary(ND_NOT, cas, tok);
   cur = cur->next = loop;
@@ -5931,8 +5985,10 @@ static Node *atomic_builtin_op(Token **rest, Token *tok, bool return_old) {
   Node *obj = new_unary(ND_DEREF, nonvoid_ptr(&tok, tok), start);
   tok = skip_tk(tok, TK_COMMA);
   Node *val = assign(&tok, tok);
+  uint8_t ord = 5;
+  Node *ord_se = NULL;
   if (consume_tk(&tok, tok, TK_COMMA))
-    ident_tok(&tok, tok);
+    ord = eval_atomic_order(assign(&tok, tok), &ord_se);
   *rest = skip_tk(tok, TK_RPAREN);
 
   const char *loc = start->loc + 23;
@@ -5952,12 +6008,12 @@ static Node *atomic_builtin_op(Token **rest, Token *tok, bool return_old) {
   else
     error_tok(start, "unsupported atomic op");
 
-  return atomic_op(kind, obj, val, start, return_old);
+  return wrap_side_eff(ord_se, atomic_op(kind, obj, val, start, return_old, ord));
 }
 
 static Node *arith_assign(NodeKind kind, Node *lhs, Node *rhs, Token *tok) {
   if (lhs->ty->qual & Q_ATOMIC) {
-    Node *node = atomic_op(kind, lhs, rhs, tok, false);
+    Node *node = atomic_op(kind, lhs, rhs, tok, false, 5);
     node->is_nonlval = true;
     return node;
   }
@@ -5991,7 +6047,7 @@ static Node *new_inc_dec(Node *lhs, Token *tok, int addend) {
     error_tok(tok, "invalid operand");
 
   if (lhs->ty->qual & Q_ATOMIC)
-    return atomic_op(ND_ADD, lhs, rhs, tok, true);
+    return atomic_op(ND_ADD, lhs, rhs, tok, true, 5);
 
   return new_binary(ND_POST_INCDEC, lhs, rhs, tok);
 }
@@ -6296,6 +6352,10 @@ static bool addsub_overload(Node **lhs, Node **rhs) {
 
   if ((*lhs)->ty->base && int_or_trunc_bitint(rhs, false)) {
     Node *sz = ptr_base_size((*lhs)->ty, (*lhs)->tok);
+    if ((*lhs)->ty->base->kind != TY_VLA && !opt_fwrapv) {
+      sz = new_cast(sz, ty_ptrdiff_t);
+      *rhs = new_cast(*rhs, ty_ptrdiff_t);
+    }
     *rhs = new_binary(ND_MUL, sz, *rhs, (*rhs)->tok);
     return true;
   }
@@ -6312,6 +6372,10 @@ static Node *new_add(Node *lhs, Node *rhs, Token *tok) {
     if (rhs->ty->base->kind == TY_VLA) {
       lhs = new_binary(ND_MUL, sz, lhs, tok);
       return new_binary(ND_ADD, rhs, lhs, tok);
+    }
+    if (!opt_fwrapv) {
+      sz = new_cast(sz, ty_ptrdiff_t);
+      lhs = new_cast(lhs, ty_ptrdiff_t);
     }
     lhs = new_binary(ND_MUL, lhs, sz, tok);
     return new_binary(ND_ADD, lhs, rhs, tok);
@@ -7458,12 +7522,19 @@ static Node *gnu_make_atomic_ptr(Node *ptr) {
 }
 
 static Node *gnu_atomic_rmw_op(Token *start, Node *obj, Node *val,
-                               NodeKind kind, bool is_nand, bool return_old) {
+                               NodeKind kind, bool is_nand, bool return_old, uint8_t order) {
   if (!is_nand) {
     if (kind == ND_ADD || kind == ND_SUB)
       addsub_overload(&obj, &val);
-    return atomic_op(kind, obj, val, start, return_old);
+    return atomic_op(kind, obj, val, start, return_old, order);
   }
+  add_type(obj);
+  add_type(val);
+  Type *base_ty = unqual(obj->ty);
+  if (is_integer(base_ty) && is_integer(val->ty) &&
+      base_ty->kind != TY_BOOL && base_ty->kind != TY_BITINT && base_ty->kind != TY_INT128 &&
+      (base_ty->size == 1 || base_ty->size == 2 || base_ty->size == 4 || base_ty->size == 8))
+    return atomic_op(ND_BITNOT, obj, val, start, return_old, order);
   // Atomic NAND via CAS loop: new = ~(old & val)
   add_type(obj);
   add_type(val);
@@ -7624,6 +7695,39 @@ static Node *gnu_builtin_functions(Token **rest, Token *tok) {
     return n;
   }
 
+  if (equal(tok, "__builtin_bitreverse8") || equal(tok, "__builtin_bitreverse16") ||
+      equal(tok, "__builtin_bitreverse32") || equal(tok, "__builtin_bitreverse64")) {
+    Type *aty = equal(tok, "__builtin_bitreverse8") ? enum_ty[ETY_U8]
+              : equal(tok, "__builtin_bitreverse16") ? enum_ty[ETY_U16]
+              : equal(tok, "__builtin_bitreverse32") ? enum_ty[ETY_U32] : enum_ty[ETY_U64];
+    tok = skip_tk(tok->next, TK_LPAREN);
+    Node *arg = new_cast(assign(&tok, tok), aty);
+    *rest = skip_tk(tok, TK_RPAREN);
+    Node *n = new_unary(ND_BITREV, arg, start);
+    n->ty = aty;
+    return n;
+  }
+
+  if (equal(tok, "__builtin_rotateleft8") || equal(tok, "__builtin_rotateleft16") ||
+      equal(tok, "__builtin_rotateleft32") || equal(tok, "__builtin_rotateleft64") ||
+      equal(tok, "__builtin_rotateright8") || equal(tok, "__builtin_rotateright16") ||
+      equal(tok, "__builtin_rotateright32") || equal(tok, "__builtin_rotateright64")) {
+    bool is_left = !strncmp(tok->loc, "__builtin_rotateleft", 20);
+    const char *suf = tok->loc + (is_left ? 20 : 21);
+    int suflen = tok->len - (is_left ? 20 : 21);
+    Type *aty = equal_substr(suf, suflen, "8") ? enum_ty[ETY_U8]
+              : equal_substr(suf, suflen, "16") ? enum_ty[ETY_U16]
+              : equal_substr(suf, suflen, "32") ? enum_ty[ETY_U32] : enum_ty[ETY_U64];
+    tok = skip_tk(tok->next, TK_LPAREN);
+    Node *v = new_cast(assign(&tok, tok), aty);
+    tok = skip_tk(tok, TK_COMMA);
+    Node *sh = new_cast(assign(&tok, tok), aty);
+    *rest = skip_tk(tok, TK_RPAREN);
+    Node *n = new_binary(is_left ? ND_ROTL : ND_ROTR, v, sh, start);
+    n->ty = aty;
+    return n;
+  }
+
   // Utility builtins
   if (equal(tok, "__builtin_prefetch")) {
     tok = skip_tk(tok->next, TK_LPAREN);
@@ -7754,25 +7858,70 @@ static Node *gnu_builtin_functions(Token **rest, Token *tok) {
       Type *a[] = {ccptr, ty_int};
       return gnu_libc_builtin_call(rest, tok, "strrchr", cptr, 2, a);
     }
-    if (equal(tok, "__builtin_abs")) {
-      Type *a[] = {ty_int};
-      return gnu_libc_builtin_call(rest, tok, "abs", ty_int, 1, a);
+    if (equal(tok, "__builtin_abs") || equal(tok, "__builtin_labs") || equal(tok, "__builtin_llabs")) {
+      Type *aty = equal(tok, "__builtin_abs") ? ty_int
+                : equal(tok, "__builtin_labs") ? ty_long : ty_llong;
+      tok = skip_tk(tok->next, TK_LPAREN);
+      Node *arg = new_cast(assign(&tok, tok), aty);
+      *rest = skip_tk(tok, TK_RPAREN);
+      Node *n = new_unary(ND_ABS, arg, start);
+      n->ty = aty;
+      return n;
     }
-    if (equal(tok, "__builtin_labs")) {
-      Type *a[] = {ty_long};
-      return gnu_libc_builtin_call(rest, tok, "labs", ty_long, 1, a);
+    if (equal(tok, "__builtin_fabs") || equal(tok, "__builtin_fabsf") ||
+        equal(tok, "__builtin_floor") || equal(tok, "__builtin_floorf") ||
+        equal(tok, "__builtin_ceil") || equal(tok, "__builtin_ceilf") ||
+        equal(tok, "__builtin_trunc") || equal(tok, "__builtin_truncf") ||
+        equal(tok, "__builtin_round") || equal(tok, "__builtin_roundf") ||
+        ((equal(tok, "__builtin_sqrt") || equal(tok, "__builtin_sqrtf")) && !opt_math_errno)) {
+      bool is_f = (tok->loc[tok->len - 1] == 'f');
+      Type *aty = is_f ? ty_float : ty_double;
+      NodeKind nk = !strncmp(tok->loc, "__builtin_fabs", 14) ? ND_FABS
+                  : !strncmp(tok->loc, "__builtin_floor", 15) ? ND_FLOOR
+                  : !strncmp(tok->loc, "__builtin_ceil", 14) ? ND_CEIL
+                  : !strncmp(tok->loc, "__builtin_trunc", 15) ? ND_FTRUNC
+                  : !strncmp(tok->loc, "__builtin_round", 15) ? ND_ROUND : ND_FSQRT;
+      tok = skip_tk(tok->next, TK_LPAREN);
+      Node *arg = new_cast(assign(&tok, tok), aty);
+      *rest = skip_tk(tok, TK_RPAREN);
+      Node *n = new_unary(nk, arg, start);
+      n->ty = aty;
+      return n;
     }
-    if (equal(tok, "__builtin_llabs")) {
-      Type *a[] = {ty_llong};
-      return gnu_libc_builtin_call(rest, tok, "llabs", ty_llong, 1, a);
+    if (equal(tok, "__builtin_fmin") || equal(tok, "__builtin_fminf") ||
+        equal(tok, "__builtin_fmax") || equal(tok, "__builtin_fmaxf")) {
+      bool is_f = (tok->loc[tok->len - 1] == 'f');
+      Type *aty = is_f ? ty_float : ty_double;
+      NodeKind nk = !strncmp(tok->loc, "__builtin_fmin", 14) ? ND_FMIN : ND_FMAX;
+      tok = skip_tk(tok->next, TK_LPAREN);
+      Node *a1 = new_cast(assign(&tok, tok), aty);
+      tok = skip_tk(tok, TK_COMMA);
+      Node *a2 = new_cast(assign(&tok, tok), aty);
+      *rest = skip_tk(tok, TK_RPAREN);
+      Node *n = new_binary(nk, a1, a2, start);
+      n->ty = aty;
+      return n;
     }
-    if (equal(tok, "__builtin_fabs")) {
-      Type *a[] = {ty_double};
-      return gnu_libc_builtin_call(rest, tok, "fabs", ty_double, 1, a);
-    }
-    if (equal(tok, "__builtin_fabsf")) {
-      Type *a[] = {ty_float};
-      return gnu_libc_builtin_call(rest, tok, "fabsf", ty_float, 1, a);
+    if (equal(tok, "__builtin_fma") || equal(tok, "__builtin_fmaf")) {
+      bool is_f = (tok->loc[tok->len - 1] == 'f');
+      Type *aty = is_f ? ty_float : ty_double;
+      if (opt_math_errno) {
+        Type *a[] = {aty, aty, aty};
+        return gnu_libc_builtin_call(rest, tok, is_f ? "fmaf" : "fma", aty, 3, a);
+      }
+      tok = skip_tk(tok->next, TK_LPAREN);
+      Node *a1 = new_cast(assign(&tok, tok), aty);
+      tok = skip_tk(tok, TK_COMMA);
+      Node *a2 = new_cast(assign(&tok, tok), aty);
+      tok = skip_tk(tok, TK_COMMA);
+      Node *a3 = new_cast(assign(&tok, tok), aty);
+      *rest = skip_tk(tok, TK_RPAREN);
+      Node *n = new_node(ND_FMA, start);
+      n->m.lhs = a1;
+      n->m.rhs = a2;
+      n->m.target = a3;
+      n->ty = aty;
+      return n;
     }
     if (equal(tok, "__builtin_sqrt")) {
       Type *a[] = {ty_double};
@@ -7789,11 +7938,13 @@ static Node *gnu_builtin_functions(Token **rest, Token *tok) {
     tok = skip_tk(tok->next, TK_LPAREN);
     Node *ptr = gnu_make_atomic_ptr(nonvoid_ptr(&tok, tok));
     tok = skip_tk(tok, TK_COMMA);
-    assign(&tok, tok); // memorder
+    Node *ord_se = NULL;
+    uint8_t ord = eval_atomic_order(assign(&tok, tok), &ord_se);
     *rest = skip_tk(tok, TK_RPAREN);
     Node *d = new_unary(ND_DEREF, ptr, start);
+    d->mem_order = ord;
     add_type(d);
-    return new_cast(d, unqual(d->ty));
+    return wrap_side_eff(ord_se, new_cast(d, unqual(d->ty)));
   }
 
   if (equal(tok, "__atomic_load")) {
@@ -7802,11 +7953,13 @@ static Node *gnu_builtin_functions(Token **rest, Token *tok) {
     tok = skip_tk(tok, TK_COMMA);
     Node *retp = nonvoid_ptr(&tok, tok);
     tok = skip_tk(tok, TK_COMMA);
-    assign(&tok, tok); // memorder
+    Node *ord_se = NULL;
+    uint8_t ord = eval_atomic_order(assign(&tok, tok), &ord_se);
     *rest = skip_tk(tok, TK_RPAREN);
-    Node *asgn = new_binary(ND_ASSIGN, new_unary(ND_DEREF, retp, start),
-                            new_unary(ND_DEREF, ptr, start), start);
-    return new_cast(asgn, ty_void);
+    Node *src = new_unary(ND_DEREF, ptr, start);
+    src->mem_order = ord;
+    Node *asgn = new_binary(ND_ASSIGN, new_unary(ND_DEREF, retp, start), src, start);
+    return wrap_side_eff(ord_se, new_cast(asgn, ty_void));
   }
 
   if (equal(tok, "__atomic_store_n")) {
@@ -7815,10 +7968,13 @@ static Node *gnu_builtin_functions(Token **rest, Token *tok) {
     tok = skip_tk(tok, TK_COMMA);
     Node *val = assign(&tok, tok);
     tok = skip_tk(tok, TK_COMMA);
-    assign(&tok, tok); // memorder
+    Node *ord_se = NULL;
+    uint8_t ord = eval_atomic_order(assign(&tok, tok), &ord_se);
     *rest = skip_tk(tok, TK_RPAREN);
-    Node *asgn = new_binary(ND_ASSIGN, new_unary(ND_DEREF, ptr, start), val, start);
-    return new_cast(asgn, ty_void);
+    Node *dst = new_unary(ND_DEREF, ptr, start);
+    dst->mem_order = ord;
+    Node *asgn = new_binary(ND_ASSIGN, dst, val, start);
+    return wrap_side_eff(ord_se, new_cast(asgn, ty_void));
   }
 
   if (equal(tok, "__atomic_store")) {
@@ -7827,11 +7983,13 @@ static Node *gnu_builtin_functions(Token **rest, Token *tok) {
     tok = skip_tk(tok, TK_COMMA);
     Node *valp = nonvoid_ptr(&tok, tok);
     tok = skip_tk(tok, TK_COMMA);
-    assign(&tok, tok); // memorder
+    Node *ord_se = NULL;
+    uint8_t ord = eval_atomic_order(assign(&tok, tok), &ord_se);
     *rest = skip_tk(tok, TK_RPAREN);
-    Node *asgn = new_binary(ND_ASSIGN, new_unary(ND_DEREF, ptr, start),
-                            new_unary(ND_DEREF, valp, start), start);
-    return new_cast(asgn, ty_void);
+    Node *dst = new_unary(ND_DEREF, ptr, start);
+    dst->mem_order = ord;
+    Node *asgn = new_binary(ND_ASSIGN, dst, new_unary(ND_DEREF, valp, start), start);
+    return wrap_side_eff(ord_se, new_cast(asgn, ty_void));
   }
 
   if (equal(tok, "__atomic_exchange_n")) {
@@ -7841,9 +7999,10 @@ static Node *gnu_builtin_functions(Token **rest, Token *tok) {
     tok = skip_tk(tok, TK_COMMA);
     node->m.rhs = assign(&tok, tok);
     tok = skip_tk(tok, TK_COMMA);
-    assign(&tok, tok); // memorder
+    Node *ord_se = NULL;
+    node->mem_order = eval_atomic_order(assign(&tok, tok), &ord_se);
     *rest = skip_tk(tok, TK_RPAREN);
-    return node;
+    return wrap_side_eff(ord_se, node);
   }
 
   if (equal(tok, "__atomic_exchange")) {
@@ -7854,13 +8013,15 @@ static Node *gnu_builtin_functions(Token **rest, Token *tok) {
     tok = skip_tk(tok, TK_COMMA);
     Node *retp = nonvoid_ptr(&tok, tok);
     tok = skip_tk(tok, TK_COMMA);
-    assign(&tok, tok); // memorder
+    Node *ord_se = NULL;
+    uint8_t ord = eval_atomic_order(assign(&tok, tok), &ord_se);
     *rest = skip_tk(tok, TK_RPAREN);
     Node *ex = new_node(ND_EXCH, start);
     ex->m.lhs = ptr;
     ex->m.rhs = new_unary(ND_DEREF, valp, start);
+    ex->mem_order = ord;
     Node *asgn = new_binary(ND_ASSIGN, new_unary(ND_DEREF, retp, start), ex, start);
-    return new_cast(asgn, ty_void);
+    return wrap_side_eff(ord_se, new_cast(asgn, ty_void));
   }
 
   if (equal(tok, "__atomic_compare_exchange_n") || equal(tok, "__atomic_compare_exchange")) {
@@ -7874,43 +8035,56 @@ static Node *gnu_builtin_functions(Token **rest, Token *tok) {
     node->cas.new_val = by_ptr ? new_unary(ND_DEREF, nonvoid_ptr(&tok, tok), start)
                                : assign(&tok, tok);
     tok = skip_tk(tok, TK_COMMA);
-    assign(&tok, tok); // weak
+    Node *weak_se = NULL;
+    Node *weak_n = assign(&tok, tok);
+    if (!is_const_expr(weak_n, NULL))
+      weak_se = weak_n;
     tok = skip_tk(tok, TK_COMMA);
-    assign(&tok, tok); // success_memorder
+    Node *succ_se = NULL;
+    node->mem_order = eval_atomic_order(assign(&tok, tok), &succ_se); // success_memorder
     tok = skip_tk(tok, TK_COMMA);
-    assign(&tok, tok); // failure_memorder
+    Node *fail_se = NULL;
+    (void)eval_atomic_order(assign(&tok, tok), &fail_se); // failure_memorder
     *rest = skip_tk(tok, TK_RPAREN);
-    return node;
+    return wrap_side_eff(weak_se, wrap_side_eff(succ_se, wrap_side_eff(fail_se, node)));
   }
 
   if (equal(tok, "__atomic_thread_fence") || equal(tok, "__atomic_signal_fence")) {
+    bool is_sig = equal(tok, "__atomic_signal_fence");
     tok = skip_tk(tok->next, TK_LPAREN);
-    assign(&tok, tok); // memorder
+    Node *ord_se = NULL;
+    uint8_t ord = eval_atomic_order(assign(&tok, tok), &ord_se);
     *rest = skip_tk(tok, TK_RPAREN);
-    return new_node(ND_THREAD_FENCE, start);
+    Node *f = new_node(ND_THREAD_FENCE, start);
+    f->mem_order = is_sig ? 5 : ord;
+    return wrap_side_eff(ord_se, f);
   }
 
   if (equal(tok, "__atomic_test_and_set")) {
     tok = skip_tk(tok->next, TK_LPAREN);
     Node *ptr = new_cast(assign(&tok, tok), pointer_to(ty_uchar));
     tok = skip_tk(tok, TK_COMMA);
-    assign(&tok, tok); // memorder
+    Node *ord_se = NULL;
+    uint8_t ord = eval_atomic_order(assign(&tok, tok), &ord_se);
     *rest = skip_tk(tok, TK_RPAREN);
     Node *ex = new_node(ND_EXCH, start);
     ex->m.lhs = ptr;
     ex->m.rhs = new_cast(new_num(1, start), ty_uchar);
-    return new_cast(ex, ty_bool);
+    ex->mem_order = ord;
+    return wrap_side_eff(ord_se, new_cast(ex, ty_bool));
   }
 
   if (equal(tok, "__atomic_clear")) {
     tok = skip_tk(tok->next, TK_LPAREN);
     Node *ptr = new_cast(assign(&tok, tok), pointer_to(add_qual(Q_ATOMIC, ty_uchar, start)));
     tok = skip_tk(tok, TK_COMMA);
-    assign(&tok, tok); // memorder
+    Node *ord_se = NULL;
+    uint8_t ord = eval_atomic_order(assign(&tok, tok), &ord_se);
     *rest = skip_tk(tok, TK_RPAREN);
-    Node *asgn = new_binary(ND_ASSIGN, new_unary(ND_DEREF, ptr, start),
-                            new_cast(new_num(0, start), ty_uchar), start);
-    return new_cast(asgn, ty_void);
+    Node *dst = new_unary(ND_DEREF, ptr, start);
+    dst->mem_order = ord;
+    Node *asgn = new_binary(ND_ASSIGN, dst, new_cast(new_num(0, start), ty_uchar), start);
+    return wrap_side_eff(ord_se, new_cast(asgn, ty_void));
   }
 
   // __atomic_fetch_<op> and __atomic_<op>_fetch
@@ -7935,9 +8109,10 @@ static Node *gnu_builtin_functions(Token **rest, Token *tok) {
         tok = skip_tk(tok, TK_COMMA);
         Node *val = assign(&tok, tok);
         tok = skip_tk(tok, TK_COMMA);
-        assign(&tok, tok); // memorder
+        Node *ord_se = NULL;
+        uint8_t ord = eval_atomic_order(assign(&tok, tok), &ord_se);
         *rest = skip_tk(tok, TK_RPAREN);
-        return gnu_atomic_rmw_op(start, obj, val, kind, is_nand, is_fetch_first);
+        return wrap_side_eff(ord_se, gnu_atomic_rmw_op(start, obj, val, kind, is_nand, is_fetch_first, ord));
       }
     }
   }
@@ -8021,7 +8196,7 @@ static Node *gnu_builtin_functions(Token **rest, Token *tok) {
         while (consume_tk(&tok, tok, TK_COMMA))
           assign(&tok, tok);
         *rest = skip_tk(tok, TK_RPAREN);
-        return gnu_atomic_rmw_op(start, obj, val, kind, is_nand, is_fetch_first);
+        return gnu_atomic_rmw_op(start, obj, val, kind, is_nand, is_fetch_first, 5);
       }
     }
   }
@@ -8060,11 +8235,46 @@ static Node *builtin_functions(Token **rest, Token *tok) {
   if (!strncmp(tok->loc, "__builtin_atomic_fetch_", 23))
     return atomic_builtin_op(rest, tok, true);
 
+  if (equal(tok, "__builtin_atomic_load")) {
+    Token *start = tok;
+    tok = skip_tk(tok->next, TK_LPAREN);
+    Node *ptr = gnu_make_atomic_ptr(nonvoid_ptr(&tok, tok));
+    Node *ord_se = NULL;
+    uint8_t ord = 5;
+    if (consume_tk(&tok, tok, TK_COMMA))
+      ord = eval_atomic_order(assign(&tok, tok), &ord_se);
+    *rest = skip_tk(tok, TK_RPAREN);
+    Node *d = new_unary(ND_DEREF, ptr, start);
+    d->mem_order = ord;
+    add_type(d);
+    return wrap_side_eff(ord_se, new_cast(d, unqual(d->ty)));
+  }
+
+  if (equal(tok, "__builtin_atomic_store")) {
+    Token *start = tok;
+    tok = skip_tk(tok->next, TK_LPAREN);
+    Node *ptr = gnu_make_atomic_ptr(nonvoid_ptr(&tok, tok));
+    tok = skip_tk(tok, TK_COMMA);
+    Node *val = assign(&tok, tok);
+    Node *ord_se = NULL;
+    uint8_t ord = 5;
+    if (consume_tk(&tok, tok, TK_COMMA))
+      ord = eval_atomic_order(assign(&tok, tok), &ord_se);
+    *rest = skip_tk(tok, TK_RPAREN);
+    Node *dst = new_unary(ND_DEREF, ptr, start);
+    dst->mem_order = ord;
+    Node *asgn = new_binary(ND_ASSIGN, dst, val, start);
+    return wrap_side_eff(ord_se, new_cast(asgn, ty_void));
+  }
+
   if (equal(tok, "__builtin_atomic_thread_fence")) {
     Node *node = new_node(ND_THREAD_FENCE, tok);
     tok = skip_tk(tok->next, TK_LPAREN);
+    Node *ord_se = NULL;
+    if (tok->kind != TK_RPAREN)
+      node->mem_order = eval_atomic_order(assign(&tok, tok), &ord_se);
     *rest = skip_tk(tok, TK_RPAREN);
-    return node;
+    return wrap_side_eff(ord_se, node);
   }
 
   if (equal(tok, "__builtin_constant_p")) {
@@ -8101,7 +8311,10 @@ static Node *builtin_functions(Token **rest, Token *tok) {
     tok = skip_tk(tok->next, TK_LPAREN);
     Node *node = new_cast(assign(&tok, tok), ty_long);
     tok = skip_tk(tok, TK_COMMA);
-    assign(&tok, tok);
+    Node *exp = assign(&tok, tok);
+    int64_t eval = 0;
+    if (is_const_expr(exp, &eval))
+      node->expect_hint = (eval != 0) ? 1 : -1;
     *rest = skip_tk(tok, TK_RPAREN);
     return node;
   }
@@ -8110,7 +8323,10 @@ static Node *builtin_functions(Token **rest, Token *tok) {
     tok = skip_tk(tok->next, TK_LPAREN);
     Node *node = new_cast(assign(&tok, tok), ty_long);
     tok = skip_tk(tok, TK_COMMA);
-    assign(&tok, tok);
+    Node *exp = assign(&tok, tok);
+    int64_t eval = 0;
+    if (is_const_expr(exp, &eval))
+      node->expect_hint = (eval != 0) ? 1 : -1;
     tok = skip_tk(tok, TK_COMMA);
     assign(&tok, tok);
     *rest = skip_tk(tok, TK_RPAREN);
@@ -8243,8 +8459,13 @@ static Node *builtin_functions(Token **rest, Token *tok) {
     node->cas.old_val = nonvoid_ptr(&tok, tok);
     tok = skip_tk(tok, TK_COMMA);
     node->cas.new_val = assign(&tok, tok);
+    Node *succ_se = NULL, *fail_se = NULL;
+    if (consume_tk(&tok, tok, TK_COMMA))
+      node->mem_order = eval_atomic_order(assign(&tok, tok), &succ_se);
+    if (consume_tk(&tok, tok, TK_COMMA))
+      (void)eval_atomic_order(assign(&tok, tok), &fail_se);
     *rest = skip_tk(tok, TK_RPAREN);
-    return node;
+    return wrap_side_eff(succ_se, wrap_side_eff(fail_se, node));
   }
 
   if (equal(tok, "__builtin_atomic_exchange")) {
@@ -8253,8 +8474,11 @@ static Node *builtin_functions(Token **rest, Token *tok) {
     node->m.lhs = nonvoid_ptr(&tok, tok);
     tok = skip_tk(tok, TK_COMMA);
     node->m.rhs = assign(&tok, tok);
+    Node *ord_se = NULL;
+    if (consume_tk(&tok, tok, TK_COMMA))
+      node->mem_order = eval_atomic_order(assign(&tok, tok), &ord_se);
     *rest = skip_tk(tok, TK_RPAREN);
-    return node;
+    return wrap_side_eff(ord_se, node);
   }
 
   if (!strncmp(tok->loc, "__builtin_math_constant_", 24)) {

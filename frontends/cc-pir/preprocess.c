@@ -2306,6 +2306,18 @@ static Token *has_builtin_macro(Token *start) {
              equal(arg, "__builtin_bswap16") ||
              equal(arg, "__builtin_bswap32") ||
              equal(arg, "__builtin_bswap64") ||
+             equal(arg, "__builtin_bitreverse8") ||
+             equal(arg, "__builtin_bitreverse16") ||
+             equal(arg, "__builtin_bitreverse32") ||
+             equal(arg, "__builtin_bitreverse64") ||
+             equal(arg, "__builtin_rotateleft8") ||
+             equal(arg, "__builtin_rotateleft16") ||
+             equal(arg, "__builtin_rotateleft32") ||
+             equal(arg, "__builtin_rotateleft64") ||
+             equal(arg, "__builtin_rotateright8") ||
+             equal(arg, "__builtin_rotateright16") ||
+             equal(arg, "__builtin_rotateright32") ||
+             equal(arg, "__builtin_rotateright64") ||
              equal(arg, "__builtin_prefetch") ||
              equal(arg, "__builtin_trap") ||
              equal(arg, "__builtin_bzero") ||
@@ -2327,6 +2339,20 @@ static Token *has_builtin_macro(Token *start) {
              equal(arg, "__builtin_fabsf") ||
              equal(arg, "__builtin_sqrt") ||
              equal(arg, "__builtin_sqrtf") ||
+             equal(arg, "__builtin_floor") ||
+             equal(arg, "__builtin_floorf") ||
+             equal(arg, "__builtin_ceil") ||
+             equal(arg, "__builtin_ceilf") ||
+             equal(arg, "__builtin_trunc") ||
+             equal(arg, "__builtin_truncf") ||
+             equal(arg, "__builtin_round") ||
+             equal(arg, "__builtin_roundf") ||
+             equal(arg, "__builtin_fmin") ||
+             equal(arg, "__builtin_fminf") ||
+             equal(arg, "__builtin_fmax") ||
+             equal(arg, "__builtin_fmaxf") ||
+             equal(arg, "__builtin_fma") ||
+             equal(arg, "__builtin_fmaf") ||
              equal(arg, "__builtin_inf") ||
              equal(arg, "__builtin_inff") ||
              equal(arg, "__builtin_huge_val") ||
@@ -2499,6 +2525,14 @@ void init_macros(void) {
       define_macro("__arm64", "1");
       define_macro("__ARM_64BIT_STATE", "1");
       define_macro("__ARM_ARCH", "8");
+      define_macro("__ARM_ARCH_ISA_A64", "1");
+      define_macro("__ARM_FEATURE_UNALIGNED", "1");
+      define_macro("__ARM_FEATURE_CLZ", "1");
+      define_macro("__ARM_FEATURE_IDIV", "1");
+      if (pir_tinfo.has_hw_fp)
+        define_macro("__ARM_FP", "0xE");
+      if (pir_tinfo.has_hw_fma)
+        define_macro("__ARM_FEATURE_FMA", "1");
       define_macro("__AARCH64EL__", "1");
     } else if (!strcmp(a, "i386")) {
       define_macro("__i386__", "1");
@@ -2592,6 +2626,12 @@ void init_macros(void) {
     define_macro("__arm64", "1");
     define_macro("__ARM_64BIT_STATE", "1");
     define_macro("__ARM_ARCH", "8");
+    define_macro("__ARM_ARCH_ISA_A64", "1");
+    define_macro("__ARM_FEATURE_UNALIGNED", "1");
+    define_macro("__ARM_FEATURE_CLZ", "1");
+    define_macro("__ARM_FEATURE_IDIV", "1");
+    define_macro("__ARM_FP", "0xE");
+    define_macro("__ARM_FEATURE_FMA", "1");
     define_macro("__LITTLE_ENDIAN__", "1");
     define_macro("__AARCH64EL__", "1");
   } else {
@@ -2618,6 +2658,13 @@ void init_macros(void) {
     define_macro("__GCC_ATOMIC_LONG_LOCK_FREE", "2");
     define_macro("__GCC_ATOMIC_LLONG_LOCK_FREE", "2");
     define_macro("__GCC_ATOMIC_POINTER_LOCK_FREE", "2");
+    if (pir_ptr_size() >= 4) {
+      define_macro("__GCC_HAVE_SYNC_COMPARE_AND_SWAP_1", "1");
+      define_macro("__GCC_HAVE_SYNC_COMPARE_AND_SWAP_2", "1");
+      define_macro("__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4", "1");
+      if (pir_ptr_size() == 8)
+        define_macro("__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8", "1");
+    }
   }
 
   add_builtin("__DATE__", date_macro, true);
@@ -2751,17 +2798,19 @@ static bool is_gnu_attr(Token *tok) {
   if (map.capacity == 0) {
     PutAttr("alias");
     PutAttr("aligned");
+    PutAttr("always_inline");
     PutAttr("cleanup");
+    PutAttr("const");
     PutAttr("gnu_inline");
+    PutAttr("noinline");
     PutAttr("noreturn");
     PutAttr("packed");
+    PutAttr("pure");
     PutAttr("returns_twice");
     PutAttr("section");
     PutAttr("used");
     PutAttr("weak");
 
-    if (opt_fake_always_inline)
-      PutAttr("always_inline");
     if (!is_iso_std) {
       PutAttr("constructor");
       PutAttr("destructor");

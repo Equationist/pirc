@@ -545,6 +545,8 @@ struct Obj {
   bool is_gnu_inline;
   bool is_always_inline;
   bool is_noinline;
+  bool is_pure;
+  bool is_const;
   bool is_noreturn;
   bool is_constructor;
   bool is_destructor;
@@ -630,9 +632,10 @@ typedef enum {
   ND_NUM,       // Integer
   ND_CAST,      // Type cast
   ND_INIT_SEQ,
-  ND_CAS,      // Atomic compare-and-swap
-  ND_EXCH,     // Atomic exchange
-  ND_VA_START, // "va_start"
+  ND_CAS,       // Atomic compare-and-swap
+  ND_EXCH,      // Atomic exchange
+  ND_ATOMIC_RMW,// Atomic read-modify-write
+  ND_VA_START,  // "va_start"
   ND_VA_COPY,  // "va_copy"
   ND_VA_ARG,   // "va_arg"
   ND_CHAIN,
@@ -648,6 +651,19 @@ typedef enum {
   ND_CTZ,
   ND_POPCNT,
   ND_BSWAP,
+  ND_BITREV,
+  ND_ROTL,
+  ND_ROTR,
+  ND_ABS,
+  ND_FABS,
+  ND_FSQRT,
+  ND_FLOOR,
+  ND_CEIL,
+  ND_FTRUNC,
+  ND_ROUND,
+  ND_FMIN,
+  ND_FMAX,
+  ND_FMA,
   ND_COMPLEX,
   ND_REAL,
   ND_IMAG,
@@ -672,7 +688,9 @@ typedef union {
 struct Node {
   Node *next;
   NodeKind kind;
-  NodeKind arith_kind : 28; // Arithmetic Assignment
+  NodeKind arith_kind : 23; // Arithmetic Assignment
+  uint8_t mem_order : 3;    // Atomic memory order (0=default seq_cst, 1=relaxed..5=seq_cst)
+  int8_t expect_hint : 2;   // __builtin_expect: +1 likely true, -1 likely false, 0 none
   bool no_label : 1;
   bool is_nonlval : 1;
   bool is_implicit_cast : 1;
@@ -1158,6 +1176,11 @@ extern const char *opt_pir_target;
 extern const char *opt_pir_caps;
 extern bool opt_fwrapv;
 extern bool opt_fp_contract;
+extern bool opt_fast_math;
+extern bool opt_math_errno;
+extern bool opt_optimize_size;
+extern bool opt_no_inline;
+extern bool opt_no_builtin;
 extern StringArray opt_ld_flags;
 
 typedef struct {

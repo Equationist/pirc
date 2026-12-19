@@ -136,6 +136,12 @@ int opt_pir_opt_level = 2;
 const char *opt_pir_caps;
 bool opt_fwrapv = false;
 bool opt_fp_contract = true;
+bool opt_fast_math = false;
+bool opt_math_errno = true;
+static int opt_math_errno_override = -1;
+bool opt_optimize_size = false;
+bool opt_no_inline = false;
+bool opt_no_builtin = false;
 StringArray opt_ld_flags;
 
 static void append_pir_cap(const char *cap) {
@@ -540,6 +546,17 @@ static void cli_macros(void) {
   if (ty_pchar->is_unsigned)
     define_macro("__CHAR_UNSIGNED__", "1");
 
+  if (opt_pir_opt_level > 0)
+    define_macro("__OPTIMIZE__", "1");
+  if (opt_optimize_size)
+    define_macro("__OPTIMIZE_SIZE__", "1");
+  if (opt_pir_opt_level == 0 || opt_no_inline)
+    define_macro("__NO_INLINE__", "1");
+  if (opt_fast_math) {
+    define_macro("__FAST_MATH__", "1");
+    define_macro("__FINITE_MATH_ONLY__", "1");
+  }
+
   for (int i = 0; i < macrodefs.len; i++) {
     MacroChange *m = &macrodefs.data[i];
     if (m->is_def)
@@ -920,20 +937,33 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
       switch (*arg) {
       case '0':
         opt_pir_opt_level = 0;
+        opt_optimize_size = false;
+        opt_fast_math = false;
         break;
       case '1':
       case 'g':
         opt_pir_opt_level = 1;
+        opt_optimize_size = false;
         break;
-      case '\0':
       case 's':
       case 'z':
+        opt_pir_opt_level = 2;
+        opt_optimize_size = true;
+        break;
+      case '\0':
       case '2':
         opt_pir_opt_level = 2;
+        opt_optimize_size = false;
         break;
       case '3':
+        opt_pir_opt_level = 3;
+        opt_optimize_size = false;
+        break;
       case 'f':
         opt_pir_opt_level = 3;
+        opt_optimize_size = false;
+        if (!strcmp(arg, "fast"))
+          opt_fast_math = true;
         break;
       }
       continue;
@@ -1027,8 +1057,30 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
       if (set_bool(arg, b, "short-enums", &opt_short_enums) ||
           set_bool(arg, b, "gnu89-inline", &opt_gnu89_inline) ||
           set_bool(arg, b, "strict-iso", &opt_strict_iso) ||
-          set_bool(arg, b, "wrapv", &opt_fwrapv))
+          set_bool(arg, b, "wrapv", &opt_fwrapv) ||
+          set_bool(arg, b, "fast-math", &opt_fast_math) ||
+          set_bool(arg, b, "unsafe-math-optimizations", &opt_fast_math))
         continue;
+
+      if (!strcmp(arg, "math-errno")) {
+        opt_math_errno_override = b ? 1 : 0;
+        continue;
+      }
+
+      if (!strcmp(arg, "inline")) {
+        opt_no_inline = !b;
+        continue;
+      }
+
+      if (!strcmp(arg, "builtin")) {
+        opt_no_builtin = !b;
+        continue;
+      }
+
+      if (!strcmp(arg, "freestanding")) {
+        if (b) opt_no_builtin = true;
+        continue;
+      }
 
       if (set_bool(arg, b, "ms-anon-struct", &opt_ms_anon_struct) ||
           set_bool(arg, b, "ms-anonymous-structs", &opt_ms_anon_struct))
@@ -1249,6 +1301,17 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
   }
 
   pir_init_target_info();
+
+  if (opt_math_errno_override >= 0) {
+    opt_math_errno = (opt_math_errno_override != 0);
+  } else if (opt_fast_math) {
+    opt_math_errno = false;
+  } else {
+    bool is_darwin = pir_tinfo.loaded
+        ? (strcmp(pir_tinfo.os, "macos") == 0)
+        : (opt_pir_target && (strstr(opt_pir_target, "darwin") || strstr(opt_pir_target, "macos")));
+    opt_math_errno = !is_darwin;
+  }
 
   if (opt_dumpmachine) {
     if (!dumpmachine_str)
