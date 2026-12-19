@@ -14,6 +14,7 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
         MaxExts   = 1024;
         MaxSigs   = 64;
         MaxLocIni = 256;
+        MaxPrivGlb = 1024;
 
   TYPE Chunk = ARRAY [0..ChunkSize-1] OF CHAR;
        ChunkPtr = POINTER TO Chunk;
@@ -44,6 +45,9 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
       nSigs: INTEGER;
       localInits: ARRAY [0..MaxLocIni-1] OF INTEGER;
       nLocalInits: INTEGER;
+      privGlbSz: ARRAY [1..MaxPrivGlb] OF INTEGER;
+      privGlbAl: ARRAY [1..MaxPrivGlb] OF INTEGER;
+      nPrivGlbs: INTEGER;
       curIsNested: BOOLEAN;
       nextDbgProc, nextDbgVar: INTEGER;
       curDbgProc, curProcLine: INTEGER;
@@ -503,6 +507,25 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     BufId(b, modObj^.name);
     BufStr(b, "__G");
   END BufModGlobalSym;
+
+  PROCEDURE BufModPrivGlobalSym(VAR b: TextBuf; modObj: ObjPtr; gid: INTEGER);
+  BEGIN
+    BufStr(b, "@M2__");
+    BufId(b, modObj^.name);
+    BufStr(b, "__g");
+    BufInt(b, gid);
+  END BufModPrivGlobalSym;
+
+  PROCEDURE AllocPrivGlobal(sz, align: INTEGER): INTEGER;
+  BEGIN
+    IF nPrivGlbs >= MaxPrivGlb THEN RETURN 0 END;
+    INC(nPrivGlbs);
+    IF sz < 1 THEN sz := 1 END;
+    IF align < 1 THEN align := 1 END;
+    privGlbSz[nPrivGlbs] := sz;
+    privGlbAl[nPrivGlbs] := align;
+    RETURN nPrivGlbs
+  END AllocPrivGlobal;
 
   PROCEDURE BufModInitSym(VAR b: TextBuf; modObj: ObjPtr);
   BEGIN
@@ -1250,6 +1273,13 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     END;
   END EModGlobalSym;
 
+  PROCEDURE EModPrivGlobalSym(modObj: ObjPtr; gid: INTEGER);
+  BEGIN
+    IF inEntry THEN BufModPrivGlobalSym(entryBuf, modObj, gid)
+    ELSE BufModPrivGlobalSym(funcBuf, modObj, gid)
+    END;
+  END EModPrivGlobalSym;
+
   PROCEDURE EModInitSym(modObj: ObjPtr);
   BEGIN
     IF inEntry THEN BufModInitSym(entryBuf, modObj)
@@ -1275,6 +1305,7 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     nExts := 0;
     nSigs := 0;
     nLocalInits := 0;
+    nPrivGlbs := 0;
     nextDbgProc := 0;
     nextDbgVar := 0;
     curDbgProc := 0;
@@ -1294,7 +1325,7 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     VAR out: File;
         ok: BOOLEAN;
         mainM: ObjPtr;
-        galign: INTEGER;
+        galign, pi, psz, pal: INTEGER;
         ga, gsz: LONGINT;
   BEGIN
     ExtLookup(out, outPath, TRUE, ok);
@@ -1392,7 +1423,23 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     BufStr(topBuf, "    .i8 0");
     BufCh(topBuf, 12C);
     BufStr(topBuf, ".enddata");
-    BufCh(topBuf, 12C); BufCh(topBuf, 12C);
+    BufCh(topBuf, 12C);
+    FOR pi := 1 TO nPrivGlbs DO
+      psz := privGlbSz[pi];
+      pal := privGlbAl[pi];
+      BufStr(topBuf, ".data ");
+      BufModPrivGlobalSym(topBuf, mainM, pi);
+      BufStr(topBuf, ", array(");
+      BufInt(topBuf, psz);
+      BufStr(topBuf, ", i8), align ");
+      BufInt(topBuf, pal);
+      BufCh(topBuf, 12C);
+      BufStr(topBuf, "    .zero");
+      BufCh(topBuf, 12C);
+      BufStr(topBuf, ".enddata");
+      BufCh(topBuf, 12C);
+    END;
+    BufCh(topBuf, 12C);
     BufWriteFile(out, topBuf);
 
     (* 5. Emitted procedure & init functions *)

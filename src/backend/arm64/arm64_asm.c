@@ -349,7 +349,14 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             fmt_gp(r0, sizeof(r0), ins->ops[0].u.preg, 8u);
             fmt_gp(r1, sizeof(r1), ins->ops[1].u.preg, 4u);
             fmt_gp(r2, sizeof(r2), ins->ops[2].u.preg, 4u);
-            fprintf(out, "\t%s %s, %s, %s\n", ins->op == MI_A64_SMULL ? "smull" : "umull", r0, r1, r2);
+            if (ins->op_count == 4u) {
+                fmt_gp(r3, sizeof(r3), ins->ops[3].u.preg, 8u);
+                fprintf(out, "\t%s %s, %s, %s, %s\n",
+                        ins->op == MI_A64_SMULL ? "smaddl" : "umaddl", r0, r1, r2, r3);
+            } else {
+                fprintf(out, "\t%s %s, %s, %s\n",
+                        ins->op == MI_A64_SMULL ? "smull" : "umull", r0, r1, r2);
+            }
             return;
 
         case MI_A64_SMULH: case MI_A64_UMULH:
@@ -986,32 +993,34 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             return;
 
         case MI_A64_SWITCH_TBL: {
-            fmt_gp(r0, sizeof(r0), ins->ops[0].u.preg, 8u);
+            bool is32 = (ins->width == 4u);
+            fmt_gp(r0, sizeof(r0), ins->ops[0].u.preg, is32 ? 4u : 8u);
             uint32_t jtid = ins->ops[1].u.jtable_id;
             const MJTable *jt = &mf->jtables.data[jtid];
-            const char *idx_reg = "x16";
+            const char *idx_reg = is32 ? "w16" : "x16";
+            const char *tmp_reg = is32 ? "w17" : "x17";
             /* Compute idx = val - min_val (use r0 directly when min_val == 0!) */
             if (jt->min_val == 0) {
                 idx_reg = r0;
             } else if (jt->min_val > 0 && jt->min_val <= 4095) {
-                fprintf(out, "\tsub x16, %s, #%" PRId64 "\n", r0, jt->min_val);
-            } else if (jt->min_val < 0 && jt->min_val >= -4095) {
+                fprintf(out, "\tsub %s, %s, #%" PRId64 "\n", idx_reg, r0, jt->min_val);
+            } else if (!is32 && jt->min_val < 0 && jt->min_val >= -4095) {
                 fprintf(out, "\tadd x16, %s, #%" PRId64 "\n", r0, -jt->min_val);
             } else {
                 uint64_t mv = (uint64_t)jt->min_val;
-                fprintf(out, "\tmovz x17, #%u\n", (unsigned)(mv & 0xFFFFu));
-                if ((mv >> 16u) & 0xFFFFu) fprintf(out, "\tmovk x17, #%u, lsl #16\n", (unsigned)((mv >> 16u) & 0xFFFFu));
-                if ((mv >> 32u) & 0xFFFFu) fprintf(out, "\tmovk x17, #%u, lsl #32\n", (unsigned)((mv >> 32u) & 0xFFFFu));
-                if ((mv >> 48u) & 0xFFFFu) fprintf(out, "\tmovk x17, #%u, lsl #48\n", (unsigned)((mv >> 48u) & 0xFFFFu));
-                fprintf(out, "\tsub x16, %s, x17\n", r0);
+                fprintf(out, "\tmovz %s, #%u\n", tmp_reg, (unsigned)(mv & 0xFFFFu));
+                if ((mv >> 16u) & 0xFFFFu) fprintf(out, "\tmovk %s, #%u, lsl #16\n", tmp_reg, (unsigned)((mv >> 16u) & 0xFFFFu));
+                if (!is32 && ((mv >> 32u) & 0xFFFFu)) fprintf(out, "\tmovk x17, #%u, lsl #32\n", (unsigned)((mv >> 32u) & 0xFFFFu));
+                if (!is32 && ((mv >> 48u) & 0xFFFFu)) fprintf(out, "\tmovk x17, #%u, lsl #48\n", (unsigned)((mv >> 48u) & 0xFFFFu));
+                fprintf(out, "\tsub %s, %s, %s\n", idx_reg, r0, tmp_reg);
             }
             uint32_t max_idx = jt->num_entries - 1u;
             if (max_idx <= 4095u) {
                 fprintf(out, "\tcmp %s, #%u\n", idx_reg, max_idx);
             } else {
-                fprintf(out, "\tmovz x17, #%u\n", max_idx & 0xFFFFu);
-                if (max_idx >> 16u) fprintf(out, "\tmovk x17, #%u, lsl #16\n", max_idx >> 16u);
-                fprintf(out, "\tcmp %s, x17\n", idx_reg);
+                fprintf(out, "\tmovz %s, #%u\n", tmp_reg, max_idx & 0xFFFFu);
+                if (max_idx >> 16u) fprintf(out, "\tmovk %s, #%u, lsl #16\n", tmp_reg, max_idx >> 16u);
+                fprintf(out, "\tcmp %s, %s\n", idx_reg, tmp_reg);
             }
             if (ctx->need_branch_relax) {
                 fprintf(out, "\tb.ls .+8\n\tb %sBB%u_%u\n", lp, mf->fn_index, redir_blk(ctx, jt->default_blk));
@@ -1025,7 +1034,7 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                 fprintf(out, "\tadrp x17, %sJT%u_%u\n", lp, mf->fn_index, jtid);
                 fprintf(out, "\tadd x17, x17, :lo12:%sJT%u_%u\n", lp, mf->fn_index, jtid);
             }
-            fprintf(out, "\tldrsw x16, [x17, %s, lsl #2]\n", idx_reg);
+            fprintf(out, "\tldrsw x16, [x17, %s, %s #2]\n", idx_reg, is32 ? "uxtw" : "lsl");
             fprintf(out, "\tadd x16, x17, x16\n");
             fprintf(out, "\tbr x16\n");
             return;

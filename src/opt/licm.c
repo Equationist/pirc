@@ -375,18 +375,20 @@ static bool licm_match_add_inv_var(const PirModule *mod, const PirFunction *fn, 
     return true;
 }
 
-/* Count distinct GP/pointer values live into lp (defined outside lp and used inside lp)
- * plus GP/pointer header block parameters, to cap base-splitting on GP-constrained Thumb-2. */
-static uint32_t licm_count_loop_gp_pressure(const PirFunction *fn, const PirLoop *lp) {
+/* Count distinct GP/pointer or FP/vector values live into lp (defined outside lp and
+ * used inside lp) plus matching header block parameters, to cap hoisting pressure. */
+static uint32_t licm_count_loop_pressure(const PirFunction *fn, const PirLoop *lp, bool count_fp) {
     uint32_t nv = fn->values.len;
-    bool *seen = (bool *)calloc(nv, sizeof(bool));
+    bool *seen = (bool *)calloc(nv > 0u ? nv : 1u, sizeof(bool));
     if (!seen) abort();
     uint32_t cnt = 0u;
     const PirBlock *hblk = &fn->blocks.data[lp->header];
     for (uint32_t p = 0u; p < hblk->params.len; ++p) {
         PirValueId pv = hblk->params.data[p];
-        if (pv < nv && !seen[pv] && !pir_type_is_float(fn->values.data[pv].type) &&
-            fn->values.data[pv].type.kind != PIR_TYPE_VECTOR) {
+        if (pv >= nv || seen[pv]) continue;
+        bool is_fp = pir_type_is_float(fn->values.data[pv].type) ||
+                     fn->values.data[pv].type.kind == PIR_TYPE_VECTOR;
+        if (is_fp == count_fp) {
             seen[pv] = true;
             cnt++;
         }
@@ -399,8 +401,9 @@ static uint32_t licm_count_loop_gp_pressure(const PirFunction *fn, const PirLoop
                 if (ins->operands[k].kind != PIR_OPER_VAL) continue;
                 PirValueId v = ins->operands[k].u.val;
                 if (v >= nv || seen[v]) continue;
-                if (pir_type_is_float(fn->values.data[v].type) ||
-                    fn->values.data[v].type.kind == PIR_TYPE_VECTOR) continue;
+                bool is_fp = pir_type_is_float(fn->values.data[v].type) ||
+                             fn->values.data[v].type.kind == PIR_TYPE_VECTOR;
+                if (is_fp != count_fp) continue;
                 if (op_is_invariant(fn, lp, ins->operands[k])) {
                     seen[v] = true;
                     cnt++;
@@ -410,6 +413,10 @@ static uint32_t licm_count_loop_gp_pressure(const PirFunction *fn, const PirLoop
     }
     free(seen);
     return cnt;
+}
+
+static uint32_t licm_count_loop_gp_pressure(const PirFunction *fn, const PirLoop *lp) {
+    return licm_count_loop_pressure(fn, lp, false);
 }
 
 /* Loop-Invariant Base Splitting:
@@ -1775,14 +1782,22 @@ static bool licm_try_promote_inv_mem(PirModule *mod, PirFunction *fn, const PirT
         if (lop != PIR_OP_JMP && lop != PIR_OP_BR && lop != PIR_OP_SWITCH) return false;
     }
 
-    /* Check if header has a unique exit block (for Case B store sinking). */
+    /* Check if header has a unique exit block (for Case B store sinking).
+     * When unique_exit also has outside predecessors (e.g. a zero-trip bypass edge),
+     * we can still sink if lp exits exclusively from lp->header via a single edge by
+     * splitting a dedicated exit block between lp->header and unique_exit. */
     PirBlockId unique_exit = PIR_INVALID_ID;
     bool can_sink_exit = true;
+    bool needs_exit_split = false;
     for (uint32_t bi = 0u; bi < lp->blocks.len && can_sink_exit; ++bi) {
         PirBlockId b = lp->blocks.data[bi];
         for (uint32_t si = 0u; si < cfg->succs[b].len; ++si) {
             PirBlockId dst = cfg->succs[b].data[si];
             if (dst < lp->num_blocks && lp->in_loop[dst]) continue;
+            if (b != lp->header) {
+                can_sink_exit = false;
+                break;
+            }
             if (unique_exit == PIR_INVALID_ID) {
                 unique_exit = dst;
             } else if (unique_exit != dst) {
@@ -1793,13 +1808,25 @@ static bool licm_try_promote_inv_mem(PirModule *mod, PirFunction *fn, const PirT
     }
     if (unique_exit == PIR_INVALID_ID) can_sink_exit = false;
     if (can_sink_exit) {
-        /* Every predecessor of unique_exit must be inside lp, and exit must have no params
-         * (or we insert before any use, at start of unique_exit). */
         for (uint32_t pi = 0u; pi < cfg->preds[unique_exit].len; ++pi) {
             PirBlockId p = cfg->preds[unique_exit].data[pi];
             if (p >= lp->num_blocks || !lp->in_loop[p]) {
-                can_sink_exit = false;
+                needs_exit_split = true;
                 break;
+            }
+        }
+        if (needs_exit_split) {
+            const PirBlock *hblk_ex = &fn->blocks.data[lp->header];
+            if (hblk_ex->insts.len == 0u) {
+                can_sink_exit = false;
+            } else {
+                const PirInst *ht = &fn->insts.data[hblk_ex->insts.data[hblk_ex->insts.len - 1u]];
+                uint32_t nt = pir_inst_target_count(ht);
+                uint32_t hits = 0u;
+                for (uint32_t ti = 0u; ti < nt; ++ti) {
+                    if (pir_inst_target_const(ht, ti)->target == unique_exit) hits++;
+                }
+                if (hits != 1u) can_sink_exit = false;
             }
         }
     }
@@ -2083,7 +2110,10 @@ static bool licm_try_promote_inv_mem(PirModule *mod, PirFunction *fn, const PirT
                 bool exit_val_known = true;
                 for (uint32_t pi = 0u; pi < cfg->preds[unique_exit].len; ++pi) {
                     PirBlockId ep = cfg->preds[unique_exit].data[pi];
-                    if (ep != lp->header) { exit_val_known = false; break; }
+                    if (ep < lp->num_blocks && lp->in_loop[ep] && ep != lp->header) {
+                        exit_val_known = false;
+                        break;
+                    }
                 }
                 /* Unless ptr is a provably non-escaping local alloca, do not sink the store
                  * past any trapping/call instruction in lp (store must be visible on trap). */
@@ -2115,7 +2145,7 @@ static bool licm_try_promote_inv_mem(PirModule *mod, PirFunction *fn, const PirT
                     PirOperand exit_val = (sb == lp->header)
                                         ? fn->insts.data[st_id].operands[0]
                                         : pir_op_val(acc_v, sty);
-                    /* Remove st_id from sb and insert store(exit_val, ptr) at start of unique_exit. */
+                    /* Remove st_id from sb and insert store(exit_val, ptr) at start of sink block. */
                     PirBlock *sblk_mut = &fn->blocks.data[sb];
                     for (uint32_t k = 0u; k < sblk_mut->insts.len; ++k) {
                         if (sblk_mut->insts.data[k] == st_id) {
@@ -2134,7 +2164,32 @@ static bool licm_try_promote_inv_mem(PirModule *mod, PirFunction *fn, const PirT
                     exit_st.operands      = pir_alloc_ops(mod, 2u);
                     exit_st.operands[0]   = exit_val;
                     exit_st.operands[1]   = ptr;
-                    pir_block_insert_inst_at(fn, unique_exit, 0u, exit_st);
+                    if (!needs_exit_split) {
+                        pir_block_insert_inst_at(fn, unique_exit, 0u, exit_st);
+                    } else {
+                        PirBlockId sink_blk = pir_fn_new_block(mod, fn, "licm_exit",
+                                                               fn->blocks.data[unique_exit].src_line);
+                        PirBlock *hblk_mut = &fn->blocks.data[lp->header];
+                        PirInst *hterm = &fn->insts.data[hblk_mut->insts.data[hblk_mut->insts.len - 1u]];
+                        uint32_t nt = pir_inst_target_count(hterm);
+                        PirInst sjmp = pir_make_inst(PIR_OP_JMP, pir_type_scalar(PIR_SCALAR_VOID),
+                                                     hterm->src_line, hterm->loc_idx);
+                        sjmp.targets[0].target = unique_exit;
+                        for (uint32_t ti = 0u; ti < nt; ++ti) {
+                            PirBranchTarget *bt = pir_inst_target(hterm, ti);
+                            if (bt->target == unique_exit) {
+                                sjmp.targets[0].arg_count = bt->arg_count;
+                                sjmp.targets[0].args      = bt->args;
+                                bt->target    = sink_blk;
+                                bt->arg_count = 0u;
+                                bt->args      = NULL;
+                                break;
+                            }
+                        }
+                        pir_fn_append_inst(fn, &fn->blocks.data[sink_blk].insts, exit_st);
+                        pir_fn_append_inst(fn, &fn->blocks.data[sink_blk].insts, sjmp);
+                        *rebuilt_needed = true;
+                    }
                 }
             }
 
@@ -2336,6 +2391,10 @@ bool pir_opt_licm(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) 
             uint32_t addr_hoist_lim = target->caps.addr_hoist_limit;
             uint32_t gp_pres = (has_call && addr_hoist_lim > 0u)
                                ? licm_count_loop_gp_pressure(fn, lp) : 99u;
+            uint32_t fp_load_cap = (target->caps.alloc_fpr > 0u)
+                                   ? (uint32_t)(target->caps.alloc_fpr / 2u) : 0u;
+            uint32_t fp_pres = (fp_load_cap > 0u)
+                               ? licm_count_loop_pressure(fn, lp, true) : 0u;
 
             bool loop_changed = true;
             uint32_t split_count = 0u;
@@ -2350,6 +2409,7 @@ bool pir_opt_licm(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) 
                         PirInstId iid = fn->blocks.data[b].insts.data[j];
                         const PirInst *ins = &fn->insts.data[iid];
                         bool can_hoist = false;
+                        bool hoisted_fp_load = false;
 
                         if ((pir_inst_effects(mod, fn, ins) & PIR_EFF_PURE_HOISTABLE) != 0u &&
                             all_ops_invariant(fn, lp, ins)) {
@@ -2371,7 +2431,12 @@ bool pir_opt_licm(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) 
                             }
                         } else if (load_is_safe_to_hoist(mod, fn, target, &cfg, &dom, lp, b, j, ins,
                                                           has_barrier, &non_esc)) {
-                            can_hoist = true;
+                            bool is_fp_load = pir_type_is_float(ins->ty) ||
+                                              ins->ty.kind == PIR_TYPE_VECTOR;
+                            if (!is_fp_load || fp_load_cap == 0u || fp_pres < fp_load_cap) {
+                                can_hoist = true;
+                                hoisted_fp_load = is_fp_load;
+                            }
                         }
 
                         if (can_hoist) {
@@ -2382,6 +2447,7 @@ bool pir_opt_licm(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) 
                                 continue;
                             }
                             hoist_inst(fn, b, j, pre);
+                            if (hoisted_fp_load) fp_pres++;
                             hoisted_any  = true;
                             loop_changed = true;
                             if (fn->blocks.len != prev_nblks) {

@@ -683,6 +683,34 @@ package body Cg_Stmt_Generics is
 
    function Tree_Uses_SS_Rec (Ctx : Context; Node : TREE; Gen_Depth : Natural) return Boolean is
       K : NODE_NAME;
+
+      function In_Place_Agg_Uses_SS (AN : TREE; Rem_D : Natural) return Boolean is
+         AL : SEQ_TYPE;
+         IT : TREE;
+      begin
+         if Is_Void_Tree (AN) then
+            return False;
+         end if;
+         if Rem_D > 0 and then KIND (AN) = DN_AGGREGATE then
+            AL := LIST (D (AS_GENERAL_ASSOC_S, AN));
+            while not IS_EMPTY (AL) loop
+               POP (AL, IT);
+               if KIND (IT) = DN_ASSOC or else KIND (IT) = DN_NAMED then
+                  if Tree_Uses_SS_Rec (Ctx, D (AS_CHOICE_S, IT), Gen_Depth)
+                    or else In_Place_Agg_Uses_SS (D (AS_EXP, IT), Rem_D - 1)
+                  then
+                     return True;
+                  end if;
+               else
+                  if In_Place_Agg_Uses_SS (IT, Rem_D - 1) then
+                     return True;
+                  end if;
+               end if;
+            end loop;
+            return False;
+         end if;
+         return Tree_Uses_SS_Rec (Ctx, AN, Gen_Depth);
+      end In_Place_Agg_Uses_SS;
    begin
       if Is_Void_Tree (Node) or else Node.TPG <= 0 or else Node.TLN = 0 then
          return False;
@@ -854,16 +882,32 @@ package body Cg_Stmt_Generics is
          declare
             NS : SEQ_TYPE := LIST (D (AS_SOURCE_NAME_S, Node));
             ID : TREE;
+            IE : constant TREE := D (AS_EXP, Node);
          begin
             if not IS_EMPTY (NS) then
                POP (NS, ID);
                declare
-                  TI : constant Type_Info := Get_Type_Info (Ctx, D (SM_OBJ_TYPE, ID));
+                  OT : constant TREE := Subst_Tree (Ctx, D (SM_OBJ_TYPE, ID));
+                  TI : constant Type_Info := Get_Type_Info (Ctx, OT);
                begin
                   if TI.Kind = TK_Unconstrained_Array
                     or else (TI.Kind = TK_Constrained_Array and then TI.Is_Dynamic)
                   then
                      return True;
+                  end if;
+                  if TI.Kind = TK_Constrained_Array
+                    and then not Is_Void_Tree (IE) and then KIND (IE) = DN_AGGREGATE
+                  then
+                     declare
+                        ND : constant Natural := Max_Nat (1, Min_Nat (TI.NDims, Max_Array_Dims));
+                     begin
+                        if not Is_Named_No_Others_Agg (IE, ND) then
+                           -- Fixed-size static constrained array aggregate in object decl is initialized in-place
+                           -- via Emit_Init_Composite (no __ada_ss_alloc); only check subtype & element expressions.
+                           return Tree_Uses_SS_Rec (Ctx, D (AS_TYPE_DEF, Node), Gen_Depth)
+                             or else In_Place_Agg_Uses_SS (IE, ND);
+                        end if;
+                     end;
                   end if;
                end;
             end if;
@@ -2341,6 +2385,16 @@ package body Cg_Stmt_Generics is
                   Ctx.Cur_Task_Group_Id := Pkg_Gid;
                end if;
                if not Body_Only and then not Is_Void_Tree (ISpec) and then KIND (ISpec) = DN_PACKAGE_SPEC then
+                  if not Gen_Is_Global and then not Export_All
+                    and then not Ctx.Has_Stubs and then not Ctx.In_Subunit and then not Ctx.In_Local_Subu_Pkg
+                    and then not Is_Void_Tree (GBody) and then KIND (GBody) = DN_PACKAGE_BODY
+                    and then not Is_Void_Tree (D (AS_BODY, GBody)) and then KIND (D (AS_BODY, GBody)) = DN_BLOCK_BODY
+                    and then not Tree_Can_Exec_User_Code (Ctx, D (AS_DECL_S1, ISpec))
+                    and then not Tree_Can_Exec_User_Code (Ctx, D (AS_DECL_S2, ISpec))
+                    and then not Tree_Can_Exec_User_Code (Ctx, D (AS_ITEM_S, D (AS_BODY, GBody)))
+                  then
+                     Mark_Spec_Subps_No_Elab_Check (Ctx, ISpec);
+                  end if;
                   Emit_Decl_Items (Ctx, D (AS_DECL_S1, ISpec), Is_Global => Gen_Is_Global, Export_All => Export_All, Has_Dyn => Sub_Dyn);
                   if Sub_Dyn then Has_Dyn := True; end if;
                   Emit_Decl_Items (Ctx, D (AS_DECL_S2, ISpec), Is_Global => Gen_Is_Global, Export_All => Export_All, Has_Dyn => Sub_Dyn);

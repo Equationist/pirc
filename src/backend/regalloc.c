@@ -1738,10 +1738,10 @@ static uint64_t iv_spill_score(const LiveInterval *iv) {
     }
     if (iv->remat_cost == 2u) {
         /* 2-instruction or memory/RIP-relative rematerializable values (movw+movt, lla,
-         * x64 sym lea, FP const-pool load, large sp+off): yield to same-depth live values
-         * (1/32), while keeping loop-hot constants/bases in regs over colder outer vars. */
+         * x64 sym lea, FP const-pool load, Thumb-1 ldr =sym, large sp+off): yield gently
+         * to same-depth live values (1/8) so loop-hot symbol bases stay in registers. */
         if (w <= 4u) return 0u;
-        uint64_t sc = (w << 11u) / r;
+        uint64_t sc = (w << 13u) / r;
         return sc > 0u ? sc : 1u;
     }
     uint64_t sc = (w << 16u) / r;
@@ -1821,6 +1821,19 @@ static void run_linear_scan_class(MFunc *mf, MRegClass rc, const uint32_t *blk_w
     uint32_t fixed_cursor[64];
     memset(fixed_cursor, 0, sizeof(fixed_cursor));
     uint32_t call_cursor = 0u;
+
+    /* Count leading caller-saved prefix in pool for round-robin temp allocation
+     * (breaks artificial WAR/WAW register reuse so post-RA scheduling can pipeline
+     * consecutive loads/multiplies without touching extra callee-saved registers). */
+    uint32_t cs_prefix = 0u;
+    while (cs_prefix < pool_len) {
+        MPReg p = pool[cs_prefix];
+        bool is_cs = (rc == MREG_CLASS_GP) ? is_callee_saved_gp(desc, p)
+                                           : is_callee_saved_fp(desc, p);
+        if (is_cs) break;
+        cs_prefix++;
+    }
+    uint32_t rr_cursor = 0u;
 
     for (uint32_t oi = 0u; oi < norder; ++oi) {
         uint32_t cur_v = order[oi];
@@ -1911,7 +1924,19 @@ static void run_linear_scan_class(MFunc *mf, MRegClass rc, const uint32_t *blk_w
             }
         }
         if (chosen == MREG_NONE) {
-            for (uint32_t pi = 0u; pi < pool_len; ++pi) {
+            if (cs_prefix > 1u) {
+                for (uint32_t k = 0u; k < cs_prefix; ++k) {
+                    uint32_t pi = (rr_cursor + k) % cs_prefix;
+                    MPReg p = pool[pi];
+                    if (free_until[p] >= cur_e) {
+                        chosen = p;
+                        rr_cursor = (pi + 1u) % cs_prefix;
+                        break;
+                    }
+                }
+            }
+            for (uint32_t pi = (cs_prefix > 1u ? cs_prefix : 0u);
+                 chosen == MREG_NONE && pi < pool_len; ++pi) {
                 MPReg p = pool[pi];
                 if (free_until[p] >= cur_e) {
                     chosen = p;
@@ -3172,7 +3197,7 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                  ins.op == MI_FRAME_ADDR ||
                  ins.op == MI_X64_MOV_RI || ins.op == MI_X64_SYM_ADDR || ins.op == MI_X64_MOVX_RI ||
                  ins.op == MI_RV32_LI || ins.op == MI_RV32_SYM_ADDR ||
-                 ins.op == MI_T2_LI || ins.op == MI_T2_SYM_ADDR ||
+                 ins.op == MI_T2_LI || ins.op == MI_T2_SYM_ADDR || ins.op == MI_T2_LOAD_IMM_FP ||
                  ins.op == MI_PPC_LI || ins.op == MI_AVR_LI || ins.op == MI_AVR_SYM_ADDR) &&
                 ins.op_count >= 2u && ins.ops[0].kind == MOP_VREG &&
                 ins.ops[0].is_def && !ins.ops[0].is_use) {
@@ -3849,6 +3874,165 @@ bool pir_mir_verify_post_ra(const MFunc *mf, PirDiag *diag) {
  * Public Entry Point
  * ========================================================================= */
 
+static bool t2_is_vfp_imm32(uint64_t bits) {
+    switch ((uint32_t)(bits & 0xFFFFFFFFu)) {
+        case 0x3F800000u: case 0xBF800000u: /*  1.0, -1.0 */
+        case 0x40000000u: case 0xC0000000u: /*  2.0, -2.0 */
+        case 0x3F000000u: case 0xBF000000u: /*  0.5, -0.5 */
+        case 0x40400000u: case 0xC0400000u: /*  3.0, -3.0 */
+        case 0x40800000u: case 0xC0800000u: /*  4.0, -4.0 */
+        case 0x3E800000u: case 0xBE800000u: /* 0.25,-0.25 */
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool mblk_is_cold_trap(const MBlock *blk) {
+    if (blk->succs.len != 0u || blk->insts.len == 0u) return false;
+    MOpcode op = blk->insts.data[blk->insts.len - 1u].op;
+    return op == MI_A64_UDF || op == MI_X64_UD2 || op == MI_RV32_UNIMP ||
+           op == MI_PPC_TRAP || op == MI_AVR_TRAP || op == MI_T2_TRAP;
+}
+
+/* Post-RA block layout:
+ *   1. Latch-before-header placement for multi-block natural loops that have a direct
+ *      header->latch fast-continue edge and a conditional latch->(header, exit) branch,
+ *      so latch falls through into header (eliminating the second taken branch per iter).
+ *   2. Cold trap-block sinking so hot checks fall through cleanly. */
+static void mfunc_layout_blocks(MFunc *mf) {
+    uint32_t nb = mf->blocks.len;
+    if (nb < 3u) return;
+
+    uint32_t *order   = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint8_t  *placed  = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
+    uint8_t  *is_hdr  = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
+    uint32_t *pre_hdr = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint8_t  *is_cold = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
+    if (!order || !placed || !is_hdr || !pre_hdr || !is_cold) abort();
+    for (uint32_t b = 0u; b < nb; ++b) pre_hdr[b] = UINT32_MAX;
+
+    /* Identify loop headers via backedges (b -> h with h <= b in RPO). */
+    for (uint32_t b = 1u; b < nb; ++b) {
+        const MBlock *blk = &mf->blocks.data[b];
+        if (mblk_is_cold_trap(blk)) is_cold[b] = 1u;
+        for (uint32_t si = 0u; si < blk->succs.len; ++si) {
+            uint32_t h = blk->succs.data[si];
+            if (h > 0u && h <= b) is_hdr[h] = 1u;
+        }
+    }
+
+    /* Find multi-block loops where latch (b > h) has 2 succs {h, exit} and h directly
+     * targets latch (fast-continue loop); schedule latch immediately before h. */
+    bool any_move = false;
+    for (uint32_t b = 1u; b < nb; ++b) {
+        if (is_hdr[b] || is_cold[b]) continue;
+        const MBlock *lblk = &mf->blocks.data[b];
+        if (lblk->succs.len != 2u) continue;
+        uint32_t s0 = lblk->succs.data[0];
+        uint32_t s1 = lblk->succs.data[1];
+        uint32_t h = UINT32_MAX;
+        if (s0 > 0u && s0 < b && s1 > b)      h = s0;
+        else if (s1 > 0u && s1 < b && s0 > b) h = s1;
+        if (h == UINT32_MAX || b < h + 2u || pre_hdr[h] != UINT32_MAX) continue;
+        /* Require header h to have a direct conditional edge to latch b (fast-continue). */
+        const MBlock *hblk = &mf->blocks.data[h];
+        bool hdr_jumps_latch = false;
+        if (hblk->succs.len == 2u) {
+            for (uint32_t si = 0u; si < hblk->succs.len; ++si) {
+                if (hblk->succs.data[si] == b) hdr_jumps_latch = true;
+            }
+        }
+        if (!hdr_jumps_latch) continue;
+        /* Require h to have only one backedge (from b) so latch is unique. */
+        uint32_t back_cnt = 0u;
+        for (uint32_t pi = 0u; pi < hblk->preds.len; ++pi) {
+            if (hblk->preds.data[pi] >= h) back_cnt++;
+        }
+        if (back_cnt != 1u) continue;
+        pre_hdr[h] = b;
+        placed[b]  = 2u; /* Reserved to emit immediately before h */
+        any_move   = true;
+    }
+
+    uint32_t cold_cnt = 0u;
+    for (uint32_t b = 1u; b < nb; ++b) {
+        if (is_cold[b]) cold_cnt++;
+    }
+    if (!any_move && (cold_cnt == 0u || cold_cnt >= nb - 1u)) {
+        free(order); free(placed); free(is_hdr); free(pre_hdr); free(is_cold);
+        return;
+    }
+
+    uint32_t out_n = 0u;
+    order[out_n++] = 0u;
+    placed[0] = 1u;
+    for (uint32_t b = 1u; b < nb; ++b) {
+        if (is_cold[b] || placed[b] != 0u) continue;
+        if (pre_hdr[b] != UINT32_MAX) {
+            order[out_n++] = pre_hdr[b];
+            placed[pre_hdr[b]] = 1u;
+        }
+        order[out_n++] = b;
+        placed[b] = 1u;
+    }
+    for (uint32_t b = 1u; b < nb; ++b) {
+        if (placed[b] != 1u) {
+            order[out_n++] = b;
+            placed[b] = 1u;
+        }
+    }
+
+    bool identity = true;
+    for (uint32_t i = 0u; i < nb; ++i) {
+        if (order[i] != i) { identity = false; break; }
+    }
+    if (!identity) {
+        uint32_t *old_to_new = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+        MBlock   *new_blks   = (MBlock *)malloc((size_t)nb * sizeof(MBlock));
+        if (!old_to_new || !new_blks) abort();
+        for (uint32_t ni = 0u; ni < nb; ++ni) {
+            old_to_new[order[ni]] = ni;
+            new_blks[ni]          = mf->blocks.data[order[ni]];
+            new_blks[ni].id       = ni;
+        }
+        memcpy(mf->blocks.data, new_blks, (size_t)nb * sizeof(MBlock));
+        free(new_blks);
+
+        for (uint32_t b = 0u; b < nb; ++b) {
+            MBlock *blk = &mf->blocks.data[b];
+            for (uint32_t s = 0u; s < blk->succs.len; ++s) {
+                if (blk->succs.data[s] < nb) blk->succs.data[s] = old_to_new[blk->succs.data[s]];
+            }
+            for (uint32_t p = 0u; p < blk->preds.len; ++p) {
+                if (blk->preds.data[p] < nb) blk->preds.data[p] = old_to_new[blk->preds.data[p]];
+            }
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                MInst *ins = &blk->insts.data[j];
+                for (uint8_t k = 0u; k < ins->op_count; ++k) {
+                    if (ins->ops[k].kind == MOP_BLOCK && ins->ops[k].u.block_id < nb) {
+                        ins->ops[k].u.block_id = old_to_new[ins->ops[k].u.block_id];
+                    }
+                }
+            }
+        }
+        for (uint32_t jt = 0u; jt < mf->jtables.len; ++jt) {
+            MJTable *tbl = &mf->jtables.data[jt];
+            if (tbl->default_blk < nb) tbl->default_blk = old_to_new[tbl->default_blk];
+            for (uint32_t e = 0u; e < tbl->num_entries; ++e) {
+                if (tbl->targets[e] < nb) tbl->targets[e] = old_to_new[tbl->targets[e]];
+            }
+        }
+        free(old_to_new);
+    }
+
+    free(order);
+    free(placed);
+    free(is_hdr);
+    free(pre_hdr);
+    free(is_cold);
+}
+
 bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
     uint32_t nv = mf->vregs.len;
     uint32_t nb = mf->blocks.len;
@@ -3923,6 +4107,13 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
                             } else {
                                 is_mov_imm = (iv >= -2048 && iv <= 2047);
                             }
+                        }
+                        if (!is_mov_imm && ra_arch == PIR_ARCH_THUMB2 &&
+                            ins->op == MI_T2_LOAD_IMM_FP && ins->width == 4u &&
+                            ins->op_count == 2u && k == 0u && !ins->ops[0].is_use &&
+                            ins->ops[1].kind == MOP_IMM &&
+                            t2_is_vfp_imm32((uint64_t)ins->ops[1].u.imm)) {
+                            is_mov_imm = true;
                         }
                         if (!is_mov_imm && allow_t2_li_remat && ins->op == MI_T2_LI &&
                             ins->op_count == 2u && k == 0u && !ins->ops[0].is_use &&
@@ -4005,7 +4196,9 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
     }
 
     for (uint32_t v = 0u; v < nv; ++v) {
-        bool fp_remat = (remat_ok[v] && remat_inst[v].op == MI_X64_MOVX_RI);
+        bool fp_remat = (remat_ok[v] &&
+                         (remat_inst[v].op == MI_X64_MOVX_RI ||
+                          (ra_arch == PIR_ARCH_THUMB2 && remat_inst[v].op == MI_T2_LOAD_IMM_FP)));
         if (def_cnt[v] != 1u || in_pcopy[v] ||
             mf->vregs.data[v].fixed_preg != MREG_NONE ||
             (mf->vregs.data[v].rclass != MREG_CLASS_GP && !fp_remat)) {
@@ -4027,7 +4220,7 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
         v_ivs[v].assigned  = MREG_NONE;
         if (remat_ok[v]) {
             bool large_frame = (remat_inst[v].op == MI_FRAME_ADDR) && large_frame_remat;
-            bool cost2 = ((remat_inst[v].op == MI_T2_SYM_ADDR && ra_arch != PIR_ARCH_THUMB1) ||
+            bool cost2 = (remat_inst[v].op == MI_T2_SYM_ADDR ||
                           remat_inst[v].op == MI_RV32_SYM_ADDR ||
                           remat_inst[v].op == MI_X64_SYM_ADDR ||
                           remat_inst[v].op == MI_X64_MOVX_RI ||
@@ -4153,6 +4346,10 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
                 }
             }
         }
+    }
+
+    if (ok) {
+        mfunc_layout_blocks(mf);
     }
 
     for (uint32_t v = 0u; v < nv; ++v) free(v_ivs[v].ranges);

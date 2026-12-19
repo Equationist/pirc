@@ -14,6 +14,7 @@
 extern char *pir_target_triple;
 extern char *pir_output_path;
 extern int pir_use_noalias;
+extern int pir_fast_fp;
 extern const char *pir_argv0;
 
 /* Target info probing (queries pirc --print-target-info; never host sizeof(void*)) */

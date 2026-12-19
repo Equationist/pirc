@@ -93,6 +93,9 @@ typedef struct {
     uint8_t             *ext_elided;
     uint8_t             *val_u16_bounded; /* 1 if value proven in [0, 65535] */
     uint32_t            *div_for_rem;     /* For REM_S/REM_U: matching earlier DIV inst id, else PIR_INVALID_ID */
+    uint8_t             *fma_kind;        /* 1=fmadd, 2=fmsub, 3=fnmsub */
+    PirInstId           *fma_mul_iid;     /* fused FMUL instruction id */
+    uint8_t             *fma_mul_side;    /* 0 or 1: operand side of fused FMUL in FADD/FSUB */
 } Rv32ISelCtx;
 
 static MBlock *cur_blk(Rv32ISelCtx *c) {
@@ -850,6 +853,15 @@ static void rv32_recompute_uses(Rv32ISelCtx *c, const PirValueId *alias) {
                     }
                 }
             }
+            if ((inst->op == PIR_OP_FADD || inst->op == PIR_OP_FSUB) &&
+                c->fma_kind && c->fma_kind[iid] != 0u && c->fma_mul_iid[iid] != PIR_INVALID_ID) {
+                const PirInst *fm = &fn->insts.data[c->fma_mul_iid[iid]];
+                for (uint32_t k = 0u; k < 2u; ++k) {
+                    if (fm->operands[k].kind == PIR_OPER_VAL && fm->operands[k].u.val < nv) {
+                        c->val_uses[rv32_canon_val(alias, fm->operands[k].u.val)]++;
+                    }
+                }
+            }
             for (uint32_t k = 0u; k < inst->operand_count; ++k) {
                 if (inst->operands[k].kind == PIR_OPER_VAL && inst->operands[k].u.val < nv) {
                     c->val_uses[rv32_canon_val(alias, inst->operands[k].u.val)]++;
@@ -893,11 +905,15 @@ static void rv32_analyze_fusion(Rv32ISelCtx *c) {
     c->ext_elided      = (uint8_t *)calloc((size_t)ni + 1u, sizeof(uint8_t));
     c->val_u16_bounded = (uint8_t *)calloc((size_t)nv + 1u, sizeof(uint8_t));
     c->div_for_rem     = (uint32_t *)malloc(((size_t)ni + 1u) * sizeof(uint32_t));
+    c->fma_kind        = (uint8_t *)calloc((size_t)ni + 1u, sizeof(uint8_t));
+    c->fma_mul_iid     = (PirInstId *)malloc(((size_t)ni + 1u) * sizeof(PirInstId));
+    c->fma_mul_side    = (uint8_t *)calloc((size_t)ni + 1u, sizeof(uint8_t));
     uint32_t *ptr_folded = (uint32_t *)calloc((size_t)ni + 1u, sizeof(uint32_t));
     PirValueId *alias    = (PirValueId *)malloc(((size_t)nv + 1u) * sizeof(PirValueId));
     if (!c->val_def_inst || !c->val_def_blk || !c->val_uses ||
         !c->inst_fused || !c->is_fusion_root || !c->load_signed_ext ||
         !c->val_demanded || !c->ext_elided || !c->val_u16_bounded || !c->div_for_rem ||
+        !c->fma_kind || !c->fma_mul_iid || !c->fma_mul_side ||
         !ptr_folded || !alias) abort();
 
     for (uint32_t v = 0u; v <= nv; ++v) {
@@ -907,6 +923,7 @@ static void rv32_analyze_fusion(Rv32ISelCtx *c) {
     }
     for (uint32_t i = 0u; i <= ni; ++i) {
         c->div_for_rem[i] = PIR_INVALID_ID;
+        c->fma_mul_iid[i] = PIR_INVALID_ID;
     }
 
     for (uint32_t b = 0u; b < nb; ++b) {
@@ -1524,6 +1541,46 @@ static void rv32_analyze_fusion(Rv32ISelCtx *c) {
                     if (rv32_match_xor_select(c, b, inst, &xiid, NULL) &&
                         c->val_uses[inst->operands[1].u.val] == 1u && !c->inst_fused[xiid]) {
                         c->inst_fused[xiid] = 1u;
+                    }
+                }
+            }
+
+            /* RV32 FMA fusion: single-use same-block [fast] FMUL feeding [fast] FADD / FSUB -> fmadd/fmsub/fnmsub. */
+            if (c->target && c->target->caps.has_hw_fma &&
+                (inst->op == PIR_OP_FADD || inst->op == PIR_OP_FSUB) &&
+                (inst->flags & PIR_FLAG_FAST) != 0u &&
+                pir_isel_is_fp_type(inst->ty)) {
+                uint8_t fw = rv32_vreg_bytes(inst->ty);
+                if (fw == 4u || c->target->caps.has_hw_f64) {
+                    PirInstId best_miid = PIR_INVALID_ID;
+                    uint32_t  best_side = 0u;
+                    uint32_t  best_pos  = 0u;
+                    for (uint32_t side = 0u; side < 2u; ++side) {
+                        if (inst->operands[side].kind != PIR_OPER_VAL) continue;
+                        PirValueId mv = rv32_canon_val(alias, inst->operands[side].u.val);
+                        PirInstId miid = c->val_def_inst[mv];
+                        if (miid == PIR_INVALID_ID || c->val_def_blk[mv] != b) continue;
+                        if (c->val_uses[mv] != 1u || c->inst_fused[miid] || c->is_fusion_root[miid]) continue;
+                        const PirInst *fm = &fn->insts.data[miid];
+                        if (fm->op == PIR_OP_FMUL && (fm->flags & PIR_FLAG_FAST) != 0u &&
+                            rv32_vreg_bytes(fm->ty) == fw) {
+                            uint32_t pos = 0u;
+                            for (uint32_t kk = 0u; kk < j; ++kk) {
+                                if (blk->insts.data[kk] == miid) { pos = kk + 1u; break; }
+                            }
+                            if (best_miid == PIR_INVALID_ID || pos > best_pos) {
+                                best_miid = miid;
+                                best_side = side;
+                                best_pos  = pos;
+                            }
+                        }
+                    }
+                    if (best_miid != PIR_INVALID_ID) {
+                        c->inst_fused[best_miid] = 1u;
+                        c->fma_mul_iid[iid]      = best_miid;
+                        c->fma_mul_side[iid]     = (uint8_t)best_side;
+                        c->fma_kind[iid]         = (inst->op == PIR_OP_FADD) ? 1u
+                                                 : (best_side == 0u) ? 2u : 3u;
                     }
                 }
             }
@@ -2461,13 +2518,43 @@ static void isel_inst(Rv32ISelCtx *c, PirInstId iid, const PirInst *inst) {
 
         case PIR_OP_FADD: case PIR_OP_FSUB: case PIR_OP_FMUL: case PIR_OP_FDIV: {
             MVReg dst = c->val_vreg[inst->results[0]];
+            uint8_t w = rv32_vreg_bytes(inst->ty);
+            if ((inst->op == PIR_OP_FADD || inst->op == PIR_OP_FSUB) &&
+                c->fma_kind && c->fma_kind[iid] != 0u && c->fma_mul_iid[iid] != PIR_INVALID_ID) {
+                const PirInst *fm = &c->fn->insts.data[c->fma_mul_iid[iid]];
+                MVReg fa  = mat_op(c, &fm->operands[0], loc);
+                MVReg fb  = mat_op(c, &fm->operands[1], loc);
+                MVReg fc  = mat_op(c, &inst->operands[1u - c->fma_mul_side[iid]], loc);
+                MInst fma = minst_make_4(MI_RV32_FADD, w, loc,
+                    mop_vreg_def(dst), mop_vreg_use(fa), mop_vreg_use(fb), mop_vreg_use(fc));
+                fma.aux_id = c->fma_kind[iid];
+                emit(c, fma);
+                return;
+            }
             MVReg lhs = mat_op(c, &inst->operands[0], loc);
             MVReg rhs = mat_op(c, &inst->operands[1], loc);
-            uint8_t w = rv32_vreg_bytes(inst->ty);
             MOpcode op = (inst->op == PIR_OP_FADD) ? MI_RV32_FADD
                        : (inst->op == PIR_OP_FSUB) ? MI_RV32_FSUB
                        : (inst->op == PIR_OP_FMUL) ? MI_RV32_FMUL : MI_RV32_FDIV;
             emit(c, minst_make_3(op, w, loc, mop_vreg_def(dst), mop_vreg_use(lhs), mop_vreg_use(rhs)));
+            return;
+        }
+
+        case PIR_OP_FMA: {
+            if (c->target && c->target->caps.has_hw_fma) {
+                MVReg dst = c->val_vreg[inst->results[0]];
+                uint8_t w = rv32_vreg_bytes(inst->ty);
+                MVReg a  = mat_op(c, &inst->operands[0], loc);
+                MVReg b  = mat_op(c, &inst->operands[1], loc);
+                MVReg cv = mat_op(c, &inst->operands[2], loc);
+                MInst fm = minst_make_4(MI_RV32_FADD, w, loc,
+                    mop_vreg_def(dst), mop_vreg_use(a), mop_vreg_use(b), mop_vreg_use(cv));
+                fm.aux_id = 1u; /* fmadd.{s,d} */
+                emit(c, fm);
+                return;
+            }
+            pir_diag_error(c->diag, inst->src_line, 0u,
+                           "RV32 ISel: unexpected unlegalized opcode %d", (int)inst->op);
             return;
         }
 
@@ -3428,7 +3515,7 @@ static void isel_inst(Rv32ISelCtx *c, PirInstId iid, const PirInst *inst) {
         case PIR_OP_MIN_S: case PIR_OP_MIN_U: case PIR_OP_MAX_S: case PIR_OP_MAX_U:
         case PIR_OP_ADD_SAT_S: case PIR_OP_ADD_SAT_U: case PIR_OP_SUB_SAT_S: case PIR_OP_SUB_SAT_U:
         case PIR_OP_ROTL: case PIR_OP_ROTR: case PIR_OP_BITREV:
-        case PIR_OP_FMIN: case PIR_OP_FMAX: case PIR_OP_FMA:
+        case PIR_OP_FMIN: case PIR_OP_FMAX:
         case PIR_OP_FLOOR: case PIR_OP_CEIL: case PIR_OP_FTRUNC: case PIR_OP_ROUND:
         case PIR_OP_RESUME:
             pir_diag_error(c->diag, inst->src_line, 0u,
@@ -3657,6 +3744,9 @@ bool pir_rv32_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn
     free(ctx.ext_elided);
     free(ctx.val_u16_bounded);
     free(ctx.div_for_rem);
+    free(ctx.fma_kind);
+    free(ctx.fma_mul_iid);
+    free(ctx.fma_mul_side);
     pir_isel_free_func_maps(&maps);
     return diag->error_count == 0u;
 }

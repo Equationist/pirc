@@ -156,6 +156,10 @@ package body Cg_State is
       end if;
       Ctx.Ptr_Bytes := PB;
       Ctx.Ptr_Align := PA;
+      Ctx.Has_Hw_Fma :=
+        Has_Pfx_CI (Target_Triple, "aarch64")
+        or else Has_Pfx_CI (Target_Triple, "arm64")
+        or else Has_Pfx_CI (Target_Triple, "riscv64");
       if PA <= 1 then
          Ctx.Max_Scalar_Align := 1;
       elsif PB <= 2 then
@@ -406,6 +410,649 @@ package body Cg_State is
    begin
       return Walk_Base_Type (Ctx, T, Follow_Derived => True);
    end Subst_Base_Type;
+
+   function Has_Saved_Type_Range (Ctx : Context; T : TREE) return Boolean is
+      K : Unsigned_32;
+   begin
+      if Is_Void_Tree (T) then
+         return False;
+      end if;
+      K := Tree_Key (T);
+      if Length (Ctx.Gen_Inst_Tag) > 0
+        and then Saved_Range_Maps.Contains (Ctx.Saved_Type_Ranges, Inst_Tagged_Key (K, To_String (Ctx.Gen_Inst_Tag)))
+      then
+         return True;
+      end if;
+      return Saved_Range_Maps.Contains (Ctx.Saved_Type_Ranges, K);
+   end Has_Saved_Type_Range;
+
+   procedure Eval_Static_Int_Ctx
+     (Ctx   : Context;
+      Node  : TREE;
+      Val   : out Integer_64;
+      Valid : out Boolean;
+      Depth : Natural := 0)
+   is
+      SV  : TREE;
+      Ovf : Boolean;
+      K   : NODE_NAME;
+   begin
+      Val   := 0;
+      Valid := False;
+      if Is_Void_Tree (Node) or else Depth > 12 then
+         return;
+      end if;
+      SV := Safe_SM_Value (Node);
+      if Has_Static_Val (SV) and then KIND (SV) = DN_NUM_VAL then
+         Eval_Int64_Checked (SV, Val, Ovf);
+         Valid := not Ovf;
+         return;
+      end if;
+      K := KIND (Node);
+      if K = DN_PARENTHESIZED then
+         Eval_Static_Int_Ctx (Ctx, D (AS_EXP, Node), Val, Valid, Depth + 1);
+         return;
+      elsif K = DN_USED_OBJECT_ID or else K = DN_USED_NAME_ID then
+         declare
+            Def : constant TREE := Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (Node)));
+            DK  : Unsigned_32;
+         begin
+            if Is_Void_Tree (Def) then
+               return;
+            end if;
+            DK := Tree_Key (Def);
+            if Var_Maps.Contains (Ctx.Vars, DK) then
+               declare
+                  VI : constant Var_Info := Var_Maps.Element (Ctx.Vars, DK);
+               begin
+                  if VI.Kind = VK_Const_Int then
+                     Val   := VI.Const_I64;
+                     Valid := True;
+                     return;
+                  end if;
+               end;
+            end if;
+            if KIND (Def) = DN_CONSTANT_ID
+              and then not DB (SM_RENAMES_OBJ, Def)
+              and then Is_Void_Tree (D (SM_ADDRESS, Def))
+              and then not Is_Void_Tree (D (SM_INIT_EXP, Def))
+            then
+               declare
+                  IV  : Integer_64;
+                  IOk : Boolean;
+                  OT  : constant TREE := Subst_Resolve_Type (Ctx, D (SM_OBJ_TYPE, Def));
+                  OSt : Boolean;
+                  OLo, OHi : Integer_64;
+               begin
+                  Eval_Static_Int_Ctx (Ctx, D (SM_INIT_EXP, Def), IV, IOk, Depth + 1);
+                  if IOk and then not Is_Void_Tree (OT)
+                    and then (KIND (OT) = DN_INTEGER or else KIND (OT) = DN_ENUMERATION)
+                  then
+                     Get_Discrete_Bounds (OT, OSt, OLo, OHi);
+                     if OSt and then IV >= OLo and then IV <= OHi then
+                        Val   := IV;
+                        Valid := True;
+                     end if;
+                  end if;
+               end;
+            end if;
+         end;
+         return;
+      elsif K = DN_ATTRIBUTE then
+         declare
+            AD  : constant TREE := D (AS_USED_NAME_ID, Node);
+            Pfx : constant TREE := D (AS_NAME, Node);
+         begin
+            if not Is_Void_Tree (AD) and then not Is_Void_Tree (Pfx)
+              and then (Sym_Name (AD) = "FIRST" or else Sym_Name (AD) = "LAST")
+            then
+               declare
+                  Def : constant TREE := Get_Name_Defn (Pfx);
+               begin
+                  if not Is_Void_Tree (Def) and then KIND (Def) in CLASS_TYPE_NAME then
+                     declare
+                        TS     : constant TREE := Subst_Resolve_Type (Ctx, D (SM_TYPE_SPEC, Def));
+                        St     : Boolean;
+                        Lo, Hi : Integer_64;
+                     begin
+                        if not Is_Void_Tree (TS) and then not Has_Saved_Type_Range (Ctx, TS) then
+                           Get_Discrete_Bounds_Ctx (Ctx, TS, St, Lo, Hi);
+                           if St then
+                              if Sym_Name (AD) = "FIRST" then
+                                 Val := Lo;
+                              else
+                                 Val := Hi;
+                              end if;
+                              Valid := True;
+                           end if;
+                        end if;
+                     end;
+                  end if;
+               end;
+            end if;
+         end;
+         return;
+      elsif K = DN_FUNCTION_CALL then
+         declare
+            FN_Def : constant TREE :=
+              Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (D (AS_NAME, Node))));
+            ET     : constant TREE := Subst_Resolve_Type (Ctx, D (SM_EXP_TYPE, Node));
+         begin
+            if Is_Void_Tree (FN_Def) or else KIND (FN_Def) /= DN_BLTN_OPERATOR_ID
+              or else Is_Void_Tree (ET) or else not Is_Integer_Type (ET)
+            then
+               return;
+            end if;
+            declare
+               Op_P   : constant Integer := DI (SM_OPERATOR, FN_Def);
+               NP     : constant TREE := D (SM_NORMALIZED_PARAM_S, Node);
+               PL     : SEQ_TYPE;
+               A1, A2 : TREE := CONST_VOID;
+               V1, V2 : Integer_64 := 0;
+               Ok1, Ok2 : Boolean := False;
+               BT     : constant TREE := Subst_Base_Type (Ctx, ET);
+               B_Bits : constant Natural := Scalar_Bits (BT);
+               Res_V  : Integer_64 := 0;
+               Res_Ok : Boolean := False;
+               Safe_L : constant Integer_64 := 2_000_000_000;
+            begin
+               if not Is_Void_Tree (NP) and then not IS_EMPTY (LIST (NP)) then
+                  PL := LIST (NP);
+               else
+                  PL := LIST (D (AS_GENERAL_ASSOC_S, Node));
+               end if;
+               if not IS_EMPTY (PL) then POP (PL, A1); end if;
+               if not IS_EMPTY (PL) then POP (PL, A2); end if;
+               if not Is_Void_Tree (A1) and then (KIND (A1) = DN_ASSOC or else KIND (A1) = DN_NAMED) then
+                  A1 := D (AS_EXP, A1);
+               end if;
+               if not Is_Void_Tree (A2) and then (KIND (A2) = DN_ASSOC or else KIND (A2) = DN_NAMED) then
+                  A2 := D (AS_EXP, A2);
+               end if;
+               if Op_P in 4 .. 6 then
+                  Eval_Static_Int_Ctx (Ctx, A1, V1, Ok1, Depth + 1);
+                  if not Ok1 then return; end if;
+                  if Op_P = 4 then
+                     Res_V := V1; Res_Ok := True;
+                  elsif Op_P = 5 and then V1 > Integer_64'First then
+                     Res_V := -V1; Res_Ok := True;
+                  elsif Op_P = 6 and then V1 > Integer_64'First then
+                     Res_V := abs V1; Res_Ok := True;
+                  end if;
+               elsif Op_P in 13 .. 18 then
+                  Eval_Static_Int_Ctx (Ctx, A1, V1, Ok1, Depth + 1);
+                  Eval_Static_Int_Ctx (Ctx, A2, V2, Ok2, Depth + 1);
+                  if not Ok1 or else not Ok2 then return; end if;
+                  if Op_P = 13 then
+                     if V1 >= -Safe_L and then V1 <= Safe_L and then V2 >= -Safe_L and then V2 <= Safe_L then
+                        Res_V := V1 + V2; Res_Ok := True;
+                     elsif B_Bits <= 32 and then V1 >= -2_147_483_648 and then V1 <= 2_147_483_647
+                       and then V2 >= -2_147_483_648 and then V2 <= 2_147_483_647
+                     then
+                        Res_V := V1 + V2; Res_Ok := True;
+                     end if;
+                  elsif Op_P = 14 then
+                     if V1 >= -Safe_L and then V1 <= Safe_L and then V2 >= -Safe_L and then V2 <= Safe_L then
+                        Res_V := V1 - V2; Res_Ok := True;
+                     elsif B_Bits <= 32 and then V1 >= -2_147_483_648 and then V1 <= 2_147_483_647
+                       and then V2 >= -2_147_483_648 and then V2 <= 2_147_483_647
+                     then
+                        Res_V := V1 - V2; Res_Ok := True;
+                     end if;
+                  elsif Op_P = 15 then
+                     if V1 >= -Safe_L and then V1 <= Safe_L and then V2 >= -Safe_L and then V2 <= Safe_L then
+                        Res_V := V1 * V2; Res_Ok := True;
+                     end if;
+                  elsif Op_P = 16 then
+                     if V2 /= 0 and then not (V1 = Integer_64'First and then V2 = -1) then
+                        Res_V := V1 / V2; Res_Ok := True;
+                     end if;
+                  elsif Op_P = 17 then
+                     if V2 /= 0 and then not (V1 = Integer_64'First and then V2 = -1) then
+                        Res_V := V1 mod V2; Res_Ok := True;
+                     end if;
+                  elsif Op_P = 18 then
+                     if V2 /= 0 and then not (V1 = Integer_64'First and then V2 = -1) then
+                        Res_V := V1 rem V2; Res_Ok := True;
+                     end if;
+                  end if;
+               end if;
+               if Res_Ok then
+                  if B_Bits <= 32 then
+                     if Res_V >= -2_147_483_648 and then Res_V <= 2_147_483_647 then
+                        Val   := Res_V;
+                        Valid := True;
+                     end if;
+                  else
+                     Val   := Res_V;
+                     Valid := True;
+                  end if;
+               end if;
+            end;
+         end;
+      end if;
+   end Eval_Static_Int_Ctx;
+
+   procedure Get_Discrete_Bounds_Ctx
+     (Ctx    : Context;
+      T      : TREE;
+      Static : out Boolean;
+      First  : out Integer_64;
+      Last   : out Integer_64)
+   is
+      R      : constant TREE := Subst_Resolve_Type (Ctx, T);
+      St     : Boolean := False;
+      Lo, Hi : Integer_64 := 0;
+   begin
+      Get_Discrete_Bounds (R, St, Lo, Hi);
+      if not St and then not Is_Void_Tree (R)
+        and then (KIND (R) = DN_INTEGER or else KIND (R) = DN_ENUMERATION)
+      then
+         declare
+            Rng : constant TREE := D (SM_RANGE, R);
+         begin
+            if not Is_Void_Tree (Rng) and then KIND (Rng) = DN_RANGE then
+               declare
+                  Ok1, Ok2 : Boolean;
+                  L_V, H_V : Integer_64;
+               begin
+                  Eval_Static_Int_Ctx (Ctx, D (AS_EXP1, Rng), L_V, Ok1);
+                  if Ok1 then
+                     Eval_Static_Int_Ctx (Ctx, D (AS_EXP2, Rng), H_V, Ok2);
+                     if Ok2 then
+                        St := True;
+                        Lo := L_V;
+                        Hi := H_V;
+                     end if;
+                  end if;
+               end;
+            end if;
+         end;
+      end if;
+      Static := St;
+      First  := Lo;
+      Last   := Hi;
+   end Get_Discrete_Bounds_Ctx;
+
+   procedure Infer_Static_Int_Range
+     (Ctx     : Context;
+      E       : TREE;
+      Has_Rng : out Boolean;
+      Lo      : out Integer_64;
+      Hi      : out Integer_64;
+      Depth   : Natural := 0)
+   is
+      Safe_Add_Lim : constant Integer_64 := 1_000_000_000_000;
+      Safe_Mul_Lim : constant Integer_64 := 2_000_000_000;
+      SV           : Integer_64;
+      SOk          : Boolean;
+      K            : NODE_NAME;
+   begin
+      Has_Rng := False;
+      Lo      := 0;
+      Hi      := 0;
+      if Is_Void_Tree (E) or else Depth > 6 then
+         return;
+      end if;
+      Eval_Static_Int_Ctx (Ctx, E, SV, SOk);
+      if SOk then
+         Has_Rng := True;
+         Lo      := SV;
+         Hi      := SV;
+         return;
+      end if;
+      K := KIND (E);
+      if K = DN_PARENTHESIZED then
+         Infer_Static_Int_Range (Ctx, D (AS_EXP, E), Has_Rng, Lo, Hi, Depth + 1);
+         return;
+      elsif K = DN_USED_OBJECT_ID then
+         declare
+            Def : constant TREE := Canonical_Def (Subst_Tree (Ctx, D (SM_DEFN, E)));
+            DK  : Unsigned_32;
+         begin
+            if Is_Void_Tree (Def) then
+               return;
+            end if;
+            DK := Tree_Key (Def);
+            if Var_Maps.Contains (Ctx.Vars, DK) then
+               declare
+                  IVar : constant Var_Info := Var_Maps.Element (Ctx.Vars, DK);
+               begin
+                  if IVar.Has_Static_Rng then
+                     Has_Rng := True;
+                     Lo      := IVar.Rng_Lo;
+                     Hi      := IVar.Rng_Hi;
+                     return;
+                  end if;
+               end;
+            end if;
+            if (KIND (Def) = DN_VARIABLE_ID or else KIND (Def) = DN_CONSTANT_ID
+                or else KIND (Def) = DN_IN_ID or else KIND (Def) = DN_IN_OUT_ID)
+              and then not ((KIND (Def) = DN_VARIABLE_ID or else KIND (Def) = DN_CONSTANT_ID)
+                            and then (DB (SM_RENAMES_OBJ, Def) or else not Is_Void_Tree (D (SM_ADDRESS, Def))))
+            then
+               declare
+                  OT     : constant TREE := Subst_Resolve_Type (Ctx, D (SM_OBJ_TYPE, Def));
+                  St     : Boolean;
+                  SLo, SHi : Integer_64;
+               begin
+                  if not Is_Void_Tree (OT)
+                    and then (KIND (OT) = DN_INTEGER or else KIND (OT) = DN_ENUMERATION)
+                    and then not Has_Saved_Type_Range (Ctx, OT)
+                  then
+                     Get_Discrete_Bounds_Ctx (Ctx, OT, St, SLo, SHi);
+                     if St and then SLo <= SHi then
+                        Has_Rng := True;
+                        Lo      := SLo;
+                        Hi      := SHi;
+                     end if;
+                  end if;
+               end;
+            end if;
+         end;
+         return;
+      elsif K = DN_INDEXED or else K = DN_SELECTED then
+         declare
+            ET     : constant TREE := Subst_Resolve_Type (Ctx, D (SM_EXP_TYPE, E));
+            St     : Boolean;
+            SLo, SHi : Integer_64;
+         begin
+            if K = DN_SELECTED then
+               declare
+                  Des : constant TREE := D (AS_DESIGNATOR, E);
+                  Def : constant TREE := Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (Des)));
+               begin
+                  if not Is_Void_Tree (Def)
+                    and then (KIND (Def) = DN_VARIABLE_ID or else KIND (Def) = DN_CONSTANT_ID)
+                    and then (DB (SM_RENAMES_OBJ, Def) or else not Is_Void_Tree (D (SM_ADDRESS, Def)))
+                  then
+                     return;
+                  end if;
+               end;
+            end if;
+            if not Is_Void_Tree (ET)
+              and then (KIND (ET) = DN_INTEGER or else KIND (ET) = DN_ENUMERATION)
+              and then not Has_Saved_Type_Range (Ctx, ET)
+            then
+               Get_Discrete_Bounds_Ctx (Ctx, ET, St, SLo, SHi);
+               if St and then SLo <= SHi then
+                  Has_Rng := True;
+                  Lo      := SLo;
+                  Hi      := SHi;
+               end if;
+            end if;
+         end;
+         return;
+      elsif Ctx.Enable_Checks and then K = DN_FUNCTION_CALL then
+         declare
+            FN_Def : constant TREE :=
+              Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (D (AS_NAME, E))));
+            ET     : constant TREE := Subst_Resolve_Type (Ctx, D (SM_EXP_TYPE, E));
+         begin
+            if not Is_Void_Tree (FN_Def)
+              and then KIND (FN_Def) = DN_BLTN_OPERATOR_ID
+              and then not Is_Void_Tree (ET)
+              and then Is_Integer_Type (ET)
+            then
+               declare
+                  Op_P   : constant Integer := DI (SM_OPERATOR, FN_Def);
+                  NP     : constant TREE := D (SM_NORMALIZED_PARAM_S, E);
+                  PL     : SEQ_TYPE;
+                  A1, A2 : TREE := CONST_VOID;
+               begin
+                  if Op_P in 4 .. 6 or else Op_P in 13 .. 18 or else Op_P = 20 then
+                     if not Is_Void_Tree (NP) and then not IS_EMPTY (LIST (NP)) then
+                        PL := LIST (NP);
+                     else
+                        PL := LIST (D (AS_GENERAL_ASSOC_S, E));
+                     end if;
+                     if not IS_EMPTY (PL) then POP (PL, A1); end if;
+                     if not IS_EMPTY (PL) then POP (PL, A2); end if;
+                     if not Is_Void_Tree (A1) and then (KIND (A1) = DN_ASSOC or else KIND (A1) = DN_NAMED) then
+                        A1 := D (AS_EXP, A1);
+                     end if;
+                     if not Is_Void_Tree (A2) and then (KIND (A2) = DN_ASSOC or else KIND (A2) = DN_NAMED) then
+                        A2 := D (AS_EXP, A2);
+                     end if;
+                     if Op_P = 17 then
+                        declare
+                           MV  : Integer_64;
+                           MOk : Boolean;
+                        begin
+                           Eval_Static_Int_Ctx (Ctx, A2, MV, MOk);
+                           if MOk and then MV > 0 then
+                              Has_Rng := True;
+                              Lo      := 0;
+                              Hi      := MV - 1;
+                           end if;
+                        end;
+                     elsif Op_P = 18 then
+                        declare
+                           MV  : Integer_64;
+                           MOk : Boolean;
+                           Ok1 : Boolean;
+                           L1, H1 : Integer_64;
+                        begin
+                           Eval_Static_Int_Ctx (Ctx, A2, MV, MOk);
+                           if MOk and then MV > 0 then
+                              Infer_Static_Int_Range (Ctx, A1, Ok1, L1, H1, Depth + 1);
+                              Has_Rng := True;
+                              if Ok1 and then L1 >= 0 then
+                                 Lo := 0;
+                              else
+                                 Lo := -(MV - 1);
+                              end if;
+                              Hi := MV - 1;
+                           end if;
+                        end;
+                     elsif Op_P = 16 then
+                        declare
+                           DV  : Integer_64;
+                           DOk : Boolean;
+                           Ok1 : Boolean;
+                           L1, H1 : Integer_64;
+                        begin
+                           Eval_Static_Int_Ctx (Ctx, A2, DV, DOk);
+                           if DOk and then DV > 0 then
+                              Infer_Static_Int_Range (Ctx, A1, Ok1, L1, H1, Depth + 1);
+                              if Ok1 then
+                                 Has_Rng := True;
+                                 Lo      := L1 / DV;
+                                 Hi      := H1 / DV;
+                              end if;
+                           end if;
+                        end;
+                     elsif Op_P in 4 .. 6 then
+                        declare
+                           Ok1    : Boolean;
+                           L1, H1 : Integer_64;
+                        begin
+                           Infer_Static_Int_Range (Ctx, A1, Ok1, L1, H1, Depth + 1);
+                           if Ok1 then
+                              if Op_P = 4 then
+                                 Has_Rng := True; Lo := L1; Hi := H1;
+                              elsif Op_P = 5 and then L1 > Integer_64'First then
+                                 Has_Rng := True; Lo := -H1; Hi := -L1;
+                              elsif Op_P = 6 and then L1 > Integer_64'First then
+                                 Has_Rng := True;
+                                 if L1 >= 0 then
+                                    Lo := L1; Hi := H1;
+                                 elsif H1 <= 0 then
+                                    Lo := -H1; Hi := -L1;
+                                 else
+                                    Lo := 0; Hi := Max_I64 (-L1, H1);
+                                 end if;
+                              end if;
+                           end if;
+                        end;
+                     elsif Op_P in 13 .. 15 and then not Is_Void_Tree (A1) and then not Is_Void_Tree (A2) then
+                        declare
+                           Ok1, Ok2 : Boolean;
+                           L1, H1   : Integer_64;
+                           L2, H2   : Integer_64;
+                        begin
+                           Infer_Static_Int_Range (Ctx, A1, Ok1, L1, H1, Depth + 1);
+                           Infer_Static_Int_Range (Ctx, A2, Ok2, L2, H2, Depth + 1);
+                           if Ok1 and then Ok2 then
+                              if Op_P = 13
+                                and then L1 >= -Safe_Add_Lim and then H1 <= Safe_Add_Lim
+                                and then L2 >= -Safe_Add_Lim and then H2 <= Safe_Add_Lim
+                              then
+                                 Has_Rng := True;
+                                 Lo      := L1 + L2;
+                                 Hi      := H1 + H2;
+                              elsif Op_P = 14
+                                and then L1 >= -Safe_Add_Lim and then H1 <= Safe_Add_Lim
+                                and then L2 >= -Safe_Add_Lim and then H2 <= Safe_Add_Lim
+                              then
+                                 Has_Rng := True;
+                                 Lo      := L1 - H2;
+                                 Hi      := H1 - L2;
+                              elsif Op_P = 15
+                                and then L1 >= -Safe_Mul_Lim and then H1 <= Safe_Mul_Lim
+                                and then L2 >= -Safe_Mul_Lim and then H2 <= Safe_Mul_Lim
+                              then
+                                 declare
+                                    P1 : constant Integer_64 := L1 * L2;
+                                    P2 : constant Integer_64 := L1 * H2;
+                                    P3 : constant Integer_64 := H1 * L2;
+                                    P4 : constant Integer_64 := H1 * H2;
+                                 begin
+                                    Has_Rng := True;
+                                    Lo      := Min_I64 (Min_I64 (P1, P2), Min_I64 (P3, P4));
+                                    Hi      := Max_I64 (Max_I64 (P1, P2), Max_I64 (P3, P4));
+                                 end;
+                              end if;
+                           end if;
+                        end;
+                     elsif Op_P = 20 and then not Is_Void_Tree (A1) and then not Is_Void_Tree (A2) then
+                        declare
+                           BV     : Integer_64;
+                           BOk    : Boolean;
+                           Ok2    : Boolean;
+                           L2, H2 : Integer_64;
+                        begin
+                           Eval_Static_Int_Ctx (Ctx, A1, BV, BOk);
+                           if BOk and then BV = 2 then
+                              Infer_Static_Int_Range (Ctx, A2, Ok2, L2, H2, Depth + 1);
+                              if Ok2 and then L2 >= 0 and then H2 <= 30 then
+                                 declare
+                                    PLo : Integer_64 := 1;
+                                    PHi : Integer_64 := 1;
+                                 begin
+                                    for Sh in 1 .. Natural (L2) loop
+                                       PLo := PLo * 2;
+                                    end loop;
+                                    for Sh in 1 .. Natural (H2) loop
+                                       PHi := PHi * 2;
+                                    end loop;
+                                    Has_Rng := True;
+                                    Lo      := PLo;
+                                    Hi      := PHi;
+                                 end;
+                              end if;
+                           end if;
+                        end;
+                     end if;
+                  end if;
+               end;
+            end if;
+         end;
+      end if;
+   end Infer_Static_Int_Range;
+
+   function Tree_Can_Exec_User_Code (Ctx : Context; Node : TREE) return Boolean is
+      K : NODE_NAME;
+   begin
+      if Is_Void_Tree (Node) or else Node.TPG <= 0 or else Node.TLN = 0 then
+         return False;
+      end if;
+      K := KIND (Node);
+      if K not in CLASS_ALL_SOURCE
+        or else K = DN_SUBPROGRAM_BODY
+        or else K = DN_TASK_BODY
+        or else K = DN_GENERIC_DECL
+      then
+         return False;
+      end if;
+      if K = DN_NULLARY_CALL
+        or else K = DN_PROCEDURE_CALL
+        or else K = DN_ENTRY_CALL
+        or else K = DN_QUALIFIED_ALLOCATOR
+        or else K = DN_SUBTYPE_ALLOCATOR
+        or else K = DN_INSTANTIATION
+        or else K = DN_PACKAGE_BODY
+        or else K = DN_TASK_DECL
+        or else K = DN_TASK_SPEC
+        or else K = DN_STUB
+      then
+         return True;
+      end if;
+      if K = DN_FUNCTION_CALL then
+         declare
+            FN_Def : constant TREE :=
+              Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (D (AS_NAME, Node))));
+            NP     : constant TREE := D (SM_NORMALIZED_PARAM_S, Node);
+         begin
+            if Is_Void_Tree (FN_Def) or else KIND (FN_Def) /= DN_BLTN_OPERATOR_ID then
+               return True;
+            end if;
+            if not Is_Void_Tree (NP) then
+               return Tree_Can_Exec_User_Code (Ctx, NP);
+            end if;
+            return Tree_Can_Exec_User_Code (Ctx, D (AS_GENERAL_ASSOC_S, Node));
+         end;
+      end if;
+      if ARITY (Node) = ARBITRARY then
+         declare
+            L    : SEQ_TYPE := LIST (Node);
+            Item : TREE;
+         begin
+            while not IS_EMPTY (L) loop
+               POP (L, Item);
+               if Tree_Can_Exec_User_Code (Ctx, Item) then
+                  return True;
+               end if;
+            end loop;
+         end;
+      else
+         for I in 1 .. ARITIES'Pos (ARITY (Node)) loop
+            if Tree_Can_Exec_User_Code (Ctx, DABS (I, Node)) then
+               return True;
+            end if;
+         end loop;
+      end if;
+      return False;
+   end Tree_Can_Exec_User_Code;
+
+   procedure Mark_Spec_Subps_No_Elab_Check (Ctx : Context; Spec_Node : TREE) is
+      procedure Mark_List (DS : TREE) is
+         L    : SEQ_TYPE;
+         Item : TREE;
+      begin
+         if Is_Void_Tree (DS) then
+            return;
+         end if;
+         L := LIST (DS);
+         while not IS_EMPTY (L) loop
+            POP (L, Item);
+            if KIND (Item) = DN_SUBPROG_ENTRY_DECL and then Is_Void_Tree (D (AS_UNIT_KIND, Item)) then
+               declare
+                  SID : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, Item));
+               begin
+                  if not Is_Void_Tree (SID) and then KIND (SID) /= DN_GENERIC_ID then
+                     U32_Sets.Include (Ctx.No_Elab_Check_Subps, Tree_Key (SID));
+                  end if;
+               end;
+            end if;
+         end loop;
+      end Mark_List;
+   begin
+      if not Is_Void_Tree (Spec_Node) and then KIND (Spec_Node) = DN_PACKAGE_SPEC then
+         Mark_List (D (AS_DECL_S1, Spec_Node));
+         Mark_List (D (AS_DECL_S2, Spec_Node));
+      end if;
+   end Mark_Spec_Subps_No_Elab_Check;
 
    procedure Bind_Temp_Var
      (Ctx   : Context;
@@ -2128,7 +2775,7 @@ package body Cg_State is
                   St : Boolean;
                   Lo, Hi : Integer_64;
                begin
-                  Get_Discrete_Bounds (Idx_T, St, Lo, Hi);
+                  Get_Discrete_Bounds_Ctx (Ctx, Idx_T, St, Lo, Hi);
                   Info.Dims (Dim) := (Is_Static => St, First => Lo, Last => Hi, Idx_Type => Idx_T);
                   if not St and then not Is_Void_Tree (Idx_T) and then not Saved_Range_Maps.Contains (Ctx.Saved_Type_Ranges, Tree_Key (Idx_T)) then
                      -- Register deterministic cross-CU symbol for external library named constrained array subtypes

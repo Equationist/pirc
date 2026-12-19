@@ -3257,8 +3257,9 @@ bool pir_sig_matches_callee(const PirSigDef *sig, const PirFunction *callee) {
     for (uint32_t r = 0u; r < srcnt; ++r) {
         if (!pir_type_eq(pir_sig_ret_type(sig, r), pir_fn_ret_type(callee, r))) return false;
     }
+    const uint32_t abi_pattrs = PIR_PATTR_SIGNEXT | PIR_PATTR_ZEROEXT;
     for (uint32_t i = 0u; i < sig->param_count; ++i) {
-        if (sig->params[i].attrs != callee->params[i].attrs ||
+        if ((sig->params[i].attrs & abi_pattrs) != (callee->params[i].attrs & abi_pattrs) ||
             !pir_param_abi_eq(&sig->params[i], &callee->params[i])) {
             return false;
         }
@@ -5261,7 +5262,8 @@ static void gvn_walk_dom_tree(GvnCtx *ctx, PirBlockId root_b) {
 
                 /* Devirtualize direct call_indirect/tailcall_indirect (addr @fn) -> call/tailcall @fn. */
                 if (ctx->aggressive &&
-                    (ins->op == PIR_OP_CALL_INDIRECT || ins->op == PIR_OP_TAILCALL_INDIRECT) &&
+                    (ins->op == PIR_OP_CALL_INDIRECT || ins->op == PIR_OP_TAILCALL_INDIRECT ||
+                     ins->op == PIR_OP_CALL || ins->op == PIR_OP_TAILCALL) &&
                     ins->operand_count >= 1u &&
                     ins->sig_id < ctx->mod->sigs.len) {
                     PirOperand fn_sym;
@@ -5272,7 +5274,9 @@ static void gvn_walk_dom_tree(GvnCtx *ctx, PirBlockId root_b) {
                         ins->operands[0].u.sym.id < ctx->mod->funcs.len) {
                         fn_sym = ins->operands[0];
                         have_sym = true;
-                    } else if (ins->operands[0].kind == PIR_OPER_VAL) {
+                    } else if ((ins->op == PIR_OP_CALL_INDIRECT ||
+                                ins->op == PIR_OP_TAILCALL_INDIRECT) &&
+                               ins->operands[0].kind == PIR_OPER_VAL) {
                         PirValueId fv = ins->operands[0].u.val;
                         if (fv < ctx->nvals) {
                             PirInstId fdid = ctx->fn->values.data[fv].def_inst;
@@ -5292,9 +5296,9 @@ static void gvn_walk_dom_tree(GvnCtx *ctx, PirBlockId root_b) {
                     if (have_sym) {
                         const PirFunction *callee = &ctx->mod->funcs.data[fn_sym.u.sym.id];
                         const PirSigDef *sig = &ctx->mod->sigs.data[ins->sig_id];
-                        if (pir_sig_matches_callee(sig, callee)) {
-                            ins->op          = (ins->op == PIR_OP_TAILCALL_INDIRECT)
-                                               ? PIR_OP_TAILCALL : PIR_OP_CALL;
+                        if (!callee->is_variadic && pir_sig_matches_callee(sig, callee)) {
+                            if (ins->op == PIR_OP_CALL_INDIRECT) ins->op = PIR_OP_CALL;
+                            else if (ins->op == PIR_OP_TAILCALL_INDIRECT) ins->op = PIR_OP_TAILCALL;
                             ins->operands[0] = fn_sym;
                             ins->sig_id      = PIR_INVALID_ID;
                         }

@@ -310,6 +310,41 @@ static void enc_itt(T2EncCtx *ctx, MCond c) {
     emit16(ctx, (uint16_t)(0xBF00u | (cc << 4u) | mask));
 }
 
+static void t2_enc_mov_op_in_it(T2EncCtx *ctx, uint32_t d, const MOperand *src) {
+    if (src->kind == MOP_IMM) {
+        uint32_t imm = (uint32_t)src->u.imm;
+        if (is_lo(d) && imm <= 255u) {
+            emit16(ctx, (uint16_t)(0x2000u | (d << 8u) | imm));
+        } else {
+            uint32_t imm12 = 0u;
+            t2_encode_mod_imm(imm, &imm12);
+            enc_dp_mod_imm(ctx, 0x2u, 0u, 15u, d, imm12);
+        }
+    } else {
+        enc_mov_rr(ctx, d, gnum(src->u.preg));
+    }
+}
+
+static void t2_enc_cmp_select_body(T2EncCtx *ctx, const MInst *ins) {
+    MPReg dr = ins->ops[0].u.preg;
+    uint32_t d = gnum(dr);
+    const MOperand *top = &ins->ops[3];
+    const MOperand *fop = &ins->ops[4];
+    MCond cc    = (MCond)ins->aux_id;
+    MCond inv   = pir_asm_invert_cond(cc);
+    if (top->kind == MOP_PREG && top->u.preg == dr) {
+        enc_it(ctx, inv);
+        t2_enc_mov_op_in_it(ctx, d, fop);
+    } else if (fop->kind == MOP_PREG && fop->u.preg == dr) {
+        enc_it(ctx, cc);
+        t2_enc_mov_op_in_it(ctx, d, top);
+    } else {
+        enc_ite(ctx, cc);
+        t2_enc_mov_op_in_it(ctx, d, top);
+        t2_enc_mov_op_in_it(ctx, d, fop);
+    }
+}
+
 static void enc_li32(T2EncCtx *ctx, uint32_t rd, uint32_t val) {
     if (val <= 255u && is_lo(rd)) {
         emit16(ctx, (uint16_t)(0x2000u | (rd << 8u) | val));
@@ -1467,10 +1502,13 @@ static bool encode_inst(T2EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_T2_CMP_SELECT: {
             uint32_t d   = gnum(ins->ops[0].u.preg);
             uint32_t lhs = gnum(ins->ops[1].u.preg);
-            uint32_t tv  = gnum(ins->ops[3].u.preg);
-            uint32_t fv  = gnum(ins->ops[4].u.preg);
-            if (tv == fv) {
-                if (d != tv) enc_mov_rr(ctx, d, tv);
+            if (t2_common_op_same(&ins->ops[3], &ins->ops[4])) {
+                if (ins->ops[3].kind == MOP_IMM) {
+                    enc_li32(ctx, d, (uint32_t)ins->ops[3].u.imm);
+                } else {
+                    uint32_t tv = gnum(ins->ops[3].u.preg);
+                    if (d != tv) enc_mov_rr(ctx, d, tv);
+                }
                 return true;
             }
             if (ins->aux_id2 == 1u) {
@@ -1489,19 +1527,7 @@ static bool encode_inst(T2EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             } else {
                 enc_cmp_rr(ctx, lhs, gnum(ins->ops[2].u.preg));
             }
-            MCond cc  = (MCond)ins->aux_id;
-            MCond inv = pir_asm_invert_cond(cc);
-            if (d == tv) {
-                enc_it(ctx, inv);
-                enc_mov_rr(ctx, d, fv);
-            } else if (d == fv) {
-                enc_it(ctx, cc);
-                enc_mov_rr(ctx, d, tv);
-            } else {
-                enc_ite(ctx, cc);
-                enc_mov_rr(ctx, d, tv);
-                enc_mov_rr(ctx, d, fv);
-            }
+            t2_enc_cmp_select_body(ctx, ins);
             return true;
         }
 
@@ -2107,28 +2133,10 @@ static bool t2_obj_emit_header(PirCodeEmitter *em, const PirModule *mod, const P
     return true;
 }
 
-static void t2_enc_cmp_select_body(T2EncCtx *ctx, const MInst *ins) {
-    uint32_t d  = gnum(ins->ops[0].u.preg);
-    uint32_t tv = gnum(ins->ops[3].u.preg);
-    uint32_t fv = gnum(ins->ops[4].u.preg);
-    MCond cc    = (MCond)ins->aux_id;
-    MCond inv   = pir_asm_invert_cond(cc);
-    if (d == tv) {
-        enc_it(ctx, inv);
-        enc_mov_rr(ctx, d, fv);
-    } else if (d == fv) {
-        enc_it(ctx, cc);
-        enc_mov_rr(ctx, d, tv);
-    } else {
-        enc_ite(ctx, cc);
-        enc_mov_rr(ctx, d, tv);
-        enc_mov_rr(ctx, d, fv);
-    }
-}
-
 static bool t2_enc_try_pred_alu_select(T2EncCtx *ctx, const MInst *alu, const MInst *sel,
                                        uint64_t live_after_sel) {
     if (sel->op != MI_T2_CMP_SELECT || sel->op_count < 5u) return false;
+    if (sel->ops[3].kind != MOP_PREG || sel->ops[4].kind != MOP_PREG) return false;
     MPReg dr  = sel->ops[0].u.preg;
     MPReg lhs = sel->ops[1].u.preg;
     MPReg tr  = sel->ops[3].u.preg;
@@ -2770,26 +2778,30 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                 } else {
                     enc_cmp_rr(ctx, lhs_n, gnum(ins->ops[2].u.preg));
                 }
-                MPReg dr0 = ins->ops[0].u.preg,  tr0 = ins->ops[3].u.preg,  fr0 = ins->ops[4].u.preg;
-                MPReg dr1 = ins1->ops[0].u.preg, tr1 = ins1->ops[3].u.preg, fr1 = ins1->ops[4].u.preg;
+                MPReg dr0 = ins->ops[0].u.preg;
+                MPReg dr1 = ins1->ops[0].u.preg;
                 if (dr0 == T2_R12 || dr1 == T2_R12) ctx->r12_valid = false;
-                bool single0 = (dr0 == tr0 || dr0 == fr0);
-                bool single1 = (dr1 == tr1 || dr1 == fr1);
+                bool d0_is_t = (ins->ops[3].kind == MOP_PREG && ins->ops[3].u.preg == dr0);
+                bool d0_is_f = (ins->ops[4].kind == MOP_PREG && ins->ops[4].u.preg == dr0);
+                bool d1_is_t = (ins1->ops[3].kind == MOP_PREG && ins1->ops[3].u.preg == dr1);
+                bool d1_is_f = (ins1->ops[4].kind == MOP_PREG && ins1->ops[4].u.preg == dr1);
+                bool single0 = (d0_is_t || d0_is_f);
+                bool single1 = (d1_is_t || d1_is_f);
                 if (single0 && single1) {
                     MCond cc0 = (MCond)ins->aux_id;
                     MCond cc1 = (MCond)ins1->aux_id;
-                    MCond c0  = (dr0 == tr0) ? pir_asm_invert_cond(cc0) : cc0;
-                    MPReg s0  = (dr0 == tr0) ? fr0 : tr0;
-                    MCond c1  = (dr1 == tr1) ? pir_asm_invert_cond(cc1) : cc1;
-                    MPReg s1  = (dr1 == tr1) ? fr1 : tr1;
+                    MCond c0  = d0_is_t ? pir_asm_invert_cond(cc0) : cc0;
+                    const MOperand *s0 = d0_is_t ? &ins->ops[4] : &ins->ops[3];
+                    MCond c1  = d1_is_t ? pir_asm_invert_cond(cc1) : cc1;
+                    const MOperand *s1 = d1_is_t ? &ins1->ops[4] : &ins1->ops[3];
                     if (c1 == pir_asm_invert_cond(c0)) {
                         enc_ite(ctx, c0);
-                        enc_mov_rr(ctx, gnum(dr0), gnum(s0));
-                        enc_mov_rr(ctx, gnum(dr1), gnum(s1));
+                        t2_enc_mov_op_in_it(ctx, gnum(dr0), s0);
+                        t2_enc_mov_op_in_it(ctx, gnum(dr1), s1);
                     } else if (c1 == c0) {
                         enc_itt(ctx, c0);
-                        enc_mov_rr(ctx, gnum(dr0), gnum(s0));
-                        enc_mov_rr(ctx, gnum(dr1), gnum(s1));
+                        t2_enc_mov_op_in_it(ctx, gnum(dr0), s0);
+                        t2_enc_mov_op_in_it(ctx, gnum(dr1), s1);
                     } else {
                         t2_enc_cmp_select_body(ctx, ins);
                         t2_enc_cmp_select_body(ctx, ins1);

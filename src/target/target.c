@@ -371,7 +371,8 @@ static void populate_target_abi_flags(PirTargetSpec *out) {
                                    out->arch == PIR_ARCH_S390X || out->arch == PIR_ARCH_SPARC64 ||
                                    out->arch == PIR_ARCH_M68K  ||
                                    out->arch == PIR_ARCH_THUMB2 || out->arch == PIR_ARCH_ARM32);
-    out->caps.has_hw_fma        = (out->arch == PIR_ARCH_ARM64 || out->arch == PIR_ARCH_RV64);
+    out->caps.has_hw_fma        = (out->arch == PIR_ARCH_ARM64 || out->arch == PIR_ARCH_RV64 ||
+                                   (out->arch == PIR_ARCH_RV32 && out->caps.has_hw_fp));
     out->caps.has_hw_vec_fma    = (out->arch == PIR_ARCH_ARM64 && out->caps.max_simd_bits > 0u);
     out->caps.has_hw_round_fp   = (out->arch == PIR_ARCH_ARM64);
     out->caps.has_hw_fmin_fmax  = (out->arch == PIR_ARCH_ARM64);
@@ -618,7 +619,8 @@ static bool pir_target_from_triple_inner(const char *triple, PirTargetSpec *out)
     }
 
     out->caps.alloc_gpr = desc->alloc_gpr;
-    out->caps.alloc_fpr = out->caps.has_hw_fp ? desc->alloc_fpr : 0u;
+    out->caps.alloc_fpr = !out->caps.has_hw_fp ? 0u
+                        : (arch == PIR_ARCH_THUMB2 ? 26u : desc->alloc_fpr);
     out->caps.has_fast_unaligned = (arch == PIR_ARCH_ARM64 || arch == PIR_ARCH_X86_64);
     out->caps.has_hw_popcnt64    = (arch == PIR_ARCH_ARM64 && out->caps.has_bitops);
     out->caps.prefer_sext_i32    = (arch == PIR_ARCH_RV64 || arch == PIR_ARCH_LOONGARCH64 ||

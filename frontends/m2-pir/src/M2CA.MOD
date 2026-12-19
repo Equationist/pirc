@@ -690,10 +690,8 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
       step := LongVal(e3);
       IF step = 0D THEN err(141); step := 1D END;
     END;
-    loopLbl := NewLabel();
     exitLbl := NewLabel();
     bodyLbl := NewLabel();
-    EmitLabelDef(loopLbl);
     curR := LoadI32(v);
     limR := LoadForLimit(limSlot, limConst, isConstLim);
     condR := NewReg();
@@ -705,6 +703,7 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
     EStr("    br "); EReg(condR); EStr(", "); ELbl(bodyLbl); EStr(", "); ELbl(exitLbl); ELn;
     blockTerm := TRUE;
     EmitLabelDef(bodyLbl);
+    loopLbl := bodyLbl;
   END GenFor3;
 
   PROCEDURE GenFor4(v: Item; e3: Item;
@@ -722,40 +721,58 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
     step := LongVal(e3);
     IF step = 0D THEN step := 1D END;
     EnsureOpenBlock;
-    (* Check in i32 via unsigned remaining distance so MIN/MAX(LONGINT) never wraps *)
     vc := v;
     curR := LoadI32(vc);
     limR := LoadForLimit(limSlot, limConst, isConstLim);
-    inRngR := NewReg();
-    remR := NewReg();
-    fitsR := NewReg();
-    contR := NewReg();
-    IF step > 0D THEN
-      EStr("    "); EReg(inRngR); EStr(" = cmp_le_s.i32 "); EReg(curR);
-      EStr(", "); EReg(limR); ELn;
-      EStr("    "); EReg(remR); EStr(" = sub.i32 "); EReg(limR);
-      EStr(", "); EReg(curR); ELn;
-      EStr("    "); EReg(fitsR); EStr(" = cmp_ge_u.i32 "); EReg(remR);
-      EStr(", "); ELong(step); ELn;
-    ELSE
-      EStr("    "); EReg(inRngR); EStr(" = cmp_ge_s.i32 "); EReg(curR);
-      EStr(", "); EReg(limR); ELn;
-      EStr("    "); EReg(remR); EStr(" = sub.i32 "); EReg(curR);
-      EStr(", "); EReg(limR); ELn;
-      EStr("    "); EReg(fitsR); EStr(" = cmp_ge_u.i32 "); EReg(remR);
-      EStr(", ");
-      IF step = MinDouble THEN EStr("2147483648") ELSE ELong(-step) END;
-      ELn;
-    END;
-    EStr("    "); EReg(contR); EStr(" = and.i8 "); EReg(inRngR);
-    EStr(", "); EReg(fitsR); ELn;
     incLbl := NewLabel();
-    EStr("    br "); EReg(contR); EStr(", "); ELbl(incLbl); EStr(", "); ELbl(exitLbl); ELn;
-    blockTerm := TRUE;
-    EmitLabelDef(incLbl);
-    nxtR := NewReg();
-    EStr("    "); EReg(nxtR); EStr(" = add.i32 "); EReg(curR);
-    EStr(", "); ELong(step); ELn;
+    IF (vt^.form # Double) & (step >= -1000000D) & (step <= 1000000D) THEN
+      (* 8/16-bit control var: cur + step in i32 cannot overflow i32 *)
+      nxtR := NewReg();
+      EStr("    "); EReg(nxtR); EStr(" = add.i32 "); EReg(curR);
+      EStr(", "); ELong(step); ELn;
+      contR := NewReg();
+      IF step > 0D THEN
+        EStr("    "); EReg(contR); EStr(" = cmp_le_s.i32 "); EReg(nxtR);
+        EStr(", "); EReg(limR); ELn;
+      ELSE
+        EStr("    "); EReg(contR); EStr(" = cmp_ge_s.i32 "); EReg(nxtR);
+        EStr(", "); EReg(limR); ELn;
+      END;
+      EStr("    br "); EReg(contR); EStr(", "); ELbl(incLbl); EStr(", "); ELbl(exitLbl); ELn;
+      blockTerm := TRUE;
+      EmitLabelDef(incLbl);
+    ELSE
+      (* Check in i32 via unsigned remaining distance so MIN/MAX(LONGINT) never wraps *)
+      inRngR := NewReg();
+      remR := NewReg();
+      fitsR := NewReg();
+      contR := NewReg();
+      IF step > 0D THEN
+        EStr("    "); EReg(inRngR); EStr(" = cmp_le_s.i32 "); EReg(curR);
+        EStr(", "); EReg(limR); ELn;
+        EStr("    "); EReg(remR); EStr(" = sub.i32 "); EReg(limR);
+        EStr(", "); EReg(curR); ELn;
+        EStr("    "); EReg(fitsR); EStr(" = cmp_ge_u.i32 "); EReg(remR);
+        EStr(", "); ELong(step); ELn;
+      ELSE
+        EStr("    "); EReg(inRngR); EStr(" = cmp_ge_s.i32 "); EReg(curR);
+        EStr(", "); EReg(limR); ELn;
+        EStr("    "); EReg(remR); EStr(" = sub.i32 "); EReg(curR);
+        EStr(", "); EReg(limR); ELn;
+        EStr("    "); EReg(fitsR); EStr(" = cmp_ge_u.i32 "); EReg(remR);
+        EStr(", ");
+        IF step = MinDouble THEN EStr("2147483648") ELSE ELong(-step) END;
+        ELn;
+      END;
+      EStr("    "); EReg(contR); EStr(" = and.i8 "); EReg(inRngR);
+      EStr(", "); EReg(fitsR); ELn;
+      EStr("    br "); EReg(contR); EStr(", "); ELbl(incLbl); EStr(", "); ELbl(exitLbl); ELn;
+      blockTerm := TRUE;
+      EmitLabelDef(incLbl);
+      nxtR := NewReg();
+      EStr("    "); EReg(nxtR); EStr(" = add.i32 "); EReg(curR);
+      EStr(", "); ELong(step); ELn;
+    END;
     IF rngchk & (v.typ^.form = Range) THEN
       SetConInt(nxtItem, 0D, dbltyp);
       nxtItem.mode := regMd;

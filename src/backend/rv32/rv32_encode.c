@@ -669,6 +669,15 @@ static bool encode_inst(Rv32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_RV32_FADD: case MI_RV32_FSUB: case MI_RV32_FMUL: case MI_RV32_FDIV:
+            if (ins->op == MI_RV32_FADD && ins->op_count == 4u) {
+                uint32_t fmt = (ins->width == 4u) ? 0u : 1u;
+                uint32_t op = (ins->aux_id == 2u) ? 0x47u
+                            : (ins->aux_id == 3u) ? 0x4Bu
+                            : (ins->aux_id == 4u) ? 0x4Fu : 0x43u;
+                emit32(ctx, rv_r4(rnum(ins->ops[3].u.preg), fmt, rnum(ins->ops[2].u.preg),
+                                  rnum(ins->ops[1].u.preg), 7u, rnum(ins->ops[0].u.preg), op));
+                return true;
+            }
             emit32(ctx, rv_fp_arith(ins->op, ins->width, rnum(ins->ops[0].u.preg),
                                     rnum(ins->ops[1].u.preg), rnum(ins->ops[2].u.preg)));
             return true;

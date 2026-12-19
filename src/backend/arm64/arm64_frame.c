@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "backend/asm_common.h"
 #include "backend/backend.h"
 #include "backend/isel_common.h"
 
@@ -880,74 +881,487 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
 
         PIR_VEC_FREE(&blk->insts);
         blk->insts = out;
+    }
 
-        /* Post-RA intra-block peephole: drop redundant self-moves & pair adjacent ldr/str -> ldp/stp. */
-        {
-            MInst *insts = blk->insts.data;
-            uint32_t len = blk->insts.len;
-            uint32_t w = 0u;
-            for (uint32_t j = 0u; j < len; ++j) {
-                MInst mi = insts[j];
-                if (mi.op == MI_A64_MOV_RR && mi.width == 8u &&
-                    mi.ops[0].kind == MOP_PREG && mi.ops[1].kind == MOP_PREG &&
-                    mi.ops[0].u.preg == mi.ops[1].u.preg) {
-                    continue;
+    /* Post-RA intra-block peepholes:
+     *   1. Drop redundant 64-bit GP / 128-bit FP self-moves.
+     *   2. Forward `add/sub xD, xBase, #k` into following `[xD, #off]` loads/stores
+     *      (breaking `add -> ldr` dependency chains without changing register pressure).
+     *   3. Windowed `ldp`/`stp` pairing (scan forward up to k <= j + 6 for GP 4/8B
+     *      and FP 4/8/16B loads/stores, hoisting loads to j or sinking/hoisting stores). */
+    for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
+        MBlock *blk = &mf->blocks.data[b];
+        MInst *insts = blk->insts.data;
+        uint32_t len = blk->insts.len;
+
+        /* 1. Drop redundant self-moves. */
+        uint32_t w = 0u;
+        for (uint32_t j = 0u; j < len; ++j) {
+            MInst mi = insts[j];
+            if (mi.op == MI_A64_MOV_RR && mi.width == 8u &&
+                mi.ops[0].kind == MOP_PREG && mi.ops[1].kind == MOP_PREG &&
+                mi.ops[0].u.preg == mi.ops[1].u.preg) {
+                continue;
+            }
+            if (mi.op == MI_A64_FMOV_RR && mi.width == 16u &&
+                mi.ops[0].kind == MOP_PREG && mi.ops[1].kind == MOP_PREG &&
+                mi.ops[0].u.preg == mi.ops[1].u.preg) {
+                continue;
+            }
+            insts[w++] = mi;
+        }
+        len = w;
+        blk->insts.len = len;
+
+        /* 2. Forward `add/sub xD, xBase, #imm` into subsequent `[xD, #off]` ldr/str. */
+        for (uint32_t j = 0u; j + 1u < len; ++j) {
+            const MInst *mi = &insts[j];
+            if ((mi->op != MI_A64_ADD_RI && mi->op != MI_A64_SUB_RI) ||
+                mi->width != 8u || mi->aux_id != 0u || mi->op_count != 3u ||
+                mi->ops[0].kind != MOP_PREG || mi->ops[1].kind != MOP_PREG ||
+                mi->ops[2].kind != MOP_IMM) {
+                continue;
+            }
+            MPReg dst = mi->ops[0].u.preg;
+            MPReg base = mi->ops[1].u.preg;
+            if (dst == base || dst == A64_SP) continue;
+            int64_t delta = (mi->op == MI_A64_ADD_RI) ? mi->ops[2].u.imm : -mi->ops[2].u.imm;
+            uint32_t lim = (j + 7u < len) ? (j + 7u) : len;
+            for (uint32_t k = j + 1u; k < lim; ++k) {
+                MInst *nx = &insts[k];
+                if (nx->op == MI_NOP) continue;
+                if (nx->is_call || nx->op == MI_A64_B || nx->op == MI_A64_BCOND ||
+                    nx->op == MI_A64_CBZ || nx->op == MI_A64_CBNZ ||
+                    nx->op == MI_A64_BL || nx->op == MI_A64_BLR ||
+                    nx->op == MI_A64_SWITCH_TBL || nx->op == MI_A64_RET ||
+                    nx->op == MI_A64_TAIL_B || nx->op == MI_A64_TAIL_BR ||
+                    nx->op == MI_A64_MOV_SP || nx->op == MI_A64_TLS_ADDR) {
+                    break;
                 }
-                if (mi.op == MI_A64_FMOV_RR && mi.width == 16u &&
-                    mi.ops[0].kind == MOP_PREG && mi.ops[1].kind == MOP_PREG &&
-                    mi.ops[0].u.preg == mi.ops[1].u.preg) {
-                    continue;
+                if ((nx->op == MI_A64_LDR || nx->op == MI_A64_STR) &&
+                    nx->aux_id == 0u && nx->addr_mode == MADDR_OFFSET &&
+                    nx->op_count == 3u && nx->ops[1].kind == MOP_PREG &&
+                    nx->ops[1].u.preg == dst && nx->ops[2].kind == MOP_IMM) {
+                    int64_t comb = delta + nx->ops[2].u.imm;
+                    uint8_t lw = nx->width;
+                    bool fits = (comb >= -256 && comb <= 255) ||
+                                (comb >= 0 && lw > 0u && (comb % (int64_t)lw) == 0 &&
+                                 (comb / (int64_t)lw) <= 4095);
+                    if (fits) {
+                        nx->ops[1] = mop_preg_use(base);
+                        nx->ops[2] = mop_imm(comb);
+                    }
                 }
-                if (j + 1u < len && mi.aux_id == 0u &&
-                    (mi.op == MI_A64_LDR || mi.op == MI_A64_STR) &&
-                    !mi.is_signed && mi.op_count == 3u &&
-                    mi.ops[0].kind == MOP_PREG && mi.ops[1].kind == MOP_PREG &&
-                    mi.ops[2].kind == MOP_IMM) {
-                    MInst nx = insts[j + 1u];
-                    bool is_fp = a64_is_fp_preg(mi.ops[0].u.preg);
-                    bool width_ok = is_fp ? (mi.width == 4u || mi.width == 8u || mi.width == 16u)
-                                          : (mi.width == 4u || mi.width == 8u);
-                    if (width_ok && nx.op == mi.op && nx.aux_id == 0u &&
-                        !nx.is_signed && nx.width == mi.width && nx.op_count == 3u &&
-                        nx.ops[0].kind == MOP_PREG && nx.ops[1].kind == MOP_PREG &&
-                        nx.ops[2].kind == MOP_IMM &&
-                        a64_is_fp_preg(nx.ops[0].u.preg) == is_fp &&
-                        nx.ops[1].u.preg == mi.ops[1].u.preg) {
-                        MPReg r0 = mi.ops[0].u.preg;
-                        MPReg r1 = nx.ops[0].u.preg;
-                        MPReg base = mi.ops[1].u.preg;
-                        int64_t o0 = mi.ops[2].u.imm;
-                        int64_t o1 = nx.ops[2].u.imm;
-                        int64_t step = (int64_t)mi.width;
-                        MPReg lo_r = r0, hi_r = r1;
-                        int64_t base_off = o0;
-                        bool adj = false;
-                        if (o1 == o0 + step) {
-                            adj = true;
-                        } else if (o0 == o1 + step) {
-                            lo_r = r1; hi_r = r0; base_off = o1;
-                            adj = true;
+                bool clob = false;
+                for (uint8_t oi = 0u; oi < nx->op_count; ++oi) {
+                    if (nx->ops[oi].kind == MOP_PREG && nx->ops[oi].is_def &&
+                        (nx->ops[oi].u.preg == dst || nx->ops[oi].u.preg == base)) {
+                        clob = true;
+                        break;
+                    }
+                }
+                if (clob) break;
+            }
+        }
+
+        /* 3. Windowed ldp/stp pairing (scan forward up to k <= j + 6u). */
+        for (uint32_t j = 0u; j + 1u < len; ++j) {
+            MInst mi = insts[j];
+            if ((mi.op != MI_A64_LDR && mi.op != MI_A64_STR) ||
+                mi.aux_id != 0u || mi.is_signed || mi.is_volatile ||
+                mi.addr_mode != MADDR_OFFSET || mi.op_count != 3u ||
+                mi.ops[0].kind != MOP_PREG || mi.ops[1].kind != MOP_PREG ||
+                mi.ops[2].kind != MOP_IMM) {
+                continue;
+            }
+            bool is_ld = (mi.op == MI_A64_LDR);
+            bool is_fp = a64_is_fp_preg(mi.ops[0].u.preg);
+            bool width_ok = is_fp ? (mi.width == 4u || mi.width == 8u || mi.width == 16u)
+                                  : (mi.width == 4u || mi.width == 8u);
+            if (!width_ok) continue;
+
+            MPReg r0 = mi.ops[0].u.preg;
+            MPReg base = mi.ops[1].u.preg;
+            int64_t o0 = mi.ops[2].u.imm;
+            int64_t step = (int64_t)mi.width;
+            /* If a load overwrites its own base register, subsequent loads use the new base. */
+            if (is_ld && r0 == base) continue;
+
+            uint32_t max_k = (j + 6u < len) ? (j + 6u) : (len - 1u);
+            for (uint32_t k = j + 1u; k <= max_k; ++k) {
+                const MInst *nx = &insts[k];
+                if (nx->op == MI_NOP) continue;
+
+                /* Check if insts[k] is a matching adjacent load/store to pair with insts[j]. */
+                if (nx->op == mi.op && nx->aux_id == 0u && !nx->is_signed && !nx->is_volatile &&
+                    nx->addr_mode == MADDR_OFFSET && nx->width == mi.width && nx->op_count == 3u &&
+                    nx->ops[0].kind == MOP_PREG && nx->ops[1].kind == MOP_PREG &&
+                    nx->ops[2].kind == MOP_IMM &&
+                    a64_is_fp_preg(nx->ops[0].u.preg) == is_fp &&
+                    nx->ops[1].u.preg == base) {
+                    MPReg r1 = nx->ops[0].u.preg;
+                    int64_t o1 = nx->ops[2].u.imm;
+                    MPReg lo_r = r0, hi_r = r1;
+                    int64_t base_off = o0;
+                    bool adj = false;
+                    if (o1 == o0 + step) {
+                        adj = true;
+                    } else if (o0 == o1 + step) {
+                        lo_r = r1; hi_r = r0; base_off = o1;
+                        adj = true;
+                    }
+                    bool reg_ok = !is_ld || (r0 != r1);
+                    if (adj && reg_ok && (base_off % step) == 0 &&
+                        (base_off / step) >= -64 && (base_off / step) <= 63) {
+                        /* Verify soundness across intervening instructions m in (j, k). */
+                        bool can_hoist_k = true;
+                        bool can_sink_j  = !is_ld;
+                        for (uint32_t m = j + 1u; m < k; ++m) {
+                            const MInst *mid = &insts[m];
+                            if (mid->op == MI_NOP) continue;
+                            bool mid_barrier = mid->is_call || mid->is_volatile;
+                            bool mid_mem = false, mid_store = false;
+                            MPReg mid_base = MREG_NONE;
+                            int64_t mid_off = 0;
+                            int64_t mid_w = 0;
+                            switch ((unsigned)mid->op) {
+                                case MI_A64_LDR: case MI_A64_STR:
+                                    if (mid->aux_id == 0u && mid->addr_mode == MADDR_OFFSET &&
+                                        mid->op_count >= 3u && mid->ops[1].kind == MOP_PREG &&
+                                        mid->ops[2].kind == MOP_IMM) {
+                                        mid_mem = true;
+                                        mid_store = (mid->op == MI_A64_STR);
+                                        mid_base = mid->ops[1].u.preg;
+                                        mid_off = mid->ops[2].u.imm;
+                                        mid_w = (int64_t)mid->width;
+                                    } else {
+                                        mid_barrier = true;
+                                    }
+                                    break;
+                                case MI_A64_LDP: case MI_A64_STP:
+                                    if (mid->addr_mode == MADDR_OFFSET && mid->op_count >= 4u &&
+                                        mid->ops[2].kind == MOP_PREG && mid->ops[3].kind == MOP_IMM) {
+                                        mid_mem = true;
+                                        mid_store = (mid->op == MI_A64_STP);
+                                        mid_base = mid->ops[2].u.preg;
+                                        mid_off = mid->ops[3].u.imm;
+                                        mid_w = (int64_t)mid->width * 2;
+                                    } else {
+                                        mid_barrier = true;
+                                    }
+                                    break;
+                                case MI_A64_LDR_REG: case MI_A64_STR_REG:
+                                case MI_A64_LDAR: case MI_A64_STLR: case MI_A64_DMB:
+                                case MI_A64_ATOMIC_RMW: case MI_A64_ATOMIC_CAS:
+                                case MI_A64_MOV_SP: case MI_A64_TLS_ADDR:
+                                case MI_A64_B: case MI_A64_BCOND:
+                                case MI_A64_CBZ: case MI_A64_CBNZ:
+                                case MI_A64_BL: case MI_A64_BLR:
+                                case MI_A64_SWITCH_TBL: case MI_A64_RET:
+                                case MI_A64_TAIL_B: case MI_A64_TAIL_BR:
+                                case MI_A64_UDF:
+                                    mid_barrier = true;
+                                    break;
+                                case MI_A64_SYM_ADDR:
+                                    if (mid->op_count >= 2u && mid->ops[1].kind == MOP_SYM &&
+                                        mid->ops[1].u.sym.use_got) {
+                                        mid_barrier = true;
+                                    }
+                                    break;
+                                default:
+                                    break;
+                            }
+                            if (mid_barrier) {
+                                can_hoist_k = false;
+                                can_sink_j  = false;
+                                break;
+                            }
+                            bool rd_r0 = false, wr_r0 = false;
+                            bool rd_r1 = false, wr_r1 = false;
+                            bool wr_base = false;
+                            for (uint8_t oi = 0u; oi < mid->op_count; ++oi) {
+                                if (mid->ops[oi].kind != MOP_PREG) continue;
+                                MPReg p = mid->ops[oi].u.preg;
+                                if (p == base && mid->ops[oi].is_def) wr_base = true;
+                                if (p == r0) {
+                                    if (mid->ops[oi].is_use) rd_r0 = true;
+                                    if (mid->ops[oi].is_def) wr_r0 = true;
+                                }
+                                if (p == r1) {
+                                    if (mid->ops[oi].is_use) rd_r1 = true;
+                                    if (mid->ops[oi].is_def) wr_r1 = true;
+                                }
+                            }
+                            (void)rd_r0;
+                            if (wr_base) {
+                                can_hoist_k = false;
+                                can_sink_j  = false;
+                                break;
+                            }
+                            if (is_ld) {
+                                /* Hoisting load k to j: mid must not read/write r1, nor store to [base, o1]. */
+                                if (rd_r1 || wr_r1) can_hoist_k = false;
+                                if (mid_mem && mid_store) {
+                                    bool disj = (mid_base == base) &&
+                                                (mid_off + mid_w <= o1 || o1 + step <= mid_off);
+                                    if (!disj) can_hoist_k = false;
+                                }
+                            } else {
+                                /* Sinking store j to k: mid must not overwrite r0, nor touch [base, o0]. */
+                                if (wr_r0) can_sink_j = false;
+                                if (mid_mem) {
+                                    bool disj = (mid_base == base) &&
+                                                (mid_off + mid_w <= o0 || o0 + step <= mid_off);
+                                    if (!disj) can_sink_j = false;
+                                }
+                                /* Hoisting store k to j: mid must not overwrite r1, nor touch [base, o1]. */
+                                if (wr_r1) can_hoist_k = false;
+                                if (mid_mem) {
+                                    bool disj = (mid_base == base) &&
+                                                (mid_off + mid_w <= o1 || o1 + step <= mid_off);
+                                    if (!disj) can_hoist_k = false;
+                                }
+                            }
+                            if (!can_hoist_k && !can_sink_j) break;
                         }
-                        bool reg_ok = (mi.op == MI_A64_STR) || (r0 != r1 && r0 != base);
-                        if (adj && reg_ok && (base_off % step) == 0 &&
-                            (base_off / step) >= -64 && (base_off / step) <= 63) {
+                        if (can_sink_j || can_hoist_k) {
                             MInst pair = minst_make_4(
-                                mi.op == MI_A64_LDR ? MI_A64_LDP : MI_A64_STP,
+                                is_ld ? MI_A64_LDP : MI_A64_STP,
                                 mi.width, mi.loc_idx,
-                                mi.op == MI_A64_LDR ? mop_preg_def(lo_r) : mop_preg_use(lo_r),
-                                mi.op == MI_A64_LDR ? mop_preg_def(hi_r) : mop_preg_use(hi_r),
+                                is_ld ? mop_preg_def(lo_r) : mop_preg_use(lo_r),
+                                is_ld ? mop_preg_def(hi_r) : mop_preg_use(hi_r),
                                 mop_preg_use(base), mop_imm(base_off));
                             pair.addr_mode = MADDR_OFFSET;
-                            insts[w++] = pair;
-                            j++;
-                            continue;
+                            if (can_sink_j) {
+                                insts[j].op = MI_NOP; insts[j].op_count = 0u;
+                                insts[k] = pair;
+                            } else {
+                                insts[j] = pair;
+                                insts[k].op = MI_NOP; insts[k].op_count = 0u;
+                            }
+                            break;
                         }
                     }
                 }
-                insts[w++] = mi;
+
+                /* Early-stop scan if insts[k] is a hard barrier or modifies `base`. */
+                if (nx->is_call || nx->is_volatile ||
+                    nx->op == MI_A64_B || nx->op == MI_A64_BCOND ||
+                    nx->op == MI_A64_CBZ || nx->op == MI_A64_CBNZ ||
+                    nx->op == MI_A64_BL || nx->op == MI_A64_BLR ||
+                    nx->op == MI_A64_SWITCH_TBL || nx->op == MI_A64_RET ||
+                    nx->op == MI_A64_TAIL_B || nx->op == MI_A64_TAIL_BR ||
+                    nx->op == MI_A64_DMB || nx->op == MI_A64_LDAR || nx->op == MI_A64_STLR ||
+                    nx->op == MI_A64_ATOMIC_RMW || nx->op == MI_A64_ATOMIC_CAS ||
+                    nx->op == MI_A64_MOV_SP || nx->op == MI_A64_TLS_ADDR) {
+                    break;
+                }
+                bool clob_base = false;
+                for (uint8_t oi = 0u; oi < nx->op_count; ++oi) {
+                    if (nx->ops[oi].kind == MOP_PREG && nx->ops[oi].is_def &&
+                        nx->ops[oi].u.preg == base) {
+                        clob_base = true;
+                        break;
+                    }
+                }
+                if (clob_base) break;
             }
-            blk->insts.len = w;
         }
+
+        w = 0u;
+        for (uint32_t j = 0u; j < len; ++j) {
+            if (insts[j].op != MI_NOP) insts[w++] = insts[j];
+        }
+        blk->insts.len = w;
+    }
+
+    /* Post-RA switch dispatch tail-duplication (threaded indirect-branch BTB specialization):
+     * If a small straight-line switch-table dispatch block D (<= 12 insts, ending in
+     * MI_A64_SWITCH_TBL) — optionally preceded by a small 1-guard wrapper block G -> D
+     * (e.g., Lua VM hook check `cbz wTrap, D`) — is jumped to via `b D`/`b G` by >= 2
+     * predecessors, duplicate the dispatch sequence into up to 96 predecessors so each
+     * handler gets its own `br x16` BTB entry. */
+    if (mf->jtables.len > 0u && mf->blocks.len >= 3u) {
+        uint32_t nb = mf->blocks.len;
+        bool *is_disp = (bool *)calloc(nb, sizeof(bool));
+        uint32_t *redir = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+        if (!is_disp || !redir) abort();
+
+        /* Resolve empty fallthrough & single-jump trampoline blocks (up to 4 hops). */
+        for (uint32_t b = 0u; b < nb; ++b) {
+            uint32_t rb = b;
+            for (uint32_t hop = 0u; hop < 4u && rb < nb; ++hop) {
+                const MBlock *mb = &mf->blocks.data[rb];
+                uint32_t nn = 0u;
+                const MInst *only = NULL;
+                for (uint32_t j = 0u; j < mb->insts.len; ++j) {
+                    if (mb->insts.data[j].op != MI_NOP) { nn++; only = &mb->insts.data[j]; }
+                }
+                if (nn == 0u && rb + 1u < nb) { rb = rb + 1u; continue; }
+                if (nn == 1u && only->op == MI_A64_B && only->op_count == 1u &&
+                    only->ops[0].kind == MOP_BLOCK) {
+                    rb = only->ops[0].u.block_id;
+                    continue;
+                }
+                break;
+            }
+            redir[b] = rb;
+        }
+
+        for (uint32_t d = 1u; d < nb; ++d) {
+            const MBlock *db = &mf->blocks.data[d];
+            uint32_t cnt = 0u;
+            bool ok = true;
+            MOpcode last_op = MI_NOP;
+            for (uint32_t j = 0u; j < db->insts.len; ++j) {
+                const MInst *ins = &db->insts.data[j];
+                if (ins->op == MI_NOP) continue;
+                cnt++;
+                last_op = ins->op;
+                if (ins->is_call || ins->op == MI_A64_BL || ins->op == MI_A64_BLR ||
+                    ins->op == MI_A64_B || ins->op == MI_A64_BCOND ||
+                    ins->op == MI_A64_CBZ || ins->op == MI_A64_CBNZ ||
+                    ins->op == MI_A64_RET || ins->op == MI_A64_TAIL_B ||
+                    ins->op == MI_A64_TAIL_BR || ins->op == MI_A64_UDF ||
+                    ins->op == MI_A64_TLS_ADDR) {
+                    ok = false;
+                    break;
+                }
+                if (ins->op == MI_A64_SWITCH_TBL && j + 1u < db->insts.len) {
+                    for (uint32_t t = j + 1u; t < db->insts.len; ++t) {
+                        if (db->insts.data[t].op != MI_NOP) { ok = false; break; }
+                    }
+                    if (!ok) break;
+                }
+            }
+            if (ok && cnt >= 1u && cnt <= 12u && last_op == MI_A64_SWITCH_TBL) {
+                is_disp[d] = true;
+            }
+        }
+
+        for (uint32_t target_b = 1u; target_b < nb; ++target_b) {
+            uint32_t disp_b = UINT32_MAX;
+            uint32_t guard_b = UINT32_MAX;
+            uint32_t guard_br_idx = 0u;
+            uint32_t slow_b = UINT32_MAX;
+            bool invert_guard = false;
+
+            if (is_disp[target_b]) {
+                disp_b = target_b;
+            } else {
+                const MBlock *gb = &mf->blocks.data[target_b];
+                uint32_t non_nop[6];
+                uint32_t nc = 0u;
+                bool ok = true;
+                for (uint32_t j = 0u; j < gb->insts.len; ++j) {
+                    const MInst *ins = &gb->insts.data[j];
+                    if (ins->op == MI_NOP) continue;
+                    if (nc >= 5u || ins->is_call || ins->op == MI_A64_BL || ins->op == MI_A64_BLR ||
+                        ins->op == MI_A64_FCMP || ins->op == MI_A64_RET ||
+                        ins->op == MI_A64_TAIL_B || ins->op == MI_A64_TAIL_BR ||
+                        ins->op == MI_A64_SWITCH_TBL || ins->op == MI_A64_TLS_ADDR) {
+                        ok = false;
+                        break;
+                    }
+                    non_nop[nc++] = j;
+                }
+                if (ok && nc >= 1u && nc <= 4u) {
+                    uint32_t br_pos = nc - 1u;
+                    uint32_t fall_b = (target_b + 1u < nb) ? (target_b + 1u) : UINT32_MAX;
+                    if (nc >= 2u && gb->insts.data[non_nop[nc - 1u]].op == MI_A64_B &&
+                        gb->insts.data[non_nop[nc - 1u]].ops[0].kind == MOP_BLOCK) {
+                        fall_b = gb->insts.data[non_nop[nc - 1u]].ops[0].u.block_id;
+                        br_pos = nc - 2u;
+                    }
+                    bool prefix_ok = true;
+                    for (uint32_t pi = 0u; pi < br_pos; ++pi) {
+                        MOpcode pop = gb->insts.data[non_nop[pi]].op;
+                        if (pop == MI_A64_B || pop == MI_A64_BCOND ||
+                            pop == MI_A64_CBZ || pop == MI_A64_CBNZ) {
+                            prefix_ok = false;
+                            break;
+                        }
+                    }
+                    const MInst *br = &gb->insts.data[non_nop[br_pos]];
+                    bool is_cb = (br->op == MI_A64_CBZ || br->op == MI_A64_CBNZ ||
+                                  br->op == MI_A64_BCOND) &&
+                                 br->op_count == 2u && br->ops[1].kind == MOP_BLOCK;
+                    if (prefix_ok && is_cb && fall_b < nb) {
+                        uint32_t br_tgt = br->ops[1].u.block_id;
+                        uint32_t r_br   = (br_tgt < nb) ? redir[br_tgt] : UINT32_MAX;
+                        uint32_t r_fall = redir[fall_b];
+                        if (r_br < nb && is_disp[r_br] && r_fall != target_b && r_fall != r_br) {
+                            disp_b = r_br;
+                            guard_b = target_b;
+                            guard_br_idx = non_nop[br_pos];
+                            slow_b = r_fall;
+                            invert_guard = true;
+                        } else if (r_fall < nb && is_disp[r_fall] && r_br < nb &&
+                                   r_br != target_b && r_br != r_fall) {
+                            disp_b = r_fall;
+                            guard_b = target_b;
+                            guard_br_idx = non_nop[br_pos];
+                            slow_b = r_br;
+                            invert_guard = false;
+                        }
+                    }
+                }
+            }
+            if (disp_b == UINT32_MAX) continue;
+
+            uint32_t n_preds = 0u;
+            for (uint32_t p = 0u; p < nb; ++p) {
+                if (p == target_b || p == disp_b || redir[p] == target_b) continue;
+                const MBlock *pb = &mf->blocks.data[p];
+                if (pb->insts.len == 0u) continue;
+                const MInst *last = &pb->insts.data[pb->insts.len - 1u];
+                if (last->op == MI_A64_B && last->op_count == 1u &&
+                    last->ops[0].kind == MOP_BLOCK && last->ops[0].u.block_id < nb &&
+                    redir[last->ops[0].u.block_id] == target_b) {
+                    n_preds++;
+                }
+            }
+            if (n_preds < 2u) continue;
+
+            uint32_t dup_cnt = 0u;
+            for (uint32_t p = 0u; p < nb && dup_cnt < 96u; ++p) {
+                if (p == target_b || p == disp_b || redir[p] == target_b) continue;
+                MBlock *pb = &mf->blocks.data[p];
+                if (pb->insts.len == 0u) continue;
+                MInst *last = &pb->insts.data[pb->insts.len - 1u];
+                if (last->op != MI_A64_B || last->op_count != 1u ||
+                    last->ops[0].kind != MOP_BLOCK || last->ops[0].u.block_id >= nb ||
+                    redir[last->ops[0].u.block_id] != target_b) {
+                    continue;
+                }
+                pb->insts.len--;
+                if (guard_b != UINT32_MAX) {
+                    const MBlock *gb = &mf->blocks.data[guard_b];
+                    for (uint32_t j = 0u; j < guard_br_idx; ++j) {
+                        if (gb->insts.data[j].op != MI_NOP) {
+                            PIR_VEC_PUSH(&pb->insts, gb->insts.data[j]);
+                        }
+                    }
+                    MInst br_copy = gb->insts.data[guard_br_idx];
+                    if (invert_guard) {
+                        if (br_copy.op == MI_A64_CBZ)        br_copy.op = MI_A64_CBNZ;
+                        else if (br_copy.op == MI_A64_CBNZ)  br_copy.op = MI_A64_CBZ;
+                        else if (br_copy.op == MI_A64_BCOND) br_copy.ops[0] = mop_cond(pir_asm_invert_cond(br_copy.ops[0].u.cond));
+                    }
+                    br_copy.ops[1] = mop_block(slow_b);
+                    PIR_VEC_PUSH(&pb->insts, br_copy);
+                }
+                const MBlock *db = &mf->blocks.data[disp_b];
+                for (uint32_t j = 0u; j < db->insts.len; ++j) {
+                    if (db->insts.data[j].op != MI_NOP) {
+                        PIR_VEC_PUSH(&pb->insts, db->insts.data[j]);
+                    }
+                }
+                dup_cnt++;
+            }
+        }
+        free(redir);
+        free(is_disp);
     }
 
     return true;

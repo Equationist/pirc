@@ -1,0 +1,119 @@
+/*
+ * Copyright (c) 2026 Ummon Karpe
+ * SPDX-License-Identifier: MIT
+ *
+ * Shared minimal bare-metal MCU harness and freestanding frontend stubs
+ * for Ada 83, Fortran 77, Modula-2, and Algol 68 embedded tests.
+ * Compiled with -ffunction-sections -fdata-sections and linked with
+ * pirld --gc-sections alongside runtime/pir_rt_*.{S,c}.
+ */
+
+#include <stdint.h>
+#include <stddef.h>
+
+extern int putchar(int c);
+extern void *memmove(void *dst, const void *src, size_t n);
+extern void *memset(void *dst, int c, size_t n);
+extern uint32_t emb_fe_run(void);
+
+static void print_chk(uint32_t chk) {
+    static const char hex[16] = "0123456789abcdef";
+    putchar('C'); putchar('H'); putchar('K'); putchar('=');
+    putchar('0'); putchar('x');
+    for (int sh = 28; sh >= 0; sh -= 4) {
+        putchar((int)hex[(chk >> sh) & 0xFu]);
+    }
+    putchar('\n');
+}
+
+int main(void) {
+    uint32_t chk = emb_fe_run();
+    print_chk(chk);
+    return 0;
+}
+
+/* ---- Ada 83 minimal bare-metal stubs (checks enabled) ---- */
+const int __ada_exc_constraint_error = 1;
+const int __ada_exc_program_error    = 2;
+const int __ada_exc_storage_error    = 3;
+
+void __ada_raise(void *tag) {
+    (void)tag;
+    __builtin_trap();
+}
+
+void __gnat_last_chance_handler(const char *file, int line) {
+    (void)file; (void)line;
+    __builtin_trap();
+}
+
+#if defined(__arm__)
+__attribute__((weak)) void __aeabi_memclr4(void *dst, size_t n) {
+    memset(dst, 0, n);
+}
+__attribute__((weak)) void __aeabi_memclr(void *dst, size_t n) {
+    memset(dst, 0, n);
+}
+__attribute__((weak)) void __aeabi_memmove4(void *dst, const void *src, size_t n) {
+    memmove(dst, src, n);
+}
+#endif
+
+static uint8_t ada_ss_buf[512] __attribute__((aligned(8)));
+static int64_t ada_ss_top = 0;
+
+int64_t __ada_ss_mark(void) {
+    return ada_ss_top;
+}
+
+void *__ada_ss_alloc(int64_t sz, int64_t align) {
+    int64_t a = align > 8 ? align : 8;
+    int64_t off = (ada_ss_top + a - 1) & ~(a - 1);
+    if (off + sz > (int64_t)sizeof(ada_ss_buf)) __builtin_trap();
+    ada_ss_top = off + sz;
+    return &ada_ss_buf[off];
+}
+
+void __ada_ss_release(int64_t mark) {
+    ada_ss_top = mark;
+}
+
+/* ---- Fortran 77 minimal bare-metal bounds-check stub (-C) ---- */
+int s_rnge(char *varn, int offset, char *procn, int line) {
+    (void)varn; (void)offset; (void)procn; (void)line;
+    __builtin_trap();
+}
+
+/* ---- Algol 68 minimal bare-metal runtime stubs (checks enabled) ---- */
+static uint8_t a68_heap[8192] __attribute__((aligned(8)));
+static size_t  a68_hp = 0;
+
+void *__a68_alloc(int64_t sz) {
+    size_t n = (sz > 0) ? (size_t)sz : 8u;
+    n = (n + 7u) & ~(size_t)7u;
+    if (a68_hp + n > sizeof(a68_heap)) __builtin_trap();
+    void *p = &a68_heap[a68_hp];
+    a68_hp += n;
+    return p;
+}
+
+void *__a68_alloc_zero(int64_t sz) {
+    size_t n = (sz > 0) ? (size_t)sz : 8u;
+    void *p = __a68_alloc((int64_t)n);
+    memset(p, 0, n);
+    return p;
+}
+
+void *__a68_memmove(void *dst, const void *src, int64_t n) {
+    if (n > 0) memmove(dst, src, (size_t)n);
+    return dst;
+}
+
+void __a68_trap_bounds(int64_t idx, int64_t lo, int64_t hi) {
+    (void)idx; (void)lo; (void)hi;
+    __builtin_trap();
+}
+
+void __a68_trap_divzero(void) {
+    __builtin_trap();
+}

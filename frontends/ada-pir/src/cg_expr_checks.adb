@@ -1799,7 +1799,7 @@ package body Cg_Expr_Checks is
       elsif not Is_Discrete_Type (R) then
          return;
       end if;
-      Get_Discrete_Bounds (R, St, Lo, Hi);
+      Get_Discrete_Bounds_Ctx (Ctx, R, St, Lo, Hi);
       if not St then
          -- Dynamic range check if DN_RANGE exists
          if KIND (R) = DN_INTEGER or else KIND (R) = DN_ENUMERATION then
@@ -2321,7 +2321,7 @@ package body Cg_Expr_Checks is
                Loc_Lo : Unbounded_String;
                Loc_Hi : Unbounded_String;
             begin
-               Get_Discrete_Bounds (T, St, LoI, HiI);
+               Get_Discrete_Bounds_Ctx (Ctx, T, St, LoI, HiI);
                if St then
                   declare
                      Is_U : constant Boolean := Is_Unsigned_Scalar (T, To_String (Loc_PT));
@@ -2881,6 +2881,8 @@ package body Cg_Expr_Checks is
          procedure Maybe_Save_Scalar_Range (Lo_R, Hi_R, PT_S : String; Al_S : Natural) is
             SN_R  : constant TREE := D (XD_SOURCE_NAME, R);
             Exp_U : Unbounded_String := Null_Unbounded_String;
+            St_C  : Boolean := False;
+            Lo_C, Hi_C : Integer_64 := 0;
          begin
             if not Save_Allowed or else not Has_Dynamic_Scalar_Range (R)
               or else Expr_Has_Unbound_Discr (Ctx, R)
@@ -2891,6 +2893,12 @@ package body Cg_Expr_Checks is
               and then Is_Library_Level (SN_R) and then not Is_Predefined_Region_Name (SN_R)
             then
                Exp_U := To_Unbounded_String ("@ada_sr__" & Qualified_Ada_Name (SN_R));
+            end if;
+            if Length (Exp_U) = 0 and then (KIND (R) = DN_INTEGER or else KIND (R) = DN_ENUMERATION) then
+               Get_Discrete_Bounds_Ctx (Ctx, R, St_C, Lo_C, Hi_C);
+               if St_C then
+                  return;
+               end if;
             end if;
             Save_Type_Range_Entry (Ctx, Tree_Key (R), Lo_R, Hi_R, PT_S, Al_S, Export_Sym => To_String (Exp_U));
          end Maybe_Save_Scalar_Range;

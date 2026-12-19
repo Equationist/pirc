@@ -371,6 +371,12 @@ I_args(int argc, char **a)
 		else if (strcmp(s, "--no-noalias") == 0) {
 			pir_use_noalias = 0;
 			}
+		else if (strcmp(s, "--fast-fp") == 0 || strcmp(s, "-ffast-math") == 0) {
+			pir_fast_fp = 1;
+			}
+		else if (strcmp(s, "--strict-fp") == 0) {
+			pir_fast_fp = 0;
+			}
 		else if (*s == '-' && s[1] == 'I' && s[2]
 		  && (s[3] || s[2] != '2' && s[2] != '4' && s[2] != '8'))
 			Iargs = mkchain(s+2, Iargs);
@@ -425,6 +431,8 @@ show_help(char *progname)
 	       "  -o <file.pir>      Write PIR output to <file.pir>\n"
 	       "  --target=<triple>  Emit .target \"<triple>\" directive\n"
 	       "  --no-noalias       Disable Fortran noalias parameter attributes\n"
+	       "  --fast-fp          Emit [fast] FP flags (enables FMA contraction & FP vector reductions)\n"
+	       "  --strict-fp        Disable [fast] FP contraction/reassociation (default)\n"
 	       "  -R                 Return REAL functions as f32 (default: f64)\n"
 	       "  -r8                Promote REAL to DOUBLE PRECISION\n"
 	       "  -u                 Implicit none (undeclared variables are errors)\n"

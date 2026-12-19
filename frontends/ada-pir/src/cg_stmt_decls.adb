@@ -715,7 +715,7 @@ package body Cg_Stmt_Decls is
          Lo, Hi   : Integer_64 := 0;
       begin
          if Is_Discrete_Type (Ada_T) then
-            Get_Discrete_Bounds (Ada_T, St, Lo, Hi);
+            Get_Discrete_Bounds_Ctx (Ctx, Ada_T, St, Lo, Hi);
             if not St then
                Can_Fast := False;
             else
@@ -2579,6 +2579,7 @@ package body Cg_Stmt_Decls is
       elsif Is_Void_Tree (UK) and then Ctx.Enable_Checks
         and then KIND (SID) /= DN_GENERIC_ID and then Subp_Maps.Contains (Ctx.Subps, Tree_Key (SID))
         and then not Subp_Maps.Element (Ctx.Subps, Tree_Key (SID)).Is_C_Interface
+        and then not U32_Sets.Contains (Ctx.No_Elab_Check_Subps, Tree_Key (SID))
       then
          declare
             SK       : constant Unsigned_32 := Tree_Key (SID);
@@ -3538,6 +3539,87 @@ package body Cg_Stmt_Decls is
          end if;
          Pre_Reg_Decl_Item (Ctx, Item, Is_Global, Export_All);
       end loop;
+
+      -- Local static elaboration-check elision: mark subprograms in local packages or forward decls
+      -- whose bodies are elaborated in this same declarative list with no intervening user code.
+      if Is_Void_Tree (Only_Item) and then Ctx.Enable_Checks
+        and then not Is_Global and then not Export_All
+        and then not Ctx.Has_Stubs and then not Ctx.In_Subunit and then not Ctx.In_Local_Subu_Pkg
+      then
+         declare
+            Scan_L : SEQ_TYPE := LIST (Item_S);
+            Cur_It : TREE;
+         begin
+            while not IS_EMPTY (Scan_L) loop
+               POP (Scan_L, Cur_It);
+               if KIND (Cur_It) = DN_PACKAGE_DECL
+                 and then Is_Void_Tree (D (AS_UNIT_KIND, Cur_It))
+                 and then not Is_Void_Tree (D (AS_HEADER, Cur_It))
+                 and then KIND (D (AS_HEADER, Cur_It)) = DN_PACKAGE_SPEC
+               then
+                  declare
+                     PID    : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, Cur_It));
+                     Hdr    : constant TREE := D (AS_HEADER, Cur_It);
+                     Tail_L : SEQ_TYPE := Scan_L;
+                     Mid    : TREE;
+                     Clean  : Boolean :=
+                       not Tree_Can_Exec_User_Code (Ctx, D (AS_DECL_S1, Hdr))
+                       and then not Tree_Can_Exec_User_Code (Ctx, D (AS_DECL_S2, Hdr));
+                     Found_B : Boolean := False;
+                  begin
+                     while Clean and then not IS_EMPTY (Tail_L) loop
+                        POP (Tail_L, Mid);
+                        if KIND (Mid) = DN_PACKAGE_BODY
+                          and then Canonical_Def (D (AS_SOURCE_NAME, Mid)) = PID
+                        then
+                           if not Is_Void_Tree (D (AS_BODY, Mid))
+                             and then KIND (D (AS_BODY, Mid)) = DN_BLOCK_BODY
+                             and then not Tree_Can_Exec_User_Code (Ctx, D (AS_ITEM_S, D (AS_BODY, Mid)))
+                           then
+                              Found_B := True;
+                           end if;
+                           exit;
+                        elsif Tree_Can_Exec_User_Code (Ctx, Mid) then
+                           Clean := False;
+                        end if;
+                     end loop;
+                     if Clean and then Found_B then
+                        Mark_Spec_Subps_No_Elab_Check (Ctx, Hdr);
+                     end if;
+                  end;
+               elsif KIND (Cur_It) = DN_SUBPROG_ENTRY_DECL
+                 and then Is_Void_Tree (D (AS_UNIT_KIND, Cur_It))
+               then
+                  declare
+                     SID    : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, Cur_It));
+                     Tail_L : SEQ_TYPE := Scan_L;
+                     Mid    : TREE;
+                     Clean  : Boolean := not Is_Void_Tree (SID) and then KIND (SID) /= DN_GENERIC_ID;
+                     Found_B : Boolean := False;
+                  begin
+                     while Clean and then not IS_EMPTY (Tail_L) loop
+                        POP (Tail_L, Mid);
+                        if KIND (Mid) = DN_SUBPROGRAM_BODY
+                          and then Canonical_Def (D (AS_SOURCE_NAME, Mid)) = SID
+                        then
+                           if not Is_Void_Tree (D (AS_BODY, Mid))
+                             and then KIND (D (AS_BODY, Mid)) /= DN_STUB
+                           then
+                              Found_B := True;
+                           end if;
+                           exit;
+                        elsif Tree_Can_Exec_User_Code (Ctx, Mid) then
+                           Clean := False;
+                        end if;
+                     end loop;
+                     if Clean and then Found_B then
+                        U32_Sets.Include (Ctx.No_Elab_Check_Subps, Tree_Key (SID));
+                     end if;
+                  end;
+               end if;
+            end loop;
+         end;
+      end if;
 
       -- Pass 2: emit variables, constants, renamings, nested package specs/bodies, subprogram bodies, generic instances
       if Is_Void_Tree (Only_Item) then

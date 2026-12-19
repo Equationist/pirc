@@ -1044,7 +1044,7 @@ mkscalar(Namep np)
 	/* The prolog causes array arguments to point to the
 	 * (0,...,0) element, unless subscript checking is on.
 	 */
-	if( !checksubs && np->vstg==STGARG)
+	if( !checksubs && np->vstg==STGARG && (!np->vdim || !np->vdim->all_lb_one))
 	{
 		struct Dimblock *dp;
 		dp = np->vdim;
@@ -1648,12 +1648,20 @@ suboffset(struct Primblock *p)
 		errstr("wrong number of subscripts on %.68s", np->fvarname);
 	else if(n > 0)
 	{
-		prod = sub[--n];
-		while( --n >= 0)
-			prod = mkexpr(OPPLUS, sub[n],
-			    mkexpr(OPSTAR, prod, cpexpr(dimp->dims[n].dimsize)) );
-		if(checksubs || np->vstg!=STGARG)
-			prod = mkexpr(OPMINUS, prod, cpexpr(dimp->baseoffset));
+		if(dimp->all_lb_one) {
+			prod = mkexpr(OPMINUS, sub[--n], ICON(1));
+			while( --n >= 0)
+				prod = mkexpr(OPPLUS,
+				    mkexpr(OPMINUS, sub[n], ICON(1)),
+				    mkexpr(OPSTAR, prod, cpexpr(dimp->dims[n].dimsize)) );
+		} else {
+			prod = sub[--n];
+			while( --n >= 0)
+				prod = mkexpr(OPPLUS, sub[n],
+				    mkexpr(OPSTAR, prod, cpexpr(dimp->dims[n].dimsize)) );
+			if(checksubs || np->vstg!=STGARG)
+				prod = mkexpr(OPMINUS, prod, cpexpr(dimp->baseoffset));
+		}
 
 /* Add in the run-time bounds check */
 

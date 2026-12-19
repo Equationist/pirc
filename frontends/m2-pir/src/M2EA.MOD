@@ -19,7 +19,7 @@ IMPLEMENTATION MODULE M2EA; (* Hermann Seiler 19.4.85 / 10.6.86 / 21.3.91 *)
        Add2, Sub2, Mul2, Div2, Mod2, And2, Or2, Eor2, In2,
        Shi2, Ash2, FDyad, CmpOp, SetCmpOp, ConvertTyp,
        ConIndex, VarIndex, GetHigh, GetHighI32,
-       CheckRange, CheckClimit, CheckHigh, CheckPointer,
+       CheckRange, CheckClimit, CheckHigh, CheckPointer, InForBound,
        GenHalt, GenHaltVal, EmitJump;
   FROM M2LA IMPORT
        blockTerm, inFunc, NewReg, NewLabel, AllocFrame,
@@ -148,10 +148,12 @@ IMPLEMENTATION MODULE M2EA; (* Hermann Seiler 19.4.85 / 10.6.86 / 21.3.91 *)
           SetGlbVar(x, y^.vmod, y^.vadr, y^.typ);
         ELSIF y^.vlev = 0 THEN
           SetGlbVar(x, 0, y^.vadr, y^.typ);
+          x.obj := y;
         ELSE
           SetLocVar(x, y^.vlev, y^.vadr, y^.typ,
                     y^.varpar OR ((y^.typ^.form = Array) & y^.typ^.dyn),
                     (y^.typ^.form = Array) & y^.typ^.dyn);
+          IF NOT y^.varpar THEN x.obj := y END;
         END;
     | Field:
         widx := scope^.name;
@@ -183,6 +185,7 @@ IMPLEMENTATION MODULE M2EA; (* Hermann Seiler 19.4.85 / 10.6.86 / 21.3.91 *)
     VAR i, up, low, elsize: INTEGER;
         inxt, elet: StrPtr;
         hiReg, idxR, adjR, lv: LONGINT;
+        inBnd: BOOLEAN;
   BEGIN
     SRTest(y);
     IF x.typ^.form # Array THEN
@@ -236,6 +239,7 @@ IMPLEMENTATION MODULE M2EA; (* Hermann Seiler 19.4.85 / 10.6.86 / 21.3.91 *)
         IF (inxt # y.typ) & NOT((inxt = inttyp) & (y.typ = dbltyp)) THEN
           err(109)
         END;
+        inBnd := InForBound(y, LONG(low), LONG(up));
         idxR := LoadI32(y);
         IF low # 0 THEN
           adjR := NewReg();
@@ -246,7 +250,9 @@ IMPLEMENTATION MODULE M2EA; (* Hermann Seiler 19.4.85 / 10.6.86 / 21.3.91 *)
         ELSE
           y.mode := regMd; y.reg := idxR; y.typ := dbltyp;
         END;
-        CheckClimit(y, LONG(up - low));
+        IF NOT inBnd THEN
+          CheckClimit(y, LONG(up - low));
+        END;
         VarIndex(x, y, elsize);
       END;
     END;

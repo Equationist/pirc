@@ -1255,7 +1255,9 @@ BEGIN
             FI;
             palien_m := 0; palien_s := NIL;
             IF cur = 1 ANDTH tp /= idd_dummy ANDTH NOT isalien OF id THEN
-                isglob OF id := TRUE
+                IF p_isdecs ANDTH tp /= idd_for ANDTH tp /= idd_forall ANDTH tp /= idd_cc THEN
+                    isglob OF id := TRUE
+                FI
             ELIF cur > 1 ANDTH tp /= idd_dummy ANDTH NOT isalien OF id THEN
                 p_rout_add_dec(cur, uid)
             FI;
@@ -1293,7 +1295,11 @@ BEGIN
         IF dn >= 0 ANDTH dn < p_maxrden ANDTH p_rden2r[dn + 1] > 1 THEN
             decno OF p_keeps[k] := -p_rden2r[dn + 1]
         ELIF dn >= 0 ANDTH dn + 1 <= UPB live_dec ANDTH live_dec[dn + 1] > 0 THEN
-            decno OF p_keeps[k] := live_dec[dn + 1]
+            INT kuid = live_dec[dn + 1];
+            decno OF p_keeps[k] := kuid;
+            IF kuid >= 1 ANDTH kuid <= p_nids ANDTH NOT isalien OF p_ids[kuid] THEN
+                isglob OF p_ids[kuid] := TRUE
+            FI
         ELSE
             decno OF p_keeps[k] := 0
         FI
@@ -1334,7 +1340,12 @@ BEGIN
             IF b OF p_ops[i] = 0 ANDTH dn >= 0 ANDTH dn < p_maxrden ANDTH p_rden2r[dn + 1] > 1 THEN
                 b OF p_ops[i] := -p_rden2r[dn + 1]
             FI;
-            IF b OF p_ops[i] < 0 THEN
+            IF b OF p_ops[i] > 0 THEN
+                INT ruid = b OF p_ops[i];
+                IF ruid <= p_nids ANDTH ownr OF p_ids[ruid] = 1 ANDTH cur > 1 ANDTH NOT isalien OF p_ids[ruid] THEN
+                    isglob OF p_ids[ruid] := TRUE
+                FI
+            ELIF b OF p_ops[i] < 0 THEN
                 INT tr = -b OF p_ops[i];
                 INT pr = parentr OF p_routs[tr];
                 BOOL dircall = i < p_nops ANDTH tag OF p_ops[i + 1] = rec_oper ANDTH a OF p_ops[i + 1] = op_call;
@@ -2062,6 +2073,10 @@ ELSE
         IF (iddtp OF id = idd_var OREL iddtp OF id = idd_ivar) ANDTH
            NOT p_mfirmarr(mode OF id) ANDTH p_mrefs(mode OF id) >= 1 THEN
             p_mkssa(mode OF id, slot)
+        ELIF NOT p_mscalar(mode OF id) ANDTH
+             (p_mfirmarr(mode OF id) OREL
+              iddtp OF id = idd_id OREL iddtp OF id = idd_formal OREL iddtp OF id = idd_cc) THEN
+            p_mkssa(mode OF id, slot)
         ELSE
             p_mkssa(mode OF id, p_loadm(mode OF id, slot))
         FI
@@ -2094,21 +2109,22 @@ BEGIN
     b_puts(b_body, "    %v"); b_puti(b_body, base); b_puts(b_body, " = load.ptr %v");
     b_puti(b_body, f0); b_puts(b_body, ", align "); b_puti(b_body, p_ptral);
     b_nl(b_body);
+    INT c1 = p_ci64(1), zidx = p_newv;
+    b_puts(b_body, "    %v"); b_puti(b_body, zidx); b_puts(b_body, " = sub.i64 %v");
+    b_puti(b_body, idxv); b_puts(b_body, ", %v"); b_puti(b_body, c1); b_nl(b_body);
     IF p_checks THEN
-        INT f1 = p_newv, upb = p_newv, c1 = p_ci64(1), ok1 = p_newv, ok2 = p_newv, ok = p_newv;
+        INT f1 = p_newv, upb = p_newv, c0 = p_ci64(0), pos = p_newv, len = p_newv, ok = p_newv;
         b_puts(b_body, "    %v"); b_puti(b_body, f1); b_puts(b_body, " = field_ptr @a68_vec, %v");
         b_puti(b_body, vecv); b_putl(b_body, ", 1");
         b_puts(b_body, "    %v"); b_puti(b_body, upb); b_puts(b_body, " = load.i64 %v");
         b_puti(b_body, f1); b_al64(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, ok1); b_puts(b_body, " = cmp_ge_s.i64 %v");
-        b_puti(b_body, idxv); b_puts(b_body, ", %v"); b_puti(b_body, c1);
-        b_nl(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, ok2); b_puts(b_body, " = cmp_le_s.i64 %v");
-        b_puti(b_body, idxv); b_puts(b_body, ", %v"); b_puti(b_body, upb);
-        b_nl(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, ok); b_puts(b_body, " = and.i8 %v");
-        b_puti(b_body, ok1); b_puts(b_body, ", %v"); b_puti(b_body, ok2);
-        b_nl(b_body);
+        b_puts(b_body, "    %v"); b_puti(b_body, pos); b_puts(b_body, " = cmp_gt_s.i64 %v");
+        b_puti(b_body, upb); b_puts(b_body, ", %v"); b_puti(b_body, c0); b_nl(b_body);
+        b_puts(b_body, "    %v"); b_puti(b_body, len); b_puts(b_body, " = select.i64 %v");
+        b_puti(b_body, pos); b_puts(b_body, ", %v"); b_puti(b_body, upb);
+        b_puts(b_body, ", %v"); b_puti(b_body, c0); b_nl(b_body);
+        b_puts(b_body, "    %v"); b_puti(b_body, ok); b_puts(b_body, " = cmp_lt_u.i64 %v");
+        b_puti(b_body, zidx); b_puts(b_body, ", %v"); b_puti(b_body, len); b_nl(b_body);
         INT lok = p_newl, lbad = p_newl;
         p_br(ok, lok, lbad);
         p_lbl(lbad);
@@ -2117,9 +2133,7 @@ BEGIN
         b_putl(b_body, "    unreachable"); p_set_term;
         p_lbl(lok)
     FI;
-    INT c1 = p_ci64(1), zidx = p_newv, ep = p_newv;
-    b_puts(b_body, "    %v"); b_puti(b_body, zidx); b_puts(b_body, " = sub.i64 %v");
-    b_puti(b_body, idxv); b_puts(b_body, ", %v"); b_puti(b_body, c1); b_nl(b_body);
+    INT ep = p_newv;
     b_puts(b_body, "    %v"); b_puti(b_body, ep); b_puts(b_body, " = elem_ptr "); p_put_mty_nz(b_body, elem_m);
     b_puts(b_body, ", %v"); b_puti(b_body, base); b_puts(b_body, ", %v"); b_puti(b_body, zidx); b_nl(b_body);
     ep
@@ -2156,17 +2170,23 @@ BEGIN
         b_puti(b_body, fu); b_al64(b_body);
         b_puts(b_body, "    %v"); b_puti(b_body, str); b_puts(b_body, " = load.i64 %v");
         b_puti(b_body, fs); b_al64(b_body);
+        INT rel = p_newv;
+        b_puts(b_body, "    %v"); b_puti(b_body, rel); b_puts(b_body, " = sub.i64 %v");
+        b_puti(b_body, idxs[d]); b_puts(b_body, ", %v"); b_puti(b_body, lwb);
+        b_nl(b_body);
         IF p_checks THEN
-            INT ok1 = p_newv, ok2 = p_newv, ok = p_newv;
-            b_puts(b_body, "    %v"); b_puti(b_body, ok1); b_puts(b_body, " = cmp_ge_s.i64 %v");
-            b_puti(b_body, idxs[d]); b_puts(b_body, ", %v"); b_puti(b_body, lwb);
-            b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, ok2); b_puts(b_body, " = cmp_le_s.i64 %v");
-            b_puti(b_body, idxs[d]); b_puts(b_body, ", %v"); b_puti(b_body, upb);
-            b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, ok); b_puts(b_body, " = and.i8 %v");
-            b_puti(b_body, ok1); b_puts(b_body, ", %v"); b_puti(b_body, ok2);
-            b_nl(b_body);
+            INT c0 = p_ci64(0), c1 = p_ci64(1), ge = p_newv, sp = p_newv, ln = p_newv, len = p_newv, ok = p_newv;
+            b_puts(b_body, "    %v"); b_puti(b_body, ge); b_puts(b_body, " = cmp_ge_s.i64 %v");
+            b_puti(b_body, upb); b_puts(b_body, ", %v"); b_puti(b_body, lwb); b_nl(b_body);
+            b_puts(b_body, "    %v"); b_puti(b_body, sp); b_puts(b_body, " = sub.i64 %v");
+            b_puti(b_body, upb); b_puts(b_body, ", %v"); b_puti(b_body, lwb); b_nl(b_body);
+            b_puts(b_body, "    %v"); b_puti(b_body, ln); b_puts(b_body, " = add.i64 %v");
+            b_puti(b_body, sp); b_puts(b_body, ", %v"); b_puti(b_body, c1); b_nl(b_body);
+            b_puts(b_body, "    %v"); b_puti(b_body, len); b_puts(b_body, " = select.i64 %v");
+            b_puti(b_body, ge); b_puts(b_body, ", %v"); b_puti(b_body, ln);
+            b_puts(b_body, ", %v"); b_puti(b_body, c0); b_nl(b_body);
+            b_puts(b_body, "    %v"); b_puti(b_body, ok); b_puts(b_body, " = cmp_lt_u.i64 %v");
+            b_puti(b_body, rel); b_puts(b_body, ", %v"); b_puti(b_body, len); b_nl(b_body);
             INT lok = p_newl, lbad = p_newl;
             p_br(ok, lok, lbad);
             p_lbl(lbad);
@@ -2175,10 +2195,7 @@ BEGIN
             b_putl(b_body, "    unreachable"); p_set_term;
             p_lbl(lok)
         FI;
-        INT rel = p_newv, tm = p_newv, noff = p_newv;
-        b_puts(b_body, "    %v"); b_puti(b_body, rel); b_puts(b_body, " = sub.i64 %v");
-        b_puti(b_body, idxs[d]); b_puts(b_body, ", %v"); b_puti(b_body, lwb);
-        b_nl(b_body);
+        INT tm = p_newv, noff = p_newv;
         b_puts(b_body, "    %v"); b_puti(b_body, tm); b_puts(b_body, " = mul.i64 %v");
         b_puti(b_body, rel); b_puts(b_body, ", %v"); b_puti(b_body, str);
         b_nl(b_body);
@@ -3949,11 +3966,17 @@ BEGIN
             ELSE p_vpush(p_mkssa(cm, vreg OF op))
             FI
         ELSE
-            INT lv := p_loadm(cm, vreg OF op);
-            IF NOT bounds_only ANDTH p_mrowval(cm) THEN lv := p_clone_row(cm, lv)
-            ELIF NOT bounds_only ANDTH p_mvecval(cm) THEN lv := p_clone_vec(cm, lv)
-            FI;
-            p_vpush(p_mkssa(cm, lv))
+            BOOL caseu_next = NOT p_mscalar(cm) ANDTH p_pos <= p_nops ANDTH
+                tag OF p_ops[p_pos] = rec_ctl ANDTH a OF p_ops[p_pos] = ctl_inu;
+            IF caseu_next THEN
+                p_vpush(p_mkssa(cm, vreg OF op))
+            ELSE
+                INT lv := p_loadm(cm, vreg OF op);
+                IF NOT bounds_only ANDTH p_mrowval(cm) THEN lv := p_clone_row(cm, lv)
+                ELIF NOT bounds_only ANDTH p_mvecval(cm) THEN lv := p_clone_vec(cm, lv)
+                FI;
+                p_vpush(p_mkssa(cm, lv))
+            FI
         FI
     ELIF fn = op_call THEN
         PVAL top = p_vpop;
@@ -4832,8 +4855,12 @@ BEGIN
                             INT uid = e OF idr, cm = p_mcanon(b OF idr);
                             IF NOT p_mvoid(cm) THEN
                                 INT slot = p_id_slot(uid);
-                                INT pv = p_loadm(cm, ufp);
-                                p_storem(cm, pv, slot)
+                                IF p_mscalar(cm) THEN
+                                    INT pv = p_loadm(cm, ufp);
+                                    p_storem(cm, pv, slot)
+                                ELSE
+                                    p_storem(cm, ufp, slot)
+                                FI
                             FI
                         FI
                     ELIF midx < 0 THEN

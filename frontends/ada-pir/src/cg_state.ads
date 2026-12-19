@@ -126,6 +126,8 @@ package Cg_State is
       Has_Bit_Off     : Boolean := False;
       Bit_Idx_Reg     : Unbounded_String;
       Bit_Idx_Global  : Unbounded_String;
+      -- For 64-bit widened `for` loop IVs: SSA i64 register valid in loop body (avoids trunc+sxtw on A(I))
+      Loop_I64_Reg    : Unbounded_String;
       -- True when Pir_Name / Desc_Global / Con_Global / Bit_Idx_Global is a subunit display key
       Is_Display_Sym  : Boolean := False;
    end record;
@@ -454,6 +456,7 @@ package Cg_State is
       Ptr_Bytes        : Natural := 8;
       Ptr_Align        : Natural := 8;
       Max_Scalar_Align : Natural := 8;
+      Has_Hw_Fma       : Boolean := False;
       Enable_Checks    : Boolean := True;
       Emit_Main     : Boolean := True;
       Emit_Debug    : Boolean := False;
@@ -505,6 +508,7 @@ package Cg_State is
       Uplevel_Cache     : U64_Str_Maps.Map; -- (Owner_Subp << 32 | Slot) -> entry-block uplevel var addr reg
       Pkg_Task_Groups   : I64_Maps.Map;  -- local package task group IDs (PID key -> group_id)
       Pkgs_With_Bodies  : U32_Sets.Set;  -- package ID keys known to have a package body in this CU
+      No_Elab_Check_Subps : U32_Sets.Set; -- local subp keys proven elaborated before any possible call
       In_Local_Subu_Pkg : Boolean := False; -- True while elaborating a non-library separate package body
       Cur_Task_Group_Id : Integer_64 := 0;
       Next_Task_Group_Id : Integer_64 := 1;
@@ -618,6 +622,33 @@ package Cg_State is
    function Subst_Resolve_Type (Ctx : Context; T : TREE) return TREE;
    function Base_Of_Type (Ctx : Context; T : TREE) return TREE;
    function Subst_Base_Type (Ctx : Context; T : TREE) return TREE;
+
+   -- Context-aware compile-time integer constant folding, discrete bounds, and static range inference
+   procedure Eval_Static_Int_Ctx
+     (Ctx   : Context;
+      Node  : TREE;
+      Val   : out Integer_64;
+      Valid : out Boolean;
+      Depth : Natural := 0);
+
+   procedure Get_Discrete_Bounds_Ctx
+     (Ctx    : Context;
+      T      : TREE;
+      Static : out Boolean;
+      First  : out Integer_64;
+      Last   : out Integer_64);
+
+   procedure Infer_Static_Int_Range
+     (Ctx     : Context;
+      E       : TREE;
+      Has_Rng : out Boolean;
+      Lo      : out Integer_64;
+      Hi      : out Integer_64;
+      Depth   : Natural := 0);
+
+   -- Elaboration-check elision helpers (returns True if elaborating Node can invoke user Ada code)
+   function Tree_Can_Exec_User_Code (Ctx : Context; Node : TREE) return Boolean;
+   procedure Mark_Spec_Subps_No_Elab_Check (Ctx : Context; Spec_Node : TREE);
 
    -- Scoped temporary variable/discriminant binding helpers
    procedure Bind_Temp_Var

@@ -341,7 +341,7 @@ package body Cg_Expr_Arrays is
                   L_Hi := SR_Hi;
                   return;
                end if;
-               Get_Discrete_Bounds (TS, St, Lo, Hi);
+               Get_Discrete_Bounds_Ctx (Ctx, TS, St, Lo, Hi);
                if St then
                   declare
                      Is_U : constant Boolean := Is_Unsigned_Scalar (TS, To_String (L_PT));
@@ -535,7 +535,7 @@ package body Cg_Expr_Arrays is
          end if;
       end;
       if not Is_Void_Tree (IT) then
-         Get_Discrete_Bounds (IT, St, Lo, Hi);
+         Get_Discrete_Bounds_Ctx (Ctx, IT, St, Lo, Hi);
       end if;
       if St then
          First_R := To_Unbounded_String (Emit_Int_Const (Ctx, Lo, "i64", "ibf"));

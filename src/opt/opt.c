@@ -1947,7 +1947,7 @@ static void fma_mark_serial_scalar_accum_chains(const PirFunction *fn, PirBlockI
                 cur = ins->results[0];
             }
         }
-        if (clen >= 2u) {
+        if (clen >= 1u) {
             for (uint32_t k = 0u; k < clen; ++k) {
                 skip_fma[chain[k]] = true;
             }
@@ -2383,8 +2383,8 @@ static bool pir_opt_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
     uint32_t max_word = (max_int_bytes < ptr_bytes) ? max_int_bytes : ptr_bytes;
     if (max_word > 8u) max_word = 8u;
     if (max_word == 0u) max_word = 1u;
-    uint64_t max_bytes = (max_word >= 8u) ? 32u : (max_word >= 4u) ? 16u : 8u;
-    uint32_t max_chunks = (max_word <= 2u) ? 8u : 4u;
+    uint64_t max_bytes = (max_word >= 4u) ? 32u : 8u;
+    uint32_t max_chunks = 8u;
 
     PirType ptr_ty = pir_type_scalar(PIR_SCALAR_PTR);
     PirType idx_ty = pir_type_scalar(pir_ptr_int_scalar((uint8_t)ptr_bytes));
@@ -2842,6 +2842,274 @@ static bool pir_opt_sink_const_addr(PirModule *mod, PirFunction *fn,
     return changed;
 }
 
+/* Color non-escaping local alloca.ptr slots (>= 16 bytes) whose CFG lifetimes
+ * (fwd_reach ∩ bwd_reach with intra-block interval refinement) are strictly disjoint.
+ * Runs late in pir_opt_module after all alias-dependent passes so stack frames shrink
+ * across every backend without disturbing earlier optimization passes. */
+static bool pir_opt_color_alloca_slots(PirModule *mod, PirFunction *fn) {
+    if (!fn || fn->blocks.len == 0u || fn->insts.len == 0u || fn->values.len == 0u) return false;
+    if ((fn->attrs & PIR_FATTR_RETURNS_TWICE) != 0u) return false;
+    for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+        const PirBlock *blk = &fn->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            if (pir_call_is_returns_twice(mod, &fn->insts.data[blk->insts.data[j]])) {
+                return false;
+            }
+        }
+    }
+
+    uint32_t ninsts = fn->insts.len;
+    uint32_t nvals  = fn->values.len;
+    uint32_t nblks  = fn->blocks.len;
+
+    PirInstId *root_alloca = NULL;
+    bool *non_esc = pir_fn_find_nonescaping_allocas(mod, fn, true, NULL, NULL, &root_alloca);
+    if (!non_esc || !root_alloca) { free(non_esc); free(root_alloca); return false; }
+
+    /* Exclude allocas referenced by dbg_declare so debug variable locations stay exact. */
+    bool *has_dbg = (bool *)calloc(ninsts, sizeof(bool));
+    if (!has_dbg) abort();
+    for (uint32_t b = 0u; b < nblks; ++b) {
+        const PirBlock *blk = &fn->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+            if (ins->op == PIR_OP_DBG_DECLARE && ins->operand_count >= 1u &&
+                ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < nvals) {
+                PirInstId ra = root_alloca[ins->operands[0].u.val];
+                if (ra < ninsts) has_dbg[ra] = true;
+            }
+        }
+    }
+
+    enum { MAX_COLOR_SLOTS = 64u };
+    PirInstId slots[MAX_COLOR_SLOTS];
+    uint32_t  nslots = 0u;
+    int32_t  *inst_to_slot = (int32_t *)malloc(ninsts * sizeof(int32_t));
+    if (!inst_to_slot) abort();
+    for (uint32_t i = 0u; i < ninsts; ++i) inst_to_slot[i] = -1;
+
+    const PirBlock *eblk = &fn->blocks.data[0];
+    for (uint32_t j = 0u; j < eblk->insts.len && nslots < MAX_COLOR_SLOTS; ++j) {
+        PirInstId iid = eblk->insts.data[j];
+        const PirInst *ins = &fn->insts.data[iid];
+        if (ins->op == PIR_OP_ALLOCA_PTR && ins->imm_u64 >= 16u &&
+            non_esc[iid] && !has_dbg[iid] && ins->results[0] != PIR_INVALID_ID) {
+            inst_to_slot[iid] = (int32_t)nslots;
+            slots[nslots++] = iid;
+        }
+    }
+    free(non_esc);
+    free(has_dbg);
+
+    if (nslots < 2u) {
+        free(inst_to_slot);
+        free(root_alloca);
+        return false;
+    }
+
+    /* Record per-block [first_touch, last_touch] for every candidate slot (ignoring
+     * pure address-derivation ops; any load/store/memop/other use counts as a touch). */
+    uint32_t *blk_first = (uint32_t *)malloc((size_t)nslots * (size_t)nblks * sizeof(uint32_t));
+    uint32_t *blk_last  = (uint32_t *)malloc((size_t)nslots * (size_t)nblks * sizeof(uint32_t));
+    uint64_t *touch_mask = (uint64_t *)calloc(nblks, sizeof(uint64_t));
+    if (!blk_first || !blk_last || !touch_mask) abort();
+    for (size_t i = 0u; i < (size_t)nslots * (size_t)nblks; ++i) {
+        blk_first[i] = UINT32_MAX;
+        blk_last[i]  = 0u;
+    }
+
+    for (uint32_t b = 0u; b < nblks; ++b) {
+        const PirBlock *blk = &fn->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+            if (ins->op == PIR_OP_ALLOCA_PTR || ins->op == PIR_OP_PTR_ADD ||
+                ins->op == PIR_OP_BITCAST || ins->op == PIR_OP_COPY ||
+                ins->op == PIR_OP_DBG_DECLARE || ins->op == PIR_OP_DBG_VALUE) {
+                continue;
+            }
+            for (uint32_t k = 0u; k < ins->operand_count; ++k) {
+                if (ins->operands[k].kind != PIR_OPER_VAL || ins->operands[k].u.val >= nvals) continue;
+                PirInstId ra = root_alloca[ins->operands[k].u.val];
+                if (ra >= ninsts) continue;
+                int32_t si = inst_to_slot[ra];
+                if (si < 0) continue;
+                size_t idx = (size_t)si * (size_t)nblks + (size_t)b;
+                if (j < blk_first[idx]) blk_first[idx] = j;
+                if (j > blk_last[idx])  blk_last[idx]  = j;
+                touch_mask[b] |= (UINT64_C(1) << (unsigned)si);
+            }
+        }
+    }
+
+    /* Compute forward reachability from any touch and backward reachability to any touch
+     * across the CFG (bitmasks over nslots <= 64). A slot is live at entry of b iff
+     * some pred has fwd bit set AND b has bwd bit set; live at exit of b iff b has fwd
+     * bit set AND some succ has bwd bit set. */
+    PirCfg cfg;
+    pir_cfg_build(&cfg, fn);
+    uint64_t *fwd_out = (uint64_t *)calloc(nblks, sizeof(uint64_t));
+    uint64_t *bwd_in  = (uint64_t *)calloc(nblks, sizeof(uint64_t));
+    if (!fwd_out || !bwd_in) abort();
+    for (uint32_t b = 0u; b < nblks; ++b) {
+        fwd_out[b] = touch_mask[b];
+        bwd_in[b]  = touch_mask[b];
+    }
+    bool fp_chg = true;
+    while (fp_chg) {
+        fp_chg = false;
+        for (uint32_t ri = 0u; ri < cfg.rpo_len; ++ri) {
+            PirBlockId b = cfg.rpo[ri];
+            uint64_t in_m = 0u;
+            for (uint32_t pi = 0u; pi < cfg.preds[b].len; ++pi) {
+                in_m |= fwd_out[cfg.preds[b].data[pi]];
+            }
+            uint64_t nv = fwd_out[b] | in_m;
+            if (nv != fwd_out[b]) { fwd_out[b] = nv; fp_chg = true; }
+        }
+    }
+    fp_chg = true;
+    while (fp_chg) {
+        fp_chg = false;
+        for (uint32_t ri = cfg.rpo_len; ri-- > 0u; ) {
+            PirBlockId b = cfg.rpo[ri];
+            uint64_t out_m = 0u;
+            for (uint32_t si = 0u; si < cfg.succs[b].len; ++si) {
+                out_m |= bwd_in[cfg.succs[b].data[si]];
+            }
+            uint64_t nv = bwd_in[b] | out_m;
+            if (nv != bwd_in[b]) { bwd_in[b] = nv; fp_chg = true; }
+        }
+    }
+
+    uint64_t *interf = (uint64_t *)calloc(nslots, sizeof(uint64_t));
+    if (!interf) abort();
+    for (uint32_t b = 0u; b < nblks; ++b) {
+        if (!cfg.reachable[b]) continue;
+        uint64_t live_in = 0u;
+        for (uint32_t pi = 0u; pi < cfg.preds[b].len; ++pi) {
+            live_in |= fwd_out[cfg.preds[b].data[pi]];
+        }
+        live_in &= bwd_in[b];
+
+        uint64_t live_out = 0u;
+        for (uint32_t si = 0u; si < cfg.succs[b].len; ++si) {
+            live_out |= bwd_in[cfg.succs[b].data[si]];
+        }
+        live_out &= fwd_out[b];
+
+        uint64_t active = live_in | live_out | touch_mask[b];
+        if (active == 0u || (active & (active - 1u)) == 0u) continue;
+        for (uint32_t s1 = 0u; s1 < nslots; ++s1) {
+            uint64_t bit1 = UINT64_C(1) << s1;
+            if ((active & bit1) == 0u) continue;
+            uint32_t lo1 = (live_in & bit1) ? 0u : blk_first[(size_t)s1 * nblks + b];
+            uint32_t hi1 = (live_out & bit1) ? UINT32_MAX : blk_last[(size_t)s1 * nblks + b];
+            for (uint32_t s2 = s1 + 1u; s2 < nslots; ++s2) {
+                uint64_t bit2 = UINT64_C(1) << s2;
+                if ((active & bit2) == 0u) continue;
+                if ((interf[s1] & bit2) != 0u) continue;
+                uint32_t lo2 = (live_in & bit2) ? 0u : blk_first[(size_t)s2 * nblks + b];
+                uint32_t hi2 = (live_out & bit2) ? UINT32_MAX : blk_last[(size_t)s2 * nblks + b];
+                if (lo1 <= hi2 && lo2 <= hi1) {
+                    interf[s1] |= bit2;
+                    interf[s2] |= bit1;
+                }
+            }
+        }
+    }
+
+    /* Greedy graph coloring in descending slot-size order so large arrays share space first. */
+    uint32_t order[MAX_COLOR_SLOTS];
+    for (uint32_t i = 0u; i < nslots; ++i) order[i] = i;
+    for (uint32_t i = 1u; i < nslots; ++i) {
+        uint32_t key = order[i];
+        uint64_t ksz = fn->insts.data[slots[key]].imm_u64;
+        uint32_t k = i;
+        while (k > 0u && fn->insts.data[slots[order[k - 1u]]].imm_u64 < ksz) {
+            order[k] = order[k - 1u];
+            k--;
+        }
+        order[k] = key;
+    }
+
+    uint32_t color_rep[MAX_COLOR_SLOTS];
+    uint64_t color_members[MAX_COLOR_SLOTS];
+    uint32_t ncolors = 0u;
+    PirValueId *val_alias = (PirValueId *)malloc(nvals * sizeof(PirValueId));
+    bool *dead_inst = (bool *)calloc(ninsts, sizeof(bool));
+    if (!val_alias || !dead_inst) abort();
+    for (uint32_t v = 0u; v < nvals; ++v) val_alias[v] = PIR_INVALID_ID;
+
+    bool changed = false;
+    for (uint32_t oi = 0u; oi < nslots; ++oi) {
+        uint32_t s = order[oi];
+        uint32_t chosen = UINT32_MAX;
+        for (uint32_t c = 0u; c < ncolors; ++c) {
+            if ((color_members[c] & interf[s]) == 0u) {
+                chosen = c;
+                break;
+            }
+        }
+        if (chosen == UINT32_MAX) {
+            color_rep[ncolors]     = s;
+            color_members[ncolors] = (UINT64_C(1) << s);
+            ncolors++;
+        } else {
+            color_members[chosen] |= (UINT64_C(1) << s);
+            PirInst *rep_ins = &fn->insts.data[slots[color_rep[chosen]]];
+            PirInst *cur_ins = &fn->insts.data[slots[s]];
+            if (cur_ins->imm_u64 > rep_ins->imm_u64) {
+                rep_ins->imm_u64 = cur_ins->imm_u64;
+            }
+            if (cur_ins->align > rep_ins->align) {
+                rep_ins->align = cur_ins->align;
+            }
+            val_alias[cur_ins->results[0]] = rep_ins->results[0];
+            dead_inst[slots[s]] = true;
+            changed = true;
+        }
+    }
+
+    if (changed) {
+        pir_fn_apply_val_alias(fn, val_alias, nvals);
+        PirBlock *eblk_mut = &fn->blocks.data[0];
+        /* Move surviving alloca_ptr instructions to the top of entry block so any
+         * merged representative dominates uses that preceded its original position. */
+        PirInstId *reord = (PirInstId *)malloc(eblk_mut->insts.len * sizeof(PirInstId));
+        if (!reord) abort();
+        uint32_t out = 0u;
+        for (uint32_t j = 0u; j < eblk_mut->insts.len; ++j) {
+            PirInstId iid = eblk_mut->insts.data[j];
+            if (!dead_inst[iid] && fn->insts.data[iid].op == PIR_OP_ALLOCA_PTR) {
+                reord[out++] = iid;
+            }
+        }
+        for (uint32_t j = 0u; j < eblk_mut->insts.len; ++j) {
+            PirInstId iid = eblk_mut->insts.data[j];
+            if (!dead_inst[iid] && fn->insts.data[iid].op != PIR_OP_ALLOCA_PTR) {
+                reord[out++] = iid;
+            }
+        }
+        memcpy(eblk_mut->insts.data, reord, out * sizeof(PirInstId));
+        eblk_mut->insts.len = out;
+        free(reord);
+        pir_fn_sanitize_dbg_refs(fn);
+    }
+
+    free(dead_inst);
+    free(val_alias);
+    free(interf);
+    free(fwd_out);
+    free(bwd_in);
+    pir_cfg_destroy(&cfg);
+    free(touch_mask);
+    free(blk_last);
+    free(blk_first);
+    free(inst_to_slot);
+    free(root_alloca);
+    return changed;
+}
+
 bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, PirDiag *diag) {
     if (opt_level <= 0) {
         return true;
@@ -2858,6 +3126,7 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
     bool o3         = (opt_level >= 3);
     if (!run_simplify_cfg(&pipe, aggressive)) return false;
     if (aggressive && !run_simple(&pipe, pir_opt_norm_mem_ret, NULL)) return false;
+    if (aggressive && !run_target(&pipe, pir_opt_expand_small_mem_copies, NULL)) return false;
     if (!run_mem2reg(&pipe, o3))              return false;
     if (aggressive && !run_target(&pipe, pir_opt_divrem_to_mulsub, NULL)) return false;
     if (!run_gvn(&pipe, aggressive, o3))      return false;
@@ -2869,7 +3138,8 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
             pipe.ir_epoch++;
             if (!verify_after_pass(mod, target, diag, true)) return false;
         }
-        if (pir_opt_inline_ex(mod, target, o3)) {
+        bool did_inline = pir_opt_inline_ex(mod, target, o3);
+        if (did_inline) {
             pipe.ir_epoch++;
             if (!verify_after_pass(mod, target, diag, true)) return false;
         }
@@ -2879,12 +3149,26 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
         }
         if (!run_simplify_cfg(&pipe, true))   return false;
         if (!run_simple(&pipe, pir_opt_norm_mem_ret, NULL)) return false;
+        if (!run_target(&pipe, pir_opt_expand_small_mem_copies, NULL)) return false;
         if (!run_mem2reg(&pipe, o3))          return false;
         if (pir_opt_promote_readonly_internal_globals(mod)) pipe.ir_epoch++;
         if (!run_gvn(&pipe, true, o3))        return false;
+        /* Second O3 inline round picks up callees shrunk by post-inline mem2reg/GVN
+         * and newly devirtualized indirect calls (e.g. chacha20_xor, xxhash). */
+        if (o3 && did_inline) {
+            if (!run_dce(&pipe))              return false;
+            if (!run_simplify_cfg(&pipe, true)) return false;
+            if (pir_opt_inline_ex(mod, target, true)) {
+                pipe.ir_epoch++;
+                if (!verify_after_pass(mod, target, diag, true)) return false;
+                if (!run_simplify_cfg(&pipe, true)) return false;
+                if (!run_target(&pipe, pir_opt_expand_small_mem_copies, NULL)) return false;
+                if (!run_mem2reg(&pipe, true))      return false;
+                if (!run_gvn(&pipe, true, true))    return false;
+            }
+        }
         if (!run_target(&pipe, pir_opt_licm, NULL)) return false;
         if (!run_target(&pipe, pir_opt_dse, NULL))  return false;
-        if (!run_target(&pipe, pir_opt_expand_small_mem_copies, NULL)) return false;
     }
 
     if (!run_dce(&pipe))                      return false;
@@ -3002,6 +3286,7 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
         if (!run_target(&pipe, pir_opt_divrem_to_mulsub, NULL)) return false;
         if (!run_target(&pipe, pir_opt_fma_contract, NULL))     return false;
         if (!run_dce(&pipe))                                    return false;
+        if (!run_simple(&pipe, pir_opt_color_alloca_slots, NULL)) return false;
         if (!run_target(&pipe, pir_opt_sink_const_addr, NULL))  return false;
         if (!run_simple(&pipe, pir_opt_edge_split_ex, NULL))    return false;
     }

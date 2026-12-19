@@ -18,7 +18,14 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
        SetEntryMode, EnsureOpenBlock, EmitLabelDef,
        DebugEnabled, EmitDbgVar,
        ECh, EStr, EInt, ELong, EReg, ELbl, EReal, ELongReal, ELn,
-       EProcSym, EModGlobalSym;
+       EProcSym, EModGlobalSym, EModPrivGlobalSym;
+
+  CONST MaxForTrack = 16;
+
+  VAR forObj: ARRAY [0..MaxForTrack-1] OF ObjPtr;
+      forLo:  ARRAY [0..MaxForTrack-1] OF LONGINT;
+      forHi:  ARRAY [0..MaxForTrack-1] OF LONGINT;
+      forTop: INTEGER;
 
   (* ---- Classification & Constant Helpers ---- *)
 
@@ -101,6 +108,7 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
     x.ptrReg := 0D; x.reg := 0D;
     x.condSlot := -1; x.endLbl := 0;
     x.proc := NIL;
+    x.obj := NIL;
     x.val.I := 0; x.val.D := 0D; x.val.R := 0.0; x.val.X := FLOATD(0);
     x.val.B := FALSE; x.val.Ch := 0C; x.val.S := {};
     x.val.prev := NIL;
@@ -206,6 +214,12 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
       base := NewReg();
       EStr("    "); EReg(base); EStr(" = addr "); EModGlobalSym(mObj); ELn;
     ELSIF x.lev = 0 THEN
+      IF x.adr < 0 THEN
+        r := NewReg();
+        EStr("    "); EReg(r); EStr(" = addr ");
+        EModPrivGlobalSym(mainmod, -x.adr); ELn;
+        RETURN r
+      END;
       base := NewReg();
       EStr("    "); EReg(base); EStr(" = addr "); EModGlobalSym(mainmod); ELn;
     ELSE
@@ -308,15 +322,22 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
   END EmitTypedZero;
 
   PROCEDURE EmitRangeTrap(v: LONGINT; min, max: INTEGER);
-    VAR cLo, cHi, bad: LONGINT;
+    VAR adj, bad, span: LONGINT;
   BEGIN
-    cLo := NewReg();
-    EStr("    "); EReg(cLo); EStr(" = cmp_lt_s.i32 "); EReg(v); EStr(", "); EInt(min); ELn;
-    cHi := NewReg();
-    EStr("    "); EReg(cHi); EStr(" = cmp_gt_s.i32 "); EReg(v); EStr(", "); EInt(max); ELn;
-    bad := NewReg();
-    EStr("    "); EReg(bad); EStr(" = or.i8 "); EReg(cLo); EStr(", "); EReg(cHi); ELn;
-    EStr("    trap_if "); EReg(bad); ELn;
+    IF max < min THEN
+      EStr("    trap_if 1"); ELn;
+    ELSIF min = 0 THEN
+      bad := NewReg();
+      EStr("    "); EReg(bad); EStr(" = cmp_gt_u.i32 "); EReg(v); EStr(", "); EInt(max); ELn;
+      EStr("    trap_if "); EReg(bad); ELn;
+    ELSE
+      adj := NewReg();
+      EStr("    "); EReg(adj); EStr(" = sub.i32 "); EReg(v); EStr(", "); EInt(min); ELn;
+      span := LONG(max) - LONG(min);
+      bad := NewReg();
+      EStr("    "); EReg(bad); EStr(" = cmp_gt_u.i32 "); EReg(adj); EStr(", "); ELong(span); ELn;
+      EStr("    trap_if "); EReg(bad); ELn;
+    END;
   END EmitRangeTrap;
 
   PROCEDURE LoadVal(VAR x: Item): LONGINT;
@@ -1307,8 +1328,9 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
 
   PROCEDURE ConIndex(VAR x: Item; inc: INTEGER);
   BEGIN
+    x.obj := NIL;
     IF inc = 0 THEN RETURN END;
-    IF x.indir OR x.hasPtr THEN
+    IF x.indir OR x.hasPtr OR ((x.mod = 0) & (x.lev = 0) & (x.adr < 0)) THEN
       x.off := x.off + inc;
     ELSE
       x.adr := x.adr + inc;
@@ -1366,11 +1388,45 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
     x.reg := hi16;
   END GetHigh;
 
+  PROCEDURE PushForBound(obj: ObjPtr; lo, hi: LONGINT);
+  BEGIN
+    IF forTop < MaxForTrack THEN
+      forObj[forTop] := obj;
+      forLo[forTop] := lo;
+      forHi[forTop] := hi;
+    END;
+    INC(forTop);
+  END PushForBound;
+
+  PROCEDURE PopForBound;
+  BEGIN
+    IF forTop > 0 THEN DEC(forTop) END;
+  END PopForBound;
+
+  PROCEDURE InForBound(VAR x: Item; min, max: LONGINT): BOOLEAN;
+    VAR i, lim: INTEGER;
+  BEGIN
+    IF (x.mode # varMd) OR (x.obj = NIL) OR x.hasPtr OR (x.off # 0) THEN
+      RETURN FALSE
+    END;
+    lim := forTop;
+    IF lim > MaxForTrack THEN lim := MaxForTrack END;
+    i := lim - 1;
+    WHILE i >= 0 DO
+      IF forObj[i] = x.obj THEN
+        RETURN (forLo[i] >= min) & (forHi[i] <= max)
+      END;
+      DEC(i);
+    END;
+    RETURN FALSE
+  END InForBound;
+
   PROCEDURE CheckRange(VAR x: Item; min, max: INTEGER);
     VAR v, cLo, cHi, bad: LONGINT;
         bt: StrPtr;
   BEGIN
     IF NOT rngchk THEN RETURN END;
+    IF InForBound(x, LONG(min), LONG(max)) THEN RETURN END;
     EnsureOpenBlock;
     v := LoadI32(x);
     bt := BaseTyp(x.typ);
@@ -1396,18 +1452,19 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
   END CheckRange;
 
   PROCEDURE CheckClimit(VAR x: Item; limit: LONGINT);
-    VAR v, cLo, cHi, bad: LONGINT;
+    VAR v, bad: LONGINT;
   BEGIN
     IF NOT rngchk THEN RETURN END;
+    IF InForBound(x, 0D, limit) THEN RETURN END;
     EnsureOpenBlock;
     v := LoadI32(x);
-    cLo := NewReg();
-    EStr("    "); EReg(cLo); EStr(" = cmp_lt_s.i32 "); EReg(v); EStr(", 0"); ELn;
-    cHi := NewReg();
-    EStr("    "); EReg(cHi); EStr(" = cmp_gt_s.i32 "); EReg(v); EStr(", "); ELong(limit); ELn;
-    bad := NewReg();
-    EStr("    "); EReg(bad); EStr(" = or.i8 "); EReg(cLo); EStr(", "); EReg(cHi); ELn;
-    EStr("    trap_if "); EReg(bad); ELn;
+    IF limit < 0D THEN
+      EStr("    trap_if 1"); ELn;
+    ELSE
+      bad := NewReg();
+      EStr("    "); EReg(bad); EStr(" = cmp_gt_u.i32 "); EReg(v); EStr(", "); ELong(limit); ELn;
+      EStr("    trap_if "); EReg(bad); ELn;
+    END;
   END CheckClimit;
 
   PROCEDURE CheckHigh(VAR x: Item; hiReg: LONGINT);
@@ -1713,6 +1770,7 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
   PROCEDURE InitM2HM;
   BEGIN
     curLev := 0;
+    forTop := 0;
   END InitM2HM;
 
 END M2HA. (* Copyright Departement Informatik, ETH Zuerich, Switzerland, 1992 *)

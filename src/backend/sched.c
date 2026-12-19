@@ -277,7 +277,7 @@ static bool sched_analyze_rv(const MInst *ins, PirArch arch, SchedNode *nd) {
                 return false;
             }
             nd->is_load = true;
-            nd->lat = (arch == PIR_ARCH_RV64) ? 3u : 2u;
+            nd->lat = (ins->op == MI_RV32_FLD || arch == PIR_ARCH_RV64) ? 3u : 2u;
             nd->has_mem_addr = true;
             nd->mem_base = ins->ops[1].u.preg;
             nd->mem_off  = ins->ops[2].u.imm;
@@ -308,8 +308,10 @@ static bool sched_analyze_rv(const MInst *ins, PirArch arch, SchedNode *nd) {
             nd->def_mask |= scratch;
             break;
         case MI_RV32_FMV_RR: case MI_RV32_FMV_W_X: case MI_RV32_FMV_X_W:
-        case MI_RV32_FADD: case MI_RV32_FSUB: case MI_RV32_FMUL:
         case MI_RV32_FNEG: case MI_RV32_FABS:
+            nd->lat = 1u;
+            break;
+        case MI_RV32_FADD: case MI_RV32_FSUB: case MI_RV32_FMUL:
         case MI_RV32_FEQ: case MI_RV32_FLT: case MI_RV32_FLE:
         case MI_RV32_FCVT_S_D: case MI_RV32_FCVT_D_S:
         case MI_RV32_FCVT_F_W: case MI_RV32_FCVT_F_WU:

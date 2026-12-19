@@ -299,7 +299,7 @@ if ! grep -q "daxpy_ (%a_n: ptr noalias, %a_da: ptr noalias, %a_dx: ptr noalias,
     FAIL=$((FAIL + 1))
 else
     "$PIRC" --target="$TARGET" -O2 --emit-lir "$TMP_DIR/09_noalias_blas.pir" > "$TMP_DIR/09_noalias_blas.lir"
-    if grep -q "fmul\.v2f64\|fmul\.v4f64" "$TMP_DIR/09_noalias_blas.lir"; then
+    if grep -q "fmul\.v2f64\|fmul\.v4f64\|fma\.v2f64\|fma\.v4f64" "$TMP_DIR/09_noalias_blas.lir"; then
         echo "  PASS [noalias_and_vec] (all params noalias + DAXPY auto-vectorized!)"
         PASS=$((PASS + 1))
     else

@@ -93,12 +93,23 @@ static inline bool t2_common_inst_stops_postinc_scan(const MInst *cand, MPReg rn
     return false;
 }
 
+static inline bool t2_common_op_same(const MOperand *x, const MOperand *y) {
+    if (x->kind != y->kind) return false;
+    if (x->kind == MOP_PREG) return x->u.preg == y->u.preg;
+    if (x->kind == MOP_IMM)  return x->u.imm == y->u.imm;
+    return false;
+}
+
+static inline bool t2_common_op_is_r11_or_r12(const MOperand *op) {
+    return op->kind == MOP_PREG && (op->u.preg == T2_R12 || op->u.preg == T2_R11);
+}
+
 static inline bool t2_common_cmp_select_same_cmp(const MInst *a, const MInst *b) {
     if (a->op != MI_T2_CMP_SELECT || b->op != MI_T2_CMP_SELECT) return false;
     if (a->op_count < 5u || b->op_count < 5u) return false;
     if (a->aux_id2 != b->aux_id2) return false;
-    if (a->ops[3].u.preg == a->ops[4].u.preg) return false;
-    if (b->ops[3].u.preg == b->ops[4].u.preg) return false;
+    if (t2_common_op_same(&a->ops[3], &a->ops[4])) return false;
+    if (t2_common_op_same(&b->ops[3], &b->ops[4])) return false;
     MPReg lhs = a->ops[1].u.preg;
     if (lhs != b->ops[1].u.preg) return false;
     if (a->ops[2].kind != b->ops[2].kind) return false;
@@ -110,10 +121,8 @@ static inline bool t2_common_cmp_select_same_cmp(const MInst *a, const MInst *b)
                       : (t2_common_is_mod_imm(imm) || (imm != 0u && t2_common_is_mod_imm(0u - imm)));
         if (!direct) {
             /* Materializing non-mod-imm uses r12/r11 as temp; ensure neither select reads r11/r12. */
-            if (a->ops[3].u.preg == T2_R12 || a->ops[3].u.preg == T2_R11 ||
-                a->ops[4].u.preg == T2_R12 || a->ops[4].u.preg == T2_R11 ||
-                b->ops[3].u.preg == T2_R12 || b->ops[3].u.preg == T2_R11 ||
-                b->ops[4].u.preg == T2_R12 || b->ops[4].u.preg == T2_R11) {
+            if (t2_common_op_is_r11_or_r12(&a->ops[3]) || t2_common_op_is_r11_or_r12(&a->ops[4]) ||
+                t2_common_op_is_r11_or_r12(&b->ops[3]) || t2_common_op_is_r11_or_r12(&b->ops[4])) {
                 return false;
             }
         }

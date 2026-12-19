@@ -140,7 +140,12 @@ PirPtrInfo pir_alias_decompose(const PirFunction *fn, PirOperand op, uint8_t ptr
             return info;
         }
         if (vd->def_inst == PIR_INVALID_ID || vd->def_inst >= fn->insts.len) {
-            info.kind = PIR_PTR_UNKNOWN;
+            info.kind         = PIR_PTR_UNKNOWN;
+            info.obj_id       = op.u.val;
+            info.all_inbounds = all_inbounds;
+            if (ptr_bytes < 8u && !all_inbounds && info.has_offset) {
+                info.offset = pir_trunc_ptr_offset(info.offset, (uint32_t)ptr_bytes);
+            }
             return info;
         }
         const PirInst *ins = &fn->insts.data[vd->def_inst];
@@ -201,17 +206,35 @@ PirPtrInfo pir_alias_decompose(const PirFunction *fn, PirOperand op, uint8_t ptr
             op = ins->operands[0];
             continue;
         }
-        info.kind = PIR_PTR_UNKNOWN;
+        info.kind         = PIR_PTR_UNKNOWN;
+        info.obj_id       = op.u.val;
+        info.all_inbounds = all_inbounds;
+        if (ptr_bytes < 8u && !all_inbounds && info.has_offset) {
+            info.offset = pir_trunc_ptr_offset(info.offset, (uint32_t)ptr_bytes);
+        }
         return info;
     }
-    info.kind = PIR_PTR_UNKNOWN;
+    info.kind         = PIR_PTR_UNKNOWN;
+    info.obj_id       = (op.kind == PIR_OPER_VAL && op.u.val < fn->values.len)
+                        ? op.u.val : PIR_INVALID_ID;
+    info.all_inbounds = all_inbounds;
+    if (ptr_bytes < 8u && !all_inbounds && info.has_offset) {
+        info.offset = pir_trunc_ptr_offset(info.offset, (uint32_t)ptr_bytes);
+    }
     return info;
 }
 
 PirBaseRelation pir_alias_compare_bases(const PirModule *mod,
                                         const PirPtrInfo *a,
                                         const PirPtrInfo *b) {
-    if (!a || !b || a->kind == PIR_PTR_UNKNOWN || b->kind == PIR_PTR_UNKNOWN) {
+    if (!a || !b) {
+        return PIR_BASE_UNKNOWN;
+    }
+    if (a->kind == PIR_PTR_UNKNOWN || b->kind == PIR_PTR_UNKNOWN) {
+        if (a->kind == PIR_PTR_UNKNOWN && b->kind == PIR_PTR_UNKNOWN &&
+            a->obj_id != PIR_INVALID_ID && a->obj_id == b->obj_id) {
+            return PIR_BASE_SAME;
+        }
         return PIR_BASE_UNKNOWN;
     }
 

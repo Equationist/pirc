@@ -22,6 +22,7 @@ DEFINITION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
                      endLbl:   INTEGER;
                      val:      ConstValue;
                      proc:     ObjPtr;
+                     obj:      ObjPtr;
                    END;
 
   VAR curLev : INTEGER;
@@ -85,6 +86,9 @@ DEFINITION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
   PROCEDURE CheckClimit(VAR x: Item; limit: LONGINT);
   PROCEDURE CheckHigh  (VAR x: Item; hiReg: LONGINT);
   PROCEDURE CheckPointer(VAR x: Item);
+  PROCEDURE PushForBound(obj: ObjPtr; lo, hi: LONGINT);
+  PROCEDURE PopForBound;
+  PROCEDURE InForBound(VAR x: Item; min, max: LONGINT): BOOLEAN;
   PROCEDURE GenHalt    (code: INTEGER);
   PROCEDURE GenHaltVal (VAR x: Item);
 

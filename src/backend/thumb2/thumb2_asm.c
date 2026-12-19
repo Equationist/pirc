@@ -373,22 +373,32 @@ static uint64_t t2_inst_max_bytes(const MFunc *mf, const MInst *mi) {
     }
 }
 
+static void t2_emit_cond_mov_op(FILE *out, const char *cond_str, MPReg dr, const MOperand *src) {
+    if (src->kind == MOP_IMM) {
+        uint32_t imm = (uint32_t)src->u.imm;
+        const char *suf = (t2_is_lo(dr) && imm <= 255u) ? "" : ".w";
+        fprintf(out, "\tmov%s%s %s, #%u\n", cond_str, suf, gp_name(dr), (unsigned)imm);
+    } else {
+        fprintf(out, "\tmov%s %s, %s\n", cond_str, gp_name(dr), gp_name(src->u.preg));
+    }
+}
+
 static void t2_emit_cmp_select_body(FILE *out, const MInst *ins) {
     MPReg dr = ins->ops[0].u.preg;
-    MPReg tr = ins->ops[3].u.preg, fr = ins->ops[4].u.preg;
+    const MOperand *top = &ins->ops[3];
+    const MOperand *fop = &ins->ops[4];
     MCond cc = (MCond)ins->aux_id;
     MCond inv = pir_asm_invert_cond(cc);
-    if (dr == tr) {
-        fprintf(out, "\tit %s\n\tmov%s %s, %s\n",
-                pir_asm_arm32_cond_str(inv), pir_asm_arm32_cond_str(inv), gp_name(dr), gp_name(fr));
-    } else if (dr == fr) {
-        fprintf(out, "\tit %s\n\tmov%s %s, %s\n",
-                pir_asm_arm32_cond_str(cc), pir_asm_arm32_cond_str(cc), gp_name(dr), gp_name(tr));
+    if (top->kind == MOP_PREG && top->u.preg == dr) {
+        fprintf(out, "\tit %s\n", pir_asm_arm32_cond_str(inv));
+        t2_emit_cond_mov_op(out, pir_asm_arm32_cond_str(inv), dr, fop);
+    } else if (fop->kind == MOP_PREG && fop->u.preg == dr) {
+        fprintf(out, "\tit %s\n", pir_asm_arm32_cond_str(cc));
+        t2_emit_cond_mov_op(out, pir_asm_arm32_cond_str(cc), dr, top);
     } else {
-        fprintf(out, "\tite %s\n\tmov%s %s, %s\n\tmov%s %s, %s\n",
-                pir_asm_arm32_cond_str(cc),
-                pir_asm_arm32_cond_str(cc), gp_name(dr), gp_name(tr),
-                pir_asm_arm32_cond_str(inv), gp_name(dr), gp_name(fr));
+        fprintf(out, "\tite %s\n", pir_asm_arm32_cond_str(cc));
+        t2_emit_cond_mov_op(out, pir_asm_arm32_cond_str(cc), dr, top);
+        t2_emit_cond_mov_op(out, pir_asm_arm32_cond_str(inv), dr, fop);
     }
 }
 
@@ -1080,9 +1090,12 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
 
         case MI_T2_CMP_SELECT: {
             MPReg dr = ins->ops[0].u.preg, lhs = ins->ops[1].u.preg;
-            MPReg tr = ins->ops[3].u.preg, fr = ins->ops[4].u.preg;
-            if (tr == fr) {
-                if (dr != tr) fprintf(out, "\tmov %s, %s\n", gp_name(dr), gp_name(tr));
+            if (t2_common_op_same(&ins->ops[3], &ins->ops[4])) {
+                if (ins->ops[3].kind == MOP_IMM) {
+                    emit_li32(out, dr, (uint32_t)ins->ops[3].u.imm);
+                } else if (dr != ins->ops[3].u.preg) {
+                    fprintf(out, "\tmov %s, %s\n", gp_name(dr), gp_name(ins->ops[3].u.preg));
+                }
                 return;
             }
             if (ins->aux_id2 == 1u) {
@@ -1657,6 +1670,7 @@ static bool t2_try_emit_pred_alu_select(T2AsmCtx *ctx, const MInst *alu, const M
                                         uint64_t live_after_sel) {
     FILE *out = ctx->base.out;
     if (sel->op != MI_T2_CMP_SELECT || sel->op_count < 5u) return false;
+    if (sel->ops[3].kind != MOP_PREG || sel->ops[4].kind != MOP_PREG) return false;
     MPReg dr  = sel->ops[0].u.preg;
     MPReg lhs = sel->ops[1].u.preg;
     MPReg tr  = sel->ops[3].u.preg;
@@ -2315,27 +2329,29 @@ static bool t2_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
                 if (ins->ops[0].u.preg == T2_R12 || ins1->ops[0].u.preg == T2_R12) {
                     ctx->r12_valid = false;
                 }
-                MPReg dr0 = ins->ops[0].u.preg,  tr0 = ins->ops[3].u.preg,  fr0 = ins->ops[4].u.preg;
-                MPReg dr1 = ins1->ops[0].u.preg, tr1 = ins1->ops[3].u.preg, fr1 = ins1->ops[4].u.preg;
-                bool single0 = (dr0 == tr0 || dr0 == fr0);
-                bool single1 = (dr1 == tr1 || dr1 == fr1);
+                MPReg dr0 = ins->ops[0].u.preg;
+                MPReg dr1 = ins1->ops[0].u.preg;
+                bool d0_is_t = (ins->ops[3].kind == MOP_PREG && ins->ops[3].u.preg == dr0);
+                bool d0_is_f = (ins->ops[4].kind == MOP_PREG && ins->ops[4].u.preg == dr0);
+                bool d1_is_t = (ins1->ops[3].kind == MOP_PREG && ins1->ops[3].u.preg == dr1);
+                bool d1_is_f = (ins1->ops[4].kind == MOP_PREG && ins1->ops[4].u.preg == dr1);
+                bool single0 = (d0_is_t || d0_is_f);
+                bool single1 = (d1_is_t || d1_is_f);
                 if (single0 && single1) {
                     MCond cc0 = (MCond)ins->aux_id;
                     MCond cc1 = (MCond)ins1->aux_id;
-                    MCond c0  = (dr0 == tr0) ? pir_asm_invert_cond(cc0) : cc0;
-                    MPReg s0  = (dr0 == tr0) ? fr0 : tr0;
-                    MCond c1  = (dr1 == tr1) ? pir_asm_invert_cond(cc1) : cc1;
-                    MPReg s1  = (dr1 == tr1) ? fr1 : tr1;
+                    MCond c0  = d0_is_t ? pir_asm_invert_cond(cc0) : cc0;
+                    const MOperand *s0 = d0_is_t ? &ins->ops[4] : &ins->ops[3];
+                    MCond c1  = d1_is_t ? pir_asm_invert_cond(cc1) : cc1;
+                    const MOperand *s1 = d1_is_t ? &ins1->ops[4] : &ins1->ops[3];
                     if (c1 == pir_asm_invert_cond(c0)) {
-                        fprintf(out, "\tite %s\n\tmov%s %s, %s\n\tmov%s %s, %s\n",
-                                pir_asm_arm32_cond_str(c0),
-                                pir_asm_arm32_cond_str(c0), gp_name(dr0), gp_name(s0),
-                                pir_asm_arm32_cond_str(c1), gp_name(dr1), gp_name(s1));
+                        fprintf(out, "\tite %s\n", pir_asm_arm32_cond_str(c0));
+                        t2_emit_cond_mov_op(out, pir_asm_arm32_cond_str(c0), dr0, s0);
+                        t2_emit_cond_mov_op(out, pir_asm_arm32_cond_str(c1), dr1, s1);
                     } else if (c1 == c0) {
-                        fprintf(out, "\titt %s\n\tmov%s %s, %s\n\tmov%s %s, %s\n",
-                                pir_asm_arm32_cond_str(c0),
-                                pir_asm_arm32_cond_str(c0), gp_name(dr0), gp_name(s0),
-                                pir_asm_arm32_cond_str(c0), gp_name(dr1), gp_name(s1));
+                        fprintf(out, "\titt %s\n", pir_asm_arm32_cond_str(c0));
+                        t2_emit_cond_mov_op(out, pir_asm_arm32_cond_str(c0), dr0, s0);
+                        t2_emit_cond_mov_op(out, pir_asm_arm32_cond_str(c0), dr1, s1);
                     } else {
                         t2_emit_cmp_select_body(out, ins);
                         t2_emit_cmp_select_body(out, ins1);

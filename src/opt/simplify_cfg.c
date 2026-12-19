@@ -2622,12 +2622,12 @@ static bool try_unroll_one_loop(PirModule *mod, PirFunction *fn, const PirCfg *c
  * containing a triangular inner loop `j = i+1..4`) at -O3 so inner trip counts
  * become compile-time constants and subsequent SROA/mem2reg can promote stack arrays. */
 static bool try_unroll_one_multiblock_loop(PirModule *mod, PirFunction *fn,
-                                           const PirCfg *cfg) {
+                                           const PirCfg *cfg,
+                                           uint32_t max_mb_trips,
+                                           uint32_t max_mb_insts) {
     enum {
         MAX_MB_BLOCKS = 8u,
-        MAX_MB_PARAMS = 24u,
-        MAX_MB_TRIPS  = 12u,
-        MAX_MB_INSTS  = 640u
+        MAX_MB_PARAMS = 24u
     };
     if (fn->blocks.len < 3u) return false;
 
@@ -2704,11 +2704,12 @@ static bool try_unroll_one_multiblock_loop(PirModule *mod, PirFunction *fn,
 
         uint32_t trips = unroll_compute_const_trips(fn, hdr, latch_bid,
                                                     pterm->targets[0].args,
-                                                    lterm, back_ti, MAX_MB_TRIPS);
+                                                    lterm, back_ti, max_mb_trips);
         if (trips == 0u) continue;
 
-        /* Verify single-entry, single-exit, single-backedge, no calls/unsafe ops. */
+        /* Verify single-entry, single-exit, single-backedge, no unsafe ops. */
         bool ok = true;
+        bool has_call = false;
         uint32_t total_insts = 0u;
         for (uint32_t m = 0u; m < kblks && ok; ++m) {
             PirBlockId b = lp->blocks.data[m];
@@ -2743,15 +2744,19 @@ static bool try_unroll_one_multiblock_loop(PirModule *mod, PirFunction *fn,
                 if (ins->op == PIR_OP_ALLOCA_PTR || ins->op == PIR_OP_ALLOCA_DYN ||
                     ins->op == PIR_OP_STACKSAVE || ins->op == PIR_OP_STACKRESTORE ||
                     ins->op == PIR_OP_VA_START || ins->op == PIR_OP_DBG_DECLARE ||
-                    ins->op == PIR_OP_CALL || ins->op == PIR_OP_CALL_INDIRECT ||
+                    ins->op == PIR_OP_CALL_INDIRECT ||
                     ins->op == PIR_OP_INVOKE || ins->op == PIR_OP_INVOKE_INDIRECT ||
-                    ins->op == PIR_OP_RESUME) {
+                    ins->op == PIR_OP_RESUME ||
+                    pir_call_is_returns_twice(mod, ins)) {
                     ok = false;
                     break;
                 }
+                if (ins->op == PIR_OP_CALL) {
+                    has_call = true;
+                }
             }
         }
-        if (!ok || trips * total_insts > MAX_MB_INSTS ||
+        if (!ok || (has_call && trips > 4u) || trips * total_insts > max_mb_insts ||
             loop_vals_used_outside(fn, lp->in_loop)) {
             continue;
         }
@@ -2930,21 +2935,25 @@ static bool try_unroll_one_multiblock_loop(PirModule *mod, PirFunction *fn,
 bool pir_opt_loop_unroll_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *target,
                             uint32_t max_trips, uint32_t max_insts, bool allow_multiblock) {
     if (fn->blocks.len < 2u) return false;
-    if (target && target->caps.max_int_bits > 0u && target->caps.max_int_bits <= 16u) {
-        return false;
+    bool narrow_16 = (target && target->caps.max_int_bits > 0u && target->caps.max_int_bits <= 16u);
+    if (narrow_16) {
+        if (!allow_multiblock) return false;
+        if (max_trips > 4u) max_trips = 4u;
+        if (max_insts > 128u) max_insts = 128u;
     }
-    /* Gate multi-block outer-loop unrolling to wide-register targets (>=16 alloc GP or
-     * >=20 alloc FP) so 12-reg x86_64 and tight embedded targets avoid register spill storms. */
-    bool mb_ok = allow_multiblock &&
-                 (!target || target->caps.alloc_gpr == 0u ||
-                  target->caps.alloc_gpr >= 16u || target->caps.alloc_fpr >= 20u);
+    /* Full multi-block unroll budget on wide-register targets; conservative 4-trip cap on
+     * tight/soft-FP embedded targets (unrolls 4-stage biquad / 1-trip bitwriter without bloat). */
+    bool wide_regs = (!target || target->caps.alloc_gpr == 0u ||
+                      target->caps.alloc_gpr >= 16u || target->caps.alloc_fpr >= 20u);
+    uint32_t max_mb_trips = wide_regs ? 12u : 4u;
+    uint32_t max_mb_insts = wide_regs ? 640u : (narrow_16 ? 192u : 288u);
     bool any = false;
     for (uint32_t iter = 0u; iter < 32u; ++iter) {
         PirCfg cfg;
         pir_cfg_build(&cfg, fn);
         bool changed = try_unroll_one_loop(mod, fn, &cfg, max_trips, max_insts);
-        if (!changed && mb_ok) {
-            changed = try_unroll_one_multiblock_loop(mod, fn, &cfg);
+        if (!changed && allow_multiblock) {
+            changed = try_unroll_one_multiblock_loop(mod, fn, &cfg, max_mb_trips, max_mb_insts);
         }
         pir_cfg_destroy(&cfg);
         if (!changed) break;

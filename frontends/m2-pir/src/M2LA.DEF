@@ -21,6 +21,9 @@ DEFINITION MODULE M2LA; (* HS 20.5.85; 21.3.91 *)
   PROCEDURE NewLabel(): INTEGER;
   PROCEDURE AllocFrame(sz, align: INTEGER): INTEGER;
 
+  (* Private module-level globals -> individual PIR .data symbols @M2__<Mod>__g<N> *)
+  PROCEDURE AllocPrivGlobal(sz, align: INTEGER): INTEGER;
+
   (* String / char constant pool -> PIR .rodata globals @__str_N *)
   PROCEDURE AllocString(s: INTEGER; VAR strId, length: INTEGER);
   PROCEDURE AllocChar(ch: CHAR; VAR strId: INTEGER);
@@ -63,6 +66,7 @@ DEFINITION MODULE M2LA; (* HS 20.5.85; 21.3.91 *)
   PROCEDURE ELn;
   PROCEDURE EProcSym(modObj: ObjPtr; procObj: ObjPtr);
   PROCEDURE EModGlobalSym(modObj: ObjPtr);
+  PROCEDURE EModPrivGlobalSym(modObj: ObjPtr; gid: INTEGER);
   PROCEDURE EModInitSym(modObj: ObjPtr);
 
   (* Emit complete PIR v1.0.0 HIR module file *)

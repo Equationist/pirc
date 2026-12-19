@@ -1593,6 +1593,12 @@ setbound(Namep v, int nd, struct Dims *dims)
 	v->vdim = p = (struct Dimblock *)
 	    ckalloc( sizeof(struct Dimblock) + 2*sizeof(expptr)*(nd-1) );
 	p->ndim = nd--;
+	p->all_lb_one = 1;
+	for(i = 0; i <= nd; ++i)
+		if(dims[i].lb != NULL && !(ISICON(dims[i].lb) && dims[i].lb->constblock.Const.ci == 1)) {
+			p->all_lb_one = 0;
+			break;
+		}
 	p->nelt = ICON(1);
 	doin_setbound = 1;
 

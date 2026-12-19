@@ -40,10 +40,11 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
   FROM M2HA IMPORT
        ItemMode, Item, curLev,
        LongVal, WordVal, SetConInt, ConvertTyp, GenHalt,
+       PushForBound, PopForBound,
        EmitProcPrologue, EmitReturn, InitM2HM;
   FROM M2LA IMPORT
        SetTarget, SetPtrSize, SetPtrAlign, SetDebugInfo, SetSourceFile, EmitLoc,
-       InitM2LM, NewLabel, AllocString,
+       InitM2LM, NewLabel, AllocString, AllocPrivGlobal,
        BeginFunc, BeginInitFunc, EmitLabelDef, EndFunc,
        RecordLocalInit, OutPirFile;
   IMPORT M2RT;
@@ -687,7 +688,7 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
     VAR obj, last, eobj, locProc: ObjPtr; newtypdef: BOOLEAN;
         id0: INTEGER; x, initItem: Item; typ: StrPtr;
         curExitLbl: INTEGER;
-        myLocIdx, baseLocInit, k, initCid: INTEGER;
+        myLocIdx, baseLocInit, k, initCid, gsz, gid: INTEGER;
         dummyFp: ParPtr;
 
     PROCEDURE ChangeAllRefs(opaS, newS: StrPtr);
@@ -987,8 +988,8 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
         VAR fobj: ObjPtr;
             v, e1, e2, e3: Item;
             limSlot, fL0, fL1: INTEGER;
-            limConst: LONGINT;
-            isConstLim: BOOLEAN;
+            startConst, limConst, fstep: LONGINT;
+            isConstStart, isConstLim, hasBound: BOOLEAN;
       BEGIN fobj := NIL;
         IF sym = ident THEN
           fobj := Find(id);
@@ -1003,7 +1004,10 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
         IF sym = becomes THEN GetSym ELSE err(19);
           IF sym = eql THEN GetSym END
         END;
-        Expression(e1); GenFor1(v, e1);
+        Expression(e1);
+        isConstStart := (e1.mode = conMd);
+        IF isConstStart THEN startConst := LongVal(e1) ELSE startConst := 0D END;
+        GenFor1(v, e1);
         CheckSym(to, 24); Expression(e2);
         GenFor2(v, e1, e2, limSlot, limConst, isConstLim);
         IF sym = by THEN
@@ -1011,7 +1015,19 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
         ELSE SetConInt(e3, 1D, inttyp);
         END;
         GenFor3(v, e3, limSlot, limConst, isConstLim, fL0, fL1);
+        hasBound := FALSE;
+        IF (fobj # NIL) & isConstStart & isConstLim & (e3.mode = conMd) THEN
+          fstep := LongVal(e3);
+          IF (fstep > 0D) & (startConst <= limConst) THEN
+            PushForBound(fobj, startConst, limConst);
+            hasBound := TRUE;
+          ELSIF (fstep < 0D) & (startConst >= limConst) THEN
+            PushForBound(fobj, limConst, startConst);
+            hasBound := TRUE;
+          END;
+        END;
         CheckSym(do, 25); StatSeq;
+        IF hasBound THEN PopForBound END;
         GenFor4(v, e3, limSlot, limConst, isConstLim, fL0, fL1);
       END ForPart;
 
@@ -1201,7 +1217,18 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
             WITH last^ DO
               varpar := FALSE; vmod := 0; vlev := curLev;
             END;
-            AllocVar(last, adr);
+            IF (NOT isdef) & (curLev = 0) THEN
+              gsz := last^.typ^.size;
+              IF gsz < 1 THEN gsz := 1 END;
+              gid := AllocPrivGlobal(gsz, TypeAlign(last^.typ));
+              IF gid > 0 THEN
+                last^.vadr := -gid
+              ELSE
+                AllocVar(last, adr)
+              END
+            ELSE
+              AllocVar(last, adr)
+            END;
           END;
           CheckSym(semicolon, 12)
         END

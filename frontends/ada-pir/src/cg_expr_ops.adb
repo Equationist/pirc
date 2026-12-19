@@ -1212,6 +1212,7 @@ package body Cg_Expr_Ops is
    function Emit_Scalar_Binary_Op
      (Ctx      : Context;
       Op_Pos   : Integer;
+      A1_N     : TREE;
       A2_N     : TREE;
       L        : Expr_Val;
       R_V      : Expr_Val;
@@ -1369,16 +1370,64 @@ package body Cg_Expr_Ops is
                   declare
                      Base_Op : constant String :=
                        Sel_Str (Op_Pos = 13, "add", Sel_Str (Op_Pos = 14, "sub", "mul"));
+                     No_Ovf  : Boolean := False;
                   begin
                      if Is_Real then
                         Emit_Inst (Ctx.E, Out_R & " = f" & Base_Op & "." & Use_PT & " " & Use_L & ", " & Use_R);
                      elsif Ctx.Enable_Checks then
-                        declare
-                           Ovf : constant String := Next_Reg (Ctx.E, "ov");
-                        begin
-                           Emit_Inst (Ctx.E, Out_R & ", " & Ovf & " = " & Base_Op & "_ovf_s." & Use_PT & " " & Use_L & ", " & Use_R);
-                           Emit_Check_Fail_If (Ctx, Ovf);
-                        end;
+                        if not Is_Fixed_Type (LT) and then not Is_Fixed_Type (R_V.Ada_Type) then
+                           declare
+                              Ok1, Ok2     : Boolean;
+                              L1, H1       : Integer_64;
+                              L2, H2       : Integer_64;
+                              Min_B, Max_B : Long_Integer;
+                              Safe_Add_Lim : constant Integer_64 := 1_000_000_000_000;
+                              Safe_Mul_Lim : constant Integer_64 := 2_000_000_000;
+                           begin
+                              Infer_Static_Int_Range (Ctx, A1_N, Ok1, L1, H1);
+                              if Ok1 then
+                                 Infer_Static_Int_Range (Ctx, A2_N, Ok2, L2, H2);
+                                 if Ok2 then
+                                    Cg_Expr_Scalar.Get_Pir_Int_Bounds (Use_PT, Is_Unsigned => False, Min_Val => Min_B, Max_Val => Max_B);
+                                    if Op_Pos = 13
+                                      and then L1 >= -Safe_Add_Lim and then H1 <= Safe_Add_Lim
+                                      and then L2 >= -Safe_Add_Lim and then H2 <= Safe_Add_Lim
+                                    then
+                                       No_Ovf := (L1 + L2 >= Integer_64 (Min_B)) and then (H1 + H2 <= Integer_64 (Max_B));
+                                    elsif Op_Pos = 14
+                                      and then L1 >= -Safe_Add_Lim and then H1 <= Safe_Add_Lim
+                                      and then L2 >= -Safe_Add_Lim and then H2 <= Safe_Add_Lim
+                                    then
+                                       No_Ovf := (L1 - H2 >= Integer_64 (Min_B)) and then (H1 - L2 <= Integer_64 (Max_B));
+                                    elsif Op_Pos = 15
+                                      and then L1 >= -Safe_Mul_Lim and then H1 <= Safe_Mul_Lim
+                                      and then L2 >= -Safe_Mul_Lim and then H2 <= Safe_Mul_Lim
+                                    then
+                                       declare
+                                          P1 : constant Integer_64 := L1 * L2;
+                                          P2 : constant Integer_64 := L1 * H2;
+                                          P3 : constant Integer_64 := H1 * L2;
+                                          P4 : constant Integer_64 := H1 * H2;
+                                          RLo : constant Integer_64 := Min_I64 (Min_I64 (P1, P2), Min_I64 (P3, P4));
+                                          RHi : constant Integer_64 := Max_I64 (Max_I64 (P1, P2), Max_I64 (P3, P4));
+                                       begin
+                                          No_Ovf := (RLo >= Integer_64 (Min_B)) and then (RHi <= Integer_64 (Max_B));
+                                       end;
+                                    end if;
+                                 end if;
+                              end if;
+                           end;
+                        end if;
+                        if No_Ovf then
+                           Emit_Inst (Ctx.E, Out_R & " = " & Base_Op & "." & Use_PT & " " & Use_L & ", " & Use_R & " [unsafe_s]");
+                        else
+                           declare
+                              Ovf : constant String := Next_Reg (Ctx.E, "ov");
+                           begin
+                              Emit_Inst (Ctx.E, Out_R & ", " & Ovf & " = " & Base_Op & "_ovf_s." & Use_PT & " " & Use_L & ", " & Use_R);
+                              Emit_Check_Fail_If (Ctx, Ovf);
+                           end;
+                        end if;
                      else
                         Emit_Inst (Ctx.E, Out_R & " = " & Base_Op & "." & Use_PT & " " & Use_L & ", " & Use_R & " [unsafe_s]");
                      end if;
@@ -1402,56 +1451,124 @@ package body Cg_Expr_Ops is
                   else
                      if Ctx.Enable_Checks then
                         declare
-                           Z   : constant String := Next_Reg (Ctx.E, "dz");
-                           Im  : constant String := Next_Reg (Ctx.E, "dm");
-                           M1  : constant String := Next_Reg (Ctx.E, "dm1");
-                           Ov  : constant String := Next_Reg (Ctx.E, "dov");
-                           Bad : constant String := Next_Reg (Ctx.E, "dbad");
+                           R_Has     : Boolean := False;
+                           R_Lo, R_Hi : Integer_64 := 0;
+                           Need_Zero : Boolean := True;
+                           Need_M1   : Boolean := True;
                         begin
-                           Emit_Inst (Ctx.E, Z & " = cmp_eq." & Use_PT & " " & Use_R & ", 0");
-                           Emit_Inst (Ctx.E, Im & " = cmp_eq." & Use_PT & " " & Use_L & ", " & Img (Cg_Expr_Scalar.Min_Signed_For_Pir (Use_PT)));
-                           Emit_Inst (Ctx.E, M1 & " = cmp_eq." & Use_PT & " " & Use_R & ", -1");
-                           Emit_Inst (Ctx.E, Ov & " = and.i8 " & Im & ", " & M1);
-                           Emit_Inst (Ctx.E, Bad & " = or.i8 " & Z & ", " & Ov);
-                           Emit_Check_Fail_If (Ctx, Bad);
+                           Infer_Static_Int_Range (Ctx, A2_N, R_Has, R_Lo, R_Hi);
+                           if R_Has then
+                              Need_Zero := (R_Lo <= 0 and then R_Hi >= 0);
+                              Need_M1   := (R_Lo <= -1 and then R_Hi >= -1);
+                           end if;
+                           if Need_Zero and then Need_M1 then
+                              declare
+                                 Z   : constant String := Next_Reg (Ctx.E, "dz");
+                                 Im  : constant String := Next_Reg (Ctx.E, "dm");
+                                 M1  : constant String := Next_Reg (Ctx.E, "dm1");
+                                 Ov  : constant String := Next_Reg (Ctx.E, "dov");
+                                 Bad : constant String := Next_Reg (Ctx.E, "dbad");
+                              begin
+                                 Emit_Inst (Ctx.E, Z & " = cmp_eq." & Use_PT & " " & Use_R & ", 0");
+                                 Emit_Inst (Ctx.E, Im & " = cmp_eq." & Use_PT & " " & Use_L & ", " & Img (Cg_Expr_Scalar.Min_Signed_For_Pir (Use_PT)));
+                                 Emit_Inst (Ctx.E, M1 & " = cmp_eq." & Use_PT & " " & Use_R & ", -1");
+                                 Emit_Inst (Ctx.E, Ov & " = and.i8 " & Im & ", " & M1);
+                                 Emit_Inst (Ctx.E, Bad & " = or.i8 " & Z & ", " & Ov);
+                                 Emit_Check_Fail_If (Ctx, Bad);
+                              end;
+                           elsif Need_Zero then
+                              declare
+                                 Z : constant String := Next_Reg (Ctx.E, "dz");
+                              begin
+                                 Emit_Inst (Ctx.E, Z & " = cmp_eq." & Use_PT & " " & Use_R & ", 0");
+                                 Emit_Check_Fail_If (Ctx, Z);
+                              end;
+                           elsif Need_M1 then
+                              declare
+                                 Im : constant String := Next_Reg (Ctx.E, "dm");
+                                 M1 : constant String := Next_Reg (Ctx.E, "dm1");
+                                 Ov : constant String := Next_Reg (Ctx.E, "dov");
+                              begin
+                                 Emit_Inst (Ctx.E, Im & " = cmp_eq." & Use_PT & " " & Use_L & ", " & Img (Cg_Expr_Scalar.Min_Signed_For_Pir (Use_PT)));
+                                 Emit_Inst (Ctx.E, M1 & " = cmp_eq." & Use_PT & " " & Use_R & ", -1");
+                                 Emit_Inst (Ctx.E, Ov & " = and.i8 " & Im & ", " & M1);
+                                 Emit_Check_Fail_If (Ctx, Ov);
+                              end;
+                           end if;
                         end;
                      end if;
                      Emit_Inst (Ctx.E, Out_R & " = div_s." & Use_PT & " " & Use_L & ", " & Use_R & " [unsafe]");
                   end if;
                when 17 => -- MOD
-                  if Ctx.Enable_Checks then
-                     declare
-                        Z : constant String := Next_Reg (Ctx.E, "mz");
-                     begin
-                        Emit_Inst (Ctx.E, Z & " = cmp_eq." & Use_PT & " " & Use_R & ", 0");
-                        Emit_Check_Fail_If (Ctx, Z);
-                     end;
-                  end if;
                   declare
-                     RemR : constant String := Next_Reg (Ctx.E, "mr");
-                     Nz   : constant String := Next_Reg (Ctx.E, "mnz");
-                     RNeg : constant String := Next_Reg (Ctx.E, "mrn");
-                     BNeg : constant String := Next_Reg (Ctx.E, "mbn");
-                     Diff : constant String := Next_Reg (Ctx.E, "mdif");
-                     Adj  : constant String := Next_Reg (Ctx.E, "madj");
-                     Sum  : constant String := Next_Reg (Ctx.E, "msum");
+                     Y_Val        : Integer_64 := 0;
+                     Y_Ok         : Boolean := False;
+                     Min_B, Max_B : Long_Integer;
                   begin
-                     Emit_Inst (Ctx.E, RemR & " = rem_s." & Use_PT & " " & Use_L & ", " & Use_R & " [wrap]");
-                     Emit_Inst (Ctx.E, Nz & " = cmp_ne." & Use_PT & " " & RemR & ", 0");
-                     Emit_Inst (Ctx.E, RNeg & " = cmp_lt_s." & Use_PT & " " & RemR & ", 0");
-                     Emit_Inst (Ctx.E, BNeg & " = cmp_lt_s." & Use_PT & " " & Use_R & ", 0");
-                     Emit_Inst (Ctx.E, Diff & " = xor.i8 " & RNeg & ", " & BNeg);
-                     Emit_Inst (Ctx.E, Adj & " = and.i8 " & Nz & ", " & Diff);
-                     Emit_Inst (Ctx.E, Sum & " = add." & Use_PT & " " & RemR & ", " & Use_R);
-                     Emit_Inst (Ctx.E, Out_R & " = select." & Use_PT & " " & Adj & ", " & Sum & ", " & RemR);
+                     Eval_Static_Int_Ctx (Ctx, A2_N, Y_Val, Y_Ok);
+                     Cg_Expr_Scalar.Get_Pir_Int_Bounds (Use_PT, Is_Unsigned => False, Min_Val => Min_B, Max_Val => Max_B);
+                     if Y_Ok and then Y_Val > 0 and then Y_Val <= Integer_64 (Max_B) then
+                        if Bit_And (To_U64 (Y_Val), To_U64 (Y_Val - 1)) = U64_Zero then
+                           -- Positive power of 2: exact Ada mod in two's complement is a single bitwise AND
+                           Emit_Inst (Ctx.E, Out_R & " = and." & Use_PT & " " & Use_L & ", " & Img (Long_Integer (Y_Val - 1)));
+                        else
+                           -- Positive non-power-of-2 constant: no zero check, simplified negative-remainder fixup
+                           declare
+                              Y_Reg : constant String := Emit_Int_Const (Ctx, Y_Val, Use_PT, "mc");
+                              RemR  : constant String := Next_Reg (Ctx.E, "mr");
+                              RNeg  : constant String := Next_Reg (Ctx.E, "mrn");
+                              Sum   : constant String := Next_Reg (Ctx.E, "msum");
+                           begin
+                              Emit_Inst (Ctx.E, RemR & " = rem_s." & Use_PT & " " & Use_L & ", " & Y_Reg & " [wrap]");
+                              Emit_Inst (Ctx.E, RNeg & " = cmp_lt_s." & Use_PT & " " & RemR & ", 0");
+                              Emit_Inst (Ctx.E, Sum & " = add." & Use_PT & " " & RemR & ", " & Y_Reg);
+                              Emit_Inst (Ctx.E, Out_R & " = select." & Use_PT & " " & RNeg & ", " & Sum & ", " & RemR);
+                           end;
+                        end if;
+                     else
+                        if Ctx.Enable_Checks then
+                           declare
+                              Z : constant String := Next_Reg (Ctx.E, "mz");
+                           begin
+                              Emit_Inst (Ctx.E, Z & " = cmp_eq." & Use_PT & " " & Use_R & ", 0");
+                              Emit_Check_Fail_If (Ctx, Z);
+                           end;
+                        end if;
+                        declare
+                           RemR : constant String := Next_Reg (Ctx.E, "mr");
+                           Nz   : constant String := Next_Reg (Ctx.E, "mnz");
+                           RNeg : constant String := Next_Reg (Ctx.E, "mrn");
+                           BNeg : constant String := Next_Reg (Ctx.E, "mbn");
+                           Diff : constant String := Next_Reg (Ctx.E, "mdif");
+                           Adj  : constant String := Next_Reg (Ctx.E, "madj");
+                           Sum  : constant String := Next_Reg (Ctx.E, "msum");
+                        begin
+                           Emit_Inst (Ctx.E, RemR & " = rem_s." & Use_PT & " " & Use_L & ", " & Use_R & " [wrap]");
+                           Emit_Inst (Ctx.E, Nz & " = cmp_ne." & Use_PT & " " & RemR & ", 0");
+                           Emit_Inst (Ctx.E, RNeg & " = cmp_lt_s." & Use_PT & " " & RemR & ", 0");
+                           Emit_Inst (Ctx.E, BNeg & " = cmp_lt_s." & Use_PT & " " & Use_R & ", 0");
+                           Emit_Inst (Ctx.E, Diff & " = xor.i8 " & RNeg & ", " & BNeg);
+                           Emit_Inst (Ctx.E, Adj & " = and.i8 " & Nz & ", " & Diff);
+                           Emit_Inst (Ctx.E, Sum & " = add." & Use_PT & " " & RemR & ", " & Use_R);
+                           Emit_Inst (Ctx.E, Out_R & " = select." & Use_PT & " " & Adj & ", " & Sum & ", " & RemR);
+                        end;
+                     end if;
                   end;
                when 18 => -- REM
                   if Ctx.Enable_Checks then
                      declare
-                        Z : constant String := Next_Reg (Ctx.E, "rz");
+                        R_Has      : Boolean := False;
+                        R_Lo, R_Hi : Integer_64 := 0;
                      begin
-                        Emit_Inst (Ctx.E, Z & " = cmp_eq." & Use_PT & " " & Use_R & ", 0");
-                        Emit_Check_Fail_If (Ctx, Z);
+                        Infer_Static_Int_Range (Ctx, A2_N, R_Has, R_Lo, R_Hi);
+                        if not (R_Has and then (R_Lo > 0 or else R_Hi < 0)) then
+                           declare
+                              Z : constant String := Next_Reg (Ctx.E, "rz");
+                           begin
+                              Emit_Inst (Ctx.E, Z & " = cmp_eq." & Use_PT & " " & Use_R & ", 0");
+                              Emit_Check_Fail_If (Ctx, Z);
+                           end;
+                        end if;
                      end;
                   end if;
                   Emit_Inst (Ctx.E, Out_R & " = rem_s." & Use_PT & " " & Use_L & ", " & Use_R & " [wrap]");
@@ -1489,6 +1606,36 @@ package body Cg_Expr_Ops is
                            Res.Reg      := To_Unbounded_String (Out_R);
                            Res.Pir_Type := Op_PT;
                            return Res;
+                        end if;
+                     end;
+                  end if;
+                  -- 2 ** E with statically bounded 0 <= E <= Bits - 2 -> exact shift left (no overflow/call!)
+                  if not Is_Real and then not Is_Void_Tree (A1_N) and then not Is_Void_Tree (A2_N) then
+                     declare
+                        BVal   : Integer_64 := 0;
+                        BOk    : Boolean := False;
+                        E_Has  : Boolean := False;
+                        E_Lo   : Integer_64 := 0;
+                        E_Hi   : Integer_64 := 0;
+                        Bits   : constant Natural := Int_Bits_Of_Pir (Use_PT);
+                     begin
+                        Eval_Static_Int_Ctx (Ctx, A1_N, BVal, BOk);
+                        if BOk and then BVal = 2 and then Bits >= 8 then
+                           Infer_Static_Int_Range (Ctx, A2_N, E_Has, E_Lo, E_Hi);
+                           if E_Has and then E_Lo >= 0 and then E_Hi <= Integer_64 (Bits - 2) then
+                              declare
+                                 R_PT  : constant String := To_String (R_V.Pir_Type);
+                                 E_Use : constant String :=
+                                   Emit_Int_Convert (Ctx, To_String (R_V.Reg), R_PT, Use_PT,
+                                     Is_Unsigned => Is_Unsigned_Scalar (R_V.Ada_Type, R_PT));
+                                 One_R : constant String := Emit_Int_Const (Ctx, 1, Use_PT, "p2");
+                              begin
+                                 Emit_Inst (Ctx.E, Out_R & " = shl." & Use_PT & " " & One_R & ", " & E_Use);
+                                 Res.Reg      := To_Unbounded_String (Out_R);
+                                 Res.Pir_Type := Op_PT;
+                                 return Res;
+                              end;
+                           end if;
                         end if;
                      end;
                   end if;
@@ -1606,6 +1753,77 @@ package body Cg_Expr_Ops is
       end if;
    end Resolve_Binary_Operand_Targets;
 
+   -- Hardware FMA contraction helper: match non-static f32/f64 built-in multiply A*B
+   procedure Match_Float_Mul_Node
+     (Ctx     : Context;
+      N       : TREE;
+      F_PT    : String;
+      M1, M2  : out TREE;
+      Matched : out Boolean)
+   is
+      FN_Def : TREE;
+      MT     : TREE;
+      NP     : TREE;
+      MPL    : SEQ_TYPE;
+      P1, P2 : TREE := CONST_VOID;
+   begin
+      M1      := CONST_VOID;
+      M2      := CONST_VOID;
+      Matched := False;
+      if Is_Void_Tree (N) or else KIND (N) /= DN_FUNCTION_CALL
+        or else Has_Static_Val (Safe_SM_Value (N))
+      then
+         return;
+      end if;
+      FN_Def := Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (D (AS_NAME, N))));
+      if Is_Void_Tree (FN_Def) or else KIND (FN_Def) /= DN_BLTN_OPERATOR_ID
+        or else DI (SM_OPERATOR, FN_Def) /= 15
+      then
+         return;
+      end if;
+      MT := Subst_Resolve_Type (Ctx, D (SM_EXP_TYPE, N));
+      if Is_Void_Tree (MT) or else not Is_Float_Type (MT) or else Is_Fixed_Type (MT) then
+         return;
+      end if;
+      if To_String (Get_Type_Info (Ctx, MT).Pir_Type) /= F_PT then
+         return;
+      end if;
+      NP := D (SM_NORMALIZED_PARAM_S, N);
+      if not Is_Void_Tree (NP) and then not IS_EMPTY (LIST (NP)) then
+         MPL := LIST (NP);
+      else
+         MPL := LIST (D (AS_GENERAL_ASSOC_S, N));
+      end if;
+      if not IS_EMPTY (MPL) then POP (MPL, P1); end if;
+      if not IS_EMPTY (MPL) then POP (MPL, P2); end if;
+      if not Is_Void_Tree (P1) and then (KIND (P1) = DN_ASSOC or else KIND (P1) = DN_NAMED) then
+         P1 := D (AS_EXP, P1);
+      end if;
+      if not Is_Void_Tree (P2) and then (KIND (P2) = DN_ASSOC or else KIND (P2) = DN_NAMED) then
+         P2 := D (AS_EXP, P2);
+      end if;
+      if Is_Void_Tree (P1) or else Is_Void_Tree (P2) then
+         return;
+      end if;
+      if Is_Fixed_Type (Safe_Exp_Type (Ctx, P1, Exclude_Name_Op => True))
+        or else Is_Fixed_Type (Safe_Exp_Type (Ctx, P2, Exclude_Name_Op => True))
+      then
+         return;
+      end if;
+      M1      := P1;
+      M2      := P2;
+      Matched := True;
+   end Match_Float_Mul_Node;
+
+   function Real_Op_Target_Type (Ctx : Context; N : TREE; Res_Type : TREE) return TREE is
+      ET : constant TREE := Safe_Exp_Type (Ctx, N, Exclude_Name_Op => True);
+   begin
+      if not Is_Void_Tree (ET) and then KIND (Resolve_Type_Spec (ET)) = DN_UNIVERSAL_REAL then
+         return Subst_Base_Type (Ctx, Res_Type);
+      end if;
+      return CONST_VOID;
+   end Real_Op_Target_Type;
+
    -- Emit a built-in operator call (from DN_BLTN_OPERATOR_ID)
    function Emit_Builtin_Op
      (Ctx        : Context;
@@ -1637,6 +1855,67 @@ package body Cg_Expr_Ops is
          return Emit_Concat_Op (Ctx, A1_N, A2_N, Res_Type);
       end if;
 
+      -- Hardware FMA contraction for single-expression a*b +/- c and c +/- a*b on f32/f64
+      if Ctx.Has_Hw_Fma and then (Op_Pos = 13 or else Op_Pos = 14)
+        and then Is_Float_Type (Res_Type) and then not Is_Fixed_Type (Res_Type)
+      then
+         declare
+            RTI     : constant Type_Info := Get_Type_Info (Ctx, Res_Type);
+            F_PT    : constant String := To_String (RTI.Pir_Type);
+            M1, M2  : TREE := CONST_VOID;
+            LHS_Mul : Boolean := False;
+            RHS_Mul : Boolean := False;
+         begin
+            if F_PT = "f32" or else F_PT = "f64" then
+               Match_Float_Mul_Node (Ctx, A1_N, F_PT, M1, M2, LHS_Mul);
+               if not LHS_Mul then
+                  Match_Float_Mul_Node (Ctx, A2_N, F_PT, M1, M2, RHS_Mul);
+               end if;
+               if LHS_Mul or else RHS_Mul then
+                  declare
+                     VA, VB, VC : Expr_Val;
+                     AR, BR, CR : Unbounded_String;
+                     Out_R      : constant String := Next_Reg (Ctx.E, "fma");
+                     Res        : Expr_Val;
+                  begin
+                     if LHS_Mul then
+                        VA := Emit_Expr (Ctx, M1, Real_Op_Target_Type (Ctx, M1, Res_Type));
+                        VB := Emit_Expr (Ctx, M2, Real_Op_Target_Type (Ctx, M2, Res_Type));
+                        VC := Emit_Expr (Ctx, A2_N, Real_Op_Target_Type (Ctx, A2_N, Res_Type));
+                     else
+                        VC := Emit_Expr (Ctx, A1_N, Real_Op_Target_Type (Ctx, A1_N, Res_Type));
+                        VA := Emit_Expr (Ctx, M1, Real_Op_Target_Type (Ctx, M1, Res_Type));
+                        VB := Emit_Expr (Ctx, M2, Real_Op_Target_Type (Ctx, M2, Res_Type));
+                     end if;
+                     AR := To_Unbounded_String (Emit_Scalar_Coerce (Ctx, To_String (VA.Reg), To_String (VA.Pir_Type), F_PT));
+                     BR := To_Unbounded_String (Emit_Scalar_Coerce (Ctx, To_String (VB.Reg), To_String (VB.Pir_Type), F_PT));
+                     CR := To_Unbounded_String (Emit_Scalar_Coerce (Ctx, To_String (VC.Reg), To_String (VC.Pir_Type), F_PT));
+                     if Op_Pos = 14 then
+                        declare
+                           Neg_R : constant String := Next_Reg (Ctx.E, "fmn");
+                        begin
+                           if LHS_Mul then
+                              Emit_Inst (Ctx.E, Neg_R & " = fneg." & F_PT & " " & To_String (CR));
+                              CR := To_Unbounded_String (Neg_R);
+                           else
+                              Emit_Inst (Ctx.E, Neg_R & " = fneg." & F_PT & " " & To_String (AR));
+                              AR := To_Unbounded_String (Neg_R);
+                           end if;
+                        end;
+                     end if;
+                     Emit_Inst (Ctx.E, Out_R & " = fma." & F_PT & " " & To_String (AR) & ", " & To_String (BR) & ", " & To_String (CR));
+                     Res.Kind     := EK_Scalar;
+                     Res.Reg      := To_Unbounded_String (Out_R);
+                     Res.Pir_Type := RTI.Pir_Type;
+                     Res.Ada_Type := Res_Type;
+                     Res.Align    := RTI.Align;
+                     return Res;
+                  end;
+               end if;
+            end if;
+         end;
+      end if;
+
       Resolve_Binary_Operand_Targets (Ctx, Op_Pos, A1_N, A2_N, Res_Type, T_A1, T_A2);
       declare
          L   : constant Expr_Val := Emit_Expr (Ctx, A1_N, T_A1);
@@ -1650,7 +1929,7 @@ package body Cg_Expr_Ops is
          elsif Op_Pos in 9 .. 12 and then Is_Array_Type (LT) then
             return Emit_Array_Rel_Op (Ctx, Op_Pos, L, R_V, LT, Res_Type);
          else
-            return Emit_Scalar_Binary_Op (Ctx, Op_Pos, A2_N, L, R_V, LT, Res_Type);
+            return Emit_Scalar_Binary_Op (Ctx, Op_Pos, A1_N, A2_N, L, R_V, LT, Res_Type);
          end if;
       end;
    end Emit_Builtin_Op;

@@ -2149,7 +2149,7 @@ package body Cg_Stmt is
                            if not Is_Void_Tree (RTS) then
                               Try_Lookup_Saved_Range (Ctx, RTS, SR_Inf, SR_Fnd);
                               if not SR_Fnd then
-                                 Get_Discrete_Bounds (TS, St, Lo, Hi);
+                                 Get_Discrete_Bounds_Ctx (Ctx, TS, St, Lo, Hi);
                                  if St then
                                     VInfo.Has_Static_Rng := True;
                                     VInfo.Rng_Lo := Lo;
@@ -2180,6 +2180,7 @@ package body Cg_Stmt is
             -- Check if upper/lower bound is statically safe from wrap (enables canonical 2-block loop for loop_vec/rotate!)
             declare
                Can_Fast  : Boolean := False;
+               Widen_I64 : Boolean := False;
                Has_Lim   : Boolean := False;
                Limit_V   : Integer_64 := 0;
                Is_Uns    : constant Boolean := Is_Unsigned_Scalar (Ada_T, To_String (PT));
@@ -2196,18 +2197,21 @@ package body Cg_Stmt is
                   end if;
                elsif KIND (Rng_Node) = DN_RANGE then
                   declare
-                     Bound_N : TREE;
-                     BV      : TREE;
+                     Bound_N  : TREE;
+                     RLo, RHi : Integer_64 := 0;
                   begin
                      if Is_Rev then
                         Bound_N := D (AS_EXP1, Rng_Node);
                      else
                         Bound_N := D (AS_EXP2, Rng_Node);
                      end if;
-                     BV := Safe_SM_Value (Bound_N);
-                     if Has_Static_Val (BV) then
-                        Has_Lim := True;
-                        Limit_V := Eval_Int64 (BV);
+                     Infer_Static_Int_Range (Ctx, Bound_N, Has_Lim, RLo, RHi);
+                     if Has_Lim then
+                        if Is_Rev then
+                           Limit_V := RLo;
+                        else
+                           Limit_V := RHi;
+                        end if;
                      end if;
                   end;
                end if;
@@ -2244,32 +2248,69 @@ package body Cg_Stmt is
                   end if;
                end if;
 
+               -- On 64-bit targets, widen <64-bit loop IVs to i64 so dynamic bounds cannot wrap
+               -- and array indices A(I) avoid per-iteration trunc+sxtw; keep native width on <=32-bit targets!
+               if Target_Ptr_Bytes (Ctx) = 8 and then Bits > 0 and then Bits < 64 then
+                  Widen_I64 := True;
+                  Can_Fast  := True;
+               elsif not Can_Fast then
+                  if Bits = 64 and then not Is_Uns
+                    and then not Is_Void_Tree (Ada_T) and then Is_Discrete_Type (Ada_T)
+                    and then Scalar_Bits (Subst_Base_Type (Ctx, Ada_T)) <= 32
+                  then
+                     Can_Fast := True;
+                  end if;
+               end if;
+
                if Can_Fast then
                   declare
-                     L_Hdr  : constant String := Next_Label (Ctx.E, "for_h");
-                     Cmp_C  : constant String := Next_Reg (Ctx.E, "fcmp");
-                     Cmp_Op : constant String :=
+                     L_Hdr     : constant String := Next_Label (Ctx.E, "for_h");
+                     Cmp_C     : constant String := Next_Reg (Ctx.E, "fcmp");
+                     IV_PT     : constant String := A83_Strings.Sel_Str (Widen_I64, "i64", To_String (PT));
+                     IV_Uns    : constant Boolean := (not Widen_I64) and then Is_Uns;
+                     IV_Step_F : constant String := A83_Strings.Sel_Str (IV_Uns, "", " [unsafe_s]");
+                     Cmp_Op    : constant String :=
                        A83_Strings.Sel_Str
-                         (Is_Uns,
+                         (IV_Uns,
                           A83_Strings.Sel_Str (Is_Rev, "cmp_ge_u.", "cmp_le_u."),
                           A83_Strings.Sel_Str (Is_Rev, "cmp_ge_s.", "cmp_le_s."));
+                     IV_Start  : Unbounded_String;
+                     IV_Stop   : Unbounded_String;
                   begin
-                     Emit_Term (Ctx.E, "jmp " & L_Hdr & "(" & To_String (Start_R) & ")");
-                     Emit_Label (Ctx.E, L_Hdr, Cur_V & ": " & To_String (PT));
-                     Emit_Inst (Ctx.E, Cmp_C & " = " & Cmp_Op & To_String (PT) & " " & Cur_V & ", " & To_String (Stop_R));
+                     if Widen_I64 then
+                        IV_Start := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (Start_R), To_String (PT), "i64", Is_Unsigned => Is_Uns));
+                        IV_Stop  := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (Stop_R), To_String (PT), "i64", Is_Unsigned => Is_Uns));
+                        VInfo.Loop_I64_Reg := To_Unbounded_String (Cur_V);
+                        Var_Maps.Include (Ctx.Vars, Tree_Key (Iter_Id), VInfo);
+                     else
+                        IV_Start := Start_R;
+                        IV_Stop  := Stop_R;
+                     end if;
+                     Emit_Term (Ctx.E, "jmp " & L_Hdr & "(" & To_String (IV_Start) & ")");
+                     Emit_Label (Ctx.E, L_Hdr, Cur_V & ": " & IV_PT);
+                     Emit_Inst (Ctx.E, Cmp_C & " = " & Cmp_Op & IV_PT & " " & Cur_V & ", " & To_String (IV_Stop));
                      Emit_Term (Ctx.E, "br " & Cmp_C & ", " & L_Body & ", " & L_End);
                      Emit_Label (Ctx.E, L_Body);
                      declare
-                        Enc_I : constant String := Emit_Mem_Encode_Scalar (Ctx, Cur_V, To_String (PT), Ada_T);
+                        Store_V : Unbounded_String;
                      begin
-                        Emit_Inst (Ctx.E, "store." & To_String (PT) & " " & Enc_I & ", " & Var_Reg & ", align " & Img (Iter_Al));
+                        if Widen_I64 then
+                           Store_V := To_Unbounded_String (Emit_Int_Convert (Ctx, Cur_V, "i64", To_String (PT)));
+                        else
+                           Store_V := To_Unbounded_String (Cur_V);
+                        end if;
+                        declare
+                           Enc_I : constant String := Emit_Mem_Encode_Scalar (Ctx, To_String (Store_V), To_String (PT), Ada_T);
+                        begin
+                           Emit_Inst (Ctx.E, "store." & To_String (PT) & " " & Enc_I & ", " & Var_Reg & ", align " & Img (Iter_Al));
+                        end;
                      end;
                      Emit_Body_With_SS;
                      if not Is_Terminated (Ctx.E) then
                         if Is_Rev then
-                           Emit_Inst (Ctx.E, Next_V & " = sub." & To_String (PT) & " " & Cur_V & ", 1" & Step_Fl);
+                           Emit_Inst (Ctx.E, Next_V & " = sub." & IV_PT & " " & Cur_V & ", 1" & IV_Step_F);
                         else
-                           Emit_Inst (Ctx.E, Next_V & " = add." & To_String (PT) & " " & Cur_V & ", 1" & Step_Fl);
+                           Emit_Inst (Ctx.E, Next_V & " = add." & IV_PT & " " & Cur_V & ", 1" & IV_Step_F);
                         end if;
                         Emit_Term (Ctx.E, "jmp " & L_Hdr & "(" & Next_V & ")");
                      end if;

@@ -51,6 +51,7 @@ extern char *dcm_fmt_string;
 char *pir_target_triple = NULL;
 char *pir_output_path = NULL;
 int pir_use_noalias = 1;
+int pir_fast_fp = 1;
 const char *pir_argv0 = NULL;
 
 static PirCommonTargetInfo pir_tinfo;
@@ -1683,17 +1684,88 @@ static PirVal emit_iptr_expr(expptr e) {
     return emit_cast(emit_rvalue(e), "iptr");
 }
 
-static PirVal emit_ptr_offset_expr(PirVal base, expptr off_expr) {
-    PirVal offv, r;
-    if (!off_expr) return base;
-    if (ISICON(off_expr)) {
-        return emit_ptr_offset_const(base, (long)const_int_val(&off_expr->constblock));
+static int ptr_term_rank(expptr e) {
+    if (!e) return 2;
+    if (ISICON(e)) return 2;
+    if (e->tag == TEXPR) {
+        unsigned int op = e->exprblock.opcode;
+        if (op == OPSTAR || op == OPLSHIFT) return 0;
     }
-    offv = emit_iptr_expr(off_expr);
+    return 1;
+}
+
+static PirVal emit_ptr_offset_scaled(PirVal base, expptr e, long scale) {
+    PirVal offv, r;
+    if (!e || scale == 0) return base;
+    if (ISICON(e)) {
+        long long c = const_int_val(&e->constblock);
+        if (c >= -1073741824LL && c <= 1073741824LL) {
+            return emit_ptr_offset_const(base, (long)c * scale);
+        }
+    }
+    if (e->tag == TEXPR) {
+        unsigned int op = e->exprblock.opcode;
+        expptr lp = e->exprblock.leftp;
+        expptr rp = e->exprblock.rightp;
+        if (op == OPLSHIFT && rp && ISICON(rp)) {
+            long long sh = const_int_val(&rp->constblock);
+            if (sh >= 0 && sh <= 6 && scale <= 65536L && scale >= -65536L) {
+                return emit_ptr_offset_scaled(base, lp, scale << (int)sh);
+            }
+        }
+        if (op == OPSTAR && lp && rp) {
+            if (ISICON(rp)) {
+                long long k = const_int_val(&rp->constblock);
+                if (k >= -4096LL && k <= 4096LL && scale <= 65536L && scale >= -65536L) {
+                    return emit_ptr_offset_scaled(base, lp, scale * (long)k);
+                }
+            } else if (ISICON(lp)) {
+                long long k = const_int_val(&lp->constblock);
+                if (k >= -4096LL && k <= 4096LL && scale <= 65536L && scale >= -65536L) {
+                    return emit_ptr_offset_scaled(base, rp, scale * (long)k);
+                }
+            }
+        }
+        if (op == OPPLUS && lp && rp) {
+            if (ptr_term_rank(rp) < ptr_term_rank(lp)) {
+                base = emit_ptr_offset_scaled(base, rp, scale);
+                return emit_ptr_offset_scaled(base, lp, scale);
+            } else {
+                base = emit_ptr_offset_scaled(base, lp, scale);
+                return emit_ptr_offset_scaled(base, rp, scale);
+            }
+        }
+        if (op == OPMINUS && lp && rp && ISICON(rp)) {
+            long long k = const_int_val(&rp->constblock);
+            if (k >= -1073741824LL && k <= 1073741824LL) {
+                base = emit_ptr_offset_scaled(base, lp, scale);
+                return emit_ptr_offset_const(base, -(long)k * scale);
+            }
+        }
+    }
+    offv = emit_iptr_expr(e);
+    if (scale != 1) {
+        PirVal scaled = new_tmp_val("iptr");
+        ensure_block_open();
+        if (scale > 0 && (scale & (scale - 1)) == 0) {
+            int sh = 0;
+            long tmp = scale;
+            while (tmp > 1) { tmp >>= 1; sh++; }
+            fprintf(P.out, "    %s = shl.iptr %s, %d\n", scaled.text, offv.text, sh);
+        } else {
+            fprintf(P.out, "    %s = mul.iptr %s, %ld\n", scaled.text, offv.text, scale);
+        }
+        offv = scaled;
+    }
     ensure_block_open();
     r = new_tmp_val("ptr");
     fprintf(P.out, "    %s = ptr_add.iptr %s, %s\n", r.text, base.text, offv.text);
     return r;
+}
+
+static PirVal emit_ptr_offset_expr(PirVal base, expptr off_expr) {
+    if (!off_expr) return base;
+    return emit_ptr_offset_scaled(base, off_expr, 1);
 }
 
 static PirVal emit_proc_sym_addr(const char *sym_name, int ftype) {
@@ -2520,35 +2592,38 @@ static PirVal emit_compound_assign(Exprp e) {
 
         res = new_tmp_val(lty);
         ensure_block_open();
-        switch (op) {
-            case OPPLUSEQ:
-            case OPPREINC:
-                fprintf(P.out, "    %s = %s.%s %s, %s\n", res.text, is_fp ? "fadd" : "add", lty, oldv.text, rv.text);
-                break;
-            case OPMINUSEQ:
-            case OPPREDEC:
-                fprintf(P.out, "    %s = %s.%s %s, %s\n", res.text, is_fp ? "fsub" : "sub", lty, oldv.text, rv.text);
-                break;
-            case OPSTAREQ:
-                fprintf(P.out, "    %s = %s.%s %s, %s\n", res.text, is_fp ? "fmul" : "mul", lty, oldv.text, rv.text);
-                break;
-            case OPSLASHEQ:
-                fprintf(P.out, "    %s = %s.%s %s, %s\n", res.text, is_fp ? "fdiv" : "div_s", lty, oldv.text, rv.text);
-                break;
-            case OPMODEQ:
-                fprintf(P.out, "    %s = rem_s.%s %s, %s\n", res.text, lty, oldv.text, rv.text);
-                break;
-            case OPBITANDEQ:
-                fprintf(P.out, "    %s = and.%s %s, %s\n", res.text, lty, oldv.text, rv.text);
-                break;
-            case OPBITXOREQ:
-                fprintf(P.out, "    %s = xor.%s %s, %s\n", res.text, lty, oldv.text, rv.text);
-                break;
-            case OPBITOREQ:
-                fprintf(P.out, "    %s = or.%s %s, %s\n", res.text, lty, oldv.text, rv.text);
-                break;
-            default:
-                return oldv;
+        {
+            const char *fp_flags = (is_fp && pir_fast_fp) ? " [fast]" : "";
+            switch (op) {
+                case OPPLUSEQ:
+                case OPPREINC:
+                    fprintf(P.out, "    %s = %s.%s %s, %s%s\n", res.text, is_fp ? "fadd" : "add", lty, oldv.text, rv.text, fp_flags);
+                    break;
+                case OPMINUSEQ:
+                case OPPREDEC:
+                    fprintf(P.out, "    %s = %s.%s %s, %s%s\n", res.text, is_fp ? "fsub" : "sub", lty, oldv.text, rv.text, fp_flags);
+                    break;
+                case OPSTAREQ:
+                    fprintf(P.out, "    %s = %s.%s %s, %s%s\n", res.text, is_fp ? "fmul" : "mul", lty, oldv.text, rv.text, fp_flags);
+                    break;
+                case OPSLASHEQ:
+                    fprintf(P.out, "    %s = %s.%s %s, %s%s\n", res.text, is_fp ? "fdiv" : "div_s", lty, oldv.text, rv.text, fp_flags);
+                    break;
+                case OPMODEQ:
+                    fprintf(P.out, "    %s = rem_s.%s %s, %s\n", res.text, lty, oldv.text, rv.text);
+                    break;
+                case OPBITANDEQ:
+                    fprintf(P.out, "    %s = and.%s %s, %s\n", res.text, lty, oldv.text, rv.text);
+                    break;
+                case OPBITXOREQ:
+                    fprintf(P.out, "    %s = xor.%s %s, %s\n", res.text, lty, oldv.text, rv.text);
+                    break;
+                case OPBITOREQ:
+                    fprintf(P.out, "    %s = or.%s %s, %s\n", res.text, lty, oldv.text, rv.text);
+                    break;
+                default:
+                    return oldv;
+            }
         }
         fprintf(P.out, "    store.%s %s, %s, align %d\n", lty, res.text, lptr.text, al);
         return res;
@@ -2861,7 +2936,8 @@ static PirVal emit_rvalue(expptr e) {
                     }
                     r = new_tmp_val(ty);
                     ensure_block_open();
-                    fprintf(P.out, "    %s = %s.%s %s, %s\n", r.text, mnem, ty, lv.text, rv.text);
+                    fprintf(P.out, "    %s = %s.%s %s, %s%s\n", r.text, mnem, ty, lv.text, rv.text,
+                            (is_fp && pir_fast_fp) ? " [fast]" : "");
                     return r;
                 }
 

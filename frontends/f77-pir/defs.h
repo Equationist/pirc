@@ -643,6 +643,7 @@ union Expression
 struct Dimblock
 	{
 	int ndim;
+	int all_lb_one;		/* 1 if every dimension has lower bound == 1 */
 	expptr nelt;		/* This is NULL if the array is unbounded */
 	expptr baseoffset;	/* a constant or local variable holding
 				   the offset in this procedure */

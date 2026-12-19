@@ -1,0 +1,97 @@
+{ Copyright (c) 2026 Ummon Karpe
+  SPDX-License-Identifier: MIT
+
+  Embedded Algol 68RS MCU Kernel:
+    Gate-Level Logic Netlist Simulator + Telemetry Frame Checksum
+    Exercises Algol 68 DECS modules, STRUCT/UNION modes, CASE conformity
+    clauses, VECTOR[] arrays, REF parameters, PROC calls, and runtime checks. }
+DECS emba68 CONTEXT VOID:
+
+  MODE GATEAND = STRUCT(INT a1, INT a2);
+  MODE GATEOR  = STRUCT(INT o1, INT o2);
+  MODE GATEXOR = STRUCT(INT x1, INT x2);
+  MODE GATENOT = STRUCT(INT n1, INT pad);
+  MODE GATEMUX = STRUCT(INT sel, INT in0, INT in1);
+  MODE GATE    = UNION(GATEAND, GATEOR, GATEXOR, GATENOT, GATEMUX);
+
+  INT ngates = 64;
+  INT nwires = 80;
+
+  PROC eval gate = (GATE g, REF VECTOR[]INT wires) INT:
+    CASE g IN
+      (GATEAND ga): IF wires[a1 OF ga] = 1 AND wires[a2 OF ga] = 1 THEN 1 ELSE 0 FI,
+      (GATEOR  go): IF wires[o1 OF go] = 1 OR  wires[o2 OF go] = 1 THEN 1 ELSE 0 FI,
+      (GATEXOR gx): IF wires[x1 OF gx] /= wires[x2 OF gx] THEN 1 ELSE 0 FI,
+      (GATENOT gn): 1 - wires[n1 OF gn],
+      (GATEMUX gm): IF wires[sel OF gm] = 1 THEN wires[in1 OF gm] ELSE wires[in0 OF gm] FI
+    ESAC;
+
+  PROC emb run = INT:
+  BEGIN
+    VECTOR[ngates]GATE net;
+    VECTOR[ngates]INT  out wire;
+    VECTOR[nwires]INT  wires;
+    VECTOR[16]INT      pow2;
+
+    INT pval := 1;
+    FOR p TO 16 DO
+      pow2[p] := pval;
+      pval PLUSAB pval
+    OD;
+
+    FOR w TO nwires DO wires[w] := 0 OD;
+
+    { Build deterministic combinational netlist }
+    FOR g TO ngates DO
+      INT a = ((g * 7 + 3) MOD (g + 15)) + 1;
+      INT b = ((g * 13 + 5) MOD (g + 15)) + 1;
+      INT s = ((g * 3 + 1) MOD 16) + 1;
+      INT kind = g MOD 5;
+      IF kind = 0 THEN
+        net[g] := GATEAND(a, b)
+      ELIF kind = 1 THEN
+        net[g] := GATEOR(a, b)
+      ELIF kind = 2 THEN
+        net[g] := GATEXOR(a, b)
+      ELIF kind = 3 THEN
+        net[g] := GATENOT(a, 0)
+      ELSE
+        net[g] := GATEMUX(s, a, b)
+      FI;
+      out wire[g] := g + 16
+    OD;
+
+    INT s1 := 1;
+    INT s2 := 0;
+
+    FOR cyc TO 40 DO
+      INT pat := (cyc * 1103515245 + 12345) MOD 65536;
+      FOR p FROM 16 BY -1 TO 1 DO
+        IF pat >= pow2[p] THEN
+          wires[p] := 1;
+          pat MINUSAB pow2[p]
+        ELSE
+          wires[p] := 0
+        FI
+      OD;
+
+      FOR g TO ngates DO
+        wires[out wire[g]] := eval gate(net[g], wires)
+      OD;
+
+      INT obs := 0;
+      FOR k FROM nwires - 15 TO nwires DO
+        obs := obs * 2 + wires[k]
+      OD;
+
+      { Mix bus sample + internal probe taps into Adler-style 31-bit checksum }
+      INT tap := wires[24] * 17 + wires[40] * 31 + wires[56] * 53 + obs;
+      s1 := (s1 + (tap MOD 65521)) MOD 65521;
+      s2 := (s2 + s1) MOD 32749
+    OD;
+
+    s2 * 65536 + s1
+  END
+
+KEEP emb run
+FINISH

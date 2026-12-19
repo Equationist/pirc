@@ -584,9 +584,11 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_A64_SMULL: case MI_A64_UMULL: {
-            uint32_t u = (ins->op == MI_A64_UMULL) ? 1u : 0u;
-            emit32(ctx, 0x9B207C00u | (u << 23u) | (gp_num(ins->ops[2].u.preg) << 16u)
-                      | (gp_num(ins->ops[1].u.preg) << 5u) | gp_num(ins->ops[0].u.preg));
+            uint32_t u  = (ins->op == MI_A64_UMULL) ? 1u : 0u;
+            uint32_t ra = (ins->op_count == 4u) ? gp_num(ins->ops[3].u.preg) : 31u;
+            emit32(ctx, 0x9B200000u | (u << 23u) | (gp_num(ins->ops[2].u.preg) << 16u)
+                      | (ra << 10u) | (gp_num(ins->ops[1].u.preg) << 5u)
+                      | gp_num(ins->ops[0].u.preg));
             return true;
         }
 
@@ -1253,6 +1255,7 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
 
         case MI_A64_SWITCH_TBL: {
+            uint32_t sw_sf = (ins->width == 4u) ? 0u : 1u;
             uint32_t r0   = gp_num(ins->ops[0].u.preg);
             uint32_t jtid = ins->ops[1].u.jtable_id;
             const MJTable *jt = &mf->jtables.data[jtid];
@@ -1260,24 +1263,24 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             if (jt->min_val == 0) {
                 idx_reg = r0;
             } else if (jt->min_val > 0 && jt->min_val <= 4095) {
-                enc_addsub_imm(ctx, 1u, true, false, 16u, r0, jt->min_val);
-            } else if (jt->min_val < 0 && jt->min_val >= -4095) {
+                enc_addsub_imm(ctx, sw_sf, true, false, 16u, r0, jt->min_val);
+            } else if (sw_sf != 0u && jt->min_val < 0 && jt->min_val >= -4095) {
                 enc_addsub_imm(ctx, 1u, false, false, 16u, r0, -jt->min_val);
             } else {
                 uint64_t mv = (uint64_t)jt->min_val;
-                enc_movz(ctx, 1u, 17u, (uint16_t)(mv & 0xFFFFu), 0u);
-                if ((mv >> 16u) & 0xFFFFu) enc_movk(ctx, 1u, 17u, (uint16_t)((mv >> 16u) & 0xFFFFu), 16u);
-                if ((mv >> 32u) & 0xFFFFu) enc_movk(ctx, 1u, 17u, (uint16_t)((mv >> 32u) & 0xFFFFu), 32u);
-                if ((mv >> 48u) & 0xFFFFu) enc_movk(ctx, 1u, 17u, (uint16_t)((mv >> 48u) & 0xFFFFu), 48u);
-                enc_addsub_reg(ctx, 1u, true, false, 16u, r0, 17u, 0u, 0u);
+                enc_movz(ctx, sw_sf, 17u, (uint16_t)(mv & 0xFFFFu), 0u);
+                if ((mv >> 16u) & 0xFFFFu) enc_movk(ctx, sw_sf, 17u, (uint16_t)((mv >> 16u) & 0xFFFFu), 16u);
+                if (sw_sf != 0u && ((mv >> 32u) & 0xFFFFu)) enc_movk(ctx, 1u, 17u, (uint16_t)((mv >> 32u) & 0xFFFFu), 32u);
+                if (sw_sf != 0u && ((mv >> 48u) & 0xFFFFu)) enc_movk(ctx, 1u, 17u, (uint16_t)((mv >> 48u) & 0xFFFFu), 48u);
+                enc_addsub_reg(ctx, sw_sf, true, false, 16u, r0, 17u, 0u, 0u);
             }
             uint32_t max_idx = jt->num_entries - 1u;
             if (max_idx <= 4095u) {
-                enc_addsub_imm(ctx, 1u, true, true, 31u, idx_reg, (int64_t)max_idx);
+                enc_addsub_imm(ctx, sw_sf, true, true, 31u, idx_reg, (int64_t)max_idx);
             } else {
-                enc_movz(ctx, 1u, 17u, (uint16_t)(max_idx & 0xFFFFu), 0u);
-                if (max_idx >> 16u) enc_movk(ctx, 1u, 17u, (uint16_t)(max_idx >> 16u), 16u);
-                enc_addsub_reg(ctx, 1u, true, true, 31u, idx_reg, 17u, 0u, 0u);
+                enc_movz(ctx, sw_sf, 17u, (uint16_t)(max_idx & 0xFFFFu), 0u);
+                if (max_idx >> 16u) enc_movk(ctx, sw_sf, 17u, (uint16_t)(max_idx >> 16u), 16u);
+                enc_addsub_reg(ctx, sw_sf, true, true, 31u, idx_reg, 17u, 0u, 0u);
             }
             enc_bcond_block(ctx, MCOND_HI, a64_redir(ctx, jt->default_blk));
 
@@ -1297,8 +1300,9 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 pir_obj_add_reloc(ctx->obj, ctx->cur_sec, p1, jt_sym, PIR_REL_A64_ADD_LO12, 0);
             }
 
-            /* ldrsw x16, [x17, idx_reg, lsl #2]: size=2, opc=2, option=3 (LSL), S=1 */
-            emit32(ctx, 0xB8A07800u | (idx_reg << 16u) | (17u << 5u) | 16u);
+            /* ldrsw x16, [x17, idx_reg, {uxtw|lsl} #2]: option=2(UXTW)/3(LSL), S=1 */
+            emit32(ctx, (sw_sf ? 0xB8A07800u : 0xB8A05800u)
+                      | (idx_reg << 16u) | (17u << 5u) | 16u);
             enc_addsub_reg(ctx, 1u, false, false, 16u, 17u, 16u, 0u, 0u); /* add x16, x17, x16 */
             emit32(ctx, 0xD61F0200u); /* br x16 */
             return true;

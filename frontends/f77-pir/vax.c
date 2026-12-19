@@ -513,7 +513,7 @@ prolog(FILE *outfile, register chainp p)
 		/* Fudge the argument pointers for arrays so subscripts
 		 * are 0-based. Not done if array bounds are being checked.
 		 */
-		if(dp->basexpr) {
+		if(dp->basexpr && (checksubs || !dp->all_lb_one)) {
 
 /* Compute the base offset for this procedure */
 
@@ -523,7 +523,7 @@ prolog(FILE *outfile, register chainp p)
 			    cpexpr(fixtype(dp->basexpr))));
 		} /* if dp -> basexpr */
 
-		if(! checksubs) {
+		if(! checksubs && !dp->all_lb_one) {
 		    if(dp->basexpr) {
 			expptr tp;
 

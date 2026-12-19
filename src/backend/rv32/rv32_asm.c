@@ -403,6 +403,15 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_RV32_FADD: case MI_RV32_FSUB: case MI_RV32_FMUL: case MI_RV32_FDIV: {
+            if (ins->op == MI_RV32_FADD && ins->op_count == 4u) {
+                const char *fmn = (ins->aux_id == 2u) ? "fmsub"
+                                : (ins->aux_id == 3u) ? "fnmsub"
+                                : (ins->aux_id == 4u) ? "fnmadd" : "fmadd";
+                fprintf(out, "\t%s.%c %s, %s, %s, %s\n", fmn, ins->width == 4u ? 's' : 'd',
+                        fp_name(ins->ops[0].u.preg), fp_name(ins->ops[1].u.preg),
+                        fp_name(ins->ops[2].u.preg), fp_name(ins->ops[3].u.preg));
+                return;
+            }
             const char *mn = (ins->op == MI_RV32_FADD) ? "fadd"
                            : (ins->op == MI_RV32_FSUB) ? "fsub"
                            : (ins->op == MI_RV32_FMUL) ? "fmul" : "fdiv";
