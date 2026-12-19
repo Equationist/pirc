@@ -23,7 +23,7 @@ Crucially, because PIR has a small, well-defined specification ([`docs/PIR.md`](
 - **Progressive Target Lowering:** Lowers structured exceptions (shadow-stack TLS unwind or PC-range unwind tables), `va_list`/varargs, platform C ABIs, aggregates, `i128`, `f16`/soft-float, and fixed-width SIMD.
 - **SSA Optimizer (`-O0` / `-O1` / `-O2` / `-O3`):** CFG simplification, `mem2reg`, dominator-scoped GVN + constant folding, LICM, DSE, DCE, inlining, loop rotation, full and partial (`-O3`) loop unrolling, `[fast]` FMA contraction, SLP vectorization, and 128/256/512-bit SIMD loop + reduction auto-vectorization.
 - **Reference LIR Interpreter (`--interp`):** Provenance- and alignment-checking interpreter used as a differential oracle against `-O2`/`-O3` and native codegen.
-- **Direct Codegen & Universal Linker (`pirld` / `pirc link`):** Assembly/WAT emission (`-S`) and direct in-process object/Wasm emission (`-c`), paired with a built-in zero-dependency linker for ELF32/ELF64, Mach-O 64-bit, and PE32+ / COFF 64-bit.
+- **Direct Codegen & Universal Linker (`pirld` / `pirc link`):** Assembly emission (`-S`) and direct in-process object emission (`-c`), paired with a built-in zero-dependency linker for ELF32/ELF64, Mach-O 64-bit, and PE32+ / COFF 64-bit.
 
 ## Frontends
 
@@ -58,7 +58,7 @@ Each bridge links directly against unmodified upstream compiler sources (zero up
 
 ## Supported Targets
 
-PIRC supports 31 target architectures (119 canonical target triples) across bare-metal (`elf`/`none`/`eabi`/`eabihf`), Linux (`gnu`/`musl`), macOS (`darwin`), Windows (`msvc`/`gnu`), UEFI (`uefi`), FreeBSD, OpenBSD, NetBSD, DragonFly BSD, and WASI (`wasi`):
+PIRC supports 29 target architectures (115 canonical target triples) across bare-metal (`elf`/`none`/`eabi`/`eabihf`), Linux (`gnu`/`musl`), macOS (`darwin`), Windows (`msvc`/`gnu`), UEFI (`uefi`), FreeBSD, OpenBSD, NetBSD, and DragonFly BSD:
 
 ### 64-bit
 
@@ -106,13 +106,6 @@ PIRC supports 31 target architectures (119 canonical target triples) across bare
 | `mos65c02` | 16-bit | LE | WDC 65C02 (`elf`) |
 | `mos65816` | 16-bit | LE | WDC 65816 (`elf`) |
 
-### WebAssembly
-
-| Architecture | Pointer Width | Endianness | Supported Environments |
-|---|---|---|---|
-| `wasm32` | 32-bit | LE | Freestanding (`unknown-unknown`), WASI (`unknown-wasi`) |
-| `wasm64` | 64-bit | LE | Freestanding (`unknown-unknown`), WASI (`unknown-wasi`) (Memory64) |
-
 Optional SIMD and ISA extensions can be selected via `--caps=<profile>` (comma-separated: `default`, `scalar`, `avx2`, `avx512`, `fma`, `bmi2`, `x86-64-v3`, `x86-64-v4`, `rvv`, `rvv256`, `rvv512`, `msa`, `vsx`, `vx`, `lsx`, `notraparith`, `minimal`).
 
 Run `./build/pirc --list-targets` for the full list of canonical target triples, and `--target=<triple> --print-target-info` for target ABI metadata.
@@ -141,11 +134,10 @@ These were benchmarked on an independent (i.e. not specifically optimized for by
 # Build pirc and pirld (build/pirc, build/pirld)
 make
 
-# Run release tests, sanitizer tests, linker tests, and wasm32 tests
+# Run release tests, sanitizer tests, and linker tests
 make test
 make test-san
 make test-ld
-make test-wasm32
 
 # Build the entire compiler suite (only Make, a C compiler, linker/ar, and POSIX sh needed)
 make suite

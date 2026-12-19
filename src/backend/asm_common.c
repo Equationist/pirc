@@ -2279,9 +2279,6 @@ static bool pir_backend_lower_function(const PirBackendDesc *bd, const PirModule
 
 bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,
                           FILE *out, PirDiag *diag) {
-    if (pir_arch_is_wasm(target->arch)) {
-        return pir_wasm_emit_wat(mod, target, out, diag);
-    }
     const PirBackendDesc *bd = find_backend_desc(target->arch);
     if (!bd) {
         pir_diag_error(diag, 0u, 0u,
@@ -2358,14 +2355,6 @@ bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,
 
 bool pir_backend_can_emit_obj_direct(const PirModule *mod, const PirTargetSpec *target) {
     if (!mod || !target) return false;
-    if (pir_arch_is_wasm(target->arch)) {
-        if (mod->module_asms.len > 0u) return false;
-        for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
-            const PirFunction *fn = &mod->funcs.data[fi];
-            if (fn->is_defined && fn->naked_asm != NULL) return false;
-        }
-        return true;
-    }
     const PirBackendDesc *bd = find_backend_desc(target->arch);
     if (!bd || !bd->obj_emitter_init) return false;
     if (mod->module_asms.len > 0u) return false;
@@ -2380,9 +2369,6 @@ bool pir_backend_can_emit_obj_direct(const PirModule *mod, const PirTargetSpec *
 
 bool pir_backend_emit_obj(const PirModule *mod, const PirTargetSpec *target,
                           const char *output_path, PirDiag *diag) {
-    if (pir_arch_is_wasm(target->arch)) {
-        return pir_wasm_emit_wasm(mod, target, output_path, diag);
-    }
     const PirBackendDesc *bd = find_backend_desc(target->arch);
     if (!bd || !bd->obj_emitter_init) {
         pir_diag_error(diag, 0u, 0u,

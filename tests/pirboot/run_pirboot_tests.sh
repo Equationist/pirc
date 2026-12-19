@@ -581,29 +581,29 @@ EOF
 check_pir_and_run "audit_float_eq_assign" "$TMP_DIR/audit_float_eq_assign.pml" \
     "$TMP_DIR/audit_float_eq_assign.src" "$TMP_DIR/audit_float_eq_assign.expected" 0 1
 
-#    H3: pirboot --target=wasm32-unknown-unknown must evaluate sizeof(ptr) == 4
-cat > "$TMP_DIR/audit_wasm_ptr.src" << 'EOF'
+#    H3: pirboot --target=i386-unknown-linux-gnu must evaluate sizeof(ptr) == 4
+cat > "$TMP_DIR/audit_ptr32.src" << 'EOF'
 fn main() -> i32 {
     let p: *i32 = null;
     return sizeof(p) as i32;
 }
 EOF
-"$PIRBOOT" "$ROOT/tests/pirboot/pml_power.pml" "$TMP_DIR/audit_wasm_ptr.src" \
-    --target=wasm32-unknown-unknown -o "$TMP_DIR/audit_wasm_ptr.pir"
-if "$PIRC" --verify-hir "$TMP_DIR/audit_wasm_ptr.pir" && \
-   "$PIRC" --interp --target=wasm32-unknown-unknown "$TMP_DIR/audit_wasm_ptr.pir"; then
-    echo "  FAIL [audit_wasm_ptr_size]: expected exit 4, got 0"
+"$PIRBOOT" "$ROOT/tests/pirboot/pml_power.pml" "$TMP_DIR/audit_ptr32.src" \
+    --target=i386-unknown-linux-gnu -o "$TMP_DIR/audit_ptr32.pir"
+if "$PIRC" --verify-hir "$TMP_DIR/audit_ptr32.pir" && \
+   "$PIRC" --interp --target=i386-unknown-linux-gnu "$TMP_DIR/audit_ptr32.pir"; then
+    echo "  FAIL [audit_ptr32_size]: expected exit 4, got 0"
     FAIL=$((FAIL + 1))
 else
     set +e
-    "$PIRC" --interp --target=wasm32-unknown-unknown "$TMP_DIR/audit_wasm_ptr.pir"
+    "$PIRC" --interp --target=i386-unknown-linux-gnu "$TMP_DIR/audit_ptr32.pir"
     wrc=$?
     set -e
     if [ "$wrc" -eq 4 ]; then
-        echo "  PASS [audit_wasm_ptr_size]"
+        echo "  PASS [audit_ptr32_size]"
         PASS=$((PASS + 1))
     else
-        echo "  FAIL [audit_wasm_ptr_size]: expected sizeof(ptr)==4, got $wrc"
+        echo "  FAIL [audit_ptr32_size]: expected sizeof(ptr)==4, got $wrc"
         FAIL=$((FAIL + 1))
     fi
 fi
@@ -612,7 +612,7 @@ fi
 
 # I1. Failed .pml open must not read uninitialized PmlSpec on cleanup
 set +e
-"$PIRBOOT" "$TMP_DIR/nonexistent_spec_999.pml" "$TMP_DIR/audit_wasm_ptr.src" \
+"$PIRBOOT" "$TMP_DIR/nonexistent_spec_999.pml" "$TMP_DIR/audit_ptr32.src" \
     -o "$TMP_DIR/nonexistent.pir" 2>"$TMP_DIR/reg_open.err"
 rc_open=$?
 set -e
@@ -2626,7 +2626,7 @@ fn main() {
 }
 EOF
 if "$PIRBOOT" "$TMP_DIR/audit_l4_enum_abi.pml" "$TMP_DIR/audit_l4_abi32.src" \
-     --target=wasm32-unknown-unknown -o "$TMP_DIR/audit_l4_abi32.pir" 2>"$TMP_DIR/audit_l4_abi32.err" && \
+     --target=i386-unknown-linux-gnu -o "$TMP_DIR/audit_l4_abi32.pir" 2>"$TMP_DIR/audit_l4_abi32.err" && \
    "$PIRC" --verify-hir "$TMP_DIR/audit_l4_abi32.pir" && \
    grep -q '@malloc (%n: iptr)' "$TMP_DIR/audit_l4_abi32.pir" && \
    grep -q '@realloc (%p: ptr, %n: iptr)' "$TMP_DIR/audit_l4_abi32.pir" && \

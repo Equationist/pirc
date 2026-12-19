@@ -22,7 +22,6 @@
 #define OS_OBSD   OS_BIT(PIR_OS_OPENBSD)
 #define OS_NBSD   OS_BIT(PIR_OS_NETBSD)
 #define OS_DFLY   OS_BIT(PIR_OS_DRAGONFLY)
-#define OS_WASI   OS_BIT(PIR_OS_WASI)
 #define OS_BSDS   (OS_FBSD | OS_OBSD | OS_NBSD)
 
 typedef struct {
@@ -143,16 +142,6 @@ static const PirArchDesc ARCH_TABLE[] = {
     { PIR_ARCH_MOS65816, OS_BARE,
       2u, 2u, 2u, 0u, 16u, 11u, 0u, false, true, false, false, false, false, true, false, false,
       "mos65816", "runtime/pir_rt_mos65.pir" },
-
-    /* WebAssembly 32-bit (wasm32-unknown-unknown, wasm32-unknown-wasi) */
-    { PIR_ARCH_WASM32, OS_BARE | OS_WASI,
-      4u, 4u, 4u, 0u, 64u, 32u, 32u, false, true, false, false, false, true, true, true, true,
-      "wasm32", "" },
-
-    /* WebAssembly 64-bit / Memory64 (wasm64-unknown-unknown, wasm64-unknown-wasi) */
-    { PIR_ARCH_WASM64, OS_BARE | OS_WASI,
-      8u, 8u, 8u, 0u, 64u, 32u, 32u, false, true, false, false, false, true, true, true, true,
-      "wasm64", "" },
 };
 
 static const PirArchDesc *find_arch_desc(PirArch arch) {
@@ -278,8 +267,6 @@ static bool match_arch_token(const char *tok, PirArch *arch_out, PirArmIsa *arm_
         strcmp(tok, "w65816") == 0 || strcmp(tok, "65c816") == 0) {
         *arch_out = PIR_ARCH_MOS65816; return true;
     }
-    if (strcmp(tok, "wasm32") == 0) { *arch_out = PIR_ARCH_WASM32; return true; }
-    if (strcmp(tok, "wasm64") == 0) { *arch_out = PIR_ARCH_WASM64; return true; }
     return false;
 }
 
@@ -296,8 +283,6 @@ static bool match_hosted_os_token(const char *tok, PirOs *os_out) {
     if (has_versioned_prefix(tok, "openbsd"))     { *os_out = PIR_OS_OPENBSD; return true; }
     if (has_versioned_prefix(tok, "netbsd"))      { *os_out = PIR_OS_NETBSD; return true; }
     if (has_versioned_prefix(tok, "dragonfly"))   { *os_out = PIR_OS_DRAGONFLY; return true; }
-    if (strcmp(tok, "wasi") == 0 ||
-        strcmp(tok, "wasip1") == 0)               { *os_out = PIR_OS_WASI; return true; }
     return false;
 }
 
@@ -348,8 +333,7 @@ static void populate_target_abi_flags(PirTargetSpec *out) {
     } else {
         out->caps.max_ret_regs = 1u;
     }
-    out->caps.has_trap_if       = (out->arch == PIR_ARCH_ARM64 || out->arch == PIR_ARCH_X86_64 ||
-                                   pir_arch_is_wasm(out->arch));
+    out->caps.has_trap_if       = (out->arch == PIR_ARCH_ARM64 || out->arch == PIR_ARCH_X86_64);
     out->caps.has_trap_arith    = true;
     out->caps.has_tailcall      = (out->arch == PIR_ARCH_ARM64 || out->arch == PIR_ARCH_X86_64);
     out->caps.has_hw_fabs_fsqrt = out->caps.has_hw_fp &&
@@ -360,8 +344,7 @@ static void populate_target_abi_flags(PirTargetSpec *out) {
                                    out->arch == PIR_ARCH_MIPS64 || out->arch == PIR_ARCH_MIPS32 ||
                                    out->arch == PIR_ARCH_S390X || out->arch == PIR_ARCH_SPARC64 ||
                                    out->arch == PIR_ARCH_M68K  ||
-                                   out->arch == PIR_ARCH_THUMB2 || out->arch == PIR_ARCH_ARM32 ||
-                                   pir_arch_is_wasm(out->arch));
+                                   out->arch == PIR_ARCH_THUMB2 || out->arch == PIR_ARCH_ARM32);
     out->caps.has_hw_fma        = (out->arch == PIR_ARCH_ARM64 || out->arch == PIR_ARCH_RV64);
     out->caps.has_hw_vec_fma    = (out->arch == PIR_ARCH_ARM64 && out->caps.max_simd_bits > 0u);
     out->caps.has_hw_round_fp   = (out->arch == PIR_ARCH_ARM64);
@@ -369,8 +352,7 @@ static void populate_target_abi_flags(PirTargetSpec *out) {
     out->caps.has_hw_rot        = (out->arch == PIR_ARCH_ARM64 || out->arch == PIR_ARCH_X86_64 ||
                                    out->arch == PIR_ARCH_LOONGARCH64 || out->arch == PIR_ARCH_S390X ||
                                    out->arch == PIR_ARCH_I386  || out->arch == PIR_ARCH_ARM32  ||
-                                   out->arch == PIR_ARCH_THUMB2 || out->arch == PIR_ARCH_THUMB1 ||
-                                   pir_arch_is_wasm(out->arch));
+                                   out->arch == PIR_ARCH_THUMB2 || out->arch == PIR_ARCH_THUMB1);
     out->caps.has_hw_bitrev     = (out->arch == PIR_ARCH_ARM64);
     out->abi_supports_byval_size =
         (out->arch == PIR_ARCH_I386 || pir_arch_is_mcu16(out->arch) ||
@@ -418,8 +400,6 @@ static void populate_target_abi_flags(PirTargetSpec *out) {
             out->abi_max_multi_ret_regs = 2u;
             break;
         case PIR_ARCH_S390X:
-        case PIR_ARCH_WASM32:
-        case PIR_ARCH_WASM64:
         case PIR_ARCH_UNKNOWN:
             out->abi_max_multi_ret_regs = 1u;
             break;
@@ -514,8 +494,8 @@ static bool pir_target_from_triple_inner(const char *triple, PirTargetSpec *out)
             if (env_tok && strcmp(env_tok, "eabi") == 0) {
                 has_soft_eabi = true;
             }
-            /* Reject non-wasm baremetal "unknown-unknown" */
-            if (!pir_arch_is_wasm(arch) && os == PIR_OS_BAREMETAL &&
+            /* Reject baremetal "unknown-unknown" */
+            if (os == PIR_OS_BAREMETAL &&
                 strcmp(segs[os_idx], "unknown") == 0 &&
                 (!env_tok || strcmp(env_tok, "unknown") == 0)) {
                 return false;
@@ -647,7 +627,6 @@ const char *pir_os_name(PirOs os) {
     case PIR_OS_DRAGONFLY: return "dragonfly";
     case PIR_OS_BAREMETAL: return "baremetal";
     case PIR_OS_UEFI:      return "uefi";
-    case PIR_OS_WASI:      return "wasi";
     case PIR_OS_UNKNOWN:   return "unknown";
     }
     return "unknown";
@@ -655,7 +634,6 @@ const char *pir_os_name(PirOs os) {
 
 const char *pir_target_obj_format_name(const PirTargetSpec *spec) {
     if (!spec) return "elf";
-    if (pir_arch_is_wasm(spec->arch)) return "wasm";
     if (spec->os == PIR_OS_MACOS)     return "macho";
     if (pir_os_is_coff(spec->os))     return "coff";
     return "elf";
@@ -663,7 +641,6 @@ const char *pir_target_obj_format_name(const PirTargetSpec *spec) {
 
 const char *pir_target_pal_name(const PirTargetSpec *spec) {
     if (!spec) return "baremetal";
-    if (spec->os == PIR_OS_WASI)      return "wasi";
     if (spec->os == PIR_OS_WINDOWS)   return "win32";
     if (spec->os == PIR_OS_UEFI)      return "uefi";
     if (spec->os == PIR_OS_BAREMETAL || spec->os == PIR_OS_UNKNOWN) return "baremetal";
@@ -672,7 +649,6 @@ const char *pir_target_pal_name(const PirTargetSpec *spec) {
 
 static const char *pir_target_abi_name(const PirTargetSpec *spec) {
     if (!spec) return "elf";
-    if (spec->os == PIR_OS_WASI) return "wasip1";
     if (spec->triple && strstr(spec->triple, "musl") != NULL) {
         if (spec->arch == PIR_ARCH_ARM32 || spec->arch == PIR_ARCH_THUMB2)
             return spec->caps.has_hw_fp ? "musleabihf" : "musleabi";
@@ -695,7 +671,6 @@ static const char *pir_target_abi_name(const PirTargetSpec *spec) {
     if (spec->arch == PIR_ARCH_ARM32 || spec->arch == PIR_ARCH_THUMB2)
         return spec->caps.has_hw_fp ? "eabihf" : "eabi";
     if (spec->arch == PIR_ARCH_THUMB1) return "eabi";
-    if (pir_arch_is_wasm(spec->arch)) return "unknown";
     return "elf";
 }
 
@@ -703,13 +678,7 @@ void pir_target_canonical_triple(const PirTargetSpec *spec, char *buf, size_t ca
     if (!spec || !buf || cap == 0u) return;
     const char *an = pir_spec_arch_name(spec);
     const char *abi = pir_target_abi_name(spec);
-    if (pir_arch_is_wasm(spec->arch)) {
-        if (spec->os == PIR_OS_WASI) {
-            snprintf(buf, cap, "%s-unknown-wasi", an);
-        } else {
-            snprintf(buf, cap, "%s-unknown-unknown", an);
-        }
-    } else if (spec->os == PIR_OS_MACOS) {
+    if (spec->os == PIR_OS_MACOS) {
         snprintf(buf, cap, "%s-apple-darwin", an);
     } else if (spec->os == PIR_OS_WINDOWS) {
         snprintf(buf, cap, "%s-pc-windows-%s", an, abi);
@@ -743,7 +712,6 @@ void pir_target_print_info(const PirTargetSpec *spec, FILE *out) {
     const char *sym_prefix = (spec->os == PIR_OS_MACOS) ? "_" : "";
     const char *pal = pir_target_pal_name(spec);
     const char *rt_pal = (spec->os == PIR_OS_WINDOWS) ? "runtime/pir_os_win32.c"
-                       : (spec->os == PIR_OS_WASI) ? ""
                        : (spec->os == PIR_OS_BAREMETAL || spec->os == PIR_OS_UEFI || spec->os == PIR_OS_UNKNOWN)
                          ? "runtime/pir_os_bare.c"
                          : "runtime/pir_os_posix.c";
@@ -779,7 +747,7 @@ void pir_target_list_all(FILE *out) {
     static const PirOs ALL_OSES[] = {
         PIR_OS_LINUX, PIR_OS_MACOS, PIR_OS_WINDOWS, PIR_OS_UEFI,
         PIR_OS_FREEBSD, PIR_OS_OPENBSD, PIR_OS_NETBSD, PIR_OS_DRAGONFLY,
-        PIR_OS_BAREMETAL, PIR_OS_WASI
+        PIR_OS_BAREMETAL
     };
     for (size_t i = 0u; i < sizeof(ARCH_TABLE) / sizeof(ARCH_TABLE[0]); ++i) {
         const PirArchDesc *d = &ARCH_TABLE[i];
@@ -1335,8 +1303,6 @@ static bool pir_abi_lookup_ops(const PirTargetSpec *target, PirAbiOps *ops) {
         case PIR_ARCH_MOS6502:
         case PIR_ARCH_MOS65C02:
         case PIR_ARCH_MOS65816:    ops->param = pir_abi_mcu16_param;   ops->retbuf = pir_abi_mcu16_retbuf;   return true;
-        case PIR_ARCH_WASM32:
-        case PIR_ARCH_WASM64:      ops->param = pir_abi_wasm32_param;  ops->retbuf = pir_abi_wasm32_retbuf;  return true;
         case PIR_ARCH_UNKNOWN:
             return false;
     }
@@ -1408,8 +1374,6 @@ uint32_t pir_target_max_native_alloca_align(const PirTargetSpec *target) {
         case PIR_ARCH_MIPS32:
         case PIR_ARCH_MIPS64:
         case PIR_ARCH_XTENSA:
-        case PIR_ARCH_WASM32:
-        case PIR_ARCH_WASM64:
         case PIR_ARCH_UNKNOWN:
             return 16u;
     }
@@ -1465,8 +1429,6 @@ bool pir_target_has_native_tls(const PirTargetSpec *target) {
         case PIR_ARCH_RV64:
         case PIR_ARCH_PPC32:
         case PIR_ARCH_I386:
-        case PIR_ARCH_WASM32:
-        case PIR_ARCH_WASM64:
         case PIR_ARCH_UNKNOWN:
             return true;
     }
@@ -1506,8 +1468,6 @@ bool pir_target_has_hw_cmov(const PirTargetSpec *target) {
         case PIR_ARCH_MOS6502:
         case PIR_ARCH_MOS65C02:
         case PIR_ARCH_MOS65816:
-        case PIR_ARCH_WASM32:
-        case PIR_ARCH_WASM64:
         case PIR_ARCH_UNKNOWN:
             return true;
     }
@@ -1528,8 +1488,7 @@ bool pir_abi_ret_uses_hidden_sret(const PirTargetSpec *target, PirType ret_type)
     if (!target) return false;
     if (ret_type.kind == PIR_TYPE_SCALAR && ret_type.u.scalar == PIR_SCALAR_I128) {
         if (target->arch == PIR_ARCH_X86_64 && pir_os_is_win_abi(target->os)) return true;
-        return target->ptr_bytes <= 4u || target->arch == PIR_ARCH_S390X ||
-               target->arch == PIR_ARCH_WASM64;
+        return target->ptr_bytes <= 4u || target->arch == PIR_ARCH_S390X;
     }
     if (ret_type.kind == PIR_TYPE_VECTOR) {
         uint16_t vbits = pir_vec_bits(ret_type.u.vec);
@@ -2031,8 +1990,6 @@ bool pir_abi_keeps_ext_attr(const PirTargetSpec *target, PirScalarType sc) {
             case PIR_ARCH_MOS6502:
             case PIR_ARCH_MOS65C02:
             case PIR_ARCH_MOS65816:
-            case PIR_ARCH_WASM32:
-            case PIR_ARCH_WASM64:
                 return false;
         }
     }
@@ -2317,12 +2274,6 @@ PirSwitchPlan pir_target_plan_switch(const PirTargetSpec *target, const PirInst 
             max_span       = 256u;
             mul            = 4u;
             add            = 2u;
-            break;
-        case PIR_ARCH_WASM32:
-        case PIR_ARCH_WASM64:
-            allow_unsigned = true;
-            allow_i64      = false;
-            large_span     = 1025u;
             break;
         case PIR_ARCH_UNKNOWN:
             return empty;

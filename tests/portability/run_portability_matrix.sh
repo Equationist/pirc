@@ -216,10 +216,6 @@ target_to_key() {
         mos6502-*)                    echo "mos6502" ;;
         mos65c02-*)                   echo "mos65c02" ;;
         mos65816-*)                   echo "mos65816" ;;
-        wasm32-unknown-unknown)       echo "wasm32" ;;
-        wasm32-unknown-wasi)          echo "wasm32_wasi" ;;
-        wasm64-unknown-unknown)       echo "wasm64" ;;
-        wasm64-unknown-wasi)          echo "wasm64_wasi" ;;
         *)                            echo "unknown" ;;
     esac
 }
@@ -310,10 +306,6 @@ elif [ "$MODE" = "arch-rep" ]; then
         "mos6502-unknown-elf"
         "mos65c02-unknown-elf"
         "mos65816-unknown-elf"
-        "wasm32-unknown-unknown"
-        "wasm32-unknown-wasi"
-        "wasm64-unknown-unknown"
-        "wasm64-unknown-wasi"
     )
 else
     while IFS= read -r t; do
@@ -342,7 +334,7 @@ build_rt() {
     [ -f "$TMP/rt/${key}.ready" ] && return 0
     local RT="$TMP/rt"
     case "$key" in
-        macos_arm64|macos_x64|win_arm64|win_x64|wasm32|wasm32_wasi|wasm64|wasm64_wasi)
+        macos_arm64|macos_x64|win_arm64|win_x64)
             ;;
         uefi_x64)
             "$PIRC" --target=x86_64-unknown-uefi -O2 -c "$ROOT/tests/portability/rt/uefi_harness.pir" -o "$RT/uefi_x64.obj" ;;
@@ -595,7 +587,7 @@ EOF
             v_key="$(target_to_key "$tgt")"
             w_decl="$(grep -E '^\.proc extern @write ' "$raw_pir" | head -n 1 || true)"
             case "$v_key" in
-                uefi_*|win_*|wasm*|x64_elf|a64_elf)
+                uefi_*|win_*|x64_elf|a64_elf)
                     grep -Ev '^\.proc extern @(write|exit) ' "$raw_pir" > "$out_pir"
                     if [ -n "$w_decl" ]; then
                         printf '\n%s\nentry:\n    ret 0\n.endproc\n' "${w_decl/.proc extern /.proc export }" >> "$out_pir"
@@ -679,7 +671,7 @@ entry:
 .endproc
 EOF
             case "$(target_to_key "$tgt")" in
-                macos_arm64|macos_x64|win_arm64|win_x64|wasm32|wasm32_wasi|wasm64|wasm64_wasi)
+                macos_arm64|macos_x64|win_arm64|win_x64)
                     cat >> "$out_pir" <<'EOF'
 .proc export @__pir_setjmp (%buf: ptr) : i32, cc "c"
 entry:
@@ -1366,42 +1358,6 @@ run_one_cell() {
                 rc=0
                 "$PIR_TIMEOUT" --stdout "$wdir/sim.out" --stderr "$err_f" --timeout-rc 255 20 \
                     "$MOS65_SIM" --cpu="$mcpu" --max-steps 80000000 "$m_rt" "$RT/${key}_pir.s" "$RT/${key}_sf.s" "$asm" </dev/null || rc=$?
-                status="EXEC"
-            fi ;;
-        wasm32)
-            if [ -z "$NODE_BIN" ]; then status="NO_EMU"
-            elif ! "$PIRC" --target="$tgt" "$OPT" -c "$comb_pir" -o "$wdir/prog.wasm" >"$err_f" 2>&1; then status="CG_FAIL"
-            else
-                rc=0
-                "$PIR_TIMEOUT" --stdout "$wdir/w.out" --stderr "$err_f" --timeout-rc 255 15 \
-                    "$NODE_BIN" "$ROOT/tests/wasm_run.mjs" "$wdir/prog.wasm" </dev/null || rc=$?
-                status="EXEC"
-            fi ;;
-        wasm32_wasi)
-            if [ -z "$NODE_BIN" ]; then status="NO_EMU"
-            elif ! "$PIRC" --target="$tgt" "$OPT" -c "$comb_pir" -o "$wdir/prog.wasm" >"$err_f" 2>&1; then status="CG_FAIL"
-            else
-                rc=0
-                "$PIR_TIMEOUT" --stdout "$wdir/w.out" --stderr "$err_f" --timeout-rc 255 15 \
-                    "$NODE_BIN" --no-warnings "$ROOT/tests/wasm_run.mjs" --wasi --no-env "$wdir/prog.wasm" </dev/null || rc=$?
-                status="EXEC"
-            fi ;;
-        wasm64)
-            if [ -z "$NODE_BIN" ]; then status="NO_EMU"
-            elif ! "$PIRC" --target="$tgt" "$OPT" -c "$comb_pir" -o "$wdir/prog.wasm" >"$err_f" 2>&1; then status="CG_FAIL"
-            else
-                rc=0
-                "$PIR_TIMEOUT" --stdout "$wdir/w.out" --stderr "$err_f" --timeout-rc 255 15 \
-                    "$NODE_BIN" --experimental-wasm-memory64 "$ROOT/tests/wasm_run.mjs" --wasm64 "$wdir/prog.wasm" </dev/null || rc=$?
-                status="EXEC"
-            fi ;;
-        wasm64_wasi)
-            if [ -z "$NODE_BIN" ]; then status="NO_EMU"
-            elif ! "$PIRC" --target="$tgt" "$OPT" -c "$comb_pir" -o "$wdir/prog.wasm" >"$err_f" 2>&1; then status="CG_FAIL"
-            else
-                rc=0
-                "$PIR_TIMEOUT" --stdout "$wdir/w.out" --stderr "$err_f" --timeout-rc 255 15 \
-                    "$NODE_BIN" --no-warnings --experimental-wasm-memory64 "$ROOT/tests/wasm_run.mjs" --wasm64 --wasi --no-env "$wdir/prog.wasm" </dev/null || rc=$?
                 status="EXEC"
             fi ;;
         *)

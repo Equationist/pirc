@@ -28,7 +28,6 @@ static uint32_t ptr_bytes_for_target(const char *triple) {
         "z80", "stm8", "mos6502", "mos65c02", "mos65816"
     };
     static const char *const PTR4_ARCHS[] = {
-        "wasm32",
         "i386", "i486", "i586", "i686", "x86",
         "riscv32", "riscv32ec", "rv32ec", "riscv32e", "rv32e",
         "powerpc", "ppc", "ppc32",

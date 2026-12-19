@@ -363,28 +363,6 @@ for triple in "${ALL_TRIPLES[@]}"; do
                 fi
                 PASS=$((PASS + 1))
                 ;;
-            wasm32-*)
-                if command -v node >/dev/null 2>&1; then
-                    if ! node tests/wasm_run.mjs --validate-only "$obj" 2>"$TMP_DIR/wval.err"; then
-                        echo "FAIL [$triple] WebAssembly.validate rejected $f:"
-                        cat "$TMP_DIR/wval.err"
-                        FAIL=$((FAIL + 1))
-                        continue
-                    fi
-                fi
-                PASS=$((PASS + 1))
-                ;;
-            wasm64-*)
-                if command -v node >/dev/null 2>&1; then
-                    if ! node --experimental-wasm-memory64 tests/wasm_run.mjs --validate-only --wasm64 "$obj" 2>"$TMP_DIR/wval.err"; then
-                        echo "FAIL [$triple] WebAssembly.validate (memory64) rejected $f:"
-                        cat "$TMP_DIR/wval.err"
-                        FAIL=$((FAIL + 1))
-                        continue
-                    fi
-                fi
-                PASS=$((PASS + 1))
-                ;;
             *)
                 # ELF object: validate headers, sections, symbols, relocations with readelf
                 if [ -n "$READELF" ]; then

@@ -688,7 +688,7 @@ check_ptrsize() {
 
 check_ptrsize "i686-unknown-linux-gnu" 4
 check_ptrsize "x86_64-unknown-linux-gnu" 8
-check_ptrsize "wasm64-unknown-wasi" 8
+check_ptrsize "aarch64-unknown-linux-gnu" 8
 check_ptrsize "z80-unknown-elf" 2
 check_ptrsize "stm8-unknown-elf" 2
 check_ptrsize "mos6502-unknown-elf" 2

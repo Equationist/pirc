@@ -823,17 +823,11 @@ typedef enum {
     PIR_ARCH_STM8,
     PIR_ARCH_MOS6502,
     PIR_ARCH_MOS65C02,
-    PIR_ARCH_MOS65816,
-    PIR_ARCH_WASM32,
-    PIR_ARCH_WASM64
+    PIR_ARCH_MOS65816
 } PirArch;
 
 static inline bool pir_arch_is_mos65(PirArch a) {
     return a == PIR_ARCH_MOS6502 || a == PIR_ARCH_MOS65C02 || a == PIR_ARCH_MOS65816;
-}
-
-static inline bool pir_arch_is_wasm(PirArch a) {
-    return a == PIR_ARCH_WASM32 || a == PIR_ARCH_WASM64;
 }
 
 typedef enum {
@@ -859,8 +853,7 @@ typedef enum {
     PIR_OS_NETBSD,
     PIR_OS_DRAGONFLY,
     PIR_OS_BAREMETAL,
-    PIR_OS_UEFI,
-    PIR_OS_WASI
+    PIR_OS_UEFI
 } PirOs;
 
 static inline bool pir_arch_is_rv32(PirArch a) {

@@ -97,10 +97,6 @@ check_info "stm8"                        "triple=stm8-unknown-elf" "os=baremetal
 check_info "mos6502"                     "triple=mos6502-unknown-elf" "os=baremetal" "ptr_bytes=2" "endian=little" "c_int_bytes=2"
 check_info "mos65c02"                    "triple=mos65c02-unknown-elf" "os=baremetal" "ptr_bytes=2" "endian=little" "c_int_bytes=2"
 check_info "mos65816"                    "triple=mos65816-unknown-elf" "os=baremetal" "ptr_bytes=2" "endian=little" "c_int_bytes=2"
-check_info "wasm32"                      "triple=wasm32-unknown-unknown" "os=baremetal" "obj_format=wasm" "ptr_bytes=4" "endian=little"
-check_info "wasm32-wasi"                 "triple=wasm32-unknown-wasi" "os=wasi" "abi=wasip1" "obj_format=wasm" "pal=wasi" "ptr_bytes=4" "endian=little"
-check_info "wasm64"                      "triple=wasm64-unknown-unknown" "os=baremetal" "obj_format=wasm" "ptr_bytes=8" "va_list_size=8" "endian=little"
-check_info "wasm64-unknown-wasip1"       "triple=wasm64-unknown-wasi" "os=wasi" "abi=wasip1" "obj_format=wasm" "pal=wasi" "ptr_bytes=8" "va_list_size=8" "endian=little"
 if "$PIRC" --target=x86_64-unknown-linux-gnu --caps=x86-64-v3 --print-target-info | grep -q '^max_simd_bits=256$' && \
    "$PIRC" --target=x86_64-unknown-linux-gnu --caps=x86-64-v3 --print-target-info | grep -q '^has_hw_fma=1$' && \
    "$PIRC" --target=x86_64-unknown-linux-gnu --caps=x86-64-v3 --print-target-info | grep -q '^has_hw_vec_fma=1$' && \

@@ -911,9 +911,7 @@ static const ArchRegDesc *get_arch_reg_desc(const MFunc *mf) {
         case PIR_ARCH_MOS6502:
         case PIR_ARCH_MOS65C02:
         case PIR_ARCH_MOS65816:    return &DESC_MOS65;
-        case PIR_ARCH_UNKNOWN:
-        case PIR_ARCH_WASM32:
-        case PIR_ARCH_WASM64:      return &DESC_ARM64;
+        case PIR_ARCH_UNKNOWN:     return &DESC_ARM64;
     }
     return &DESC_ARM64;
 }
@@ -3500,8 +3498,7 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
         /* Unified intra-block spill-slot store-to-reload forwarding cache and dead-spill-store
          * elimination: eliminates redundant spill reloads (and STLF stalls) as well as dead
          * intermediate stores to non-address-taken spill slots (e.g. two-address copy+op). */
-        if (mf->target &&
-            mf->target->arch != PIR_ARCH_UNKNOWN && !pir_arch_is_wasm(mf->target->arch)) {
+        if (mf->target && mf->target->arch != PIR_ARCH_UNKNOWN) {
             PirArch fw_arch = mf->target->arch;
             bool is_x86 = (fw_arch == PIR_ARCH_X86_64 || fw_arch == PIR_ARCH_I386);
             struct { bool valid; uint32_t slot_id; MPReg reg; uint8_t width; } sc[2];
@@ -4003,7 +4000,7 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
      * on all targets when returns_twice / setjmp / vfork / getcontext is absent to shrink
      * stack frames and keep slots within short-offset load/store ranges. */
     const ArchRegDesc *desc = get_arch_reg_desc(mf);
-    bool reuse_spill_slots = (ra_arch != PIR_ARCH_UNKNOWN && !pir_arch_is_wasm(ra_arch)) &&
+    bool reuse_spill_slots = (ra_arch != PIR_ARCH_UNKNOWN) &&
                              !mf->has_returns_twice_call &&
                              !(mf->pir_fn && (mf->pir_fn->attrs & PIR_FATTR_RETURNS_TWICE) != 0u);
     uint32_t *spill_slot_ids  = NULL;

@@ -1,10 +1,10 @@
 ; OPT_LEVEL: -O2
 ; EXPECT_RET: 42
-; Regression: ptr_add.i64 [inbounds] on 32-bit pointer targets (wasm32) must
+; Regression: ptr_add.i64 [inbounds] on 32-bit pointer targets (i386) must
 ; truncate offsets to 32-bit pointer width before bounds checking in interp.c
 ; and in alias.c (so wrapped offsets 4294967296 / 4294967292 do not fault
 ; inbounds or produce bogus PIR_ALIAS_NO under GVN/DSE).
-.target "wasm32-unknown-unknown"
+.target "i386-unknown-linux-gnu"
 
 .proc @test_wrap (%p: ptr) : i32, cc "c", noinline
 entry:
