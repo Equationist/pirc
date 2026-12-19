@@ -126,6 +126,9 @@ package body Cg_State is
         or else Has_Pfx_CI (Target_Triple, "z80")
         or else Has_Pfx_CI (Target_Triple, "stm8")
         or else Has_Pfx_CI (Target_Triple, "mos65")
+        or else Has_Pfx_CI (Target_Triple, "i8086")
+        or else Has_Pfx_CI (Target_Triple, "pic24")
+        or else Has_Pfx_CI (Target_Triple, "dspic")
       then
          PB := 2;
          PA := 2;

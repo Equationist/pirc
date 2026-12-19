@@ -1746,7 +1746,8 @@ static void a68_fallback_target_info(const char *triple,
         strcmp(arch, "mos6502") == 0 || strcmp(arch, "mos65c02") == 0 ||
         strcmp(arch, "mos65816") == 0 ||
         strcmp(arch, "stm8") == 0 || strcmp(arch, "pic16") == 0 ||
-        strcmp(arch, "pic18") == 0) {
+        strcmp(arch, "pic18") == 0 || strcmp(arch, "i8086") == 0 ||
+        strcmp(arch, "pic24") == 0) {
         *out_ptr_bytes = 2;
         *out_ptr_align = 2;
         *out_i64_align = 2;

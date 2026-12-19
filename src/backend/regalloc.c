@@ -360,6 +360,21 @@ static const MPReg I386_GP_REGS[] = {
 };
 #define NUM_I386_GP_REGS ((uint32_t)(sizeof(I386_GP_REGS) / sizeof(I386_GP_REGS[0])))
 
+static const MPReg I8086_GP_REGS[] = {
+    /* Caller-saved first: ax, dx, cx; callee-saved: bx
+     * (all 4 have 8-bit subregs al/ah..bl/bh; si/di reserved scratch, sp/bp stack/frame) */
+    I8086_AX, I8086_DX, I8086_CX, I8086_BX
+};
+#define NUM_I8086_GP_REGS ((uint32_t)(sizeof(I8086_GP_REGS) / sizeof(I8086_GP_REGS[0])))
+
+static const MPReg PIC24_GP_REGS[] = {
+    /* Caller-saved first: W0..W5 (args/rets W0..W3 + temps W4..W5);
+     * Callee-saved: W8..W11 (W6, W7, W12 scratches; W13=FP, W14=SP, W15=HWSP). */
+    PIC24_W0, PIC24_W1, PIC24_W2, PIC24_W3, PIC24_W4, PIC24_W5,
+    PIC24_W8, PIC24_W9, PIC24_W10, PIC24_W11
+};
+#define NUM_PIC24_GP_REGS ((uint32_t)(sizeof(PIC24_GP_REGS) / sizeof(PIC24_GP_REGS[0])))
+
 static const MPReg I386_FP_REGS[] = {
     /* All xmm0..xmm4 caller-saved on SysV i386 (xmm5..xmm7 reserved scratch) */
     X64_XMM(0), X64_XMM(1), X64_XMM(2), X64_XMM(3), X64_XMM(4)
@@ -878,6 +893,32 @@ static const ArchRegDesc DESC_MOS65 = {
     2u, 2u, 0u
 };
 
+static const ArchRegDesc DESC_I8086 = {
+    I8086_GP_REGS, NUM_I8086_GP_REGS, NULL, 0u,
+    REG_BIT(I8086_BX) | REG_BIT(I8086_SI) | REG_BIT(I8086_DI),
+    0u,
+    REG_BIT(I8086_AX) | REG_BIT(I8086_CX) | REG_BIT(I8086_DX),
+    REG_RANGE(0, 7),
+    { I8086_SCRATCH_GP0, I8086_SCRATCH_GP1, MREG_NONE }, 2u,
+    { MREG_NONE, MREG_NONE, MREG_NONE },
+    I8086_SCRATCH_GP1, I8086_SCRATCH_GP0, I8086_SCRATCH_GP1, MREG_NONE, MREG_NONE,
+    IMM_LOAD_OP_U16, MI_X64_MOV_RI, FP_IMM_G2F, MI_NOP, MI_NOP,
+    2u, 2u, 0u
+};
+
+static const ArchRegDesc DESC_PIC24 = {
+    PIC24_GP_REGS, NUM_PIC24_GP_REGS, NULL, 0u,
+    REG_RANGE(PIC24_W8, PIC24_W12),
+    0u,
+    REG_RANGE(PIC24_W0, PIC24_W7),
+    REG_RANGE(0, 15),
+    { PIC24_SCRATCH_GP0, PIC24_SCRATCH_GP1, PIC24_SCRATCH_GP2 }, 3u,
+    { MREG_NONE, MREG_NONE, MREG_NONE },
+    PIC24_SCRATCH_GP1, PIC24_SCRATCH_GP0, PIC24_SCRATCH_GP2, MREG_NONE, MREG_NONE,
+    IMM_LOAD_OP_U16, MI_AVR_LI, FP_IMM_G2F, MI_NOP, MI_NOP,
+    2u, 2u, 0u
+};
+
 static const ArchRegDesc *get_arch_reg_desc(const MFunc *mf) {
     const PirTargetSpec *target = mf ? mf->target : NULL;
     if (!target) return &DESC_ARM64;
@@ -911,6 +952,8 @@ static const ArchRegDesc *get_arch_reg_desc(const MFunc *mf) {
         case PIR_ARCH_MOS6502:
         case PIR_ARCH_MOS65C02:
         case PIR_ARCH_MOS65816:    return &DESC_MOS65;
+        case PIR_ARCH_I8086:       return &DESC_I8086;
+        case PIR_ARCH_PIC24:       return &DESC_PIC24;
         case PIR_ARCH_UNKNOWN:     return &DESC_ARM64;
     }
     return &DESC_ARM64;
@@ -3032,7 +3075,7 @@ static bool minst_invalidates_spill_cache(const MInst *mi, PirArch arch) {
 static bool minst_clobbers_scratches(const MInst *mi, const PirTargetSpec *target,
                                      bool t2_small_gp_frame, bool t2_small_fp_frame) {
     PirArch arch = target->arch;
-    if (arch == PIR_ARCH_X86_64 || arch == PIR_ARCH_I386) return false;
+    if (arch == PIR_ARCH_X86_64 || arch == PIR_ARCH_I386 || arch == PIR_ARCH_I8086) return false;
     if (arch == PIR_ARCH_THUMB2) {
         return t2_ra_inst_may_clobber_scratch(mi, t2_small_gp_frame, t2_small_fp_frame);
     }
@@ -3046,10 +3089,12 @@ static bool minst_clobbers_scratches(const MInst *mi, const PirTargetSpec *targe
         case MI_T2_CMPI_SET: case MI_T2_CMP_SELECT: case MI_T2_MUL_WIDE:
         case MI_T2_SYM_ADDR: case MI_T2_BC: case MI_T2_BCI: case MI_T2_TST_BR:
         case MI_T2_ADJ_SP:
-        case MI_AVR_LD: case MI_AVR_ST: case MI_AVR_LI: case MI_AVR_SYM_ADDR:
+        case MI_AVR_LD: case MI_AVR_ST: case MI_AVR_LD_IDX: case MI_AVR_ST_IDX:
+        case MI_AVR_LI: case MI_AVR_SYM_ADDR: case MI_AVR_BITOP:
         case MI_AVR_ADDI: case MI_AVR_SUB: case MI_AVR_MUL: case MI_AVR_MUL_WIDE: case MI_AVR_UDIV:
         case MI_AVR_ANDI: case MI_AVR_ORI: case MI_AVR_XORI:
-        case MI_AVR_SHL: case MI_AVR_SHR: case MI_AVR_SAR: case MI_AVR_ADJ_SP:
+        case MI_AVR_SHL: case MI_AVR_SHR: case MI_AVR_SAR: case MI_AVR_SHRI: case MI_AVR_SARI:
+        case MI_AVR_CMP_SET: case MI_AVR_BR_CMP: case MI_AVR_ADJ_SP:
             return true;
         case MI_T2_MUL:
         case MI_T2_MLA:
@@ -3128,7 +3173,7 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                  ins.op == MI_X64_MOV_RI || ins.op == MI_X64_SYM_ADDR || ins.op == MI_X64_MOVX_RI ||
                  ins.op == MI_RV32_LI || ins.op == MI_RV32_SYM_ADDR ||
                  ins.op == MI_T2_LI || ins.op == MI_T2_SYM_ADDR ||
-                 ins.op == MI_PPC_LI || ins.op == MI_AVR_LI) &&
+                 ins.op == MI_PPC_LI || ins.op == MI_AVR_LI || ins.op == MI_AVR_SYM_ADDR) &&
                 ins.op_count >= 2u && ins.ops[0].kind == MOP_VREG &&
                 ins.ops[0].is_def && !ins.ops[0].is_use) {
                 MVReg dv = ins.ops[0].u.vreg;
@@ -3175,7 +3220,7 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                         PIR_VEC_PUSH(&out, minst_make_2(MI_LOAD_SLOT, mf->vregs.data[v2].byte_size,
                             ins.loc_idx, mop_preg_def(s1), mop_slot((uint32_t)mf->vregs.data[v2].spill_slot)));
                     }
-                    MInst lea = minst_make_4(MI_X64_LEA_IDX, 8u, ins.loc_idx,
+                    MInst lea = minst_make_4(MI_X64_LEA_IDX, mf->target ? mf->target->ptr_bytes : 8u, ins.loc_idx,
                         mop_preg_def(s0), mop_preg_use(s0), mop_preg_use(s1), ins.ops[3]);
                     lea.aux_width = ins.aux_width;
                     PIR_VEC_PUSH(&out, lea);
@@ -3500,7 +3545,7 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
          * intermediate stores to non-address-taken spill slots (e.g. two-address copy+op). */
         if (mf->target && mf->target->arch != PIR_ARCH_UNKNOWN) {
             PirArch fw_arch = mf->target->arch;
-            bool is_x86 = (fw_arch == PIR_ARCH_X86_64 || fw_arch == PIR_ARCH_I386);
+            bool is_x86 = (fw_arch == PIR_ARCH_X86_64 || fw_arch == PIR_ARCH_I386 || fw_arch == PIR_ARCH_I8086);
             struct { bool valid; uint32_t slot_id; MPReg reg; uint8_t width; } sc[2];
             struct { bool valid; uint32_t slot_id; uint32_t inst_idx; uint8_t width; } pst[4];
             memset(sc, 0, sizeof(sc));
@@ -3837,6 +3882,7 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
     bool allow_ppc_li_remat = (ra_arch == PIR_ARCH_PPC32 || ra_arch == PIR_ARCH_PPC64);
     bool allow_avr_li_remat = (ra_arch == PIR_ARCH_MSP430 || ra_arch == PIR_ARCH_AVR ||
                                ra_arch == PIR_ARCH_PIC18 || ra_arch == PIR_ARCH_PIC16 ||
+                               ra_arch == PIR_ARCH_PIC24 ||
                                ra_arch == PIR_ARCH_I8051 || ra_arch == PIR_ARCH_Z80 ||
                                ra_arch == PIR_ARCH_STM8 || pir_arch_is_mos65(ra_arch));
     for (uint32_t b = 0u; b < nb; ++b) {
@@ -3922,7 +3968,12 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
                                             ins->op_count == 2u && k == 0u && !ins->ops[0].is_use &&
                                             ins->ops[1].kind == MOP_SYM &&
                                             !ins->ops[1].u.sym.is_tls && !ins->ops[1].u.sym.use_got &&
-                                            ins->ops[1].u.sym.offset == 0));
+                                            ins->ops[1].u.sym.offset == 0) ||
+                                           (ra_arch == PIR_ARCH_PIC24 &&
+                                            ins->op == MI_AVR_SYM_ADDR &&
+                                            ins->op_count == 2u && k == 0u && !ins->ops[0].is_use &&
+                                            ins->ops[1].kind == MOP_SYM &&
+                                            !ins->ops[1].u.sym.is_tls && !ins->ops[1].u.sym.use_got));
                         bool is_faddr   = (allow_frame_remat && ins->op == MI_FRAME_ADDR &&
                                            ins->op_count >= 2u && ins->op_count <= 3u &&
                                            k == 0u && !ins->ops[0].is_use &&

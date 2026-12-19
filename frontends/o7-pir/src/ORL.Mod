@@ -266,6 +266,15 @@ MODULE ORL; (* PIR v1.0.0 HIR Module & Text Emitter for o7-pir, 2026 *)
     ELSIF StrEq(arch, "mos65816") OR StrEq(arch, "65816") OR
           StrEq(arch, "w65816") OR StrEq(arch, "65c816") THEN
       sz := 2
+    ELSIF StrEq(arch, "i8086") OR StrEq(arch, "8086") OR StrEq(arch, "ia16") OR
+          StrEq(arch, "i8088") OR StrEq(arch, "8088") THEN
+      sz := 2
+    ELSIF StrEq(arch, "pic24") OR StrEq(arch, "pic24f") OR StrEq(arch, "pic24h") OR
+          StrEq(arch, "pic24e") OR StrEq(arch, "pic24ep") OR
+          StrEq(arch, "dspic") OR StrEq(arch, "dspic30") OR StrEq(arch, "dspic30f") OR
+          StrEq(arch, "dspic33") OR StrEq(arch, "dspic33f") OR StrEq(arch, "dspic33e") OR
+          StrEq(arch, "pic30") THEN
+      sz := 2
     (* 4-byte pointer architectures *)
     ELSIF StrEq(arch, "i386") OR StrEq(arch, "i486") OR StrEq(arch, "i586") OR
           StrEq(arch, "i686") OR StrEq(arch, "x86") THEN

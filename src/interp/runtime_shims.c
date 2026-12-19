@@ -626,6 +626,22 @@ static void shim_return_u64(const PirTargetSpec *target, uint64_t val,
     }
 }
 
+static bool shim_u64_is_sret(const PirVal *args, uint32_t arg_count, uint32_t out_ret_cap) {
+    return out_ret_cap == 0u && arg_count >= 1u &&
+           args[0].ty.kind == PIR_TYPE_SCALAR && args[0].ty.u.scalar == PIR_SCALAR_PTR;
+}
+
+static void shim_return_u64_or_sret(PirInterp *it, const PirVal *args, uint32_t arg_count,
+                                    uint64_t val, PirVal *out_rets, uint32_t out_ret_cap) {
+    if (shim_u64_is_sret(args, arg_count, out_ret_cap)) {
+        uint8_t buf[8];
+        shim_encode_u64(it, buf, val);
+        (void)pir_interp_mem_write(it, args[0].ptr, buf, 8u, 2u);
+        return;
+    }
+    shim_return_u64(it->target, val, out_rets, out_ret_cap);
+}
+
 static bool shim_read_int_arg(const PirInterp *it, const PirVal *args, uint32_t arg_count,
                               uint32_t *idx, uint32_t bits, uint64_t *out_v) {
     uint32_t mib = shim_max_int_bits(it);
@@ -710,7 +726,7 @@ static bool shim_try_soft_float(PirInterp *it, const char *name,
     }
     if (strcmp(name, "__adddf3") == 0 || strcmp(name, "__subdf3") == 0 ||
         strcmp(name, "__muldf3") == 0 || strcmp(name, "__divdf3") == 0) {
-        uint32_t idx = 0u;
+        uint32_t idx = shim_u64_is_sret(args, arg_count, out_ret_cap) ? 1u : 0u;
         uint64_t ab = 0u, bb = 0u, ru = 0u;
         if (!shim_read_int_arg(it, args, arg_count, &idx, 64u, &ab) ||
             !shim_read_int_arg(it, args, arg_count, &idx, 64u, &bb)) {
@@ -724,11 +740,11 @@ static bool shim_try_soft_float(PirInterp *it, const char *name,
         else if (name[2] == 'm') dr = da * db;
         else                     dr = da / db;
         memcpy(&ru, &dr, 8u);
-        shim_return_u64(it->target, ru, out_rets, out_ret_cap);
+        shim_return_u64_or_sret(it, args, arg_count, ru, out_rets, out_ret_cap);
         return true;
     }
     if (strcmp(name, "__extendsfdf2") == 0) {
-        uint32_t idx = 0u;
+        uint32_t idx = shim_u64_is_sret(args, arg_count, out_ret_cap) ? 1u : 0u;
         uint64_t ab = 0u, ru = 0u;
         if (!shim_read_int_arg(it, args, arg_count, &idx, 32u, &ab)) {
             pir_interp_fail(it, PIR_INTERP_ERR, "__extendsfdf2 arity");
@@ -737,7 +753,7 @@ static bool shim_try_soft_float(PirInterp *it, const char *name,
         uint32_t au = (uint32_t)ab;
         float fa = 0.0f; memcpy(&fa, &au, 4u);
         double dr = (double)fa; memcpy(&ru, &dr, 8u);
-        shim_return_u64(it->target, ru, out_rets, out_ret_cap);
+        shim_return_u64_or_sret(it, args, arg_count, ru, out_rets, out_ret_cap);
         return true;
     }
     if (strcmp(name, "__truncdfsf2") == 0) {
@@ -761,7 +777,7 @@ static bool shim_try_soft_float(PirInterp *it, const char *name,
         bool dst_f32 = (src_bits != 0u && strcmp(s + 2, "sf") == 0);
         bool dst_f64 = (src_bits != 0u && strcmp(s + 2, "df") == 0);
         if (dst_f32 || dst_f64) {
-            uint32_t idx = 0u;
+            uint32_t idx = (dst_f64 && shim_u64_is_sret(args, arg_count, out_ret_cap)) ? 1u : 0u;
             uint64_t ab = 0u;
             if (!shim_read_int_arg(it, args, arg_count, &idx, src_bits, &ab)) {
                 pir_interp_fail(it, PIR_INTERP_ERR, "%s arity", name);
@@ -778,7 +794,7 @@ static bool shim_try_soft_float(PirInterp *it, const char *name,
                             ? (is_u ? (double)(uint32_t)ab : (double)(int32_t)(uint32_t)ab)
                             : (is_u ? (double)ab           : (double)(int64_t)ab);
                 uint64_t ru = 0u; memcpy(&ru, &dr, 8u);
-                shim_return_u64(it->target, ru, out_rets, out_ret_cap);
+                shim_return_u64_or_sret(it, args, arg_count, ru, out_rets, out_ret_cap);
             }
             return true;
         }
@@ -792,7 +808,7 @@ static bool shim_try_soft_float(PirInterp *it, const char *name,
         uint32_t dst_bits = ((src_f32 || src_f64) && strcmp(s + 2, "si") == 0) ? 32u
                           : (((src_f32 || src_f64) && strcmp(s + 2, "di") == 0) ? 64u : 0u);
         if (dst_bits != 0u) {
-            uint32_t idx = 0u;
+            uint32_t idx = (dst_bits == 64u && shim_u64_is_sret(args, arg_count, out_ret_cap)) ? 1u : 0u;
             uint64_t ab = 0u;
             if (!shim_read_int_arg(it, args, arg_count, &idx, src_f64 ? 64u : 32u, &ab)) {
                 pir_interp_fail(it, PIR_INTERP_ERR, "%s arity", name);
@@ -816,7 +832,7 @@ static bool shim_try_soft_float(PirInterp *it, const char *name,
                 ru = is_u
                      ? ((isnan(da) || da < 0.0) ? 0u : (da >= 18446744073709551616.0 ? UINT64_MAX : (uint64_t)da))
                      : (isnan(da) ? 0u : (da <= -9223372036854775808.0 ? (uint64_t)INT64_MIN : (da >= 9223372036854775808.0 ? (uint64_t)INT64_MAX : (uint64_t)(int64_t)da)));
-                shim_return_u64(it->target, ru, out_rets, out_ret_cap);
+                shim_return_u64_or_sret(it, args, arg_count, ru, out_rets, out_ret_cap);
             }
             return true;
         }
@@ -885,12 +901,15 @@ static bool shim_si3(PirInterp *it, const char *name, const PirVal *args, uint32
 /* 64-bit div/rem helper shim (32-bit: 4xi32 -> (i32, i32), or 16-bit: 8xi16 -> 4xi16). */
 static bool shim_di3(PirInterp *it, const char *name, const PirVal *args, uint32_t arg_count,
                      PirVal *out_rets, uint32_t out_ret_cap) {
-    if (arg_count != 4u && arg_count != 8u) {
+    bool is_sret = shim_u64_is_sret(args, arg_count, out_ret_cap);
+    uint32_t off = is_sret ? 1u : 0u;
+    uint32_t rem = arg_count - off;
+    if (rem != 4u && rem != 8u) {
         pir_interp_fail(it, PIR_INTERP_ERR, "%s expects 4 or 8 args", name);
         return false;
     }
-    uint64_t a = (arg_count == 4u) ? shim_pair_u64(it, &args[0], &args[1]) : shim_quad16_u64(it, &args[0]);
-    uint64_t b = (arg_count == 4u) ? shim_pair_u64(it, &args[2], &args[3]) : shim_quad16_u64(it, &args[4]);
+    uint64_t a = (rem == 4u) ? shim_pair_u64(it, &args[off + 0u], &args[off + 1u]) : shim_quad16_u64(it, &args[off + 0u]);
+    uint64_t b = (rem == 4u) ? shim_pair_u64(it, &args[off + 2u], &args[off + 3u]) : shim_quad16_u64(it, &args[off + 4u]);
     if (b == 0u) {
         pir_interp_fail(it, PIR_INTERP_TRAP, "64-bit division by zero in %s", name);
         return false;
@@ -907,7 +926,7 @@ static bool shim_di3(PirInterp *it, const char *name, const PirVal *args, uint32
     } else {
         res = a % b;
     }
-    shim_return_u64(it->target, res, out_rets, out_ret_cap);
+    shim_return_u64_or_sret(it, args, arg_count, res, out_rets, out_ret_cap);
     return true;
 }
 
@@ -3652,7 +3671,7 @@ bool pir_interp_try_shim(PirInterp *it, const char *name,
             uint32_t arity = (op == LIBM_FMA) ? 3u : (op == LIBM_FMOD ? 2u : 1u);
             bool hw_fp  = (it->target == NULL || it->target->caps.has_hw_fp);
             uint32_t bits = is_f32 ? 32u : 64u;
-            uint32_t ai = 0u;
+            uint32_t ai = (!is_f32 && shim_u64_is_sret(args, arg_count, out_ret_cap)) ? 1u : 0u;
             uint64_t b0 = 0u, b1 = 0u, b2 = 0u;
             bool ok = false;
             if (hw_fp) {
@@ -3702,7 +3721,7 @@ bool pir_interp_try_shim(PirInterp *it, const char *name,
                     }
                     uint64_t rb = 0u;
                     memcpy(&rb, &dr, 8u);
-                    shim_return_u64(it->target, rb, out_rets, out_ret_cap);
+                    shim_return_u64_or_sret(it, args, arg_count, rb, out_rets, out_ret_cap);
                 }
             }
             return true;

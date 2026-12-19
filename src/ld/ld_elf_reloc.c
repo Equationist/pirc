@@ -696,11 +696,28 @@ static bool reloc_loongarch(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
     }
 }
 
-/* ---- i386 (EM_386 = 3) ---- */
+/* ---- i386 & i8086 Real Mode (EM_386 = 3) ---- */
 static bool reloc_i386(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype, bool has_addend,
                        uint64_t S, uint64_t P, int64_t A, uint64_t G, uint64_t GOT, uint64_t TP,
                        uint8_t *loc, uint64_t loc_max) {
     if (rtype == 0u) return true;
+    /* 16-bit / 8-bit IA-16 / i8086 relocations */
+    if (rtype == R_386_16 || rtype == R_386_PC16) {
+        if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
+        int64_t add = has_addend ? A : (int64_t)(int16_t)pir_buf_read_u16(loc, false);
+        int64_t val = (rtype == R_386_16) ? ((int64_t)S + add)
+                                          : ((int64_t)S + add - (int64_t)P);
+        pir_buf_patch_u16(loc, (uint16_t)val, false);
+        return true;
+    }
+    if (rtype == R_386_8 || rtype == R_386_PC8) {
+        if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
+        int64_t add = has_addend ? A : (int64_t)(int8_t)loc[0];
+        int64_t val = (rtype == R_386_8) ? ((int64_t)S + add)
+                                         : ((int64_t)S + add - (int64_t)P);
+        loc[0] = (uint8_t)val;
+        return true;
+    }
     if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
     int64_t add = has_addend ? A : (int64_t)(int32_t)pir_buf_read_u32(loc, false);
     switch (rtype) {
@@ -1792,6 +1809,73 @@ static bool reloc_mos65(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
     }
 }
 
+/* ---- Microchip PIC24 / dsPIC (EM_DSPIC = 118) ---- */
+static bool reloc_pic24(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
+                        uint64_t S, uint64_t P, int64_t A, uint8_t *loc, uint64_t loc_max) {
+    uint64_t SA = (uint64_t)((int64_t)S + A);
+    switch (rtype) {
+        case R_DSPIC_NONE: return true;
+        case R_DSPIC_32:
+            if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
+            pir_buf_patch_u32(loc, (uint32_t)SA, false);
+            return true;
+        case R_DSPIC_16:
+            if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
+            pir_buf_patch_u16(loc, (uint16_t)(SA & 0xFFFFu), false);
+            return true;
+        case R_DSPIC_16_PM:
+            if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
+            pir_buf_patch_u16(loc, (uint16_t)((SA >> 1u) & 0xFFFFu), false);
+            return true;
+        case R_DSPIC_MOV_IMM16:
+        case R_DSPIC_MOV_IMM16_PM: {
+            if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
+            uint32_t val = (rtype == R_DSPIC_MOV_IMM16_PM)
+                           ? (uint32_t)((SA >> 1u) & 0xFFFFu)
+                           : (uint32_t)(SA & 0xFFFFu);
+            uint32_t iw = pir_buf_read_u32(loc, false);
+            iw = (iw & 0xFFF0000Fu) | ((val & 0xFFFFu) << 4u);
+            pir_buf_patch_u32(loc, iw, false);
+            return true;
+        }
+        case R_DSPIC_CALL23: {
+            if (!need_bytes(ctx, obj, loc_max, 8u)) return false;
+            uint32_t pc = (uint32_t)(SA >> 1u);
+            uint32_t w0 = pir_buf_read_u32(loc, false);
+            uint32_t w1 = pir_buf_read_u32(loc + 4u, false);
+            w0 = (w0 & 0xFFFF0000u) | (pc & 0xFFFEu);
+            w1 = (w1 & 0xFFFFFF80u) | ((pc >> 16u) & 0x7Fu);
+            pir_buf_patch_u32(loc, w0, false);
+            pir_buf_patch_u32(loc + 4u, w1, false);
+            return true;
+        }
+        case R_DSPIC_PCREL16: {
+            if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
+            int64_t diff_bytes = (int64_t)SA - (int64_t)(P + 4u);
+            int64_t disp = diff_bytes / 4;
+            if (disp < -32768 || disp > 32767) {
+                pir_ld_error(ctx, "R_DSPIC_PCREL16 overflow (%lld) in '%s'",
+                             (long long)disp, obj->path);
+                return false;
+            }
+            uint32_t iw = pir_buf_read_u32(loc, false);
+            iw = (iw & 0xFFFF0000u) | ((uint32_t)(uint16_t)(int16_t)disp);
+            pir_buf_patch_u32(loc, iw, false);
+            return true;
+        }
+        case R_DSPIC_FILE13: {
+            if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
+            uint32_t iw = pir_buf_read_u32(loc, false);
+            iw = (iw & 0xFFFFE000u) | (uint32_t)(SA & 0x1FFFu);
+            pir_buf_patch_u32(loc, iw, false);
+            return true;
+        }
+        default:
+            pir_ld_error(ctx, "unsupported PIC24/dsPIC reloc %u in '%s'", rtype, obj->path);
+            return false;
+    }
+}
+
 /* =========================================================================
  * Unified ELF Relocation Dispatch
  * ========================================================================= */
@@ -1843,6 +1927,8 @@ bool pir_ld_elf_apply_reloc(PirLdCtx *ctx, const PirLdObj *obj, const PirLdInSec
             return reloc_z80(ctx, obj, r->type, S, P, A, loc, loc_max);
         case ELF_EM_MOS:
             return reloc_mos65(ctx, obj, r->type, S, P, A, loc, loc_max);
+        case ELF_EM_DSPIC:
+            return reloc_pic24(ctx, obj, r->type, S, P, A, loc, loc_max);
         default:
             pir_ld_error(ctx, "unsupported ELF machine %u in '%s'", ctx->elf_machine, obj->path);
             return false;

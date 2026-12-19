@@ -596,6 +596,58 @@ static inline uint32_t s390_reg_num(MPReg r) {
 #define MOS65_ZP_TMP1       0x24u
 #define MOS65_ZP_TMP2       0x26u
 
+/* Microchip PIC24 / dsPIC (16-bit Modified Harvard RISC, W0..W15):
+ *   W0..W3   : caller-saved allocatable ABI args/rets (#0..#3)
+ *   W4..W5   : caller-saved allocatable temporaries
+ *   W6..W7   : caller-saved regalloc/emitter scratches GP0/GP1 (even pair for MUL.UU/SS!)
+ *   W8..W11  : callee-saved allocatable GP registers (even pairs for PUSH.D/POP.D!)
+ *   W12      : callee-saved scratch GP2 (only saved if touched)
+ *   W13      : callee-saved Frame Pointer (FP, only saved if use_fp)
+ *   W14      : downward Data Stack Pointer (SP, 2-byte aligned, [W14 + Slit10])
+ *   W15      : upward Hardware Call/Return & Callee-Save Stack Pointer (CALL/RETURN/PUSH/POP)
+ */
+#define PIC24_W(n)          ((MPReg)(n))
+#define PIC24_W0            PIC24_W(0u)
+#define PIC24_W1            PIC24_W(1u)
+#define PIC24_W2            PIC24_W(2u)
+#define PIC24_W3            PIC24_W(3u)
+#define PIC24_W4            PIC24_W(4u)
+#define PIC24_W5            PIC24_W(5u)
+#define PIC24_W6            PIC24_W(6u)
+#define PIC24_W7            PIC24_W(7u)
+#define PIC24_W8            PIC24_W(8u)
+#define PIC24_W9            PIC24_W(9u)
+#define PIC24_W10           PIC24_W(10u)
+#define PIC24_W11           PIC24_W(11u)
+#define PIC24_W12           PIC24_W(12u)
+#define PIC24_W13           PIC24_W(13u)
+#define PIC24_W14           PIC24_W(14u)
+#define PIC24_W15           PIC24_W(15u)
+#define PIC24_FP            PIC24_W13
+#define PIC24_SP            PIC24_W14
+#define PIC24_HWSP          PIC24_W15
+#define PIC24_SCRATCH_GP0   PIC24_W6
+#define PIC24_SCRATCH_GP1   PIC24_W7
+#define PIC24_SCRATCH_GP2   PIC24_W12
+
+/* Intel 8086 Real Mode (16-bit flat tiny/small model CS=DS=SS=ES):
+ *   Reuses x86 physical register numbering 0..7:
+ *     AX(0), CX(1), DX(2) : caller-saved allocatable (arg regs AX, DX, CX; ret AX:DX)
+ *     BX(3)               : callee-saved allocatable (valid base reg [bx+disp])
+ *     SP(4), BP(5)        : stack pointer / frame pointer ([bp+disp])
+ *     SI(6), DI(7)        : callee-saved scratches GP0/GP1 (valid index regs [si], [di])
+ */
+#define I8086_AX            X64_RAX
+#define I8086_CX            X64_RCX
+#define I8086_DX            X64_RDX
+#define I8086_BX            X64_RBX
+#define I8086_SP            X64_RSP
+#define I8086_BP            X64_RBP
+#define I8086_SI            X64_RSI
+#define I8086_DI            X64_RDI
+#define I8086_SCRATCH_GP0   I8086_SI
+#define I8086_SCRATCH_GP1   I8086_DI
+
 /* ARM Thumb-2 (ARMv7E-M, Cortex-M7 FPv5-D16) physical register numbering:
  *   0..15  : GP r0..r15
  *            r0..r3   caller-saved args/rets
@@ -1236,6 +1288,8 @@ typedef enum {
     MI_AVR_SYM_ADDR,        /* dst = data lo8/hi8 or func pm_lo8/pm_hi8 */
     MI_AVR_LD,              /* dst = *(T*)(base + disp) (width=1/2, is_signed) */
     MI_AVR_ST,              /* *(T*)(base + disp) = src (width=1/2) */
+    MI_AVR_LD_IDX,          /* dst = *(T*)(base + idx) (PIC24 MOV [Wb+Ws], Wd; width=1/2, is_signed) */
+    MI_AVR_ST_IDX,          /* *(T*)(base + idx) = src (PIC24 MOV Ws, [Wb+Wi]; width=1/2) */
     MI_AVR_PUSH,            /* push lo; push hi */
     MI_AVR_POP,             /* pop hi; pop lo */
     MI_AVR_IN_SP,           /* dst = SP (SPL/SPH) */
@@ -1266,6 +1320,7 @@ typedef enum {
     MI_AVR_ADD_CY,          /* dst = h0 +- (ca <u cb ? 1 : 0); ops: dst, h0, ca, cb; is_signed=sub */
     MI_AVR_SEXT8,
     MI_AVR_ZEXT8,
+    MI_AVR_BITOP,           /* PIC24 native bitops/rot (aux_id: 0=CLZ, 1=CTZ, 2=BSWAP, 3=POPCNT, 4=ROTL, 5=ROTR, 6=ROTLI, 7=ROTRI) */
     MI_AVR_CMP_SET,         /* dst = (lhs <cond> rhs) ? 1 : 0 (width=1/2) */
     MI_AVR_SELECT,          /* dst = (cond != 0) ? tv : fv */
 

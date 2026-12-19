@@ -271,6 +271,8 @@ ELF_SPECS=(
     "i8051-unknown-elf:1:1:165"
     "z80-unknown-elf:1:1:220"
     "stm8-unknown-elf:1:2:186"
+    "i8086-unknown-elf:1:1:3"
+    "pic24-unknown-elf:1:1:118"
 )
 
 for spec in "${ELF_SPECS[@]}"; do
@@ -363,6 +365,8 @@ LD_SCRIPT_PAIRS=(
     "sparc64_sun4u.ld:sparc64-unknown-elf"
     "avr_mega1280.ld:avr-unknown-elf"
     "msp430.ld:msp430-unknown-elf"
+    "i8086.ld:i8086-unknown-elf"
+    "pic24.ld:pic24-unknown-elf"
 )
 for pair in "${LD_SCRIPT_PAIRS[@]}"; do
     IFS=: read -r ldfile triple <<< "$pair"

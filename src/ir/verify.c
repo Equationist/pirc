@@ -1495,10 +1495,14 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             break;
 
         case PIR_OP_ROTL: case PIR_OP_ROTR:
-            if (v->mode == PIR_VERIFY_LIR && v->target &&
-                (!v->target->caps.has_hw_rot || inst->ty.kind != PIR_TYPE_SCALAR ||
-                 (inst->ty.u.scalar != PIR_SCALAR_I32 && inst->ty.u.scalar != PIR_SCALAR_I64))) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "LIR target does not support native rotl/rotr for this type");
+            if (v->mode == PIR_VERIFY_LIR && v->target) {
+                bool rot_ok = v->target->caps.has_hw_rot && inst->ty.kind == PIR_TYPE_SCALAR &&
+                    ((inst->ty.u.scalar == PIR_SCALAR_I32 || inst->ty.u.scalar == PIR_SCALAR_I64) ||
+                     (v->target->caps.max_int_bits == 16u &&
+                      (inst->ty.u.scalar == PIR_SCALAR_I8 || inst->ty.u.scalar == PIR_SCALAR_I16)));
+                if (!rot_ok) {
+                    pir_diag_error(v->diag, inst->src_line, 0u, "LIR target does not support native rotl/rotr for this type");
+                }
             }
             verify_uniform_op(v, fn, inst, 2u, pir_type_is_int(inst->ty),
                               "rotate requires integer type", "rotate");

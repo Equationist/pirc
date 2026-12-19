@@ -275,7 +275,11 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
          StartsWith(triple, "stm8") OR StartsWith(triple, "mos") OR
          StartsWith(triple, "6502") OR StartsWith(triple, "65c02") OR
          StartsWith(triple, "w65c02") OR StartsWith(triple, "65816") OR
-         StartsWith(triple, "w65816") OR StartsWith(triple, "65c816") THEN
+         StartsWith(triple, "w65816") OR StartsWith(triple, "65c816") OR
+         StartsWith(triple, "i8086") OR StartsWith(triple, "8086") OR
+         StartsWith(triple, "ia16") OR StartsWith(triple, "i8088") OR
+         StartsWith(triple, "pic24") OR StartsWith(triple, "dspic") OR
+         StartsWith(triple, "pic30") THEN
         PtrSize := 2;
       ELSIF StartsWith(triple, "x86_64") OR StartsWith(triple, "amd64") OR
             StartsWith(triple, "aarch64") OR StartsWith(triple, "arm64") OR

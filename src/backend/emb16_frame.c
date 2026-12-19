@@ -43,6 +43,7 @@ typedef struct {
     bool     pat6_only_sp_fp;
     bool     align8_slots_and_frame;
     bool     nofp_combined_sp_adj;
+    bool     cs_on_hw_stack;
 } Emb16FrameCfg;
 
 static void emit_add_imm(MInstVec *out, MPReg dst, MPReg base, int64_t off, uint32_t loc) {
@@ -123,7 +124,7 @@ static bool emb16_is_pure_reg_def(MOpcode op) {
         case MI_AVR_AND: case MI_AVR_ANDI: case MI_AVR_OR: case MI_AVR_ORI:
         case MI_AVR_XOR: case MI_AVR_XORI:
         case MI_AVR_SHLI: case MI_AVR_SHRI: case MI_AVR_SARI:
-        case MI_AVR_ZEXT8: case MI_AVR_SEXT8:
+        case MI_AVR_ZEXT8: case MI_AVR_SEXT8: case MI_AVR_BITOP:
             return true;
         default:
             return false;
@@ -312,7 +313,7 @@ static bool emb16_frame_lower(const Emb16FrameCfg *cfg, MFunc *mf, PirDiag *diag
     bool use_fp = mf->has_alloca_dyn || mf->is_variadic || has_va;
     MPReg frame_base = use_fp ? cfg->r_fp : cfg->r_sp;
 
-    uint64_t saved_cs_sz = (uint64_t)n_cs_gp * 2u;
+    uint64_t saved_cs_sz = cfg->cs_on_hw_stack ? 0u : ((uint64_t)n_cs_gp * 2u);
     uint64_t static_out  = mf->has_alloca_dyn ? 0u : pir_frame_align_up_u64(mf->max_out_args_bytes, 2u);
     uint64_t local_sz    = 0u;
     uint64_t sub_sp_sz   = 0u;
@@ -355,7 +356,7 @@ static bool emb16_frame_lower(const Emb16FrameCfg *cfg, MFunc *mf, PirDiag *diag
             sub_sp_sz = tot - (2u + saved_cs_sz);
             local_sz  = sub_sp_sz - static_out;
         }
-        inarg_base = (int64_t)(2u + cfg->retaddr_on_data_stack);
+        inarg_base = cfg->cs_on_hw_stack ? 0 : (int64_t)(2u + cfg->retaddr_on_data_stack);
     } else {
         uint64_t pos = static_out;
         for (uint32_t pass = 0u; pass < 2u; ++pass) {
@@ -668,4 +669,42 @@ bool pir_mos65_frame_lower(MFunc *mf, PirDiag *diag) {
         .nofp_combined_sp_adj   = true,
     };
     return emb16_frame_lower(&mos65_cfg, mf, diag);
+}
+
+bool pir_pic24_frame_lower(MFunc *mf, PirDiag *diag) {
+    static const Emb16FrameCfg pic24_cfg = {
+        .r_fp                   = PIC24_FP,
+        .r_sp                   = PIC24_SP,
+        .r_t0                   = PIC24_SCRATCH_GP0,
+        .r_t1                   = PIC24_SCRATCH_GP1,
+        .r_t2                   = PIC24_SCRATCH_GP2,
+        .cs_first               = PIC24_W8,
+        .cs_last                = PIC24_W12,
+        .call_read_mask         = (uint16_t)((1u << PIC24_W0) | (1u << PIC24_W1) |
+                                             (1u << PIC24_W2) | (1u << PIC24_W3) |
+                                             (1u << PIC24_SP)),
+        .call_write_mask        = (uint16_t)((1u << PIC24_W0) | (1u << PIC24_W1) |
+                                             (1u << PIC24_W2) | (1u << PIC24_W3) |
+                                             (1u << PIC24_W4) | (1u << PIC24_W5) |
+                                             (1u << PIC24_W6) | (1u << PIC24_W7)),
+        .ret_read_mask          = (uint16_t)((1u << PIC24_W0) | (1u << PIC24_W1) |
+                                             (1u << PIC24_W2) | (1u << PIC24_W3) |
+                                             (1u << PIC24_W8) | (1u << PIC24_W9) |
+                                             (1u << PIC24_W10) | (1u << PIC24_W11) |
+                                             (1u << PIC24_W12) | (1u << PIC24_FP) |
+                                             (1u << PIC24_SP)),
+        .scratch_mask           = (uint16_t)((1u << PIC24_W6) | (1u << PIC24_W7) |
+                                             (1u << PIC24_W12)),
+        .retaddr_on_data_stack  = 0u,
+        .small_slot_thresh      = 64u,
+        .pat6_disp_min          = -512,
+        .pat6_disp_max          = 511,
+        .push_pop_write_sp      = false,
+        .pat1_forbid_sp_fp      = false,
+        .pat6_only_sp_fp        = false,
+        .align8_slots_and_frame = false,
+        .nofp_combined_sp_adj   = false,
+        .cs_on_hw_stack         = true,
+    };
+    return emb16_frame_lower(&pic24_cfg, mf, diag);
 }

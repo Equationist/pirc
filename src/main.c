@@ -236,6 +236,8 @@ static const CrossAsmDesc CROSS_ASM_TABLE[] = {
       { NULL, NULL, NULL, NULL, NULL } },
     { PIR_ARCH_I386,        "PIRC_I386_CC",        NULL,
       { "-march=pentium4", NULL, NULL, NULL, NULL } },
+    { PIR_ARCH_I8086,       "PIRC_I8086_CC",       "i386-unknown-elf",
+      { NULL, NULL, NULL, NULL, NULL } },
     { PIR_ARCH_SPARC32,     "PIRC_SPARC32_CC",     NULL,
       { "-mcpu=v8", NULL, NULL, NULL, NULL } },
     { PIR_ARCH_SPARC64,     "PIRC_SPARC64_CC",     NULL,

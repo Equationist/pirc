@@ -823,7 +823,9 @@ typedef enum {
     PIR_ARCH_STM8,
     PIR_ARCH_MOS6502,
     PIR_ARCH_MOS65C02,
-    PIR_ARCH_MOS65816
+    PIR_ARCH_MOS65816,
+    PIR_ARCH_I8086,
+    PIR_ARCH_PIC24
 } PirArch;
 
 static inline bool pir_arch_is_mos65(PirArch a) {

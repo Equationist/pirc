@@ -75,7 +75,10 @@ BACKEND_SRCS  := src/backend/mir.c src/backend/regalloc.c src/backend/sched.c sr
                  src/backend/z80/z80_asm.c src/backend/z80/z80_encode.c \
                  src/backend/stm8/stm8_frame.c \
                  src/backend/stm8/stm8_asm.c src/backend/stm8/stm8_encode.c \
-                 src/backend/mos65/mos6502_emit.c src/backend/mos65/mos65816_emit.c
+                 src/backend/mos65/mos6502_emit.c src/backend/mos65/mos65816_emit.c \
+                 src/backend/i8086/i8086_isel.c src/backend/i8086/i8086_frame.c \
+                 src/backend/i8086/i8086_emit.c \
+                 src/backend/pic24/pic24_emit.c
 CORE_SRCS     := $(COMMON_SRCS) $(TARGET_SRCS) $(ANALYSIS_SRCS) $(IR_SRCS) $(LOWER_SRCS) $(OPT_SRCS) $(INTERP_SRCS) $(OBJ_SRCS) $(LD_SRCS) $(BACKEND_SRCS)
 
 BUILD_DIR     := build
@@ -103,7 +106,7 @@ TEST_M0_SAN := $(BUILD_DIR)/test_m0_ir_san
 TEST_M1     := $(BUILD_DIR)/test_m1_cfg_dom
 TEST_M1_SAN := $(BUILD_DIR)/test_m1_cfg_dom_san
 
-.PHONY: all suite release release-macos-arm64 release-linux-x64 release-musl-x64 release-checksums clean pirld pirld-san test-ld test test-m0 test-m1 test-m0-san test-m1-san test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-debug test-rv32 test-rv32ec test-rv64 test-ppc32 test-ppc64 test-ppc64be test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-arm-variants test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-z80 test-stm8 test-mos65 test-windows test-uefi test-freebsd test-openbsd test-direct-obj test-target-matrix test-frontend-qemu-matrix test-portability test-portability-arch test-san test-san-core test-roundtrip test-verifier-neg bench cc-pir f77-pir test-f77 bootstrap test-c99 test-c17 ada-pir test-ada test-acvc83 bench-ada selfhost-ada zig-pir test-zig blaise-pir test-blaise fpc-pir test-fpc hare-pir test-hare c2-pir test-c2 c3-pir test-c3 nim-pir test-nim v-pir test-v m2-pir test-m2 o7-pir test-o7 p5-pir test-p5 a68-pir test-a68 dmd-pir test-dmd fbc-pir test-fbc pirboot pirboot-san test-pirboot
+.PHONY: all suite release release-macos-arm64 release-linux-x64 release-musl-x64 release-checksums clean pirld pirld-san test-ld test test-m0 test-m1 test-m0-san test-m1-san test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-debug test-rv32 test-rv32ec test-rv64 test-ppc32 test-ppc64 test-ppc64be test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-arm-variants test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-z80 test-stm8 test-mos65 test-i8086 test-pic24 test-windows test-uefi test-freebsd test-openbsd test-direct-obj test-target-matrix test-frontend-qemu-matrix test-portability test-portability-arch test-san test-san-core test-roundtrip test-verifier-neg bench cc-pir f77-pir test-f77 bootstrap test-c99 test-c17 ada-pir test-ada test-acvc83 bench-ada selfhost-ada zig-pir test-zig blaise-pir test-blaise fpc-pir test-fpc hare-pir test-hare c2-pir test-c2 c3-pir test-c3 nim-pir test-nim v-pir test-v m2-pir test-m2 o7-pir test-o7 p5-pir test-p5 a68-pir test-a68 dmd-pir test-dmd fbc-pir test-fbc pirboot pirboot-san test-pirboot
 
 all: $(BIN) $(LD_BIN)
 
@@ -297,6 +300,12 @@ test-stm8: $(BIN_SAN) $(LD_BIN)
 test-mos65: $(BIN_SAN) $(LD_BIN)
 	sh tests/run_mos65_tests.sh ./$(BIN_SAN)
 
+test-i8086: $(BIN_SAN) $(LD_BIN)
+	sh tests/run_i8086_tests.sh ./$(BIN_SAN) ./$(LD_BIN)
+
+test-pic24: $(BIN_SAN) $(LD_BIN)
+	sh tests/run_pic24_tests.sh ./$(BIN_SAN) ./$(LD_BIN)
+
 test-debug: $(BIN_SAN)
 	sh tests/run_debug_tests.sh ./$(BIN_SAN)
 
@@ -310,7 +319,7 @@ test-m1-san: $(TEST_M1_SAN)
 	./$(TEST_M1_SAN)
 
 SAN_CORE_TARGETS := test-m0-san test-m1-san test-roundtrip test-verifier-neg test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-debug test-ld
-SAN_ARCH_TARGETS := test-rv32 test-rv32ec test-rv64 test-ppc32 test-ppc64 test-ppc64be test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-arm-variants test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-z80 test-stm8 test-mos65 test-windows test-uefi test-freebsd test-openbsd
+SAN_ARCH_TARGETS := test-rv32 test-rv32ec test-rv64 test-ppc32 test-ppc64 test-ppc64be test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-arm-variants test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-z80 test-stm8 test-mos65 test-i8086 test-pic24 test-windows test-uefi test-freebsd test-openbsd
 
 test-san-core: $(BIN_SAN) $(SAN_CORE_TARGETS)
 	./$(BIN_SAN) --version

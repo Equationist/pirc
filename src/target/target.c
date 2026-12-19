@@ -142,6 +142,12 @@ static const PirArchDesc ARCH_TABLE[] = {
     { PIR_ARCH_MOS65816, OS_BARE,
       2u, 2u, 2u, 0u, 16u, 11u, 0u, false, true, false, false, false, false, true, false, false,
       "mos65816", "runtime/pir_rt_mos65.pir" },
+    { PIR_ARCH_I8086,    OS_BARE,
+      2u, 2u, 2u, 0u, 16u, 4u, 0u, false, true, true, true, true, false, true, false, true,
+      "i8086", "runtime/pir_rt_mcu16.pir" },
+    { PIR_ARCH_PIC24,    OS_BARE,
+      2u, 2u, 2u, 0u, 16u, 10u, 0u, false, true, true, false, false, true, true, false, true,
+      "pic24", "runtime/pir_rt_mcu16.pir" },
 };
 
 static const PirArchDesc *find_arch_desc(PirArch arch) {
@@ -267,6 +273,18 @@ static bool match_arch_token(const char *tok, PirArch *arch_out, PirArmIsa *arm_
         strcmp(tok, "w65816") == 0 || strcmp(tok, "65c816") == 0) {
         *arch_out = PIR_ARCH_MOS65816; return true;
     }
+    if (strcmp(tok, "i8086") == 0 || strcmp(tok, "8086") == 0 ||
+        strcmp(tok, "ia16") == 0 || strcmp(tok, "i8088") == 0 || strcmp(tok, "8088") == 0) {
+        *arch_out = PIR_ARCH_I8086; return true;
+    }
+    if (strcmp(tok, "pic24") == 0 || strcmp(tok, "pic24f") == 0 ||
+        strcmp(tok, "pic24h") == 0 || strcmp(tok, "pic24e") == 0 ||
+        strcmp(tok, "pic24ep") == 0 || strcmp(tok, "dspic") == 0 ||
+        strcmp(tok, "dspic30") == 0 || strcmp(tok, "dspic30f") == 0 ||
+        strcmp(tok, "dspic33") == 0 || strcmp(tok, "dspic33f") == 0 ||
+        strcmp(tok, "dspic33e") == 0 || strcmp(tok, "pic30") == 0) {
+        *arch_out = PIR_ARCH_PIC24; return true;
+    }
     return false;
 }
 
@@ -328,7 +346,8 @@ static void populate_target_abi_flags(PirTargetSpec *out) {
                out->arch == PIR_ARCH_RV32 ||
                out->arch == PIR_ARCH_RV32EC ||
                out->arch == PIR_ARCH_THUMB1 ||
-               out->arch == PIR_ARCH_THUMB2) {
+               out->arch == PIR_ARCH_THUMB2 ||
+               out->arch == PIR_ARCH_I8086) {
         out->caps.max_ret_regs = 2u;
     } else {
         out->caps.max_ret_regs = 1u;
@@ -352,7 +371,8 @@ static void populate_target_abi_flags(PirTargetSpec *out) {
     out->caps.has_hw_rot        = (out->arch == PIR_ARCH_ARM64 || out->arch == PIR_ARCH_X86_64 ||
                                    out->arch == PIR_ARCH_LOONGARCH64 || out->arch == PIR_ARCH_S390X ||
                                    out->arch == PIR_ARCH_I386  || out->arch == PIR_ARCH_ARM32  ||
-                                   out->arch == PIR_ARCH_THUMB2 || out->arch == PIR_ARCH_THUMB1);
+                                   out->arch == PIR_ARCH_THUMB2 || out->arch == PIR_ARCH_THUMB1 ||
+                                   out->arch == PIR_ARCH_I8086 || out->arch == PIR_ARCH_PIC24);
     out->caps.has_hw_bitrev     = (out->arch == PIR_ARCH_ARM64);
     out->abi_supports_byval_size =
         (out->arch == PIR_ARCH_I386 || pir_arch_is_mcu16(out->arch) ||
@@ -384,6 +404,7 @@ static void populate_target_abi_flags(PirTargetSpec *out) {
         case PIR_ARCH_MOS6502:
         case PIR_ARCH_MOS65C02:
         case PIR_ARCH_MOS65816:
+        case PIR_ARCH_PIC24:
             out->abi_max_multi_ret_regs = 4u;
             break;
         case PIR_ARCH_X86_64:
@@ -397,6 +418,7 @@ static void populate_target_abi_flags(PirTargetSpec *out) {
         case PIR_ARCH_MIPS32:
         case PIR_ARCH_M68K:
         case PIR_ARCH_I386:
+        case PIR_ARCH_I8086:
             out->abi_max_multi_ret_regs = 2u;
             break;
         case PIR_ARCH_S390X:
@@ -1302,7 +1324,9 @@ static bool pir_abi_lookup_ops(const PirTargetSpec *target, PirAbiOps *ops) {
         case PIR_ARCH_STM8:
         case PIR_ARCH_MOS6502:
         case PIR_ARCH_MOS65C02:
-        case PIR_ARCH_MOS65816:    ops->param = pir_abi_mcu16_param;   ops->retbuf = pir_abi_mcu16_retbuf;   return true;
+        case PIR_ARCH_MOS65816:
+        case PIR_ARCH_I8086:
+        case PIR_ARCH_PIC24:       ops->param = pir_abi_mcu16_param;   ops->retbuf = pir_abi_mcu16_retbuf;   return true;
         case PIR_ARCH_UNKNOWN:
             return false;
     }
@@ -1352,7 +1376,9 @@ uint32_t pir_target_max_native_alloca_align(const PirTargetSpec *target) {
         case PIR_ARCH_STM8:
         case PIR_ARCH_MOS6502:
         case PIR_ARCH_MOS65C02:
-        case PIR_ARCH_MOS65816: return 2u;
+        case PIR_ARCH_MOS65816:
+        case PIR_ARCH_I8086:
+        case PIR_ARCH_PIC24:    return 2u;
         case PIR_ARCH_M68K:
         case PIR_ARCH_RV32EC:   return 4u;
         case PIR_ARCH_PIC18:
@@ -1400,6 +1426,8 @@ bool pir_target_has_native_tls(const PirTargetSpec *target) {
         case PIR_ARCH_MOS6502:
         case PIR_ARCH_MOS65C02:
         case PIR_ARCH_MOS65816:
+        case PIR_ARCH_I8086:
+        case PIR_ARCH_PIC24:
         case PIR_ARCH_THUMB2:
         case PIR_ARCH_THUMB1:
             /* Cortex-M (ARMv6-M / ARMv7-M / ARMv7E-M / ARMv8-M) has no CP15 TPIDRURO,
@@ -1446,6 +1474,7 @@ bool pir_target_has_hw_cmov(const PirTargetSpec *target) {
         case PIR_ARCH_PPC64:
         case PIR_ARCH_S390X:
         case PIR_ARCH_I386:
+        case PIR_ARCH_I8086:
         case PIR_ARCH_SPARC32:
         case PIR_ARCH_M68K:
         case PIR_ARCH_XTENSA:
@@ -1468,6 +1497,7 @@ bool pir_target_has_hw_cmov(const PirTargetSpec *target) {
         case PIR_ARCH_MOS6502:
         case PIR_ARCH_MOS65C02:
         case PIR_ARCH_MOS65816:
+        case PIR_ARCH_PIC24:
         case PIR_ARCH_UNKNOWN:
             return true;
     }
@@ -1990,6 +2020,8 @@ bool pir_abi_keeps_ext_attr(const PirTargetSpec *target, PirScalarType sc) {
             case PIR_ARCH_MOS6502:
             case PIR_ARCH_MOS65C02:
             case PIR_ARCH_MOS65816:
+            case PIR_ARCH_I8086:
+            case PIR_ARCH_PIC24:
                 return false;
         }
     }
@@ -2268,7 +2300,9 @@ PirSwitchPlan pir_target_plan_switch(const PirTargetSpec *target, const PirInst 
             add            = 2u;
             break;
         case PIR_ARCH_MOS65816:
-            /* 65816 native 16-bit X JMP (tbl,X) supports up to 256 entries directly. */
+        case PIR_ARCH_I8086:
+        case PIR_ARCH_PIC24:
+            /* 65816/i8086/PIC24 native 16-bit indexed jump table supports up to 256 entries. */
             allow_unsigned = true;
             allow_i64      = false;
             max_span       = 256u;

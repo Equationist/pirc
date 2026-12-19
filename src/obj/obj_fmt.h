@@ -87,6 +87,7 @@ bool     pir_obj_write_exec_file(const char *path, const uint8_t *data, size_t l
 #define ELF_EM_AVR            83u
 #define ELF_EM_XTENSA         94u
 #define ELF_EM_MSP430         105u
+#define ELF_EM_DSPIC          118u
 #define ELF_EM_8051           165u
 #define ELF_EM_AARCH64        183u
 #define ELF_EM_STM8           186u
@@ -100,6 +101,26 @@ bool     pir_obj_write_exec_file(const char *path, const uint8_t *data, size_t l
 #define EF_RISCV_RVC              0x0001u
 #define EF_RISCV_FLOAT_ABI_DOUBLE 0x0004u
 #define EF_RISCV_RVE              0x0008u
+
+/* Intel 8086 Real Mode e_flags (carried on EM_386) */
+#define EF_I8086_REAL             0x0001u
+
+/* i386 / i8086 16-bit ELF relocations */
+#define R_386_16                  20u
+#define R_386_PC16                21u
+#define R_386_8                   22u
+#define R_386_PC8                 23u
+
+/* Microchip PIC24 / dsPIC (EM_DSPIC = 118) ELF relocations */
+#define R_DSPIC_NONE              0u
+#define R_DSPIC_32                1u
+#define R_DSPIC_16                2u
+#define R_DSPIC_16_PM             3u
+#define R_DSPIC_MOV_IMM16         4u
+#define R_DSPIC_MOV_IMM16_PM      5u
+#define R_DSPIC_CALL23            6u
+#define R_DSPIC_PCREL16           7u
+#define R_DSPIC_FILE13            8u
 
 /* ELF Section Header types */
 #define ELF_SHT_NULL          0u

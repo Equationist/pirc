@@ -391,7 +391,8 @@ for triple in "${ALL_TRIPLES[@]}"; do
                         avr-*)               od_extra="--mcpu=atmega1280" ;;
                         mips64*)             od_extra="--mattr=+mips64r2" ;;
                         mips-*|mipsel-*)     od_extra="--mattr=+mips32r2" ;;
-                        m68k-*|xtensa-*|pic18-*|pic16-*|i8051-*|z80-*|stm8-*|mos6502-*|mos65c02-*|mos65816-*) od_extra="SKIP" ;;
+                        i8086-*)             od_extra="--triple=i386-unknown-code16" ;;
+                        m68k-*|xtensa-*|pic18-*|pic16-*|pic24-*|i8051-*|z80-*|stm8-*|mos6502-*|mos65c02-*|mos65816-*) od_extra="SKIP" ;;
                     esac
                     if [ "$od_extra" != "SKIP" ]; then
                         if ! "$LLVM_OBJDUMP" -d -r $od_extra "$obj" >"$TMP_DIR/od.out" 2>"$TMP_DIR/od.err"; then
@@ -457,6 +458,8 @@ ELF_TRIPLES=(
     mos6502-unknown-elf
     mos65c02-unknown-elf
     mos65816-unknown-elf
+    i8086-unknown-elf
+    pic24-unknown-elf
 )
 for triple in "${ELF_TRIPLES[@]}"; do
     for f in "${ELF_STRESS_TESTS[@]}"; do

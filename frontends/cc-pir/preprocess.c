@@ -2564,6 +2564,11 @@ void init_macros(void) {
       define_macro("__MOS6502__", "1");
     } else if (!strcmp(a, "mos65816")) {
       define_macro("__MOS65816__", "1");
+    } else if (!strcmp(a, "i8086")) {
+      define_macro("__I8086__", "1");
+      define_macro("__IA16__", "1");
+    } else if (!strcmp(a, "pic24")) {
+      define_macro("__PIC24__", "1");
     } else if (!strcmp(a, "wasm32")) {
       define_macro("__wasm32__", "1");
     } else if (!strcmp(a, "wasm64")) {

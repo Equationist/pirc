@@ -35,6 +35,8 @@ INVALID_TRIPLES=(
   "mos6502-unknown-linux-gnu"
   "mos65c02-unknown-freebsd"
   "mos65816-pc-windows-msvc"
+  "i8086-unknown-linux-gnu"
+  "pic24-unknown-linux-gnu"
   "thumbv6m-unknown-linux-gnu"
   "sparc64-apple-darwin"
   "riscv64-pc-windows-msvc"
@@ -97,6 +99,8 @@ check_info "stm8"                        "triple=stm8-unknown-elf" "os=baremetal
 check_info "mos6502"                     "triple=mos6502-unknown-elf" "os=baremetal" "ptr_bytes=2" "endian=little" "c_int_bytes=2"
 check_info "mos65c02"                    "triple=mos65c02-unknown-elf" "os=baremetal" "ptr_bytes=2" "endian=little" "c_int_bytes=2"
 check_info "mos65816"                    "triple=mos65816-unknown-elf" "os=baremetal" "ptr_bytes=2" "endian=little" "c_int_bytes=2"
+check_info "i8086"                       "triple=i8086-unknown-elf" "os=baremetal" "ptr_bytes=2" "endian=little" "c_int_bytes=2" "has_hw_div=1"
+check_info "pic24"                       "triple=pic24-unknown-elf" "os=baremetal" "ptr_bytes=2" "endian=little" "c_int_bytes=2" "has_hw_div=1"
 if "$PIRC" --target=x86_64-unknown-linux-gnu --caps=x86-64-v3 --print-target-info | grep -q '^max_simd_bits=256$' && \
    "$PIRC" --target=x86_64-unknown-linux-gnu --caps=x86-64-v3 --print-target-info | grep -q '^has_hw_fma=1$' && \
    "$PIRC" --target=x86_64-unknown-linux-gnu --caps=x86-64-v3 --print-target-info | grep -q '^has_hw_vec_fma=1$' && \
@@ -243,7 +247,7 @@ if [ -x "$ROOT/frontends/cc-pir/cc-pir" ]; then
   cat > "$TMP/fe.c" <<'EOF'
 int add_mul(int a, int b) { return a * 3 + b; }
 EOF
-  for tgt in x86_64-unknown-linux-musl aarch64-unknown-netbsd x86_64-pc-windows-msvc riscv64-unknown-elf s390x-unknown-linux-gnu sparc64-unknown-openbsd m68k-unknown-netbsd avr-unknown-elf i8051-unknown-elf; do
+  for tgt in x86_64-unknown-linux-musl aarch64-unknown-netbsd x86_64-pc-windows-msvc riscv64-unknown-elf s390x-unknown-linux-gnu sparc64-unknown-openbsd m68k-unknown-netbsd avr-unknown-elf i8051-unknown-elf i8086-unknown-elf pic24-unknown-elf; do
     if PIRC="$PIRC" "$ROOT/frontends/cc-pir/cc-pir" --target="$tgt" -O2 -S "$TMP/fe.c" -o "$TMP/fe.s" 2>"$TMP/err.txt" && [ -s "$TMP/fe.s" ]; then
       ok
     else
@@ -272,7 +276,7 @@ if [ -x "$ROOT/frontends/c3-pir/bin/c3-pir" ]; then
 module fe;
 fn int add_mul(int a, int b) @export("add_mul") { return a * 3 + b; }
 EOF
-  for tgt in x86_64-unknown-linux-musl aarch64-unknown-netbsd x86_64-pc-windows-msvc riscv64-unknown-linux-gnu riscv32-unknown-elf x86_64-unknown-openbsd xtensa-unknown-elf powerpc64le-unknown-linux-gnu s390x-unknown-linux-gnu; do
+  for tgt in x86_64-unknown-linux-musl aarch64-unknown-netbsd x86_64-pc-windows-msvc riscv64-unknown-linux-gnu riscv32-unknown-elf x86_64-unknown-openbsd xtensa-unknown-elf powerpc64le-unknown-linux-gnu s390x-unknown-linux-gnu i8086-unknown-elf pic24-unknown-elf; do
     if PIRC="$PIRC" "$ROOT/frontends/c3-pir/bin/c3-pir" --no-stdlib --no-entry --target="$tgt" -O2 -S "$TMP/fe.c3" -o "$TMP/fe.s" 2>"$TMP/err.txt" && [ -s "$TMP/fe.s" ]; then
       ok
     else

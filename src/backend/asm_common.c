@@ -2247,6 +2247,8 @@ static const PirBackendDesc PIR_BACKENDS[] = {
     { PIR_ARCH_MOS6502,     pir_mos65_isel_func,   pir_mos65_frame_lower,   pir_mos6502_asm_emitter_init,     pir_mos6502_obj_emitter_init     },
     { PIR_ARCH_MOS65C02,    pir_mos65_isel_func,   pir_mos65_frame_lower,   pir_mos6502_asm_emitter_init,     pir_mos6502_obj_emitter_init     },
     { PIR_ARCH_MOS65816,    pir_mos65_isel_func,   pir_mos65_frame_lower,   pir_mos65816_asm_emitter_init,    pir_mos65816_obj_emitter_init    },
+    { PIR_ARCH_I8086,       pir_i8086_isel_func,   pir_i8086_frame_lower,   pir_i8086_asm_emitter_init,       pir_i8086_obj_emitter_init       },
+    { PIR_ARCH_PIC24,       pir_pic24_isel_func,   pir_pic24_frame_lower,   pir_pic24_asm_emitter_init,       pir_pic24_obj_emitter_init       },
 };
 
 static const PirBackendDesc *find_backend_desc(PirArch arch) {

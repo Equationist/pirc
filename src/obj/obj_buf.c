@@ -66,6 +66,7 @@ static uint32_t obj_default_text_align(const PirObj *obj) {
         case PIR_ARCH_MOS65C02:
         case PIR_ARCH_MOS65816:
         case PIR_ARCH_STM8:
+        case PIR_ARCH_I8086:
             return 1u;
         case PIR_ARCH_AVR:
         case PIR_ARCH_MSP430:
@@ -634,7 +635,8 @@ static void obj_emit_ptr_reloc(PirObj *obj, uint32_t sec_idx, const PirModule *m
         pir_obj_add_reloc(obj, sec_idx, off, sym, PIR_REL_ABS64, sym_offset);
     } else if (target->ptr_bytes == 2u) {
         pir_obj_emit_u16(obj, sec_idx, 0u);
-        PirObjRelocKind rk = (target->arch == PIR_ARCH_AVR && pir_obj_mod_is_func_sym(mod, sym_name))
+        PirObjRelocKind rk = ((target->arch == PIR_ARCH_AVR || target->arch == PIR_ARCH_PIC24) &&
+                              pir_obj_mod_is_func_sym(mod, sym_name))
                              ? PIR_REL_ABS16_PM : PIR_REL_ABS16;
         pir_obj_add_reloc(obj, sec_idx, off, sym, rk, sym_offset);
     } else {

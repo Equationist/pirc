@@ -39,6 +39,7 @@ static inline bool pir_arch_is_mcu16(PirArch arch) {
     return arch == PIR_ARCH_MSP430 || arch == PIR_ARCH_PIC18 ||
            arch == PIR_ARCH_PIC16  || arch == PIR_ARCH_I8051 ||
            arch == PIR_ARCH_Z80    || arch == PIR_ARCH_STM8  ||
+           arch == PIR_ARCH_I8086  || arch == PIR_ARCH_PIC24 ||
            pir_arch_is_mos65(arch);
 }
 

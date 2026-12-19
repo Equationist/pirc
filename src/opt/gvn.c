@@ -836,7 +836,8 @@ static bool fits_target_imm_for_op(const PirTargetSpec *target, PirOpcode op,
     if (op == PIR_OP_SHL || op == PIR_OP_SHR || op == PIR_OP_SAR ||
         (target && target->caps.has_hw_rot && (op == PIR_OP_ROTL || op == PIR_OP_ROTR) &&
          (arch == PIR_ARCH_X86_64 || arch == PIR_ARCH_I386 || arch == PIR_ARCH_THUMB2 ||
-          arch == PIR_ARCH_ARM64 || arch == PIR_ARCH_LOONGARCH64 || arch == PIR_ARCH_S390X))) {
+          arch == PIR_ARCH_ARM64 || arch == PIR_ARCH_LOONGARCH64 || arch == PIR_ARCH_S390X ||
+          arch == PIR_ARCH_I8086 || arch == PIR_ARCH_PIC24))) {
         return m < (uint64_t)bits;
     }
     bool is_add = (op == PIR_OP_ADD || op == PIR_OP_ADD_OVF_S || op == PIR_OP_ADD_OVF_U);
@@ -902,6 +903,8 @@ static bool fits_target_imm_for_op(const PirTargetSpec *target, PirOpcode op,
         case PIR_ARCH_MOS6502:
         case PIR_ARCH_MOS65C02:
         case PIR_ARCH_MOS65816:
+        case PIR_ARCH_I8086:
+        case PIR_ARCH_PIC24:
             return (is_add || is_sub || is_log || is_cmp) && bits <= 16u;
         case PIR_ARCH_RV32:
         case PIR_ARCH_RV32EC:
@@ -970,7 +973,8 @@ static void propagate_int_imms(GvnCtx *ctx, PirInst *ins) {
     bool is_m68k  = (arch == PIR_ARCH_M68K);
     bool is_xt    = (arch == PIR_ARCH_XTENSA);
     bool is_msp   = (arch == PIR_ARCH_MSP430 || arch == PIR_ARCH_I8051 || arch == PIR_ARCH_Z80 ||
-                     arch == PIR_ARCH_STM8 || pir_arch_is_mos65(arch));
+                     arch == PIR_ARCH_STM8 || arch == PIR_ARCH_I8086 || arch == PIR_ARCH_PIC24 ||
+                     pir_arch_is_mos65(arch));
     bool is_avr   = (arch == PIR_ARCH_AVR || arch == PIR_ARCH_PIC18 || arch == PIR_ARCH_PIC16);
     if (ins->op == PIR_OP_INTTOPTR && ins->operand_count == 1u &&
         ins->operands[0].kind == PIR_OPER_VAL) {

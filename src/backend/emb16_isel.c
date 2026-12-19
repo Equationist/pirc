@@ -45,6 +45,9 @@ typedef struct {
     bool        const_mul_31;
     bool        const_mul_shift_add;
     bool        has_hw_udiv;
+    bool        has_hw_sdiv;
+    bool        has_hw_bitops;
+    bool        has_hw_rot;
     bool        sp_below_tos;
     bool        use_ret_pcopy;
 } Emb16IselCfg;
@@ -633,6 +636,50 @@ static void isel_div_rem(Emb16ISelCtx *c, const PirInst *inst, uint32_t loc) {
             mop_vreg_def(dst), mop_vreg_use(a), mop_vreg_use(b));
         dv.aux_id = is_rem ? 1u : 0u;
         emit(c, dv);
+        return;
+    }
+
+    /* Hardware signed div/rem (PIC24 REPEAT #17; DIV.S). */
+    if (is_s && c->cfg->has_hw_sdiv) {
+        MVReg a = mat_ext16(c, &inst->operands[0], w, true, loc);
+        MVReg b = mat_ext16(c, &inst->operands[1], w, true, loc);
+        if (!(inst->flags & PIR_FLAG_UNSAFE)) {
+            emit_trap_if_cmp_imm(c, b, 0u, MCOND_EQ, 2u, loc);
+        }
+        MVReg is_min_m1 = MVREG_NONE;
+        MVReg div_b = b;
+        if (!(inst->flags & PIR_FLAG_UNSAFE)) {
+            uint16_t min_u = (w == 1u) ? (uint16_t)0xFF80u : (uint16_t)0x8000u;
+            MVReg eq_min = new_gp(c), eq_m1 = new_gp(c);
+            emit(c, minst_make_4(MI_AVR_CMP_SET, 2u, loc,
+                mop_vreg_def(eq_min), mop_vreg_use(a), mop_imm((int64_t)min_u), mop_cond(MCOND_EQ)));
+            emit(c, minst_make_4(MI_AVR_CMP_SET, 2u, loc,
+                mop_vreg_def(eq_m1), mop_vreg_use(b), mop_imm((int64_t)0xFFFFu), mop_cond(MCOND_EQ)));
+            is_min_m1 = new_gp(c);
+            emit(c, minst_make_3(MI_AVR_AND, 1u, loc,
+                mop_vreg_def(is_min_m1), mop_vreg_use(eq_min), mop_vreg_use(eq_m1)));
+            if (inst->flags & PIR_FLAG_WRAP) {
+                MVReg one_r = new_gp(c);
+                emit_li(c, one_r, 1u, 2u, loc);
+                div_b = new_gp(c);
+                emit(c, minst_make_4(MI_AVR_SELECT, 2u, loc,
+                    mop_vreg_def(div_b), mop_vreg_use(is_min_m1), mop_vreg_use(one_r), mop_vreg_use(b)));
+            } else {
+                emit_trap_if_nz(c, is_min_m1, 1u, loc);
+            }
+        }
+        MVReg res = (is_min_m1 != MVREG_NONE && (inst->flags & PIR_FLAG_WRAP)) ? new_gp(c) : dst;
+        MInst dv = minst_make_3(MI_AVR_UDIV, 2u, loc,
+            mop_vreg_def(res), mop_vreg_use(a), mop_vreg_use(div_b));
+        dv.aux_id    = is_rem ? 1u : 0u;
+        dv.is_signed = true;
+        emit(c, dv);
+        if (is_min_m1 != MVREG_NONE && (inst->flags & PIR_FLAG_WRAP)) {
+            MVReg wrap_v = new_gp(c);
+            emit_li(c, wrap_v, is_rem ? 0u : ((w == 1u) ? (uint16_t)0xFF80u : (uint16_t)0x8000u), 2u, loc);
+            emit(c, minst_make_4(MI_AVR_SELECT, 2u, loc,
+                mop_vreg_def(dst), mop_vreg_use(is_min_m1), mop_vreg_use(wrap_v), mop_vreg_use(res)));
+        }
         return;
     }
 
@@ -1475,10 +1522,64 @@ static void emb16_isel_inst(Emb16ISelCtx *c, PirInstId iid) {
         case PIR_OP_DBG_VALUE:
             return;
 
+        case PIR_OP_CLZ:
+        case PIR_OP_CTZ:
+        case PIR_OP_POPCNT:
+        case PIR_OP_BSWAP:
+            if (c->cfg->has_hw_bitops) {
+                MVReg dst = c->val_vreg[inst->results[0]];
+                uint8_t w = emb16_val_width(inst->ty);
+                MVReg src = mat_op(c, &inst->operands[0], loc);
+                MInst bi = minst_make_2(MI_AVR_BITOP, w, loc, mop_vreg_def(dst), mop_vreg_use(src));
+                bi.aux_id = (inst->op == PIR_OP_CLZ)    ? 0u
+                          : (inst->op == PIR_OP_CTZ)    ? 1u
+                          : (inst->op == PIR_OP_BSWAP)  ? 2u : 3u;
+                emit(c, bi);
+                return;
+            }
+            pir_diag_error(c->diag, inst->src_line, 0u,
+                           "%s: unlowered PIR opcode %u in @%s",
+                           c->cfg->diag_name, (unsigned)inst->op, c->fn->name);
+            c->ok = false;
+            return;
+
+        case PIR_OP_ROTL:
+        case PIR_OP_ROTR:
+            if (c->cfg->has_hw_rot) {
+                MVReg dst = c->val_vreg[inst->results[0]];
+                uint8_t w = emb16_val_width(inst->ty);
+                MVReg src = mat_op(c, &inst->operands[0], loc);
+                bool is_r = (inst->op == PIR_OP_ROTR);
+                uint16_t rk = 0u;
+                if (emb16_try_eval_const16(c, &inst->operands[1], &rk)) {
+                    uint16_t mask = (w == 1u) ? 7u : 15u;
+                    rk &= mask;
+                    if (rk == 0u) {
+                        emit_copy(c, dst, src, loc);
+                    } else {
+                        MInst bi = minst_make_3(MI_AVR_BITOP, w, loc,
+                            mop_vreg_def(dst), mop_vreg_use(src), mop_imm((int64_t)rk));
+                        bi.aux_id = is_r ? 7u : 6u;
+                        emit(c, bi);
+                    }
+                } else {
+                    MVReg amt = mat_op(c, &inst->operands[1], loc);
+                    MInst bi = minst_make_3(MI_AVR_BITOP, w, loc,
+                        mop_vreg_def(dst), mop_vreg_use(src), mop_vreg_use(amt));
+                    bi.aux_id = is_r ? 5u : 4u;
+                    emit(c, bi);
+                }
+                return;
+            }
+            pir_diag_error(c->diag, inst->src_line, 0u,
+                           "%s: unlowered PIR opcode %u in @%s",
+                           c->cfg->diag_name, (unsigned)inst->op, c->fn->name);
+            c->ok = false;
+            return;
+
         case PIR_OP_ADD_OVF_S: case PIR_OP_ADD_OVF_U: case PIR_OP_SUB_OVF_S: case PIR_OP_SUB_OVF_U:
         case PIR_OP_MUL_OVF_S: case PIR_OP_MUL_OVF_U:
         case PIR_OP_ADD_CARRY: case PIR_OP_SUB_BORROW:
-        case PIR_OP_CLZ: case PIR_OP_CTZ: case PIR_OP_POPCNT: case PIR_OP_BSWAP:
         case PIR_OP_FADD: case PIR_OP_FSUB: case PIR_OP_FMUL: case PIR_OP_FDIV: case PIR_OP_FNEG:
         case PIR_OP_FCMP_OEQ: case PIR_OP_FCMP_ONE: case PIR_OP_FCMP_OLT: case PIR_OP_FCMP_OLE:
         case PIR_OP_FCMP_OGT: case PIR_OP_FCMP_OGE: case PIR_OP_FCMP_UEQ: case PIR_OP_FCMP_UNE:
@@ -1495,7 +1596,7 @@ static void emb16_isel_inst(Emb16ISelCtx *c, PirInstId iid) {
         case PIR_OP_NEG: case PIR_OP_NOT: case PIR_OP_ABS:
         case PIR_OP_MIN_S: case PIR_OP_MIN_U: case PIR_OP_MAX_S: case PIR_OP_MAX_U:
         case PIR_OP_ADD_SAT_S: case PIR_OP_ADD_SAT_U: case PIR_OP_SUB_SAT_S: case PIR_OP_SUB_SAT_U:
-        case PIR_OP_ROTL: case PIR_OP_ROTR: case PIR_OP_BITREV:
+        case PIR_OP_BITREV:
         case PIR_OP_FABS: case PIR_OP_FMIN: case PIR_OP_FMAX: case PIR_OP_FSQRT: case PIR_OP_FMA:
         case PIR_OP_FLOOR: case PIR_OP_CEIL: case PIR_OP_FTRUNC: case PIR_OP_ROUND:
         case PIR_OP_RESUME:
@@ -1831,4 +1932,35 @@ bool pir_mos65_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
         .use_ret_pcopy         = false,
     };
     return emb16_isel_func(mod, fn, fn_index, target, &mos65_cfg, out_mf, diag);
+}
+
+bool pir_pic24_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
+                         const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag) {
+    static const Emb16IselCfg pic24_cfg = {
+        .diag_name             = "PIC24 backend",
+        .mul_wide_err_name     = NULL,
+        .arg_regs              = { PIC24_W0, PIC24_W1, PIC24_W2, PIC24_W3 },
+        .ind_call_preg         = PIC24_W7,
+        .cas_des_preg          = PIC24_W8,
+        .max_alloca_align      = 2u,
+        .split_func_sym_offset = true,
+        .has_hw_mul            = true,
+        .has_hw_mul_wide       = true,
+        .mul_early_clobber     = false,
+        .mul_imm8              = false,
+        .const_mul_neg1        = true,
+        .const_mul_5           = false,
+        .const_mul_9_17        = false,
+        .const_mul_6_10_12     = false,
+        .const_mul_7_15        = false,
+        .const_mul_31          = false,
+        .const_mul_shift_add   = false,
+        .has_hw_udiv           = true,
+        .has_hw_sdiv           = true,
+        .has_hw_bitops         = true,
+        .has_hw_rot            = true,
+        .sp_below_tos          = false,
+        .use_ret_pcopy         = true,
+    };
+    return emb16_isel_func(mod, fn, fn_index, target, &pic24_cfg, out_mf, diag);
 }

@@ -808,7 +808,8 @@ static bool op_is_native_scalar(const PirTargetSpec *target, PirOpcode op, PirTy
     uint8_t max_int = (c->max_int_bits > 0u) ? c->max_int_bits : 64u;
     if (op == PIR_OP_ROTL || op == PIR_OP_ROTR) {
         return c->has_hw_rot &&
-               ((ty.u.scalar == PIR_SCALAR_I32 && max_int >= 32u) ||
+               (((ty.u.scalar == PIR_SCALAR_I8 || ty.u.scalar == PIR_SCALAR_I16) && max_int == 16u) ||
+                (ty.u.scalar == PIR_SCALAR_I32 && max_int >= 32u) ||
                 (ty.u.scalar == PIR_SCALAR_I64 && max_int >= 64u));
     }
     if (op == PIR_OP_BITREV) {

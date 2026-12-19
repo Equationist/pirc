@@ -1240,7 +1240,15 @@ static inline bool is_ip16_pir_target(void) {
          strncmp(t, "stm8", 4) == 0 ||
          strncmp(t, "mos65", 5) == 0 ||
          strncmp(t, "6502", 4) == 0 ||
-         strncmp(t, "65816", 5) == 0;
+         strncmp(t, "65816", 5) == 0 ||
+         strncmp(t, "i8086", 5) == 0 ||
+         strncmp(t, "8086", 4) == 0 ||
+         strncmp(t, "ia16", 4) == 0 ||
+         strncmp(t, "i8088", 5) == 0 ||
+         strncmp(t, "8088", 4) == 0 ||
+         strncmp(t, "pic24", 5) == 0 ||
+         strncmp(t, "dspic", 5) == 0 ||
+         strncmp(t, "pic30", 5) == 0;
 }
 
 static inline bool is_llp64_pir_target(void) {

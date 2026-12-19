@@ -135,6 +135,8 @@ I8051_SIM="$TMP/tools/i8051_as_sim"
 Z80_TOOL="$TMP/tools/z80_tool"
 STM8_TOOL="$TMP/tools/stm8_elf_tool"
 MOS65_SIM="$TMP/tools/mos65_as_sim"
+I8086_TOOL="$TMP/tools/i8086_tool"
+PIC24_SIM="$TMP/tools/pic24_sim"
 S390_LD="$TMP/tools/s390x_ld"
 SPARC32_LD="$TMP/tools/sparc32_ld"
 WIN_X64_RUN="$TMP/tools/win64_coff_run"
@@ -149,6 +151,8 @@ cc -std=c99 -O2 "$ROOT/tests/i8051_exec/i8051_as_sim.c" -o "$I8051_SIM"
 cc -std=c99 -O2 "$ROOT/tests/z80_exec/z80_tool.c" -o "$Z80_TOOL"
 cc -std=c99 -O2 "$ROOT/tests/stm8_exec/stm8_elf_tool.c" -o "$STM8_TOOL"
 cc -std=c99 -O2 "$ROOT/tests/mos65_exec/mos65_as_sim.c" -o "$MOS65_SIM"
+cc -std=c99 -O2 "$ROOT/tests/i8086_exec/i8086_tool.c" -o "$I8086_TOOL"
+cc -std=c99 -O2 "$ROOT/tests/pic24_exec/pic24_sim.c" -o "$PIC24_SIM"
 cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 "$ROOT/tests/s390x_exec/s390x_ld.c" -o "$S390_LD"
 cc -std=c99 -O2 "$ROOT/tests/sparc32_exec/sparc32_ld.c" -o "$SPARC32_LD"
 
@@ -216,6 +220,8 @@ target_to_key() {
         mos6502-*)                    echo "mos6502" ;;
         mos65c02-*)                   echo "mos65c02" ;;
         mos65816-*)                   echo "mos65816" ;;
+        i8086-*)                      echo "i8086" ;;
+        pic24-*)                      echo "pic24" ;;
         *)                            echo "unknown" ;;
     esac
 }
@@ -306,6 +312,8 @@ elif [ "$MODE" = "arch-rep" ]; then
         "mos6502-unknown-elf"
         "mos65c02-unknown-elf"
         "mos65816-unknown-elf"
+        "i8086-unknown-elf"
+        "pic24-unknown-elf"
     )
 else
     while IFS= read -r t; do
@@ -479,6 +487,16 @@ EOF
         mos65816)
             "$PIRC" --target=mos65816-unknown-elf -O2 -S "$ROOT/runtime/pir_rt_mos65.pir" -o "$RT/mos65816_pir.s" &&
             "$PIRC" --target=mos65816-unknown-elf -O2 -S "$ROOT/runtime/pir_rt_xtensa_sf.pir" -o "$RT/mos65816_sf.s" ;;
+        i8086)
+            "$I8086_TOOL" --emit-crt --i32  "$RT/i8086_crt_i32.o" &&
+            "$I8086_TOOL" --emit-crt --sret "$RT/i8086_crt_sret.o" &&
+            "$PIRC" --target=i8086-unknown-elf -O2 -c "$ROOT/runtime/pir_rt_mcu16.pir" -o "$RT/i8086_pir.o" &&
+            "$PIRC" --target=i8086-unknown-elf -O2 -c "$ROOT/runtime/pir_rt_xtensa_sf.pir" -o "$RT/i8086_sf.o" ;;
+        pic24)
+            "$PIC24_SIM" --emit-crt --i32  "$RT/pic24_crt_i32.o" &&
+            "$PIC24_SIM" --emit-crt --sret "$RT/pic24_crt_sret.o" &&
+            "$PIRC" --target=pic24-unknown-elf -O2 -c "$ROOT/runtime/pir_rt_mcu16.pir" -o "$RT/pic24_pir.o" &&
+            "$PIRC" --target=pic24-unknown-elf -O2 -c "$ROOT/runtime/pir_rt_xtensa_sf.pir" -o "$RT/pic24_sf.o" ;;
         *) return 1 ;;
     esac || return 1
     touch "$TMP/rt/${key}.ready"
@@ -1358,6 +1376,46 @@ run_one_cell() {
                 rc=0
                 "$PIR_TIMEOUT" --stdout "$wdir/sim.out" --stderr "$err_f" --timeout-rc 255 20 \
                     "$MOS65_SIM" --cpu="$mcpu" --max-steps 80000000 "$m_rt" "$RT/${key}_pir.s" "$RT/${key}_sf.s" "$asm" </dev/null || rc=$?
+                status="EXEC"
+            fi ;;
+        i8086)
+            local q_i86
+            q_i86="$(find_tool qemu-system-i386 || true)"
+            local crt_i86="$RT/i8086_crt_i32.o"
+            if grep -qE '^[[:space:]]*\.proc[[:space:]]+.*@main[[:space:]]*\([^)]*\)[[:space:]]*:[[:space:]]*i32' "$comb_pir" && \
+               ! grep -qE '^[[:space:]]*\.proc[[:space:]]+.*@main[[:space:]]*\([^)]*\)[[:space:]]*:[[:space:]]*i32.*cc[[:space:]]+"c"' "$comb_pir"; then
+                crt_i86="$RT/i8086_crt_sret.o"
+            fi
+            if [ -z "$q_i86" ]; then status="NO_EMU"
+            elif ! "$PIRC" --target="$tgt" "$OPT" -c "$comb_pir" -o "$obj" >"$err_f" 2>&1; then status="CG_FAIL"
+            elif ! "$LD_BIN" --gc-sections -T "$ROOT/runtime/i8086.ld" "$crt_i86" "$obj" "$RT/i8086_pir.o" "$RT/i8086_sf.o" -o "$elf" >"$err_f" 2>&1; then status="LINK_FAIL"
+            elif ! "$I8086_TOOL" --elf2floppy "$elf" "$wdir/prog.img" >"$err_f" 2>&1; then status="LINK_FAIL"
+            else
+                rm -f "$wdir/sim.out" "$wdir/ec.bin"
+                "$PIR_TIMEOUT" 15 "$q_i86" -M isapc -cpu 486 -m 16M \
+                    -display none -monitor none -serial none -no-reboot \
+                    -drive "format=raw,file=$wdir/prog.img,if=floppy,index=0" \
+                    -chardev "file,id=out0,path=$wdir/sim.out" \
+                    -device "isa-debugcon,iobase=0xe9,chardev=out0" \
+                    -chardev "file,id=ec0,path=$wdir/ec.bin" \
+                    -device "isa-debugcon,iobase=0xea,chardev=ec0" \
+                    -device "isa-debug-exit,iobase=0x501,iosize=1" \
+                    >/dev/null 2>"$err_f" || true
+                [ -s "$wdir/ec.bin" ] && rc="$(od -An -tu1 -N1 "$wdir/ec.bin" | tr -d ' \t\r\n')"
+                status="EXEC"
+            fi ;;
+        pic24)
+            local crt_p24="$RT/pic24_crt_i32.o"
+            if grep -qE '^[[:space:]]*\.proc[[:space:]]+.*@main[[:space:]]*\([^)]*\)[[:space:]]*:[[:space:]]*i32' "$comb_pir" && \
+               ! grep -qE '^[[:space:]]*\.proc[[:space:]]+.*@main[[:space:]]*\([^)]*\)[[:space:]]*:[[:space:]]*i32.*cc[[:space:]]+"c"' "$comb_pir"; then
+                crt_p24="$RT/pic24_crt_sret.o"
+            fi
+            if ! "$PIRC" --target="$tgt" "$OPT" -c "$comb_pir" -o "$obj" >"$err_f" 2>&1; then status="CG_FAIL"
+            elif ! "$LD_BIN" --gc-sections -T "$ROOT/runtime/pic24.ld" "$crt_p24" "$obj" "$RT/pic24_pir.o" "$RT/pic24_sf.o" -o "$elf" >"$err_f" 2>&1; then status="LINK_FAIL"
+            else
+                rc=0
+                "$PIR_TIMEOUT" --stdout "$wdir/sim.out" --stderr "$err_f" --timeout-rc 255 20 \
+                    "$PIC24_SIM" --max-steps 80000000 "$elf" </dev/null || rc=$?
                 status="EXEC"
             fi ;;
         *)

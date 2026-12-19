@@ -414,6 +414,9 @@ static bool wide_ret_uses_multiret(const PirTargetSpec *target,
         pir_abi_ret_uses_hidden_sret(target, pir_type_scalar(PIR_SCALAR_I128))) {
         return false;
     }
+    if (spec->kind == WIDE_KIND_I64 && target->arch == PIR_ARCH_I8086) {
+        return false;
+    }
     return true;
 }
 
@@ -1312,11 +1315,20 @@ static bool emit_div_rem_wide(WideCtx *ctx, const PirInst *copy,
                       : (copy->op == PIR_OP_DIV_U) ? ctx->spec->div_u_fn
                       : (copy->op == PIR_OP_REM_S) ? ctx->spec->rem_s_fn
                       : ctx->spec->rem_u_fn;
+    bool div_sret = (ctx->spec->kind == WIDE_KIND_I128) ||
+                    (ctx->spec->kind == WIDE_KIND_I64 &&
+                     !wide_ret_uses_multiret(ctx->target, ctx->spec, PIR_CC_C, 1u));
     PirFuncId hid;
-    if (ctx->spec->kind == WIDE_KIND_I128) {
+    if (div_sret) {
         PirType ptys[5] = { ctx->tptr, th, th, th, th };
         hid = pir_ensure_verified_extern_func(ctx->mod, hname, ptys, 5u, ctx->tvoid,
-                                              ctx->ln, "i128 division lowering", ctx->diag);
+                                              ctx->ln, "wide division lowering", ctx->diag);
+        if (hid != PIR_INVALID_ID && ctx->spec->kind == WIDE_KIND_I64 &&
+            is_16bit_mcu(ctx->target->arch)) {
+            PirFunction *h = &ctx->mod->funcs.data[hid];
+            h->params[1].abi_group_words = 2u;
+            h->params[3].abi_group_words = 2u;
+        }
     } else {
         hid = ensure_div_pair_helper(ctx->mod, ctx->target, ctx->spec, hname, ctx->ln, ctx->diag);
     }
@@ -1327,8 +1339,8 @@ static bool emit_div_rem_wide(WideCtx *ctx, const PirInst *copy,
     PirValueId lres0 = wrap_sel ? pir_fn_new_val(ctx->mod, ctx->fn, "dvl", th, ctx->blk, PIR_INVALID_ID, 0u) : rlo;
     PirValueId lres1 = wrap_sel ? pir_fn_new_val(ctx->mod, ctx->fn, "dvh", th, ctx->blk, PIR_INVALID_ID, 1u) : rhi;
 
-    if (ctx->spec->kind == WIDE_KIND_I128) {
-        /* __pir_*ti3 runtime/interpreter helpers take explicit (out, alo, ahi, blo, bhi). */
+    if (div_sret) {
+        /* sret div/rem runtime helpers take explicit (out, alo, ahi, blo, bhi). */
         PirValueId obuf = w_alloca(ctx, "div_out", ctx->spec->wide_bytes, ctx->def_al);
         PirInst hc = pir_make_inst(PIR_OP_CALL, ctx->tvoid, ctx->ln, ctx->lc);
         hc.flags         = PIR_FLAG_NOUNWIND;
@@ -1340,6 +1352,10 @@ static bool emit_div_rem_wide(WideCtx *ctx, const PirInst *copy,
         hc.operands[3]   = ahi;
         hc.operands[4]   = call_blo;
         hc.operands[5]   = call_bhi;
+        if (ctx->spec->kind == WIDE_KIND_I64 && is_16bit_mcu(ctx->target->arch)) {
+            hc.operands[2].call_group_words = 2u;
+            hc.operands[4].call_group_words = 2u;
+        }
         pir_fn_append_inst(ctx->fn, ctx->out, hc);
         emit_pair_load(ctx, pir_op_val(obuf, ctx->tptr), ctx->def_al, 0u, lres0, lres1);
     } else {

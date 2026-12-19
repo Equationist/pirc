@@ -214,6 +214,20 @@ bool pir_stm8_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_stm8_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
 void pir_stm8_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
 
+/* Intel 8086 Real Mode (16-bit Little-Endian CISC) backend passes */
+bool pir_i8086_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
+                         const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
+bool pir_i8086_frame_lower(MFunc *mf, PirDiag *diag);
+void pir_i8086_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+void pir_i8086_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
+
+/* Microchip PIC24 / dsPIC (16-bit Modified Harvard RISC, W0..W15) backend passes */
+bool pir_pic24_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
+                         const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
+bool pir_pic24_frame_lower(MFunc *mf, PirDiag *diag);
+void pir_pic24_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+void pir_pic24_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
+
 /* Top-level backend drivers: lower every defined function to post-regalloc MFunc
  * and stream through either the text assembly emitter or direct object emitter. */
 bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,

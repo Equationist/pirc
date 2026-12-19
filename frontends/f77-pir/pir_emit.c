@@ -257,7 +257,11 @@ static void pir_fallback_target_info(const char *triple, PirCommonTargetInfo *ou
                strncmp(arch, "stm8", 4) == 0 || strncmp(arch, "mos", 3) == 0 ||
                strcmp(arch, "6502") == 0 || strncmp(arch, "65c02", 5) == 0 ||
                strcmp(arch, "w65c02") == 0 || strcmp(arch, "65816") == 0 ||
-               strcmp(arch, "w65816") == 0 || strcmp(arch, "65c816") == 0) {
+               strcmp(arch, "w65816") == 0 || strcmp(arch, "65c816") == 0 ||
+               strcmp(arch, "i8086") == 0 || strcmp(arch, "8086") == 0 ||
+               strcmp(arch, "ia16") == 0 || strcmp(arch, "i8088") == 0 ||
+               strcmp(arch, "8088") == 0 || strncmp(arch, "pic24", 5) == 0 ||
+               strncmp(arch, "dspic", 5) == 0 || strcmp(arch, "pic30") == 0) {
         out->ptr_bytes = 2;
         out->ptr_align = 2;
         out->c_int_bytes = 2;

@@ -241,6 +241,23 @@ static bool get_elf_arch_info(const PirTargetSpec *target, ElfArchInfo *out) {
             out->r_abs16   = 2u;
             out->r_rel32   = 0u;
             return true;
+        case PIR_ARCH_I8086:
+            out->e_machine = ELF_EM_386;
+            out->is_64     = false;
+            out->use_rel   = false; /* SHT_RELA preserves full addends for R_386_16 / R_386_PC16 */
+            out->e_flags   = EF_I8086_REAL;
+            out->r_abs32   = 1u;          /* R_386_32 */
+            out->r_abs16   = R_386_16;    /* 20 */
+            out->r_rel32   = 2u;          /* R_386_PC32 */
+            return true;
+        case PIR_ARCH_PIC24:
+            out->e_machine  = ELF_EM_DSPIC;
+            out->is_64      = false;
+            out->r_abs32    = R_DSPIC_32;
+            out->r_abs16    = R_DSPIC_16;
+            out->r_abs16_pm = R_DSPIC_16_PM;
+            out->r_rel32    = 0u;
+            return true;
         default:
             return false;
     }
