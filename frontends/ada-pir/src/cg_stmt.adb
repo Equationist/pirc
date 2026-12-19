@@ -1928,19 +1928,240 @@ package body Cg_Stmt is
             VInfo.Ada_Type   := Ada_T;
             VInfo.Align      := Iter_Al;
             VInfo.Owner_Subp := Ctx.Cur_Subp_Key;
-            -- Record static loop bounds on read-only Ada loop parameter for sound bounds-check elimination!
-            if KIND (Rng_Node) = DN_RANGE then
-               declare
-                  V1 : constant TREE := Safe_SM_Value (D (AS_EXP1, Rng_Node));
-                  V2 : constant TREE := Safe_SM_Value (D (AS_EXP2, Rng_Node));
+            -- Record static & dynamic array-bound provenance on read-only Ada loop parameter
+            -- for sound bounds-check elimination!
+            declare
+               procedure Infer_Arr_Bound
+                 (E       : TREE;
+                  Want_Lo : Boolean;
+                  Arr_Key : out Unsigned_32;
+                  Arr_Dim : out Natural;
+                  Depth   : Natural := 0)
+               is
                begin
-                  if Has_Static_Val (V1) and then Has_Static_Val (V2) then
-                     VInfo.Has_Static_Rng := True;
-                     VInfo.Rng_Lo := Eval_Int64 (V1);
-                     VInfo.Rng_Hi := Eval_Int64 (V2);
+                  Arr_Key := 0;
+                  Arr_Dim := 0;
+                  if Is_Void_Tree (E) or else Depth > 4 then
+                     return;
                   end if;
-               end;
-            end if;
+                  if KIND (E) = DN_PARENTHESIZED then
+                     Infer_Arr_Bound (D (AS_EXP, E), Want_Lo, Arr_Key, Arr_Dim, Depth + 1);
+                     return;
+                  elsif KIND (E) = DN_ATTRIBUTE then
+                     declare
+                        AID : constant TREE := D (AS_USED_NAME_ID, E);
+                        Pfx : constant TREE := D (AS_NAME, E);
+                        Arg : constant TREE := D (AS_EXP, E);
+                        Dim : Natural := 1;
+                        K   : Unsigned_32;
+                     begin
+                        if not Is_Void_Tree (AID) then
+                           declare
+                              AName : constant String := Sym_Name (AID);
+                           begin
+                              if (Want_Lo and then AName = "FIRST")
+                                or else (not Want_Lo and then AName = "LAST")
+                              then
+                                 if not Is_Void_Tree (Arg) then
+                                    if Has_Static_Val (Safe_SM_Value (Arg)) then
+                                       declare
+                                          DV : constant Integer_64 := Eval_Int64 (Safe_SM_Value (Arg));
+                                       begin
+                                          if DV >= 1 and then DV <= Integer_64 (Max_Array_Dims) then
+                                             Dim := Natural (DV);
+                                          else
+                                             return;
+                                          end if;
+                                       end;
+                                    else
+                                       return;
+                                    end if;
+                                 end if;
+                                 K := Extract_Immut_Arr_Key (Ctx, Pfx);
+                                 if K /= 0 then
+                                    Arr_Key := K;
+                                    Arr_Dim := Dim;
+                                 end if;
+                              end if;
+                           end;
+                        end if;
+                     end;
+                  elsif KIND (E) = DN_USED_OBJECT_ID then
+                     declare
+                        DK : constant Unsigned_32 :=
+                          Tree_Key (Canonical_Def (Subst_Tree (Ctx, D (SM_DEFN, E))));
+                     begin
+                        if Var_Maps.Contains (Ctx.Vars, DK) then
+                           declare
+                              VI : constant Var_Info := Var_Maps.Element (Ctx.Vars, DK);
+                           begin
+                              if Want_Lo and then VI.Lo_Arr_Key /= 0 then
+                                 Arr_Key := VI.Lo_Arr_Key;
+                                 Arr_Dim := VI.Lo_Arr_Dim;
+                              elsif not Want_Lo and then VI.Hi_Arr_Key /= 0 then
+                                 Arr_Key := VI.Hi_Arr_Key;
+                                 Arr_Dim := VI.Hi_Arr_Dim;
+                              end if;
+                           end;
+                        end if;
+                     end;
+                  elsif Ctx.Enable_Checks and then KIND (E) = DN_FUNCTION_CALL then
+                     declare
+                        FN_Def : constant TREE :=
+                          Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (D (AS_NAME, E))));
+                        ET     : constant TREE := Subst_Resolve_Type (Ctx, D (SM_EXP_TYPE, E));
+                     begin
+                        if not Is_Void_Tree (FN_Def)
+                          and then KIND (FN_Def) = DN_BLTN_OPERATOR_ID
+                          and then not Is_Void_Tree (ET)
+                          and then Is_Integer_Type (ET)
+                        then
+                           declare
+                              Op_P   : constant Integer := DI (SM_OPERATOR, FN_Def);
+                              NP     : constant TREE := D (SM_NORMALIZED_PARAM_S, E);
+                              PL     : SEQ_TYPE;
+                              A1, A2 : TREE := CONST_VOID;
+                              CV     : Integer_64;
+                              Ovf    : Boolean;
+                           begin
+                              if (Want_Lo and then Op_P = 13) or else (not Want_Lo and then Op_P = 14) then
+                                 if not Is_Void_Tree (NP) and then not IS_EMPTY (LIST (NP)) then
+                                    PL := LIST (NP);
+                                 else
+                                    PL := LIST (D (AS_GENERAL_ASSOC_S, E));
+                                 end if;
+                                 if not IS_EMPTY (PL) then POP (PL, A1); end if;
+                                 if not IS_EMPTY (PL) then POP (PL, A2); end if;
+                                 if not Is_Void_Tree (A1) and then (KIND (A1) = DN_ASSOC or else KIND (A1) = DN_NAMED) then
+                                    A1 := D (AS_EXP, A1);
+                                 end if;
+                                 if not Is_Void_Tree (A2) and then (KIND (A2) = DN_ASSOC or else KIND (A2) = DN_NAMED) then
+                                    A2 := D (AS_EXP, A2);
+                                 end if;
+                                 if not Is_Void_Tree (A1) and then not Is_Void_Tree (A2) then
+                                    if Has_Static_Val (Safe_SM_Value (A2)) then
+                                       Eval_Int64_Checked (Safe_SM_Value (A2), CV, Ovf);
+                                       if not Ovf and then CV >= 0 then
+                                          Infer_Arr_Bound (A1, Want_Lo, Arr_Key, Arr_Dim, Depth + 1);
+                                       end if;
+                                    elsif Want_Lo and then Op_P = 13 and then Has_Static_Val (Safe_SM_Value (A1)) then
+                                       Eval_Int64_Checked (Safe_SM_Value (A1), CV, Ovf);
+                                       if not Ovf and then CV >= 0 then
+                                          Infer_Arr_Bound (A2, Want_Lo, Arr_Key, Arr_Dim, Depth + 1);
+                                       end if;
+                                    end if;
+                                 end if;
+                              end if;
+                           end;
+                        end if;
+                     end;
+                  end if;
+               end Infer_Arr_Bound;
+            begin
+               if KIND (Rng_Node) = DN_RANGE then
+                  declare
+                     E1 : constant TREE := D (AS_EXP1, Rng_Node);
+                     E2 : constant TREE := D (AS_EXP2, Rng_Node);
+                     V1 : constant TREE := Safe_SM_Value (E1);
+                     V2 : constant TREE := Safe_SM_Value (E2);
+                  begin
+                     if Has_Static_Val (V1) and then Has_Static_Val (V2) then
+                        VInfo.Has_Static_Rng := True;
+                        VInfo.Rng_Lo := Eval_Int64 (V1);
+                        VInfo.Rng_Hi := Eval_Int64 (V2);
+                     end if;
+                     Infer_Arr_Bound (E1, True, VInfo.Lo_Arr_Key, VInfo.Lo_Arr_Dim);
+                     Infer_Arr_Bound (E2, False, VInfo.Hi_Arr_Key, VInfo.Hi_Arr_Dim);
+                  end;
+               elsif KIND (Rng_Node) = DN_RANGE_ATTRIBUTE then
+                  declare
+                     Pfx : constant TREE := D (AS_NAME, Rng_Node);
+                     Arg : constant TREE := D (AS_EXP, Rng_Node);
+                     Dim : Natural := 1;
+                     OkD : Boolean := True;
+                     K   : Unsigned_32;
+                  begin
+                     if not Is_Void_Tree (Arg) then
+                        if Has_Static_Val (Safe_SM_Value (Arg)) then
+                           declare
+                              DV : constant Integer_64 := Eval_Int64 (Safe_SM_Value (Arg));
+                           begin
+                              if DV >= 1 and then DV <= Integer_64 (Max_Array_Dims) then
+                                 Dim := Natural (DV);
+                              else
+                                 OkD := False;
+                              end if;
+                           end;
+                        else
+                           OkD := False;
+                        end if;
+                     end if;
+                     if OkD then
+                        K := Extract_Immut_Arr_Key (Ctx, Pfx);
+                        if K /= 0 then
+                           VInfo.Lo_Arr_Key := K;
+                           VInfo.Lo_Arr_Dim := Dim;
+                           VInfo.Hi_Arr_Key := K;
+                           VInfo.Hi_Arr_Dim := Dim;
+                        end if;
+                     end if;
+                  end;
+               elsif KIND (Rng_Node) = DN_DISCRETE_SUBTYPE then
+                  declare
+                     SI : constant TREE := D (AS_SUBTYPE_INDICATION, Rng_Node);
+                     CN : TREE := CONST_VOID;
+                  begin
+                     if not Is_Void_Tree (SI) and then KIND (SI) = DN_SUBTYPE_INDICATION then
+                        CN := D (AS_CONSTRAINT, SI);
+                     end if;
+                     if not Is_Void_Tree (CN) and then KIND (CN) = DN_RANGE then
+                        declare
+                           V1 : constant TREE := Safe_SM_Value (D (AS_EXP1, CN));
+                           V2 : constant TREE := Safe_SM_Value (D (AS_EXP2, CN));
+                        begin
+                           if Has_Static_Val (V1) and then Has_Static_Val (V2) then
+                              VInfo.Has_Static_Rng := True;
+                              VInfo.Rng_Lo := Eval_Int64 (V1);
+                              VInfo.Rng_Hi := Eval_Int64 (V2);
+                           end if;
+                        end;
+                     elsif Is_Void_Tree (CN) and then not Is_Void_Tree (SI) then
+                        declare
+                           NM     : TREE := SI;
+                           Def    : TREE := CONST_VOID;
+                           TS     : TREE := CONST_VOID;
+                           RTS    : TREE := CONST_VOID;
+                           St     : Boolean := False;
+                           Lo, Hi : Integer_64 := 0;
+                           SR_Inf : Saved_Range_Info;
+                           SR_Fnd : Boolean := False;
+                        begin
+                           if KIND (SI) = DN_SUBTYPE_INDICATION then
+                              NM := D (AS_NAME, SI);
+                           end if;
+                           if not Is_Void_Tree (NM) then
+                              Def := Get_Name_Defn (NM);
+                           end if;
+                           if not Is_Void_Tree (Def) then
+                              TS := Subst_Tree (Ctx, D (SM_TYPE_SPEC, Def));
+                              RTS := Resolve_Type_Spec (TS);
+                           end if;
+                           if not Is_Void_Tree (RTS) then
+                              Try_Lookup_Saved_Range (Ctx, RTS, SR_Inf, SR_Fnd);
+                              if not SR_Fnd then
+                                 Get_Discrete_Bounds (TS, St, Lo, Hi);
+                                 if St then
+                                    VInfo.Has_Static_Rng := True;
+                                    VInfo.Rng_Lo := Lo;
+                                    VInfo.Rng_Hi := Hi;
+                                 end if;
+                              end if;
+                           end if;
+                        end;
+                     end if;
+                  end;
+               end if;
+            end;
             VInfo.Captured_Slot := Lookup_Captured_Slot (Ctx, Tree_Key (Iter_Id));
             Var_Maps.Include (Ctx.Vars, Tree_Key (Iter_Id), VInfo);
             Maybe_Spill_To_Frame (Ctx, VInfo.Captured_Slot, Var_Reg);
@@ -1958,17 +2179,25 @@ package body Cg_Stmt is
 
             -- Check if upper/lower bound is statically safe from wrap (enables canonical 2-block loop for loop_vec/rotate!)
             declare
-               Can_Fast : Boolean := False;
-               Limit_V  : Integer_64 := 0;
-               Is_Uns   : constant Boolean := Is_Unsigned_Scalar (Ada_T, To_String (PT));
-               Step_Fl  : constant String := A83_Strings.Sel_Str (Is_Uns, "", " [unsafe_s]");
+               Can_Fast  : Boolean := False;
+               Has_Lim   : Boolean := False;
+               Limit_V   : Integer_64 := 0;
+               Is_Uns    : constant Boolean := Is_Unsigned_Scalar (Ada_T, To_String (PT));
+               Step_Fl   : constant String := A83_Strings.Sel_Str (Is_Uns, "", " [unsafe_s]");
+               -- P6-W6.4: Use emitted PIR type width, not Ada_T width (Emit_Discrete_Range may widen PT!)
+               Bits      : constant Natural := Int_Bits_Of_Pir (To_String (PT));
             begin
-               if KIND (Rng_Node) = DN_RANGE then
+               if VInfo.Has_Static_Rng then
+                  Has_Lim := True;
+                  if Is_Rev then
+                     Limit_V := VInfo.Rng_Lo;
+                  else
+                     Limit_V := VInfo.Rng_Hi;
+                  end if;
+               elsif KIND (Rng_Node) = DN_RANGE then
                   declare
                      Bound_N : TREE;
                      BV      : TREE;
-                     -- P6-W6.4: Use emitted PIR type width, not Ada_T width (Emit_Discrete_Range may widen PT!)
-                     Bits    : constant Natural := Int_Bits_Of_Pir (To_String (PT));
                   begin
                      if Is_Rev then
                         Bound_N := D (AS_EXP1, Rng_Node);
@@ -1977,39 +2206,42 @@ package body Cg_Stmt is
                      end if;
                      BV := Safe_SM_Value (Bound_N);
                      if Has_Static_Val (BV) then
+                        Has_Lim := True;
                         Limit_V := Eval_Int64 (BV);
-                        if Is_Uns then
-                           if not Is_Rev then
-                              if (Bits = 8 and then Limit_V < 255)
-                                or else (Bits = 16 and then Limit_V < 65535)
-                                or else (Bits = 32 and then Limit_V < 2147483647)
-                              then
-                                 Can_Fast := True;
-                              end if;
-                           else
-                              if Limit_V > 0 then
-                                 Can_Fast := True;
-                              end if;
-                           end if;
-                        elsif not Is_Rev then
-                           if (Bits = 32 and then Limit_V < 2147483647)
-                             or else (Bits = 64 and then Limit_V < Integer_64'Last)
-                             or else (Bits = 16 and then Limit_V < 32767)
-                             or else (Bits = 8 and then Limit_V < 127)
-                           then
-                              Can_Fast := True;
-                           end if;
-                        else
-                           if (Bits = 32 and then Limit_V > -2147483648)
-                             or else (Bits = 64 and then Limit_V > Integer_64'First)
-                             or else (Bits = 16 and then Limit_V > -32768)
-                             or else (Bits = 8 and then Limit_V > -128)
-                           then
-                              Can_Fast := True;
-                           end if;
-                        end if;
                      end if;
                   end;
+               end if;
+               if Has_Lim then
+                  if Is_Uns then
+                     if not Is_Rev then
+                        if (Bits = 8 and then Limit_V < 255)
+                          or else (Bits = 16 and then Limit_V < 65535)
+                          or else (Bits = 32 and then Limit_V < 2147483647)
+                        then
+                           Can_Fast := True;
+                        end if;
+                     else
+                        if Limit_V > 0 then
+                           Can_Fast := True;
+                        end if;
+                     end if;
+                  elsif not Is_Rev then
+                     if (Bits = 32 and then Limit_V < 2147483647)
+                       or else (Bits = 64 and then Limit_V < Integer_64'Last)
+                       or else (Bits = 16 and then Limit_V < 32767)
+                       or else (Bits = 8 and then Limit_V < 127)
+                     then
+                        Can_Fast := True;
+                     end if;
+                  else
+                     if (Bits = 32 and then Limit_V > -2147483648)
+                       or else (Bits = 64 and then Limit_V > Integer_64'First)
+                       or else (Bits = 16 and then Limit_V > -32768)
+                       or else (Bits = 8 and then Limit_V > -128)
+                     then
+                        Can_Fast := True;
+                     end if;
+                  end if;
                end if;
 
                if Can_Fast then

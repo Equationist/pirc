@@ -329,7 +329,7 @@ static bool pir_default_char_is_unsigned(void) {
            !strcmp(a, "thumbv7em") ||
            !strcmp(a, "thumbv6m") ||
            !strcmp(a, "riscv64") ||
-           !strcmp(a, "riscv32") ||
+           !strncmp(a, "riscv32", 7) ||
            !strcmp(a, "powerpc64le") ||
            !strcmp(a, "powerpc") ||
            !strcmp(a, "s390x");

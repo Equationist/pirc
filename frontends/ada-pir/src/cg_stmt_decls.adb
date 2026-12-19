@@ -1619,6 +1619,11 @@ package body Cg_Stmt_Decls is
                      Inherited_C := True;
                   else
                      Cg_Expr_Checks.Propagate_Saved_Constraints (Ctx, TS, MT_R, Inherited_C);
+                     if not Inherited_C and then Is_Scalar_Type (TS) and then Is_Scalar_Type (MT_R) then
+                        -- Unconstrained scalar subtype/derived decl inheriting a static parent range
+                        -- introduces no new range constraint to check against Mark_T.
+                        Inherited_C := True;
+                     end if;
                   end if;
                end if;
             end;

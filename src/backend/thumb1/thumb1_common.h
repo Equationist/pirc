@@ -296,6 +296,10 @@ static inline uint32_t t1_max_inst_bytes(bool has_fixed_fp, const MFunc *mf, con
                     ins->op == MI_T2_ANDI &&
                     (ins->ops[2].u.imm == 0xFF || ins->ops[2].u.imm == 0xFFFF)) ? 2u : 22u;
         case MI_T2_SHLI: case MI_T2_LSRI: case MI_T2_ASRI:
+            if (ins->op == MI_T2_LSRI && ins->aux_id == 1u) {
+                return (t1_is_lo(ins->ops[0].u.preg) && t1_is_lo(ins->ops[1].u.preg)) ? 10u : 20u;
+            }
+            return (t1_is_lo(ins->ops[0].u.preg) && t1_is_lo(ins->ops[1].u.preg)) ? 2u : 14u;
         case MI_T2_EXT: case MI_T2_NEG:
             return (t1_is_lo(ins->ops[0].u.preg) && t1_is_lo(ins->ops[1].u.preg)) ? 2u : 14u;
         case MI_T2_CMP_SET: case MI_T2_CMPI_SET: return 24u;

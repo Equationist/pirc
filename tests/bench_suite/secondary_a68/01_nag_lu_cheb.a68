@@ -1,0 +1,86 @@
+PROGRAM b01_nag_lu_cheb CONTEXT VOID USE standard
+BEGIN
+    { Secondary Algol 68RS Benchmark 01: NAG-Style Dense LU + Chebyshev Approximation
+      Exercises 2D rows ([,]REAL), pivoting, triangular solves, and Clenshaw evaluation. }
+
+    INT n = 128;
+    [1:n, 1:n]REAL a;
+    [1:n]REAL b;
+    [1:64]REAL cheb;
+
+    PROC lu_solve = (REF[,]REAL m, REF[]REAL rhs, INT sz) VOID:
+    BEGIN
+        FOR k TO sz - 1 DO
+            INT piv := k;
+            REAL maxv := ABS m[k, k];
+            FOR i FROM k + 1 TO sz DO
+                REAL v = ABS m[i, k];
+                IF v > maxv THEN maxv := v; piv := i FI
+            OD;
+            IF piv /= k THEN
+                FOR j TO sz DO
+                    REAL t = m[k, j];
+                    m[k, j] := m[piv, j];
+                    m[piv, j] := t
+                OD;
+                REAL tb = rhs[k]; rhs[k] := rhs[piv]; rhs[piv] := tb
+            FI;
+            FOR i FROM k + 1 TO sz DO
+                REAL fac = m[i, k] / m[k, k];
+                m[i, k] := fac;
+                FOR j FROM k + 1 TO sz DO
+                    m[i, j] MINUSAB fac * m[k, j]
+                OD
+            OD
+        OD;
+        FOR i FROM 2 TO sz DO
+            REAL s := rhs[i];
+            FOR j TO i - 1 DO s MINUSAB m[i, j] * rhs[j] OD;
+            rhs[i] := s
+        OD;
+        FOR i FROM sz BY -1 TO 1 DO
+            REAL s := rhs[i];
+            FOR j FROM i + 1 TO sz DO s MINUSAB m[i, j] * rhs[j] OD;
+            rhs[i] := s / m[i, i]
+        OD
+    END;
+
+    PROC clenshaw = ([]REAL c, INT m, REAL x) REAL:
+    BEGIN
+        REAL b0 := 0.0, b1 := 0.0, b2 := 0.0;
+        REAL x2 = 2.0 * x;
+        FOR k FROM m BY -1 TO 1 DO
+            b2 := b1;
+            b1 := b0;
+            b0 := x2 * b1 - b2 + c[k]
+        OD;
+        0.5 * (b0 - b2)
+    END;
+
+    REAL acc := 0.0;
+    FOR k TO 64 DO
+        cheb[k] := sin(k * 0.37) / (k * k + 1.0)
+    OD;
+
+    FOR rep TO 10 DO
+        FOR i TO n DO
+            FOR j TO n DO
+                a[i, j] := (((i * 13 + j * 7 + rep) MOD 97) - 48) / 100.0;
+                IF i = j THEN a[i, j] PLUSAB 14.0 FI
+            OD;
+            b[i] := i * 0.05
+        OD;
+        lu_solve(a, b, n);
+        FOR i TO n DO acc PLUSAB b[i] OD;
+
+        FOR s TO 2000 DO
+            REAL x = -0.95 + (s * 0.00095);
+            acc PLUSAB clenshaw(cheb, 64, x) * 0.01
+        OD
+    OD;
+
+    print_str("BENCH=a68_nag_lu CHK=");
+    print_int(ENTIER (acc * 100.0));
+    newline
+END
+FINISH

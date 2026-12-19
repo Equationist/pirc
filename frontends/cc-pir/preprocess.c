@@ -2506,7 +2506,7 @@ void init_macros(void) {
     } else if (!strcmp(a, "riscv64")) {
       define_macro("__riscv", "1");
       define_macro("__riscv_xlen", "64");
-    } else if (!strcmp(a, "riscv32")) {
+    } else if (!strncmp(a, "riscv32", 7)) {
       define_macro("__riscv", "1");
       define_macro("__riscv_xlen", "32");
     } else if (!strcmp(a, "powerpc64le")) {

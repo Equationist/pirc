@@ -170,9 +170,10 @@ static bool has_versioned_prefix(const char *s, const char *prefix) {
 }
 
 static bool match_arch_token(const char *tok, PirArch *arch_out, PirArmIsa *arm_isa_out,
-                             int *endian_override) {
+                             PirRv32Isa *rv32_isa_out, int *endian_override) {
     *endian_override = 0;
     *arm_isa_out     = PIR_ARM_ISA_DEFAULT;
+    *rv32_isa_out    = PIR_RV32_ISA_DEFAULT;
     if (strcmp(tok, "x86_64") == 0 || strcmp(tok, "amd64") == 0) {
         *arch_out = PIR_ARCH_X86_64; return true;
     }
@@ -188,6 +189,12 @@ static bool match_arch_token(const char *tok, PirArch *arch_out, PirArmIsa *arm_
     if (strcmp(tok, "riscv32ec") == 0 || strcmp(tok, "rv32ec") == 0 ||
         strcmp(tok, "riscv32e") == 0 || strcmp(tok, "rv32e") == 0) {
         *arch_out = PIR_ARCH_RV32EC; return true;
+    }
+    if (strcmp(tok, "riscv32imac") == 0 || strcmp(tok, "rv32imac") == 0) {
+        *arch_out = PIR_ARCH_RV32; *rv32_isa_out = PIR_RV32_ISA_IMAC; return true;
+    }
+    if (strcmp(tok, "riscv32imafc") == 0 || strcmp(tok, "rv32imafc") == 0) {
+        *arch_out = PIR_ARCH_RV32; *rv32_isa_out = PIR_RV32_ISA_IMAFC; return true;
     }
     if (strcmp(tok, "riscv32") == 0) { *arch_out = PIR_ARCH_RV32; return true; }
     if (strcmp(tok, "powerpc64le") == 0 || strcmp(tok, "ppc64le") == 0) {
@@ -440,6 +447,7 @@ static bool pir_target_from_triple_inner(const char *triple, PirTargetSpec *out)
     /* Special multi-segment shorthand */
     PirArch arch = PIR_ARCH_UNKNOWN;
     PirArmIsa arm_isa = PIR_ARM_ISA_DEFAULT;
+    PirRv32Isa rv32_isa = PIR_RV32_ISA_DEFAULT;
     int endian_override = 0;
     PirOs os = PIR_OS_UNKNOWN;
     const char *env_tok = NULL;
@@ -472,7 +480,7 @@ static bool pir_target_from_triple_inner(const char *triple, PirTargetSpec *out)
             if (segs[i][0] == '\0') return false;
         }
 
-        if (!match_arch_token(segs[0], &arch, &arm_isa, &endian_override)) {
+        if (!match_arch_token(segs[0], &arch, &arm_isa, &rv32_isa, &endian_override)) {
             return false;
         }
 
@@ -480,7 +488,7 @@ static bool pir_target_from_triple_inner(const char *triple, PirTargetSpec *out)
         if (!desc_chk) return false;
 
         if (nsegs == 1) {
-            if (!desc_chk->allow_bare_shorthand) return false;
+            if (!desc_chk->allow_bare_shorthand && rv32_isa == PIR_RV32_ISA_DEFAULT) return false;
             os = PIR_OS_BAREMETAL;
         } else {
             /* Locate hosted OS token in segs[1] or segs[2] */
@@ -528,7 +536,8 @@ static bool pir_target_from_triple_inner(const char *triple, PirTargetSpec *out)
     const PirArchDesc *desc = find_arch_desc(arch);
     if (!desc) return false;
     uint32_t valid_os_mask = desc->valid_os_mask;
-    if (arm_isa == PIR_ARM_ISA_V8M_MAIN || arm_isa == PIR_ARM_ISA_V8M_BASE) {
+    if (arm_isa == PIR_ARM_ISA_V8M_MAIN || arm_isa == PIR_ARM_ISA_V8M_BASE ||
+        rv32_isa == PIR_RV32_ISA_IMAC || rv32_isa == PIR_RV32_ISA_IMAFC) {
         valid_os_mask = OS_BARE;
     } else if (arm_isa == PIR_ARM_ISA_V5TE || arm_isa == PIR_ARM_ISA_V4T) {
         valid_os_mask = OS_LIN | OS_BARE;
@@ -537,6 +546,7 @@ static bool pir_target_from_triple_inner(const char *triple, PirTargetSpec *out)
 
     out->arch               = desc->arch;
     out->arm_isa            = arm_isa;
+    out->rv32_isa           = rv32_isa;
     out->os                 = os;
     out->ptr_bytes          = desc->ptr_bytes;
     out->is_big_endian      = (endian_override > 0) ? true
@@ -552,6 +562,8 @@ static bool pir_target_from_triple_inner(const char *triple, PirTargetSpec *out)
     out->caps.has_bitops    = desc->has_bitops;
     out->caps.has_switch    = desc->has_switch;
     out->caps.has_hw_fp     = desc->has_hw_fp;
+    out->caps.has_hw_f64    = desc->has_hw_fp;
+    out->caps.has_rvc       = (arch == PIR_ARCH_RV32EC);
     out->caps.has_hw_div    = desc->has_hw_div;
 
     /* Per-OS / per-ABI / per-ARM-ISA adjustments */
@@ -585,10 +597,24 @@ static bool pir_target_from_triple_inner(const char *triple, PirTargetSpec *out)
         if (arm_isa == PIR_ARM_ISA_V8M_BASE) {
             if (has_eabihf) return false;
             out->caps.has_hw_fp    = false;
+            out->caps.has_hw_f64   = false;
             out->caps.has_hw_div   = true;
             out->caps.has_mul_wide = false;
             out->caps.has_bitops   = false;
         }
+    } else if (arch == PIR_ARCH_RV32) {
+        if (rv32_isa == PIR_RV32_ISA_IMAC) {
+            out->caps.has_hw_fp  = false;
+            out->caps.has_hw_f64 = false;
+            out->caps.has_rvc    = true;
+        } else if (rv32_isa == PIR_RV32_ISA_IMAFC) {
+            out->caps.has_hw_fp  = true;
+            out->caps.has_hw_f64 = false;
+            out->caps.has_rvc    = true;
+        }
+    }
+    if (arch != PIR_ARCH_RV32 || rv32_isa != PIR_RV32_ISA_IMAFC) {
+        out->caps.has_hw_f64 = out->caps.has_hw_fp;
     }
 
     out->caps.alloc_gpr = desc->alloc_gpr;
@@ -622,6 +648,10 @@ const char *pir_arch_name(PirArch arch, bool is_big_endian, bool is_hf) {
 
 static const char *pir_spec_arch_name(const PirTargetSpec *spec) {
     if (!spec) return "unknown";
+    if (spec->arch == PIR_ARCH_RV32) {
+        if (spec->rv32_isa == PIR_RV32_ISA_IMAC)  return "riscv32imac";
+        if (spec->rv32_isa == PIR_RV32_ISA_IMAFC) return "riscv32imafc";
+    }
     switch (spec->arm_isa) {
         case PIR_ARM_ISA_V4T:      return "armv4t";
         case PIR_ARM_ISA_V5TE:     return "armv5te";
@@ -822,7 +852,9 @@ void pir_target_list_all(FILE *out) {
         "armv5te-unknown-linux-gnueabi",
         "armv5te-none-eabi",
         "armv4t-unknown-linux-gnueabi",
-        "armv4t-none-eabi"
+        "armv4t-none-eabi",
+        "riscv32imac-unknown-elf",
+        "riscv32imafc-unknown-elf"
     };
     for (size_t i = 0u; i < sizeof(EXTRA_ARM_TRIPLES) / sizeof(EXTRA_ARM_TRIPLES[0]); ++i) {
         fprintf(out, "%s\n", EXTRA_ARM_TRIPLES[i]);

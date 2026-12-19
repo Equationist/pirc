@@ -1272,40 +1272,192 @@ package body Cg_Expr is
                      begin
                         Get_Array_Dim_Bounds (Ctx, Arr_Val, Dim, F_Reg, L_Reg);
                         declare
-                           Skip_Chk : Boolean := not Ctx.Enable_Checks;
-                        begin
-                           if not Skip_Chk and then Arr_Val.Kind /= EK_Slice
-                             and then Dim <= ATI.NDims and then ATI.Dims (Dim).Is_Static
-                           then
-                              if Has_Static_Val (Safe_SM_Value (Exp_N)) then
+                           Skip_Lo : Boolean := not Ctx.Enable_Checks;
+                           Skip_Hi : Boolean := not Ctx.Enable_Checks;
+
+                           procedure Infer_Static_Expr_Range
+                             (E       : TREE;
+                              Has_Rng : out Boolean;
+                              Lo      : out Integer_64;
+                              Hi      : out Integer_64;
+                              Depth   : Natural := 0)
+                           is
+                              Safe_Lim : constant Integer_64 := 1_000_000_000_000;
+                           begin
+                              Has_Rng := False;
+                              Lo      := 0;
+                              Hi      := 0;
+                              if Is_Void_Tree (E) or else Depth > 4 then
+                                 return;
+                              end if;
+                              if Has_Static_Val (Safe_SM_Value (E)) then
                                  declare
-                                    SV : constant Integer_64 := Eval_Int64 (Safe_SM_Value (Exp_N));
+                                    SV  : Integer_64;
+                                    Ovf : Boolean;
                                  begin
-                                    if SV >= ATI.Dims (Dim).First and then SV <= ATI.Dims (Dim).Last then
-                                       Skip_Chk := True;
+                                    Eval_Int64_Checked (Safe_SM_Value (E), SV, Ovf);
+                                    if not Ovf then
+                                       Has_Rng := True;
+                                       Lo      := SV;
+                                       Hi      := SV;
                                     end if;
                                  end;
-                              elsif KIND (Exp_N) = DN_USED_OBJECT_ID then
+                                 return;
+                              elsif KIND (E) = DN_PARENTHESIZED then
+                                 Infer_Static_Expr_Range (D (AS_EXP, E), Has_Rng, Lo, Hi, Depth + 1);
+                                 return;
+                              elsif KIND (E) = DN_USED_OBJECT_ID then
                                  declare
-                                    DK : constant Unsigned_32 := Tree_Key (Canonical_Def (Subst_Tree (Ctx, D (SM_DEFN, Exp_N))));
+                                    DK : constant Unsigned_32 :=
+                                      Tree_Key (Canonical_Def (Subst_Tree (Ctx, D (SM_DEFN, E))));
                                  begin
                                     if Var_Maps.Contains (Ctx.Vars, DK) then
                                        declare
                                           IVar : constant Var_Info := Var_Maps.Element (Ctx.Vars, DK);
                                        begin
-                                          if IVar.Has_Static_Rng
-                                            and then IVar.Rng_Lo >= ATI.Dims (Dim).First
-                                            and then IVar.Rng_Hi <= ATI.Dims (Dim).Last
-                                          then
-                                             Skip_Chk := True;
+                                          if IVar.Has_Static_Rng then
+                                             Has_Rng := True;
+                                             Lo      := IVar.Rng_Lo;
+                                             Hi      := IVar.Rng_Hi;
+                                          end if;
+                                       end;
+                                    end if;
+                                 end;
+                                 return;
+                              elsif Ctx.Enable_Checks and then KIND (E) = DN_FUNCTION_CALL then
+                                 declare
+                                    FN_Def : constant TREE :=
+                                      Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (D (AS_NAME, E))));
+                                    ET     : constant TREE := Subst_Resolve_Type (Ctx, D (SM_EXP_TYPE, E));
+                                 begin
+                                    if not Is_Void_Tree (FN_Def)
+                                      and then KIND (FN_Def) = DN_BLTN_OPERATOR_ID
+                                      and then not Is_Void_Tree (ET)
+                                      and then Is_Integer_Type (ET)
+                                    then
+                                       declare
+                                          Op_P   : constant Integer := DI (SM_OPERATOR, FN_Def);
+                                          NP     : constant TREE := D (SM_NORMALIZED_PARAM_S, E);
+                                          PL     : SEQ_TYPE;
+                                          A1, A2 : TREE := CONST_VOID;
+                                       begin
+                                          if Op_P = 13 or else Op_P = 14 or else Op_P = 17 then
+                                             if not Is_Void_Tree (NP) and then not IS_EMPTY (LIST (NP)) then
+                                                PL := LIST (NP);
+                                             else
+                                                PL := LIST (D (AS_GENERAL_ASSOC_S, E));
+                                             end if;
+                                             if not IS_EMPTY (PL) then POP (PL, A1); end if;
+                                             if not IS_EMPTY (PL) then POP (PL, A2); end if;
+                                             if not Is_Void_Tree (A1) and then (KIND (A1) = DN_ASSOC or else KIND (A1) = DN_NAMED) then
+                                                A1 := D (AS_EXP, A1);
+                                             end if;
+                                             if not Is_Void_Tree (A2) and then (KIND (A2) = DN_ASSOC or else KIND (A2) = DN_NAMED) then
+                                                A2 := D (AS_EXP, A2);
+                                             end if;
+                                             if Op_P = 17 then
+                                                if not Is_Void_Tree (A2) and then Has_Static_Val (Safe_SM_Value (A2)) then
+                                                   declare
+                                                      MV  : Integer_64;
+                                                      Ovf : Boolean;
+                                                   begin
+                                                      Eval_Int64_Checked (Safe_SM_Value (A2), MV, Ovf);
+                                                      if not Ovf and then MV > 0 then
+                                                         Has_Rng := True;
+                                                         Lo      := 0;
+                                                         Hi      := MV - 1;
+                                                      end if;
+                                                   end;
+                                                end if;
+                                             elsif not Is_Void_Tree (A1) and then not Is_Void_Tree (A2) then
+                                                declare
+                                                   Ok1, Ok2   : Boolean;
+                                                   L1, H1     : Integer_64;
+                                                   L2, H2     : Integer_64;
+                                                begin
+                                                   Infer_Static_Expr_Range (A1, Ok1, L1, H1, Depth + 1);
+                                                   Infer_Static_Expr_Range (A2, Ok2, L2, H2, Depth + 1);
+                                                   if Ok1 and then Ok2
+                                                     and then L1 >= -Safe_Lim and then H1 <= Safe_Lim
+                                                     and then L2 >= -Safe_Lim and then H2 <= Safe_Lim
+                                                   then
+                                                      if Op_P = 13 then
+                                                         Has_Rng := True;
+                                                         Lo      := L1 + L2;
+                                                         Hi      := H1 + H2;
+                                                      else
+                                                         Has_Rng := True;
+                                                         Lo      := L1 - H2;
+                                                         Hi      := H1 - L2;
+                                                      end if;
+                                                   end if;
+                                                end;
+                                             end if;
+                                          end if;
+                                       end;
+                                    end if;
+                                 end;
+                              end if;
+                           end Infer_Static_Expr_Range;
+                        begin
+                           if not (Skip_Lo and then Skip_Hi) then
+                              if Arr_Val.Kind /= EK_Slice
+                                and then Dim <= ATI.NDims and then ATI.Dims (Dim).Is_Static
+                              then
+                                 declare
+                                    Has_R : Boolean;
+                                    ELo, EHi : Integer_64;
+                                 begin
+                                    Infer_Static_Expr_Range (Exp_N, Has_R, ELo, EHi);
+                                    if Has_R then
+                                       if ELo >= ATI.Dims (Dim).First then
+                                          Skip_Lo := True;
+                                       end if;
+                                       if EHi <= ATI.Dims (Dim).Last then
+                                          Skip_Hi := True;
+                                       end if;
+                                    end if;
+                                 end;
+                              end if;
+                              if (not Skip_Lo or else not Skip_Hi) and then KIND (Exp_N) = DN_USED_OBJECT_ID then
+                                 declare
+                                    Pfx_K : constant Unsigned_32 := Extract_Immut_Arr_Key (Ctx, Pfx_Node);
+                                    DK    : constant Unsigned_32 :=
+                                      Tree_Key (Canonical_Def (Subst_Tree (Ctx, D (SM_DEFN, Exp_N))));
+                                 begin
+                                    if Pfx_K /= 0 and then Var_Maps.Contains (Ctx.Vars, DK) then
+                                       declare
+                                          IVar : constant Var_Info := Var_Maps.Element (Ctx.Vars, DK);
+                                       begin
+                                          if IVar.Lo_Arr_Key = Pfx_K and then IVar.Lo_Arr_Dim = Dim then
+                                             Skip_Lo := True;
+                                          end if;
+                                          if IVar.Hi_Arr_Key = Pfx_K and then IVar.Hi_Arr_Dim = Dim then
+                                             Skip_Hi := True;
                                           end if;
                                        end;
                                     end if;
                                  end;
                               end if;
                            end if;
-                           if not Skip_Chk then
-                              Emit_I64_Bounds_Check (Ctx, I64, To_String (F_Reg), To_String (L_Reg));
+                           if not (Skip_Lo and then Skip_Hi) then
+                              if Skip_Lo then
+                                 declare
+                                    C2 : constant String := Next_Reg (Ctx.E, "bhi");
+                                 begin
+                                    Emit_Inst (Ctx.E, C2 & " = cmp_gt_s.i64 " & I64 & ", " & To_String (L_Reg));
+                                    Emit_Check_Fail_If (Ctx, C2);
+                                 end;
+                              elsif Skip_Hi then
+                                 declare
+                                    C1 : constant String := Next_Reg (Ctx.E, "blo");
+                                 begin
+                                    Emit_Inst (Ctx.E, C1 & " = cmp_lt_s.i64 " & I64 & ", " & To_String (F_Reg));
+                                    Emit_Check_Fail_If (Ctx, C1);
+                                 end;
+                              else
+                                 Emit_I64_Bounds_Check (Ctx, I64, To_String (F_Reg), To_String (L_Reg));
+                              end if;
                            end if;
                            Emit_Inst (Ctx.E, Off64 & " = sub.i64 " & I64 & ", " & To_String (F_Reg));
                         end;

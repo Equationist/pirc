@@ -38,6 +38,8 @@
 typedef enum {
     ARCH_AUTO = 0,
     ARCH_RV32EC,
+    ARCH_RV32IMAC,
+    ARCH_RV32IMAFC,
     ARCH_RV32,
     ARCH_RV64
 } rv_arch_t;
@@ -49,6 +51,7 @@ typedef struct {
     bool has_m;
     bool has_a;
     bool has_fd;
+    bool has_d;
 
     uint64_t x[32];
     uint64_t f[32];
@@ -83,6 +86,8 @@ typedef struct {
     uint64_t insns;
     uint64_t stalls;
     uint64_t br_pen;
+    uint64_t sp_init;
+    uint64_t sp_min;
 
     /* Execution status */
     bool halted;
@@ -1160,7 +1165,7 @@ static bool expand_rvc(const rv_cpu_t *cpu, uint16_t h, uint32_t *out_insn) {
                 return true;
             }
             case 1u: { /* C.FLD */
-                if (!cpu->has_fd) {
+                if (!cpu->has_d) {
                     return false;
                 }
                 uint32_t uimm = (((uint32_t)h >> 7) & 0x38u)     /* [12:10] -> [5:3] */
@@ -1192,7 +1197,7 @@ static bool expand_rvc(const rv_cpu_t *cpu, uint16_t h, uint32_t *out_insn) {
                 return true;
             }
             case 5u: { /* C.FSD */
-                if (!cpu->has_fd) {
+                if (!cpu->has_d) {
                     return false;
                 }
                 uint32_t uimm = (((uint32_t)h >> 7) & 0x38u)
@@ -2141,6 +2146,7 @@ static void rv_step(rv_cpu_t *cpu) {
                 if (!mem_read(cpu, addr, 4u, &raw)) { take_trap(cpu, 5u, addr); return; }
                 cpu->f[rd] = f32_box((uint32_t)raw);
             } else if (funct3 == 3u) {
+                if (!cpu->has_d) { take_trap(cpu, 2u, insn); return; }
                 if (!mem_read(cpu, addr, 8u, &raw)) { take_trap(cpu, 5u, addr); return; }
                 cpu->f[rd] = raw;
             } else {
@@ -2165,6 +2171,7 @@ static void rv_step(rv_cpu_t *cpu) {
                     return;
                 }
             } else if (funct3 == 3u) {
+                if (!cpu->has_d) { take_trap(cpu, 2u, insn); return; }
                 if (!mem_write(cpu, addr, 8u, cpu->f[rs2])) {
                     take_trap(cpu, 7u, addr);
                     return;
@@ -2185,6 +2192,7 @@ static void rv_step(rv_cpu_t *cpu) {
             uint32_t fmt = (insn >> 25) & 3u;
             uint32_t rs3 = (insn >> 27) & 31u;
             if (fmt != 0u && fmt != 1u) { take_trap(cpu, 2u, insn); return; }
+            if (fmt == 1u && !cpu->has_d) { take_trap(cpu, 2u, insn); return; }
             stall_fpr(cpu, rs1);
             stall_fpr(cpu, rs2);
             stall_fpr(cpu, rs3);
@@ -2216,6 +2224,7 @@ static void rv_step(rv_cpu_t *cpu) {
             uint32_t op5 = funct7 >> 2;
             uint32_t rm = funct3;
             if (fmt != 0u && fmt != 1u) { take_trap(cpu, 2u, insn); return; }
+            if (fmt == 1u && !cpu->has_d) { take_trap(cpu, 2u, insn); return; }
 
             switch (op5) {
                 case 0x00u: /* FADD */
@@ -2602,11 +2611,15 @@ static bool load_elf(rv_cpu_t *cpu, const char *path, rv_arch_t req_arch) {
     uint16_t e_phentsize = elf64 ? rd_le16(buf + 54) : rd_le16(buf + 42);
     uint16_t e_phnum = elf64 ? rd_le16(buf + 56) : rd_le16(buf + 44);
 
-    if (req_arch == ARCH_AUTO) {
+            if (req_arch == ARCH_AUTO) {
         if (elf64) {
             cpu->arch = ARCH_RV64;
         } else if ((e_flags & 0x8u) != 0u) { /* EF_RISCV_RVE */
             cpu->arch = ARCH_RV32EC;
+        } else if ((e_flags & 0x6u) == 0x2u) { /* EF_RISCV_FLOAT_ABI_SINGLE */
+            cpu->arch = ARCH_RV32IMAFC;
+        } else if ((e_flags & 0x6u) == 0u && (e_flags & 0x1u) != 0u) { /* RVC soft-float */
+            cpu->arch = ARCH_RV32IMAC;
         } else {
             cpu->arch = ARCH_RV32;
         }
@@ -2616,7 +2629,8 @@ static bool load_elf(rv_cpu_t *cpu, const char *path, rv_arch_t req_arch) {
             free(buf);
             return false;
         }
-        if ((req_arch == ARCH_RV32 || req_arch == ARCH_RV32EC) && elf64) {
+        if ((req_arch == ARCH_RV32 || req_arch == ARCH_RV32EC ||
+             req_arch == ARCH_RV32IMAC || req_arch == ARCH_RV32IMAFC) && elf64) {
             fprintf(stderr, "rv_cycle_sim: --arch=rv32* requires ELF32 binary\n");
             free(buf);
             return false;
@@ -2628,7 +2642,8 @@ static bool load_elf(rv_cpu_t *cpu, const char *path, rv_arch_t req_arch) {
     cpu->is_rve  = (cpu->arch == ARCH_RV32EC);
     cpu->has_m   = (cpu->arch != ARCH_RV32EC);
     cpu->has_a   = (cpu->arch != ARCH_RV32EC);
-    cpu->has_fd  = (cpu->arch != ARCH_RV32EC);
+    cpu->has_fd  = (cpu->arch != ARCH_RV32EC && cpu->arch != ARCH_RV32IMAC);
+    cpu->has_d   = (cpu->arch == ARCH_RV32 || cpu->arch == ARCH_RV64);
 
     uint32_t min_phent = elf64 ? 56u : 32u;
     if (e_phnum == 0u || e_phentsize < min_phent ||
@@ -2724,6 +2739,8 @@ static bool load_elf(rv_cpu_t *cpu, const char *path, rv_arch_t req_arch) {
 static bool parse_arch(const char *s, rv_arch_t *out) {
     if (strcmp(s, "auto") == 0) { *out = ARCH_AUTO; return true; }
     if (strcmp(s, "rv32ec") == 0) { *out = ARCH_RV32EC; return true; }
+    if (strcmp(s, "rv32imac") == 0) { *out = ARCH_RV32IMAC; return true; }
+    if (strcmp(s, "rv32imafc") == 0) { *out = ARCH_RV32IMAFC; return true; }
     if (strcmp(s, "rv32") == 0) { *out = ARCH_RV32; return true; }
     if (strcmp(s, "rv64") == 0) { *out = ARCH_RV64; return true; }
     return false;
@@ -2731,7 +2748,7 @@ static bool parse_arch(const char *s, rv_arch_t *out) {
 
 static void usage(void) {
     fprintf(stderr,
-            "Usage: rv_cycle_sim [--cycles] [--max-steps N] [--arch=auto|rv32ec|rv32|rv64] <binary.elf>\n");
+            "Usage: rv_cycle_sim [--cycles] [--max-steps N] [--arch=auto|rv32ec|rv32imac|rv32imafc|rv32|rv64] <binary.elf>\n");
 }
 
 int main(int argc, char **argv) {
@@ -2795,15 +2812,25 @@ int main(int argc, char **argv) {
             break;
         }
         rv_step(&cpu);
+        uint64_t cur_sp = cpu.x[2];
+        if (cur_sp >= cpu.ram_base && cur_sp <= cpu.ram_base + cpu.ram_size) {
+            if (cpu.sp_init == 0u) {
+                cpu.sp_init = cur_sp;
+                cpu.sp_min  = cur_sp;
+            } else if (cur_sp < cpu.sp_min) {
+                cpu.sp_min = cur_sp;
+            }
+        }
     }
 
     fflush(stdout);
 
     if (show_cycles) {
         double ipc = (cpu.cycle > 0u) ? ((double)cpu.insns / (double)cpu.cycle) : 0.0;
+        uint64_t sp_peak = (cpu.sp_init >= cpu.sp_min) ? (cpu.sp_init - cpu.sp_min) : 0u;
         fprintf(stderr,
-                "CYCLES=%" PRIu64 " INSNS=%" PRIu64 " IPC=%.2f STALLS=%" PRIu64 " BR_PEN=%" PRIu64 "\n",
-                cpu.cycle, cpu.insns, ipc, cpu.stalls, cpu.br_pen);
+                "CYCLES=%" PRIu64 " INSNS=%" PRIu64 " IPC=%.2f STALLS=%" PRIu64 " BR_PEN=%" PRIu64 " STACK_PEAK=%" PRIu64 "\n",
+                cpu.cycle, cpu.insns, ipc, cpu.stalls, cpu.br_pen, sp_peak);
     }
 
     free(cpu.ram);

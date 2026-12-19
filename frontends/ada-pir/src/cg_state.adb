@@ -3051,6 +3051,20 @@ package body Cg_State is
       return Max_Nat (1, Nat_Align);
    end Explicit_Field_Align;
 
+   function Param_Contains_Task (Ctx : Context; Raw_T : TREE) return Boolean is
+      function Res_T (T : TREE) return TREE is
+      begin
+         return Subst_Resolve_Type (Ctx, T);
+      end Res_T;
+      function Bas_T (T : TREE) return TREE is
+      begin
+         return Subst_Base_Type (Ctx, T);
+      end Bas_T;
+      function Check_Task is new Type_Contains_Task_Generic (Resolve_T => Res_T, Base_T => Bas_T);
+   begin
+      return Check_Task (Raw_T, 0);
+   end Param_Contains_Task;
+
    function Build_Param_Sig
      (Ctx            : Context;
       Spec_Node      : TREE;
@@ -3122,7 +3136,16 @@ package body Cg_State is
                            if TI.Kind = TK_Unconstrained_Array
                              or else (TI.Kind = TK_Constrained_Array and then TI.Is_Dynamic)
                            then
-                              Add_P (PN & "_ptr", "ptr");
+                              -- LRM 6.2(5-7): non-task OUT/IN OUT composite params may be passed by copy
+                              -- or reference; aliasing that affects behavior is erroneous.
+                              if not Is_C_Interface
+                                and then (Mode = DN_OUT or else Mode = DN_IN_OUT)
+                                and then not Param_Contains_Task (Ctx, PT)
+                              then
+                                 Add_P (PN & "_ptr", "ptr noalias");
+                              else
+                                 Add_P (PN & "_ptr", "ptr");
+                              end if;
                               if not Is_C_Interface then
                                  for D_Idx in 1 .. TI.NDims loop
                                     Add_P (PN & "_f" & Img (D_Idx), "i64");
@@ -3132,6 +3155,11 @@ package body Cg_State is
                            elsif TI.Kind = TK_Record or else TI.Kind = TK_Constrained_Array then
                               if Is_C_Interface and then Mode = DN_IN and then TI.Kind = TK_Record then
                                  Add_P (PN, "byval(" & To_String (TI.Pir_Type) & ") noalias");
+                              elsif not Is_C_Interface
+                                and then (Mode = DN_OUT or else Mode = DN_IN_OUT)
+                                and then not Param_Contains_Task (Ctx, PT)
+                              then
+                                 Add_P (PN, "ptr noalias");
                               else
                                  Add_P (PN, "ptr");
                               end if;
@@ -3583,5 +3611,31 @@ package body Cg_State is
          Emit_Inst (Ctx.E, "stackrestore " & To_String (SP_Reg));
       end if;
    end Emit_Unwind_To;
+
+   function Extract_Immut_Arr_Key (Ctx : Context; Node : TREE) return Unsigned_32 is
+      Def   : TREE;
+      Obj_T : TREE;
+   begin
+      if Is_Void_Tree (Node) or else KIND (Node) /= DN_USED_OBJECT_ID then
+         return 0;
+      end if;
+      Def := Canonical_Def (Subst_Tree (Ctx, D (SM_DEFN, Node)));
+      if Is_Void_Tree (Def) then
+         return 0;
+      end if;
+      if KIND (Def) /= DN_VARIABLE_ID
+        and then KIND (Def) /= DN_CONSTANT_ID
+        and then KIND (Def) /= DN_IN_ID
+        and then KIND (Def) /= DN_OUT_ID
+        and then KIND (Def) /= DN_IN_OUT_ID
+      then
+         return 0;
+      end if;
+      Obj_T := Subst_Resolve_Type (Ctx, D (SM_OBJ_TYPE, Def));
+      if Is_Void_Tree (Obj_T) or else not Is_Array_Type (Obj_T) then
+         return 0;
+      end if;
+      return Tree_Key (Def);
+   end Extract_Immut_Arr_Key;
 
 end Cg_State;

@@ -1153,8 +1153,9 @@ static bool multiret_type_is_native_lir(const PirTargetSpec *target, PirType t) 
             case PIR_SCALAR_I64:
                 return max_ib >= 64u;
             case PIR_SCALAR_F32:
-            case PIR_SCALAR_F64:
                 return target->caps.has_hw_fp;
+            case PIR_SCALAR_F64:
+                return target->caps.has_hw_f64;
             case PIR_SCALAR_F16:
             case PIR_SCALAR_I128:
             case PIR_SCALAR_IPTR:

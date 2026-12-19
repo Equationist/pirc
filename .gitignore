@@ -107,3 +107,5 @@ a.out
 /tests/c17_conformance/run_c17
 /tests/acvc83/run_acvc83
 /tests/acvc83/.support_lib/
+/tests/bench_suite/.upstream/
+/tests/bench_suite/results/

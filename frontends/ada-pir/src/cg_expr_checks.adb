@@ -2882,10 +2882,12 @@ package body Cg_Expr_Checks is
             SN_R  : constant TREE := D (XD_SOURCE_NAME, R);
             Exp_U : Unbounded_String := Null_Unbounded_String;
          begin
-            if not Save_Allowed or else Expr_Has_Unbound_Discr (Ctx, R) then
+            if not Save_Allowed or else not Has_Dynamic_Scalar_Range (R)
+              or else Expr_Has_Unbound_Discr (Ctx, R)
+            then
                return;
             end if;
-            if Is_Named_Subtype_Node (Ctx, R) and then Has_Dynamic_Scalar_Range (R)
+            if Is_Named_Subtype_Node (Ctx, R)
               and then Is_Library_Level (SN_R) and then not Is_Predefined_Region_Name (SN_R)
             then
                Exp_U := To_Unbounded_String ("@ada_sr__" & Qualified_Ada_Name (SN_R));

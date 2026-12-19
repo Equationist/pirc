@@ -1,0 +1,247 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 Ummon Karpe
+# SPDX-License-Identifier: MIT
+#
+# Mainframe Fortran 77 Benchmark Suite Runner (x86_64 & AArch64):
+#   Compares f77-pir/pirc against Flang and GNU gfortran on classic Netlib F77 libraries:
+#     f77_blas (Netlib BLAS), f77_linpack (LINPACK+EISPACK),
+#     f77_fftpack (FFTPACK), f77_minpack (MINPACK), f77_sparskit (CSR SpMV+CG)
+#
+# Env knobs:
+#   ARCH=aarch64|x86_64   Target architecture (default: host arch)
+#   OPT=-O2|-O3           Optimization level (default: -O3)
+#   BENCHES=all|...       Space-separated subset (default: all)
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SUITE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+ROOT="$(cd "$SUITE_DIR/../.." && pwd)"
+# shellcheck source=../../lib/host_env.sh
+. "$ROOT/tests/lib/host_env.sh"
+
+PIRC="${PIRC:-$ROOT/build/pirc}"
+F77_PIR="${F77_PIR:-$ROOT/frontends/f77-pir/f77-pir}"
+F77_RT="${F77_RT:-$ROOT/frontends/f77-pir/build/libf77rt.a}"
+OPT="${OPT:--O3}"
+BENCHES="${BENCHES:-all}"
+UP="$SUITE_DIR/.upstream"
+
+ARCH="${ARCH:-$PIR_HOST_ARCH_NORM}"
+case "$ARCH" in
+    x86_64|x64|amd64) ARCH="x86_64" ;;
+    arm64|aarch64)    ARCH="aarch64" ;;
+esac
+
+if [ "$PIR_HOST_OS" = "Darwin" ]; then
+    TARGET="${ARCH}-apple-darwin"
+    CC_ARCH_FLAGS=()
+    RUN_PFX=()
+    if [ "$ARCH" = "x86_64" ]; then
+        CC_ARCH_FLAGS=(-arch x86_64)
+        [ "$PIR_HOST_ARCH_NORM" = "aarch64" ] && RUN_PFX=(arch -x86_64)
+    fi
+else
+    TARGET="${ARCH}-unknown-linux-gnu"
+    CC_ARCH_FLAGS=()
+    RUN_PFX=()
+fi
+
+# Discover flang and gfortran
+if [ "${FLANG:-}" = "none" ]; then
+    FLANG=""
+elif [ -z "${FLANG:-}" ]; then
+    FLANG="$(pir_find_tool /opt/homebrew/bin/flang /opt/homebrew/opt/flang/bin/flang flang flang-new || true)"
+fi
+if [ "${GFORTRAN:-}" = "none" ]; then
+    GFORTRAN=""
+elif [ -z "${GFORTRAN:-}" ]; then
+    GFORTRAN="$(pir_find_tool /opt/homebrew/bin/gfortran-16 /opt/homebrew/bin/gfortran /usr/local/bin/gfortran gfortran || true)"
+fi
+# Skip native-only arm64 flang/gfortran when cross-targeting x86_64 on Apple Silicon
+if [ "$PIR_HOST_OS" = "Darwin" ] && [ "$ARCH" = "x86_64" ] && [ "$PIR_HOST_ARCH_NORM" = "aarch64" ]; then
+    FLANG=""
+    GFORTRAN=""
+fi
+
+"$SUITE_DIR/fetch_upstream.sh" f77
+
+# Ensure f77-pir runtime is built
+if [ ! -f "$F77_RT" ]; then
+    make -C "$ROOT/frontends/f77-pir"
+fi
+
+RESULTS_DIR="$SUITE_DIR/results"
+mkdir -p "$RESULTS_DIR"
+OUT_TSV="${OUT_TSV:-$RESULTS_DIR/mainframe_f77_${ARCH}.tsv}"
+
+TMPB="$(mktemp -d "${TMPDIR:-/tmp}/pirc_mff77.XXXXXX")"
+trap 'rm -rf "$TMPB"' EXIT
+
+want_bench() {
+    [ "$BENCHES" = "all" ] && return 0
+    case " $BENCHES " in *" $1 "*) return 0 ;; *) return 1 ;; esac
+}
+
+get_text_size() {
+    size "$1" 2>/dev/null | awk 'NR==2{print $1}' || echo 0
+}
+
+# Build portable timer object
+cc ${CC_ARCH_FLAGS[@]+"${CC_ARCH_FLAGS[@]}"} -O2 -c "$SCRIPT_DIR/f77_timer.c" -o "$TMPB/f77_timer.o"
+
+# If cross-targeting x86_64 on arm64 macOS, also build an x86_64 libf77rt.a in TMPB
+F77_RT_LINK="$F77_RT"
+if [ "$PIR_HOST_OS" = "Darwin" ] && [ "$ARCH" = "x86_64" ] && [ "$PIR_HOST_ARCH_NORM" = "aarch64" ]; then
+    cc -arch x86_64 -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -I"$ROOT/runtime" \
+        -c "$ROOT/frontends/f77-pir/runtime/f77_pir_rt.c" -o "$TMPB/f77_pir_rt.o"
+    cc -arch x86_64 -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -I"$ROOT/runtime" \
+        -c "$ROOT/runtime/pir_rt.c" -o "$TMPB/pir_rt.o"
+    cc -arch x86_64 -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -I"$ROOT/runtime" \
+        -c "$ROOT/runtime/pir_os_posix.c" -o "$TMPB/pir_os.o"
+    ar rcs "$TMPB/libf77rt_x64.a" "$TMPB/f77_pir_rt.o" "$TMPB/pir_rt.o" "$TMPB/pir_os.o"
+    F77_RT_LINK="$TMPB/libf77rt_x64.a"
+fi
+
+compile_f77_bench() {
+    local cname="$1"
+    local out_bin="$2"
+    shift 2
+    local srcs=("$@")
+    local odir="$TMPB/obj_${cname}_$(basename "$out_bin")"
+    mkdir -p "$odir"
+    local objs=()
+    local idx=0
+
+    case "$cname" in
+        pirc)
+            for s in "${srcs[@]}"; do
+                idx=$((idx + 1))
+                local pir="$odir/f_${idx}.pir"
+                local obj="$odir/f_${idx}.o"
+                "$F77_PIR" "$s" -o "$pir" 2>"$TMPB/cerr.txt" || return 1
+                "$PIRC" --target="$TARGET" "$OPT" -c "$pir" -o "$obj" 2>"$TMPB/cerr.txt" || return 1
+                objs+=("$obj")
+            done
+            cc ${CC_ARCH_FLAGS[@]+"${CC_ARCH_FLAGS[@]}"} "${objs[@]}" "$TMPB/f77_timer.o" "$F77_RT_LINK" -lm -o "$out_bin" 2>"$TMPB/cerr.txt" || return 1
+            ;;
+        flang)
+            "$FLANG" "$OPT" -ffixed-form "${srcs[@]}" "$TMPB/f77_timer.o" -lm -o "$out_bin" 2>"$TMPB/cerr.txt" || return 1
+            ;;
+        gfortran)
+            "$GFORTRAN" "$OPT" -std=legacy -ffixed-form -fallow-argument-mismatch -w \
+                "${srcs[@]}" "$TMPB/f77_timer.o" -lm -o "$out_bin" 2>"$TMPB/cerr.txt" || return 1
+            ;;
+    esac
+}
+
+echo "=== Mainframe Fortran 77 Benchmark Suite (arch=${ARCH}, opt=${OPT}) ==="
+echo "  pirc    : $("$PIRC" --version)"
+echo "  flang   : ${FLANG:-none}"
+echo "  gfortran: ${GFORTRAN:-none}"
+echo ""
+
+printf "benchmark\tcompiler\tmedian_ms\tmin_ms\tcode_bytes\tchecksum\tstatus\n" > "$OUT_TSV"
+
+COMPILERS=(pirc)
+[ -n "$FLANG" ]    && COMPILERS+=(flang)
+[ -n "$GFORTRAN" ] && COMPILERS+=(gfortran)
+
+run_one_f77() {
+    local bname="$1"
+    shift
+    local ref_chk=""
+    for comp in "${COMPILERS[@]}"; do
+        local bin="$TMPB/${bname}_${comp}"
+        if ! compile_f77_bench "$comp" "$bin" "$@"; then
+            echo "  [$bname/$comp] BUILD FAIL:"
+            head -n 8 "$TMPB/cerr.txt" | sed 's/^/    /'
+            printf "%s\t%s\t0\t0\t0\t\tBUILD_FAIL\n" "$bname" "$comp" >> "$OUT_TSV"
+            continue
+        fi
+        local sz
+        sz="$(get_text_size "$bin")"
+        set +e
+        local out
+        out="$(${RUN_PFX[@]+"${RUN_PFX[@]}"} "$bin" 2>"$TMPB/rerr.txt")"
+        local rc=$?
+        set -e
+        if [ "$rc" -ne 0 ]; then
+            echo "  [$bname/$comp] RUN FAIL (rc=$rc)"
+            cat "$TMPB/rerr.txt" | head -n 5 | sed 's/^/    /'
+            printf "%s\t%s\t0\t0\t%s\t\tRUN_FAIL\n" "$bname" "$comp" "$sz" >> "$OUT_TSV"
+            continue
+        fi
+        # Normalize whitespace around '=' from Fortran formatted output
+        local clean
+        clean="$(echo "$out" | sed -E 's/=[[:space:]]+/=/g')"
+        local med min chk
+        med="$(echo "$clean" | awk '{for(i=1;i<=NF;i++) if($i~/^MEDIAN_MS=/){sub(/^MEDIAN_MS=/,"",$i); print $i}}')"
+        min="$(echo "$clean" | awk '{for(i=1;i<=NF;i++) if($i~/^MIN_MS=/){sub(/^MIN_MS=/,"",$i); print $i}}')"
+        chk="$(echo "$clean" | awk '{for(i=1;i<=NF;i++) if($i~/^CHK=/){sub(/^CHK=/,"",$i); print $i}}')"
+        local st="OK"
+        if [ -z "$ref_chk" ]; then
+            ref_chk="$chk"
+        elif [ "$chk" != "$ref_chk" ]; then
+            st="CHK_MISMATCH"
+        fi
+        printf "  %-14s %-8s %8s ms  (min %7s ms)  .text=%7s B  CHK=%s  [%s]\n" \
+            "$bname" "$comp" "$med" "$min" "$sz" "$chk" "$st"
+        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+            "$bname" "$comp" "$med" "$min" "$sz" "$chk" "$st" >> "$OUT_TSV"
+    done
+}
+
+# 1. Netlib Reference BLAS
+if want_bench f77_blas; then
+    B="$UP/netlib_blas"
+    run_one_f77 f77_blas \
+        "$B/daxpy.f" "$B/ddot.f" "$B/dgemv.f" "$B/dgemm.f" "$B/sgemm.f" \
+        "$B/dtrsm.f" "$B/lsame.f" "$SCRIPT_DIR/xerbla_f77.f" \
+        "$SCRIPT_DIR/bench_blas.f"
+fi
+
+# 2. Netlib LINPACK + EISPACK
+if want_bench f77_linpack; then
+    B="$UP/netlib_blas"
+    L="$UP/netlib_linpack"
+    E="$UP/netlib_eispack"
+    run_one_f77 f77_linpack \
+        "$B/daxpy.f" "$B/ddot.f" "$B/dscal.f" "$B/idamax.f" \
+        "$L/dgefa.f" "$L/dgesl.f" "$E/tql2.f" "$E/pythag.f" \
+        "$SCRIPT_DIR/bench_linpack.f"
+fi
+
+# 3. Netlib FFTPACK
+if want_bench f77_fftpack; then
+    F="$UP/netlib_fftpack"
+    run_one_f77 f77_fftpack \
+        "$F/cffti.f" "$F/cffti1.f" "$F/cfftf.f" "$F/cfftf1.f" "$F/cfftb.f" "$F/cfftb1.f" \
+        "$F/passf.f" "$F/passf2.f" "$F/passf3.f" "$F/passf4.f" "$F/passf5.f" \
+        "$F/passb.f" "$F/passb2.f" "$F/passb3.f" "$F/passb4.f" "$F/passb5.f" \
+        "$F/rffti.f" "$F/rffti1.f" "$F/rfftf.f" "$F/rfftf1.f" "$F/rfftb.f" "$F/rfftb1.f" \
+        "$F/radf2.f" "$F/radf3.f" "$F/radf4.f" "$F/radf5.f" "$F/radfg.f" \
+        "$F/radb2.f" "$F/radb3.f" "$F/radb4.f" "$F/radb5.f" "$F/radbg.f" \
+        "$SCRIPT_DIR/bench_fftpack.f"
+fi
+
+# 4. Netlib MINPACK
+if want_bench f77_minpack; then
+    M="$UP/netlib_minpack"
+    run_one_f77 f77_minpack \
+        "$M/lmdif1.f" "$M/lmdif.f" "$M/lmpar.f" "$M/qrfac.f" "$M/qrsolv.f" \
+        "$M/fdjac2.f" "$M/enorm.f" "$M/dpmpar.f" \
+        "$SCRIPT_DIR/bench_minpack.f"
+fi
+
+# 5. SPARSKIT-style CSR SpMV + CG
+if want_bench f77_sparskit; then
+    run_one_f77 f77_sparskit "$SCRIPT_DIR/bench_sparskit.f"
+fi
+
+BASE_F="${FLANG:+flang}"
+[ -z "$BASE_F" ] && BASE_F="${GFORTRAN:+gfortran}"
+[ -z "$BASE_F" ] && BASE_F="pirc"
+python3 "$SUITE_DIR/lib/stats_report.py" mainframe "$OUT_TSV" "$BASE_F"
+echo ""
+echo "Results written to: $OUT_TSV"

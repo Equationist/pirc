@@ -1404,7 +1404,7 @@ static void rv32_analyze_fusion(Rv32ISelCtx *c) {
                 if (ld->op != PIR_OP_LOAD) continue;
                 uint8_t lw = rv32_mem_bytes(ld->ty);
                 if (lw != 1u && lw != 2u) continue;
-                if (inst->op == PIR_OP_SEXT && k == 0u) {
+                if ((inst->op == PIR_OP_SEXT || inst->op == PIR_OP_SITOFP) && k == 0u) {
                     load_has_sext[liid] = 1u;
                 } else if (inst->op == PIR_OP_STORE && k == 0u && rv32_mem_bytes(inst->ty) <= lw) {
                     /* Store only reads low lw bytes — sign-extended load is identical. */
@@ -2816,31 +2816,52 @@ static void isel_inst(Rv32ISelCtx *c, PirInstId iid, const PirInst *inst) {
             PirScalarType dsc = inst->ty.u.scalar;
 
             if (inst->flags & PIR_FLAG_TRAP) {
-                /* Promote f32 -> f64 for exact range comparisons against int bounds. */
-                MVReg fd = src;
-                if (fw == 4u) {
-                    fd = new_fp(c, 8u);
-                    emit(c, minst_make_2(MI_RV32_FCVT_D_S, 8u, loc, mop_vreg_def(fd), mop_vreg_use(src)));
-                }
-                /* NaN check: feq fd, fd == 0 -> trap */
-                MVReg ord = new_gp(c);
-                emit(c, minst_make_3(MI_RV32_FEQ, 8u, loc,
-                    mop_vreg_def(ord), mop_vreg_use(fd), mop_vreg_use(fd)));
-                emit_bcc_trap(c, MCOND_EQ, ord, MVREG_NONE, loc);
+                if (!c->target->caps.has_hw_f64 && fw == 4u) {
+                    /* Single-precision-only FPU (e.g. rv32imafc): check bounds in f32. */
+                    MVReg ord = new_gp(c);
+                    emit(c, minst_make_3(MI_RV32_FEQ, 4u, loc,
+                        mop_vreg_def(ord), mop_vreg_use(src), mop_vreg_use(src)));
+                    emit_bcc_trap(c, MCOND_EQ, ord, MVREG_NONE, loc);
 
-                /* Bounds check in f64 (truncation toward zero: valid iff lo_excl < x < hi_excl). */
-                uint8_t dw = (dsc == PIR_SCALAR_I8) ? 1u : (dsc == PIR_SCALAR_I16) ? 2u : 4u;
-                PirFptoiBounds b = pir_isel_fptoi_bounds(is_s, dw);
-                MVReg fl = new_fp(c, 8u), fh = new_fp(c, 8u);
-                emit_imm_fp(c, fl, b.lo_f64_bits, 8u, loc);
-                emit_imm_fp(c, fh, b.hi_f64_bits, 8u, loc);
-                MVReg bad_lo = new_gp(c), bad_hi = new_gp(c);
-                emit(c, minst_make_3(MI_RV32_FLE, 8u, loc,
-                    mop_vreg_def(bad_lo), mop_vreg_use(fd), mop_vreg_use(fl)));
-                emit_bcc_trap(c, MCOND_NE, bad_lo, MVREG_NONE, loc);
-                emit(c, minst_make_3(MI_RV32_FLE, 8u, loc,
-                    mop_vreg_def(bad_hi), mop_vreg_use(fh), mop_vreg_use(fd)));
-                emit_bcc_trap(c, MCOND_NE, bad_hi, MVREG_NONE, loc);
+                    PirFpToIntBounds bnd;
+                    pir_fp_to_int_bounds(dsc, is_s, true, true, &bnd);
+                    MVReg fl = new_fp(c, 4u), fh = new_fp(c, 4u);
+                    emit_imm_fp(c, fl, bnd.lo_bits, 4u, loc);
+                    emit_imm_fp(c, fh, bnd.hi_bits, 4u, loc);
+                    MVReg bad_lo = new_gp(c), bad_hi = new_gp(c);
+                    emit(c, minst_make_3(bnd.use_le ? MI_RV32_FLE : MI_RV32_FLT, 4u, loc,
+                        mop_vreg_def(bad_lo), mop_vreg_use(src), mop_vreg_use(fl)));
+                    emit_bcc_trap(c, MCOND_NE, bad_lo, MVREG_NONE, loc);
+                    emit(c, minst_make_3(MI_RV32_FLE, 4u, loc,
+                        mop_vreg_def(bad_hi), mop_vreg_use(fh), mop_vreg_use(src)));
+                    emit_bcc_trap(c, MCOND_NE, bad_hi, MVREG_NONE, loc);
+                } else {
+                    /* Promote f32 -> f64 for exact range comparisons against int bounds. */
+                    MVReg fd = src;
+                    if (fw == 4u) {
+                        fd = new_fp(c, 8u);
+                        emit(c, minst_make_2(MI_RV32_FCVT_D_S, 8u, loc, mop_vreg_def(fd), mop_vreg_use(src)));
+                    }
+                    /* NaN check: feq fd, fd == 0 -> trap */
+                    MVReg ord = new_gp(c);
+                    emit(c, minst_make_3(MI_RV32_FEQ, 8u, loc,
+                        mop_vreg_def(ord), mop_vreg_use(fd), mop_vreg_use(fd)));
+                    emit_bcc_trap(c, MCOND_EQ, ord, MVREG_NONE, loc);
+
+                    /* Bounds check in f64 (truncation toward zero: valid iff lo_excl < x < hi_excl). */
+                    uint8_t dw = (dsc == PIR_SCALAR_I8) ? 1u : (dsc == PIR_SCALAR_I16) ? 2u : 4u;
+                    PirFptoiBounds b = pir_isel_fptoi_bounds(is_s, dw);
+                    MVReg fl = new_fp(c, 8u), fh = new_fp(c, 8u);
+                    emit_imm_fp(c, fl, b.lo_f64_bits, 8u, loc);
+                    emit_imm_fp(c, fh, b.hi_f64_bits, 8u, loc);
+                    MVReg bad_lo = new_gp(c), bad_hi = new_gp(c);
+                    emit(c, minst_make_3(MI_RV32_FLE, 8u, loc,
+                        mop_vreg_def(bad_lo), mop_vreg_use(fd), mop_vreg_use(fl)));
+                    emit_bcc_trap(c, MCOND_NE, bad_lo, MVREG_NONE, loc);
+                    emit(c, minst_make_3(MI_RV32_FLE, 8u, loc,
+                        mop_vreg_def(bad_hi), mop_vreg_use(fh), mop_vreg_use(fd)));
+                    emit_bcc_trap(c, MCOND_NE, bad_hi, MVREG_NONE, loc);
+                }
             }
 
             MVReg raw = new_gp(c);

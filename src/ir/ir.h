@@ -846,6 +846,12 @@ typedef enum {
 } PirArmIsa;
 
 typedef enum {
+    PIR_RV32_ISA_DEFAULT = 0, /* rv32imafd (ilp32d) */
+    PIR_RV32_ISA_IMAC,        /* rv32imac  (ilp32, soft-float, RVC) */
+    PIR_RV32_ISA_IMAFC        /* rv32imafc (ilp32f, HW f32 + soft f64, RVC) */
+} PirRv32Isa;
+
+typedef enum {
     PIR_OS_UNKNOWN = 0,
     PIR_OS_LINUX,
     PIR_OS_MACOS,
@@ -895,6 +901,8 @@ typedef struct {
     bool     has_bitops;
     bool     has_switch;
     bool     has_hw_fp;       /* false -> soft-float legalization (f32->i32, f64->i64) */
+    bool     has_hw_f64;      /* false -> soft-float f64->i64 even if has_hw_fp is true (e.g. rv32imafc) */
+    bool     has_rvc;         /* true -> emit 16-bit RISC-V compressed (C) instructions */
     bool     has_hw_div;      /* false -> libcall div/rem on native int width */
     bool     has_trap_if;     /* true -> backend lowers PIR_OP_TRAP_IF directly */
     bool     has_trap_arith;  /* true -> backend lowers [trap_s/u/trap] arith/shift/fp2i directly */
@@ -923,6 +931,7 @@ typedef struct {
     const char    *triple;
     PirArch        arch;
     PirArmIsa      arm_isa;
+    PirRv32Isa     rv32_isa;
     PirOs          os;
     uint8_t        ptr_bytes;     /* 2, 4, or 8 */
     bool           is_big_endian;

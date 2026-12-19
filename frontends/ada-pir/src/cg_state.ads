@@ -106,6 +106,11 @@ package Cg_State is
       Has_Static_Rng  : Boolean := False;
       Rng_Lo          : Integer_64 := 0;
       Rng_Hi          : Integer_64 := 0;
+      -- For read-only loop parameters bounded by an immutable array object's First/Last(Dim):
+      Lo_Arr_Key      : Unsigned_32 := 0;
+      Lo_Arr_Dim      : Natural := 0;
+      Hi_Arr_Key      : Unsigned_32 := 0;
+      Hi_Arr_Dim      : Natural := 0;
       -- For OUT / IN OUT unconstrained record parameters with default discriminants (LRM 3.7.2/3.7.4):
       Constrained_Reg : Unbounded_String;
       Con_Captured_Slot : Integer := -1;
@@ -807,5 +812,9 @@ package Cg_State is
 
    -- P6-W7.1/W7.2: Collision-free 64-bit key combining active instantiation path tag and AST Tree_Key
    function Gen_Env_Key (Tag : String; Key : Unsigned_32) return Unsigned_64;
+
+   -- Return Canonical_Def Tree_Key if Node is a plain non-access array object reference
+   -- whose bounds are immutable throughout its lifetime; 0 otherwise.
+   function Extract_Immut_Arr_Key (Ctx : Context; Node : TREE) return Unsigned_32;
 
 end Cg_State;

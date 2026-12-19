@@ -55,7 +55,8 @@ static void walk_riscv_fp_struct(const PirModule *mod, const PirTargetSpec *targ
             return;
         }
         PirTypeLayout ly = pir_type_layout(mod, target, ty);
-        if (ty.u.scalar == PIR_SCALAR_F32 || ty.u.scalar == PIR_SCALAR_F64) {
+        if (ty.u.scalar == PIR_SCALAR_F32 ||
+            (ty.u.scalar == PIR_SCALAR_F64 && target->caps.has_hw_f64)) {
             w->tys[w->count]  = ty;
             w->offs[w->count] = base_off;
             w->count++;

@@ -560,6 +560,24 @@ static uint64_t pir_pack_df(uint64_t sign, int32_t exp, uint64_t sig) {
     return (sign << 63u) | ((uint64_t)exp << 52u) | (mant & UINT64_C(0x000FFFFFFFFFFFFF));
 }
 
+#ifdef PIR_RT_SOFTFP_HW_F32
+typedef float pir_sf_f32_abi_t;
+static inline uint32_t pir_sf_f32_to_u32(float f) {
+    uint32_t u = 0u;
+    __builtin_memcpy(&u, &f, 4u);
+    return u;
+}
+static inline float pir_sf_u32_to_f32(uint32_t u) {
+    float f = 0.0f;
+    __builtin_memcpy(&f, &u, 4u);
+    return f;
+}
+#else
+typedef uint32_t pir_sf_f32_abi_t;
+static inline uint32_t pir_sf_f32_to_u32(uint32_t u) { return u; }
+static inline uint32_t pir_sf_u32_to_f32(uint32_t u) { return u; }
+#endif
+
 uint32_t __addsf3(uint32_t a, uint32_t b);
 uint32_t __subsf3(uint32_t a, uint32_t b);
 uint32_t __mulsf3(uint32_t a, uint32_t b);
@@ -570,22 +588,38 @@ uint64_t __subdf3(uint64_t a, uint64_t b);
 uint64_t __muldf3(uint64_t a, uint64_t b);
 uint64_t __divdf3(uint64_t a, uint64_t b);
 int8_t   __pir_fcmp_df(uint64_t a, uint64_t b);
-uint64_t __extendsfdf2(uint32_t a);
-uint32_t __truncdfsf2(uint64_t a);
+#ifdef PIR_RT_NEED_GCC_FCMP
+int      __eqsf2(uint32_t a, uint32_t b);
+int      __nesf2(uint32_t a, uint32_t b);
+int      __ltsf2(uint32_t a, uint32_t b);
+int      __lesf2(uint32_t a, uint32_t b);
+int      __gtsf2(uint32_t a, uint32_t b);
+int      __gesf2(uint32_t a, uint32_t b);
+int      __unordsf2(uint32_t a, uint32_t b);
+int      __eqdf2(uint64_t a, uint64_t b);
+int      __nedf2(uint64_t a, uint64_t b);
+int      __ltdf2(uint64_t a, uint64_t b);
+int      __ledf2(uint64_t a, uint64_t b);
+int      __gtdf2(uint64_t a, uint64_t b);
+int      __gedf2(uint64_t a, uint64_t b);
+int      __unorddf2(uint64_t a, uint64_t b);
+#endif
+uint64_t __extendsfdf2(pir_sf_f32_abi_t a);
+pir_sf_f32_abi_t __truncdfsf2(uint64_t a);
 uint32_t __floatsisf(int32_t v);
 uint32_t __floatunsisf(uint32_t v);
 uint64_t __floatsidf(int32_t v);
 uint64_t __floatunsidf(uint32_t v);
-uint32_t __floatdisf(int64_t v);
-uint32_t __floatundisf(uint64_t v);
+pir_sf_f32_abi_t __floatdisf(int64_t v);
+pir_sf_f32_abi_t __floatundisf(uint64_t v);
 uint64_t __floatdidf(int64_t v);
 uint64_t __floatundidf(uint64_t v);
 int32_t  __fixsfsi(uint32_t a);
 uint32_t __fixunssfsi(uint32_t a);
 int32_t  __fixdfsi(uint64_t a);
 uint32_t __fixunsdfsi(uint64_t a);
-int64_t  __fixsfdi(uint32_t a);
-uint64_t __fixunssfdi(uint32_t a);
+int64_t  __fixsfdi(pir_sf_f32_abi_t a);
+uint64_t __fixunssfdi(pir_sf_f32_abi_t a);
 int64_t  __fixdfdi(uint64_t a);
 uint64_t __fixunsdfdi(uint64_t a);
 
@@ -799,7 +833,25 @@ int8_t __pir_fcmp_df(uint64_t a, uint64_t b) {
     return (aa < ba) ? -1 : 1;
 }
 
-uint64_t __extendsfdf2(uint32_t a) {
+#ifdef PIR_RT_NEED_GCC_FCMP
+int __eqsf2(uint32_t a, uint32_t b) { int8_t c = __pir_fcmp_sf(a, b); return (c == 2) ? 1 : (int)c; }
+int __nesf2(uint32_t a, uint32_t b) { return __eqsf2(a, b); }
+int __ltsf2(uint32_t a, uint32_t b) { return __eqsf2(a, b); }
+int __lesf2(uint32_t a, uint32_t b) { return __eqsf2(a, b); }
+int __gtsf2(uint32_t a, uint32_t b) { int8_t c = __pir_fcmp_sf(a, b); return (c == 2) ? -1 : (int)c; }
+int __gesf2(uint32_t a, uint32_t b) { return __gtsf2(a, b); }
+int __unordsf2(uint32_t a, uint32_t b) { return (__pir_fcmp_sf(a, b) == 2) ? 1 : 0; }
+int __eqdf2(uint64_t a, uint64_t b) { int8_t c = __pir_fcmp_df(a, b); return (c == 2) ? 1 : (int)c; }
+int __nedf2(uint64_t a, uint64_t b) { return __eqdf2(a, b); }
+int __ltdf2(uint64_t a, uint64_t b) { return __eqdf2(a, b); }
+int __ledf2(uint64_t a, uint64_t b) { return __eqdf2(a, b); }
+int __gtdf2(uint64_t a, uint64_t b) { int8_t c = __pir_fcmp_df(a, b); return (c == 2) ? -1 : (int)c; }
+int __gedf2(uint64_t a, uint64_t b) { return __gtdf2(a, b); }
+int __unorddf2(uint64_t a, uint64_t b) { return (__pir_fcmp_df(a, b) == 2) ? 1 : 0; }
+#endif
+
+uint64_t __extendsfdf2(pir_sf_f32_abi_t af) {
+    uint32_t a = pir_sf_f32_to_u32(af);
     uint64_t sign = (uint64_t)(a >> 31u);
     uint32_t ea = (a >> 23u) & 0xFFu;
     uint32_t ma = a & UINT32_C(0x7FFFFF);
@@ -817,19 +869,19 @@ uint64_t __extendsfdf2(uint32_t a) {
     return (sign << 63u) | (exp64 << 52u) | ((uint64_t)ma << 29u);
 }
 
-uint32_t __truncdfsf2(uint64_t a) {
+pir_sf_f32_abi_t __truncdfsf2(uint64_t a) {
     uint32_t sign = (uint32_t)(a >> 63u);
     uint32_t ea = (uint32_t)((a >> 52u) & 0x7FFu);
     uint64_t ma = a & UINT64_C(0x000FFFFFFFFFFFFF);
     if (ea == 2047u) {
-        if (ma != 0u) return UINT32_C(0x7FC00000);
-        return (sign << 31u) | UINT32_C(0x7F800000);
+        if (ma != 0u) return pir_sf_u32_to_f32(UINT32_C(0x7FC00000));
+        return pir_sf_u32_to_f32((sign << 31u) | UINT32_C(0x7F800000));
     }
-    if (ea == 0u) return sign << 31u;
+    if (ea == 0u) return pir_sf_u32_to_f32(sign << 31u);
     int32_t exp = (int32_t)ea - 1023 + 127;
     uint64_t sig64 = ma | (UINT64_C(1) << 52u);
     uint32_t sig = (uint32_t)pir_sf_rshift_sticky64(sig64, 26u);
-    return pir_pack_sf(sign, exp, sig);
+    return pir_sf_u32_to_f32(pir_pack_sf(sign, exp, sig));
 }
 
 uint32_t __floatunsisf(uint32_t v) {
@@ -856,15 +908,15 @@ uint64_t __floatsidf(int32_t v) {
     return __floatunsidf((uint32_t)v);
 }
 
-uint32_t __floatundisf(uint64_t v) {
-    if (v == 0u) return 0u;
+pir_sf_f32_abi_t __floatundisf(uint64_t v) {
+    if (v == 0u) return pir_sf_u32_to_f32(0u);
     uint8_t lz = pir_sf_clz64(v);
     int32_t exp = 127 + (63 - (int32_t)lz);
-    return pir_pack_sf(0u, exp, (uint32_t)pir_sf_rshift_sticky64(v << lz, 37u));
+    return pir_sf_u32_to_f32(pir_pack_sf(0u, exp, (uint32_t)pir_sf_rshift_sticky64(v << lz, 37u)));
 }
 
-uint32_t __floatdisf(int64_t v) {
-    if (v < 0) return __floatundisf(UINT64_C(0) - (uint64_t)v) | UINT32_C(0x80000000);
+pir_sf_f32_abi_t __floatdisf(int64_t v) {
+    if (v < 0) return pir_sf_u32_to_f32(pir_sf_f32_to_u32(__floatundisf(UINT64_C(0) - (uint64_t)v)) | UINT32_C(0x80000000));
     return __floatundisf((uint64_t)v);
 }
 
@@ -932,14 +984,16 @@ int32_t __fixdfsi(uint64_t a) {
     return (m >= UINT64_C(0x7FFFFFFF)) ? INT32_MAX : (int32_t)m;
 }
 
-uint64_t __fixunssfdi(uint32_t a) {
+uint64_t __fixunssfdi(pir_sf_f32_abi_t af) {
+    uint32_t a = pir_sf_f32_to_u32(af);
     uint8_t neg = 0u;
     if ((a & UINT32_C(0x7FFFFFFF)) > UINT32_C(0x7F800000)) return 0u;
     uint64_t m = pir_sf_to_u64_trunc(a, &neg);
     return neg ? 0u : m;
 }
 
-int64_t __fixsfdi(uint32_t a) {
+int64_t __fixsfdi(pir_sf_f32_abi_t af) {
+    uint32_t a = pir_sf_f32_to_u32(af);
     uint8_t neg = 0u;
     if ((a & UINT32_C(0x7FFFFFFF)) > UINT32_C(0x7F800000)) return 0;
     uint64_t m = pir_sf_to_u64_trunc(a, &neg);

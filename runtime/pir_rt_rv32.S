@@ -10,9 +10,11 @@
     .globl _start
     .p2align 2
 _start:
-    /* Enable FPU (mstatus.FS = Dirty = 0x6000) so RV32FD instructions do not trap. */
+#ifdef __riscv_flen
+    /* Enable FPU (mstatus.FS = Dirty = 0x6000) so RV32F/RV32FD instructions do not trap. */
     li      t0, 0x6000
     csrs    mstatus, t0
+#endif
 
     /* Install machine trap handler (PIR trap / unimp exits with code 132). */
     lla     t0, _pir_rv32_trap
@@ -114,6 +116,7 @@ __pir_setjmp:
     sw      s9,  44(a0)
     sw      s10, 48(a0)
     sw      s11, 52(a0)
+#if defined(__riscv_flen) && __riscv_flen == 64
     fsd     fs0,  56(a0)
     fsd     fs1,  64(a0)
     fsd     fs2,  72(a0)
@@ -126,6 +129,20 @@ __pir_setjmp:
     fsd     fs9, 128(a0)
     fsd     fs10,136(a0)
     fsd     fs11,144(a0)
+#elif defined(__riscv_flen) && __riscv_flen == 32
+    fsw     fs0,  56(a0)
+    fsw     fs1,  60(a0)
+    fsw     fs2,  64(a0)
+    fsw     fs3,  68(a0)
+    fsw     fs4,  72(a0)
+    fsw     fs5,  76(a0)
+    fsw     fs6,  80(a0)
+    fsw     fs7,  84(a0)
+    fsw     fs8,  88(a0)
+    fsw     fs9,  92(a0)
+    fsw     fs10, 96(a0)
+    fsw     fs11,100(a0)
+#endif
     li      a0, 0
     ret
 
@@ -147,6 +164,7 @@ __pir_longjmp:
     lw      s9,  44(a0)
     lw      s10, 48(a0)
     lw      s11, 52(a0)
+#if defined(__riscv_flen) && __riscv_flen == 64
     fld     fs0,  56(a0)
     fld     fs1,  64(a0)
     fld     fs2,  72(a0)
@@ -159,6 +177,20 @@ __pir_longjmp:
     fld     fs9, 128(a0)
     fld     fs10,136(a0)
     fld     fs11,144(a0)
+#elif defined(__riscv_flen) && __riscv_flen == 32
+    flw     fs0,  56(a0)
+    flw     fs1,  60(a0)
+    flw     fs2,  64(a0)
+    flw     fs3,  68(a0)
+    flw     fs4,  72(a0)
+    flw     fs5,  76(a0)
+    flw     fs6,  80(a0)
+    flw     fs7,  84(a0)
+    flw     fs8,  88(a0)
+    flw     fs9,  92(a0)
+    flw     fs10, 96(a0)
+    flw     fs11,100(a0)
+#endif
     bnez    a1, 1f
     li      a1, 1
 1:

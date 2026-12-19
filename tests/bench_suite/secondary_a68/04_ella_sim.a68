@@ -1,0 +1,71 @@
+PROGRAM b04_ella_sim CONTEXT VOID USE standard
+BEGIN
+    { Secondary Algol 68RS Benchmark 04: ELLA-Style Gate-Level Digital Circuit Simulator
+      Exercises Algol 68 UNION modes, CASE conformity clauses, STRUCT arrays,
+      and iterative multi-cycle logic evaluation (DRA/RSRE ELLA CAD workload). }
+
+    MODE GATEAND = STRUCT (INT in1, INT in2);
+    MODE GATEOR  = STRUCT (INT in1, INT in2);
+    MODE GATEXOR = STRUCT (INT in1, INT in2);
+    MODE GATENOT = STRUCT (INT in1, INT pad);
+    MODE GATEMUX = STRUCT (INT sel, INT in0, INT in1);
+    MODE GATE    = UNION (GATEAND, GATEOR, GATEXOR, GATENOT, GATEMUX);
+
+    INT ngates = 512;
+    INT nwires = 528;
+    [1:ngates]GATE net;
+    [1:ngates]INT  out_wire;
+    [1:nwires]INT  wire_val;
+
+    { Build deterministic combinational + feedback netlist }
+    FOR g TO ngates DO
+        INT a = ((g * 7 + 3) MOD (g + 15)) + 1;
+        INT b = ((g * 13 + 5) MOD (g + 15)) + 1;
+        INT s = ((g * 3 + 1) MOD 16) + 1;
+        INT kind = g MOD 5;
+        IF kind = 0 THEN
+            net[g] := GATEAND(a, b)
+        ELIF kind = 1 THEN
+            net[g] := GATEOR(a, b)
+        ELIF kind = 2 THEN
+            net[g] := GATEXOR(a, b)
+        ELIF kind = 3 THEN
+            net[g] := GATENOT(a, 0)
+        ELSE
+            net[g] := GATEMUX(s, a, b)
+        FI;
+        out_wire[g] := g + 16
+    OD;
+
+    INT chk := 0;
+    FOR cyc TO 1500 DO
+        { Drive 16 primary inputs from LFSR-like pattern }
+        INT pat := (cyc * 1103515245 + 12345) MOD 65536;
+        FOR p TO 16 DO
+            wire_val[p] := pat MOD 2;
+            pat OVERAB 2
+        OD;
+        { Propagate through all 512 gates }
+        FOR g TO ngates DO
+            INT v := CASE net[g] IN
+                (GATEAND ga): IF wire_val[in1 OF ga] = 1 AND wire_val[in2 OF ga] = 1 THEN 1 ELSE 0 FI,
+                (GATEOR  go): IF wire_val[in1 OF go] = 1 OR  wire_val[in2 OF go] = 1 THEN 1 ELSE 0 FI,
+                (GATEXOR gx): IF wire_val[in1 OF gx] /= wire_val[in2 OF gx] THEN 1 ELSE 0 FI,
+                (GATENOT gn): 1 - wire_val[in1 OF gn],
+                (GATEMUX gm): IF wire_val[sel OF gm] = 1 THEN wire_val[in1 OF gm] ELSE wire_val[in0 OF gm] FI
+            ESAC;
+            wire_val[out_wire[g]] := v
+        OD;
+        { Sample output bus }
+        INT obs := 0;
+        FOR k FROM nwires - 15 TO nwires DO
+            obs := obs * 2 + wire_val[k]
+        OD;
+        chk := (chk * 31 + obs) MOD 1000000007
+    OD;
+
+    print_str("BENCH=a68_ella_sim CHK=");
+    print_int(chk);
+    newline
+END
+FINISH

@@ -116,9 +116,10 @@ bool pir_rv32_frame_lower(MFunc *mf, PirDiag *diag) {
                 cs_gp_off[i] = -(int64_t)cur_neg;
             }
             if (n_cs_fp > 0u) {
-                cur_neg = pir_frame_align_up_u64(cur_neg, 8u);
+                uint32_t fp_w = (mf->target && !mf->target->caps.has_hw_f64) ? 4u : 8u;
+                cur_neg = pir_frame_align_up_u64(cur_neg, fp_w);
                 for (uint32_t i = 0u; i < n_cs_fp; ++i) {
-                    cur_neg += 8u;
+                    cur_neg += fp_w;
                     cs_fp_off[i] = -(int64_t)cur_neg;
                 }
             }
@@ -178,8 +179,9 @@ bool pir_rv32_frame_lower(MFunc *mf, PirDiag *diag) {
                                 4u, false, sc1, 0u);
             }
             for (uint32_t i = 0u; i < n_cs_fp; ++i) {
+                uint8_t fp_w = (mf->target && !mf->target->caps.has_hw_f64) ? 4u : 8u;
                 emit_mem_at_off(&out, false, cs_fp[i], frame_base, frame_bias + cs_fp_off[i],
-                                8u, false, sc1, 0u);
+                                fp_w, false, sc1, 0u);
             }
         }
 
@@ -269,8 +271,9 @@ bool pir_rv32_frame_lower(MFunc *mf, PirDiag *diag) {
             if (ins.op == MI_RV32_RET) {
                 if (need_frame) {
                     for (uint32_t i = n_cs_fp; i > 0u; --i) {
+                        uint8_t fp_w = (mf->target && !mf->target->caps.has_hw_f64) ? 4u : 8u;
                         emit_mem_at_off(&out, true, cs_fp[i - 1u], frame_base, frame_bias + cs_fp_off[i - 1u],
-                                        8u, false, sc1, loc);
+                                        fp_w, false, sc1, loc);
                     }
                     for (uint32_t i = n_cs_gp; i > 0u; --i) {
                         emit_mem_at_off(&out, true, cs_gp[i - 1u], frame_base, frame_bias + cs_gp_off[i - 1u],

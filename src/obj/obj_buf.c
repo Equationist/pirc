@@ -231,6 +231,11 @@ static uint8_t obj_arch_nop(const PirTargetSpec *t, uint8_t out[4]) {
             out[0] = 0x01u; out[1] = 0x00u;
             return 2u;
         case PIR_ARCH_RV32:
+            if (t->caps.has_rvc) {
+                out[0] = 0x01u; out[1] = 0x00u; /* C.NOP */
+                return 2u;
+            }
+            /* fall through */
         case PIR_ARCH_RV64: /* addi x0,x0,0 = 0x00000013 LE */
             out[0] = 0x13u; out[1] = 0x00u; out[2] = 0x00u; out[3] = 0x00u;
             return 4u;

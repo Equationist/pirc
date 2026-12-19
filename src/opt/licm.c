@@ -796,9 +796,10 @@ static bool licm_match_mul_iv(const PirModule *mod, const PirFunction *fn, const
 }
 
 static bool licm_check_rule_4b_mem_use(const PirFunction *fn, const PirLoop *lp,
-                                       PirBlockId latch_blk, PirValueId v) {
+                                       PirBlockId latch_blk, PirValueId v, bool is_rv32) {
     uint32_t total_uses = 0u;
     bool has_fp_mem = false;
+    bool has_rv_mem = false;
     bool single_latch_int_mem = false;
 
     for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
@@ -810,11 +811,19 @@ static bool licm_check_rule_4b_mem_use(const PirFunction *fn, const PirLoop *lp,
                 total_uses++;
                 bool is_mem = (ins->op == PIR_OP_LOAD && k == 0u) ||
                               (ins->op == PIR_OP_STORE && k == 1u);
-                if (is_mem && b < lp->num_blocks && lp->in_loop[b]) {
-                    if (pir_type_is_float(ins->ty)) {
-                        has_fp_mem = true;
-                    } else if (b == latch_blk) {
-                        single_latch_int_mem = true;
+                bool is_cpa = (ins->op == PIR_OP_PTR_ADD && k == 0u &&
+                               ins->operand_count == 2u &&
+                               pir_op_const_int(fn, ins->operands[1], NULL));
+                if (b < lp->num_blocks && lp->in_loop[b]) {
+                    if (is_mem) {
+                        if (pir_type_is_float(ins->ty)) {
+                            has_fp_mem = true;
+                        } else if (b == latch_blk) {
+                            single_latch_int_mem = true;
+                        }
+                        if (is_rv32) has_rv_mem = true;
+                    } else if (is_rv32 && is_cpa) {
+                        has_rv_mem = true;
                     }
                 }
             }
@@ -829,7 +838,7 @@ static bool licm_check_rule_4b_mem_use(const PirFunction *fn, const PirLoop *lp,
             }
         }
     }
-    if (has_fp_mem) return true;
+    if (has_fp_mem || has_rv_mem) return true;
     return (total_uses == 1u && single_latch_int_mem);
 }
 
@@ -957,7 +966,8 @@ static bool licm_try_iv_sr(PirModule *mod, PirFunction *fn, const PirTargetSpec 
         }
     }
 
-    bool is_t2 = (target->arch == PIR_ARCH_THUMB2);
+    bool is_t2   = (target->arch == PIR_ARCH_THUMB2);
+    bool is_rv32 = (target->arch == PIR_ARCH_RV32);
     bool is_top_tested = (h != latch_blk &&
                           fn->blocks.data[h].insts.len > 0u &&
                           fn->insts.data[fn->blocks.data[h].insts.data[fn->blocks.data[h].insts.len - 1u]].op == PIR_OP_BR &&
@@ -1153,10 +1163,11 @@ static bool licm_try_iv_sr(PirModule *mod, PirFunction *fn, const PirTargetSpec 
                     }
                 }
 
-                /* Rule 4b (Thumb-2 only, simple innermost loop without calls):
+                /* Rule 4b (Thumb-2 & RV32, simple innermost loop without calls):
                  * ptr_add(inv_base, shl(iv, 1..3)) or ptr_add(inv_base, iv) used by load/store. */
-                if (!matched && !is_narrow_i32 && !has_base_off && is_t2 && is_innermost && !has_call &&
-                    licm_check_rule_4b_mem_use(fn, lp, latch_blk, pa->results[0])) {
+                if (!matched && !is_narrow_i32 && !has_base_off && (is_t2 || is_rv32) &&
+                    is_innermost && !has_call &&
+                    licm_check_rule_4b_mem_use(fn, lp, latch_blk, pa->results[0], is_rv32)) {
                     if (off_v == iv) {
                         cand.is_rule_4a = false;
                         cand.shift_k    = 0u;

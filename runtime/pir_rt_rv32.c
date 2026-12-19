@@ -15,4 +15,15 @@ extern void _pir_rv32_putc(int ch);
 #define PIR_RT_NEED_ATOMIC8      1
 #define PIR_RT_ATOMIC8_SPINLOCK  1
 
+#if !defined(__riscv_flen)
+#define PIR_RT_NEED_SOFTFP       1
+#define PIR_RT_SOFT_FLOAT        1
+#define PIR_RT_NEED_GCC_FCMP     1
+#elif __riscv_flen == 32
+#define PIR_RT_NEED_SOFTFP       1
+#define PIR_RT_SOFT_FLOAT        1
+#define PIR_RT_SOFTFP_HW_F32     1
+#define PIR_RT_NEED_GCC_FCMP     1
+#endif
+
 #include "pir_rt_bare_common.h"

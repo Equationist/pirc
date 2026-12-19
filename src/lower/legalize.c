@@ -818,6 +818,7 @@ static bool op_is_native_scalar(const PirTargetSpec *target, PirOpcode op, PirTy
                 (ty.u.scalar == PIR_SCALAR_I64 && max_int >= 64u));
     }
     if (ty.u.scalar == PIR_SCALAR_F32 || ty.u.scalar == PIR_SCALAR_F64) {
+        if (ty.u.scalar == PIR_SCALAR_F64 && !c->has_hw_f64) return false;
         if (op == PIR_OP_FABS || op == PIR_OP_FSQRT) return c->has_hw_fabs_fsqrt;
         if (op == PIR_OP_FMA) return c->has_hw_fma;
         if (op == PIR_OP_FMIN || op == PIR_OP_FMAX) return c->has_hw_fmin_fmax;

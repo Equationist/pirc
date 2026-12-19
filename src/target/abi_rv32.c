@@ -42,7 +42,8 @@ bool pir_abi_rv32_param(const PirModule *mod, const PirTargetSpec *target,
     PirType ti32 = pir_type_scalar(PIR_SCALAR_I32);
     bool is_rv32e = (target->arch == PIR_ARCH_RV32EC);
     uint32_t max_gp = is_rv32e ? 6u : 8u;
-    bool has_fp = target->caps.has_hw_fp;
+    bool has_fp  = target->caps.has_hw_fp;
+    bool has_f64 = target->caps.has_hw_f64;
 
     if (pd->abi_kind == PIR_PARAM_BYVAL) {
         PirTypeLayout ly = pir_type_layout(mod, target, pd->abi_type);
@@ -117,7 +118,7 @@ bool pir_abi_rv32_param(const PirModule *mod, const PirTargetSpec *target,
                 }
                 break;
             case PIR_SCALAR_F64:
-                if (has_fp && !st->is_va_anon && st->fp_used < 8u) {
+                if (has_f64 && !st->is_va_anon && st->fp_used < 8u) {
                     out->fp_used = 1u;
                     st->fp_used++;
                 } else {

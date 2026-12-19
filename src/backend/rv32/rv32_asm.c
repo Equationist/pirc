@@ -525,7 +525,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             return;
 
         case MI_RV32_UNIMP:
-            fputs(is_rv32e ? "\tc.unimp\n" : "\tunimp\n", out);
+            fputs((target && target->caps.has_rvc) ? "\tc.unimp\n" : "\tunimp\n", out);
             return;
 
         default:
@@ -561,7 +561,7 @@ static bool rv32_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
     pir_asm_build_blk_redir(mf, MI_RV32_J, &blk_redir, &blk_skip);
     ctx->blk_redir = blk_redir;
 
-    uint32_t align_p2 = (target && target->arch == PIR_ARCH_RV32EC) ? 1u : 2u;
+    uint32_t align_p2 = (target && target->caps.has_rvc) ? 1u : 2u;
     pir_asm_emit_func_prologue(out, mod, target, mf, align_p2, "@", pir_asm_rv_needs_sym_quote);
     pir_asm_emit_blocks_tracked(out, mod, target, mf, blk_redir, blk_skip, MI_RV32_J, true,
                                 emit_inst, ctx, &ctx->cur_blk);
@@ -585,5 +585,9 @@ void pir_rv32_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpe
     ctx->base.header_emit_text_sec = true;
     if (target && target->arch == PIR_ARCH_RV32EC) {
         ctx->base.header_prefix = "\t.attribute arch, \"rv32ec\"\n\t.option rvc\n\t.option norelax\n";
+    } else if (target && target->arch == PIR_ARCH_RV32 && target->rv32_isa == PIR_RV32_ISA_IMAC) {
+        ctx->base.header_prefix = "\t.attribute arch, \"rv32imac\"\n\t.option rvc\n\t.option norelax\n";
+    } else if (target && target->arch == PIR_ARCH_RV32 && target->rv32_isa == PIR_RV32_ISA_IMAFC) {
+        ctx->base.header_prefix = "\t.attribute arch, \"rv32imafc\"\n\t.option rvc\n\t.option norelax\n";
     }
 }

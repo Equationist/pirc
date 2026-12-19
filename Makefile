@@ -765,6 +765,22 @@ release: release-linux-x64
 		echo "[release] Skipping aarch64-apple-darwin on $$(uname -s)/$$(uname -m) (build macOS release on Apple Silicon macOS)"; \
 	fi
 
+# Scientific benchmark suite (Mainframe C/F77, Secondary Ada/Modula-2/Algol 68, 7-target Embedded C)
+bench-mainframe-c: $(BIN) cc-pir
+	bash tests/bench_suite/mainframe_c/run_mainframe_c.sh
+
+bench-mainframe-f77: $(BIN) f77-pir
+	bash tests/bench_suite/mainframe_f77/run_mainframe_f77.sh
+
+bench-secondary: $(BIN) ada-pir m2-pir a68-pir
+	bash tests/bench_suite/run_all.sh secondary
+
+bench-embedded: $(BIN) $(LD_BIN) cc-pir
+	bash tests/bench_suite/embedded_c/run_embedded_c.sh
+
+bench-all: $(BIN) $(LD_BIN) cc-pir f77-pir ada-pir m2-pir a68-pir
+	bash tests/bench_suite/run_all.sh all
+
 clean:
 	rm -rf $(BUILD_DIR)
 	$(MAKE) -C frontends/cc-pir -f Makefile.pir clean

@@ -1613,6 +1613,8 @@ int main(int argc, char **argv) {
     st.r[13] = init_sp & ~3u;
     st.r[14] = 0xFFFFFFFFu;
     st.r[15] = init_pc & ~1u;
+    uint32_t sp_init = st.r[13];
+    uint32_t sp_min  = sp_init;
 
     /* Main execution loop */
     uint64_t steps = 0u;
@@ -1624,6 +1626,7 @@ int main(int argc, char **argv) {
             break;
         }
         cm0_step(&st);
+        if (st.r[13] < sp_min && st.r[13] >= 0x20000000u) sp_min = st.r[13];
         steps++;
     }
 
@@ -1631,8 +1634,9 @@ int main(int argc, char **argv) {
 
     if (show_cycles) {
         double cpi = (st.insns > 0u) ? ((double)st.cycles / (double)st.insns) : 0.0;
-        fprintf(stderr, "CYCLES=%" PRIu64 " INSNS=%" PRIu64 " CPI=%.2f\n",
-                st.cycles, st.insns, cpi);
+        uint32_t sp_peak = (sp_init >= sp_min) ? (sp_init - sp_min) : 0u;
+        fprintf(stderr, "CYCLES=%" PRIu64 " INSNS=%" PRIu64 " CPI=%.2f STACK_PEAK=%" PRIu32 "\n",
+                st.cycles, st.insns, cpi, sp_peak);
     }
 
     free(st.flash);

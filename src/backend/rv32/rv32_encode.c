@@ -58,6 +58,7 @@ static uint64_t cur_pos(const Rv32EncCtx *ctx) { return ctx->obj->secs[ctx->cur_
 static void emit16(Rv32EncCtx *ctx, uint16_t h) { pir_obj_emit_u16_le(ctx->obj, ctx->cur_sec, h); }
 static void emit32(Rv32EncCtx *ctx, uint32_t w) { pir_obj_emit_u32_le(ctx->obj, ctx->cur_sec, w); }
 static bool ctx_is_rv32e(const Rv32EncCtx *ctx) { return ctx->target && ctx->target->arch == PIR_ARCH_RV32EC; }
+static bool ctx_has_rvc(const Rv32EncCtx *ctx)  { return ctx->target && ctx->target->caps.has_rvc; }
 static bool rvc_is_reg(uint32_t r) { return r >= 8u && r <= 15u; }
 static uint32_t rvc_reg(uint32_t r) { return r - 8u; }
 
@@ -163,7 +164,7 @@ static uint64_t est_blk_dist(const Rv32EncCtx *ctx, uint32_t tgt_blk) {
 
 static void enc_li32(Rv32EncCtx *ctx, uint32_t rd, int64_t val) {
     int32_t v = (int32_t)val;
-    bool is_rvc = ctx_is_rv32e(ctx);
+    bool is_rvc = ctx_has_rvc(ctx);
     if (is_rvc && rd != 0u && v >= -32 && v <= 31) {
         emit16(ctx, rvc_li(rd, v));
         return;
@@ -206,7 +207,7 @@ static void enc_mask_subword(Rv32EncCtx *ctx, uint32_t dst, uint32_t src, uint32
 static void enc_bcc_block(Rv32EncCtx *ctx, uint32_t rs1, uint32_t rs2, MCond cc, uint32_t tgt_blk) {
     uint32_t f3 = 0u;
     bool swap = false;
-    if (ctx_is_rv32e(ctx) && !ctx->disable_rvc_branch && !ctx->need_branch_relax &&
+    if (ctx_has_rvc(ctx) && !ctx->disable_rvc_branch && !ctx->need_branch_relax &&
         (cc == MCOND_EQ || cc == MCOND_NE) && est_blk_dist(ctx, tgt_blk) <= 45u) {
         uint32_t cr = 0u;
         if (rs2 == 0u && rvc_is_reg(rs1))      cr = rs1;
@@ -240,6 +241,7 @@ static void enc_bcc_block(Rv32EncCtx *ctx, uint32_t rs1, uint32_t rs2, MCond cc,
 static bool encode_inst(Rv32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
     const PirTargetSpec *target = ctx->target;
     bool is_rv32e = ctx_is_rv32e(ctx);
+    bool is_rvc   = ctx_has_rvc(ctx);
 
     switch ((unsigned)ins->op) {
         case MI_NOP:
@@ -252,8 +254,8 @@ static bool encode_inst(Rv32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_RV32_MV: {
             uint32_t d = rnum(ins->ops[0].u.preg), s = rnum(ins->ops[1].u.preg);
             if (d != s) {
-                if (is_rv32e && d != 0u && s != 0u) emit16(ctx, rvc_mv(d, s));
-                else                                emit32(ctx, rv_i(0, s, 0u, d, 0x13u));
+                if (is_rvc && d != 0u && s != 0u) emit16(ctx, rvc_mv(d, s));
+                else                              emit32(ctx, rv_i(0, s, 0u, d, 0x13u));
             }
             return true;
         }
@@ -261,11 +263,11 @@ static bool encode_inst(Rv32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_RV32_MOV_SP: {
             uint32_t r = rnum(ins->ops[0].u.preg);
             if (ins->aux_id == 0u) {
-                if (is_rv32e && r != 0u) emit16(ctx, rvc_mv(r, 2u));
-                else                     emit32(ctx, rv_i(0, 2u, 0u, r, 0x13u));
+                if (is_rvc && r != 0u) emit16(ctx, rvc_mv(r, 2u));
+                else                   emit32(ctx, rv_i(0, 2u, 0u, r, 0x13u));
             } else {
-                if (is_rv32e && r != 0u) emit16(ctx, rvc_mv(2u, r));
-                else                     emit32(ctx, rv_i(0, r, 0u, 2u, 0x13u));
+                if (is_rvc && r != 0u) emit16(ctx, rvc_mv(2u, r));
+                else                   emit32(ctx, rv_i(0, r, 0u, 2u, 0x13u));
             }
             return true;
         }
@@ -305,7 +307,7 @@ static bool encode_inst(Rv32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t rd   = rnum(ins->ops[0].u.preg);
             uint32_t base = rnum(ins->ops[1].u.preg);
             int32_t  imm  = (int32_t)ins->ops[2].u.imm;
-            if (is_rv32e && ins->width == 4u && imm >= 0 && (imm & 3) == 0) {
+            if (is_rvc && ins->width == 4u && imm >= 0 && (imm & 3) == 0) {
                 if (base == 2u && rd != 0u && imm <= 252) {
                     emit16(ctx, rvc_lwsp(rd, (uint32_t)imm));
                     return true;
@@ -325,7 +327,7 @@ static bool encode_inst(Rv32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t src  = rnum(ins->ops[0].u.preg);
             uint32_t base = rnum(ins->ops[1].u.preg);
             int32_t  imm  = (int32_t)ins->ops[2].u.imm;
-            if (is_rv32e && ins->width == 4u && imm >= 0 && (imm & 3) == 0) {
+            if (is_rvc && ins->width == 4u && imm >= 0 && (imm & 3) == 0) {
                 if (base == 2u && imm <= 252) {
                     emit16(ctx, rvc_swsp(src, (uint32_t)imm));
                     return true;
@@ -352,7 +354,7 @@ static bool encode_inst(Rv32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_RV32_ADD: {
             uint32_t d = rnum(ins->ops[0].u.preg), s1 = rnum(ins->ops[1].u.preg), s2 = rnum(ins->ops[2].u.preg);
-            if (is_rv32e && d != 0u) {
+            if (is_rvc && d != 0u) {
                 if (d == s1 && s2 != 0u) { emit16(ctx, rvc_add(d, s2)); return true; }
                 if (d == s2 && s1 != 0u) { emit16(ctx, rvc_add(d, s1)); return true; }
             }
@@ -361,7 +363,7 @@ static bool encode_inst(Rv32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
         case MI_RV32_SUB: {
             uint32_t d = rnum(ins->ops[0].u.preg), s1 = rnum(ins->ops[1].u.preg), s2 = rnum(ins->ops[2].u.preg);
-            if (is_rv32e && d == s1 && rvc_is_reg(d) && rvc_is_reg(s2)) {
+            if (is_rvc && d == s1 && rvc_is_reg(d) && rvc_is_reg(s2)) {
                 emit16(ctx, rvc_alu(0u, d, s2));
                 return true;
             }
@@ -377,7 +379,7 @@ static bool encode_inst(Rv32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_RV32_REMU:  emit32(ctx, rv_r(0x01u, rnum(ins->ops[2].u.preg), rnum(ins->ops[1].u.preg), 7u, rnum(ins->ops[0].u.preg), 0x33u)); return true;
         case MI_RV32_AND: {
             uint32_t d = rnum(ins->ops[0].u.preg), s1 = rnum(ins->ops[1].u.preg), s2 = rnum(ins->ops[2].u.preg);
-            if (is_rv32e && rvc_is_reg(d)) {
+            if (is_rvc && rvc_is_reg(d)) {
                 if (d == s1 && rvc_is_reg(s2)) { emit16(ctx, rvc_alu(3u, d, s2)); return true; }
                 if (d == s2 && rvc_is_reg(s1)) { emit16(ctx, rvc_alu(3u, d, s1)); return true; }
             }
@@ -386,7 +388,7 @@ static bool encode_inst(Rv32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
         case MI_RV32_OR: {
             uint32_t d = rnum(ins->ops[0].u.preg), s1 = rnum(ins->ops[1].u.preg), s2 = rnum(ins->ops[2].u.preg);
-            if (is_rv32e && rvc_is_reg(d)) {
+            if (is_rvc && rvc_is_reg(d)) {
                 if (d == s1 && rvc_is_reg(s2)) { emit16(ctx, rvc_alu(2u, d, s2)); return true; }
                 if (d == s2 && rvc_is_reg(s1)) { emit16(ctx, rvc_alu(2u, d, s1)); return true; }
             }
@@ -395,7 +397,7 @@ static bool encode_inst(Rv32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
         case MI_RV32_XOR: {
             uint32_t d = rnum(ins->ops[0].u.preg), s1 = rnum(ins->ops[1].u.preg), s2 = rnum(ins->ops[2].u.preg);
-            if (is_rv32e && rvc_is_reg(d)) {
+            if (is_rvc && rvc_is_reg(d)) {
                 if (d == s1 && rvc_is_reg(s2)) { emit16(ctx, rvc_alu(1u, d, s2)); return true; }
                 if (d == s2 && rvc_is_reg(s1)) { emit16(ctx, rvc_alu(1u, d, s1)); return true; }
             }
@@ -411,7 +413,7 @@ static bool encode_inst(Rv32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_RV32_ADDI: {
             uint32_t d = rnum(ins->ops[0].u.preg), s1 = rnum(ins->ops[1].u.preg);
             int32_t imm = (int32_t)ins->ops[2].u.imm;
-            if (is_rv32e) {
+            if (is_rvc) {
                 if (d == 2u && s1 == 2u && imm != 0 && imm >= -512 && imm <= 496 && (imm & 15) == 0) {
                     emit16(ctx, rvc_addi16sp(imm));
                     return true;
@@ -439,7 +441,7 @@ static bool encode_inst(Rv32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_RV32_ANDI: {
             uint32_t d = rnum(ins->ops[0].u.preg), s1 = rnum(ins->ops[1].u.preg);
             int32_t imm = (int32_t)ins->ops[2].u.imm;
-            if (is_rv32e && d == s1 && rvc_is_reg(d) && imm >= -32 && imm <= 31) {
+            if (is_rvc && d == s1 && rvc_is_reg(d) && imm >= -32 && imm <= 31) {
                 emit16(ctx, rvc_andi(d, imm));
                 return true;
             }
@@ -451,7 +453,7 @@ static bool encode_inst(Rv32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_RV32_SLLI: {
             uint32_t d = rnum(ins->ops[0].u.preg), s1 = rnum(ins->ops[1].u.preg);
             uint32_t sh = (uint32_t)ins->ops[2].u.imm & 31u;
-            if (is_rv32e && d == s1 && d != 0u && sh != 0u) {
+            if (is_rvc && d == s1 && d != 0u && sh != 0u) {
                 emit16(ctx, rvc_slli(d, sh));
                 return true;
             }
@@ -461,7 +463,7 @@ static bool encode_inst(Rv32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_RV32_SRLI: {
             uint32_t d = rnum(ins->ops[0].u.preg), s1 = rnum(ins->ops[1].u.preg);
             uint32_t sh = (uint32_t)ins->ops[2].u.imm & 31u;
-            if (is_rv32e && d == s1 && rvc_is_reg(d) && sh != 0u) {
+            if (is_rvc && d == s1 && rvc_is_reg(d) && sh != 0u) {
                 emit16(ctx, rvc_srli(d, sh));
                 return true;
             }
@@ -471,7 +473,7 @@ static bool encode_inst(Rv32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_RV32_SRAI: {
             uint32_t d = rnum(ins->ops[0].u.preg), s1 = rnum(ins->ops[1].u.preg);
             uint32_t sh = (uint32_t)ins->ops[2].u.imm & 31u;
-            if (is_rv32e && d == s1 && rvc_is_reg(d) && sh != 0u) {
+            if (is_rvc && d == s1 && rvc_is_reg(d) && sh != 0u) {
                 emit16(ctx, rvc_srai(d, sh));
                 return true;
             }
@@ -703,7 +705,7 @@ static bool encode_inst(Rv32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_RV32_J: {
             uint32_t tgt = redir_blk(ctx, ins->ops[0].u.block_id);
             uint64_t pos = cur_pos(ctx);
-            if (is_rv32e && !ctx->disable_rvc_branch && est_blk_dist(ctx, tgt) <= 400u) {
+            if (is_rvc && !ctx->disable_rvc_branch && est_blk_dist(ctx, tgt) <= 400u) {
                 emit16(ctx, rvc_j(0));
                 add_fixup(ctx, RV32_FIX_CJ11, pos, tgt, 0u);
             } else {
@@ -729,8 +731,8 @@ static bool encode_inst(Rv32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_RV32_CALL_IND: {
             uint32_t r = rnum(ins->ops[0].u.preg);
-            if (is_rv32e && r != 0u) emit16(ctx, rvc_jalr(r));
-            else                     emit32(ctx, rv_i(0, r, 0u, 1u, 0x67u));
+            if (is_rvc && r != 0u) emit16(ctx, rvc_jalr(r));
+            else                   emit32(ctx, rv_i(0, r, 0u, 1u, 0x67u));
             return true;
         }
 
@@ -761,7 +763,7 @@ static bool encode_inst(Rv32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             emit32(ctx, rv_i(0, tmp2, 0u, tmp2, 0x13u));
             pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, lp2, anc, R_RISCV_PCREL_LO12_I, 0);
             emit32(ctx, rv_i(2, idx_r, 1u, tmp1, 0x13u));
-            if (is_rv32e) {
+            if (is_rvc) {
                 emit16(ctx, rvc_add(tmp1, tmp2));
                 emit32(ctx, rv_i(0, tmp1, 2u, tmp1, 0x03u));
                 emit16(ctx, rvc_add(tmp1, tmp2));
@@ -776,13 +778,13 @@ static bool encode_inst(Rv32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_RV32_RET:
-            if (is_rv32e) emit16(ctx, rvc_jr(1u));
-            else          emit32(ctx, rv_i(0, 1u, 0u, 0u, 0x67u));
+            if (is_rvc) emit16(ctx, rvc_jr(1u));
+            else        emit32(ctx, rv_i(0, 1u, 0u, 0u, 0x67u));
             return true;
 
         case MI_RV32_UNIMP:
-            if (is_rv32e) emit16(ctx, 0x0000u);
-            else          emit32(ctx, 0xC0001073u);
+            if (is_rvc) emit16(ctx, 0x0000u);
+            else        emit32(ctx, 0xC0001073u);
             return true;
 
         default:
@@ -840,7 +842,7 @@ static bool rv32_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, con
     pir_asm_build_blk_redir(mf, MI_RV32_J, &blk_redir, &blk_skip);
     ctx->blk_redir = blk_redir;
 
-    pir_obj_sec_align(ctx->obj, ctx->cur_sec, ctx_is_rv32e(ctx) ? 2u : 4u);
+    pir_obj_sec_align(ctx->obj, ctx->cur_sec, ctx_has_rvc(ctx) ? 2u : 4u);
     uint64_t fn_start = cur_pos(ctx);
     uint32_t cur_sec_reloc_snap = ctx->obj->secs[ctx->cur_sec].reloc_len;
     uint32_t ro_sec_snap = UINT32_MAX;

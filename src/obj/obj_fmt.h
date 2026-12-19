@@ -99,6 +99,7 @@ bool     pir_obj_write_exec_file(const char *path, const uint8_t *data, size_t l
 
 /* RISC-V ELF e_flags */
 #define EF_RISCV_RVC              0x0001u
+#define EF_RISCV_FLOAT_ABI_SINGLE 0x0002u
 #define EF_RISCV_FLOAT_ABI_DOUBLE 0x0004u
 #define EF_RISCV_RVE              0x0008u
 

@@ -74,6 +74,15 @@ static bool switch_case_matches(const PirSwitchCase *sc, uint64_t mv_lo, uint64_
            switch_u128_le(mv_lo, mv_hi, uhi_lo, uhi_hi);
 }
 
+static bool is_bare_unreachable_block(const PirFunction *fn, PirBlockId tid) {
+    if (tid == 0u || tid >= fn->blocks.len) return false;
+    const PirBlock *tb = &fn->blocks.data[tid];
+    if (tb->insts.len == 0u) return false;
+    const PirInst *tt = &fn->insts.data[tb->insts.data[tb->insts.len - 1u]];
+    if (tt->op != PIR_OP_UNREACHABLE) return false;
+    return pir_block_non_dbg_count(fn, tb) == 1u;
+}
+
 static bool fold_const_terminators(PirFunction *fn, uint8_t ptr_bytes) {
     bool changed = false;
     for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
@@ -99,6 +108,19 @@ static bool fold_const_terminators(PirFunction *fn, uint8_t ptr_bytes) {
                 memset(&term->targets[1], 0, sizeof(term->targets[1]));
                 term->targets[1].target = PIR_INVALID_ID;
                 changed = true;
+            } else {
+                bool u0 = is_bare_unreachable_block(fn, term->targets[0].target);
+                bool u1 = is_bare_unreachable_block(fn, term->targets[1].target);
+                if (u0 != u1) {
+                    PirBranchTarget chosen = u0 ? term->targets[1] : term->targets[0];
+                    term->op = PIR_OP_JMP;
+                    term->operand_count = 0u;
+                    term->operands = NULL;
+                    term->targets[0] = chosen;
+                    memset(&term->targets[1], 0, sizeof(term->targets[1]));
+                    term->targets[1].target = PIR_INVALID_ID;
+                    changed = true;
+                }
             }
         } else if (term->op == PIR_OP_SWITCH) {
             PirOperand imm;
@@ -2462,7 +2484,7 @@ static bool try_unroll_one_loop(PirModule *mod, PirFunction *fn, const PirCfg *c
     for (uint32_t b = 1u; b < fn->blocks.len; ++b) {
         if (!cfg->reachable[b]) continue;
         const PirBlock *blk = &fn->blocks.data[b];
-        if (blk->insts.len < 2u || blk->insts.len > 96u) continue;
+        if (blk->insts.len < 2u || blk->insts.len > 160u) continue;
         if (blk->params.len == 0u || blk->params.len > MAX_UNROLL_PARAMS) continue;
         if (cfg->preds[b].len != 2u) continue;
 
@@ -2541,7 +2563,7 @@ static bool try_unroll_one_loop(PirModule *mod, PirFunction *fn, const PirCfg *c
         for (uint32_t k = 0u; k < exit_argc; ++k) {
             exit_args_snap[k] = term->targets[exit_ti].args[k];
         }
-        PirInstId body_iids[96];
+        PirInstId body_iids[160];
         for (uint32_t j = 0u; j < body_len; ++j) body_iids[j] = blk->insts.data[j];
         uint32_t term_line = term->src_line;
         uint32_t term_loc  = term->loc_idx;
@@ -2604,8 +2626,8 @@ static bool try_unroll_one_multiblock_loop(PirModule *mod, PirFunction *fn,
     enum {
         MAX_MB_BLOCKS = 8u,
         MAX_MB_PARAMS = 24u,
-        MAX_MB_TRIPS  = 8u,
-        MAX_MB_INSTS  = 512u
+        MAX_MB_TRIPS  = 12u,
+        MAX_MB_INSTS  = 640u
     };
     if (fn->blocks.len < 3u) return false;
 
@@ -2957,7 +2979,7 @@ static bool unroll_op_is_loop_inv(const PirFunction *fn, PirBlockId b, PirOperan
 static bool try_partial_unroll_block(PirModule *mod, PirFunction *fn, const PirCfg *cfg,
                                      const PirLoopInfo *li, const PirTargetSpec *target,
                                      PirBlockId b) {
-    enum { MAX_PU_PARAMS = 8u, MAX_PU_BODY = 64u };
+    enum { MAX_PU_PARAMS = 8u, MAX_PU_BODY = 96u };
     if (b == 0u || b >= fn->blocks.len || !cfg->reachable[b]) return false;
     const PirBlock *blk = &fn->blocks.data[b];
     if (blk->insts.len < 2u || blk->insts.len > MAX_PU_BODY) return false;
@@ -2999,10 +3021,10 @@ static bool try_partial_unroll_block(PirModule *mod, PirFunction *fn, const PirC
     uint32_t body_len = blk->insts.len - 1u;
     uint32_t body_non_dbg = pir_block_non_dbg_count(fn, blk);
     if (body_non_dbg > 0u) body_non_dbg--;
-    if (body_non_dbg == 0u || body_non_dbg > 40u) return false;
+    if (body_non_dbg == 0u || body_non_dbg > 64u) return false;
 
     bool tight_regs = (target && target->caps.alloc_gpr > 0u && target->caps.alloc_gpr < 10u);
-    uint32_t ufactor = (!tight_regs && body_non_dbg <= 24u && blk->params.len <= 6u) ? 4u : 2u;
+    uint32_t ufactor = (!tight_regs && body_non_dbg <= 28u && blk->params.len <= 6u) ? 4u : 2u;
 
     /* Reject loops with calls, vectors, volatiles, atomics, stack mutators, or live-out defs. */
     for (uint32_t j = 0u; j < body_len; ++j) {
@@ -3035,7 +3057,7 @@ static bool try_partial_unroll_block(PirModule *mod, PirFunction *fn, const PirC
     PirInstId cmp_id = fn->values.data[cond_v].def_inst;
     if (cmp_id == PIR_INVALID_ID) return false;
     const PirInst *cmp = &fn->insts.data[cmp_id];
-    if (cmp->op < PIR_OP_CMP_LT_S || cmp->op > PIR_OP_CMP_GE_U || cmp->operand_count != 2u) {
+    if (cmp->op < PIR_OP_CMP_EQ || cmp->op > PIR_OP_CMP_GE_U || cmp->operand_count != 2u) {
         return false;
     }
     PirType cmp_ty = cmp->ty;
@@ -3081,6 +3103,7 @@ static bool try_partial_unroll_block(PirModule *mod, PirFunction *fn, const PirC
 
         bool cand_down = false;
         bool cand_signed = false;
+        bool require_unit_step = false;
         if (cop == PIR_OP_CMP_LT_S || cop == PIR_OP_CMP_LE_S) {
             cand_down = false; cand_signed = true;
         } else if (cop == PIR_OP_CMP_LT_U || cop == PIR_OP_CMP_LE_U) {
@@ -3089,6 +3112,17 @@ static bool try_partial_unroll_block(PirModule *mod, PirFunction *fn, const PirC
             cand_down = true; cand_signed = true;
         } else if (cop == PIR_OP_CMP_GT_U || cop == PIR_OP_CMP_GE_U) {
             cand_down = true; cand_signed = false;
+        } else if (cop == PIR_OP_CMP_NE) {
+            uint64_t lim_z = 1u;
+            if (pir_op_const_int(fn, lop, &lim_z) && (lim_z & pir_mask_bits(cbits)) == 0u) {
+                /* Countdown `while (--iv != 0)` is identical to `while (--iv >u 0)` for step 1. */
+                cop = PIR_OP_CMP_GT_U;
+                cand_down = true;
+                cand_signed = false;
+                require_unit_step = true;
+            } else {
+                continue;
+            }
         } else {
             continue;
         }
@@ -3132,11 +3166,12 @@ static bool try_partial_unroll_block(PirModule *mod, PirFunction *fn, const PirC
             sc &= mask;
             if (neg_const) sc = ((uint64_t)0u - sc) & mask;
             if (sc < 1u || sc > 16u) continue;
+            if (require_unit_step && sc != 1u) continue;
             step_const = sc;
             step_is_const = true;
             step_op = pir_op_imm_i(sc, false, cmp_ty);
         } else {
-            if (neg_const) continue;
+            if (neg_const || require_unit_step) continue;
             if (sop.kind != PIR_OPER_VAL || sop.u.val >= fn->values.len ||
                 !pir_type_eq(fn->values.data[sop.u.val].type, cmp_ty)) {
                 continue;
