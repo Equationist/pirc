@@ -333,7 +333,8 @@ type                                                        (*describing:*)
                      types: ();
                      konst: (values: valu);
                      vars:  (vkind: idkind; vlev: levrange; vaddr: addrrange;
-                             threat: boolean; forcnt: integer);
+                             threat: boolean; forcnt: integer;
+                             sechd: boolean);
                      field: (fldaddr: addrrange; varnt: stp; varlb: ctp;
                              tagfield: boolean; taglvl: integer;
                              varsaddr: addrrange; varssize: addrrange;
@@ -510,6 +511,7 @@ var
           packing: boolean;         { used for with derived from packed }
           packcom: boolean;         { used for with derived from packed }
           ptrrec: boolean;          { record derived from pointer }
+          scopeid: integer;         { scopen when this display level opened }
           case occur: where of      (*   constant address*)
             crec: (clev: levrange;  (*=vrec:   id is field id in record with*)
                   cdspl: addrrange);(*   variable address*)
@@ -1736,7 +1738,7 @@ end;
     if top > 0 then begin
       searchidlvs(lcp, fcp^.name, top-1);
       if lcp <> nil then
-        if lcp^.lastuse >= scopen then error(242)
+        if lcp^.lastuse >= display[top].scopeid then error(242)
     end;
     lcp := display[top].fname;
     if lcp = nil then
@@ -2551,7 +2553,8 @@ end;
         searchidnenm([types], lcp2, mm, false);
         if lcp2 <> nil then begin
           lcp1^.idtype^.eltype := lcp2^.idtype;
-          lcp2^.refer := true
+          lcp2^.refer := true;
+          lcp2^.lastuse := scopen
         end else begin
           if fe then begin error(117); writeln(output) end;
           write('*** undefined type-id forward reference: ');
@@ -2564,9 +2567,9 @@ end;
     end;
 
     procedure typ(fsys: setofsys; var fsp: stp; var fsize: addrrange);
-      var lsp,lsp1,lsp2: stp; oldtop: disprange; lcp: ctp;
+      var lsp,lsp1,lsp2: stp; oldtop: disprange; lcp,lcp1: ctp;
           lsize,displ: addrrange; lmin,lmax,span: integer;
-          test: boolean; ispacked: boolean;
+          test: boolean; ispacked: boolean; ids: idstr;
 
       procedure simpletype(fsys:setofsys; var fsp:stp; var fsize:addrrange);
         var lsp,lsp1: stp; lcp,lcp1: ctp; ttop: disprange;
@@ -2737,11 +2740,14 @@ end;
                   nxt := next; displ := displ + lsize
                 end;
             nxt1 := lcp;
-            while sy = semicolon do
-              begin insymbol;
-                if not (sy in fsys + [ident,casesy,semicolon]) then
-                  begin error(19); skip(fsys + [ident,casesy]) end
-              end
+            if sy = semicolon then
+              while sy = semicolon do
+                begin insymbol;
+                  if not (sy in fsys + [ident,casesy,semicolon]) then
+                    begin error(19); skip(fsys + [ident,casesy]) end
+                end
+            else if sy in [ident,casesy] then
+              error(14)
           end (*while*);
         nxt := nil;
         while nxt1 <> nil do
@@ -3010,12 +3016,24 @@ end;
                                   fconst := nil;
                                   fstruct := nil;
                                   packing := false;
+                                  scopeid := scopen;
                                   occur := rec
                             end
                         end
                       else error(250);
                       displ := 0;
                       fieldlist(fsys-[semicolon]+[endsy],lsp1,nil,nil,1);
+                      { ISO 7185 6.2.2: forward ^T inside record cannot be shadowed by field T }
+                      ids := id; lcp := fwptr;
+                      while lcp <> nil do begin
+                        if lcp^.lastuse >= display[top].scopeid then begin
+                          strassfv(id, lcp^.name);
+                          searchsection(display[top].fname, lcp1);
+                          if lcp1 <> nil then error(242)
+                        end;
+                        lcp := lcp^.next
+                      end;
+                      id := ids;
                       new(lsp,records);
                       with lsp^ do
                         begin fstfld := display[top].fname;
@@ -3208,6 +3226,7 @@ end;
                 if forw then fname := lcp^.pflist
                 else fname := nil;
                 flabel := nil; fconst := nil; fstruct := nil; packing := false;
+                scopeid := scopen;
                 occur := blck;
                 bname := lcp
               end
@@ -3294,6 +3313,7 @@ end;
                         oldlev := level; oldtop := top; pushlvl(false, lcp);
                         lcs := lc; parameterlist([colon,semicolon,rparent],lcp2); lc := lcs;
                         if lcp <> nil then lcp^.pflist := lcp2;
+                        level := oldlev; putdsps(oldtop); top := oldtop;
                         if not (sy in fsys+[colon]) then
                           begin error(7);skip(fsys+[comma,semicolon,rparent]) end;
                         if sy = colon then
@@ -3311,8 +3331,7 @@ end;
                             if not (sy in fsys + [semicolon,rparent]) then
                               begin error(7);skip(fsys+[semicolon,rparent])end
                           end
-                        else error(5);
-                        level := oldlev; putdsps(oldtop); top := oldtop
+                        else error(5)
                       end
                     else
                       begin
@@ -3328,7 +3347,7 @@ end;
                                 begin strassvf(name,id); idtype:=nil; klass:=vars;
                                   vkind := lkind; next := lcp2; vlev := level;
                                   keep := true; refer := false; threat := false;
-                                  forcnt := 0
+                                  forcnt := 0; sechd := count = 0
                                 end;
                               enterid(lcp);
                               lcp2 := lcp; count := count+1;
@@ -3383,6 +3402,8 @@ end;
                     if not (sy in fsys + [ident,varsy,procsy,funcsy]) then
                       begin error(7); skip(fsys + [ident,rparent]) end
                   end
+                else if sy in [ident,varsy,procsy,funcsy] then
+                  error(14)
               end (*while*) ;
             if sy = rparent then
               begin insymbol;
@@ -3460,14 +3481,18 @@ end;
         begin error(2);
           if fsy = procsy then lcp := uprcptr else lcp := ufctptr
         end;
-      oldlev := level; oldtop := top; pushlvl(forw, lcp);
+      oldlev := level; oldtop := top; pushlvl(false, lcp);
       if fsy = procsy then
         begin parameterlist([semicolon],lcp1);
-          if not forw then lcp^.pflist := lcp1 else putidlst(lcp1)
+          if not forw then lcp^.pflist := lcp1;
+          level := oldlev; putdsps(oldtop); top := oldtop;
+          if forw then putidlst(lcp1)
         end
       else
         begin parameterlist([semicolon,colon],lcp1);
-          if not forw then lcp^.pflist := lcp1 else putidlst(lcp1);
+          if not forw then lcp^.pflist := lcp1;
+          level := oldlev; putdsps(oldtop); top := oldtop;
+          if forw then putidlst(lcp1);
           if sy = colon then
             begin insymbol;
               if sy = ident then
@@ -3485,7 +3510,6 @@ end;
           else
             if not forw then error(123)
         end;
-      level := oldlev; putdsps(oldtop); top := oldtop;
       if sy = semicolon then insymbol else error(14);
       if (sy = ident) and strequri('forward  ', id) then
         begin
@@ -4081,6 +4105,8 @@ end;
                     end
               end (*case*)
             end (*with*);
+          if (fcp^.klass = func) and (sy in selectsys) then
+            begin error(51); skip(fsys) end;
           if not (sy in selectsys + fsys) then
             begin error(59); skip(selectsys + fsys) end;
           while sy in selectsys do
@@ -4130,6 +4156,13 @@ end;
                               lsize := gattr.typtr^.size;
                               gen1(36(*ixa*),lsize)
                             end
+                        end
+                    else
+                      with gattr do
+                        begin typtr := nil; kind := varbl; access := indrct;
+                          idplmt := 0; packing := false; packcom := false;
+                          tagfield := false; ptrref := false; vartl := -1;
+                          ptrrec := false
                         end
                   until sy <> comma;
                   if sy = rbrack then insymbol else error(12)
@@ -4537,7 +4570,7 @@ end;
             lattr := gattr;
             if gattr.typtr <> nil then
               with gattr.typtr^ do
-                if form = arrays then
+                if (form = arrays) and not packing then
                   begin lsp := inxtype; lsp1 := aeltype;
                     getbounds(inxtype, lb, ub);
                     if aeltype <> nil then bs := aeltype^.size
@@ -4559,7 +4592,7 @@ end;
             variable(fsys + [rparent], false); loadaddress;
             if gattr.typtr <> nil then
               with gattr.typtr^ do
-                if form = arrays then
+                if (form = arrays) and packing then
                   begin
                     if aeltype <> lsp1 then error(116)
                   end
@@ -4575,14 +4608,14 @@ end;
             lsp := nil; lsp1 := nil; lb := 0; bs := 1;
             if gattr.typtr <> nil then
               with gattr.typtr^ do
-                if form = arrays then lsp1 := aeltype
+                if (form = arrays) and packing then lsp1 := aeltype
                 else error(116);
             if sy = comma then insymbol else error(20);
             variable(fsys + [comma,rparent], false); loadaddress;
             lattr1 := gattr;
             if gattr.typtr <> nil then
               with gattr.typtr^ do
-                if form = arrays then
+                if (form = arrays) and not packing then
                   begin
                     if aeltype <> lsp1 then error(116);
                     getbounds(inxtype, lb, ub);
@@ -4787,7 +4820,8 @@ end;
               end else if pla^.klass <> vars then error(500)
               else begin
                 if (pla^.vkind <> plb^.vkind) or
-                   (pla^.idtype <> plb^.idtype) then error(189)
+                   (pla^.idtype <> plb^.idtype) or
+                   (pla^.sechd <> plb^.sechd) then error(189)
               end;
               pla := pla^.next; plb := plb^.next
             end;
@@ -5184,8 +5218,8 @@ end;
                               gattr.kind := expr;
                               if cstpart <> [ ] then
                                 begin new(lvp,pset); pshcst(lvp);
-                                  lvp^.pval := cstpart;
                                   lvp^.cclass := pset;
+                                  lvp^.pval := cstpart;
                                   if cstptrix = cstoccmax then error(254)
                                   else
                                     begin cstptrix := cstptrix + 1;
@@ -5740,7 +5774,7 @@ end;
               with lcp^, lattr do
                 begin typtr := idtype; kind := varbl; packing := false;
                   if threat or (forcnt > 0) then error(195); forcnt := forcnt+1;
-                  if vkind = actual then
+                  if (vkind = actual) and not keep then
                     begin access := drct; vlevel := vlev;
                       if vlev <> level then error(183);
                       dplmt := vaddr
@@ -5846,8 +5880,8 @@ end;
                     with display[top] do
                       begin fname := gattr.typtr^.fstfld;
                         flabel := nil;
-                        flabel := nil;
                         fconst := nil;
+                        scopeid := scopen;
                         fstruct := nil;
                         packing := gattr.packing;
                         packcom := gattr.packcom;
@@ -6042,10 +6076,6 @@ end;
             at absolute address zero*)
           genlabel(frlab); prtlabel(frlab); writeln(prr,'=',0:1);
           genmst(0,frlab); gencupent(46(*cup*),0,entname); gen0(29(*stp*));
-          if prcode then begin
-            writeln(prr, 'f ', toterr:1);
-            writeln(prr,'q');
-          end;
           saveid := id;
           while fextfilep <> nil do
             begin
@@ -6055,13 +6085,6 @@ end;
                         strequri('prd      ', filename) or
                         strequri('prr      ', filename))
                 then begin id := filename;
-                       { output general error for undefined external file }
-                       writeln(output);
-                       writeln(output,'**** Error: external file unknown ''',
-                                      fextfilep^.filename:8, '''');
-                       toterr := toterr+1;
-                       { hold the error in case not found, since this error
-                         occurs far from the original symbol }
                        searchidne([vars],llcp,false);
                        if llcp = nil then begin
                          { a header file was never defined in a var statement }
@@ -6082,6 +6105,10 @@ end;
                 fp := fextfilep; fextfilep := fextfilep^.nextfile; putfil(fp);
             end;
           id := saveid;
+          if prcode then begin
+            writeln(prr, 'f ', toterr:1);
+            writeln(prr,'q');
+          end;
           if prtables then
             begin writeln(output); printtables(true)
             end
@@ -6746,12 +6773,12 @@ begin
   level := 0; top := 0; scopen := 0;
   with display[0] do
     begin fname := nil; flabel := nil; fconst := nil; fstruct := nil;
-          packing := false; occur := blck; bname := nil end;
+          packing := false; scopeid := scopen; occur := blck; bname := nil end;
   enterstdtypes;   stdnames; entstdnames;   enterundecl;
   top := 1; level := 1; scopen := scopen+1;
   with display[1] do
     begin fname := nil; flabel := nil; fconst := nil; fstruct := nil;
-          packing := false; occur := blck; bname := nil end;
+          packing := false; scopeid := scopen; occur := blck; bname := nil end;
 
   (*compile:*)
   (**********)

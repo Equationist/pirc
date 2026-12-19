@@ -128,6 +128,7 @@ typedef struct {
     bool la_eof;      /* text EOF reached */
     bool la_eoln;     /* text current lookahead is end-of-line */
     bool last_was_eoln; /* true at start of file or right after newline */
+    bool dirty_line;    /* true if text written since last newline/rewrite/page */
     unsigned char la_ch; /* text lookahead char (' ' if la_eoln) */
     bool bin_buf;     /* binary buffer valid */
     bool bin_eof;     /* binary EOF flag */
@@ -412,10 +413,12 @@ void __p5_rwf(uint8_t *f) {
     P5FileSlot *s = &g_files[lfn];
     if (lfn == P5_LFN_PRR) {
         p5_open_prr(s);
+        s->dirty_line = false;
         return;
     }
     if (lfn == P5_LFN_OUTPUT) {
         s->state = P5_FWRITE;
+        s->dirty_line = false;
         return;
     }
     if (lfn == P5_LFN_INPUT || lfn == P5_LFN_PRD) {
@@ -428,6 +431,7 @@ void __p5_rwf(uint8_t *f) {
     s->state = P5_FWRITE;
     s->is_binary = false;
     s->has_la = false;
+    s->dirty_line = false;
 }
 
 void __p5_get(uint8_t *f) {
@@ -443,6 +447,7 @@ void __p5_get(uint8_t *f) {
 void __p5_put(uint8_t *f) {
     P5FileSlot *s = p5_require_text_write(f);
     (void)pir_bf_putc(&s->bf, (int32_t)f[1]);
+    s->dirty_line = true;
 }
 
 void __p5_fbv(uint8_t *f) {
@@ -512,10 +517,15 @@ void __p5_rln(uint8_t *f) {
 void __p5_wln(uint8_t *f) {
     P5FileSlot *s = p5_require_text_write(f);
     (void)pir_bf_putc(&s->bf, '\n');
+    s->dirty_line = false;
 }
 
 void __p5_pag(uint8_t *f) {
     P5FileSlot *s = p5_require_text_write(f);
+    if (s->dirty_line) {
+        (void)pir_bf_putc(&s->bf, '\n');
+        s->dirty_line = false;
+    }
     (void)pir_bf_putc(&s->bf, '\f');
 }
 
@@ -536,6 +546,7 @@ void __p5_wri(uint8_t *f, int64_t v, int64_t w) {
         p5_write_rep(&s->bf, ' ', w - len);
     }
     (void)pir_bf_write(&s->bf, buf, len);
+    s->dirty_line = true;
 }
 
 void __p5_wrc(uint8_t *f, int64_t c, int64_t w) {
@@ -543,6 +554,7 @@ void __p5_wrc(uint8_t *f, int64_t c, int64_t w) {
     if (w < 1) __p5_trap("write width < 1");
     p5_write_rep(&s->bf, ' ', w - 1);
     (void)pir_bf_putc(&s->bf, (int32_t)(c & 0xFF));
+    s->dirty_line = true;
 }
 
 void __p5_wrb(uint8_t *f, int64_t b, int64_t w) {
@@ -556,6 +568,7 @@ void __p5_wrb(uint8_t *f, int64_t b, int64_t w) {
     } else {
         (void)pir_bf_write(&s->bf, txt, w);
     }
+    s->dirty_line = true;
 }
 
 void __p5_wrs(uint8_t *f, const uint8_t *str, int64_t w, int64_t l) {
@@ -567,6 +580,7 @@ void __p5_wrs(uint8_t *f, const uint8_t *str, int64_t w, int64_t l) {
     } else {
         if (w > 0) (void)pir_bf_write(&s->bf, str, w);
     }
+    s->dirty_line = true;
 }
 
 void __p5_wrr(uint8_t *f, double r, int64_t w) {
@@ -598,6 +612,7 @@ void __p5_wrr(uint8_t *f, double r, int64_t w) {
         }
         (void)pir_bf_write(&s->bf, buf, len);
     }
+    s->dirty_line = true;
 }
 
 void __p5_wrf(uint8_t *f, double r, int64_t w, int64_t frac) {
@@ -620,6 +635,7 @@ void __p5_wrf(uint8_t *f, double r, int64_t w, int64_t frac) {
     if (extra_zeros > 0) {
         p5_write_rep(&s->bf, '0', extra_zeros);
     }
+    s->dirty_line = true;
 }
 
 static int64_t p5_read_int_impl(P5FileSlot *s) {
@@ -1114,9 +1130,11 @@ void __p5_dsl(void *ptr, int64_t size, int64_t ntags, const int64_t *tags) {
     if (!ptr) __p5_trap("dispose of nil pointer");
     P5HeapEntry *e = p5_heap_find(ptr);
     if (!e) __p5_trap("dispose of invalid or already-freed pointer");
-    if (e->ntags != ntags) __p5_trap("new/dispose tags mismatch");
-    for (int64_t i = 0; i < ntags; i++) {
-        if (e->tags[i] != tags[i]) __p5_trap("new/dispose tags mismatch");
+    if (e->ntags != 0) {
+        if (e->ntags != ntags) __p5_trap("new/dispose tags mismatch");
+        for (int64_t i = 0; i < ntags; i++) {
+            if (e->tags[i] != tags[i]) __p5_trap("new/dispose tags mismatch");
+        }
     }
     p5_heap_release(ptr, e);
 }

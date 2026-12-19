@@ -399,6 +399,14 @@ local_files=11325
 driver_str=*** Error: user message
 str250=A,M,Z"
 
+run_single_test "13_pvs_conformance" "$ROOT/tests/p5/13_pvs_conformance.pas" \
+"mixed_set= true, true
+shadow_ret=7,9
+extbin=42K, true
+page_txt=A,12,B,12
+long_dispose=ok
+fwd_ok=54"
+
 # Test 12: Text read into 1-byte subrange array element (checked, --no-checks, {$d-}) + 260-zero real
 { printf '7\n'; printf '0%.0s' $(seq 1 260); printf '.5\n'; } > "$TMP_DIR/12_stdin_read.in"
 run_stdin_test "12_stdin_read" "$ROOT/tests/p5/12_stdin_read.pas" "$TMP_DIR/12_stdin_read.in" \
@@ -449,6 +457,15 @@ run_trap_test "read_real_overflow" \
     'program T(input, output); var r: real; begin read(r); writeln(r) end.' \
     "real input overflow" \
     "1e500"
+run_trap_test "dispose_tag_short_after_long" \
+    'program T(output); type R = record case t: boolean of true: (a: integer); false: (b: char) end; var p: ^R; begin new(p, true); dispose(p) end.' \
+    "new/dispose tags mismatch"
+run_trap_test "dispose_tag_count_mismatch" \
+    'program T(output); type Tag2 = 1..2; R = record case t1: boolean of false: (q: integer); true: (case t2: Tag2 of 1: (a: integer); 2: (b: char)) end; var p: ^R; begin new(p, true, 1); dispose(p, true) end.' \
+    "new/dispose tags mismatch"
+run_trap_test "dispose_tag_val_mismatch" \
+    'program T(output); type R = record case t: boolean of true: (a: integer); false: (b: char) end; var p: ^R; begin new(p, true); dispose(p, false) end.' \
+    "new/dispose tags mismatch"
 
 # Negative compile-error & driver CLI tests
 echo "  Running negative compile-error & CLI rejection tests..."
@@ -478,6 +495,36 @@ run_neg_compile_test "subrange_str" \
     "program Bad(output); type t = 1..'abc'; var x: t; begin x := 1 end."
 run_neg_compile_test "undecl_func" \
     'program Bad(output); var x: integer; begin x := undecl(1); writeln(x) end.'
+run_neg_compile_test "pvs_dev043_rec_fwd_shadow" \
+    'program Bad(output); type rec = record ptr: ^fred; fred: integer end; fred = rec; begin end.'
+run_neg_compile_test "pvs_dev043_nested_rec_fwd_shadow" \
+    'program Bad(output); type rec = record inner: record p: ^fred end; fred: integer end; fred = integer; begin end.'
+run_neg_compile_test "pvs_dev110_func_deref_lhs" \
+    'program Bad(output); type ptr = ^integer; function f: ptr; var p: ptr; begin new(p); f := p; f^ := 10 end; begin end.'
+run_neg_compile_test "pvs_dev113_fwd_dup_params" \
+    'program Bad(output); procedure one(var a: integer); forward; procedure one(var a: integer); begin a := 1 end; begin end.'
+run_neg_compile_test "pvs_dev116_fwd_func_dup_params" \
+    'program Bad(output); function f(b: boolean): boolean; forward; function f(b: boolean): boolean; begin f := true end; begin end.'
+run_neg_compile_test "pvs_dev126_param_missing_semi" \
+    'program Bad(output); procedure p(var i: integer var j: integer); begin i := j end; begin end.'
+run_neg_compile_test "pvs_dev141_param_congruity_sec" \
+    'program Bad(output); var a, b: integer; procedure p(procedure f(var x, y: integer)); begin f(a, b) end; procedure act(var x: integer; var y: integer); begin end; begin p(act) end.'
+run_neg_compile_test "pvs_dev151_pack_unpacked" \
+    'program Bad(output); var a, b: array[1..2] of integer; begin a[1] := 1; a[2] := 2; pack(a, 1, b) end.'
+run_neg_compile_test "pvs_dev152_unpack_packed" \
+    'program Bad(output); var a, b: packed array[1..2] of integer; begin a[1] := 1; a[2] := 2; unpack(a, b, 1) end.'
+run_neg_compile_test "pvs_dev234_for_val_param" \
+    'program Bad(output); procedure p(i: integer); begin for i := 1 to 5 do writeln(i) end; begin p(1) end.'
+run_neg_compile_test "pvs_dev264_fwd_ptr_redecl" \
+    'program Bad(output); type q = ^integer; r = record a: char end; var v: q; procedure integer; begin end; begin integer end.'
+run_neg_compile_test "pvs_dev266_rec_missing_semi_case" \
+    'program Bad(output); var r: record a: integer case s: boolean of true: (b: integer); false: (c: integer) end; begin end.'
+run_neg_compile_test "pvs_lev1_conformant_array" \
+    'program Bad(output); function sum(var a: array[l..u: integer] of integer): integer; var s, i: integer; begin s := 0; for i := l to u do s := s + a[i]; sum := s end; begin end.'
+run_neg_compile_test "pvs_undecl_ext_file" \
+    'program Bad(output, missing); begin writeln(1) end.'
+run_neg_compile_test "pvs_nonfile_ext_param" \
+    'program Bad(output, x); var x: integer; begin x := 1; writeln(x) end.'
 
 printf 'program Ok(output); begin writeln(1) end.\n' > "$TMP_DIR/cli_ok.pas"
 run_neg_cli_test "missing_o" "requires an argument" -o
