@@ -280,6 +280,37 @@ static void t2_emit_adds_subs_imm32(FILE *out, MPReg dst, MPReg src, int32_t s32
     }
 }
 
+/* Emit flag-setting adds/subs for MI_T2_ADD/MI_T2_SUB aux_id==8 (overflow ops).
+ * Always uses 32-bit adds.w/subs.w for imm==0 so C and V flags are updated (16-bit
+ * `adds rd, rn, #0` aliases `movs` which leaves C/V untouched). */
+static void t2_emit_ovf_alu(FILE *out, const MInst *ins) {
+    bool is_add = (ins->op == MI_T2_ADD);
+    const char *mn = is_add ? "adds" : "subs";
+    MPReg d = ins->ops[0].u.preg, a = ins->ops[2].u.preg;
+    if (ins->ops[3].kind == MOP_IMM) {
+        uint32_t imm = (uint32_t)ins->ops[3].u.imm;
+        if (imm >= 1u && imm <= 7u && t2_is_lo(d) && t2_is_lo(a)) {
+            fprintf(out, "\t%s %s, %s, #%u\n", mn, gp_name(d), gp_name(a), (unsigned)imm);
+        } else if (imm >= 1u && imm <= 255u && t2_is_lo(d) && d == a) {
+            fprintf(out, "\t%s %s, #%u\n", mn, gp_name(d), (unsigned)imm);
+        } else {
+            fprintf(out, "\t%s.w %s, %s, #%u\n", mn, gp_name(d), gp_name(a), (unsigned)imm);
+        }
+    } else {
+        MPReg b = ins->ops[3].u.preg;
+        if (t2_is_lo(d) && t2_is_lo(a) && t2_is_lo(b)) {
+            fprintf(out, "\t%s %s, %s, %s\n", mn, gp_name(d), gp_name(a), gp_name(b));
+        } else {
+            fprintf(out, "\t%s.w %s, %s, %s\n", mn, gp_name(d), gp_name(a), gp_name(b));
+        }
+    }
+}
+
+static MCond t2_ovf_alu_cond(const MInst *ins) {
+    if (ins->is_signed) return MCOND_VS;
+    return (ins->op == MI_T2_ADD) ? MCOND_CS : MCOND_CC;
+}
+
 static uint64_t t2_inst_max_bytes(const MFunc *mf, const MInst *mi) {
     switch ((unsigned)mi->op) {
         case MI_NOP:
@@ -299,7 +330,7 @@ static uint64_t t2_inst_max_bytes(const MFunc *mf, const MInst *mi) {
         case MI_T2_RET: case MI_T2_TRAP:
             return 4u;
         case MI_T2_ADD: case MI_T2_SUB:
-            return (mi->aux_id == 6u) ? 8u : 4u;
+            return (mi->aux_id == 8u) ? 16u : (mi->aux_id == 6u) ? 8u : 4u;
         case MI_T2_LI: {
             uint32_t v = (uint32_t)mi->ops[1].u.imm;
             return (t2_is_mod_imm(v) || t2_is_mod_imm(~v)) ? 4u : 8u;
@@ -650,6 +681,18 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             return;
 
         case MI_T2_ADD: {
+            if (ins->aux_id == 8u && ins->op_count == 4u) {
+                MPReg dov = ins->ops[1].u.preg;
+                const char *dn = gp_name(dov);
+                const char *suf = t2_is_lo(dov) ? "" : ".w";
+                MCond cc = t2_ovf_alu_cond(ins);
+                MCond inv = pir_asm_invert_cond(cc);
+                t2_emit_ovf_alu(out, ins);
+                fprintf(out, "\tite %s\n", pir_asm_arm32_cond_str(cc));
+                fprintf(out, "\tmov%s%s %s, #1\n", pir_asm_arm32_cond_str(cc), suf, dn);
+                fprintf(out, "\tmov%s%s %s, #0\n", pir_asm_arm32_cond_str(inv), suf, dn);
+                return;
+            }
             if (ins->aux_id == 6u && ins->op_count == 6u) {
                 MPReg dlo = ins->ops[0].u.preg, dhi = ins->ops[1].u.preg;
                 MPReg alo = ins->ops[2].u.preg;
@@ -708,6 +751,18 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             return;
 
         case MI_T2_SUB: {
+            if (ins->aux_id == 8u && ins->op_count == 4u) {
+                MPReg dov = ins->ops[1].u.preg;
+                const char *dn = gp_name(dov);
+                const char *suf = t2_is_lo(dov) ? "" : ".w";
+                MCond cc = t2_ovf_alu_cond(ins);
+                MCond inv = pir_asm_invert_cond(cc);
+                t2_emit_ovf_alu(out, ins);
+                fprintf(out, "\tite %s\n", pir_asm_arm32_cond_str(cc));
+                fprintf(out, "\tmov%s%s %s, #1\n", pir_asm_arm32_cond_str(cc), suf, dn);
+                fprintf(out, "\tmov%s%s %s, #0\n", pir_asm_arm32_cond_str(inv), suf, dn);
+                return;
+            }
             if (ins->aux_id == 6u && ins->op_count == 6u) {
                 MPReg dlo = ins->ops[0].u.preg, dhi = ins->ops[1].u.preg;
                 MPReg alo = ins->ops[2].u.preg;
@@ -2199,7 +2254,7 @@ static bool t2_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
                 MPReg rn = ins->ops[0].u.preg;
                 int64_t k = ins->ops[2].u.imm;
                 const MInst *ins1 = &blk->insts.data[nxt];
-                if (rn != T2_SP && rn != T2_PC && k >= 1 && k <= 255 &&
+                if (rn != T2_SP && rn != T2_PC && k >= -255 && k <= 255 && k != 0 &&
                     (ins1->op == MI_T2_LD || ins1->op == MI_T2_ST) &&
                     ins1->ops[1].u.preg == rn && ins1->ops[2].u.imm == -k) {
                     MPReg vr = ins1->ops[0].u.preg;
@@ -2214,11 +2269,11 @@ static bool t2_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
                 }
             }
 
-            /* Peephole B: Zero-offset LD/ST/VLD(f32)/VST(f32) + later ADDI rn, rn, #k in same block
+            /* Peephole B: Zero-offset LD/ST/VLD/VST + later ADDI rn, rn, #k in same block
              * -> single post-increment instruction! */
             if (elide_br_idx == UINT32_MAX &&
                 (ins->op == MI_T2_LD || ins->op == MI_T2_ST ||
-                 ((ins->op == MI_T2_VLD || ins->op == MI_T2_VST) && ins->width == 4u)) &&
+                 ins->op == MI_T2_VLD || ins->op == MI_T2_VST) &&
                 ins->ops[2].u.imm == 0) {
                 MPReg rn = ins->ops[1].u.preg;
                 MPReg vr = ins->ops[0].u.preg;
@@ -2241,10 +2296,16 @@ static bool t2_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
                                 if (ins->op == MI_T2_LD && vr == T2_R12) ctx->r12_valid = false;
                                 skip[m] = 1u;
                                 folded = true;
-                            } else if (is_fp && k == 4) {
+                            } else if (is_fp && ins->width == 4u && k == 4) {
                                 const char *mn = (ins->op == MI_T2_VLD) ? "vldmia" : "vstmia";
                                 pir_asm_emit_dwarf_loc(out, mod, mf->pir_fn, &loc_st, ins->loc_idx);
                                 fprintf(out, "\t%s %s!, {s%u}\n", mn, gp_name(rn), t2_s_reg(vr));
+                                skip[m] = 1u;
+                                folded = true;
+                            } else if (is_fp && ins->width == 8u && k == 8) {
+                                const char *mn = (ins->op == MI_T2_VLD) ? "vldmia" : "vstmia";
+                                pir_asm_emit_dwarf_loc(out, mod, mf->pir_fn, &loc_st, ins->loc_idx);
+                                fprintf(out, "\t%s %s!, {d%u}\n", mn, gp_name(rn), t2_reg_num(vr));
                                 skip[m] = 1u;
                                 folded = true;
                             }
@@ -2253,6 +2314,57 @@ static bool t2_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
                         if (t2_inst_stops_postinc_scan(cand, rn)) break;
                     }
                     if (folded) continue;
+                }
+            }
+
+            /* Peephole C2: Overflow ALU (aux_id==8) or CMP_SET/CMPI_SET whose boolean dst is only
+             * consumed by BR_Z/BR_NZ (dead after branch) -> elide ite + mov #1/#0 + cmp #0! */
+            if (elide_br_idx == UINT32_MAX && nxt < ninst &&
+                (((ins->op == MI_T2_ADD || ins->op == MI_T2_SUB) && ins->aux_id == 8u && ins->op_count == 4u) ||
+                 ins->op == MI_T2_CMP_SET || ins->op == MI_T2_CMPI_SET)) {
+                bool is_ovf = (ins->op == MI_T2_ADD || ins->op == MI_T2_SUB);
+                MPReg d_flag = is_ovf ? ins->ops[1].u.preg : ins->ops[0].u.preg;
+                MCond flag_cc = is_ovf ? t2_ovf_alu_cond(ins) : ins->ops[3].u.cond;
+                uint32_t scan = nxt;
+                uint32_t skipped_mid = 0u;
+                bool br_match = false;
+                MCond br_cc = MCOND_EQ;
+                uint32_t t_raw = 0u;
+                while (scan < ninst) {
+                    if (skip[scan]) { scan++; continue; }
+                    const MInst *br = &blk->insts.data[scan];
+                    if ((br->op == MI_T2_BR_Z || br->op == MI_T2_BR_NZ) &&
+                        br->ops[0].u.preg == d_flag && br->ops[1].kind == MOP_BLOCK &&
+                        d_flag < 16u &&
+                        ((live_after[scan] & (UINT64_C(1) << d_flag)) == 0u || br->aux_id == 1u)) {
+                        br_match = true;
+                        br_cc    = (br->op == MI_T2_BR_NZ) ? flag_cc : pir_asm_invert_cond(flag_cc);
+                        t_raw    = br->ops[1].u.block_id;
+                        break;
+                    }
+                    if (skipped_mid >= 4u ||
+                        t2_common_inst_touches_reg(br, d_flag) ||
+                        !t2_inst_preserves_flags_and_reg(br, d_flag)) {
+                        break;
+                    }
+                    skipped_mid++;
+                    scan++;
+                }
+                if (br_match) {
+                    pir_asm_emit_dwarf_loc(out, mod, mf->pir_fn, &loc_st, ins->loc_idx);
+                    if (is_ovf) {
+                        t2_emit_ovf_alu(out, ins);
+                        if (ins->ops[0].u.preg == T2_R12) ctx->r12_valid = false;
+                    } else if (ins->op == MI_T2_CMP_SET) {
+                        fprintf(out, "\tcmp %s, %s\n", gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
+                    } else {
+                        emit_cmp_imm32(out, ins->ops[1].u.preg, (uint32_t)ins->ops[2].u.imm);
+                        if (!t2_common_preserves_r12(ins)) ctx->r12_valid = false;
+                    }
+                    elide_br_idx = scan;
+                    elide_br_cc  = br_cc;
+                    elide_br_raw = t_raw;
+                    continue;
                 }
             }
 

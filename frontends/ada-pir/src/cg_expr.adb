@@ -420,9 +420,13 @@ package body Cg_Expr is
       Cg_Expr_Composite.Emit_Record_Rep_Copy_Into (Ctx, Dst_Ptr, Dst_T, Src_Ptr, Src_T, Discs_Only, Max_Align);
    end Emit_Record_Rep_Copy_Into;
 
-   function Emit_Subp_Call (Ctx : Context; Call_Node : TREE; Is_Func : Boolean) return Expr_Val is
+   function Emit_Subp_Call
+     (Ctx         : Context;
+      Call_Node   : TREE;
+      Is_Func     : Boolean;
+      Target_Type : TREE := (0, 0, 0)) return Expr_Val is
    begin
-      return Cg_Expr_Call.Emit_Subp_Call (Ctx, Call_Node, Is_Func);
+      return Cg_Expr_Call.Emit_Subp_Call (Ctx, Call_Node, Is_Func, Target_Type);
    end Emit_Subp_Call;
 
    function Emit_Alloc_Record_Rep_Copy
@@ -443,17 +447,90 @@ package body Cg_Expr is
       return Buf;
    end Emit_Alloc_Record_Rep_Copy;
 
+   function Elem_Needs_Default_Init_Rec
+     (Ctx    : Context;
+      Elem_T : TREE;
+      ETI    : Type_Info;
+      Depth  : Natural) return Boolean
+   is
+      RT : constant TREE := Subst_Resolve_Type (Ctx, Elem_T);
+   begin
+      if Depth >= 8 then
+         return True;
+      end if;
+      if Is_Access_Type (RT) or else Is_Task_Type (RT) then
+         return True;
+      elsif ETI.Kind = TK_Constrained_Array then
+         if ETI.Is_Dynamic then
+            return True;
+         end if;
+         declare
+            Sub_TI : constant Type_Info := Get_Type_Info (Ctx, ETI.Elem_Type);
+         begin
+            return Elem_Needs_Default_Init_Rec (Ctx, ETI.Elem_Type, Sub_TI, Depth + 1);
+         end;
+      elsif Is_Record_Type (RT) or else ETI.Kind = TK_Record then
+         declare
+            BT : constant TREE := Subst_Base_Type (Ctx, RT);
+         begin
+            if Is_Void_Tree (BT) or else KIND (BT) /= DN_RECORD
+              or else KIND (RT) = DN_CONSTRAINED_RECORD
+            then
+               return True;
+            end if;
+            declare
+               DS : constant TREE := D (SM_DISCRIMINANT_S, BT);
+            begin
+               if not Is_Void_Tree (DS) and then not IS_EMPTY (LIST (DS)) then
+                  return True;
+               end if;
+            end;
+            declare
+               CL    : constant TREE := D (SM_COMP_LIST, BT);
+               Needs : Boolean := False;
+
+               procedure Check_Comp (CID : TREE; Decl : TREE) is
+               begin
+                  if Needs then
+                     return;
+                  end if;
+                  if not Is_Void_Tree (D (AS_EXP, Decl))
+                    or else not Is_Void_Tree (D (SM_INIT_EXP, CID))
+                  then
+                     Needs := True;
+                     return;
+                  end if;
+                  declare
+                     CT  : constant TREE := Subst_Tree (Ctx, D (SM_OBJ_TYPE, CID));
+                     CTI : constant Type_Info := Get_Type_Info (Ctx, CT);
+                  begin
+                     if Elem_Needs_Default_Init_Rec (Ctx, CT, CTI, Depth + 1) then
+                        Needs := True;
+                     end if;
+                  end;
+               end Check_Comp;
+               procedure Walk_Comps is new For_Each_Comp_Decl (On_Comp_Id => Check_Comp);
+            begin
+               if not Is_Void_Tree (CL) then
+                  if not Is_Void_Tree (D (AS_VARIANT_PART, CL)) then
+                     return True;
+                  end if;
+                  Walk_Comps (CL);
+               end if;
+               return Needs;
+            end;
+         end;
+      end if;
+      return False;
+   end Elem_Needs_Default_Init_Rec;
+
    function Elem_Needs_Default_Init
      (Ctx    : Context;
       Elem_T : TREE;
       ETI    : Type_Info) return Boolean
    is
-      RT : constant TREE := Subst_Resolve_Type (Ctx, Elem_T);
    begin
-      return Is_Access_Type (RT)
-        or else Is_Record_Type (RT)
-        or else Is_Task_Type (RT)
-        or else (ETI.Kind = TK_Record or else ETI.Kind = TK_Constrained_Array);
+      return Elem_Needs_Default_Init_Rec (Ctx, Elem_T, ETI, 0);
    end Elem_Needs_Default_Init;
 
    procedure Emit_Counted_I64_Loop
@@ -468,6 +545,23 @@ package body Cg_Expr is
       Cnd : constant String := Next_Reg (Ctx.E, Prefix & "c");
       Nx  : constant String := Next_Reg (Ctx.E, Prefix & "n");
    begin
+      if Target_Ptr_Bytes (Ctx) <= 4 and then Is_Static_Nonneg_I32 (Count_I64) then
+         declare
+            IR64 : constant String := Next_Reg (Ctx.E, Prefix & "i64");
+         begin
+            Emit_Term (Ctx.E, "jmp " & L_H & "(0)");
+            Emit_Label (Ctx.E, L_H, IR & ": i32");
+            Emit_Inst (Ctx.E, Cnd & " = cmp_lt_s.i32 " & IR & ", " & Count_I64);
+            Emit_Term (Ctx.E, "br " & Cnd & ", " & L_B & ", " & L_E);
+            Emit_Label (Ctx.E, L_B);
+            Emit_Inst (Ctx.E, IR64 & " = zext.i32.i64 " & IR);
+            On_Iter (Ctx, IR64);
+            Emit_Inst (Ctx.E, Nx & " = add.i32 " & IR & ", 1 [unsafe_s]");
+            Emit_Term (Ctx.E, "jmp " & L_H & "(" & Nx & ")");
+            Emit_Label (Ctx.E, L_E);
+         end;
+         return;
+      end if;
       Emit_Term (Ctx.E, "jmp " & L_H & "(0)");
       Emit_Label (Ctx.E, L_H, IR & ": i64");
       Emit_Inst (Ctx.E, Cnd & " = cmp_lt_s.i64 " & IR & ", " & Count_I64);
@@ -488,14 +582,51 @@ package body Cg_Expr is
       Activate_Tasks : Boolean := False;
       Max_Align      : Natural := 8)
    is
-      procedure On_El (C : Context; IR : String) is
-         EP2 : constant String := Emit_Elem_Ptr (C, ETI, Base_Ptr, IR);
-      begin
-         Emit_Default_Init (C, EP2, Elem_T, Activate_Tasks => Activate_Tasks, Max_Align => Max_Align);
-      end On_El;
-      procedure Run_Loop is new Emit_Counted_I64_Loop (On_Iter => On_El);
    begin
-      Run_Loop (Ctx, Count_I64, "adi");
+      if Target_Ptr_Bytes (Ctx) <= 4 then
+         declare
+            Cnt32 : Unbounded_String;
+            L_H   : constant String := Next_Label (Ctx.E, "adi_h");
+            L_B   : constant String := Next_Label (Ctx.E, "adi_b");
+            L_E   : constant String := Next_Label (Ctx.E, "adi_e");
+            IR    : constant String := Next_Reg (Ctx.E, "adii");
+            Cnd   : constant String := Next_Reg (Ctx.E, "adic");
+            Nx    : constant String := Next_Reg (Ctx.E, "adin");
+            EP2   : Unbounded_String;
+         begin
+            if Is_Static_Nonneg_I32 (Count_I64) then
+               Cnt32 := To_Unbounded_String (Count_I64);
+            else
+               declare
+                  Tr : constant String := Next_Reg (Ctx.E, "adit");
+               begin
+                  Emit_Inst (Ctx.E, Tr & " = trunc.i64.i32 " & Count_I64);
+                  Cnt32 := To_Unbounded_String (Tr);
+               end;
+            end if;
+            Emit_Term (Ctx.E, "jmp " & L_H & "(0)");
+            Emit_Label (Ctx.E, L_H, IR & ": i32");
+            Emit_Inst (Ctx.E, Cnd & " = cmp_lt_s.i32 " & IR & ", " & To_String (Cnt32));
+            Emit_Term (Ctx.E, "br " & Cnd & ", " & L_B & ", " & L_E);
+            Emit_Label (Ctx.E, L_B);
+            EP2 := To_Unbounded_String (Emit_Elem_Ptr (Ctx, ETI, Base_Ptr, IR, Idx_Ty => "i32"));
+            Emit_Default_Init (Ctx, To_String (EP2), Elem_T, Activate_Tasks => Activate_Tasks, Max_Align => Max_Align);
+            Emit_Inst (Ctx.E, Nx & " = add.i32 " & IR & ", 1 [unsafe_s]");
+            Emit_Term (Ctx.E, "jmp " & L_H & "(" & Nx & ")");
+            Emit_Label (Ctx.E, L_E);
+         end;
+         return;
+      end if;
+      declare
+         procedure On_El (C : Context; IR : String) is
+            EP2 : constant String := Emit_Elem_Ptr (C, ETI, Base_Ptr, IR);
+         begin
+            Emit_Default_Init (C, EP2, Elem_T, Activate_Tasks => Activate_Tasks, Max_Align => Max_Align);
+         end On_El;
+         procedure Run_Loop is new Emit_Counted_I64_Loop (On_Iter => On_El);
+      begin
+         Run_Loop (Ctx, Count_I64, "adi");
+      end;
    end Emit_Default_Init_Array_Loop;
 
    procedure Emit_Dispatch_Variant_Part
@@ -2804,7 +2935,7 @@ package body Cg_Expr is
             end;
 
          when DN_FUNCTION_CALL | DN_NULLARY_CALL =>
-            return Emit_Subp_Call (Ctx, Node, Is_Func => True);
+            return Emit_Subp_Call (Ctx, Node, Is_Func => True, Target_Type => Target_Type);
 
          when DN_PARENTHESIZED =>
             declare

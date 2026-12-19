@@ -364,7 +364,7 @@ bool pir_rv32_frame_lower(MFunc *mf, PirDiag *diag) {
         /* Eliminate pure LI/MV whose destination preg is overwritten before any read in this block. */
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             MInst *ins = &blk->insts.data[j];
-            if (ins->op != MI_RV32_LI && ins->op != MI_RV32_MV) continue;
+            if (ins->op != MI_RV32_LI && !(ins->op == MI_RV32_MV && ins->op_count == 2u)) continue;
             if (ins->op_count < 2u || ins->ops[0].kind != MOP_PREG) continue;
             MPReg rd = ins->ops[0].u.preg;
             if (rd == RV32_SP || rd == RV32_ZERO) continue;

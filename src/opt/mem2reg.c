@@ -1008,7 +1008,7 @@ static void sroa_target_limits(const PirTargetSpec *target, bool o3,
     uint8_t gp = target->caps.alloc_gpr;
     uint8_t fp = target->caps.alloc_fpr;
     uint8_t wide = (fp > gp) ? fp : gp;
-    if (o3 && wide >= 24u) {
+    if (o3 && wide >= 20u) {
         *max_slices_out = SROA_MAX_SLICES;
         *max_bytes_out  = SROA_MAX_ALLOC_BYTES;
     } else if (gp >= 9u || fp >= 12u) {

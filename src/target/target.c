@@ -84,10 +84,10 @@ static const PirArchDesc ARCH_TABLE[] = {
       4u, 4u, 4u, 0u, 32u, 9u, 13u, false, false, true, false, false, true, true, true, true,
       "armv7", "runtime/pir_rt_arm32.c" },
     { PIR_ARCH_THUMB2, OS_LIN | OS_BARE,
-      4u, 4u, 4u, 0u, 32u, 10u, 13u, false, false, true, false, false, true, true, false, true,
+      4u, 4u, 4u, 0u, 32u, 10u, 13u, false, false, true, false, true, true, true, false, true,
       "thumbv7em", "runtime/pir_rt_thumb2.c" },
     { PIR_ARCH_RV32,   OS_LIN | OS_NBSD | OS_BARE,
-      4u, 4u, 4u, 0u, 32u, 23u, 29u, false, false, true, false, false, false, true, true, true,
+      4u, 4u, 4u, 0u, 32u, 23u, 29u, false, false, true, false, true, false, true, true, true,
       "riscv32", "runtime/pir_rt_rv32.c" },
     { PIR_ARCH_PPC32,  OS_LIN | OS_BSDS | OS_BARE,
       4u, 12u, 4u, 0u, 32u, 24u, 28u, true, false, true, false, false, false, true, true, true,
@@ -620,7 +620,7 @@ static bool pir_target_from_triple_inner(const char *triple, PirTargetSpec *out)
 
     out->caps.alloc_gpr = desc->alloc_gpr;
     out->caps.alloc_fpr = !out->caps.has_hw_fp ? 0u
-                        : (arch == PIR_ARCH_THUMB2 ? 26u : desc->alloc_fpr);
+                        : (arch == PIR_ARCH_THUMB2 ? 28u : desc->alloc_fpr);
     out->caps.has_fast_unaligned = (arch == PIR_ARCH_ARM64 || arch == PIR_ARCH_X86_64);
     out->caps.has_hw_popcnt64    = (arch == PIR_ARCH_ARM64 && out->caps.has_bitops);
     out->caps.prefer_sext_i32    = (arch == PIR_ARCH_RV64 || arch == PIR_ARCH_LOONGARCH64 ||

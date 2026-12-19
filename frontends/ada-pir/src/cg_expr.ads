@@ -415,9 +415,10 @@ package Cg_Expr is
 
    -- Emit a subprogram call (shared by function calls and procedure calls)
    function Emit_Subp_Call
-     (Ctx      : Context;
-      Call_Node : TREE;
-      Is_Func  : Boolean) return Expr_Val;
+     (Ctx         : Context;
+      Call_Node   : TREE;
+      Is_Func     : Boolean;
+      Target_Type : TREE := (0, 0, 0)) return Expr_Val;
 
    -- Normalized view of any array value (EK_Slice or constrained EK_Addr), with 64-bit bounds
    type Array_View is record

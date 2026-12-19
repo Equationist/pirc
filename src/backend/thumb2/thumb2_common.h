@@ -210,7 +210,7 @@ static inline bool t2_common_inst_preserves_flags_and_reg(const MInst *mid, MPRe
         }
         case MI_T2_ADD:
         case MI_T2_SUB: {
-            if (mid->aux_id == 6u) return false; /* ADDC64/SUBC64 sets flags */
+            if (mid->aux_id == 6u || mid->aux_id == 8u) return false; /* ADDC64/SUBC64/OVF sets flags */
             if ((mid->aux_id >= 1u && mid->aux_id <= 4u && mid->aux_width > 0u) ||
                 (mid->op == MI_T2_SUB && mid->aux_id == 7u && mid->aux_width > 0u)) {
                 return true; /* 32-bit shifted add.w/sub.w/rsb.w */
@@ -229,6 +229,13 @@ static inline bool t2_common_inst_preserves_flags_and_reg(const MInst *mid, MPRe
         default:
             return false;
     }
+}
+
+static inline bool t2_common_inst_touches_reg(const MInst *ins, MPReg r) {
+    for (uint8_t k = 0u; k < ins->op_count; ++k) {
+        if (ins->ops[k].kind == MOP_PREG && ins->ops[k].u.preg == r) return true;
+    }
+    return false;
 }
 
 static inline uint64_t t2_common_preg_bit(MPReg r, bool is_wide_fp) {

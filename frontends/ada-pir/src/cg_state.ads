@@ -693,12 +693,16 @@ package Cg_State is
       Byte_Size : Natural;
       Pfx       : String := "da") return String;
 
+   -- True if S is a decimal non-negative integer literal fitting in signed i32
+   function Is_Static_Nonneg_I32 (S : String) return Boolean;
+
    -- Emit element pointer for array of ETI (handles array-of-arrays via ptr_add byte stride!)
    function Emit_Elem_Ptr
      (Ctx      : Context;
       ETI      : Type_Info;
       Base_Ptr : String;
-      Idx_64   : String) return String;
+      Idx_64   : String;
+      Idx_Ty   : String := "i64") return String;
 
    -- Resolve and materialize PIR type info for any DIANA type spec
    function Get_Type_Info (Ctx : Context; Raw_Type : TREE) return Type_Info;

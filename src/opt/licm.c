@@ -803,11 +803,13 @@ static bool licm_match_mul_iv(const PirModule *mod, const PirFunction *fn, const
 }
 
 static bool licm_check_rule_4b_mem_use(const PirFunction *fn, const PirLoop *lp,
-                                       PirBlockId latch_blk, PirValueId v, bool is_rv32) {
+                                       PirBlockId latch_blk, PirValueId v,
+                                       bool is_rv32, bool allow_hdr_byte) {
     uint32_t total_uses = 0u;
     bool has_fp_mem = false;
     bool has_rv_mem = false;
     bool single_latch_int_mem = false;
+    bool all_hdr_mem_or_cpa = true;
 
     for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
         const PirBlock *blk = &fn->blocks.data[b];
@@ -821,6 +823,7 @@ static bool licm_check_rule_4b_mem_use(const PirFunction *fn, const PirLoop *lp,
                 bool is_cpa = (ins->op == PIR_OP_PTR_ADD && k == 0u &&
                                ins->operand_count == 2u &&
                                pir_op_const_int(fn, ins->operands[1], NULL));
+                if (!is_mem && !is_cpa) all_hdr_mem_or_cpa = false;
                 if (b < lp->num_blocks && lp->in_loop[b]) {
                     if (is_mem) {
                         if (pir_type_is_float(ins->ty)) {
@@ -840,12 +843,14 @@ static bool licm_check_rule_4b_mem_use(const PirFunction *fn, const PirLoop *lp,
                 for (uint32_t k = 0u; k < bt->arg_count; ++k) {
                     if (bt->args[k].kind == PIR_OPER_VAL && bt->args[k].u.val == v) {
                         total_uses++;
+                        all_hdr_mem_or_cpa = false;
                     }
                 }
             }
         }
     }
     if (has_fp_mem || has_rv_mem) return true;
+    if (allow_hdr_byte && total_uses >= 1u && total_uses <= 3u && all_hdr_mem_or_cpa) return true;
     return (total_uses == 1u && single_latch_int_mem);
 }
 
@@ -1170,11 +1175,29 @@ static bool licm_try_iv_sr(PirModule *mod, PirFunction *fn, const PirTargetSpec 
                     }
                 }
 
-                /* Rule 4b (Thumb-2 & RV32, simple innermost loop without calls):
-                 * ptr_add(inv_base, shl(iv, 1..3)) or ptr_add(inv_base, iv) used by load/store. */
+                /* Rule 4b (Thumb-2 & RV32, call-free loop):
+                 * ptr_add(inv_base, shl(iv, 1..3)) or ptr_add(inv_base, iv) used by load/store,
+                 * plus header byte-stride ptr_add(inv_base, iv) in outer loops on Thumb-2
+                 * (and any duplicate ptr_add(inv_base, iv) in the same loop reusing that IV). */
+                bool matches_existing_4b = false;
+                if (!matched && !is_narrow_i32 && !has_base_off && off_v == iv) {
+                    for (uint32_t gi = 0u; gi < groups.len; ++gi) {
+                        const IvPtrGroup *gr = &groups.data[gi];
+                        if (!gr->is_rule_4a && gr->shift_k == 0u &&
+                            !gr->has_base_off && !gr->has_inv_off &&
+                            pir_type_eq(gr->ptr_ty, cand.ptr_ty) &&
+                            pir_operand_eq_exact(gr->inv_base, cand.inv_base)) {
+                            matches_existing_4b = true;
+                            break;
+                        }
+                    }
+                }
+                bool allow_hdr_byte = (is_t2 && !has_call && b == h && off_v == iv);
                 if (!matched && !is_narrow_i32 && !has_base_off && (is_t2 || is_rv32) &&
-                    is_innermost && !has_call &&
-                    licm_check_rule_4b_mem_use(fn, lp, latch_blk, pa->results[0], is_rv32)) {
+                    (is_innermost || allow_hdr_byte || matches_existing_4b) && !has_call &&
+                    (matches_existing_4b ||
+                     licm_check_rule_4b_mem_use(fn, lp, latch_blk, pa->results[0],
+                                                is_rv32, allow_hdr_byte))) {
                     if (off_v == iv) {
                         cand.is_rule_4a = false;
                         cand.shift_k    = 0u;
@@ -1237,8 +1260,8 @@ static bool licm_try_iv_sr(PirModule *mod, PirFunction *fn, const PirTargetSpec 
             }
         }
 
-        /* Enforce Rule 4a/4b group caps and loop_rotate 8-param budget. */
-        bool allow_4b = (n_4b_groups > 0u && n_4a_groups + n_4b_groups <= 3u);
+        /* Enforce Rule 4a/4b group caps (4 supports 4-array FFT butterflies) and loop_rotate 8-param budget. */
+        bool allow_4b = (n_4b_groups > 0u && n_4a_groups + n_4b_groups <= 4u);
         uint32_t enabled_4a = 0u;
         uint32_t enabled_total = 0u;
         uint32_t cur_nparams = fn->blocks.data[h].params.len;

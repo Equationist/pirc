@@ -338,18 +338,26 @@ static const MPReg MOS65_GP_REGS[] = {
 static const MPReg T2_FP_REGS[] = {
     /* Caller-saved first: d0..d7 (overlay s0..s15) */
     T2_D(0), T2_D(1), T2_D(2), T2_D(3), T2_D(4), T2_D(5), T2_D(6), T2_D(7),
-    /* Callee-saved: d8..d12 (d13..d15 reserved scratch) */
+    /* Callee-saved: d8..d12 (d13..d15 reserved scratch for ARM32) */
     T2_D(8), T2_D(9), T2_D(10), T2_D(11), T2_D(12)
 };
 #define NUM_T2_FP_REGS ((uint32_t)(sizeof(T2_FP_REGS) / sizeof(T2_FP_REGS[0])))
 
+static const MPReg T2_FP_REGS_T2[] = {
+    /* Thumb-2 f64 pool: caller-saved d0..d7, then callee-saved d8..d13
+     * (d14..d15 reserved as 2 f64 scratches; d13 is freed for allocation). */
+    T2_D(0), T2_D(1), T2_D(2), T2_D(3), T2_D(4), T2_D(5), T2_D(6), T2_D(7),
+    T2_D(8), T2_D(9), T2_D(10), T2_D(11), T2_D(12), T2_D(13)
+};
+#define NUM_T2_FP_REGS_T2 ((uint32_t)(sizeof(T2_FP_REGS_T2) / sizeof(T2_FP_REGS_T2[0])))
+
 static const MPReg T2_FP_REGS_F32[] = {
     /* Packed f32-only Thumb-2 pool: all 16 caller-saved s0..s15 first (32..39=even, 48..55=odd),
-     * then 10 callee-saved s16..s25 (40..44=even, 56..60=odd; d13..d15 reserved scratch). */
+     * then 12 callee-saved s16..s27 (40..45=even, 56..61=odd; d14..d15 = s28..s31 reserved scratch). */
     T2_D(0),  (MPReg)48u, T2_D(1),  (MPReg)49u, T2_D(2),  (MPReg)50u, T2_D(3),  (MPReg)51u,
     T2_D(4),  (MPReg)52u, T2_D(5),  (MPReg)53u, T2_D(6),  (MPReg)54u, T2_D(7),  (MPReg)55u,
     T2_D(8),  (MPReg)56u, T2_D(9),  (MPReg)57u, T2_D(10), (MPReg)58u, T2_D(11), (MPReg)59u,
-    T2_D(12), (MPReg)60u
+    T2_D(12), (MPReg)60u, T2_D(13), (MPReg)61u
 };
 #define NUM_T2_FP_REGS_F32 ((uint32_t)(sizeof(T2_FP_REGS_F32) / sizeof(T2_FP_REGS_F32[0])))
 
@@ -776,14 +784,14 @@ static const ArchRegDesc DESC_S390X_NOFP = {
 };
 
 static const ArchRegDesc DESC_THUMB2 = {
-    T2_GP_REGS_T2, NUM_T2_GP_REGS_T2, T2_FP_REGS, NUM_T2_FP_REGS,
+    T2_GP_REGS_T2, NUM_T2_GP_REGS_T2, T2_FP_REGS_T2, NUM_T2_FP_REGS_T2,
     REG_RANGE(T2_R4, T2_R11) | REG_BIT(T2_LR),
     REG_RANGE(T2_D(8), T2_D(15)) | REG_RANGE(56, 63),
     REG_RANGE(T2_R0, T2_R3) | REG_BIT(T2_R12) | REG_BIT(T2_LR) |
         REG_RANGE(T2_D(0), T2_D(7)) | REG_RANGE(48, 55),
     REG_RANGE(0, 15) | REG_RANGE(32, 63),
     { T2_SCRATCH_GP0, T2_SCRATCH_GP1, MREG_NONE }, 2u,
-    { T2_SCRATCH_FP0, T2_SCRATCH_FP1, T2_SCRATCH_FP2 },
+    { T2_SCRATCH_FP1, T2_SCRATCH_FP2, MREG_NONE },
     T2_SCRATCH_GP0, T2_SCRATCH_GP0, T2_SCRATCH_GP1, T2_SCRATCH_FP2, T2_SCRATCH_FP1,
     IMM_LOAD_OP_SEXT32, MI_T2_LI, FP_IMM_DIRECT, MI_T2_LOAD_IMM_FP, MI_NOP,
     4u, 0u, 8u
@@ -1799,10 +1807,15 @@ static void run_linear_scan_class(MFunc *mf, MRegClass rc, const uint32_t *blk_w
     }
 
     uint32_t norder = 0u;
+    uint64_t used_pool_mask = 0u;
     for (uint32_t v = 0u; v < nv; ++v) {
         if (mf->vregs.data[v].rclass != rc) continue;
         if (mf->vregs.data[v].fixed_preg != MREG_NONE) {
-            v_ivs[v].assigned = mf->vregs.data[v].fixed_preg;
+            MPReg fp = mf->vregs.data[v].fixed_preg;
+            v_ivs[v].assigned = fp;
+            for (uint32_t pi = 0u; pi < pool_len && pi < 64u; ++pi) {
+                if (pool[pi] == fp) { used_pool_mask |= (UINT64_C(1) << pi); break; }
+            }
             continue;
         }
         if (v_ivs[v].len == 0u) {
@@ -1833,7 +1846,8 @@ static void run_linear_scan_class(MFunc *mf, MRegClass rc, const uint32_t *blk_w
         if (is_cs) break;
         cs_prefix++;
     }
-    uint32_t rr_cursor = 0u;
+    uint32_t rr_cursor    = 0u;
+    uint32_t cs_rr_cursor = cs_prefix;
 
     for (uint32_t oi = 0u; oi < norder; ++oi) {
         uint32_t cur_v = order[oi];
@@ -1934,19 +1948,41 @@ static void run_linear_scan_class(MFunc *mf, MRegClass rc, const uint32_t *blk_w
                         break;
                     }
                 }
+            } else if (cs_prefix == 1u && free_until[pool[0]] >= cur_e) {
+                chosen = pool[0];
             }
-            for (uint32_t pi = (cs_prefix > 1u ? cs_prefix : 0u);
-                 chosen == MREG_NONE && pi < pool_len; ++pi) {
-                MPReg p = pool[pi];
-                if (free_until[p] >= cur_e) {
-                    chosen = p;
-                    break;
+            /* Round-robin among already-used callee-saved registers first (breaks WAW/WAR
+             * chains for post-RA load/store clustering without pushing fresh callee-saved regs). */
+            if (chosen == MREG_NONE && cs_prefix < pool_len) {
+                uint32_t cs_len = pool_len - cs_prefix;
+                if (cs_len > 1u) {
+                    for (uint32_t k = 0u; k < cs_len; ++k) {
+                        uint32_t pi = cs_prefix + ((cs_rr_cursor - cs_prefix + k) % cs_len);
+                        if (pi >= 64u || (used_pool_mask & (UINT64_C(1) << pi)) == 0u) continue;
+                        MPReg p = pool[pi];
+                        if (free_until[p] >= cur_e) {
+                            chosen = p;
+                            cs_rr_cursor = cs_prefix + ((pi - cs_prefix + 1u) % cs_len);
+                            break;
+                        }
+                    }
+                }
+                for (uint32_t pi = cs_prefix; chosen == MREG_NONE && pi < pool_len; ++pi) {
+                    MPReg p = pool[pi];
+                    if (free_until[p] >= cur_e) {
+                        chosen = p;
+                        cs_rr_cursor = cs_prefix + ((pi - cs_prefix + 1u) % cs_len);
+                        break;
+                    }
                 }
             }
         }
 
         if (chosen != MREG_NONE) {
             cur->assigned = chosen;
+            for (uint32_t pi = 0u; pi < pool_len && pi < 64u; ++pi) {
+                if (pool[pi] == chosen) { used_pool_mask |= (UINT64_C(1) << pi); break; }
+            }
             active[nactive++] = cur_v;
             continue;
         }
@@ -3895,61 +3931,127 @@ static bool mblk_is_cold_trap(const MBlock *blk) {
            op == MI_PPC_TRAP || op == MI_AVR_TRAP || op == MI_T2_TRAP;
 }
 
+static bool mblk_uncond_fwd_target(const MBlock *blk, uint32_t *out_dst) {
+    const MInst *only = NULL;
+    for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+        const MInst *ins = &blk->insts.data[j];
+        if (ins->op == MI_NOP) continue;
+        if (only != NULL) return false;
+        only = ins;
+    }
+    if (!only || only->op_count < 1u || only->ops[0].kind != MOP_BLOCK) return false;
+    MOpcode op = only->op;
+    if (op == MI_A64_B || op == MI_X64_JMP || op == MI_RV32_J ||
+        op == MI_PPC_B || op == MI_AVR_JMP || op == MI_T2_B) {
+        *out_dst = only->ops[0].u.block_id;
+        return true;
+    }
+    return false;
+}
+
 /* Post-RA block layout:
  *   1. Latch-before-header placement for multi-block natural loops that have a direct
- *      header->latch fast-continue edge and a conditional latch->(header, exit) branch,
- *      so latch falls through into header (eliminating the second taken branch per iter).
+ *      header->latch fast-continue edge (following single-jump forwarding blocks) and
+ *      a conditional latch->(header, exit) branch, so latch falls through into header.
  *   2. Cold trap-block sinking so hot checks fall through cleanly. */
 static void mfunc_layout_blocks(MFunc *mf) {
     uint32_t nb = mf->blocks.len;
     if (nb < 3u) return;
 
-    uint32_t *order   = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
-    uint8_t  *placed  = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
-    uint8_t  *is_hdr  = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
-    uint32_t *pre_hdr = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
-    uint8_t  *is_cold = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
-    if (!order || !placed || !is_hdr || !pre_hdr || !is_cold) abort();
-    for (uint32_t b = 0u; b < nb; ++b) pre_hdr[b] = UINT32_MAX;
+    uint32_t *order      = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint8_t  *placed     = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
+    uint8_t  *is_hdr     = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
+    uint32_t *pre_hdr    = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint8_t  *is_cold    = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
+    uint32_t *redir      = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint32_t *vis_mark   = (uint32_t *)calloc((size_t)nb, sizeof(uint32_t));
+    uint32_t *back_preds = (uint32_t *)calloc((size_t)nb, sizeof(uint32_t));
+    if (!order || !placed || !is_hdr || !pre_hdr || !is_cold ||
+        !redir || !vis_mark || !back_preds) abort();
+    for (uint32_t b = 0u; b < nb; ++b) {
+        pre_hdr[b] = UINT32_MAX;
+        redir[b]   = b;
+    }
 
-    /* Identify loop headers via backedges (b -> h with h <= b in RPO). */
+    /* Resolve single-jump empty forwarding blocks (created by edge-splitting/copy coalescing)
+     * so loop headers, backedges, and header->latch edges are visible before asm/encode redir. */
     for (uint32_t b = 1u; b < nb; ++b) {
+        uint32_t dst = 0u;
+        if (mblk_uncond_fwd_target(&mf->blocks.data[b], &dst) && dst < nb && dst != b) {
+            redir[b] = dst;
+        }
+    }
+    for (uint32_t b = 1u; b < nb; ++b) {
+        uint32_t cur = b;
+        while (cur < nb && redir[cur] != cur) {
+            if (vis_mark[cur] == b) { redir[cur] = cur; break; }
+            if (vis_mark[cur] != 0u) break;
+            vis_mark[cur] = b;
+            cur = redir[cur];
+        }
+    }
+    free(vis_mark);
+    for (uint32_t b = 1u; b < nb; ++b) {
+        uint32_t cur = redir[b];
+        while (cur < nb && redir[cur] != cur) cur = redir[cur];
+        redir[b] = (cur < nb) ? cur : b;
+    }
+
+    /* Identify loop headers and count distinct live backedge predecessors via resolved targets. */
+    for (uint32_t b = 1u; b < nb; ++b) {
+        if (redir[b] != b) continue;
         const MBlock *blk = &mf->blocks.data[b];
         if (mblk_is_cold_trap(blk)) is_cold[b] = 1u;
         for (uint32_t si = 0u; si < blk->succs.len; ++si) {
-            uint32_t h = blk->succs.data[si];
-            if (h > 0u && h <= b) is_hdr[h] = 1u;
+            uint32_t raw_s = blk->succs.data[si];
+            uint32_t h = (raw_s < nb) ? redir[raw_s] : raw_s;
+            if (h > 0u && h <= b) {
+                bool dup = false;
+                for (uint32_t prev = 0u; prev < si; ++prev) {
+                    uint32_t ps = blk->succs.data[prev];
+                    if (((ps < nb) ? redir[ps] : ps) == h) { dup = true; break; }
+                }
+                if (!dup) {
+                    is_hdr[h] = 1u;
+                    back_preds[h]++;
+                }
+            }
         }
     }
 
-    /* Find multi-block loops where latch (b > h) has 2 succs {h, exit} and h directly
-     * targets latch (fast-continue loop); schedule latch immediately before h. */
+    /* Find multi-block loops where live latch (b > h) has 2 succs resolving to {h, exit}
+     * and h targets latch (directly or via forwarding block); schedule latch immediately before h. */
     bool any_move = false;
     for (uint32_t b = 1u; b < nb; ++b) {
-        if (is_hdr[b] || is_cold[b]) continue;
+        if (redir[b] != b || is_hdr[b] || is_cold[b]) continue;
         const MBlock *lblk = &mf->blocks.data[b];
         if (lblk->succs.len != 2u) continue;
         uint32_t s0 = lblk->succs.data[0];
         uint32_t s1 = lblk->succs.data[1];
+        uint32_t r0 = (s0 < nb) ? redir[s0] : s0;
+        uint32_t r1 = (s1 < nb) ? redir[s1] : s1;
         uint32_t h = UINT32_MAX;
-        if (s0 > 0u && s0 < b && s1 > b)      h = s0;
-        else if (s1 > 0u && s1 < b && s0 > b) h = s1;
-        if (h == UINT32_MAX || b < h + 2u || pre_hdr[h] != UINT32_MAX) continue;
-        /* Require header h to have a direct conditional edge to latch b (fast-continue). */
+        if (r0 > 0u && r0 < b && r1 > b)      h = r0;
+        else if (r1 > 0u && r1 < b && r0 > b) h = r1;
+        if (h == UINT32_MAX || pre_hdr[h] != UINT32_MAX) continue;
+        /* Require at least one live block strictly between h and b (true multi-block loop). */
+        bool has_body = false;
+        for (uint32_t k = h + 1u; k < b; ++k) {
+            if (redir[k] == k && !is_cold[k]) { has_body = true; break; }
+        }
+        if (!has_body) continue;
+        /* Require header h to have a conditional edge to latch b (fast-continue). */
         const MBlock *hblk = &mf->blocks.data[h];
         bool hdr_jumps_latch = false;
         if (hblk->succs.len == 2u) {
             for (uint32_t si = 0u; si < hblk->succs.len; ++si) {
-                if (hblk->succs.data[si] == b) hdr_jumps_latch = true;
+                uint32_t hs = hblk->succs.data[si];
+                if (((hs < nb) ? redir[hs] : hs) == b) hdr_jumps_latch = true;
             }
         }
         if (!hdr_jumps_latch) continue;
         /* Require h to have only one backedge (from b) so latch is unique. */
-        uint32_t back_cnt = 0u;
-        for (uint32_t pi = 0u; pi < hblk->preds.len; ++pi) {
-            if (hblk->preds.data[pi] >= h) back_cnt++;
-        }
-        if (back_cnt != 1u) continue;
+        if (back_preds[h] != 1u) continue;
         pre_hdr[h] = b;
         placed[b]  = 2u; /* Reserved to emit immediately before h */
         any_move   = true;
@@ -3961,6 +4063,7 @@ static void mfunc_layout_blocks(MFunc *mf) {
     }
     if (!any_move && (cold_cnt == 0u || cold_cnt >= nb - 1u)) {
         free(order); free(placed); free(is_hdr); free(pre_hdr); free(is_cold);
+        free(redir); free(back_preds);
         return;
     }
 
@@ -4031,6 +4134,8 @@ static void mfunc_layout_blocks(MFunc *mf) {
     free(is_hdr);
     free(pre_hdr);
     free(is_cold);
+    free(redir);
+    free(back_preds);
 }
 
 bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {

@@ -1822,7 +1822,7 @@ package body Cg_Expr_Composite is
                      end if;
                   end Check_Subagg_Bounds;
 
-                  procedure Store_Elem_At (Off64 : String; Val_Node : TREE) is
+                  procedure Store_Elem_At (Off64 : String; Val_Node : TREE; Idx_Ty : String := "i64") is
                   begin
                      if Check_Only then
                         if Dim < ND_Tot then
@@ -1923,7 +1923,7 @@ package body Cg_Expr_Composite is
                            return;
                         end if;
                         declare
-                           EP2 : constant String := Emit_Elem_Ptr (Ctx, ETI, Cur_Ptr, Off64);
+                           EP2 : constant String := Emit_Elem_Ptr (Ctx, ETI, Cur_Ptr, Off64, Idx_Ty => Idx_Ty);
                         begin
                            if ETI.Kind = TK_Scalar then
                               declare
@@ -2024,6 +2024,43 @@ package body Cg_Expr_Composite is
                      if not Is_Void_Tree (Others_Exp) then
                         if Check_Only then
                            Check_Subagg_Bounds (Others_Exp);
+                        elsif Target_Ptr_Bytes (Ctx) <= 4
+                          and then Dim = ND_Tot
+                          and then not DTI.Is_Bit_Packed
+                          and then Span_Vecs.Is_Empty (Spans)
+                          and then not Has_Dyn_Ch
+                          and then DTI.Kind = TK_Constrained_Array
+                          and then not DTI.Is_Dynamic
+                          and then Length (Dst_Firsts (Dim)) = 0
+                          and then Dim <= DTI.NDims
+                          and then DTI.Dims (Dim).Is_Static
+                          and then DTI.Dims (Dim).First >= -1_000_000_000
+                          and then DTI.Dims (Dim).Last <= 1_000_000_000
+                        then
+                           declare
+                              Dim_Len : Integer_64 := 0;
+                              L_Hdr   : constant String := Next_Label (Ctx.E, "agg_hdr");
+                              L_Body  : constant String := Next_Label (Ctx.E, "agg_bdy");
+                              L_Done  : constant String := Next_Label (Ctx.E, "agg_end");
+                              I_Reg   : constant String := Next_Reg (Ctx.E, "ai");
+                              Cond    : constant String := Next_Reg (Ctx.E, "ac");
+                              Next_I  : constant String := Next_Reg (Ctx.E, "ain");
+                              Start32 : constant String :=
+                                Sel_Str (Pos_Cnt > 0, Img (Long_Integer (Pos_Cnt)), "0");
+                           begin
+                              if DTI.Dims (Dim).Last >= DTI.Dims (Dim).First then
+                                 Dim_Len := DTI.Dims (Dim).Last - DTI.Dims (Dim).First + 1;
+                              end if;
+                              Emit_Term (Ctx.E, "jmp " & L_Hdr & "(" & Start32 & ")");
+                              Emit_Label (Ctx.E, L_Hdr, I_Reg & ": i32");
+                              Emit_Inst (Ctx.E, Cond & " = cmp_lt_s.i32 " & I_Reg & ", " & Img (Long_Integer (Dim_Len)));
+                              Emit_Term (Ctx.E, "br " & Cond & ", " & L_Body & ", " & L_Done);
+                              Emit_Label (Ctx.E, L_Body);
+                              Store_Elem_At (I_Reg, Others_Exp, Idx_Ty => "i32");
+                              Emit_Inst (Ctx.E, Next_I & " = add.i32 " & I_Reg & ", 1 [unsafe_s]");
+                              Emit_Term (Ctx.E, "jmp " & L_Hdr & "(" & Next_I & ")");
+                              Emit_Label (Ctx.E, L_Done);
+                           end;
                         else
                         declare
                            Tot64  : constant String := Emit_Dim_Len_I64 (Ctx, To_String (Lo_Reg), To_String (Hi_Reg));

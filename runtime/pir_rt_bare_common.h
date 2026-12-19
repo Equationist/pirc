@@ -1218,7 +1218,21 @@ void *memmove(void *dst, const void *src, size_t n) {
 
 void *memset(void *dst, pir_rt_int_t c, size_t n) {
     uint8_t *d = (uint8_t *)dst;
-    for (size_t i = 0u; i < n; ++i) d[i] = (uint8_t)c;
+    uint8_t b = (uint8_t)c;
+    size_t i = 0u;
+    if (n >= 8u && sizeof(uintptr_t) >= 4u) {
+        while (i < n && (((uintptr_t)(d + i)) & 3u) != 0u) {
+            d[i++] = b;
+        }
+        uint32_t w = (uint32_t)b;
+        w |= w << 8u;
+        w |= w << 16u;
+        while (i + 4u <= n) {
+            *(uint32_t *)(void *)(d + i) = w;
+            i += 4u;
+        }
+    }
+    while (i < n) d[i++] = b;
     return dst;
 }
 

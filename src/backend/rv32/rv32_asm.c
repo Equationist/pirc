@@ -22,6 +22,7 @@ typedef struct {
     uint32_t        local_seq;
     const uint32_t *blk_redir;
     const uint64_t *blk_est_word;
+    const uint64_t *blk_term_word;
     uint32_t        nblocks;
     uint32_t        cur_blk;
     bool            need_branch_relax;
@@ -67,7 +68,7 @@ static void emit_bcc(Rv32AsmCtx *ctx, const MFunc *mf, MCond c,
     FILE *out = ctx->base.out;
     const char *lp = pir_asm_lbl_pfx(ctx->base.target);
     bool swap = false;
-    if (rv32_branch_needs_relax(ctx->need_branch_relax, ctx->blk_est_word,
+    if (rv32_branch_needs_relax(ctx->need_branch_relax, ctx->blk_est_word, ctx->blk_term_word,
                                 ctx->cur_blk, dst_blk, ctx->nblocks)) {
         const char *inv = pir_asm_rv_bcc_mnem(pir_asm_invert_cond(c), &swap);
         const char *a = swap ? rs2 : rs1;
@@ -108,6 +109,26 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             return;
 
         case MI_RV32_MV:
+            if (ins->op_count == 5u) {
+                if (ins->ops[1].kind == MOP_PREG && ins->ops[0].u.preg == ins->ops[1].u.preg) {
+                    return;
+                }
+                bool swap = false;
+                const char *inv = pir_asm_rv_bcc_mnem(pir_asm_invert_cond(ins->ops[4].u.cond), &swap);
+                const char *lhs = gp_name(ins->ops[2].u.preg);
+                const char *rhs = gp_name(ins->ops[3].u.preg);
+                const char *a = swap ? rhs : lhs;
+                const char *b = swap ? lhs : rhs;
+                uint32_t seq = ctx->local_seq++;
+                fprintf(out, "\t%s %s, %s, %sCMOV%u\n", inv, a, b, lp, seq);
+                if (ins->ops[1].kind == MOP_IMM) {
+                    fprintf(out, "\tli %s, %" PRId64 "\n", gp_name(ins->ops[0].u.preg), ins->ops[1].u.imm);
+                } else {
+                    fprintf(out, "\tmv %s, %s\n", gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg));
+                }
+                fprintf(out, "%sCMOV%u:\n", lp, seq);
+                return;
+            }
             if (ins->ops[0].u.preg != ins->ops[1].u.preg) {
                 fprintf(out, "\tmv %s, %s\n", gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg));
             }
@@ -549,26 +570,20 @@ static bool rv32_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
 
     ctx->f64_pool.len = 0u;
 
-    uint64_t *blk_est_word = (uint64_t *)calloc((size_t)mf->blocks.len + 1u, sizeof(uint64_t));
-    if (!blk_est_word) abort();
-    uint64_t total_words = 0u;
-    for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
-        blk_est_word[b] = total_words;
-        const MBlock *blk = &mf->blocks.data[b];
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            total_words += rv32_max_inst_words(&blk->insts.data[j]);
-        }
-    }
-    blk_est_word[mf->blocks.len] = total_words;
-    ctx->blk_est_word      = blk_est_word;
-    ctx->nblocks           = mf->blocks.len;
-    ctx->cur_blk           = 0u;
-    ctx->need_branch_relax = false;
-
     uint32_t *blk_redir = NULL;
     bool     *blk_skip  = NULL;
     pir_asm_build_blk_redir(mf, MI_RV32_J, &blk_redir, &blk_skip);
     ctx->blk_redir = blk_redir;
+
+    uint64_t *blk_est_word  = (uint64_t *)calloc((size_t)mf->blocks.len + 1u, sizeof(uint64_t));
+    uint64_t *blk_term_word = (uint64_t *)calloc((size_t)mf->blocks.len + 1u, sizeof(uint64_t));
+    if (!blk_est_word || !blk_term_word) abort();
+    rv32_build_blk_est_words(mf, blk_redir, blk_skip, blk_est_word, blk_term_word);
+    ctx->blk_est_word      = blk_est_word;
+    ctx->blk_term_word     = blk_term_word;
+    ctx->nblocks           = mf->blocks.len;
+    ctx->cur_blk           = 0u;
+    ctx->need_branch_relax = false;
 
     uint32_t align_p2 = (target && target->caps.has_rvc) ? 1u : 2u;
     pir_asm_emit_func_prologue(out, mod, target, mf, align_p2, "@", pir_asm_rv_needs_sym_quote);
@@ -579,9 +594,11 @@ static bool rv32_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
     pir_asm_emit_const_pool(out, target, mf->fn_index, &ctx->f64_pool, "FC", ".quad");
     pir_const_pool_free(&ctx->f64_pool);
 
-    ctx->blk_redir    = NULL;
-    ctx->blk_est_word = NULL;
+    ctx->blk_redir     = NULL;
+    ctx->blk_est_word  = NULL;
+    ctx->blk_term_word = NULL;
     free(blk_est_word);
+    free(blk_term_word);
     free(blk_redir);
     free(blk_skip);
     return true;

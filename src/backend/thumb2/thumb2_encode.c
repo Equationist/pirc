@@ -453,6 +453,45 @@ static void enc_vldm_vstm_s1_ia(T2EncCtx *ctx, bool is_load, uint32_t sd, uint32
                    (uint16_t)(((sd >> 1u) << 12u) | 0x0A01u));
 }
 
+static void enc_vldm_vstm_d1_ia(T2EncCtx *ctx, bool is_load, uint32_t dd, uint32_t rn) {
+    uint16_t base = is_load ? 0xECB0u : 0xECA0u;
+    emit32_t2(ctx, (uint16_t)(base | (rn & 15u)),
+                   (uint16_t)(((dd & 15u) << 12u) | 0x0B02u));
+}
+
+static MCond t2_enc_ovf_alu_cond(const MInst *ins) {
+    if (ins->is_signed) return MCOND_VS;
+    return (ins->op == MI_T2_ADD) ? MCOND_CS : MCOND_CC;
+}
+
+static bool enc_ovf_alu(T2EncCtx *ctx, const MInst *ins) {
+    bool is_add = (ins->op == MI_T2_ADD);
+    uint32_t d = gnum(ins->ops[0].u.preg), a = gnum(ins->ops[2].u.preg);
+    if (ins->ops[3].kind == MOP_IMM) {
+        uint32_t imm = (uint32_t)ins->ops[3].u.imm;
+        if (imm >= 1u && imm <= 7u && is_lo(d) && is_lo(a)) {
+            uint16_t op16 = is_add ? 0x1C00u : 0x1E00u;
+            emit16(ctx, (uint16_t)(op16 | (imm << 6u) | (a << 3u) | d));
+        } else if (imm >= 1u && imm <= 255u && is_lo(d) && d == a) {
+            uint16_t op16 = is_add ? 0x3000u : 0x3800u;
+            emit16(ctx, (uint16_t)(op16 | (d << 8u) | imm));
+        } else {
+            uint32_t imm12 = 0u;
+            if (!t2_encode_mod_imm(imm, &imm12)) return false;
+            enc_dp_mod_imm(ctx, is_add ? 0x8u : 0xDu, 1u, a, d, imm12);
+        }
+    } else {
+        uint32_t b = gnum(ins->ops[3].u.preg);
+        if (is_lo(d) && is_lo(a) && is_lo(b)) {
+            uint16_t op16 = is_add ? 0x1800u : 0x1A00u;
+            emit16(ctx, (uint16_t)(op16 | (b << 6u) | (a << 3u) | d));
+        } else {
+            enc_dp_shifted(ctx, is_add ? 0x8u : 0xDu, 1u, a, d, b, 0u, 0u);
+        }
+    }
+    return true;
+}
+
 static void enc_tail_b_sym(T2EncCtx *ctx, const char *name) {
     uint32_t sym = pir_obj_find_or_add_sym(ctx->obj, name, false);
     uint64_t pos = cur_pos(ctx);
@@ -751,7 +790,7 @@ static uint64_t t2_inst_max_bytes(const MFunc *mf, const MInst *mi) {
         case MI_T2_RET: case MI_T2_TRAP:
             return 4u;
         case MI_T2_ADD: case MI_T2_SUB:
-            return (mi->aux_id == 6u) ? 8u : 4u;
+            return (mi->aux_id == 8u) ? 16u : (mi->aux_id == 6u) ? 8u : 4u;
         case MI_T2_LI: {
             uint32_t v = (uint32_t)mi->ops[1].u.imm;
             return (t2_is_mod_imm(v) || t2_is_mod_imm(~v)) ? 4u : 8u;
@@ -1075,6 +1114,20 @@ static bool encode_inst(T2EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
 
         case MI_T2_ADD: {
+            if (ins->aux_id == 8u && ins->op_count == 4u) {
+                uint32_t dov = gnum(ins->ops[1].u.preg);
+                MCond cc = t2_enc_ovf_alu_cond(ins);
+                if (!enc_ovf_alu(ctx, ins)) return false;
+                enc_ite(ctx, cc);
+                if (is_lo(dov)) {
+                    emit16(ctx, (uint16_t)(0x2000u | (dov << 8u) | 1u));
+                    emit16(ctx, (uint16_t)(0x2000u | (dov << 8u) | 0u));
+                } else {
+                    enc_dp_mod_imm(ctx, 0x2u, 0u, 15u, dov, 1u);
+                    enc_dp_mod_imm(ctx, 0x2u, 0u, 15u, dov, 0u);
+                }
+                return true;
+            }
             if (ins->aux_id == 6u && ins->op_count == 6u) {
                 uint32_t dlo = gnum(ins->ops[0].u.preg), dhi = gnum(ins->ops[1].u.preg);
                 uint32_t alo = gnum(ins->ops[2].u.preg);
@@ -1135,6 +1188,20 @@ static bool encode_inst(T2EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_T2_SUB: {
+            if (ins->aux_id == 8u && ins->op_count == 4u) {
+                uint32_t dov = gnum(ins->ops[1].u.preg);
+                MCond cc = t2_enc_ovf_alu_cond(ins);
+                if (!enc_ovf_alu(ctx, ins)) return false;
+                enc_ite(ctx, cc);
+                if (is_lo(dov)) {
+                    emit16(ctx, (uint16_t)(0x2000u | (dov << 8u) | 1u));
+                    emit16(ctx, (uint16_t)(0x2000u | (dov << 8u) | 0u));
+                } else {
+                    enc_dp_mod_imm(ctx, 0x2u, 0u, 15u, dov, 1u);
+                    enc_dp_mod_imm(ctx, 0x2u, 0u, 15u, dov, 0u);
+                }
+                return true;
+            }
             if (ins->aux_id == 6u && ins->op_count == 6u) {
                 uint32_t dlo = gnum(ins->ops[0].u.preg), dhi = gnum(ins->ops[1].u.preg);
                 uint32_t alo = gnum(ins->ops[2].u.preg);
@@ -2647,7 +2714,7 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                 MPReg rn = ins->ops[0].u.preg;
                 int64_t k = ins->ops[2].u.imm;
                 const MInst *ins1 = &blk->insts.data[nxt];
-                if (rn != T2_SP && rn != T2_PC && k >= 1 && k <= 255 &&
+                if (rn != T2_SP && rn != T2_PC && k >= -255 && k <= 255 && k != 0 &&
                     (ins1->op == MI_T2_LD || ins1->op == MI_T2_ST) &&
                     ins1->ops[1].u.preg == rn && ins1->ops[2].u.imm == -k) {
                     MPReg vr = ins1->ops[0].u.preg;
@@ -2666,11 +2733,11 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                 }
             }
 
-            /* Peephole B: Zero-offset LD/ST/VLD(f32)/VST(f32) + later ADDI rn, rn, #k in same block
+            /* Peephole B: Zero-offset LD/ST/VLD/VST + later ADDI rn, rn, #k in same block
              * -> single post-increment instruction! */
             if (elide_br_idx == UINT32_MAX &&
                 (ins->op == MI_T2_LD || ins->op == MI_T2_ST ||
-                 ((ins->op == MI_T2_VLD || ins->op == MI_T2_VST) && ins->width == 4u)) &&
+                 ins->op == MI_T2_VLD || ins->op == MI_T2_VST) &&
                 ins->ops[2].u.imm == 0) {
                 MPReg rn = ins->ops[1].u.preg;
                 MPReg vr = ins->ops[0].u.preg;
@@ -2695,8 +2762,12 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                                 if (ins->op == MI_T2_LD && vr == T2_R12) ctx->r12_valid = false;
                                 skip[m] = 1u;
                                 folded = true;
-                            } else if (is_fp && k == 4) {
+                            } else if (is_fp && ins->width == 4u && k == 4) {
                                 enc_vldm_vstm_s1_ia(ctx, ins->op == MI_T2_VLD, snum(vr), gnum(rn));
+                                skip[m] = 1u;
+                                folded = true;
+                            } else if (is_fp && ins->width == 8u && k == 8) {
+                                enc_vldm_vstm_d1_ia(ctx, ins->op == MI_T2_VLD, dnum(vr), gnum(rn));
                                 skip[m] = 1u;
                                 folded = true;
                             }
@@ -2705,6 +2776,56 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                         if (t2_common_inst_stops_postinc_scan(cand, rn)) break;
                     }
                     if (folded) continue;
+                }
+            }
+
+            /* Peephole C2: Overflow ALU (aux_id==8) or CMP_SET/CMPI_SET whose boolean dst is only
+             * consumed by BR_Z/BR_NZ (dead after branch) -> elide ite + mov #1/#0 + cmp #0! */
+            if (elide_br_idx == UINT32_MAX && nxt < ninst &&
+                (((ins->op == MI_T2_ADD || ins->op == MI_T2_SUB) && ins->aux_id == 8u && ins->op_count == 4u) ||
+                 ins->op == MI_T2_CMP_SET || ins->op == MI_T2_CMPI_SET)) {
+                bool is_ovf = (ins->op == MI_T2_ADD || ins->op == MI_T2_SUB);
+                MPReg d_flag = is_ovf ? ins->ops[1].u.preg : ins->ops[0].u.preg;
+                MCond flag_cc = is_ovf ? t2_enc_ovf_alu_cond(ins) : ins->ops[3].u.cond;
+                uint32_t scan = nxt;
+                uint32_t skipped_mid = 0u;
+                bool br_match = false;
+                MCond br_cc = MCOND_EQ;
+                uint32_t t_raw = 0u;
+                while (scan < ninst) {
+                    if (skip[scan]) { scan++; continue; }
+                    const MInst *br = &blk->insts.data[scan];
+                    if ((br->op == MI_T2_BR_Z || br->op == MI_T2_BR_NZ) &&
+                        br->ops[0].u.preg == d_flag && br->ops[1].kind == MOP_BLOCK &&
+                        d_flag < 16u &&
+                        ((live_after[scan] & (UINT64_C(1) << d_flag)) == 0u || br->aux_id == 1u)) {
+                        br_match = true;
+                        br_cc    = (br->op == MI_T2_BR_NZ) ? flag_cc : pir_asm_invert_cond(flag_cc);
+                        t_raw    = br->ops[1].u.block_id;
+                        break;
+                    }
+                    if (skipped_mid >= 4u ||
+                        t2_common_inst_touches_reg(br, d_flag) ||
+                        !t2_common_inst_preserves_flags_and_reg(br, d_flag)) {
+                        break;
+                    }
+                    skipped_mid++;
+                    scan++;
+                }
+                if (br_match) {
+                    if (is_ovf) {
+                        if (!enc_ovf_alu(ctx, ins)) { ok = false; break; }
+                        if (ins->ops[0].u.preg == T2_R12) ctx->r12_valid = false;
+                    } else if (ins->op == MI_T2_CMP_SET) {
+                        enc_cmp_rr(ctx, gnum(ins->ops[1].u.preg), gnum(ins->ops[2].u.preg));
+                    } else {
+                        enc_cmp_imm32(ctx, gnum(ins->ops[1].u.preg), (uint32_t)ins->ops[2].u.imm);
+                        if (!t2_common_preserves_r12(ins)) ctx->r12_valid = false;
+                    }
+                    elide_br_idx = scan;
+                    elide_br_cc  = br_cc;
+                    elide_br_raw = t_raw;
+                    continue;
                 }
             }
 

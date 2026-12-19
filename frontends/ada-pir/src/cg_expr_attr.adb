@@ -71,24 +71,60 @@ package body Cg_Expr_Attr is
    begin
       if AName = "POS" then
          declare
-            V      : constant Expr_Val := Emit_Expr (Ctx, Arg_N);
-            V64    : constant String := Emit_Widen_To_I64 (Ctx, To_String (V.Reg), To_String (V.Pir_Type), V.Ada_Type);
-            Out_PT : constant String := To_String (TI.Pir_Type);
-            Out_R  : Unbounded_String;
+            V       : constant Expr_Val := Emit_Expr (Ctx, Arg_N);
+            Src_PT  : constant String := To_String (V.Pir_Type);
+            Out_PT  : constant String := To_String (TI.Pir_Type);
+            Src_T   : constant TREE := Subst_Resolve_Type (Ctx, V.Ada_Type);
+            Res_T   : constant TREE := Subst_Resolve_Type (Ctx, Res_Type);
+            Src_Uns : constant Boolean := Is_Unsigned_Scalar (Src_T, Src_PT);
+            Out_Uns : constant Boolean := Is_Unsigned_Scalar (Res_T, Out_PT);
+            V_Min, V_Max, O_Min, O_Max : Long_Integer;
+            Fits    : Boolean := False;
+            Out_R   : Unbounded_String;
          begin
-            if Ctx.Enable_Checks and then Int_Bits_Of_Pir (Out_PT) < 64 then
-               if not Is_Void_Tree (Res_Type) and then Is_Discrete_Type (Subst_Resolve_Type (Ctx, Res_Type)) then
-                  Emit_Range_Check (Ctx, V64, "i64", Res_Type);
+            Cg_Expr_Scalar.Get_Pir_Int_Bounds (Src_PT, Src_Uns, V_Min, V_Max);
+            Cg_Expr_Scalar.Get_Pir_Int_Bounds (Out_PT, Out_Uns, O_Min, O_Max);
+            if V_Min >= O_Min and then V_Max <= O_Max then
+               if not Ctx.Enable_Checks or else Int_Bits_Of_Pir (Out_PT) >= 64
+                 or else Is_Void_Tree (Res_T)
+                 or else not Is_Discrete_Type (Res_T)
+                 or else KIND (Res_T) = DN_UNIVERSAL_INTEGER
+                 or else KIND (Res_T) = DN_ANY_INTEGER
+               then
+                  Fits := True;
                else
                   declare
-                     MinB, MaxB : Long_Integer;
+                     Dummy_SR   : Saved_Range_Info;
+                     Found_SR   : Boolean := False;
+                     R_St       : Boolean;
+                     R_Lo, R_Hi : Integer_64;
                   begin
-                     Cg_Expr_Scalar.Get_Pir_Int_Bounds (Out_PT, Is_Unsigned_Scalar (Res_Type, Out_PT), MinB, MaxB);
-                     Emit_I64_Bounds_Check (Ctx, V64, Img (MinB), Img (MaxB));
+                     Try_Lookup_Saved_Range (Ctx, Res_Type, Dummy_SR, Found_SR);
+                     if not Found_SR then
+                        Get_Discrete_Bounds_Ctx (Ctx, Res_T, R_St, R_Lo, R_Hi);
+                        if R_St and then R_Lo <= Integer_64 (V_Min) and then Integer_64 (V_Max) <= R_Hi then
+                           Fits := True;
+                        end if;
+                     end if;
                   end;
                end if;
             end if;
-            Out_R := To_Unbounded_String (Emit_Int_Convert (Ctx, V64, "i64", Out_PT));
+            if Fits then
+               Out_R := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (V.Reg), Src_PT, Out_PT, Is_Unsigned => Src_Uns));
+            else
+               declare
+                  V64 : constant String := Emit_Widen_To_I64 (Ctx, To_String (V.Reg), Src_PT, V.Ada_Type);
+               begin
+                  if Ctx.Enable_Checks and then Int_Bits_Of_Pir (Out_PT) < 64 then
+                     if not Is_Void_Tree (Res_T) and then Is_Discrete_Type (Res_T) then
+                        Emit_Range_Check (Ctx, V64, "i64", Res_Type);
+                     else
+                        Emit_I64_Bounds_Check (Ctx, V64, Img (O_Min), Img (O_Max));
+                     end if;
+                  end if;
+                  Out_R := To_Unbounded_String (Emit_Int_Convert (Ctx, V64, "i64", Out_PT));
+               end;
+            end if;
             Res.Kind := EK_Scalar; Res.Ada_Type := Res_Type; Res.Pir_Type := TI.Pir_Type; Res.Align := TI.Align;
             Res.Reg  := Out_R;
             return Res;

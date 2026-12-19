@@ -388,22 +388,32 @@ static bool check_callee_inline_limits(const PirFunction *callee,
                               callee->linkage == PIR_LINK_INTERNAL &&
                               !is_addr_taken &&
                               target && target->caps.alloc_gpr >= 10u);
+    /* At -O3, allow single intra-module call sites of non-weak exported helpers
+     * (e.g. Fortran subroutines/functions) a moderate budget while keeping the export. */
+    bool allow_o3_single_export = (o3_internal_boost &&
+                                   callee->linkage == PIR_LINK_EXPORT &&
+                                   !callee->is_weak_extern &&
+                                   total_calls_to_callee == 1u &&
+                                   !is_addr_taken &&
+                                   target && target->caps.alloc_gpr >= 10u);
     uint32_t max_blocks = allow_single_o3_inline   ? INLINE_MAX_BLOCKS_SINGLE_O3_INL
                         : allow_multi_const_spec   ? INLINE_MAX_BLOCKS_CONST_SPEC
                         : allow_large_single_const ? INLINE_MAX_BLOCKS_SINGLE_CONST
                         : prefer_inline            ? INLINE_MAX_BLOCKS_SINGLE_CALL
                         : allow_o3_internal        ? INLINE_MAX_BLOCKS_O3_INTERNAL
+                        : allow_o3_single_export   ? 24u
                                                    : INLINE_MAX_BLOCKS_GENERAL;
     uint32_t max_insts  = allow_single_o3_inline   ? INLINE_MAX_INSTS_SINGLE_O3_INL
                         : allow_multi_const_spec   ? INLINE_MAX_INSTS_CONST_SPEC
                         : allow_large_single_const ? INLINE_MAX_INSTS_SINGLE_CONST
                         : prefer_inline            ? INLINE_MAX_INSTS_SINGLE_CALL
                         : allow_o3_internal        ? INLINE_MAX_INSTS_O3_INTERNAL
+                        : allow_o3_single_export   ? 140u
                                                    : INLINE_MAX_INSTS_GENERAL;
     if (info->rpo_len > max_blocks || info->inst_cost > max_insts) return false;
     /* Bound non-leaf multi-call callees to control register pressure across calls, while
      * allowing explicit `inline` helpers and multi-const-arg specializations room to fold. */
-    if (!single_internal && info->has_call && !allow_multi_const_spec) {
+    if (!single_internal && !allow_o3_single_export && info->has_call && !allow_multi_const_spec) {
         uint32_t max_nonleaf = has_inline_attr ? (o3_internal_boost ? 160u : 96u)
                                                : (has_const_arg ? 64u : 32u);
         if (info->inst_cost > max_nonleaf) return false;

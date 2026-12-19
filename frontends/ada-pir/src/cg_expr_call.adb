@@ -142,6 +142,7 @@ package body Cg_Expr_Call is
       Is_Func     : Boolean;
       Param_L     : SEQ_TYPE;
       Res_Type    : TREE;
+      Target_Type : TREE;
       Def         : out TREE;
       Invert_Bool : out Boolean;
       Handled     : out Boolean;
@@ -151,6 +152,26 @@ package body Cg_Expr_Call is
       L_Invert : Boolean := False;
       L_Res    : Expr_Val;
       Des_Node : TREE := D (AS_NAME, Call_Node);
+
+      function Pos_Result_Type (AName : String) return TREE is
+         Eff_R : TREE;
+      begin
+         if AName = "POS" and then not Is_Void_Tree (Target_Type) then
+            Eff_R := Subst_Resolve_Type (Ctx, Res_Type);
+            if Is_Void_Tree (Eff_R) or else KIND (Eff_R) = DN_UNIVERSAL_INTEGER
+              or else KIND (Eff_R) = DN_ANY_INTEGER
+            then
+               declare
+                  Tgt_R : constant TREE := Subst_Resolve_Type (Ctx, Target_Type);
+               begin
+                  if not Is_Void_Tree (Tgt_R) and then KIND (Tgt_R) = DN_INTEGER then
+                     return Subst_Base_Type (Ctx, Target_Type);
+                  end if;
+               end;
+            end if;
+         end if;
+         return Res_Type;
+      end Pos_Result_Type;
    begin
       Def         := CONST_VOID;
       Invert_Bool := False;
@@ -163,11 +184,16 @@ package body Cg_Expr_Call is
 
       -- Attribute function call: POS, VAL, SUCC, PRED, IMAGE, VALUE
       if not Is_Void_Tree (Des_Node) and then KIND (Des_Node) = DN_ATTRIBUTE then
-         Res := Cg_Expr_Attr.Emit_Discrete_Attr_Op
-           (Ctx, Sym_Name (D (AS_USED_NAME_ID, Des_Node)),
-            Cg_Expr_Attr.Resolve_Attr_Prefix_Type (Ctx, D (AS_NAME, Des_Node)), Res_Type, First_Param (Param_L));
-         Handled := True;
-         return;
+         declare
+            AName : constant String := Sym_Name (D (AS_USED_NAME_ID, Des_Node));
+         begin
+            Res := Cg_Expr_Attr.Emit_Discrete_Attr_Op
+              (Ctx, AName,
+               Cg_Expr_Attr.Resolve_Attr_Prefix_Type (Ctx, D (AS_NAME, Des_Node)),
+               Pos_Result_Type (AName), First_Param (Param_L));
+            Handled := True;
+            return;
+         end;
       end if;
 
       L_Def := Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (Des_Node)));
@@ -187,7 +213,8 @@ package body Cg_Expr_Call is
                then
                   Def := L_Def;
                   Res := Cg_Expr_Attr.Emit_Discrete_Attr_Op
-                    (Ctx, AName, Cg_Expr_Attr.Resolve_Attr_Prefix_Type (Ctx, D (AS_NAME, Attr_RN)), Res_Type, First_Param (Param_L));
+                    (Ctx, AName, Cg_Expr_Attr.Resolve_Attr_Prefix_Type (Ctx, D (AS_NAME, Attr_RN)),
+                     Pos_Result_Type (AName), First_Param (Param_L));
                   Handled := True;
                   return;
                end if;
@@ -225,10 +252,40 @@ package body Cg_Expr_Call is
                return;
             end if;
          end;
-         Def     := L_Def;
-         Res     := Emit_Builtin_Op (Ctx, L_Def, Param_L, Res_Type);
-         Handled := True;
-         return;
+         declare
+            Eff_Op_T : TREE := Res_Type;
+            Res_R    : constant TREE := Subst_Resolve_Type (Ctx, Res_Type);
+         begin
+            if not Is_Void_Tree (Target_Type)
+              and then (Is_Void_Tree (Res_R) or else KIND (Res_R) = DN_UNIVERSAL_INTEGER
+                        or else KIND (Res_R) = DN_ANY_INTEGER)
+            then
+               declare
+                  Tgt_R : constant TREE := Subst_Resolve_Type (Ctx, Target_Type);
+               begin
+                  if not Is_Void_Tree (Tgt_R) and then KIND (Tgt_R) = DN_INTEGER then
+                     declare
+                        BT         : constant TREE := Subst_Base_Type (Ctx, Target_Type);
+                        R_Ok, B_St : Boolean := False;
+                        R_Lo, R_Hi : Integer_64 := 0;
+                        B_Lo, B_Hi : Integer_64 := 0;
+                     begin
+                        Infer_Static_Int_Range (Ctx, Call_Node, R_Ok, R_Lo, R_Hi);
+                        if R_Ok then
+                           Get_Discrete_Bounds_Ctx (Ctx, BT, B_St, B_Lo, B_Hi);
+                           if B_St and then R_Lo >= B_Lo and then R_Hi <= B_Hi then
+                              Eff_Op_T := BT;
+                           end if;
+                        end if;
+                     end;
+                  end if;
+               end;
+            end if;
+            Def     := L_Def;
+            Res     := Emit_Builtin_Op (Ctx, L_Def, Param_L, Eff_Op_T);
+            Handled := True;
+            return;
+         end;
       end if;
 
       -- Guard non-subprogram targets (e.g. task entries, unhandled renames)
@@ -662,7 +719,17 @@ package body Cg_Expr_Call is
                                  Cg_Expr_Scalar.Emit_Store_Scalar_Encoded (Ctx, In_V, To_String (FTI.Pir_Type), FT, To_String (Tmp_Slot), Al_F);
                               end;
                            elsif not Is_Entry then
-                              Emit_Inst (Ctx.E, "memset " & To_String (Tmp_Slot) & ", 0, " & Img (Max_Nat (1, FTI.Byte_Size)) & ", align 1");
+                              declare
+                                 PT : constant String := To_String (FTI.Pir_Type);
+                              begin
+                                 if PT = "i8" or else PT = "i16" or else PT = "i32" or else PT = "i64" or else PT = "ptr" then
+                                    Emit_Inst (Ctx.E, "store." & PT & " 0, " & To_String (Tmp_Slot) & ", align " & Img (Al_F));
+                                 elsif PT = "f32" or else PT = "f64" then
+                                    Emit_Inst (Ctx.E, "store." & PT & " 0.0, " & To_String (Tmp_Slot) & ", align " & Img (Al_F));
+                                 else
+                                    Emit_Inst (Ctx.E, "memset " & To_String (Tmp_Slot) & ", 0, " & Img (Max_Nat (1, FTI.Byte_Size)) & ", align " & Img (Al_F));
+                                 end if;
+                              end;
                            end if;
                            CB.Kind      := CBK_Scalar_Out;
                            CB.Tgt       := Tgt;
@@ -1028,9 +1095,10 @@ package body Cg_Expr_Call is
    end Emit_Call_And_Unpack_Result;
 
    function Emit_Subp_Call
-     (Ctx       : Context;
-      Call_Node : TREE;
-      Is_Func   : Boolean) return Expr_Val
+     (Ctx         : Context;
+      Call_Node   : TREE;
+      Is_Func     : Boolean;
+      Target_Type : TREE := (0, 0, 0)) return Expr_Val
    is
       Param_L     : SEQ_TYPE := MAKE;
       Res_Type    : TREE := CONST_VOID;
@@ -1060,7 +1128,7 @@ package body Cg_Expr_Call is
          end;
       end if;
 
-      Try_Emit_Special_Call (Ctx, Call_Node, Is_Func, Param_L, Res_Type, Def, Invert_Bool, Handled, Res);
+      Try_Emit_Special_Call (Ctx, Call_Node, Is_Func, Param_L, Res_Type, Target_Type, Def, Invert_Bool, Handled, Res);
       if Handled then
          return Res;
       end if;

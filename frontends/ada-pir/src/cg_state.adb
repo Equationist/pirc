@@ -783,7 +783,83 @@ package body Cg_State is
             end if;
          end;
          return;
-      elsif Ctx.Enable_Checks and then K = DN_FUNCTION_CALL then
+      elsif K = DN_FUNCTION_CALL then
+         declare
+            Des_N : TREE := D (AS_NAME, E);
+         begin
+            while not Is_Void_Tree (Des_N) and then KIND (Des_N) = DN_SELECTED loop
+               Des_N := D (AS_DESIGNATOR, Des_N);
+            end loop;
+            if not Is_Void_Tree (Des_N) and then KIND (Des_N) = DN_ATTRIBUTE
+              and then Sym_Name (D (AS_USED_NAME_ID, Des_N)) = "POS"
+            then
+               declare
+                  NP     : constant TREE := D (SM_NORMALIZED_PARAM_S, E);
+                  PL     : SEQ_TYPE := MAKE;
+                  A1     : TREE := CONST_VOID;
+                  Ok1    : Boolean := False;
+                  L1, H1 : Integer_64 := 0;
+               begin
+                  if not Is_Void_Tree (NP) and then not IS_EMPTY (LIST (NP)) then
+                     PL := LIST (NP);
+                  elsif not Is_Void_Tree (D (AS_GENERAL_ASSOC_S, E)) then
+                     PL := LIST (D (AS_GENERAL_ASSOC_S, E));
+                  end if;
+                  if not IS_EMPTY (PL) then
+                     POP (PL, A1);
+                     if not Is_Void_Tree (A1) and then (KIND (A1) = DN_ASSOC or else KIND (A1) = DN_NAMED) then
+                        A1 := D (AS_EXP, A1);
+                     end if;
+                     Infer_Static_Int_Range (Ctx, A1, Ok1, L1, H1, Depth + 1);
+                     if Ok1 then
+                        Has_Rng := True;
+                        Lo      := L1;
+                        Hi      := H1;
+                        return;
+                     end if;
+                  end if;
+                  -- Fall back to base discrete bounds of T in T'Pos(X)
+                  declare
+                     Pfx      : TREE := D (AS_NAME, Des_N);
+                     Pfx_T    : TREE := CONST_VOID;
+                     BT       : TREE;
+                     St       : Boolean;
+                     SLo, SHi : Integer_64;
+                  begin
+                     if not Is_Void_Tree (Pfx) and then KIND (Pfx) = DN_ATTRIBUTE
+                       and then Sym_Name (D (AS_USED_NAME_ID, Pfx)) = "BASE"
+                     then
+                        Pfx := D (AS_NAME, Pfx);
+                     end if;
+                     if not Is_Void_Tree (Pfx) then
+                        declare
+                           Df : constant TREE := Get_Name_Defn (Pfx);
+                        begin
+                           if not Is_Void_Tree (Df) and then KIND (Df) in CLASS_TYPE_NAME then
+                              Pfx_T := Subst_Tree (Ctx, D (SM_TYPE_SPEC, Df));
+                           end if;
+                        end;
+                     end if;
+                     BT := Subst_Base_Type (Ctx, Pfx_T);
+                     if not Is_Void_Tree (BT)
+                       and then (KIND (BT) = DN_ENUMERATION or else KIND (BT) = DN_INTEGER)
+                       and then not Has_Saved_Type_Range (Ctx, BT)
+                     then
+                        Get_Discrete_Bounds_Ctx (Ctx, BT, St, SLo, SHi);
+                        if St and then SLo <= SHi then
+                           Has_Rng := True;
+                           Lo      := SLo;
+                           Hi      := SHi;
+                        end if;
+                     end if;
+                  end;
+                  return;
+               end;
+            end if;
+         end;
+         if not Ctx.Enable_Checks then
+            return;
+         end if;
          declare
             FN_Def : constant TREE :=
               Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (D (AS_NAME, E))));
@@ -1255,11 +1331,27 @@ package body Cg_State is
       return R;
    end Emit_Display_Alloc_Push;
 
+   function Is_Static_Nonneg_I32 (S : String) return Boolean is
+      V : Integer_64 := 0;
+   begin
+      if S'Length = 0 or else S'Length > 10 then
+         return False;
+      end if;
+      for I in S'Range loop
+         if S (I) < '0' or else S (I) > '9' then
+            return False;
+         end if;
+         V := V * 10 + Integer_64 (Character'Pos (S (I)) - Character'Pos ('0'));
+      end loop;
+      return V <= 2_147_483_647;
+   end Is_Static_Nonneg_I32;
+
    function Emit_Elem_Ptr
      (Ctx      : Context;
       ETI      : Type_Info;
       Base_Ptr : String;
-      Idx_64   : String) return String
+      Idx_64   : String;
+      Idx_Ty   : String := "i64") return String
    is
       EP : constant String := Next_Reg (Ctx.E, "ep");
    begin
@@ -1268,8 +1360,8 @@ package body Cg_State is
             Stride : constant Natural := Elem_Storage_Size (Ctx, ETI);
             BOff   : constant String := Next_Reg (Ctx.E, "ebo");
          begin
-            Emit_Inst (Ctx.E, BOff & " = mul.i64 " & Idx_64 & ", " & Img (Stride));
-            Emit_Inst (Ctx.E, EP & " = ptr_add.i64 " & Base_Ptr & ", " & BOff);
+            Emit_Inst (Ctx.E, BOff & " = mul." & Idx_Ty & " " & Idx_64 & ", " & Img (Stride));
+            Emit_Inst (Ctx.E, EP & " = ptr_add." & Idx_Ty & " " & Base_Ptr & ", " & BOff);
          end;
       else
          Emit_Inst (Ctx.E, EP & " = elem_ptr " & Elem_Storage_Pir_Type (Ctx, ETI) & ", " & Base_Ptr & ", " & Idx_64);

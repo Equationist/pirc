@@ -670,37 +670,90 @@ exdo(int range, Namep loopname, chainp spec)
 		}
 	}
 
-/* Fast vectorizable path for canonical unit-stride i32 DO loops (e.g. DO I = 1, N):
+/* Fast vectorizable path for overflow-free constant-step i32 DO loops
+   (e.g. DO I = 1, N; DO K = 12, 2, -1; DO I = N, 1, -1; DO I = 1, N, 2):
    uses a single upward i32 trip counter k = 0 .. trip-1 so pirc auto-vectorizes
-   while avoiding INT32_MAX wraparound. */
+   and avoids 64-bit arithmetic on 32-bit targets while avoiding INT32_MAX wraparound. */
 
-	if (dotype == TYLONG && !onetripflag && ctlstack->dostepsign == POSSTEP
-	 && ISICON(ctlstack->dostep) && ctlstack->dostep->constblock.Const.ci == 1
-	 && ISICON(doinit) && doinit->constblock.Const.ci >= 1) {
-		ftnint m1 = doinit->constblock.Const.ci;
-		if (ISICON(ctlstack->domax)) {
-			ftnint m2 = ctlstack->domax->constblock.Const.ci;
-			ftnint tc = (m2 >= m1) ? (m2 - (m1 - 1)) : 0;
-			ctlstack->dotrip = ICON(tc);
-		} else {
-			expptr diff = (m1 == 1)
-				? cpexpr(ctlstack->domax)
-				: mkexpr(OPMINUS, cpexpr(ctlstack->domax), ICON(m1 - 1));
-			expptr tc_expr = mkexpr(OPQUEST,
-				mkexpr(OPGE, cpexpr(ctlstack->domax), ICON(m1)),
-				mkexpr(OPCOLON, diff, ICON(0)));
-			ctlstack->dotrip = (expptr)mktmp0(TYLONG, ENULL);
-			puteq(cpexpr(ctlstack->dotrip), tc_expr);
+	if (dotype == TYLONG && !onetripflag && ISICON(ctlstack->dostep)) {
+		ftnint m3 = ctlstack->dostep->constblock.Const.ci;
+		expptr tc_fast = ENULL;
+		if (m3 != (-2147483647 - 1)) {
+			if (ISICON(doinit) && ISICON(ctlstack->domax)) {
+				Llong m1 = (Llong)doinit->constblock.Const.ci;
+				Llong m2 = (Llong)ctlstack->domax->constblock.Const.ci;
+				Llong s  = (Llong)m3;
+				ULlong tc64 = 0;
+				if (s > 0 && m2 >= m1)
+					tc64 = ((ULlong)(m2 - m1) / (ULlong)s) + 1ULL;
+				else if (s < 0 && m1 >= m2)
+					tc64 = ((ULlong)(m1 - m2) / (ULlong)(-s)) + 1ULL;
+				if (tc64 <= 0x7fffffffULL
+				 && (tc64 == 0 || (tc64 - 1ULL) * (ULlong)(s > 0 ? s : -s) <= 0x7fffffffULL))
+					tc_fast = ICON((ftnint)tc64);
+			} else if (m3 > 0 && ISICON(doinit)
+			 && doinit->constblock.Const.ci >= (m3 == 1 ? 1 : 0)) {
+				ftnint m1 = doinit->constblock.Const.ci;
+				expptr diff;
+				if (m3 == 1)
+					diff = (m1 == 1)
+						? cpexpr(ctlstack->domax)
+						: mkexpr(OPMINUS, cpexpr(ctlstack->domax), ICON(m1 - 1));
+				else {
+					expptr span = (m1 == 0)
+						? cpexpr(ctlstack->domax)
+						: mkexpr(OPMINUS, cpexpr(ctlstack->domax), ICON(m1));
+					diff = mkexpr(OPPLUS, mkexpr(OPSLASH, span, ICON(m3)), ICON(1));
+				}
+				expptr tc_expr = mkexpr(OPQUEST,
+					mkexpr(OPGE, cpexpr(ctlstack->domax), ICON(m1)),
+					mkexpr(OPCOLON, diff, ICON(0)));
+				tc_fast = (expptr)mktmp0(TYLONG, ENULL);
+				puteq(cpexpr(tc_fast), tc_expr);
+			} else if (m3 < 0 && ISICON(ctlstack->domax)
+			 && ctlstack->domax->constblock.Const.ci >= (m3 == -1 ? 1 : 0)) {
+				ftnint m2 = ctlstack->domax->constblock.Const.ci;
+				expptr diff;
+				if (m3 == -1)
+					diff = (m2 == 1)
+						? cpexpr(doinit)
+						: mkexpr(OPMINUS, cpexpr(doinit), ICON(m2 - 1));
+				else {
+					expptr span = (m2 == 0)
+						? cpexpr(doinit)
+						: mkexpr(OPMINUS, cpexpr(doinit), ICON(m2));
+					diff = mkexpr(OPPLUS, mkexpr(OPSLASH, span, ICON(-m3)), ICON(1));
+				}
+				expptr tc_expr = mkexpr(OPQUEST,
+					mkexpr(OPGE, cpexpr(doinit), ICON(m2)),
+					mkexpr(OPCOLON, diff, ICON(0)));
+				tc_fast = (expptr)mktmp0(TYLONG, ENULL);
+				puteq(cpexpr(tc_fast), tc_expr);
+			}
 		}
-		puteq(cpexpr((expptr)dovarp), ICON(m1));
-		ctlstack->dok = (expptr)mktmp0(TYLONG, ENULL);
-		init = mkexpr(OPASSIGN, cpexpr(ctlstack->dok), ICON(0));
-		test = mkexpr(OPLT, cpexpr(ctlstack->dok), cpexpr(ctlstack->dotrip));
-		inc  = mkexpr(OPPLUSEQ, cpexpr(ctlstack->dok), ICON(1));
-		ctlstack->dotrip_fast = 1;
-		p1_for(init, test, inc);
-		puteq((expptr)dovarp, mkexpr(OPPLUS, cpexpr(ctlstack->dok), ICON(m1)));
-		return;
+		if (tc_fast != ENULL) {
+			expptr step_k;
+			ctlstack->dotrip = tc_fast;
+			puteq(cpexpr((expptr)dovarp), cpexpr(doinit));
+			ctlstack->dok = (expptr)mktmp0(TYLONG, ENULL);
+			init = mkexpr(OPASSIGN, cpexpr(ctlstack->dok), ICON(0));
+			test = mkexpr(OPLT, cpexpr(ctlstack->dok), cpexpr(ctlstack->dotrip));
+			inc  = mkexpr(OPPLUSEQ, cpexpr(ctlstack->dok), ICON(1));
+			ctlstack->dotrip_fast = 1;
+			p1_for(init, test, inc);
+			if (m3 == 1)
+				step_k = mkexpr(OPPLUS, cpexpr(ctlstack->dok), cpexpr(doinit));
+			else if (m3 == -1)
+				step_k = mkexpr(OPMINUS, cpexpr(doinit), cpexpr(ctlstack->dok));
+			else if (m3 > 0)
+				step_k = mkexpr(OPPLUS, cpexpr(doinit),
+					mkexpr(OPSTAR, cpexpr(ctlstack->dok), ICON(m3)));
+			else
+				step_k = mkexpr(OPMINUS, cpexpr(doinit),
+					mkexpr(OPSTAR, cpexpr(ctlstack->dok), ICON(-m3)));
+			puteq((expptr)dovarp, step_k);
+			return;
+		}
 	}
 
 /* General trip-count path (64-bit upward trip counter): overflow-free across
@@ -888,13 +941,22 @@ enddo(int here)
 			p1for_end ();
 
 			if (ctlstack->dotrip_fast) {
-				ftnint m1 = ctlstack->doinit->constblock.Const.ci;
+				ftnint m3 = ctlstack->dostep->constblock.Const.ci;
 				expptr final_val;
-				if (ISICON(ctlstack->dotrip)) {
-					uint32_t fv = (uint32_t)m1 + (uint32_t)ctlstack->dotrip->constblock.Const.ci;
+				if (ISICON(ctlstack->doinit) && ISICON(ctlstack->dotrip)) {
+					uint32_t fv = (uint32_t)ctlstack->doinit->constblock.Const.ci
+						+ (uint32_t)ctlstack->dotrip->constblock.Const.ci * (uint32_t)m3;
 					final_val = ICON((ftnint)(int32_t)fv);
+				} else if (m3 == 1) {
+					final_val = mkexpr(OPPLUS, cpexpr(ctlstack->doinit), cpexpr(ctlstack->dotrip));
+				} else if (m3 == -1) {
+					final_val = mkexpr(OPMINUS, cpexpr(ctlstack->doinit), cpexpr(ctlstack->dotrip));
+				} else if (m3 > 0) {
+					final_val = mkexpr(OPPLUS, cpexpr(ctlstack->doinit),
+						mkexpr(OPSTAR, cpexpr(ctlstack->dotrip), ICON(m3)));
 				} else {
-					final_val = mkexpr(OPPLUS, ICON(m1), cpexpr(ctlstack->dotrip));
+					final_val = mkexpr(OPMINUS, cpexpr(ctlstack->doinit),
+						mkexpr(OPSTAR, cpexpr(ctlstack->dotrip), ICON(-m3)));
 				}
 				puteq((expptr)mkplace(np), final_val);
 			}

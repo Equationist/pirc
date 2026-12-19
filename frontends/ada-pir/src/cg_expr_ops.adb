@@ -1705,6 +1705,13 @@ package body Cg_Expr_Ops is
    is
       E1_T : constant TREE := Safe_Exp_Type (Ctx, A1_N, Exclude_Name_Op => True);
       E2_T : constant TREE := Safe_Exp_Type (Ctx, A2_N, Exclude_Name_Op => True);
+
+      function Is_Univ_Int (T : TREE) return Boolean is
+         R : constant TREE := Resolve_Type_Spec (T);
+      begin
+         return not Is_Void_Tree (R)
+           and then (KIND (R) = DN_UNIVERSAL_INTEGER or else KIND (R) = DN_ANY_INTEGER);
+      end Is_Univ_Int;
    begin
       T_A1 := CONST_VOID;
       T_A2 := CONST_VOID;
@@ -1714,10 +1721,10 @@ package body Cg_Expr_Ops is
       elsif Op_Pos in 7 .. 12 then
          if Is_Fixed_Type (E2_T) and then not Is_Fixed_Type (E1_T) then T_A1 := E2_T; end if;
          if Is_Fixed_Type (E1_T) and then not Is_Fixed_Type (E2_T) then T_A2 := E1_T; end if;
-         if Is_Discrete_Type (E2_T) and then not Is_Void_Tree (E1_T) and then KIND (Resolve_Type_Spec (E1_T)) = DN_UNIVERSAL_INTEGER then
+         if Is_Discrete_Type (E2_T) and then Is_Univ_Int (E1_T) then
             T_A1 := Subst_Base_Type (Ctx, E2_T);
          end if;
-         if Is_Discrete_Type (E1_T) and then not Is_Void_Tree (E2_T) and then KIND (Resolve_Type_Spec (E2_T)) = DN_UNIVERSAL_INTEGER then
+         if Is_Discrete_Type (E1_T) and then Is_Univ_Int (E2_T) then
             T_A2 := Subst_Base_Type (Ctx, E1_T);
          end if;
          if Is_Float_Type (E2_T) and then not Is_Void_Tree (E1_T) and then KIND (Resolve_Type_Spec (E1_T)) = DN_UNIVERSAL_REAL then
@@ -1727,10 +1734,10 @@ package body Cg_Expr_Ops is
             T_A2 := Subst_Base_Type (Ctx, E1_T);
          end if;
       elsif Op_Pos in 13 .. 18 and then Is_Integer_Type (Res_Type) then
-         if not Is_Void_Tree (E1_T) and then KIND (Resolve_Type_Spec (E1_T)) = DN_UNIVERSAL_INTEGER then
+         if Is_Univ_Int (E1_T) then
             T_A1 := Subst_Base_Type (Ctx, Res_Type);
          end if;
-         if not Is_Void_Tree (E2_T) and then KIND (Resolve_Type_Spec (E2_T)) = DN_UNIVERSAL_INTEGER then
+         if Is_Univ_Int (E2_T) then
             T_A2 := Subst_Base_Type (Ctx, Res_Type);
          end if;
       elsif Op_Pos in 13 .. 16 and then Is_Float_Type (Res_Type) then
@@ -1741,9 +1748,7 @@ package body Cg_Expr_Ops is
             T_A2 := Subst_Base_Type (Ctx, Res_Type);
          end if;
       elsif Op_Pos = 20 then
-         if Is_Integer_Type (Res_Type) and then not Is_Void_Tree (E1_T)
-           and then KIND (Resolve_Type_Spec (E1_T)) = DN_UNIVERSAL_INTEGER
-         then
+         if Is_Integer_Type (Res_Type) and then Is_Univ_Int (E1_T) then
             T_A1 := Subst_Base_Type (Ctx, Res_Type);
          elsif Is_Float_Type (Res_Type) and then not Is_Void_Tree (E1_T)
            and then KIND (Resolve_Type_Spec (E1_T)) = DN_UNIVERSAL_REAL

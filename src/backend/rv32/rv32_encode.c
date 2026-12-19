@@ -40,6 +40,7 @@ typedef struct {
     uint32_t             cur_fn_idx;
     const uint32_t      *blk_redir;
     const uint64_t      *blk_est_word;
+    const uint64_t      *blk_term_word;
     uint32_t             nblocks;
     uint32_t             cur_blk;
     bool                 need_branch_relax;
@@ -157,9 +158,12 @@ static uint64_t est_blk_dist(const Rv32EncCtx *ctx, uint32_t tgt_blk) {
     if (!ctx->blk_est_word || ctx->cur_blk >= ctx->nblocks || tgt_blk >= ctx->nblocks) {
         return UINT64_MAX;
     }
-    return (tgt_blk > ctx->cur_blk)
-        ? (ctx->blk_est_word[tgt_blk] - ctx->blk_est_word[ctx->cur_blk])
-        : (ctx->blk_est_word[ctx->cur_blk + 1u] - ctx->blk_est_word[tgt_blk]);
+    if (tgt_blk > ctx->cur_blk) {
+        uint64_t from = ctx->blk_term_word ? ctx->blk_term_word[ctx->cur_blk]
+                                           : ctx->blk_est_word[ctx->cur_blk];
+        return (ctx->blk_est_word[tgt_blk] > from) ? (ctx->blk_est_word[tgt_blk] - from) : 0u;
+    }
+    return ctx->blk_est_word[ctx->cur_blk + 1u] - ctx->blk_est_word[tgt_blk];
 }
 
 static void enc_li32(Rv32EncCtx *ctx, uint32_t rd, int64_t val) {
@@ -219,7 +223,7 @@ static void enc_bcc_block(Rv32EncCtx *ctx, uint32_t rs1, uint32_t rs2, MCond cc,
             return;
         }
     }
-    if (!rv32_branch_needs_relax(ctx->need_branch_relax, ctx->blk_est_word,
+    if (!rv32_branch_needs_relax(ctx->need_branch_relax, ctx->blk_est_word, ctx->blk_term_word,
                                  ctx->cur_blk, tgt_blk, ctx->nblocks)) {
         rv_bcc_info(cc, &f3, &swap);
         uint32_t a = swap ? rs2 : rs1;
@@ -252,7 +256,49 @@ static bool encode_inst(Rv32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
 
         case MI_RV32_MV: {
-            uint32_t d = rnum(ins->ops[0].u.preg), s = rnum(ins->ops[1].u.preg);
+            uint32_t d = rnum(ins->ops[0].u.preg);
+            if (ins->op_count == 5u) {
+                if (ins->ops[1].kind == MOP_PREG && d == rnum(ins->ops[1].u.preg)) {
+                    return true;
+                }
+                MCond inv_cc = pir_asm_invert_cond(ins->ops[4].u.cond);
+                uint32_t rs1 = rnum(ins->ops[2].u.preg);
+                uint32_t rs2 = rnum(ins->ops[3].u.preg);
+                uint32_t cr = 0u;
+                if (is_rvc && (inv_cc == MCOND_EQ || inv_cc == MCOND_NE)) {
+                    if (rs2 == 0u && rvc_is_reg(rs1))      cr = rs1;
+                    else if (rs1 == 0u && rvc_is_reg(rs2)) cr = rs2;
+                }
+                uint64_t b_pos = cur_pos(ctx);
+                uint32_t f3 = 0u;
+                bool swap = false;
+                uint32_t ba = 0u, bb = 0u;
+                if (cr != 0u) {
+                    emit16(ctx, rvc_bz(inv_cc == MCOND_NE, cr, 0));
+                } else {
+                    rv_bcc_info(inv_cc, &f3, &swap);
+                    ba = swap ? rs2 : rs1;
+                    bb = swap ? rs1 : rs2;
+                    emit32(ctx, rv_b(0, bb, ba, f3));
+                }
+                if (ins->ops[1].kind == MOP_IMM) {
+                    enc_li32(ctx, d, ins->ops[1].u.imm);
+                } else {
+                    uint32_t s = rnum(ins->ops[1].u.preg);
+                    if (is_rvc && d != 0u && s != 0u) emit16(ctx, rvc_mv(d, s));
+                    else                              emit32(ctx, rv_i(0, s, 0u, d, 0x13u));
+                }
+                int32_t delta = (int32_t)((int64_t)cur_pos(ctx) - (int64_t)b_pos);
+                if (cr != 0u) {
+                    pir_obj_patch_u16_le(ctx->obj, ctx->cur_sec, b_pos,
+                                         rvc_bz(inv_cc == MCOND_NE, cr, delta));
+                } else {
+                    pir_obj_patch_u32_le(ctx->obj, ctx->cur_sec, b_pos,
+                                         rv_b(delta, bb, ba, f3));
+                }
+                return true;
+            }
+            uint32_t s = rnum(ins->ops[1].u.preg);
             if (d != s) {
                 if (is_rvc && d != 0u && s != 0u) emit16(ctx, rvc_mv(d, s));
                 else                              emit32(ctx, rv_i(0, s, 0u, d, 0x13u));
@@ -821,18 +867,17 @@ static bool rv32_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, con
     ctx->cur_fn_idx = mf->fn_index;
     ctx->fix_len    = 0u;
 
-    uint64_t *blk_est_word = (uint64_t *)calloc((size_t)mf->blocks.len + 1u, sizeof(uint64_t));
-    if (!blk_est_word) abort();
-    uint64_t total_words = 0u;
-    for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
-        blk_est_word[b] = total_words;
-        const MBlock *blk = &mf->blocks.data[b];
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            total_words += rv32_max_inst_words(&blk->insts.data[j]);
-        }
-    }
-    blk_est_word[mf->blocks.len] = total_words;
+    uint32_t *blk_redir = NULL;
+    bool     *blk_skip  = NULL;
+    pir_asm_build_blk_redir(mf, MI_RV32_J, &blk_redir, &blk_skip);
+    ctx->blk_redir = blk_redir;
+
+    uint64_t *blk_est_word  = (uint64_t *)calloc((size_t)mf->blocks.len + 1u, sizeof(uint64_t));
+    uint64_t *blk_term_word = (uint64_t *)calloc((size_t)mf->blocks.len + 1u, sizeof(uint64_t));
+    if (!blk_est_word || !blk_term_word) abort();
+    rv32_build_blk_est_words(mf, blk_redir, blk_skip, blk_est_word, blk_term_word);
     ctx->blk_est_word       = blk_est_word;
+    ctx->blk_term_word      = blk_term_word;
     ctx->nblocks            = mf->blocks.len;
     ctx->cur_blk            = 0u;
     ctx->need_branch_relax  = false;
@@ -845,11 +890,6 @@ static bool rv32_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, con
         snprintf(jn, sizeof(jn), ".LJT_%u_%u", mf->fn_index, j);
         ctx->jt_syms[j] = pir_obj_find_or_add_sym(ctx->obj, jn, true);
     }
-
-    uint32_t *blk_redir = NULL;
-    bool     *blk_skip  = NULL;
-    pir_asm_build_blk_redir(mf, MI_RV32_J, &blk_redir, &blk_skip);
-    ctx->blk_redir = blk_redir;
 
     pir_obj_sec_align(ctx->obj, ctx->cur_sec, ctx_has_rvc(ctx) ? 2u : 4u);
     uint64_t fn_start = cur_pos(ctx);
@@ -1034,9 +1074,11 @@ static bool rv32_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, con
     free(ctx->jt_syms);
     ctx->jt_syms   = NULL;
     ctx->jt_count  = 0u;
-    ctx->blk_redir    = NULL;
-    ctx->blk_est_word = NULL;
+    ctx->blk_redir     = NULL;
+    ctx->blk_est_word  = NULL;
+    ctx->blk_term_word = NULL;
     free(blk_est_word);
+    free(blk_term_word);
     free(blk_redir);
     free(blk_skip);
     return ok;
