@@ -183,9 +183,11 @@ static PirVecType vec_type_for_scalar_lane(PirScalarType sc, uint32_t vf) {
 static bool match_iv_plus_const(const PirFunction *fn, PirBlockId body_bid,
                                 PirValueId iv, bool is_signed, PirOperand idx_op,
                                 int64_t *out_delta, bool *out_narrow_shift,
+                                bool *out_zext_signed,
                                 PirInstId *out_ext, PirInstId *out_adj) {
     *out_delta        = 0;
     *out_narrow_shift = false;
+    if (out_zext_signed) *out_zext_signed = false;
     *out_ext          = PIR_INVALID_ID;
     *out_adj          = PIR_INVALID_ID;
     if (idx_op.kind != PIR_OPER_VAL) return false;
@@ -194,13 +196,18 @@ static bool match_iv_plus_const(const PirFunction *fn, PirBlockId body_bid,
 
     PirOpcode expect_ext = is_signed ? PIR_OP_SEXT : PIR_OP_ZEXT;
     bool saw_ext = false;
-    /* Unwrap optional sext/zext of i32 IV (or i32 IV + const) to i64; signedness must match loop IV! */
+    /* Unwrap optional sext/zext of i32 IV (or i32 IV + const) to i64.
+     * For signed IVs, also accept zext (e.g. GVN-narrowed non-negative `iv - 1`)
+     * by recording `*out_zext_signed` so the vector preheader guards `iv + delta >= 0`. */
     if (cur < fn->values.len && fn->values.data[cur].def_inst != PIR_INVALID_ID &&
         fn->values.data[cur].def_block == body_bid) {
         PirInstId xid = fn->values.data[cur].def_inst;
         const PirInst *xins = &fn->insts.data[xid];
-        if (xins->op == expect_ext &&
+        if ((xins->op == expect_ext || (is_signed && xins->op == PIR_OP_ZEXT)) &&
             xins->operand_count == 1u && xins->operands[0].kind == PIR_OPER_VAL) {
+            if (is_signed && xins->op == PIR_OP_ZEXT && out_zext_signed) {
+                *out_zext_signed = true;
+            }
             *out_ext = xid;
             saw_ext  = true;
             cur = xins->operands[0].u.val;
@@ -240,8 +247,12 @@ static bool match_iv_plus_const(const PirFunction *fn, PirBlockId body_bid,
                     fn->values.data[var_op.u.val].def_block == body_bid) {
                     PirInstId xid = fn->values.data[var_op.u.val].def_inst;
                     const PirInst *xins = &fn->insts.data[xid];
-                    if (xins->op == expect_ext && xins->operand_count == 1u &&
+                    if ((xins->op == expect_ext || (is_signed && xins->op == PIR_OP_ZEXT)) &&
+                        xins->operand_count == 1u &&
                         xins->operands[0].kind == PIR_OPER_VAL && xins->operands[0].u.val == iv) {
+                        if (is_signed && xins->op == PIR_OP_ZEXT && out_zext_signed) {
+                            *out_zext_signed = true;
+                        }
                         *out_delta        = c;
                         *out_narrow_shift = false;
                         *out_ext          = xid;
@@ -260,7 +271,7 @@ static bool match_unit_stride_offset(const PirFunction *fn, const PirLoop *loop,
                                      PirValueId iv, bool is_signed, uint32_t elem_bytes,
                                      PirOperand off_op, PirOperand *out_row_off, bool *out_has_row,
                                      int64_t *out_delta, int64_t *out_narrow_delta,
-                                     bool *out_narrow_shift,
+                                     bool *out_narrow_shift, bool *out_zext_signed,
                                      PirInstId *out_inst1, PirInstId *out_inst2,
                                      PirInstId *out_inst3, PirInstId *out_inst4,
                                      PirInstId *out_inst5) {
@@ -269,6 +280,7 @@ static bool match_unit_stride_offset(const PirFunction *fn, const PirLoop *loop,
     *out_delta        = 0;
     *out_narrow_delta = 0;
     *out_narrow_shift = false;
+    if (out_zext_signed) *out_zext_signed = false;
     *out_inst1        = PIR_INVALID_ID;
     *out_inst2        = PIR_INVALID_ID;
     *out_inst3        = PIR_INVALID_ID;
@@ -346,7 +358,7 @@ static bool match_unit_stride_offset(const PirFunction *fn, const PirLoop *loop,
     }
 
     if (match_iv_plus_const(fn, body_bid, iv, is_signed, idx_op, out_delta, out_narrow_shift,
-                            out_inst2, out_inst3)) {
+                            out_zext_signed, out_inst2, out_inst3)) {
         *out_narrow_delta = *out_delta;
         int64_t comb = *out_delta + outer_byte_delta;
         if (comb < -1048576 || comb > 1048576) return false;
@@ -370,7 +382,8 @@ static bool match_unit_stride_offset(const PirFunction *fn, const PirLoop *loop,
                 PirOperand var_op = rins->operands[1u - side];
                 if (inv_op.kind == PIR_OPER_VAL && operand_outside_loop(fn, loop, inv_op) &&
                     match_iv_plus_const(fn, body_bid, iv, is_signed, var_op,
-                                        out_delta, out_narrow_shift, out_inst2, out_inst3)) {
+                                        out_delta, out_narrow_shift, out_zext_signed,
+                                        out_inst2, out_inst3)) {
                     *out_narrow_delta = *out_delta;
                     int64_t comb = *out_delta + outer_byte_delta;
                     if (comb < -1048576 || comb > 1048576) return false;
@@ -452,7 +465,7 @@ static bool match_unit_stride_ptr(const PirModule *mod, const PirFunction *fn, c
                                   PirValueId iv, bool is_signed, uint32_t elem_bytes, PirOperand ptr_op,
                                   PirOperand *out_base, PirOperand *out_row_off, bool *out_has_row,
                                   int64_t *out_delta, int64_t *out_narrow_delta,
-                                  bool *out_narrow_shift, PirInstId *out_pa,
+                                  bool *out_narrow_shift, bool *out_zext_signed, PirInstId *out_pa,
                                   PirInstId *out_pa2, PirInstId *out_off1, PirInstId *out_off2,
                                   PirInstId *out_off3, PirInstId *out_off4, PirInstId *out_off5) {
     *out_pa2 = PIR_INVALID_ID;
@@ -492,7 +505,7 @@ static bool match_unit_stride_ptr(const PirModule *mod, const PirFunction *fn, c
     }
     if (!match_unit_stride_offset(fn, loop, body_bid, iv, is_signed, elem_bytes, pa->operands[1],
                                   out_row_off, out_has_row, out_delta, out_narrow_delta,
-                                  out_narrow_shift,
+                                  out_narrow_shift, out_zext_signed,
                                   out_off1, out_off2, out_off3, out_off4, out_off5)) {
         return false;
     }
@@ -1032,6 +1045,8 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
     bool    has_narrow_delta = false;
     int64_t min_narrow_delta = 0;
     int64_t max_narrow_delta = 0;
+    bool    has_zext_signed  = false;
+    int64_t min_zext_delta   = INT64_MAX;
     typedef struct { PirOperand row_off; int64_t min_d; int64_t max_d; } NarrowRowGuard;
     NarrowRowGuard narrow_rows[24];
     uint32_t       narrow_row_cnt = 0u;
@@ -1074,7 +1089,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
             PirOperand base, row_off;
             bool has_row_off = false;
             int64_t delta = 0, narrow_delta = 0;
-            bool narrow_shift = false;
+            bool narrow_shift = false, zext_signed = false;
             PirInstId pa_id, pa2_id, off1, off2, off3, off4, off5;
             if (ins->op == PIR_OP_LOAD && operand_outside_loop(fn, loop, pop) &&
                 !pir_op_is_tls_sym(mod, &pop)) {
@@ -1093,9 +1108,18 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
             }
             if (!match_unit_stride_ptr(mod, fn, loop, body_bid, iv, is_signed, elem_bytes, pop,
                                        &base, &row_off, &has_row_off, &delta, &narrow_delta,
-                                       &narrow_shift,
+                                       &narrow_shift, &zext_signed,
                                        &pa_id, &pa2_id, &off1, &off2, &off3, &off4, &off5)) {
                 legal = false; break;
+            }
+            if (zext_signed) {
+                has_zext_signed = true;
+                int64_t zd = narrow_shift ? narrow_delta : 0;
+                if (zd < min_zext_delta) min_zext_delta = zd;
+                if (narrow_shift && narrow_delta > 0) {
+                    has_narrow_delta = true;
+                    if (narrow_delta > max_narrow_delta) max_narrow_delta = narrow_delta;
+                }
             }
             PirType rot = lv_op_type(fn, row_off);
             if (narrow_shift && has_row_off &&
@@ -1351,7 +1375,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
         bool elide_tail = (exact_mult && hbr_exit_argc == 0u &&
                            !lv_hdr_has_external_uses(fn, hdr_bid, body_bid, PIR_INVALID_ID));
         bool elide_guard = (elide_tail && may_pair_cnt == 0u && inv_may_cnt == 0u &&
-                            !has_narrow_delta && narrow_row_cnt == 0u);
+                            !has_narrow_delta && !has_zext_signed && narrow_row_cnt == 0u);
 
         PirBlockId guard_bid = pir_fn_new_block(mod, fn, "vguard", sline);
         PirBlockId vpre_bid  = pir_fn_new_block(mod, fn, "vpre",   sline);
@@ -1476,6 +1500,31 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
             c_ok = c_and;
         } else {
             c_ok = c_ok0;
+        }
+
+        /* Guard that signed i32 IV + delta >= 0 when matched via zext.i64. */
+        if (has_zext_signed && is_signed && iv_ty.u.scalar == PIR_SCALAR_I32) {
+            int64_t req_lo = -min_zext_delta;
+            bool req_neg = (req_lo < 0);
+            uint64_t req_mag = req_neg ? (uint64_t)(-req_lo) : (uint64_t)req_lo;
+            PirValueId c_zlo = pir_fn_new_val(mod, fn, "vg_zlo", i8_ty, guard_bid, PIR_INVALID_ID, 0u);
+            PirInst i_zlo = pir_make_inst(PIR_OP_CMP_GE_S, iv_ty, sline, 0u);
+            i_zlo.operands = pir_alloc_ops(mod, 2u);
+            i_zlo.operands[0] = iv_init;
+            i_zlo.operands[1] = pir_op_imm_i(req_mag, req_neg, iv_ty);
+            i_zlo.operand_count = 2u;
+            i_zlo.results[0] = c_zlo;
+            pir_fn_append_inst(fn, &fn->blocks.data[guard_bid].insts, i_zlo);
+
+            PirValueId c_nz = pir_fn_new_val(mod, fn, "vg_okz", i8_ty, guard_bid, PIR_INVALID_ID, 0u);
+            PirInst i_nz = pir_make_inst(PIR_OP_AND, i8_ty, sline, 0u);
+            i_nz.operands = pir_alloc_ops(mod, 2u);
+            i_nz.operands[0] = pir_op_val(c_ok, i8_ty);
+            i_nz.operands[1] = pir_op_val(c_zlo, i8_ty);
+            i_nz.operand_count = 2u;
+            i_nz.results[0] = c_nz;
+            pir_fn_append_inst(fn, &fn->blocks.data[guard_bid].insts, i_nz);
+            c_ok = c_nz;
         }
 
         /* Guard against i32 wraparound when `sext(iv + delta)` was hoisted across an i32 shift. */

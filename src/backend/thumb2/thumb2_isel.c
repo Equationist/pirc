@@ -5354,7 +5354,7 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
                 }
                 MVReg shv = rhs;
                 if (!(bits == 32u &&
-                      ((inst->flags & PIR_FLAG_TRAP) ||
+                      ((inst->flags & (PIR_FLAG_TRAP | PIR_FLAG_UNSAFE)) != 0u ||
                        t2_shift_amt_known_lt32(c, &inst->operands[1])))) {
                     shv = new_gp(c);
                     emit(c, minst_make_3(MI_T2_ANDI, 4u, loc,
@@ -5763,12 +5763,30 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
                     rop = mop_vreg_use(mat_ext(c, &cmp->operands[1], cw, is_s, loc));
                 }
                 uint32_t tv_imm = 0u, fv_imm = 0u;
+                const PirOperand *tv_src = &inst->operands[1];
+                const PirOperand *fv_src = &inst->operands[2];
+                for (int arm = 0; arm < 2; ++arm) {
+                    const PirOperand *ao = (arm == 0) ? tv_src : fv_src;
+                    if (ao->kind == PIR_OPER_VAL) {
+                        PirInstId tid = c->fn->values.data[ao->u.val].def_inst;
+                        if (tid != PIR_INVALID_ID) {
+                            const PirInst *ti = &c->fn->insts.data[tid];
+                            if (ti->op == PIR_OP_TRUNC && ti->operand_count == 1u &&
+                                ti->operands[0].kind == PIR_OPER_VAL &&
+                                pir_scalar_int_bits(ti->operands[0].type) > 0u &&
+                                pir_scalar_int_bits(ti->operands[0].type) <= 32u) {
+                                if (arm == 0) tv_src = &ti->operands[0];
+                                else          fv_src = &ti->operands[0];
+                            }
+                        }
+                    }
+                }
                 MOperand tv_op = t2_try_mod_imm_select_arm(c, &inst->operands[1], &tv_imm)
                                  ? mop_imm((int64_t)(int32_t)tv_imm)
-                                 : mop_vreg_use(mat_op(c, &inst->operands[1], loc));
+                                 : mop_vreg_use(mat_op(c, tv_src, loc));
                 MOperand fv_op = t2_try_mod_imm_select_arm(c, &inst->operands[2], &fv_imm)
                                  ? mop_imm((int64_t)(int32_t)fv_imm)
-                                 : mop_vreg_use(mat_op(c, &inst->operands[2], loc));
+                                 : mop_vreg_use(mat_op(c, fv_src, loc));
                 MInst cs = minst_make(MI_T2_CMP_SELECT, 4u, loc);
                 cs.aux_id   = (uint32_t)pir_isel_icmp_to_mcond(cmp->op);
                 cs.op_count = 5u;

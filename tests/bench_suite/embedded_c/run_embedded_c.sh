@@ -46,6 +46,10 @@ OUT_TSV="${OUT_TSV:-$RESULTS_DIR/embedded_c_${OPT#-}.tsv}"
 TMPD="$(mktemp -d "${TMPDIR:-/tmp}/pirc_embc.XXXXXX")"
 trap 'rm -rf "$TMPD"' EXIT
 
+STATS_REPORT="$TMPD/stats_report"
+cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -Wconversion -Wshadow \
+    "$SUITE_DIR/lib/stats_report.c" -o "$STATS_REPORT" -lm
+
 want_target() {
     [ "$TARGETS" = "all" ] && return 0
     case " $TARGETS " in *" $1 "*) return 0 ;; *) return 1 ;; esac
@@ -58,24 +62,7 @@ want_bench() {
 
 # Measure benchmark object code + rodata bytes directly from ELF32 section headers
 obj_code_bytes() {
-    python3 - "$1" <<'PY'
-import struct, sys
-with open(sys.argv[1], "rb") as f:
-    b = f.read()
-if len(b) < 52 or b[:4] != b"\x7fELF" or b[4] != 1:
-    print(0); sys.exit(0)
-e_shoff = struct.unpack_from("<I", b, 32)[0]
-e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", b, 46)
-shstr_off = struct.unpack_from("<I", b, e_shoff + e_shstrndx * e_shentsize + 16)[0]
-total = 0
-for i in range(e_shnum):
-    off = e_shoff + i * e_shentsize
-    sh_name, sh_type, sh_flags, _, _, sh_size = struct.unpack_from("<IIIIII", b, off)
-    # SHF_ALLOC (0x2) & not NOBITS (sh_type != 8) & (SHF_EXECINSTR 0x4 or not SHF_WRITE 0x1)
-    if (sh_flags & 0x2) and sh_type != 8 and ((sh_flags & 0x4) or not (sh_flags & 0x1)):
-        total += sh_size
-print(total)
-PY
+    "$STATS_REPORT" elf32-code-bytes "$1"
 }
 
 # Build all 5 exact cycle simulators
@@ -408,6 +395,6 @@ if want_target msp430; then
     echo ""
 fi
 
-python3 "$SUITE_DIR/lib/stats_report.py" embedded "$OUT_TSV" clang
+"$STATS_REPORT" embedded "$OUT_TSV" clang
 echo ""
 echo "Results written to: $OUT_TSV"

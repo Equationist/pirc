@@ -620,7 +620,7 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
       BufStr(declBuf, ") : ");
       PirTypeName(procObj^.typ, rty);
       BufStr(declBuf, rty);
-      BufStr(declBuf, ', cc "c"');
+      BufStr(declBuf, ', cc "c", nounwind');
       PirExtAttr(procObj^.typ, rext);
       IF rext[0] # 0C THEN
         BufStr(declBuf, ", "); BufStr(declBuf, rext);
@@ -638,7 +638,7 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     IF NOT HasExt(key) THEN
       BufStr(declBuf, ".proc extern ");
       BufModInitSym(declBuf, modObj);
-      BufStr(declBuf, ' () : void, cc "c"');
+      BufStr(declBuf, ' () : void, cc "c", nounwind');
       BufCh(declBuf, 12C);
     END;
   END EnsureExtInit;
@@ -691,7 +691,7 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     AppendSigStr(s, pos, ") : ", truncated);
     PirTypeName(resTyp, ty);
     AppendSigStr(s, pos, ty, truncated);
-    AppendSigStr(s, pos, ', cc "c"', truncated);
+    AppendSigStr(s, pos, ', cc "c", nounwind', truncated);
     PirExtAttr(resTyp, ext);
     IF ext[0] # 0C THEN
       AppendSigStr(s, pos, ", ", truncated);
@@ -738,7 +738,7 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
       BufStr(declBuf, ") : ");
       PirTypeName(resTyp, ty);
       BufStr(declBuf, ty);
-      BufStr(declBuf, ', cc "c"');
+      BufStr(declBuf, ', cc "c", nounwind');
       PirExtAttr(resTyp, ext);
       IF ext[0] # 0C THEN
         BufStr(declBuf, ", ");
@@ -1031,9 +1031,9 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     PirTypeName(procObj^.typ, rty);
     BufStr(hdrBuf, rty);
     IF isNested THEN
-      BufStr(hdrBuf, ', cc "internal"');
+      BufStr(hdrBuf, ', cc "internal", nounwind');
     ELSE
-      BufStr(hdrBuf, ', cc "c"');
+      BufStr(hdrBuf, ', cc "c", nounwind');
       PirExtAttr(procObj^.typ, rext);
       IF rext[0] # 0C THEN
         BufStr(hdrBuf, ", "); BufStr(hdrBuf, rext);
@@ -1068,13 +1068,13 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     IF localIdx < 0 THEN
       BufStr(hdrBuf, ".proc export ");
       BufModInitSym(hdrBuf, modObj);
-      BufStr(hdrBuf, ' () : void, cc "c"');
+      BufStr(hdrBuf, ' () : void, cc "c", nounwind');
     ELSE
       BufStr(hdrBuf, ".proc @M2__");
       BufId(hdrBuf, modObj^.name);
       BufStr(hdrBuf, "__0locinit_");
       BufInt(hdrBuf, localIdx);
-      BufStr(hdrBuf, ' () : void, cc "internal"');
+      BufStr(hdrBuf, ' () : void, cc "internal", nounwind');
     END;
     IF dbgEnabled THEN
       BufStr(hdrBuf, ", !dbg !sp_");
@@ -1379,7 +1379,7 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
 
     (* 2. If main program, ensure M2__M2RT__Init extern *)
     IF NOT isImp THEN
-      EnsureRtFunc("M2__M2RT__Init", '(%argc: i32 signext, %argv: ptr) : void, cc "c"');
+      EnsureRtFunc("M2__M2RT__Init", '(%argc: i32 signext, %argv: ptr) : void, cc "c", nounwind');
     END;
 
     (* 3. Write header, debug records, decls, data *)
@@ -1448,7 +1448,7 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     (* 6. Entry point @main for program modules *)
     IF NOT isImp THEN
       BufReset(topBuf);
-      BufStr(topBuf, '.proc export @main (%argc: i32 signext, %argv: ptr) : i32, cc "c", signext');
+      BufStr(topBuf, '.proc export @main (%argc: i32 signext, %argv: ptr) : i32, cc "c", signext, nounwind');
       IF dbgEnabled THEN
         BufStr(topBuf, ", !dbg !sp_main");
       END;

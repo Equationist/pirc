@@ -2741,7 +2741,7 @@ begin
   for i := 1 to p do begin
     slAddr := freshReg;
     nxt := freshReg;
-    writeln(prr, '    %v', slAddr:1, ' = ptr_add.i64 %v', cur:1, ', -8');
+    writeln(prr, '    %v', slAddr:1, ' = ptr_add.i64 %v', cur:1, ', -8 [inbounds]');
     writeln(prr, '    %v', nxt:1, ' = load.ptr %v', slAddr:1, ', align 8');
     cur := nxt
   end;
@@ -2755,7 +2755,7 @@ begin
     emitAddrOffset := base
   else begin
     r := freshReg;
-    writeln(prr, '    %v', r:1, ' = ptr_add.i64 %v', base:1, ', ', off:1);
+    writeln(prr, '    %v', r:1, ' = ptr_add.i64 %v', base:1, ', ', off:1, ' [inbounds]');
     emitAddrOffset := r
   end
 end;
@@ -2808,20 +2808,39 @@ begin
   writeln(prr, '    br %v', condI8:1, ', T', bBad:1, ', T', bOk:1);
   writeln(prr, 'T', bBad:1, ':');
   writeln(prr, '    call @__p5_trap_code(', code:1, ')');
-  writeln(prr, '    trap');
+  writeln(prr, '    unreachable');
   writeln(prr, 'T', bOk:1, ':')
 end;
 
 procedure emitRangeCheck(v, lo, hi: integer);
-var c1, c2, bad: integer;
+var off, bad, alwaysReg, d, span: integer;
 begin
-  c1 := freshReg;
-  c2 := freshReg;
-  bad := freshReg;
-  writeln(prr, '    %v', c1:1, ' = cmp_lt_s.i64 %v', v:1, ', ', lo:1);
-  writeln(prr, '    %v', c2:1, ' = cmp_gt_s.i64 %v', v:1, ', ', hi:1);
-  writeln(prr, '    %v', bad:1, ' = or.i8 %v', c1:1, ', %v', c2:1);
-  emitTrapIf(bad, 1)
+  if lo > hi then begin
+    alwaysReg := freshReg;
+    writeln(prr, '    %v', alwaysReg:1, ' = const.i8 1');
+    emitTrapIf(alwaysReg, 1)
+  end else if lo = 0 then begin
+    bad := freshReg;
+    writeln(prr, '    %v', bad:1, ' = cmp_gt_u.i64 %v', v:1, ', ', hi:1);
+    emitTrapIf(bad, 1)
+  end else begin
+    off := freshReg;
+    bad := freshReg;
+    writeln(prr, '    %v', off:1, ' = sub.i64 %v', v:1, ', ', lo:1);
+    if (lo < 0) and (hi > maxint + lo) then begin
+      d := (hi - 1) - (maxint + lo);
+      if d = 0 then
+        writeln(prr, '    %v', bad:1, ' = cmp_gt_u.i64 %v', off:1, ', 0x8000000000000000')
+      else begin
+        span := (d - 1) - maxint;
+        writeln(prr, '    %v', bad:1, ' = cmp_gt_u.i64 %v', off:1, ', ', span:1)
+      end
+    end else begin
+      span := hi - lo;
+      writeln(prr, '    %v', bad:1, ' = cmp_gt_u.i64 %v', off:1, ', ', span:1)
+    end;
+    emitTrapIf(bad, 1)
+  end
 end;
 
 procedure emitPackBoundsCheck(offReg, copyLen, arrLen: integer);
@@ -3368,11 +3387,11 @@ begin
   writeln(prr, '    %v', frameReg:1, ' = alloca array(', totalFrame:1, ', i8), align 8');
   writeln(prr, '    memset %v', frameReg:1, ', 0, ', totalFrame:1, ', align 8');
   emMpReg := freshReg;
-  writeln(prr, '    %v', emMpReg:1, ' = ptr_add.i64 %v', frameReg:1, ', ', frameNeg:1);
+  writeln(prr, '    %v', emMpReg:1, ' = ptr_add.i64 %v', frameReg:1, ', ', frameNeg:1, ' [inbounds]');
 
   { Store static link at mp - 8 }
   slSlot := freshReg;
-  writeln(prr, '    %v', slSlot:1, ' = ptr_add.i64 %v', emMpReg:1, ', -8');
+  writeln(prr, '    %v', slSlot:1, ' = ptr_add.i64 %v', emMpReg:1, ', -8 [inbounds]');
   writeln(prr, '    store.ptr %sl, %v', slSlot:1, ', align 8');
 
   { Allocate dynamic stack spill slots if any reachable label is entered with sp > 0 }
@@ -3476,7 +3495,7 @@ begin
   adst := freshReg;
   writeln(prr, '    %v', negNa:1, ' = sub.i64 0, %nargs');
   writeln(prr, '    %v', aoff:1, ' = add.i64 -56, %v', negNa:1);
-  writeln(prr, '    %v', adst:1, ' = ptr_add.i64 %v', emMpReg:1, ', %v', aoff:1);
+  writeln(prr, '    %v', adst:1, ' = ptr_add.i64 %v', emMpReg:1, ', %v', aoff:1, ' [inbounds]');
   writeln(prr, '    memcpy %v', adst:1, ', %args, %nargs, align 1');
   if cfgBigEndian then begin
     if procChunks[pc]^[po].addrTaken then minParamOff := -frameNeg
@@ -3485,7 +3504,8 @@ begin
     while psCur <> nil do begin
       if psCur^.sawByte and (not psCur^.sawNonByte) then begin
         if (psCur^.off >= minParamOff) and (psCur^.off <= -64) then begin
-          srcB := emitAddrOffset(emMpReg, psCur^.off + 7);
+          srcB := freshReg;
+          writeln(prr, '    %v', srcB:1, ' = ptr_add.i64 %v', emMpReg:1, ', ', (psCur^.off + 7):1);
           bv := freshReg;
           dstB := emitAddrOffset(emMpReg, psCur^.off);
           writeln(prr, '    %v', bv:1, ' = load.i8 %v', srcB:1, ', align 1');
@@ -3811,7 +3831,7 @@ begin
               emitTrapIf(ovf, 4)
             end;
             r := freshReg;
-            writeln(prr, '    %v', r:1, ' = div_s.i64 %v', a:1, ', %v', b:1);
+            writeln(prr, '    %v', r:1, ' = div_s.i64 %v', a:1, ', %v', b:1, ' [unsafe]');
             pushSlot(vkI64, r)
           end;
           opMod: begin
@@ -3825,7 +3845,7 @@ begin
             negReg := freshReg;
             adjReg := freshReg;
             r := freshReg;
-            writeln(prr, '    %v', remReg:1, ' = rem_s.i64 %v', a:1, ', %v', b:1);
+            writeln(prr, '    %v', remReg:1, ' = rem_s.i64 %v', a:1, ', %v', b:1, ' [unsafe]');
             writeln(prr, '    %v', negReg:1, ' = cmp_lt_s.i64 %v', remReg:1, ', 0');
             writeln(prr, '    %v', adjReg:1, ' = add.i64 %v', remReg:1, ', %v', b:1);
             writeln(prr, '    %v', r:1, ' = select.i64 %v', negReg:1, ', %v', adjReg:1, ', %v', remReg:1);
@@ -3963,7 +3983,7 @@ begin
               writeln(prr, '    %v', offReg:1, ' = mul.i64 %v', v:1, ', ', inQ:1)
             end;
             r := freshReg;
-            writeln(prr, '    %v', r:1, ' = ptr_add.i64 %v', baseReg:1, ', %v', offReg:1);
+            writeln(prr, '    %v', r:1, ' = ptr_add.i64 %v', baseReg:1, ', %v', offReg:1, ' [inbounds]');
             pushSlot(vkPtr, r)
           end;
           opMov: begin
@@ -3975,7 +3995,7 @@ begin
             a3 := popPtr; a2 := popI64; a1 := popPtr;
             if cfgChecks then emitPackBoundsCheck(a2, inQ, inQ1);
             src := freshReg;
-            writeln(prr, '    %v', src:1, ' = ptr_add.i64 %v', a1:1, ', %v', a2:1);
+            writeln(prr, '    %v', src:1, ' = ptr_add.i64 %v', a1:1, ', %v', a2:1, ' [inbounds]');
             if inQ > 0 then
               writeln(prr, '    memmove %v', a3:1, ', %v', src:1, ', ', inQ:1, ', align 1')
           end;
@@ -3983,7 +4003,7 @@ begin
             a3 := popI64; a2 := popPtr; a1 := popPtr;
             if cfgChecks then emitPackBoundsCheck(a3, inQ, inQ1);
             dst := freshReg;
-            writeln(prr, '    %v', dst:1, ' = ptr_add.i64 %v', a2:1, ', %v', a3:1);
+            writeln(prr, '    %v', dst:1, ' = ptr_add.i64 %v', a2:1, ', %v', a3:1, ' [inbounds]');
             if inQ > 0 then
               writeln(prr, '    memmove %v', dst:1, ', %v', a1:1, ', ', inQ:1, ', align 1')
           end;
@@ -4086,7 +4106,7 @@ begin
           end;
           opGrts, opLess: begin
             writeln(prr, '    call @__p5_trap_code(0)');
-            writeln(prr, '    trap');
+            writeln(prr, '    unreachable');
             emBlkTerm := true
           end;
           opEqum, opNeqm, opGeqm, opGrtm, opLeqm, opLesm: begin
@@ -4164,7 +4184,7 @@ begin
           end;
           opUjc: begin
             writeln(prr, '    call @__p5_trap_code(5)');
-            writeln(prr, '    trap');
+            writeln(prr, '    unreachable');
             emBlkTerm := true
           end;
           opXjp: begin
@@ -4191,7 +4211,7 @@ begin
             writeln(prr, '    .endswitch');
             writeln(prr, 'UJC', ujcBlk:1, ':');
             writeln(prr, '    call @__p5_trap_code(5)');
-            writeln(prr, '    trap');
+            writeln(prr, '    unreachable');
             emBlkTerm := true
           end;
           opIpj: begin
@@ -4625,7 +4645,9 @@ begin
     emitProc(i);
 
   { Emit C @main entrypoint }
-  writeln(prr, '.proc export @main () : i32, cc "c"');
+  write(prr, '.proc export @main () : i32, cc "c"');
+  if not modHasAnyIpj then write(prr, ', nounwind');
+  writeln(prr);
   writeln(prr, 'entry:');
   writeln(prr, '    %g = addr @p5_globals');
   writeln(prr, '    call @__p5_init(%g, ', gsz:1, ')');

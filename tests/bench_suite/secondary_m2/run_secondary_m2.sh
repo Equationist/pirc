@@ -56,6 +56,10 @@ OUT_TSV="${OUT_TSV:-$RESULTS_DIR/secondary_m2_${OPT#-}.tsv}"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/pirc_sec_m2.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
+STATS_REPORT="$TMP/stats_report"
+cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -Wconversion -Wshadow \
+    "$SUITE_DIR/lib/stats_report.c" -o "$STATS_REPORT" -lm
+
 echo "=== Secondary Modula-2 (PIM4) Benchmark Suite (target=${TARGET}, opt=${OPT}) ==="
 echo "  pirc: $("$PIRC" --version)"
 echo "  gm2 : ${GM2:-none}"
@@ -66,24 +70,7 @@ printf "benchmark\tcompiler\tmedian_ms\tmin_ms\tcode_bytes\tchecksum\tstatus\n" 
 get_text_size() { size "$1" 2>/dev/null | awk 'NR==2{print $1}' || echo 0; }
 
 time_binary() {
-    python3 - "$1" <<'PY'
-import subprocess, sys, time
-bin_path = sys.argv[1]
-# Warmup
-r = subprocess.run([bin_path], capture_output=True, text=True, check=True)
-chk = ""
-for tok in r.stdout.split():
-    if tok.startswith("CHK="):
-        chk = tok.split("=", 1)[1]
-times = []
-for _ in range(5):
-    t0 = time.perf_counter_ns()
-    r2 = subprocess.run([bin_path], capture_output=True, text=True, check=True)
-    t1 = time.perf_counter_ns()
-    times.append((t1 - t0) / 1e6)
-times.sort()
-print(f"{times[len(times)//2]:.3f} {times[0]:.3f} {chk}")
-PY
+    "$STATS_REPORT" time-binary "$1"
 }
 
 for src in "$SCRIPT_DIR"/[0-9][0-9]_*.mod; do
@@ -129,6 +116,6 @@ done
 
 BASE_M2="${GM2:+gm2}"
 [ -z "$BASE_M2" ] && BASE_M2="pirc"
-python3 "$SUITE_DIR/lib/stats_report.py" mainframe "$OUT_TSV" "$BASE_M2"
+"$STATS_REPORT" mainframe "$OUT_TSV" "$BASE_M2"
 echo ""
 echo "Results written to: $OUT_TSV"

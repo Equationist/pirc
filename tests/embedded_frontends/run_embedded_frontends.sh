@@ -25,6 +25,7 @@
 #   PIRLD=...         Override pirld binary (default: ./build/pirld)
 #   TARGETS=all|...   Space-separated subset of: cortex-m4f cortex-m0 rv32imafc rv32imac
 #   FRONTENDS=all|... Space-separated subset of: ada f77 m2 a68
+#   OUT_TSV=path      Output TSV file (default: tests/bench_suite/results/embedded_frontends.tsv)
 
 set -euo pipefail
 
@@ -38,6 +39,7 @@ PIRLD="${PIRLD:-$ROOT/build/pirld}"
 TARGETS="${TARGETS:-all}"
 FRONTENDS="${FRONTENDS:-all}"
 KERNELS="${KERNELS:-all}"
+OUT_TSV="${OUT_TSV:-$ROOT/tests/bench_suite/results/embedded_frontends.tsv}"
 
 ADA_PIR="$ROOT/frontends/ada-pir/ada-pir"
 F77_PIR="$ROOT/frontends/f77-pir/f77-pir"
@@ -133,10 +135,11 @@ ALL_KERNELS=(
     a68_ella_net a68_dsp_lut a68_fsm_heap
 )
 
-# Build exact cycle-accurate MCU simulators once
+# Build exact cycle-accurate MCU simulators & C99 stats reporter once
 SIM_CM4="$TMPD/cm4_cycle_sim"
 SIM_CM0="$TMPD/cm0_cycle_sim"
 SIM_RV="$TMPD/rv_cycle_sim"
+STATS_REPORT="$TMPD/stats_report"
 
 cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -Wconversion -Wshadow \
     "$ROOT/tests/bench_suite/sim/cm4_cycle_sim.c" -o "$SIM_CM4" -lm
@@ -144,6 +147,11 @@ cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -Wconversion -Ws
     "$ROOT/tests/benchmarks_embedded/cm0_cycle_sim.c" -o "$SIM_CM0"
 cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -Wconversion -Wshadow \
     "$ROOT/tests/benchmarks_embedded/rv_cycle_sim.c" -o "$SIM_RV"
+cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -Wconversion -Wshadow \
+    "$ROOT/tests/bench_suite/lib/stats_report.c" -o "$STATS_REPORT" -lm
+
+mkdir -p "$(dirname "$OUT_TSV")"
+printf "target\tfrontend\tbenchmark\tcompiler\tcycles\tinsns\tchecksum\tstatus\n" > "$OUT_TSV"
 
 echo "=== Embedded MCU Frontend Suite (Ada 83 vs GNAT, F77 vs Flang, Modula-2 vs GM2, Algol 68 vs GA68) ==="
 echo "  pirc     : $PIRC ($("$PIRC" --version))"
@@ -244,7 +252,19 @@ EOF
                 return 1
             fi
             cat "$raw" > "$out_pir"
-            cat >> "$out_pir" <<EOF
+            if grep -qE "proc .*${a68_fn}.*: i32" "$raw"; then
+                cat >> "$out_pir" <<EOF
+
+.proc export @emb_fe_run () : i32, cc "c"
+entry:
+    call @__a68_init_${a68_base}()
+    %np = const.ptr null
+    %r = call ${a68_fn}(%np)
+    ret %r
+.endproc
+EOF
+            else
+                cat >> "$out_pir" <<EOF
 
 .proc export @emb_fe_run () : i32, cc "c"
 entry:
@@ -255,6 +275,7 @@ entry:
     ret %r
 .endproc
 EOF
+            fi
             ;;
     esac
 }
@@ -512,6 +533,8 @@ run_target_suite() {
         if ! emit_fe_pir "$kern" "$ptgt" "$wdir" "$pir" "$err_f"; then
             printf "  %-18s  %-10s  %10s  %10s  %17s  %7s  FAIL (frontend)\n" "$lbl" "-" "-" "-" "-" "-"
             head -n 6 "$err_f" | sed 's/^/    /'
+            printf "%s\t%s\t%s\tpirc_O0\t0\t0\t\tBUILD_FAIL\n" "$tname" "$fe" "$kern" >> "$OUT_TSV"
+            printf "%s\t%s\t%s\tpirc_O3\t0\t0\t\tBUILD_FAIL\n" "$tname" "$fe" "$kern" >> "$OUT_TSV"
             FAIL=$((FAIL + 1))
             continue
         fi
@@ -519,6 +542,8 @@ run_target_suite() {
         if ! "$PIRC" --target="$ptgt" --verify-hir "$pir" >"$err_f" 2>&1; then
             printf "  %-18s  %-10s  %10s  %10s  %17s  %7s  FAIL (verify-hir)\n" "$lbl" "-" "-" "-" "-" "-"
             head -n 6 "$err_f" | sed 's/^/    /'
+            printf "%s\t%s\t%s\tpirc_O0\t0\t0\t\tVERIFY_FAIL\n" "$tname" "$fe" "$kern" >> "$OUT_TSV"
+            printf "%s\t%s\t%s\tpirc_O3\t0\t0\t\tVERIFY_FAIL\n" "$tname" "$fe" "$kern" >> "$OUT_TSV"
             FAIL=$((FAIL + 1))
             continue
         fi
@@ -531,6 +556,7 @@ run_target_suite() {
            ! "$PIRLD" --gc-sections $ld_flags -T "$ld_script" "$rt_s_o" "$harness_o" "$o0_obj" "$rt_c_o" -o "$o0_elf" >>"$err_f" 2>&1; then
             printf "  %-18s  %-10s  %10s  %10s  %17s  %7s  FAIL (build -O0)\n" "$lbl" "-" "-" "-" "-" "-"
             head -n 6 "$err_f" | sed 's/^/    /'
+            printf "%s\t%s\t%s\tpirc_O0\t0\t0\t\tBUILD_FAIL\n" "$tname" "$fe" "$kern" >> "$OUT_TSV"
             FAIL=$((FAIL + 1))
             continue
         fi
@@ -540,6 +566,7 @@ run_target_suite() {
            ! "$PIRLD" --gc-sections $ld_flags -T "$ld_script" "$rt_s_o" "$harness_o" "$o3_obj" "$rt_c_o" -o "$o3_elf" >>"$err_f" 2>&1; then
             printf "  %-18s  %-10s  %10s  %10s  %17s  %7s  FAIL (build -O3)\n" "$lbl" "-" "-" "-" "-" "-"
             head -n 6 "$err_f" | sed 's/^/    /'
+            printf "%s\t%s\t%s\tpirc_O3\t0\t0\t\tBUILD_FAIL\n" "$tname" "$fe" "$kern" >> "$OUT_TSV"
             FAIL=$((FAIL + 1))
             continue
         fi
@@ -547,6 +574,22 @@ run_target_suite() {
         local rc0 cyc0 ins0 chk0 rc3 cyc3 ins3 chk3
         read -r rc0 cyc0 ins0 chk0 <<< "$(run_elf_sim "$o0_elf" "${sim_cmd[@]}")"
         read -r rc3 cyc3 ins3 chk3 <<< "$(run_elf_sim "$o3_elf" "${sim_cmd[@]}")"
+
+        local st0="OK" st3="OK"
+        if [ "$rc0" -ne 0 ] || [ "$cyc0" -le 0 ] || [ "$chk0" = "NONE" ]; then
+            st0="RUN_FAIL(rc=$rc0)"
+        elif [ "$gold" != "AUTO" ] && [ "$chk0" != "$gold" ]; then
+            st0="CHK_MISMATCH"
+        fi
+        if [ "$rc3" -ne 0 ] || [ "$cyc3" -le 0 ] || [ "$chk3" = "NONE" ]; then
+            st3="RUN_FAIL(rc=$rc3)"
+        elif [ "$chk0" != "$chk3" ] || { [ "$gold" != "AUTO" ] && [ "$chk3" != "$gold" ]; }; then
+            st3="CHK_MISMATCH"
+        elif [ "$cyc3" -gt "$cyc0" ]; then
+            st3="REGRESSION"
+        fi
+        printf "%s\t%s\t%s\tpirc_O0\t%s\t%s\t%s\t%s\n" "$tname" "$fe" "$kern" "$cyc0" "$ins0" "$chk0" "$st0" >> "$OUT_TSV"
+        printf "%s\t%s\t%s\tpirc_O3\t%s\t%s\t%s\t%s\n" "$tname" "$fe" "$kern" "$cyc3" "$ins3" "$chk3" "$st3" >> "$OUT_TSV"
 
         local ref_str="-" vs_ref="-" ref_err=""
         REF_NAME=""
@@ -559,20 +602,32 @@ run_target_suite() {
                     read -r rcr cycr insr chkr <<< "$(run_elf_sim "$ref_elf" "${sim_cmd[@]}")"
                     local exp_chk="$gold"
                     [ "$exp_chk" = "AUTO" ] && exp_chk="$chk3"
-                    if [ "$rcr" -ne 0 ] || [ "$cycr" -le 0 ] || [ "$chkr" != "$exp_chk" ]; then
+                    if [ "$rcr" -ne 0 ] || [ "$cycr" -le 0 ] || [ "$chkr" = "NONE" ]; then
                         ref_err="ref($REF_NAME) sim rc=$rcr chk=$chkr (exp=$exp_chk)"
+                        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\tRUN_FAIL(rc=%s)\n" \
+                            "$tname" "$fe" "$kern" "$REF_NAME" "$cycr" "$insr" "$chkr" "$rcr" >> "$OUT_TSV"
+                    elif [ "$chkr" != "$exp_chk" ]; then
+                        ref_err="ref($REF_NAME) sim rc=$rcr chk=$chkr (exp=$exp_chk)"
+                        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\tCHK_MISMATCH\n" \
+                            "$tname" "$fe" "$kern" "$REF_NAME" "$cycr" "$insr" "$chkr" >> "$OUT_TSV"
                     else
                         ref_str="${cycr} (${REF_NAME})"
                         if [ "$cyc3" -gt 0 ]; then
                             vs_ref="$(awk -v r="$cycr" -v p="$cyc3" 'BEGIN { printf "%.1f%%", 100.0 * r / p }')"
                         fi
+                        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\tOK\n" \
+                            "$tname" "$fe" "$kern" "$REF_NAME" "$cycr" "$insr" "$chkr" >> "$OUT_TSV"
                     fi
                 else
                     ref_err="ref($REF_NAME) link failed"
+                    printf "%s\t%s\t%s\t%s\t0\t0\t\tLINK_FAIL\n" "$tname" "$fe" "$kern" "$REF_NAME" >> "$OUT_TSV"
                 fi
             fi
         else
             ref_err="ref($REF_NAME) build failed"
+            if [ -n "$REF_NAME" ]; then
+                printf "%s\t%s\t%s\t%s\t0\t0\t\tBUILD_FAIL\n" "$tname" "$fe" "$kern" "$REF_NAME" >> "$OUT_TSV"
+            fi
         fi
 
         local status="PASS"
@@ -683,5 +738,8 @@ if want_item "$TARGETS" rv32imac; then
         "$SIM_RV" --cycles --arch=rv32imac --max-steps 100000000
 fi
 
+"$STATS_REPORT" embedded-frontends "$OUT_TSV"
+echo ""
+echo "Results written to: $OUT_TSV"
 echo "=== Summary: PASS=${PASS} FAIL=${FAIL} ==="
 [ "$FAIL" -eq 0 ]

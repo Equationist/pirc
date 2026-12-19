@@ -32,9 +32,21 @@
 /* Common Algol 68 Descriptor Types                                          */
 /* ========================================================================= */
 
+#if UINTPTR_MAX <= 0xffffffffu
+typedef int32_t  A68Int;
+typedef uint32_t A68UInt;
+#define PRIdA68  PRId32
+#define PRIxA68  PRIx32
+#else
+typedef int64_t  A68Int;
+typedef uint64_t A68UInt;
+#define PRIdA68  PRId64
+#define PRIxA68  PRIx64
+#endif
+
 typedef struct A68Vec {
     uint8_t *ptr;
-    int64_t len;
+    A68Int len;
 } A68Vec;
 
 typedef struct A68Compl {
@@ -50,15 +62,15 @@ void __a68_rt_init_args(int32_t argc, char **argv);
 void __a68_init(int32_t argc, char **argv);
 void __a68_fini(void);
 void __a68_newline(void);
-void *__a68_alloc(int64_t size);
-void *__a68_alloc_zero(int64_t size);
-void __a68_trap_bounds(int64_t idx, int64_t lo, int64_t hi);
+void *__a68_alloc(A68Int size);
+void *__a68_alloc_zero(A68Int size);
+void __a68_trap_bounds(A68Int idx, A68Int lo, A68Int hi);
 void __a68_trap_nil(void);
 void __a68_trap_div0(void);
 void __a68_trap_divzero(void);
 void __a68_trap_union(void);
-void __a68_trap_case(int64_t val);
-void *__a68_memmove(void *dst, const void *src, int64_t n);
+void __a68_trap_case(A68Int val);
+void *__a68_memmove(void *dst, const void *src, A68Int n);
 double __a68_hypot(double x, double y);
 double __a68_atan2(double y, double x);
 
@@ -110,39 +122,39 @@ int8_t __a68f_buf_eq(int64_t a, int64_t b);
 void __a68f_buf_flush(int64_t bid);
 void __a68f_err(A68Vec msg);
 
-A68Vec __a68_str_pack(const uint8_t *data, int64_t len, int64_t byte_stride);
+A68Vec __a68_str_pack(const uint8_t *data, A68Int len, A68Int byte_stride);
 A68Vec __a68_str_concat(A68Vec a, A68Vec b);
 A68Vec __a68_str_concat_cc(uint8_t a, uint8_t b);
 A68Vec __a68_str_concat_cs(uint8_t a, A68Vec b);
 A68Vec __a68_str_concat_sc(A68Vec a, uint8_t b);
-int64_t __a68_str_cmp(A68Vec a, A68Vec b);
-A68Vec __a68_str_mult(int64_t n, A68Vec s);
-A68Vec __a68_char_mult(int64_t n, uint8_t c);
-A68Vec __a68_whole(int64_t v, int64_t width);
-A68Vec __a68_fixed(double v, int64_t width, int64_t after);
-A68Vec __a68_float(double v, int64_t width, int64_t after, int64_t expw);
+A68Int __a68_str_cmp(A68Vec a, A68Vec b);
+A68Vec __a68_str_mult(A68Int n, A68Vec s);
+A68Vec __a68_char_mult(A68Int n, uint8_t c);
+A68Vec __a68_whole(A68Int v, A68Int width);
+A68Vec __a68_fixed(double v, A68Int width, A68Int after);
+A68Vec __a68_float(double v, A68Int width, A68Int after, A68Int expw);
 
-void __a68_print_int(int64_t v);
+void __a68_print_int(A68Int v);
 void __a68_print_real(double v);
 void __a68_print_bool(int8_t v);
 void __a68_print_char(uint8_t c);
 void __a68_print_str(A68Vec s);
-void __a68_print_bits(uint64_t b);
+void __a68_print_bits(A68UInt b);
 void __a68_print_compl(double re, double im);
 void __a68_print_newline(void);
 void __a68_print_space(void);
 
-int64_t __a68_read_int(void);
+A68Int __a68_read_int(void);
 double __a68_read_real(void);
 uint8_t __a68_read_char(void);
 int8_t __a68_read_bool(void);
 A68Vec __a68_read_line(void);
 
-int64_t __a68_ipow(int64_t base, int64_t exp);
+A68Int __a68_ipow(A68Int base, A68Int exp);
 double __a68_rpow(double base, double exp);
-double __a68_ripow(double base, int64_t exp);
-int64_t __a68_entier(double x);
-int64_t __a68_round(double x);
+double __a68_ripow(double base, A68Int exp);
+A68Int __a68_entier(double x);
+A68Int __a68_round(double x);
 double __a68_sin(double x);
 double __a68_cos(double x);
 double __a68_tan(double x);
@@ -308,28 +320,28 @@ void __a68_newline(void) {
     __a68_print_newline();
 }
 
-void *__a68_alloc(int64_t size) {
-    int64_t n = (size > 0) ? size : 1;
+void *__a68_alloc(A68Int size) {
+    int64_t n = (size > 0) ? (int64_t)size : 1;
     void *p = __pir_os_alloc(n);
     if (!p) {
-        a68_err_printf("a68-rt: out of memory allocating %" PRId64 " bytes\n", size);
+        a68_err_printf("a68-rt: out of memory allocating %" PRIdA68 " bytes\n", size);
         a68_exit(1);
     }
     return p;
 }
 
-void *__a68_alloc_zero(int64_t size) {
-    int64_t n = (size > 0) ? size : 1;
+void *__a68_alloc_zero(A68Int size) {
+    int64_t n = (size > 0) ? (int64_t)size : 1;
     void *p = __pir_os_calloc(1, n);
     if (!p) {
-        a68_err_printf("a68-rt: out of memory allocating %" PRId64 " bytes\n", size);
+        a68_err_printf("a68-rt: out of memory allocating %" PRIdA68 " bytes\n", size);
         a68_exit(1);
     }
     return p;
 }
 
-void __a68_trap_bounds(int64_t idx, int64_t lo, int64_t hi) {
-    a68_err_printf("a68-rt: index %" PRId64 " out of bounds [%" PRId64 ":%" PRId64 "]\n",
+void __a68_trap_bounds(A68Int idx, A68Int lo, A68Int hi) {
+    a68_err_printf("a68-rt: index %" PRIdA68 " out of bounds [%" PRIdA68 ":%" PRIdA68 "]\n",
                    idx, lo, hi);
     a68_exit(1);
 }
@@ -349,8 +361,8 @@ void __a68_trap_union(void) {
     a68_exit(1);
 }
 
-void __a68_trap_case(int64_t val) {
-    a68_err_printf("a68-rt: case index %" PRId64 " out of range\n", val);
+void __a68_trap_case(A68Int val) {
+    a68_err_printf("a68-rt: case index %" PRIdA68 " out of range\n", val);
     a68_exit(1);
 }
 
@@ -1175,7 +1187,7 @@ void __a68f_finish(int64_t rc) {
 /* Algol 68 String / Vector / Formatting Runtime                             */
 /* ========================================================================= */
 
-A68Vec __a68_str_pack(const uint8_t *data, int64_t len, int64_t byte_stride) {
+A68Vec __a68_str_pack(const uint8_t *data, A68Int len, A68Int byte_stride) {
     A68Vec r;
     if (!data || len <= 0) {
         r.ptr = NULL;
@@ -1188,7 +1200,7 @@ A68Vec __a68_str_pack(const uint8_t *data, int64_t len, int64_t byte_stride) {
         return r;
     }
     uint8_t *p = (uint8_t *)__a68_alloc(len + 1);
-    for (int64_t i = 0; i < len; i++) {
+    for (A68Int i = 0; i < len; i++) {
         p[i] = data[i * byte_stride];
     }
     p[len] = 0;
@@ -1198,9 +1210,9 @@ A68Vec __a68_str_pack(const uint8_t *data, int64_t len, int64_t byte_stride) {
 }
 
 A68Vec __a68_str_concat(A68Vec a, A68Vec b) {
-    int64_t la = (a.ptr && a.len > 0) ? a.len : 0;
-    int64_t lb = (b.ptr && b.len > 0) ? b.len : 0;
-    int64_t tot = la + lb;
+    A68Int la = (a.ptr && a.len > 0) ? a.len : 0;
+    A68Int lb = (b.ptr && b.len > 0) ? b.len : 0;
+    A68Int tot = la + lb;
     uint8_t *p = (uint8_t *)__a68_alloc(tot + 1);
     if (la > 0) memcpy(p, a.ptr, (size_t)la);
     if (lb > 0) memcpy(p + la, b.ptr, (size_t)lb);
@@ -1223,7 +1235,7 @@ A68Vec __a68_str_concat_cc(uint8_t a, uint8_t b) {
 }
 
 A68Vec __a68_str_concat_cs(uint8_t a, A68Vec b) {
-    int64_t lb = (b.ptr && b.len > 0) ? b.len : 0;
+    A68Int lb = (b.ptr && b.len > 0) ? b.len : 0;
     uint8_t *p = (uint8_t *)__a68_alloc(lb + 2);
     p[0] = a;
     if (lb > 0) memcpy(p + 1, b.ptr, (size_t)lb);
@@ -1235,7 +1247,7 @@ A68Vec __a68_str_concat_cs(uint8_t a, A68Vec b) {
 }
 
 A68Vec __a68_str_concat_sc(A68Vec a, uint8_t b) {
-    int64_t la = (a.ptr && a.len > 0) ? a.len : 0;
+    A68Int la = (a.ptr && a.len > 0) ? a.len : 0;
     uint8_t *p = (uint8_t *)__a68_alloc(la + 2);
     if (la > 0) memcpy(p, a.ptr, (size_t)la);
     p[la] = b;
@@ -1246,10 +1258,10 @@ A68Vec __a68_str_concat_sc(A68Vec a, uint8_t b) {
     return r;
 }
 
-int64_t __a68_str_cmp(A68Vec a, A68Vec b) {
-    int64_t la = (a.ptr && a.len > 0) ? a.len : 0;
-    int64_t lb = (b.ptr && b.len > 0) ? b.len : 0;
-    int64_t ml = (la < lb) ? la : lb;
+A68Int __a68_str_cmp(A68Vec a, A68Vec b) {
+    A68Int la = (a.ptr && a.len > 0) ? a.len : 0;
+    A68Int lb = (b.ptr && b.len > 0) ? b.len : 0;
+    A68Int ml = (la < lb) ? la : lb;
     if (ml > 0) {
         int c = memcmp(a.ptr, b.ptr, (size_t)ml);
         if (c != 0) return (c < 0) ? -1 : 1;
@@ -1259,16 +1271,16 @@ int64_t __a68_str_cmp(A68Vec a, A68Vec b) {
     return 0;
 }
 
-A68Vec __a68_str_mult(int64_t n, A68Vec s) {
+A68Vec __a68_str_mult(A68Int n, A68Vec s) {
     if (n <= 0 || !s.ptr || s.len <= 0) {
         A68Vec r;
         r.ptr = (uint8_t *)__a68_alloc_zero(1);
         r.len = 0;
         return r;
     }
-    int64_t tot = n * s.len;
+    A68Int tot = n * s.len;
     uint8_t *p = (uint8_t *)__a68_alloc(tot + 1);
-    for (int64_t i = 0; i < n; i++) {
+    for (A68Int i = 0; i < n; i++) {
         memcpy(p + (size_t)(i * s.len), s.ptr, (size_t)s.len);
     }
     p[tot] = 0;
@@ -1278,7 +1290,7 @@ A68Vec __a68_str_mult(int64_t n, A68Vec s) {
     return r;
 }
 
-A68Vec __a68_char_mult(int64_t n, uint8_t c) {
+A68Vec __a68_char_mult(A68Int n, uint8_t c) {
     if (n <= 0) {
         A68Vec r;
         r.ptr = (uint8_t *)__a68_alloc_zero(1);
@@ -1294,15 +1306,15 @@ A68Vec __a68_char_mult(int64_t n, uint8_t c) {
     return r;
 }
 
-A68Vec __a68_whole(int64_t v, int64_t width) {
+A68Vec __a68_whole(A68Int v, A68Int width) {
     char num[64];
     int len = 0;
     if (width > 0) {
-        len = snprintf(num, sizeof(num), "%+" PRId64, v);
+        len = snprintf(num, sizeof(num), "%+" PRIdA68, v);
     } else {
-        len = snprintf(num, sizeof(num), "%" PRId64, v);
+        len = snprintf(num, sizeof(num), "%" PRIdA68, v);
     }
-    int64_t aw = (width < 0) ? -width : width;
+    A68Int aw = (width < 0) ? -width : width;
     if (aw == 0) {
         return __a68_boot_cstr_to_vec(num);
     }
@@ -1310,7 +1322,7 @@ A68Vec __a68_whole(int64_t v, int64_t width) {
     if (len > aw) {
         memset(p, '*', (size_t)aw);
     } else {
-        int64_t pad = aw - len;
+        A68Int pad = aw - (A68Int)len;
         if (pad > 0) memset(p, ' ', (size_t)pad);
         memcpy(p + pad, num, (size_t)len);
     }
@@ -1321,19 +1333,19 @@ A68Vec __a68_whole(int64_t v, int64_t width) {
     return r;
 }
 
-A68Vec __a68_fixed(double v, int64_t width, int64_t after) {
+A68Vec __a68_fixed(double v, A68Int width, A68Int after) {
     char num[128];
     int af = (after > 0) ? (int)after : 0;
     int len = (width > 0)
                   ? snprintf(num, sizeof(num), "%+.*f", af, v)
                   : snprintf(num, sizeof(num), "%.*f", af, v);
-    int64_t aw = (width < 0) ? -width : width;
+    A68Int aw = (width < 0) ? -width : width;
     if (aw == 0) return __a68_boot_cstr_to_vec(num);
     uint8_t *p = (uint8_t *)__a68_alloc(aw + 1);
     if (len > aw) {
         memset(p, '*', (size_t)aw);
     } else {
-        int64_t pad = aw - len;
+        A68Int pad = aw - (A68Int)len;
         if (pad > 0) memset(p, ' ', (size_t)pad);
         memcpy(p + pad, num, (size_t)len);
     }
@@ -1344,20 +1356,20 @@ A68Vec __a68_fixed(double v, int64_t width, int64_t after) {
     return r;
 }
 
-A68Vec __a68_float(double v, int64_t width, int64_t after, int64_t expw) {
+A68Vec __a68_float(double v, A68Int width, A68Int after, A68Int expw) {
     (void)expw;
     char num[128];
     int af = (after > 0) ? (int)after : 0;
     int len = (width > 0)
                   ? snprintf(num, sizeof(num), "%+.*e", af, v)
                   : snprintf(num, sizeof(num), "%.*e", af, v);
-    int64_t aw = (width < 0) ? -width : width;
+    A68Int aw = (width < 0) ? -width : width;
     if (aw == 0) return __a68_boot_cstr_to_vec(num);
     uint8_t *p = (uint8_t *)__a68_alloc(aw + 1);
     if (len > aw) {
         memset(p, '*', (size_t)aw);
     } else {
-        int64_t pad = aw - len;
+        A68Int pad = aw - (A68Int)len;
         if (pad > 0) memset(p, ' ', (size_t)pad);
         memcpy(p + pad, num, (size_t)len);
     }
@@ -1372,8 +1384,8 @@ A68Vec __a68_float(double v, int64_t width, int64_t after, int64_t expw) {
 /* Algol 68 Standard Transput (print / read)                                 */
 /* ========================================================================= */
 
-void __a68_print_int(int64_t v) {
-    a68_out_printf("%" PRId64, v);
+void __a68_print_int(A68Int v) {
+    a68_out_printf("%" PRIdA68, v);
 }
 
 void __a68_print_real(double v) {
@@ -1393,12 +1405,12 @@ void __a68_print_char(uint8_t c) {
 void __a68_print_str(A68Vec s) {
     a68_std_init();
     if (s.ptr && s.len > 0) {
-        (void)pir_bf_write(&g_bf_stdout, s.ptr, s.len);
+        (void)pir_bf_write(&g_bf_stdout, s.ptr, (int64_t)s.len);
     }
 }
 
-void __a68_print_bits(uint64_t b) {
-    a68_out_printf("16r%" PRIx64, b);
+void __a68_print_bits(A68UInt b) {
+    a68_out_printf("16r%" PRIxA68, b);
 }
 
 void __a68_print_compl(double re, double im) {
@@ -1415,7 +1427,7 @@ void __a68_print_space(void) {
     (void)pir_bf_putc(&g_bf_stdout, ' ');
 }
 
-int64_t __a68_read_int(void) {
+A68Int __a68_read_int(void) {
     a68_std_init();
     int32_t c;
     do {
@@ -1437,7 +1449,7 @@ int64_t __a68_read_int(void) {
     char *endp = NULL;
     long long v = strtoll(buf, &endp, 10);
     if (endp == buf) return 0;
-    return (int64_t)v;
+    return (A68Int)v;
 }
 
 double __a68_read_real(void) {
@@ -1504,7 +1516,7 @@ A68Vec __a68_read_line(void) {
     a68_std_init();
     size_t cap = 128;
     size_t len = 0;
-    uint8_t *buf = (uint8_t *)__a68_alloc((int64_t)cap);
+    uint8_t *buf = (uint8_t *)__a68_alloc((A68Int)cap);
     int32_t c;
     while ((c = pir_bf_getc(&g_bf_stdin)) >= 0 && c != '\n') {
         if (c == '\r') continue;
@@ -1519,7 +1531,7 @@ A68Vec __a68_read_line(void) {
     buf[len] = 0;
     A68Vec v;
     v.ptr = buf;
-    v.len = (int64_t)len;
+    v.len = (A68Int)len;
     return v;
 }
 
@@ -1527,11 +1539,11 @@ A68Vec __a68_read_line(void) {
 /* Algol 68 Math & Numeric Operators                                         */
 /* ========================================================================= */
 
-int64_t __a68_ipow(int64_t base, int64_t exp) {
+A68Int __a68_ipow(A68Int base, A68Int exp) {
     if (exp < 0) return 0;
-    int64_t res = 1;
-    int64_t b = base;
-    uint64_t e = (uint64_t)exp;
+    A68Int res = 1;
+    A68Int b = base;
+    A68UInt e = (A68UInt)exp;
     while (e > 0) {
         if (e & 1u) res *= b;
         b *= b;
@@ -1544,16 +1556,16 @@ double __a68_rpow(double base, double exp) {
     return pow(base, exp);
 }
 
-double __a68_ripow(double base, int64_t exp) {
+double __a68_ripow(double base, A68Int exp) {
     return pow(base, (double)exp);
 }
 
-int64_t __a68_entier(double x) {
-    return (int64_t)floor(x);
+A68Int __a68_entier(double x) {
+    return (A68Int)floor(x);
 }
 
-int64_t __a68_round(double x) {
-    return (int64_t)llround(x);
+A68Int __a68_round(double x) {
+    return (A68Int)llround(x);
 }
 
 double __a68_sin(double x)    { return sin(x); }
@@ -1593,7 +1605,7 @@ void __a68_trap_divzero(void) {
     __a68_trap_div0();
 }
 
-void *__a68_memmove(void *dst, const void *src, int64_t n) {
+void *__a68_memmove(void *dst, const void *src, A68Int n) {
     if (n <= 0 || !dst || !src) return dst;
     return memmove(dst, src, (size_t)n);
 }

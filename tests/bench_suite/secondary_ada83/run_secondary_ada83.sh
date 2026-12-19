@@ -34,6 +34,10 @@ OUT_TSV="${OUT_TSV:-$RESULTS_DIR/secondary_ada83_${OPT#-}.tsv}"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/pirc_sec_ada.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
+STATS_REPORT="$TMP/stats_report"
+cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -Wconversion -Wshadow \
+    "$SUITE_DIR/lib/stats_report.c" -o "$STATS_REPORT" -lm
+
 GNATMAKE="$(pir_find_tool gnatmake || true)"
 if [ "${GNAT:-}" = "none" ]; then GNATMAKE=""; fi
 
@@ -115,6 +119,6 @@ done
 
 BASE_ADA="${GNATMAKE:+gnat}"
 [ -z "$BASE_ADA" ] && BASE_ADA="pirc"
-python3 "$SUITE_DIR/lib/stats_report.py" mainframe "$OUT_TSV" "$BASE_ADA"
+"$STATS_REPORT" mainframe "$OUT_TSV" "$BASE_ADA"
 echo ""
 echo "Results written to: $OUT_TSV"

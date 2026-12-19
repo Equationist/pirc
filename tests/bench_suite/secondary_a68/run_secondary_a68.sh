@@ -41,6 +41,10 @@ OUT_TSV="${OUT_TSV:-$RESULTS_DIR/secondary_a68.tsv}"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/pirc_sec_a68.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
+STATS_REPORT="$TMP/stats_report"
+cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -Wconversion -Wshadow \
+    "$SUITE_DIR/lib/stats_report.c" -o "$STATS_REPORT" -lm
+
 echo "=== Secondary Algol 68RS Benchmark Suite (target=${TARGET}, opt=${OPT}) ==="
 echo "  pirc: $("$PIRC" --version)"
 echo "  ga68: ${GA68:-not installed (comparing a68-pir -O0 vs -O2 vs -O3)}"
@@ -51,23 +55,7 @@ printf "benchmark\tcompiler\tmedian_ms\tmin_ms\tcode_bytes\tchecksum\tstatus\n" 
 get_text_size() { size "$1" 2>/dev/null | awk 'NR==2{print $1}' || echo 0; }
 
 time_binary() {
-    python3 - "$1" <<'PY'
-import subprocess, sys, time
-bin_path = sys.argv[1]
-r = subprocess.run([bin_path], capture_output=True, text=True, check=True)
-chk = ""
-for tok in r.stdout.split():
-    if tok.startswith("CHK="):
-        chk = tok.split("=", 1)[1]
-times = []
-for _ in range(5):
-    t0 = time.perf_counter_ns()
-    subprocess.run([bin_path], capture_output=True, text=True, check=True)
-    t1 = time.perf_counter_ns()
-    times.append((t1 - t0) / 1e6)
-times.sort()
-print(f"{times[len(times)//2]:.3f} {times[0]:.3f} {chk}")
-PY
+    "$STATS_REPORT" time-binary "$1"
 }
 
 # Convert Algol 68RS PROGRAM ... CONTEXT VOID USE standard ... FINISH to RR Algol 68 for ga68
@@ -135,6 +123,6 @@ done
 
 BASE_A68="${GA68:+ga68}"
 [ -z "$BASE_A68" ] && BASE_A68="pirc_O0"
-python3 "$SUITE_DIR/lib/stats_report.py" mainframe "$OUT_TSV" "$BASE_A68"
+"$STATS_REPORT" mainframe "$OUT_TSV" "$BASE_A68"
 echo ""
 echo "Results written to: $OUT_TSV"

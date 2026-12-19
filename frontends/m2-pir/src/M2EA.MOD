@@ -391,7 +391,7 @@ IMPLEMENTATION MODULE M2EA; (* Hermann Seiler 19.4.85 / 10.6.86 / 21.3.91 *)
     skipLbl := NewLabel();
     rhsLbl := NewLabel();
     sp := NewReg();
-    EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(slot); ELn;
+    EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(slot); EStr(" [inbounds]"); ELn;
     EStr("    store.i8 0, "); EReg(sp); EStr(", align 1"); ELn;
     EStr("    br "); EReg(c); EStr(", "); ELbl(rhsLbl); EStr(", "); ELbl(skipLbl); ELn;
     blockTerm := TRUE;
@@ -429,7 +429,7 @@ IMPLEMENTATION MODULE M2EA; (* Hermann Seiler 19.4.85 / 10.6.86 / 21.3.91 *)
     skipLbl := NewLabel();
     rhsLbl := NewLabel();
     sp := NewReg();
-    EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(slot); ELn;
+    EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(slot); EStr(" [inbounds]"); ELn;
     EStr("    store.i8 1, "); EReg(sp); EStr(", align 1"); ELn;
     EStr("    br "); EReg(c); EStr(", "); ELbl(skipLbl); EStr(", "); ELbl(rhsLbl); ELn;
     blockTerm := TRUE;
@@ -573,7 +573,7 @@ IMPLEMENTATION MODULE M2EA; (* Hermann Seiler 19.4.85 / 10.6.86 / 21.3.91 *)
     p := EmitAddr(x);
     slot := AllocFrame(PtrSize, TypeAlign(addrtyp));
     sp := NewReg();
-    EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(slot); ELn;
+    EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(slot); EStr(" [inbounds]"); ELn;
     EStr("    store.ptr "); EReg(p); EStr(", "); EReg(sp); EStr(", align "); EInt(TypeAlign(addrtyp)); ELn;
     wtab[wlev].slotOff := slot;
     wtab[wlev].recTyp := x.typ;
@@ -741,11 +741,11 @@ IMPLEMENTATION MODULE M2EA; (* Hermann Seiler 19.4.85 / 10.6.86 / 21.3.91 *)
     EnsureOpenBlock;
     cy := LoadBool(y);
     sp := NewReg();
-    EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(slot); ELn;
+    EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(slot); EStr(" [inbounds]"); ELn;
     EStr("    store.i8 "); EReg(cy); EStr(", "); EReg(sp); EStr(", align 1"); ELn;
     EmitLabelDef(skipLbl);
     sp2 := NewReg();
-    EStr("    "); EReg(sp2); EStr(" = ptr_add.iptr %fp, "); EInt(slot); ELn;
+    EStr("    "); EReg(sp2); EStr(" = ptr_add.iptr %fp, "); EInt(slot); EStr(" [inbounds]"); ELn;
     res := NewReg();
     EStr("    "); EReg(res); EStr(" = load.i8 "); EReg(sp2); EStr(", align 1"); ELn;
     x.mode := regMd; x.reg := res; x.typ := booltyp;

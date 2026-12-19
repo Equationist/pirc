@@ -568,6 +568,11 @@ MODULE ORL; (* PIR v1.0.0 HIR Module & Text Emitter for o7-pir, 2026 *)
           PirTypeName(obj.type.base, rty);
           BufStr(declBuf, rty);
           BufCcC(declBuf);
+          IF StrEq(key, "OR__ORRT__Trap") THEN
+            BufStr(declBuf, ", noreturn, nounwind")
+          ELSE
+            BufStr(declBuf, ", nounwind")
+          END ;
           PirExtAttr(obj.type.base, rext);
           IF rext[0] # 0X THEN BufStr(declBuf, ", "); BufStr(declBuf, rext) END ;
           BufCh(declBuf, 0AX)
@@ -591,6 +596,7 @@ MODULE ORL; (* PIR v1.0.0 HIR Module & Text Emitter for o7-pir, 2026 *)
           BufModInitSym(declBuf, mno);
           BufStr(declBuf, " () : void");
           BufCcC(declBuf);
+          BufStr(declBuf, ", nounwind");
           BufCh(declBuf, 0AX)
         END
       END
@@ -605,6 +611,11 @@ MODULE ORL; (* PIR v1.0.0 HIR Module & Text Emitter for o7-pir, 2026 *)
       BufCh(declBuf, " ");
       BufStr(declBuf, sig);
       BufCcC(declBuf);
+      IF StrEq(name, "OR__ORRT__Trap") THEN
+        BufStr(declBuf, ", noreturn, nounwind")
+      ELSE
+        BufStr(declBuf, ", nounwind")
+      END ;
       BufCh(declBuf, 0AX)
     END
   END EnsureRtFunc;
@@ -643,6 +654,7 @@ MODULE ORL; (* PIR v1.0.0 HIR Module & Text Emitter for o7-pir, 2026 *)
     AppendCh(s, pos, 22X, overflow);
     AppendCh(s, pos, "c", overflow);
     AppendCh(s, pos, 22X, overflow);
+    AppendStr(s, pos, ", nounwind", overflow);
     PirExtAttr(resTyp, ext);
     IF ext[0] # 0X THEN
       AppendStr(s, pos, ", ", overflow);
@@ -884,6 +896,7 @@ MODULE ORL; (* PIR v1.0.0 HIR Module & Text Emitter for o7-pir, 2026 *)
     PirTypeName(proc.type.base, rty);
     BufStr(hdrBuf, rty);
     BufCcC(hdrBuf);
+    BufStr(hdrBuf, ", nounwind");
     PirExtAttr(proc.type.base, rext);
     IF rext[0] # 0X THEN BufStr(hdrBuf, ", "); BufStr(hdrBuf, rext) END ;
     BufCh(hdrBuf, 0AX)
@@ -905,6 +918,7 @@ MODULE ORL; (* PIR v1.0.0 HIR Module & Text Emitter for o7-pir, 2026 *)
     BufModInitSym(hdrBuf, 0);
     BufStr(hdrBuf, " () : void");
     BufCcC(hdrBuf);
+    BufStr(hdrBuf, ", nounwind");
     BufCh(hdrBuf, 0AX);
 
     (* Guard against duplicate initialization in diamond imports *)
@@ -961,7 +975,7 @@ MODULE ORL; (* PIR v1.0.0 HIR Module & Text Emitter for o7-pir, 2026 *)
     EnsureRtFunc("OR__ORRT__Init", "(%argc: i32 signext, %argv: ptr) : void");
     BufStr(codeBuf, ".proc export @main (%argc: i32 signext, %argv: ptr) : i32");
     BufCcC(codeBuf);
-    BufStr(codeBuf, ", signext");
+    BufStr(codeBuf, ", nounwind, signext");
     BufCh(codeBuf, 0AX);
     BufStr(codeBuf, "entry:"); BufCh(codeBuf, 0AX);
     BufStr(codeBuf, "    call @OR__ORRT__Init(%argc, %argv)"); BufCh(codeBuf, 0AX);

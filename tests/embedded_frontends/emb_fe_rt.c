@@ -85,10 +85,16 @@ int s_rnge(char *varn, int offset, char *procn, int line) {
 }
 
 /* ---- Algol 68 minimal bare-metal runtime stubs (checks enabled) ---- */
+#if UINTPTR_MAX <= 0xffffffffu
+typedef int32_t a68_int_t;
+#else
+typedef int64_t a68_int_t;
+#endif
+
 static uint8_t a68_heap[8192] __attribute__((aligned(8)));
 static size_t  a68_hp = 0;
 
-void *__a68_alloc(int64_t sz) {
+void *__a68_alloc(a68_int_t sz) {
     size_t n = (sz > 0) ? (size_t)sz : 8u;
     n = (n + 7u) & ~(size_t)7u;
     if (a68_hp + n > sizeof(a68_heap)) __builtin_trap();
@@ -97,19 +103,19 @@ void *__a68_alloc(int64_t sz) {
     return p;
 }
 
-void *__a68_alloc_zero(int64_t sz) {
+void *__a68_alloc_zero(a68_int_t sz) {
     size_t n = (sz > 0) ? (size_t)sz : 8u;
-    void *p = __a68_alloc((int64_t)n);
+    void *p = __a68_alloc((a68_int_t)n);
     memset(p, 0, n);
     return p;
 }
 
-void *__a68_memmove(void *dst, const void *src, int64_t n) {
+void *__a68_memmove(void *dst, const void *src, a68_int_t n) {
     if (n > 0) memmove(dst, src, (size_t)n);
     return dst;
 }
 
-void __a68_trap_bounds(int64_t idx, int64_t lo, int64_t hi) {
+void __a68_trap_bounds(a68_int_t idx, a68_int_t lo, a68_int_t hi) {
     (void)idx; (void)lo; (void)hi;
     __builtin_trap();
 }
@@ -125,7 +131,7 @@ void _libga68_bounds(const char *file, unsigned int line, int idx, int lo, int h
 }
 
 void *_libga68_malloc(size_t sz) {
-    return __a68_alloc((int64_t)sz);
+    return __a68_alloc((a68_int_t)sz);
 }
 
 /* ---- GCC gm2 minimal bare-metal module registration stubs ---- */

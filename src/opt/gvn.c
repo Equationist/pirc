@@ -1121,6 +1121,19 @@ static void propagate_int_imms(GvnCtx *ctx, PirInst *ins) {
     }
 }
 
+static uint64_t gvn_range_known_zero_bits(const GvnCtx *ctx, PirOperand op, uint32_t bits) {
+    if (bits == 0u || bits > 64u) return 0u;
+    int64_t rlo = 0, rhi = 0;
+    if (!gvn_get_srange(ctx, op, bits, &rlo, &rhi) || rlo < 0) return 0u;
+    uint64_t tmask = pir_mask_bits(bits);
+    uint64_t uhi = (uint64_t)rhi & tmask;
+    if (uhi == 0u) return tmask;
+    uint32_t top = 0u;
+    uint64_t tmp = uhi;
+    while (tmp > 1u) { tmp >>= 1u; top++; }
+    return (top + 1u < bits) ? ((~((UINT64_C(2) << top) - 1u)) & tmask) : 0u;
+}
+
 static uint64_t gvn_known_zero_bits_rec(const GvnCtx *ctx, PirOperand op, uint32_t bits, int depth,
                                         PirValueId assume_v, uint64_t assume_kz) {
     if (bits == 0u || bits > 64u || depth > 5) return 0u;
@@ -1147,6 +1160,8 @@ static uint64_t gvn_known_zero_bits_rec(const GvnCtx *ctx, PirOperand op, uint32
         return (~ctx->consts[v].bits) & tmask;
     }
     if (v >= ctx->fn->values.len) return 0u;
+    uint64_t range_kz = allow_ranges ? gvn_range_known_zero_bits(ctx, op, bits) : 0u;
+    if (range_kz == tmask) return tmask;
     PirInstId did = ctx->fn->values.data[v].def_inst;
     if (did == PIR_INVALID_ID) {
         /* 1-step inductive known-zero invariant for 2-predecessor block parameters. */
@@ -1175,17 +1190,17 @@ static uint64_t gvn_known_zero_bits_rec(const GvnCtx *ctx, PirOperand op, uint32
                     if (m0 == 0u) continue;
                     uint64_t m1 = gvn_known_zero_bits_rec(ctx, incs[back_i], bits, depth + 1, v, m0);
                     uint64_t m = m0 & m1;
-                    if (m == m0) return m & tmask;
+                    if (m == m0) return (m | range_kz) & tmask;
                     if (m != 0u) {
                         uint64_t m2 = gvn_known_zero_bits_rec(ctx, incs[back_i], bits, depth + 1, v, m);
-                        if ((m2 & m) == m) return m & tmask;
+                        if ((m2 & m) == m) return (m | range_kz) & tmask;
                     }
                 }
             }
         }
-        return 0u;
+        return range_kz;
     }
-    if (did >= ctx->fn->insts.len) return 0u;
+    if (did >= ctx->fn->insts.len) return range_kz;
     const PirInst *d = &ctx->fn->insts.data[did];
 
     if (d->op == PIR_OP_ZEXT && d->operand_count == 1u) {
@@ -1250,11 +1265,12 @@ static uint64_t gvn_known_zero_bits_rec(const GvnCtx *ctx, PirOperand op, uint32
     if (d->ty.kind == PIR_TYPE_SCALAR && is_bool_producing_op(d->op)) {
         return (~UINT64_C(1)) & tmask;
     }
-    return 0u;
+    return range_kz;
 }
 
 static uint64_t gvn_known_zero_bits_op(const GvnCtx *ctx, PirOperand op, uint32_t bits, int depth) {
-    return gvn_known_zero_bits_rec(ctx, op, bits, depth, PIR_INVALID_ID, 0u);
+    return gvn_known_zero_bits_rec(ctx, op, bits, depth, PIR_INVALID_ID, 0u) |
+           gvn_range_known_zero_bits(ctx, op, bits);
 }
 
 static bool gvn_is_known_nonneg(const GvnCtx *ctx, const PirInst *d, uint32_t bits) {
@@ -1416,16 +1432,28 @@ static bool gvn_fold_cast(GvnCtx *ctx, PirInst *ins, PirValueId res) {
             }
         }
     }
-    if (ins->op == PIR_OP_ZEXT && d->op == PIR_OP_TRUNC &&
+    if ((ins->op == PIR_OP_ZEXT || ins->op == PIR_OP_SEXT) && d->op == PIR_OP_TRUNC &&
         d->operand_count == 1u && d->operands[0].kind == PIR_OPER_VAL &&
         pir_type_eq(d->operands[0].type, ins->ty)) {
         uint32_t mid_bits = pir_scalar_int_bits(d->ty);
         PirValueId xv = resolve_alias(ctx, d->operands[0].u.val);
         if (mid_bits > 0u && mid_bits < dst_bits && xv < ctx->nvals) {
-            uint64_t mid_mask = pir_mask_bits(mid_bits);
-            uint64_t dst_mask = pir_mask_bits(dst_bits);
-            uint64_t kz = gvn_known_zero_bits_op(ctx, d->operands[0], dst_bits, 0);
-            if (((~mid_mask) & dst_mask & (~kz)) == 0u) {
+            bool no_loss = false;
+            if (ins->op == PIR_OP_ZEXT) {
+                uint64_t mid_mask = pir_mask_bits(mid_bits);
+                uint64_t dst_mask = pir_mask_bits(dst_bits);
+                uint64_t kz = gvn_known_zero_bits_op(ctx, d->operands[0], dst_bits, 0);
+                if (((~mid_mask) & dst_mask & (~kz)) == 0u) {
+                    no_loss = true;
+                }
+            } else {
+                int64_t xlo = 0, xhi = 0;
+                if (gvn_get_srange(ctx, d->operands[0], dst_bits, &xlo, &xhi) &&
+                    xlo >= gvn_smin(mid_bits) && xhi <= gvn_smax(mid_bits)) {
+                    no_loss = true;
+                }
+            }
+            if (no_loss) {
                 gvn_set_alias(ctx, res, xv);
                 return true;
             }
@@ -2947,6 +2975,14 @@ static bool gvn_fold_arith_sr(GvnCtx *ctx, PirBlockId blk_id, uint32_t *j_io,
         if (has_b && (cb & (uint64_t)(bits - 1u)) == 0u && a.kind == PIR_OPER_VAL) {
             gvn_alias_and_neutralize(ctx, ins, res, a.u.val);
             return true;
+        }
+        if (ctx->lower_divrem && !has_b && b.kind == PIR_OPER_VAL &&
+            (ins->flags & PIR_FLAG_UNSAFE) == 0u) {
+            int64_t slo = 0, shi = 0;
+            if (gvn_get_srange(ctx, b, bits, &slo, &shi) &&
+                slo >= 0 && shi < (int64_t)bits) {
+                ins->flags |= PIR_FLAG_UNSAFE;
+            }
         }
     }
     if (ins->op == PIR_OP_ROTL || ins->op == PIR_OP_ROTR) {
@@ -4731,9 +4767,16 @@ static void gvn_apply_loop_iv_ranges(GvnCtx *ctx, PirBlockId b) {
         bool is_iv_add = (bd->op == PIR_OP_ADD || (bd->op == PIR_OP_ADD_OVF_S && bd->results[0] == bv));
         bool is_iv_sub = (bd->op == PIR_OP_SUB || (bd->op == PIR_OP_SUB_OVF_S && bd->results[0] == bv));
         if ((!is_iv_add && !is_iv_sub) || bd->operand_count != 2u) {
-            /* Non-IV self-bounded loop-carried recurrence (e.g. PRNG Seed := (...) mod M). */
+            /* Non-IV self-bounded loop-carried recurrence (e.g. PRNG Seed := (...) mod M,
+             * or truncated narrow-integer IV backedges like zext(trunc(add b, 1))). */
             int64_t blo = smin, bhi = smax;
-            if (gvn_static_val_range(ctx, bt->args[k], bits, &blo, &bhi, 0)) {
+            bool has_b = gvn_static_val_range(ctx, bt->args[k], bits, &blo, &bhi, 0);
+            if (latch_cmp) {
+                int64_t prev_lo = blo, prev_hi = bhi;
+                gvn_tighten_from_guard(ctx, bv, bits, latch_cmp, latch_cmp_true, &blo, &bhi);
+                if (blo != prev_lo || bhi != prev_hi) has_b = true;
+            }
+            if (has_b) {
                 int64_t ulo = (ilo < blo) ? ilo : blo;
                 int64_t uhi = (ihi > bhi) ? ihi : bhi;
                 if (ulo > smin || uhi < smax) {

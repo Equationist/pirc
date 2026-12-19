@@ -5,7 +5,7 @@
 # Mainframe C Benchmark Suite Runner (x86_64 & AArch64):
 #   Compares cc-pir/pirc against Clang and GNU GCC on real-world C libraries:
 #     zlib, lz4, monocypher, lua, cblas, yyjson, xxhash, kissfft, libxml2,
-#     bzip2, zstd, pcre2, libtommath, stb, sqlite3
+#     bzip2, zstd, pcre2, libbf, stb, sqlite3
 #
 # Env knobs:
 #   ARCH=aarch64|x86_64   Target architecture (default: host arch)
@@ -81,6 +81,10 @@ OUT_TSV="${OUT_TSV:-$RESULTS_DIR/mainframe_c_${ARCH}.tsv}"
 
 TMPB="$(mktemp -d "${TMPDIR:-/tmp}/pirc_mfc.XXXXXX")"
 trap 'rm -rf "$TMPB"' EXIT
+
+STATS_REPORT="$TMPB/stats_report"
+cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -Wconversion -Wshadow \
+    "$SUITE_DIR/lib/stats_report.c" -o "$STATS_REPORT" -lm
 
 want_bench() {
     [ "$BENCHES" = "all" ] && return 0
@@ -191,17 +195,8 @@ compile_and_link() {
         local obj="$odir/f_${idx}.o"
         case "$cname" in
             pirc)
-                if [ -n "$CAPS" ]; then
-                    local pir="$odir/f_${idx}.pir"
-                    "$CC_PIR" ${CC_PIR_ARCH_FLAGS[@]+"${CC_PIR_ARCH_FLAGS[@]}"} \
-                        --pirc="$PIRC" --emit-pir -S ${cflags[@]+"${cflags[@]}"} "$s" -o "$pir" 2>"$TMPB/cerr.txt" || return 1
-                    local ptgt=""
-                    if [ "$PIR_HOST_OS" = "Darwin" ]; then ptgt="${ARCH}-apple-darwin"; else ptgt="${ARCH}-unknown-linux-gnu"; fi
-                    "$PIRC" --target="$ptgt" --caps="$CAPS" "$OPT" -c "$pir" -o "$obj" 2>"$TMPB/cerr.txt" || return 1
-                else
-                    "$CC_PIR" ${CC_PIR_ARCH_FLAGS[@]+"${CC_PIR_ARCH_FLAGS[@]}"} \
-                        --pirc="$PIRC" "$OPT" ${cflags[@]+"${cflags[@]}"} -c "$s" -o "$obj" 2>"$TMPB/cerr.txt" || return 1
-                fi
+                "$CC_PIR" ${CC_PIR_ARCH_FLAGS[@]+"${CC_PIR_ARCH_FLAGS[@]}"} \
+                    --pirc="$PIRC" "$OPT" ${CAPS:+--caps="$CAPS"} ${cflags[@]+"${cflags[@]}"} -c "$s" -o "$obj" 2>"$TMPB/cerr.txt" || return 1
                 ;;
             clang)
                 local extra=()
@@ -268,7 +263,7 @@ run_one_bench() {
         if [ "$rc" -ne 0 ]; then
             echo "  [$bname/$comp] RUN FAIL (rc=$rc)"
             cat "$TMPB/rerr.txt" | head -n 5 | sed 's/^/    /'
-            printf "%s\t%s\t0\t0\t%s\t\tRUN_FAIL\n" "$bname" "$comp" "$sz" >> "$OUT_TSV"
+            printf "%s\t%s\t0\t0\t%s\t\tRUN_FAIL(rc=%s)\n" "$bname" "$comp" "$sz" "$rc" >> "$OUT_TSV"
             continue
         fi
         local med min chk
@@ -427,13 +422,12 @@ if want_bench pcre2; then
         "${PCRE2_SRCS[@]}"
 fi
 
-# 13. LibTomMath (arbitrary-precision bignum arithmetic & Montgomery modexp)
-if want_bench libtommath; then
-    LTM="$UP/libtommath"
-    LTM_SRCS=("$LTM"/bn_*.c "$SCRIPT_DIR/bench_libtommath.c")
-    run_one_bench libtommath \
-        -I"$LTM" -- \
-        "${LTM_SRCS[@]}"
+# 13. LibBF (arbitrary-precision floating-point & integer arithmetic, Chudnovsky pi, NTT mul)
+if want_bench libbf; then
+    BF="$UP/libbf"
+    run_one_bench libbf \
+        -I"$BF" -U__AVX2__ -- \
+        "$BF/cutils.c" "$BF/libbf.c" "$SCRIPT_DIR/bench_libbf.c"
 fi
 
 # 14. stb (Perlin texture synthesis, PNG/JPEG encode & decode, DXT5 compression)
@@ -453,6 +447,6 @@ if want_bench sqlite3; then
         "$SQ/sqlite3.c" "$SCRIPT_DIR/bench_sqlite3.c"
 fi
 
-python3 "$SUITE_DIR/lib/stats_report.py" mainframe "$OUT_TSV" clang
+"$STATS_REPORT" mainframe "$OUT_TSV" clang
 echo ""
 echo "Results written to: $OUT_TSV"

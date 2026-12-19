@@ -110,17 +110,20 @@ MODE PREC = STRUCT(INT tag, a, b, c, d, e, ID nm, REF VECTOR[]CHAR s),
      PKEEP = STRUCT(INT decno, mode),
      PIDINFO = STRUCT(BOOL def, INT decno, mode, iddtp, ownr, ffld, alid,
                       BOOL isglob, isimp, isalien, INT impidx, rdenidx,
-                      ID name, REF VECTOR[]CHAR asym),
+                      ID name, REF VECTOR[]CHAR asym,
+                      BOOL hasconst, INT cval, vecbuf, veclen),
      PLABINFO = STRUCT(BOOL def, INT labno, ownr, alias, BOOL nonloc, emitted),
      PROUT = STRUCT(INT ridx, rdenno, mode, props, maxname, parentr, depth,
                     BOOL hasch, heapfr, hasnl,
                     ID name,
                     REF VECTOR[]INT fdecs, INT nfdecs,
-                    REF VECTOR[]INT nllabs, INT nnllabs),
+                    REF VECTOR[]INT nllabs, INT nnllabs,
+                    INT genupb, genem),
      PSTRC = STRUCT(INT id, REF VECTOR[]CHAR bytes),
      PEXTC = STRUCT(BOOL issig, INT mode, REF VECTOR[]CHAR sym, INT sigbuf),
      PVAL = STRUCT(INT kind, mode, vreg, extra, krden, kalien,
-                   REF VECTOR[]PVAL items, INT nitems),
+                   REF VECTOR[]PVAL items, INT nitems,
+                   BOOL hasconst, INT cval, vbuf, vlen),
      PANS = STRUCT(INT mode, slotv, exitl, BOOL hasslot, wantdir, hasdir, PVAL dval);
 
 { ---- Global Compiler State ---- }
@@ -130,6 +133,11 @@ INT p_ptrsz := 8;
 INT p_ptral := 8;
 INT p_i64al := 8;
 INT p_i32al := 4;
+INT p_intsz := 8;
+INT p_intal := 8;
+BOOL p_mod_hasnl := FALSE;
+INT p_loop_depth := 0;
+BOOL p_cur_indcall := FALSE;
 
 ID p_modname;
 INT p_modtype := 0;
@@ -229,8 +237,44 @@ PROC p_clamp_al = (INT al) INT:
 PROC b_al64 = (INT bid) VOID:
     (b_puts(bid, ", align "); b_puti(bid, p_i64al); b_nl(bid));
 
+PROC b_intty = (INT bid) VOID:
+    b_puts(bid, IF p_intsz = 4 THEN "i32" ELSE "i64" FI);
+
+PROC b_alint = (INT bid) VOID:
+    (b_puts(bid, ", align "); b_puti(bid, p_intal); b_nl(bid));
+
+PROC p_vec_al = INT:
+    IF p_ptral > p_intal THEN p_ptral ELSE p_intal FI;
+
+PROC p_dim_sz = INT:
+    p_intsz * 3;
+
 PROC b_alptr = (INT bid) VOID:
     (b_puts(bid, ", align "); b_puti(bid, p_ptral); b_nl(bid));
+
+PROC p_parse_int_lit = (VECTOR[]CHAR nu) INT:
+BEGIN
+    INT base := 10, start := 1;
+    IF UPB nu > 0 THEN
+        CHAR c1 = nu[1];
+        IF c1 = "2" THEN base := 2; start := 2
+        ELIF c1 = "4" THEN base := 4; start := 2
+        ELIF c1 = "8" THEN base := 8; start := 2
+        ELIF c1 = "a" THEN base := 10; start := 2
+        ELIF c1 = "g" THEN base := 16; start := 2
+        FI
+    FI;
+    INT val := 0;
+    FOR i FROM start TO UPB nu DO
+        INT ac = ABS nu[i]; INT d := -1;
+        IF ac >= 48 ANDTH ac <= 57 THEN d := ac - 48
+        ELIF ac >= 97 ANDTH ac <= 102 THEN d := ac - 97 + 10
+        ELIF ac >= 65 ANDTH ac <= 70 THEN d := ac - 65 + 10
+        FI;
+        IF d >= 0 ANDTH d < base THEN val := val * base + d FI
+    OD;
+    val
+END;
 
 PROC p_copy_vec = (VECTOR[]CHAR src) REF VECTOR[]CHAR:
 BEGIN
@@ -688,11 +732,11 @@ PROC p_msize = (INT m) INT:
 BEGIN
     INT cm = p_mcanon(m);
     IF cm <= 0 THEN 0
-    ELIF p_mfirmvec(cm) THEN p_alignup(p_ptrsz, p_i64al) + 8
+    ELIF p_mfirmvec(cm) THEN p_alignup(p_alignup(p_ptrsz, p_intal) + p_intsz, p_vec_al)
     ELIF p_mfirmrow(cm) THEN
         INT b = p_mbase(cm);
         INT nods = IF cnt OF p_modes[b] > 0 THEN cnt OF p_modes[b] ELSE 1 FI;
-        p_alignup(p_ptrsz, p_i64al) + nods * 24
+        p_alignup(p_alignup(p_ptrsz, p_intal) + nods * p_dim_sz, p_vec_al)
     ELIF p_mrefs(cm) > 0 THEN p_ptrsz
     ELSE
         INT b = p_mbase(cm);
@@ -706,7 +750,7 @@ PROC p_malign = (INT m) INT:
 BEGIN
     INT cm = p_mcanon(m);
     IF cm <= 0 THEN 1
-    ELIF p_mfirmarr(cm) THEN p_i64al
+    ELIF p_mfirmarr(cm) THEN p_vec_al
     ELIF p_mrefs(cm) > 0 THEN p_ptral
     ELSE
         INT b = p_mbase(cm);
@@ -717,6 +761,15 @@ BEGIN
         FI
     FI
 END;
+
+PROC p_const_fits = (INT cm, cv) BOOL:
+IF cm = pm_bool OREL cm = pm_char THEN cv >= 0 ANDTH cv <= 255
+ELIF p_msize(cm) = 4 THEN
+    IF p_mbits(cm) THEN cv >= 0 ANDTH cv <= 4294967295
+    ELSE cv >= -2147483648 ANDTH cv <= 2147483647
+    FI
+ELSE TRUE
+FI;
 
 PROC p_compute_layout = (INT b) VOID:
 IF b > 0 ANDTH b <= p_nmodes THEN
@@ -732,8 +785,9 @@ IF b > 0 ANDTH b <= p_nmodes THEN
             INT pr = prim OF rm;
             IF pr = pm_bool OREL pr = pm_char THEN sz OF rm := 1; al OF rm := 1
             ELIF pr = pm_sbits OREL pr = pm_sint OREL pr = pm_sreal THEN sz OF rm := 4; al OF rm := p_i32al
-            ELIF (pr >= pm_bits ANDTH pr <= pm_llbits) OREL
-                 (pr >= pm_int ANDTH pr <= pm_llint) OREL
+            ELIF pr = pm_bits OREL pr = pm_int THEN sz OF rm := p_intsz; al OF rm := p_intal
+            ELIF pr = pm_lbits OREL pr = pm_llbits OREL
+                 pr = pm_lint OREL pr = pm_llint OREL
                  (pr >= pm_real ANDTH pr <= pm_llreal) THEN sz OF rm := 8; al OF rm := p_i64al
             ELIF pr = pm_format OREL pr = pm_nil THEN sz OF rm := p_ptrsz; al OF rm := p_ptral
             ELSE sz OF rm := 0; al OF rm := 1
@@ -741,12 +795,12 @@ IF b > 0 ANDTH b <= p_nmodes THEN
         ELIF k = mk_prc OREL k = mk_procp THEN
             sz OF rm := p_ptrsz * 2; al OF rm := p_ptral
         ELIF k = mk_vctor THEN
-            sz OF rm := p_alignup(p_ptrsz, p_i64al) + 8; al OF rm := p_i64al
+            sz OF rm := p_alignup(p_alignup(p_ptrsz, p_intal) + p_intsz, p_vec_al); al OF rm := p_vec_al
         ELIF k = mk_sten THEN
-            sz OF rm := p_alignup(p_ptrsz * 2, p_i64al) + 8; al OF rm := p_i64al
+            sz OF rm := p_alignup(p_alignup(p_ptrsz * 2, p_intal) + p_intsz, p_vec_al); al OF rm := p_vec_al
         ELIF k = mk_array THEN
             INT nods = IF cnt OF rm > 0 THEN cnt OF rm ELSE 1 FI;
-            sz OF rm := p_alignup(p_ptrsz, p_i64al) + nods * 24; al OF rm := p_i64al
+            sz OF rm := p_alignup(p_alignup(p_ptrsz, p_intal) + nods * p_dim_sz, p_vec_al); al OF rm := p_vec_al
         ELIF k = mk_istruct THEN
             INT esz := p_msize(elem OF rm);
             INT eal := p_malign(elem OF rm);
@@ -767,14 +821,16 @@ IF b > 0 ANDTH b <= p_nmodes THEN
             sz OF rm := p_alignup(IF off > 0 THEN off ELSE 1 FI, maxal);
             al OF rm := maxal
         ELIF k = mk_unn THEN
-            INT maxsz := 8;
+            INT maxsz := p_intsz, maxal := p_intal;
             FOR i TO cnt OF rm DO
-                INT asz = p_msize((list OF rm)[i]);
-                IF asz > maxsz THEN maxsz := asz FI
+                INT am = (list OF rm)[i];
+                INT asz = p_msize(am), aal = p_malign(am);
+                IF asz > maxsz THEN maxsz := asz FI;
+                IF aal > maxal THEN maxal := aal FI
             OD;
-            upay OF rm := p_alignup(maxsz, p_i64al);
-            sz OF rm := 8 + upay OF rm;
-            al OF rm := p_i64al
+            upay OF rm := p_alignup(maxsz, maxal);
+            sz OF rm := p_alignup(p_intsz, maxal) + upay OF rm;
+            al OF rm := maxal
         ELIF k = mk_sameas THEN
             INT c = p_mcanon(b);
             sz OF rm := p_msize(c);
@@ -800,7 +856,7 @@ BEGIN
     ELIF p_mrefs(cm) > 0 THEN b_puts(bid, "ptr")
     ELSE
         INT b = p_mbase(cm);
-        IF b <= 0 OREL b > p_nmodes THEN b_puts(bid, "i64")
+        IF b <= 0 OREL b > p_nmodes THEN b_intty(bid)
         ELSE
             p_compute_layout(b);
             INT k = kind OF p_modes[b];
@@ -808,8 +864,9 @@ BEGIN
                 INT pr = prim OF p_modes[b];
                 IF pr = pm_bool OREL pr = pm_char THEN b_puts(bid, "i8")
                 ELIF pr = pm_sbits OREL pr = pm_sint THEN b_puts(bid, "i32")
-                ELIF (pr >= pm_bits ANDTH pr <= pm_llbits) OREL
-                     (pr >= pm_int ANDTH pr <= pm_llint) THEN b_puts(bid, "i64")
+                ELIF pr = pm_bits OREL pr = pm_int THEN b_intty(bid)
+                ELIF pr = pm_lbits OREL pr = pm_llbits OREL
+                     pr = pm_lint OREL pr = pm_llint THEN b_puts(bid, "i64")
                 ELIF pr = pm_sreal THEN b_puts(bid, "f32")
                 ELIF pr >= pm_real ANDTH pr <= pm_llreal THEN b_puts(bid, "f64")
                 ELIF pr = pm_format OREL pr = pm_nil THEN b_puts(bid, "ptr")
@@ -869,10 +926,21 @@ IF b > 0 ANDTH b <= p_nmodes THEN
             p_put_mty_nz(b_types, elem OF rm); b_putl(b_types, ")");
             b_putl(b_types, ".endtype")
         ELIF k = mk_unn THEN
-            b_puts(b_types, ".type @a68_m"); b_puti(b_types, b); b_putl(b_types, ", struct");
-            b_putl(b_types, "    .field i64");
-            b_puts(b_types, "    .field array("); b_puti(b_types, upay OF rm); b_putl(b_types, ", i8)");
-            b_putl(b_types, ".endtype")
+            IF al OF rm > p_intal THEN
+                INT poff = p_alignup(p_intsz, al OF rm);
+                b_puts(b_types, ".type @a68_m"); b_puti(b_types, b);
+                b_puts(b_types, ", layout, size "); b_puti(b_types, sz OF rm);
+                b_puts(b_types, ", align "); b_puti(b_types, al OF rm); b_nl(b_types);
+                b_puts(b_types, "    .at 0, "); b_intty(b_types); b_nl(b_types);
+                b_puts(b_types, "    .at "); b_puti(b_types, poff);
+                b_puts(b_types, ", array("); b_puti(b_types, upay OF rm); b_putl(b_types, ", i8)");
+                b_putl(b_types, ".endtype")
+            ELSE
+                b_puts(b_types, ".type @a68_m"); b_puti(b_types, b); b_putl(b_types, ", struct");
+                b_puts(b_types, "    .field "); b_intty(b_types); b_nl(b_types);
+                b_puts(b_types, "    .field array("); b_puti(b_types, upay OF rm); b_putl(b_types, ", i8)");
+                b_putl(b_types, ".endtype")
+            FI
         FI
     FI
 FI;
@@ -881,12 +949,12 @@ PROC p_emit_all_types = VOID:
 BEGIN
     b_putl(b_types, ".type @a68_vec, struct");
     b_putl(b_types, "    .field ptr");
-    b_putl(b_types, "    .field i64");
+    b_puts(b_types, "    .field "); b_intty(b_types); b_nl(b_types);
     b_putl(b_types, ".endtype");
     b_putl(b_types, ".type @a68_dim, struct");
-    b_putl(b_types, "    .field i64");
-    b_putl(b_types, "    .field i64");
-    b_putl(b_types, "    .field i64");
+    b_puts(b_types, "    .field "); b_intty(b_types); b_nl(b_types);
+    b_puts(b_types, "    .field "); b_intty(b_types); b_nl(b_types);
+    b_puts(b_types, "    .field "); b_intty(b_types); b_nl(b_types);
     b_putl(b_types, ".endtype");
     b_putl(b_types, ".type @a68_fn, struct");
     b_putl(b_types, "    .field ptr");
@@ -895,7 +963,7 @@ BEGIN
     b_putl(b_types, ".type @a68_straight, struct");
     b_putl(b_types, "    .field ptr");
     b_putl(b_types, "    .field ptr");
-    b_putl(b_types, "    .field i64");
+    b_puts(b_types, "    .field "); b_intty(b_types); b_nl(b_types);
     b_putl(b_types, ".endtype");
     INT maxn := 4;
     FOR i TO p_nmodes DO
@@ -928,7 +996,8 @@ BEGIN
     FI;
     p_nids +:= 1;
     ID emptyid;
-    p_ids[p_nids] := (FALSE, 0, 0, 0, 0, -1, -1, FALSE, FALSE, FALSE, -1, 0, emptyid, NIL);
+    p_ids[p_nids] := (FALSE, 0, 0, 0, 0, -1, -1, FALSE, FALSE, FALSE, -1, 0,
+                      emptyid, NIL, FALSE, 0, -1, 0);
     p_nids
 END;
 
@@ -977,7 +1046,7 @@ BEGIN
     FI;
     p_nrouts +:= 1;
     ID emptyid;
-    p_routs[p_nrouts] := (p_nrouts, 0, 0, 0, 0, 0, 0, FALSE, FALSE, FALSE, emptyid, NIL, 0, NIL, 0);
+    p_routs[p_nrouts] := (p_nrouts, 0, 0, 0, 0, 0, 0, FALSE, FALSE, FALSE, emptyid, NIL, 0, NIL, 0, -1, 0);
     p_nrouts
 END;
 
@@ -1062,13 +1131,15 @@ BEGIN
             OD
         FI;
         IF ragg THEN
-            b_puts(sb, ") : void, cc "); b_putc(sb, REPR 34); b_puts(sb, "c"); b_putc(sb, REPR 34)
+            b_puts(sb, ") : void, cc "); b_putc(sb, REPR 34); b_puts(sb, "c"); b_putc(sb, REPR 34);
+            b_puts(sb, ", nounwind")
         ELIF p_mcanon(retm) = pm_bool OREL p_mcanon(retm) = pm_char THEN
             b_puts(sb, ") : i8, cc "); b_putc(sb, REPR 34); b_puts(sb, "c"); b_putc(sb, REPR 34);
-            b_puts(sb, ", zeroext")
+            b_puts(sb, ", zeroext, nounwind")
         ELSE
             b_puts(sb, ") : "); p_put_mty(sb, retm);
-            b_puts(sb, ", cc "); b_putc(sb, REPR 34); b_puts(sb, "c"); b_putc(sb, REPR 34)
+            b_puts(sb, ", cc "); b_putc(sb, REPR 34); b_puts(sb, "c"); b_putc(sb, REPR 34);
+            b_puts(sb, ", nounwind")
         FI;
         p_nexts +:= 1;
         p_exts[p_nexts] := (FALSE, pmode, p_copy_vec(sym), sb);
@@ -1202,15 +1273,13 @@ BEGIN
             parentr OF ri := par;
             depth OF ri := depth OF p_routs[par] + 1;
             name OF ri := nm OF r;
-            IF par > 1 THEN
-                hasch OF p_routs[par] := TRUE;
-                IF ABS (BIN (c OF r) AND BIN 8) /= 0 THEN
-                    INT anc := par;
-                    WHILE anc > 1 DO
-                        heapfr OF p_routs[anc] := TRUE;
-                        anc := parentr OF p_routs[anc]
-                    OD
-                FI
+            IF par > 1 ANDTH ABS (BIN (c OF r) AND BIN 8) /= 0 ANDTH
+               ABS (BIN (c OF r) AND BIN 32768) = 0 THEN
+                INT anc := par;
+                WHILE anc > 1 DO
+                    heapfr OF p_routs[anc] := TRUE;
+                    anc := parentr OF p_routs[anc]
+                OD
             FI;
             p_ensure_rden(rdn);
             p_rden2r[rdn + 1] := ridx;
@@ -1254,6 +1323,36 @@ BEGIN
                 p_reg_extc(palien_s, md)
             FI;
             palien_m := 0; palien_s := NIL;
+            IF tp = idd_id ANDTH NOT isalien OF id THEN
+                INT cm = p_mcanon(md);
+                IF cm = pm_bool OREL cm = pm_char OREL p_mint(cm) OREL p_mbits(cm) THEN
+                    IF i > 1 ANDTH tag OF p_ops[i - 1] = rec_num ANDTH
+                       (p_mint(cm) OREL p_mbits(cm)) ANDTH p_mcanon(a OF p_ops[i - 1]) = cm THEN
+                        INT cv = p_parse_int_lit(s OF p_ops[i - 1]);
+                        IF p_const_fits(cm, cv) THEN
+                            hasconst OF id := TRUE; cval OF id := cv
+                        FI
+                    ELIF i > 2 ANDTH tag OF p_ops[i - 1] = rec_oper ANDTH a OF p_ops[i - 1] = op_monop ANDTH
+                         (c OF p_ops[i - 1]) OVER 16 = 1 ANDTH tag OF p_ops[i - 2] = rec_num ANDTH
+                         p_mint(cm) ANDTH p_mcanon(a OF p_ops[i - 2]) = cm THEN
+                        INT cv = -p_parse_int_lit(s OF p_ops[i - 2]);
+                        IF p_const_fits(cm, cv) THEN
+                            hasconst OF id := TRUE; cval OF id := cv
+                        FI
+                    ELIF i > 1 ANDTH tag OF p_ops[i - 1] = rec_bool ANDTH cm = pm_bool THEN
+                        hasconst OF id := TRUE; cval OF id := a OF p_ops[i - 1]
+                    ELIF i > 2 ANDTH tag OF p_ops[i - 1] = rec_chars ANDTH b OF p_ops[i - 1] = 0 ANDTH
+                         UPB s OF p_ops[i - 1] = 1 ANDTH tag OF p_ops[i - 2] = rec_str ANDTH cm = pm_char THEN
+                        hasconst OF id := TRUE; cval OF id := ABS (s OF p_ops[i - 1])[1]
+                    ELIF i > 1 ANDTH tag OF p_ops[i - 1] = rec_id ANDTH b OF p_ops[i - 1] > 0 THEN
+                        INT puid = b OF p_ops[i - 1];
+                        IF puid <= p_nids ANDTH hasconst OF p_ids[puid] ANDTH
+                           p_mcanon(mode OF p_ids[puid]) = cm THEN
+                            hasconst OF id := TRUE; cval OF id := cval OF p_ids[puid]
+                        FI
+                    FI
+                FI
+            FI;
             IF cur = 1 ANDTH tp /= idd_dummy ANDTH NOT isalien OF id THEN
                 IF p_isdecs ANDTH tp /= idd_for ANDTH tp /= idd_forall ANDTH tp /= idd_cc THEN
                     isglob OF id := TRUE
@@ -1305,7 +1404,42 @@ BEGIN
         FI
     OD;
 
-    { Pass 2: resolve routine-denotation rec_ids, non-local GOTOs & escaping nested routines }
+    { Detect pure constant-bound 1D VECTOR generator routines (genprocbit) }
+    FOR i TO p_nops DO
+        PREC r = p_ops[i];
+        IF tag OF r = rec_rout ANDTH ABS (BIN (c OF r) AND BIN 32768) /= 0 ANDTH i + 8 <= p_nops THEN
+            INT rdn = a OF r;
+            INT ridx = IF rdn >= 0 ANDTH rdn < p_maxrden THEN p_rden2r[rdn + 1] ELSE 0 FI;
+            IF ridx > 1 ANDTH
+               tag OF p_ops[i + 1] = rec_iddec ANDTH a OF p_ops[i + 1] = idd_formal ANDTH b OF p_ops[i + 1] = pm_bool ANDTH
+               tag OF p_ops[i + 2] = rec_ctl ANDTH a OF p_ops[i + 2] = ctl_begin ANDTH
+               tag OF p_ops[i + 4] = rec_oper ANDTH a OF p_ops[i + 4] = op_bdpack ANDTH c OF p_ops[i + 4] = 1 ANDTH
+               tag OF p_ops[i + 5] = rec_id ANDTH b OF p_ops[i + 5] = e OF p_ops[i + 1] ANDTH
+               tag OF p_ops[i + 6] = rec_oper ANDTH a OF p_ops[i + 6] = op_dyngrab ANDTH
+               tag OF p_ops[i + 7] = rec_ctl ANDTH a OF p_ops[i + 7] = ctl_end ANDTH
+               tag OF p_ops[i + 8] = rec_ctl ANDTH a OF p_ops[i + 8] = ctl_routinend THEN
+                INT vb = p_mbase(b OF p_ops[i + 6]);
+                IF vb > 0 ANDTH vb <= p_nmodes ANDTH kind OF p_modes[vb] = mk_vctor THEN
+                    INT upb := -1;
+                    PREC bnd = p_ops[i + 3];
+                    IF tag OF bnd = rec_num ANDTH p_mint(a OF bnd) THEN
+                        upb := p_parse_int_lit(s OF bnd)
+                    ELIF tag OF bnd = rec_id ANDTH b OF bnd > 0 ANDTH b OF bnd <= p_nids ANDTH
+                         hasconst OF p_ids[b OF bnd] ANDTH p_mint(mode OF p_ids[b OF bnd]) THEN
+                        upb := cval OF p_ids[b OF bnd]
+                    FI;
+                    INT em = p_mcanon(elem OF p_modes[vb]);
+                    INT esz = p_msize(em);
+                    IF upb > 0 ANDTH NOT p_mvoid(em) ANDTH esz > 0 ANDTH upb * esz <= 16384 THEN
+                        genupb OF p_routs[ridx] := upb;
+                        genem OF p_routs[ridx] := em
+                    FI
+                FI
+            FI
+        FI
+    OD;
+
+    { Pass 2: resolve routine-denotation rec_ids, non-local GOTOs, parent frames & escaping nested routines }
     rsp := 1;
     rstk[1] := 1;
     FOR i TO p_nops DO
@@ -1318,6 +1452,7 @@ BEGIN
         ELIF tag OF r = rec_ctl ANDTH a OF r = ctl_routinend THEN
             IF rsp > 1 THEN rsp -:= 1 FI
         ELIF tag OF r = rec_oper ANDTH a OF r = op_gotoproc THEN
+            p_mod_hasnl := TRUE;
             IF i > 1 ANDTH tag OF p_ops[i - 1] = rec_lab THEN
                 INT ln = p_lab_canon(a OF p_ops[i - 1]);
                 IF ln >= 0 ANDTH ln < p_maxlab ANDTH def OF p_labs[ln + 1] THEN
@@ -1331,6 +1466,7 @@ BEGIN
             IF ln >= 0 ANDTH ln < p_maxlab ANDTH def OF p_labs[ln + 1] THEN
                 INT own = ownr OF p_labs[ln + 1];
                 IF own /= cur THEN
+                    p_mod_hasnl := TRUE;
                     nonloc OF p_labs[ln + 1] := TRUE;
                     p_rout_add_nllab(own, ln)
                 FI
@@ -1342,14 +1478,24 @@ BEGIN
             FI;
             IF b OF p_ops[i] > 0 THEN
                 INT ruid = b OF p_ops[i];
-                IF ruid <= p_nids ANDTH ownr OF p_ids[ruid] = 1 ANDTH cur > 1 ANDTH NOT isalien OF p_ids[ruid] THEN
-                    isglob OF p_ids[ruid] := TRUE
+                IF ruid <= p_nids ANDTH NOT isalien OF p_ids[ruid] ANDTH NOT hasconst OF p_ids[ruid] THEN
+                    INT own = ownr OF p_ids[ruid];
+                    IF own = 1 ANDTH cur > 1 THEN
+                        isglob OF p_ids[ruid] := TRUE
+                    ELIF own > 1 ANDTH own /= cur THEN
+                        INT anc := parentr OF p_routs[cur];
+                        WHILE anc > 1 DO
+                            hasch OF p_routs[anc] := TRUE;
+                            IF anc = own THEN anc := 0 ELSE anc := parentr OF p_routs[anc] FI
+                        OD
+                    FI
                 FI
             ELIF b OF p_ops[i] < 0 THEN
                 INT tr = -b OF p_ops[i];
                 INT pr = parentr OF p_routs[tr];
                 BOOL dircall = i < p_nops ANDTH tag OF p_ops[i + 1] = rec_oper ANDTH a OF p_ops[i + 1] = op_call;
-                IF NOT dircall ANDTH pr > 1 THEN
+                BOOL isgen = ABS (BIN (props OF p_routs[tr]) AND BIN 32768) /= 0;
+                IF NOT dircall ANDTH NOT isgen ANDTH pr > 1 THEN
                     INT anc := pr;
                     WHILE anc > 1 DO
                         heapfr OF p_routs[anc] := TRUE;
@@ -1358,6 +1504,37 @@ BEGIN
                 FI
             FI
         FI
+    OD;
+
+    { Transitive closure for static-link chains when an inner proc calls a sibling/outer proc }
+    BOOL hchg := TRUE;
+    WHILE hchg DO
+        hchg := FALSE;
+        rsp := 1; rstk[1] := 1;
+        FOR i TO p_nops DO
+            PREC r = p_ops[i];
+            INT cur = rstk[rsp];
+            IF tag OF r = rec_rout THEN
+                INT rdn = a OF r;
+                INT ridx = IF rdn >= 0 ANDTH rdn < p_maxrden THEN p_rden2r[rdn + 1] ELSE 1 FI;
+                IF rsp < 256 THEN rsp +:= 1; rstk[rsp] := IF ridx > 0 THEN ridx ELSE 1 FI FI
+            ELIF tag OF r = rec_ctl ANDTH a OF r = ctl_routinend THEN
+                IF rsp > 1 THEN rsp -:= 1 FI
+            ELIF tag OF r = rec_id ANDTH b OF r < 0 ANDTH cur > 1 THEN
+                INT tr = -b OF r;
+                INT pr = parentr OF p_routs[tr];
+                IF pr > 1 ANDTH hasch OF p_routs[pr] ANDTH pr /= cur THEN
+                    INT anc := parentr OF p_routs[cur];
+                    WHILE anc > 1 ANDTH anc /= pr DO
+                        IF NOT hasch OF p_routs[anc] THEN
+                            hasch OF p_routs[anc] := TRUE;
+                            hchg := TRUE
+                        FI;
+                        anc := parentr OF p_routs[anc]
+                    OD
+                FI
+            FI
+        OD
     OD;
 
     { Emit frame struct types for routines with inner children }
@@ -1475,6 +1652,25 @@ IF NOT p_term ANDTH NOT p_mvoid(m) THEN
         b_puts(b_body, " %v"); b_puti(b_body, val);
         b_puts(b_body, ", %v"); b_puti(b_body, ptrv);
         b_puts(b_body, ", align "); b_puti(b_body, IF al > 0 THEN al ELSE 1 FI); b_nl(b_body)
+    ELIF p_mvecval(m) OREL p_mfirmvec(m) THEN
+        INT sf0 = p_newv, sf1 = p_newv, df0 = p_newv, df1 = p_newv;
+        INT vp = p_newv, vl = p_newv;
+        b_puts(b_body, "    %v"); b_puti(b_body, sf0);
+        b_puts(b_body, " = field_ptr @a68_vec, %v"); b_puti(b_body, val); b_putl(b_body, ", 0");
+        b_puts(b_body, "    %v"); b_puti(b_body, sf1);
+        b_puts(b_body, " = field_ptr @a68_vec, %v"); b_puti(b_body, val); b_putl(b_body, ", 1");
+        b_puts(b_body, "    %v"); b_puti(b_body, vp); b_puts(b_body, " = load.ptr %v");
+        b_puti(b_body, sf0); b_alptr(b_body);
+        b_puts(b_body, "    %v"); b_puti(b_body, vl); b_puts(b_body, " = load.");
+        b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, sf1); b_alint(b_body);
+        b_puts(b_body, "    %v"); b_puti(b_body, df0);
+        b_puts(b_body, " = field_ptr @a68_vec, %v"); b_puti(b_body, ptrv); b_putl(b_body, ", 0");
+        b_puts(b_body, "    %v"); b_puti(b_body, df1);
+        b_puts(b_body, " = field_ptr @a68_vec, %v"); b_puti(b_body, ptrv); b_putl(b_body, ", 1");
+        b_puts(b_body, "    store.ptr %v"); b_puti(b_body, vp);
+        b_puts(b_body, ", %v"); b_puti(b_body, df0); b_alptr(b_body);
+        b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v");
+        b_puti(b_body, vl); b_puts(b_body, ", %v"); b_puti(b_body, df1); b_alint(b_body)
     ELIF sz > 0 THEN
         b_puts(b_body, "    memcpy %v"); b_puti(b_body, ptrv);
         b_puts(b_body, ", %v"); b_puti(b_body, val);
@@ -1550,11 +1746,21 @@ PROC p_ci32 = (INT n) INT:
 BEGIN
     INT v = p_newv;
     IF NOT p_term THEN
+        INT nv := n;
+        IF nv > 4294967295 OREL nv < -2147483648 THEN
+            nv := ABS (BIN nv AND BIN 4294967295)
+        FI;
         b_puts(b_body, "    %v"); b_puti(b_body, v); b_puts(b_body, " = const.i32 ");
-        b_puti(b_body, n); b_nl(b_body)
+        b_puti(b_body, nv); b_nl(b_body)
     FI;
     v
 END;
+
+PROC p_cint = (INT n) INT:
+    IF p_intsz = 4 THEN p_ci32(n) ELSE p_ci64(n) FI;
+
+PROC p_alloca_int = INT:
+    p_alloca_ty(IF p_intsz = 4 THEN "i32" ELSE "i64" FI, p_intal);
 
 PROC p_ci8 = (INT n) INT:
 BEGIN
@@ -1718,6 +1924,7 @@ FI;
 PROC p_call_ind = (INT fnptr, sigid, ret_m, VECTOR[]INT args, INT nargs, BOOL isvoid) INT:
 IF p_term THEN IF isvoid THEN -1 ELSE p_newv FI
 ELSE
+    p_cur_indcall := TRUE;
     BOOL useinv = p_unwl >= 0;
     IF NOT useinv THEN
         INT res := -1;
@@ -1841,10 +2048,13 @@ BEGIN
 END;
 
 { ---- Value Stack ---- }
-PROC p_mkvoid = PVAL: (vk_void, pm_void, -1, 0, 0, -1, NIL, 0);
+PROC p_mkvoid = PVAL: (vk_void, pm_void, -1, 0, 0, -1, NIL, 0, FALSE, 0, -1, 0);
 
 PROC p_mkssa = (INT m, v) PVAL:
-    IF p_mvoid(m) THEN p_mkvoid ELSE (vk_ssa, m, v, 0, 0, -1, NIL, 0) FI;
+    IF p_mvoid(m) THEN p_mkvoid ELSE (vk_ssa, m, v, 0, 0, -1, NIL, 0, FALSE, 0, -1, 0) FI;
+
+PROC p_mkconst = (INT m, v, cv) PVAL:
+    IF p_mvoid(m) THEN p_mkvoid ELSE (vk_ssa, m, v, 0, 0, -1, NIL, 0, TRUE, cv, -1, 0) FI;
 
 PROC p_vpush = (PVAL v) VOID:
 BEGIN
@@ -1916,27 +2126,13 @@ BEGIN
         ELSE p_mkssa(cm, p_cf64_bits(f_parse_f64(nu)))
         FI
     ELSE
-        INT base := 10, start := 1;
-        IF UPB nu > 0 THEN
-            CHAR c1 = nu[1];
-            IF c1 = "2" THEN base := 2; start := 2
-            ELIF c1 = "4" THEN base := 4; start := 2
-            ELIF c1 = "8" THEN base := 8; start := 2
-            ELIF c1 = "a" THEN base := 10; start := 2
-            ELIF c1 = "g" THEN base := 16; start := 2
-            FI
-        FI;
-        INT val := 0;
-        FOR i FROM start TO UPB nu DO
-            INT ac = ABS nu[i]; INT d := -1;
-            IF ac >= 48 ANDTH ac <= 57 THEN d := ac - 48
-            ELIF ac >= 97 ANDTH ac <= 102 THEN d := ac - 97 + 10
-            ELIF ac >= 65 ANDTH ac <= 70 THEN d := ac - 65 + 10
-            FI;
-            IF d >= 0 ANDTH d < base THEN val := val * base + d FI
-        OD;
-        IF cm = pm_sint OREL cm = pm_sbits THEN p_mkssa(cm, p_ci32(val))
-        ELSE p_mkssa(cm, p_ci64(val))
+        INT val = p_parse_int_lit(nu);
+        INT vr = IF cm = pm_sint OREL cm = pm_sbits THEN p_ci32(val)
+                 ELIF cm = pm_int OREL cm = pm_bits THEN p_cint(val)
+                 ELSE p_ci64(val)
+                 FI;
+        IF p_const_fits(cm, val) THEN p_mkconst(cm, vr, val)
+        ELSE p_mkssa(cm, vr)
         FI
     FI
 END;
@@ -1973,7 +2169,7 @@ BEGIN
     INT cm = p_mcanon(mode);
     IF cm = pm_char THEN
         INT ch = IF UPB bytes > 0 THEN ABS bytes[1] ELSE 0 FI;
-        p_mkssa(pm_char, p_ci8(ch))
+        p_mkconst(pm_char, p_ci8(ch), ch)
     ELSE
         INT sid = p_intern_str(bytes);
         INT sp = p_newv;
@@ -1994,9 +2190,9 @@ BEGIN
             FI;
             p_mkssa(cm, dst)
         ELIF k = mk_array THEN
-            INT dst = p_alloca_ty("@a68_row1", 8);
+            INT dst = p_alloca_ty("@a68_row1", p_vec_al);
             INT fp0 = p_newv, dims = p_newv, d0 = p_newv, fl = p_newv, fu = p_newv, fs = p_newv;
-            INT c0 = p_ci64(0), c1 = p_ci64(1), clen = p_ci64(UPB bytes);
+            INT c0 = p_cint(0), c1 = p_cint(1), clen = p_cint(UPB bytes);
             b_puts(b_body, "    %v"); b_puti(b_body, fp0); b_puts(b_body, " = field_ptr @a68_row1, %v");
             b_puti(b_body, dst); b_putl(b_body, ", 0");
             b_puts(b_body, "    store.ptr %v"); b_puti(b_body, sp); b_puts(b_body, ", %v");
@@ -2013,16 +2209,16 @@ BEGIN
             b_puti(b_body, d0); b_putl(b_body, ", 1");
             b_puts(b_body, "    %v"); b_puti(b_body, fs); b_puts(b_body, " = field_ptr @a68_dim, %v");
             b_puti(b_body, d0); b_putl(b_body, ", 2");
-            b_puts(b_body, "    store.i64 %v"); b_puti(b_body, c1); b_puts(b_body, ", %v");
-            b_puti(b_body, fl); b_al64(b_body);
-            b_puts(b_body, "    store.i64 %v"); b_puti(b_body, clen); b_puts(b_body, ", %v");
-            b_puti(b_body, fu); b_al64(b_body);
-            b_puts(b_body, "    store.i64 %v"); b_puti(b_body, c1); b_puts(b_body, ", %v");
-            b_puti(b_body, fs); b_al64(b_body);
+            b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, c1); b_puts(b_body, ", %v");
+            b_puti(b_body, fl); b_alint(b_body);
+            b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, clen); b_puts(b_body, ", %v");
+            b_puti(b_body, fu); b_alint(b_body);
+            b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, c1); b_puts(b_body, ", %v");
+            b_puti(b_body, fs); b_alint(b_body);
             p_mkssa(cm, dst)
         ELSE
-            INT dst = p_alloca_ty("@a68_vec", 8);
-            INT f0 = p_newv, f1 = p_newv, clen = p_ci64(UPB bytes);
+            INT dst = p_alloca_ty("@a68_vec", p_vec_al);
+            INT f0 = p_newv, f1 = p_newv, clen = p_cint(UPB bytes);
             b_puts(b_body, "    %v"); b_puti(b_body, f0); b_puts(b_body, " = field_ptr @a68_vec, %v");
             b_puti(b_body, dst); b_putl(b_body, ", 0");
             b_puts(b_body, "    %v"); b_puti(b_body, f1); b_puts(b_body, " = field_ptr @a68_vec, %v");
@@ -2030,8 +2226,8 @@ BEGIN
             b_puts(b_body, "    store.ptr %v"); b_puti(b_body, sp); b_puts(b_body, ", %v");
             b_puti(b_body, f0); b_puts(b_body, ", align "); b_puti(b_body, p_ptral);
             b_nl(b_body);
-            b_puts(b_body, "    store.i64 %v"); b_puti(b_body, clen); b_puts(b_body, ", %v");
-            b_puti(b_body, f1); b_al64(b_body);
+            b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, clen); b_puts(b_body, ", %v");
+            b_puti(b_body, f1); b_alint(b_body);
             p_mkssa(cm, dst)
         FI
     FI
@@ -2044,7 +2240,8 @@ BEGIN
     INT fnp = p_newv;
     b_puts(b_body, "    %v"); b_puti(b_body, fnp); b_puts(b_body, " = addr @");
     p_put_rout_sym(b_body, ridx); b_nl(b_body);
-    INT envp = IF parentr OF ri <= 1 THEN p_cnull ELSE p_frame_ptr(parentr OF ri) FI;
+    INT pr = parentr OF ri;
+    INT envp = IF pr > 1 ANDTH hasch OF p_routs[pr] THEN p_frame_ptr(pr) ELSE p_cnull FI;
     INT f0 = p_newv, f1 = p_newv;
     b_puts(b_body, "    %v"); b_puti(b_body, f0); b_puts(b_body, " = field_ptr @a68_fn, %v");
     b_puti(b_body, dst); b_putl(b_body, ", 0");
@@ -2056,18 +2253,26 @@ BEGIN
     b_puts(b_body, "    store.ptr %v"); b_puti(b_body, envp); b_puts(b_body, ", %v");
     b_puti(b_body, f1); b_puts(b_body, ", align "); b_puti(b_body, p_ptral);
     b_nl(b_body);
-    (vk_ssa, mode OF ri, dst, 0, ridx, -1, NIL, 0)
+    (vk_ssa, mode OF ri, dst, 0, ridx, -1, NIL, 0, FALSE, 0, -1, 0)
 END;
 
 PROC p_load_id = (INT uid) PVAL:
 IF uid < 0 THEN
     p_make_closure(-uid)
 ELIF uid < 1 OREL uid > p_nids OREL NOT def OF p_ids[uid] THEN
-    p_mkssa(pm_int, p_ci64(0))
+    p_mkssa(pm_int, p_cint(0))
 ELSE
     REF PIDINFO id = p_ids[uid];
     IF isalien OF id THEN
-        (vk_alien, mode OF id, -1, 0, 0, uid, NIL, 0)
+        (vk_alien, mode OF id, -1, 0, 0, uid, NIL, 0, FALSE, 0, -1, 0)
+    ELIF hasconst OF id THEN
+        INT cm = p_mcanon(mode OF id), cv = cval OF id;
+        INT vr = IF cm = pm_bool OREL cm = pm_char THEN p_ci8(cv)
+                 ELIF cm = pm_sint OREL cm = pm_sbits THEN p_ci32(cv)
+                 ELIF cm = pm_int OREL cm = pm_bits THEN p_cint(cv)
+                 ELSE p_ci64(cv)
+                 FI;
+        p_mkconst(mode OF id, vr, cv)
     ELSE
         INT slot = p_id_slot(uid);
         IF (iddtp OF id = idd_var OREL iddtp OF id = idd_ivar) ANDTH
@@ -2076,7 +2281,12 @@ ELSE
         ELIF NOT p_mscalar(mode OF id) ANDTH
              (p_mfirmarr(mode OF id) OREL
               iddtp OF id = idd_id OREL iddtp OF id = idd_formal OREL iddtp OF id = idd_cc) THEN
-            p_mkssa(mode OF id, slot)
+            PVAL res := p_mkssa(mode OF id, slot);
+            IF veclen OF id > 0 THEN
+                vlen OF res := veclen OF id;
+                IF ownr OF id = p_curr THEN vbuf OF res := vecbuf OF id FI
+            FI;
+            res
         ELSE
             p_mkssa(mode OF id, p_loadm(mode OF id, slot))
         FI
@@ -2101,30 +2311,42 @@ FI;
 
 { ---- Vector / Row Indexing, Conversion & Assignment ---- }
 
-PROC p_vec_ep = (INT vecv, elem_m, idxv) INT:
+PROC p_vec_ep_k = (INT vecv, vbuf, vlen, elem_m, idxv, BOOL cidx, INT idxk) INT:
 BEGIN
-    INT f0 = p_newv, base = p_newv;
-    b_puts(b_body, "    %v"); b_puti(b_body, f0); b_puts(b_body, " = field_ptr @a68_vec, %v");
-    b_puti(b_body, vecv); b_putl(b_body, ", 0");
-    b_puts(b_body, "    %v"); b_puti(b_body, base); b_puts(b_body, " = load.ptr %v");
-    b_puti(b_body, f0); b_puts(b_body, ", align "); b_puti(b_body, p_ptral);
-    b_nl(b_body);
-    INT c1 = p_ci64(1), zidx = p_newv;
-    b_puts(b_body, "    %v"); b_puti(b_body, zidx); b_puts(b_body, " = sub.i64 %v");
-    b_puti(b_body, idxv); b_puts(b_body, ", %v"); b_puti(b_body, c1); b_nl(b_body);
-    IF p_checks THEN
-        INT f1 = p_newv, upb = p_newv, c0 = p_ci64(0), pos = p_newv, len = p_newv, ok = p_newv;
-        b_puts(b_body, "    %v"); b_puti(b_body, f1); b_puts(b_body, " = field_ptr @a68_vec, %v");
-        b_puti(b_body, vecv); b_putl(b_body, ", 1");
-        b_puts(b_body, "    %v"); b_puti(b_body, upb); b_puts(b_body, " = load.i64 %v");
-        b_puti(b_body, f1); b_al64(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, pos); b_puts(b_body, " = cmp_gt_s.i64 %v");
-        b_puti(b_body, upb); b_puts(b_body, ", %v"); b_puti(b_body, c0); b_nl(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, len); b_puts(b_body, " = select.i64 %v");
-        b_puti(b_body, pos); b_puts(b_body, ", %v"); b_puti(b_body, upb);
-        b_puts(b_body, ", %v"); b_puti(b_body, c0); b_nl(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, ok); b_puts(b_body, " = cmp_lt_u.i64 %v");
-        b_puti(b_body, zidx); b_puts(b_body, ", %v"); b_puti(b_body, len); b_nl(b_body);
+    INT base := vbuf;
+    IF vlen <= 0 OREL vbuf < 0 THEN
+        INT f0 = p_newv;
+        base := p_newv;
+        b_puts(b_body, "    %v"); b_puti(b_body, f0); b_puts(b_body, " = field_ptr @a68_vec, %v");
+        b_puti(b_body, vecv); b_putl(b_body, ", 0");
+        b_puts(b_body, "    %v"); b_puti(b_body, base); b_puts(b_body, " = load.ptr %v");
+        b_puti(b_body, f0); b_alptr(b_body)
+    FI;
+    INT c1 = p_cint(1);
+    INT zidx := -1;
+    IF cidx THEN
+        zidx := p_cint(idxk - 1)
+    ELSE
+        zidx := p_newv;
+        b_puts(b_body, "    %v"); b_puti(b_body, zidx); b_puts(b_body, " = sub."); b_intty(b_body);
+        b_puts(b_body, " %v"); b_puti(b_body, idxv); b_puts(b_body, ", %v"); b_puti(b_body, c1); b_nl(b_body)
+    FI;
+    BOOL static_ok = vlen > 0 ANDTH cidx ANDTH idxk >= 1 ANDTH idxk <= vlen;
+    IF p_checks ANDTH NOT static_ok THEN
+        INT upb := -1;
+        IF vlen > 0 THEN
+            upb := p_cint(vlen)
+        ELSE
+            INT f1 = p_newv;
+            upb := p_newv;
+            b_puts(b_body, "    %v"); b_puti(b_body, f1); b_puts(b_body, " = field_ptr @a68_vec, %v");
+            b_puti(b_body, vecv); b_putl(b_body, ", 1");
+            b_puts(b_body, "    %v"); b_puti(b_body, upb); b_puts(b_body, " = load."); b_intty(b_body);
+            b_puts(b_body, " %v"); b_puti(b_body, f1); b_alint(b_body)
+        FI;
+        INT ok = p_newv;
+        b_puts(b_body, "    %v"); b_puti(b_body, ok); b_puts(b_body, " = cmp_lt_u."); b_intty(b_body);
+        b_puts(b_body, " %v"); b_puti(b_body, zidx); b_puts(b_body, ", %v"); b_puti(b_body, upb); b_nl(b_body);
         INT lok = p_newl, lbad = p_newl;
         p_br(ok, lok, lbad);
         p_lbl(lbad);
@@ -2139,6 +2361,9 @@ BEGIN
     ep
 END;
 
+PROC p_vec_ep = (INT vecv, elem_m, idxv) INT:
+    p_vec_ep_k(vecv, -1, 0, elem_m, idxv, FALSE, 0);
+
 PROC p_row_ep = (INT rowv, nods, elem_m, VECTOR[]INT idxs) INT:
 BEGIN
     INT f0 = p_newv, dims = p_newv, base = p_newv;
@@ -2151,9 +2376,9 @@ BEGIN
     b_puts(b_body, "    %v"); b_puti(b_body, base); b_puts(b_body, " = load.ptr %v");
     b_puti(b_body, f0); b_puts(b_body, ", align "); b_puti(b_body, p_ptral);
     b_nl(b_body);
-    INT off := p_ci64(0);
+    INT off := p_cint(0);
     FOR d TO nods DO
-        INT cd = p_ci64(d - 1), dp = p_newv, fl = p_newv, fu = p_newv, fs = p_newv;
+        INT cd = p_cint(d - 1), dp = p_newv, fl = p_newv, fu = p_newv, fs = p_newv;
         INT lwb = p_newv, upb = p_newv, str = p_newv;
         b_puts(b_body, "    %v"); b_puti(b_body, dp); b_puts(b_body, " = elem_ptr @a68_dim, %v");
         b_puti(b_body, dims); b_puts(b_body, ", %v"); b_puti(b_body, cd);
@@ -2164,29 +2389,29 @@ BEGIN
         b_puti(b_body, dp); b_putl(b_body, ", 1");
         b_puts(b_body, "    %v"); b_puti(b_body, fs); b_puts(b_body, " = field_ptr @a68_dim, %v");
         b_puti(b_body, dp); b_putl(b_body, ", 2");
-        b_puts(b_body, "    %v"); b_puti(b_body, lwb); b_puts(b_body, " = load.i64 %v");
-        b_puti(b_body, fl); b_al64(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, upb); b_puts(b_body, " = load.i64 %v");
-        b_puti(b_body, fu); b_al64(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, str); b_puts(b_body, " = load.i64 %v");
-        b_puti(b_body, fs); b_al64(b_body);
+        b_puts(b_body, "    %v"); b_puti(b_body, lwb); b_puts(b_body, " = load."); b_intty(b_body);
+        b_puts(b_body, " %v"); b_puti(b_body, fl); b_alint(b_body);
+        b_puts(b_body, "    %v"); b_puti(b_body, upb); b_puts(b_body, " = load."); b_intty(b_body);
+        b_puts(b_body, " %v"); b_puti(b_body, fu); b_alint(b_body);
+        b_puts(b_body, "    %v"); b_puti(b_body, str); b_puts(b_body, " = load."); b_intty(b_body);
+        b_puts(b_body, " %v"); b_puti(b_body, fs); b_alint(b_body);
         INT rel = p_newv;
-        b_puts(b_body, "    %v"); b_puti(b_body, rel); b_puts(b_body, " = sub.i64 %v");
-        b_puti(b_body, idxs[d]); b_puts(b_body, ", %v"); b_puti(b_body, lwb);
+        b_puts(b_body, "    %v"); b_puti(b_body, rel); b_puts(b_body, " = sub."); b_intty(b_body);
+        b_puts(b_body, " %v"); b_puti(b_body, idxs[d]); b_puts(b_body, ", %v"); b_puti(b_body, lwb);
         b_nl(b_body);
         IF p_checks THEN
-            INT c0 = p_ci64(0), c1 = p_ci64(1), ge = p_newv, sp = p_newv, ln = p_newv, len = p_newv, ok = p_newv;
-            b_puts(b_body, "    %v"); b_puti(b_body, ge); b_puts(b_body, " = cmp_ge_s.i64 %v");
-            b_puti(b_body, upb); b_puts(b_body, ", %v"); b_puti(b_body, lwb); b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, sp); b_puts(b_body, " = sub.i64 %v");
-            b_puti(b_body, upb); b_puts(b_body, ", %v"); b_puti(b_body, lwb); b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, ln); b_puts(b_body, " = add.i64 %v");
-            b_puti(b_body, sp); b_puts(b_body, ", %v"); b_puti(b_body, c1); b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, len); b_puts(b_body, " = select.i64 %v");
-            b_puti(b_body, ge); b_puts(b_body, ", %v"); b_puti(b_body, ln);
+            INT c0 = p_cint(0), c1 = p_cint(1), ge = p_newv, sp = p_newv, ln = p_newv, len = p_newv, ok = p_newv;
+            b_puts(b_body, "    %v"); b_puti(b_body, ge); b_puts(b_body, " = cmp_ge_s."); b_intty(b_body);
+            b_puts(b_body, " %v"); b_puti(b_body, upb); b_puts(b_body, ", %v"); b_puti(b_body, lwb); b_nl(b_body);
+            b_puts(b_body, "    %v"); b_puti(b_body, sp); b_puts(b_body, " = sub."); b_intty(b_body);
+            b_puts(b_body, " %v"); b_puti(b_body, upb); b_puts(b_body, ", %v"); b_puti(b_body, lwb); b_nl(b_body);
+            b_puts(b_body, "    %v"); b_puti(b_body, ln); b_puts(b_body, " = add."); b_intty(b_body);
+            b_puts(b_body, " %v"); b_puti(b_body, sp); b_puts(b_body, ", %v"); b_puti(b_body, c1); b_nl(b_body);
+            b_puts(b_body, "    %v"); b_puti(b_body, len); b_puts(b_body, " = select."); b_intty(b_body);
+            b_puts(b_body, " %v"); b_puti(b_body, ge); b_puts(b_body, ", %v"); b_puti(b_body, ln);
             b_puts(b_body, ", %v"); b_puti(b_body, c0); b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, ok); b_puts(b_body, " = cmp_lt_u.i64 %v");
-            b_puti(b_body, rel); b_puts(b_body, ", %v"); b_puti(b_body, len); b_nl(b_body);
+            b_puts(b_body, "    %v"); b_puti(b_body, ok); b_puts(b_body, " = cmp_lt_u."); b_intty(b_body);
+            b_puts(b_body, " %v"); b_puti(b_body, rel); b_puts(b_body, ", %v"); b_puti(b_body, len); b_nl(b_body);
             INT lok = p_newl, lbad = p_newl;
             p_br(ok, lok, lbad);
             p_lbl(lbad);
@@ -2196,23 +2421,23 @@ BEGIN
             p_lbl(lok)
         FI;
         INT tm = p_newv, noff = p_newv;
-        b_puts(b_body, "    %v"); b_puti(b_body, tm); b_puts(b_body, " = mul.i64 %v");
-        b_puti(b_body, rel); b_puts(b_body, ", %v"); b_puti(b_body, str);
+        b_puts(b_body, "    %v"); b_puti(b_body, tm); b_puts(b_body, " = mul."); b_intty(b_body);
+        b_puts(b_body, " %v"); b_puti(b_body, rel); b_puts(b_body, ", %v"); b_puti(b_body, str);
         b_nl(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, noff); b_puts(b_body, " = add.i64 %v");
-        b_puti(b_body, off); b_puts(b_body, ", %v"); b_puti(b_body, tm);
+        b_puts(b_body, "    %v"); b_puti(b_body, noff); b_puts(b_body, " = add."); b_intty(b_body);
+        b_puts(b_body, " %v"); b_puti(b_body, off); b_puts(b_body, ", %v"); b_puti(b_body, tm);
         b_nl(b_body);
         off := noff
     OD;
     INT ep = p_newv;
-    b_puts(b_body, "    %v"); b_puti(b_body, ep); b_puts(b_body, " = elem_ptr i8, %v");
-    b_puti(b_body, base); b_puts(b_body, ", %v"); b_puti(b_body, off); b_nl(b_body);
+    b_puts(b_body, "    %v"); b_puti(b_body, ep); b_puts(b_body, " = ptr_add."); b_intty(b_body);
+    b_puts(b_body, " %v"); b_puti(b_body, base); b_puts(b_body, ", %v"); b_puti(b_body, off); b_putl(b_body, " [inbounds]");
     ep
 END;
 
 PROC p_row1_to_vec = (INT rowv) INT:
 BEGIN
-    INT f0 = p_newv, dims = p_newv, base = p_newv, c0 = p_ci64(0), c1 = p_ci64(1);
+    INT f0 = p_newv, dims = p_newv, base = p_newv, c0 = p_cint(0), c1 = p_cint(1);
     INT d0 = p_newv, fl = p_newv, fu = p_newv, fs = p_newv, lwb = p_newv, upb = p_newv, str = p_newv;
     INT df = p_newv, ln = p_newv, neg = p_newv, cln = p_newv;
     b_puts(b_body, "    %v"); b_puti(b_body, f0); b_puts(b_body, " = field_ptr @a68_row1, %v");
@@ -2230,19 +2455,22 @@ BEGIN
     b_puti(b_body, d0); b_putl(b_body, ", 1");
     b_puts(b_body, "    %v"); b_puti(b_body, fs); b_puts(b_body, " = field_ptr @a68_dim, %v");
     b_puti(b_body, d0); b_putl(b_body, ", 2");
-    b_puts(b_body, "    %v"); b_puti(b_body, lwb); b_puts(b_body, " = load.i64 %v"); b_puti(b_body, fl); b_al64(b_body);
-    b_puts(b_body, "    %v"); b_puti(b_body, upb); b_puts(b_body, " = load.i64 %v"); b_puti(b_body, fu); b_al64(b_body);
-    b_puts(b_body, "    %v"); b_puti(b_body, str); b_puts(b_body, " = load.i64 %v"); b_puti(b_body, fs); b_al64(b_body);
-    b_puts(b_body, "    %v"); b_puti(b_body, df); b_puts(b_body, " = sub.i64 %v");
-    b_puti(b_body, upb); b_puts(b_body, ", %v"); b_puti(b_body, lwb); b_nl(b_body);
-    b_puts(b_body, "    %v"); b_puti(b_body, ln); b_puts(b_body, " = add.i64 %v");
-    b_puti(b_body, df); b_puts(b_body, ", %v"); b_puti(b_body, c1); b_nl(b_body);
-    b_puts(b_body, "    %v"); b_puti(b_body, neg); b_puts(b_body, " = cmp_lt_s.i64 %v");
-    b_puti(b_body, ln); b_puts(b_body, ", %v"); b_puti(b_body, c0); b_nl(b_body);
-    b_puts(b_body, "    %v"); b_puti(b_body, cln); b_puts(b_body, " = select.i64 %v");
-    b_puti(b_body, neg); b_puts(b_body, ", %v"); b_puti(b_body, c0); b_puts(b_body, ", %v");
+    b_puts(b_body, "    %v"); b_puti(b_body, lwb); b_puts(b_body, " = load."); b_intty(b_body);
+    b_puts(b_body, " %v"); b_puti(b_body, fl); b_alint(b_body);
+    b_puts(b_body, "    %v"); b_puti(b_body, upb); b_puts(b_body, " = load."); b_intty(b_body);
+    b_puts(b_body, " %v"); b_puti(b_body, fu); b_alint(b_body);
+    b_puts(b_body, "    %v"); b_puti(b_body, str); b_puts(b_body, " = load."); b_intty(b_body);
+    b_puts(b_body, " %v"); b_puti(b_body, fs); b_alint(b_body);
+    b_puts(b_body, "    %v"); b_puti(b_body, df); b_puts(b_body, " = sub."); b_intty(b_body);
+    b_puts(b_body, " %v"); b_puti(b_body, upb); b_puts(b_body, ", %v"); b_puti(b_body, lwb); b_nl(b_body);
+    b_puts(b_body, "    %v"); b_puti(b_body, ln); b_puts(b_body, " = add."); b_intty(b_body);
+    b_puts(b_body, " %v"); b_puti(b_body, df); b_puts(b_body, ", %v"); b_puti(b_body, c1); b_nl(b_body);
+    b_puts(b_body, "    %v"); b_puti(b_body, neg); b_puts(b_body, " = cmp_lt_s."); b_intty(b_body);
+    b_puts(b_body, " %v"); b_puti(b_body, ln); b_puts(b_body, ", %v"); b_puti(b_body, c0); b_nl(b_body);
+    b_puts(b_body, "    %v"); b_puti(b_body, cln); b_puts(b_body, " = select."); b_intty(b_body);
+    b_puts(b_body, " %v"); b_puti(b_body, neg); b_puts(b_body, ", %v"); b_puti(b_body, c0); b_puts(b_body, ", %v");
     b_puti(b_body, ln); b_nl(b_body);
-    INT dst = p_alloca_ty("@a68_vec", 8);
+    INT dst = p_alloca_ty("@a68_vec", p_vec_al);
     VECTOR[4]INT pa; pa[1] := dst; pa[2] := base; pa[3] := cln; pa[4] := str;
     p_call_dir_sym("__a68_str_pack", pm_void, pa, 4, TRUE, FALSE);
     dst
@@ -2250,9 +2478,9 @@ END;
 
 PROC p_mk_row1 = (INT datap, lwbv, upbv, strv) INT:
 BEGIN
-    INT dst = p_alloca_ty("@a68_row1", 8);
+    INT dst = p_alloca_ty("@a68_row1", p_vec_al);
     INT fp0 = p_newv, dims = p_newv, d0 = p_newv, fl = p_newv, fu = p_newv, fs = p_newv;
-    INT c0 = p_ci64(0);
+    INT c0 = p_cint(0);
     b_puts(b_body, "    %v"); b_puti(b_body, fp0); b_puts(b_body, " = field_ptr @a68_row1, %v");
     b_puti(b_body, dst); b_putl(b_body, ", 0");
     b_puts(b_body, "    %v"); b_puti(b_body, dims); b_puts(b_body, " = field_ptr @a68_row1, %v");
@@ -2268,9 +2496,12 @@ BEGIN
     b_puti(b_body, d0); b_putl(b_body, ", 1");
     b_puts(b_body, "    %v"); b_puti(b_body, fs); b_puts(b_body, " = field_ptr @a68_dim, %v");
     b_puti(b_body, d0); b_putl(b_body, ", 2");
-    b_puts(b_body, "    store.i64 %v"); b_puti(b_body, lwbv); b_puts(b_body, ", %v"); b_puti(b_body, fl); b_al64(b_body);
-    b_puts(b_body, "    store.i64 %v"); b_puti(b_body, upbv); b_puts(b_body, ", %v"); b_puti(b_body, fu); b_al64(b_body);
-    b_puts(b_body, "    store.i64 %v"); b_puti(b_body, strv); b_puts(b_body, ", %v"); b_puti(b_body, fs); b_al64(b_body);
+    b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, lwbv);
+    b_puts(b_body, ", %v"); b_puti(b_body, fl); b_alint(b_body);
+    b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, upbv);
+    b_puts(b_body, ", %v"); b_puti(b_body, fu); b_alint(b_body);
+    b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, strv);
+    b_puts(b_body, ", %v"); b_puti(b_body, fs); b_alint(b_body);
     dst
 END;
 
@@ -2284,20 +2515,21 @@ BEGIN
     b_puts(b_body, "    %v"); b_puti(b_body, base); b_puts(b_body, " = load.ptr %v");
     b_puti(b_body, vf0); b_puts(b_body, ", align "); b_puti(b_body, p_ptral);
     b_nl(b_body);
-    b_puts(b_body, "    %v"); b_puti(b_body, ln); b_puts(b_body, " = load.i64 %v"); b_puti(b_body, vf1); b_al64(b_body);
+    b_puts(b_body, "    %v"); b_puti(b_body, ln); b_puts(b_body, " = load."); b_intty(b_body);
+    b_puts(b_body, " %v"); b_puti(b_body, vf1); b_alint(b_body);
     INT esz := p_msize(elem_m); IF esz <= 0 THEN esz := 1 FI;
-    p_mk_row1(base, p_ci64(1), ln, p_ci64(esz))
+    p_mk_row1(base, p_cint(1), ln, p_cint(esz))
 END;
 
 PROC p_as_char_vec = (PVAL v) INT:
 BEGIN
     INT cm = p_mcanon(mode OF v);
     IF cm = pm_char THEN
-        INT c1 = p_ci64(1);
+        INT c1 = p_cint(1);
         INT p = p_alloc_rt(c1);
         b_puts(b_body, "    store.i8 %v"); b_puti(b_body, vreg OF v);
         b_puts(b_body, ", %v"); b_puti(b_body, p); b_putl(b_body, ", align 1");
-        INT dst = p_alloca_ty("@a68_vec", 8);
+        INT dst = p_alloca_ty("@a68_vec", p_vec_al);
         INT f0 = p_newv, f1 = p_newv;
         b_puts(b_body, "    %v"); b_puti(b_body, f0); b_puts(b_body, " = field_ptr @a68_vec, %v");
         b_puti(b_body, dst); b_putl(b_body, ", 0");
@@ -2306,8 +2538,8 @@ BEGIN
         b_puts(b_body, "    store.ptr %v"); b_puti(b_body, p); b_puts(b_body, ", %v");
         b_puti(b_body, f0); b_puts(b_body, ", align "); b_puti(b_body, p_ptral);
         b_nl(b_body);
-        b_puts(b_body, "    store.i64 %v"); b_puti(b_body, c1); b_puts(b_body, ", %v");
-        b_puti(b_body, f1); b_al64(b_body);
+        b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, c1); b_puts(b_body, ", %v");
+        b_puti(b_body, f1); b_alint(b_body);
         dst
     ELIF p_mrowval(cm) OREL p_mfirmrow(cm) THEN p_row1_to_vec(vreg OF v)
     ELSE vreg OF v
@@ -2326,16 +2558,17 @@ BEGIN
     b_puts(b_body, "    %v"); b_puti(b_body, dp); b_puts(b_body, " = load.ptr %v");
     b_puti(b_body, df0); b_puts(b_body, ", align "); b_puti(b_body, p_ptral);
     b_nl(b_body);
-    b_puts(b_body, "    %v"); b_puti(b_body, dl); b_puts(b_body, " = load.i64 %v"); b_puti(b_body, df1); b_al64(b_body);
+    b_puts(b_body, "    %v"); b_puti(b_body, dl); b_puts(b_body, " = load."); b_intty(b_body);
+    b_puts(b_body, " %v"); b_puti(b_body, df1); b_alint(b_body);
     b_puts(b_body, "    %v"); b_puti(b_body, sp); b_puts(b_body, " = load.ptr %v");
     b_puti(b_body, sf0); b_puts(b_body, ", align "); b_puti(b_body, p_ptral);
     b_nl(b_body);
     INT esz := p_msize(elem_m); IF esz <= 0 THEN esz := 1 FI;
-    INT cesz = p_ci64(esz), nb = p_newv, c0 = p_ci64(0), pos = p_newv;
-    b_puts(b_body, "    %v"); b_puti(b_body, nb); b_puts(b_body, " = mul.i64 %v");
-    b_puti(b_body, dl); b_puts(b_body, ", %v"); b_puti(b_body, cesz); b_nl(b_body);
-    b_puts(b_body, "    %v"); b_puti(b_body, pos); b_puts(b_body, " = cmp_gt_s.i64 %v");
-    b_puti(b_body, nb); b_puts(b_body, ", %v"); b_puti(b_body, c0); b_nl(b_body);
+    INT cesz = p_cint(esz), nb = p_newv, c0 = p_cint(0), pos = p_newv;
+    b_puts(b_body, "    %v"); b_puti(b_body, nb); b_puts(b_body, " = mul."); b_intty(b_body);
+    b_puts(b_body, " %v"); b_puti(b_body, dl); b_puts(b_body, ", %v"); b_puti(b_body, cesz); b_nl(b_body);
+    b_puts(b_body, "    %v"); b_puti(b_body, pos); b_puts(b_body, " = cmp_gt_s."); b_intty(b_body);
+    b_puts(b_body, " %v"); b_puti(b_body, nb); b_puts(b_body, ", %v"); b_puti(b_body, c0); b_nl(b_body);
     INT lcp = p_newl, ldn = p_newl;
     p_br(pos, lcp, ldn);
     p_lbl(lcp);
@@ -2371,9 +2604,9 @@ BEGIN
 
     INT nd = IF nods < 16 THEN nods ELSE 16 FI;
     VECTOR[16]INT ivs, lens, dstrs, sstrs, lhdr, lbod, lexit;
-    INT c0 = p_ci64(0), c1 = p_ci64(1);
+    INT c0 = p_cint(0), c1 = p_cint(1);
     FOR d TO nd DO
-        INT cd = p_ci64(d - 1), dd = p_newv, sd = p_newv;
+        INT cd = p_cint(d - 1), dd = p_newv, sd = p_newv;
         INT dlp = p_newv, dup = p_newv, dsp = p_newv, ssp = p_newv;
         INT dl = p_newv, du = p_newv, df = p_newv;
         dstrs[d] := p_newv; sstrs[d] := p_newv; lens[d] := p_newv;
@@ -2391,71 +2624,71 @@ BEGIN
         b_puti(b_body, dd); b_putl(b_body, ", 2");
         b_puts(b_body, "    %v"); b_puti(b_body, ssp); b_puts(b_body, " = field_ptr @a68_dim, %v");
         b_puti(b_body, sd); b_putl(b_body, ", 2");
-        b_puts(b_body, "    %v"); b_puti(b_body, dl); b_puts(b_body, " = load.i64 %v");
-        b_puti(b_body, dlp); b_al64(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, du); b_puts(b_body, " = load.i64 %v");
-        b_puti(b_body, dup); b_al64(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, dstrs[d]); b_puts(b_body, " = load.i64 %v");
-        b_puti(b_body, dsp); b_al64(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, sstrs[d]); b_puts(b_body, " = load.i64 %v");
-        b_puti(b_body, ssp); b_al64(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, df); b_puts(b_body, " = sub.i64 %v");
-        b_puti(b_body, du); b_puts(b_body, ", %v"); b_puti(b_body, dl);
+        b_puts(b_body, "    %v"); b_puti(b_body, dl); b_puts(b_body, " = load."); b_intty(b_body);
+        b_puts(b_body, " %v"); b_puti(b_body, dlp); b_alint(b_body);
+        b_puts(b_body, "    %v"); b_puti(b_body, du); b_puts(b_body, " = load."); b_intty(b_body);
+        b_puts(b_body, " %v"); b_puti(b_body, dup); b_alint(b_body);
+        b_puts(b_body, "    %v"); b_puti(b_body, dstrs[d]); b_puts(b_body, " = load."); b_intty(b_body);
+        b_puts(b_body, " %v"); b_puti(b_body, dsp); b_alint(b_body);
+        b_puts(b_body, "    %v"); b_puti(b_body, sstrs[d]); b_puts(b_body, " = load."); b_intty(b_body);
+        b_puts(b_body, " %v"); b_puti(b_body, ssp); b_alint(b_body);
+        b_puts(b_body, "    %v"); b_puti(b_body, df); b_puts(b_body, " = sub."); b_intty(b_body);
+        b_puts(b_body, " %v"); b_puti(b_body, du); b_puts(b_body, ", %v"); b_puti(b_body, dl);
         b_nl(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, lens[d]); b_puts(b_body, " = add.i64 %v");
-        b_puti(b_body, df); b_puts(b_body, ", %v"); b_puti(b_body, c1);
+        b_puts(b_body, "    %v"); b_puti(b_body, lens[d]); b_puts(b_body, " = add."); b_intty(b_body);
+        b_puts(b_body, " %v"); b_puti(b_body, df); b_puts(b_body, ", %v"); b_puti(b_body, c1);
         b_nl(b_body);
-        ivs[d] := p_alloca_ty("i64", 8);
+        ivs[d] := p_alloca_int;
         lhdr[d] := p_newl; lbod[d] := p_newl; lexit[d] := p_newl
     OD;
     FOR d TO nd DO
-        b_puts(b_body, "    store.i64 %v"); b_puti(b_body, c0); b_puts(b_body, ", %v");
-        b_puti(b_body, ivs[d]); b_al64(b_body);
+        b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, c0); b_puts(b_body, ", %v");
+        b_puti(b_body, ivs[d]); b_alint(b_body);
         p_jmp(lhdr[d]); p_lbl(lhdr[d]);
         INT cur = p_newv, cmp = p_newv;
-        b_puts(b_body, "    %v"); b_puti(b_body, cur); b_puts(b_body, " = load.i64 %v");
-        b_puti(b_body, ivs[d]); b_al64(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, cmp); b_puts(b_body, " = cmp_lt_s.i64 %v");
-        b_puti(b_body, cur); b_puts(b_body, ", %v"); b_puti(b_body, lens[d]);
+        b_puts(b_body, "    %v"); b_puti(b_body, cur); b_puts(b_body, " = load."); b_intty(b_body);
+        b_puts(b_body, " %v"); b_puti(b_body, ivs[d]); b_alint(b_body);
+        b_puts(b_body, "    %v"); b_puti(b_body, cmp); b_puts(b_body, " = cmp_lt_s."); b_intty(b_body);
+        b_puts(b_body, " %v"); b_puti(b_body, cur); b_puts(b_body, ", %v"); b_puti(b_body, lens[d]);
         b_nl(b_body);
         p_br(cmp, lbod[d], lexit[d]); p_lbl(lbod[d])
     OD;
     INT doff := c0, soff := c0;
     FOR d TO nd DO
         INT cur = p_newv, dt = p_newv, st = p_newv, ndo = p_newv, nso = p_newv;
-        b_puts(b_body, "    %v"); b_puti(b_body, cur); b_puts(b_body, " = load.i64 %v");
-        b_puti(b_body, ivs[d]); b_al64(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, dt); b_puts(b_body, " = mul.i64 %v");
-        b_puti(b_body, cur); b_puts(b_body, ", %v"); b_puti(b_body, dstrs[d]);
+        b_puts(b_body, "    %v"); b_puti(b_body, cur); b_puts(b_body, " = load."); b_intty(b_body);
+        b_puts(b_body, " %v"); b_puti(b_body, ivs[d]); b_alint(b_body);
+        b_puts(b_body, "    %v"); b_puti(b_body, dt); b_puts(b_body, " = mul."); b_intty(b_body);
+        b_puts(b_body, " %v"); b_puti(b_body, cur); b_puts(b_body, ", %v"); b_puti(b_body, dstrs[d]);
         b_nl(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, st); b_puts(b_body, " = mul.i64 %v");
-        b_puti(b_body, cur); b_puts(b_body, ", %v"); b_puti(b_body, sstrs[d]);
+        b_puts(b_body, "    %v"); b_puti(b_body, st); b_puts(b_body, " = mul."); b_intty(b_body);
+        b_puts(b_body, " %v"); b_puti(b_body, cur); b_puts(b_body, ", %v"); b_puti(b_body, sstrs[d]);
         b_nl(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, ndo); b_puts(b_body, " = add.i64 %v");
-        b_puti(b_body, doff); b_puts(b_body, ", %v"); b_puti(b_body, dt);
+        b_puts(b_body, "    %v"); b_puti(b_body, ndo); b_puts(b_body, " = add."); b_intty(b_body);
+        b_puts(b_body, " %v"); b_puti(b_body, doff); b_puts(b_body, ", %v"); b_puti(b_body, dt);
         b_nl(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, nso); b_puts(b_body, " = add.i64 %v");
-        b_puti(b_body, soff); b_puts(b_body, ", %v"); b_puti(b_body, st);
+        b_puts(b_body, "    %v"); b_puti(b_body, nso); b_puts(b_body, " = add."); b_intty(b_body);
+        b_puts(b_body, " %v"); b_puti(b_body, soff); b_puts(b_body, ", %v"); b_puti(b_body, st);
         b_nl(b_body);
         doff := ndo; soff := nso
     OD;
     INT dep = p_newv, sep = p_newv;
-    b_puts(b_body, "    %v"); b_puti(b_body, dep); b_puts(b_body, " = elem_ptr i8, %v"); b_puti(b_body, dp);
-    b_puts(b_body, ", %v"); b_puti(b_body, doff); b_nl(b_body);
-    b_puts(b_body, "    %v"); b_puti(b_body, sep); b_puts(b_body, " = elem_ptr i8, %v"); b_puti(b_body, sp);
-    b_puts(b_body, ", %v"); b_puti(b_body, soff); b_nl(b_body);
+    b_puts(b_body, "    %v"); b_puti(b_body, dep); b_puts(b_body, " = ptr_add."); b_intty(b_body);
+    b_puts(b_body, " %v"); b_puti(b_body, dp); b_puts(b_body, ", %v"); b_puti(b_body, doff); b_putl(b_body, " [inbounds]");
+    b_puts(b_body, "    %v"); b_puti(b_body, sep); b_puts(b_body, " = ptr_add."); b_intty(b_body);
+    b_puts(b_body, " %v"); b_puti(b_body, sp); b_puts(b_body, ", %v"); b_puti(b_body, soff); b_putl(b_body, " [inbounds]");
     b_puts(b_body, "    memcpy %v"); b_puti(b_body, dep); b_puts(b_body, ", %v");
     b_puti(b_body, sep); b_puts(b_body, ", "); b_puti(b_body, esz); b_puts(b_body, ", align ");
     b_puti(b_body, eal); b_nl(b_body);
     FOR d FROM nd BY -1 TO 1 DO
         INT cur = p_newv, nxt = p_newv;
-        b_puts(b_body, "    %v"); b_puti(b_body, cur); b_puts(b_body, " = load.i64 %v");
-        b_puti(b_body, ivs[d]); b_al64(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, nxt); b_puts(b_body, " = add.i64 %v");
-        b_puti(b_body, cur); b_puts(b_body, ", %v"); b_puti(b_body, c1);
+        b_puts(b_body, "    %v"); b_puti(b_body, cur); b_puts(b_body, " = load."); b_intty(b_body);
+        b_puts(b_body, " %v"); b_puti(b_body, ivs[d]); b_alint(b_body);
+        b_puts(b_body, "    %v"); b_puti(b_body, nxt); b_puts(b_body, " = add."); b_intty(b_body);
+        b_puts(b_body, " %v"); b_puti(b_body, cur); b_puts(b_body, ", %v"); b_puti(b_body, c1);
         b_nl(b_body);
-        b_puts(b_body, "    store.i64 %v"); b_puti(b_body, nxt); b_puts(b_body, ", %v");
-        b_puti(b_body, ivs[d]); b_al64(b_body);
+        b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, nxt); b_puts(b_body, ", %v");
+        b_puti(b_body, ivs[d]); b_alint(b_body);
         p_jmp(lhdr[d]); p_lbl(lexit[d])
     OD
 END;
@@ -2485,23 +2718,23 @@ BEGIN
     b_puts(b_body, "    %v"); b_puti(b_body, sp); b_puts(b_body, " = load.ptr %v");
     b_puti(b_body, sf0); b_puts(b_body, ", align "); b_puti(b_body, p_ptral);
     b_nl(b_body);
-    b_puts(b_body, "    %v"); b_puti(b_body, sl); b_puts(b_body, " = load.i64 %v");
-    b_puti(b_body, sf1); b_al64(b_body);
+    b_puts(b_body, "    %v"); b_puti(b_body, sl); b_puts(b_body, " = load."); b_intty(b_body);
+    b_puts(b_body, " %v"); b_puti(b_body, sf1); b_alint(b_body);
     INT esz := p_msize(elem OF p_modes[vb]); IF esz <= 0 THEN esz := 1 FI;
-    INT cesz = p_ci64(esz), nb = p_newv;
-    b_puts(b_body, "    %v"); b_puti(b_body, nb); b_puts(b_body, " = mul.i64 %v");
-    b_puti(b_body, sl); b_puts(b_body, ", %v"); b_puti(b_body, cesz);
+    INT cesz = p_cint(esz), nb = p_newv;
+    b_puts(b_body, "    %v"); b_puti(b_body, nb); b_puts(b_body, " = mul."); b_intty(b_body);
+    b_puts(b_body, " %v"); b_puti(b_body, sl); b_puts(b_body, ", %v"); b_puti(b_body, cesz);
     b_nl(b_body);
     INT np = p_alloc_rt(nb);
-    INT c0 = p_ci64(0), pos = p_newv, lcp = p_newl, ldn = p_newl;
-    b_puts(b_body, "    %v"); b_puti(b_body, pos); b_puts(b_body, " = cmp_gt_s.i64 %v");
-    b_puti(b_body, nb); b_puts(b_body, ", %v"); b_puti(b_body, c0);
+    INT c0 = p_cint(0), pos = p_newv, lcp = p_newl, ldn = p_newl;
+    b_puts(b_body, "    %v"); b_puti(b_body, pos); b_puts(b_body, " = cmp_gt_s."); b_intty(b_body);
+    b_puts(b_body, " %v"); b_puti(b_body, nb); b_puts(b_body, ", %v"); b_puti(b_body, c0);
     b_nl(b_body);
     p_br(pos, lcp, ldn); p_lbl(lcp);
     VECTOR[3]INT ma; ma[1] := np; ma[2] := sp; ma[3] := nb;
     p_call_dir_sym("__a68_memmove", pm_format, ma, 3, FALSE, FALSE);
     p_jmp(ldn); p_lbl(ldn);
-    INT dst = p_alloca_ty("@a68_vec", 8), df0 = p_newv, df1 = p_newv;
+    INT dst = p_alloca_ty("@a68_vec", p_vec_al), df0 = p_newv, df1 = p_newv;
     b_puts(b_body, "    %v"); b_puti(b_body, df0); b_puts(b_body, " = field_ptr @a68_vec, %v");
     b_puti(b_body, dst); b_putl(b_body, ", 0");
     b_puts(b_body, "    %v"); b_puti(b_body, df1); b_puts(b_body, " = field_ptr @a68_vec, %v");
@@ -2509,8 +2742,8 @@ BEGIN
     b_puts(b_body, "    store.ptr %v"); b_puti(b_body, np); b_puts(b_body, ", %v");
     b_puti(b_body, df0); b_puts(b_body, ", align "); b_puti(b_body, p_ptral);
     b_nl(b_body);
-    b_puts(b_body, "    store.i64 %v"); b_puti(b_body, sl); b_puts(b_body, ", %v");
-    b_puti(b_body, df1); b_al64(b_body);
+    b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, sl); b_puts(b_body, ", %v");
+    b_puti(b_body, df1); b_alint(b_body);
     dst
 END;
 
@@ -2526,11 +2759,11 @@ BEGIN
     b_puts(b_body, "    %v"); b_puti(b_body, ddims); b_puts(b_body, " = field_ptr @a68_row");
     b_puti(b_body, nods); b_puts(b_body, ", %v"); b_puti(b_body, nd);
     b_putl(b_body, ", 1");
-    INT c0 = p_ci64(0), c1 = p_ci64(1); INT total := c1;
+    INT c0 = p_cint(0), c1 = p_cint(1); INT total := c1;
     VECTOR[16]INT lens;
     INT nlim = IF nods < 16 THEN nods ELSE 16 FI;
     FOR d TO nlim DO
-        INT cd = p_ci64(d - 1), sd = p_newv, dd = p_newv;
+        INT cd = p_cint(d - 1), sd = p_newv, dd = p_newv;
         INT slp = p_newv, sup = p_newv, lwb = p_newv, upb = p_newv, dlp = p_newv, dup = p_newv;
         INT df = p_newv, ln = p_newv, neg = p_newv, cln = p_newv, nt = p_newv;
         b_puts(b_body, "    %v"); b_puti(b_body, sd); b_puts(b_body, " = elem_ptr @a68_dim, %v");
@@ -2543,56 +2776,56 @@ BEGIN
         b_puti(b_body, sd); b_putl(b_body, ", 0");
         b_puts(b_body, "    %v"); b_puti(b_body, sup); b_puts(b_body, " = field_ptr @a68_dim, %v");
         b_puti(b_body, sd); b_putl(b_body, ", 1");
-        b_puts(b_body, "    %v"); b_puti(b_body, lwb); b_puts(b_body, " = load.i64 %v");
-        b_puti(b_body, slp); b_al64(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, upb); b_puts(b_body, " = load.i64 %v");
-        b_puti(b_body, sup); b_al64(b_body);
+        b_puts(b_body, "    %v"); b_puti(b_body, lwb); b_puts(b_body, " = load."); b_intty(b_body);
+        b_puts(b_body, " %v"); b_puti(b_body, slp); b_alint(b_body);
+        b_puts(b_body, "    %v"); b_puti(b_body, upb); b_puts(b_body, " = load."); b_intty(b_body);
+        b_puts(b_body, " %v"); b_puti(b_body, sup); b_alint(b_body);
         b_puts(b_body, "    %v"); b_puti(b_body, dlp); b_puts(b_body, " = field_ptr @a68_dim, %v");
         b_puti(b_body, dd); b_putl(b_body, ", 0");
         b_puts(b_body, "    %v"); b_puti(b_body, dup); b_puts(b_body, " = field_ptr @a68_dim, %v");
         b_puti(b_body, dd); b_putl(b_body, ", 1");
-        b_puts(b_body, "    store.i64 %v"); b_puti(b_body, lwb);
-        b_puts(b_body, ", %v"); b_puti(b_body, dlp); b_al64(b_body);
-        b_puts(b_body, "    store.i64 %v"); b_puti(b_body, upb);
-        b_puts(b_body, ", %v"); b_puti(b_body, dup); b_al64(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, df); b_puts(b_body, " = sub.i64 %v");
-        b_puti(b_body, upb); b_puts(b_body, ", %v"); b_puti(b_body, lwb);
+        b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, lwb);
+        b_puts(b_body, ", %v"); b_puti(b_body, dlp); b_alint(b_body);
+        b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, upb);
+        b_puts(b_body, ", %v"); b_puti(b_body, dup); b_alint(b_body);
+        b_puts(b_body, "    %v"); b_puti(b_body, df); b_puts(b_body, " = sub."); b_intty(b_body);
+        b_puts(b_body, " %v"); b_puti(b_body, upb); b_puts(b_body, ", %v"); b_puti(b_body, lwb);
         b_nl(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, ln); b_puts(b_body, " = add.i64 %v");
-        b_puti(b_body, df); b_puts(b_body, ", %v"); b_puti(b_body, c1);
+        b_puts(b_body, "    %v"); b_puti(b_body, ln); b_puts(b_body, " = add."); b_intty(b_body);
+        b_puts(b_body, " %v"); b_puti(b_body, df); b_puts(b_body, ", %v"); b_puti(b_body, c1);
         b_nl(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, neg); b_puts(b_body, " = cmp_lt_s.i64 %v");
-        b_puti(b_body, ln); b_puts(b_body, ", %v"); b_puti(b_body, c0);
+        b_puts(b_body, "    %v"); b_puti(b_body, neg); b_puts(b_body, " = cmp_lt_s."); b_intty(b_body);
+        b_puts(b_body, " %v"); b_puti(b_body, ln); b_puts(b_body, ", %v"); b_puti(b_body, c0);
         b_nl(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, cln); b_puts(b_body, " = select.i64 %v");
-        b_puti(b_body, neg); b_puts(b_body, ", %v"); b_puti(b_body, c0);
+        b_puts(b_body, "    %v"); b_puti(b_body, cln); b_puts(b_body, " = select."); b_intty(b_body);
+        b_puts(b_body, " %v"); b_puti(b_body, neg); b_puts(b_body, ", %v"); b_puti(b_body, c0);
         b_puts(b_body, ", %v"); b_puti(b_body, ln); b_nl(b_body);
         lens[d] := cln;
-        b_puts(b_body, "    %v"); b_puti(b_body, nt); b_puts(b_body, " = mul.i64 %v");
-        b_puti(b_body, total); b_puts(b_body, ", %v"); b_puti(b_body, cln);
+        b_puts(b_body, "    %v"); b_puti(b_body, nt); b_puts(b_body, " = mul."); b_intty(b_body);
+        b_puts(b_body, " %v"); b_puti(b_body, total); b_puts(b_body, ", %v"); b_puti(b_body, cln);
         b_nl(b_body);
         total := nt
     OD;
     INT esz := p_msize(p_array_elem(rb)); IF esz <= 0 THEN esz := 1 FI;
-    INT cesz = p_ci64(esz);
+    INT cesz = p_cint(esz);
     INT cstr := cesz;
     FOR d FROM nlim BY -1 TO 1 DO
-        INT cd = p_ci64(d - 1), dd = p_newv, dsp = p_newv, ns = p_newv;
+        INT cd = p_cint(d - 1), dd = p_newv, dsp = p_newv, ns = p_newv;
         b_puts(b_body, "    %v"); b_puti(b_body, dd); b_puts(b_body, " = elem_ptr @a68_dim, %v");
         b_puti(b_body, ddims); b_puts(b_body, ", %v"); b_puti(b_body, cd);
         b_nl(b_body);
         b_puts(b_body, "    %v"); b_puti(b_body, dsp); b_puts(b_body, " = field_ptr @a68_dim, %v");
         b_puti(b_body, dd); b_putl(b_body, ", 2");
-        b_puts(b_body, "    store.i64 %v"); b_puti(b_body, cstr);
-        b_puts(b_body, ", %v"); b_puti(b_body, dsp); b_al64(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, ns); b_puts(b_body, " = mul.i64 %v");
-        b_puti(b_body, cstr); b_puts(b_body, ", %v"); b_puti(b_body, lens[d]);
+        b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, cstr);
+        b_puts(b_body, ", %v"); b_puti(b_body, dsp); b_alint(b_body);
+        b_puts(b_body, "    %v"); b_puti(b_body, ns); b_puts(b_body, " = mul."); b_intty(b_body);
+        b_puts(b_body, " %v"); b_puti(b_body, cstr); b_puts(b_body, ", %v"); b_puti(b_body, lens[d]);
         b_nl(b_body);
         cstr := ns
     OD;
     INT nb = p_newv;
-    b_puts(b_body, "    %v"); b_puti(b_body, nb); b_puts(b_body, " = mul.i64 %v");
-    b_puti(b_body, total); b_puts(b_body, ", %v"); b_puti(b_body, cesz);
+    b_puts(b_body, "    %v"); b_puti(b_body, nb); b_puts(b_body, " = mul."); b_intty(b_body);
+    b_puts(b_body, " %v"); b_puti(b_body, total); b_puts(b_body, ", %v"); b_puti(b_body, cesz);
     b_nl(b_body);
     INT np = p_alloc_rt(nb), df0 = p_newv;
     b_puts(b_body, "    %v"); b_puti(b_body, df0); b_puts(b_body, " = field_ptr @a68_row");
@@ -2650,7 +2883,9 @@ ELSE
             p_mkssa(rm, p_loadm(rm, tmp))
         FI
     ELIF opnum = 0 THEN
-        p_mkssa(rm, vreg OF op)
+        IF hasconst OF op THEN p_mkconst(rm, vreg OF op, cval OF op)
+        ELSE p_mkssa(rm, vreg OF op)
+        FI
     ELIF opnum = 1 THEN
         IF ver = 3 OREL p_mcompl(rm) THEN
             INT ftm = (list OF p_modes[p_mbase(rm)])[1];
@@ -2685,14 +2920,17 @@ ELSE
             b_puts(b_body, "    %v"); b_puti(b_body, v); b_puts(b_body, " = neg.");
             p_put_mty(b_body, rm); b_puts(b_body, " %v"); b_puti(b_body, vreg OF op);
             b_nl(b_body);
-            p_mkssa(rm, v)
+            IF hasconst OF op ANDTH p_const_fits(rm, -cval OF op) THEN
+                p_mkconst(rm, v, -cval OF op)
+            ELSE p_mkssa(rm, v)
+            FI
         FI
     ELIF opnum = 2 OREL opnum = 3 THEN
         { UPB (2) / LWB (3) }
         INT ob = p_mbase(om);
         IF ver = 2 OREL p_mrowval(om) OREL p_mfirmrow(om) THEN
             INT nods = cnt OF p_modes[ob];
-            INT dims = p_newv, c0 = p_ci64(0), d0 = p_newv, fp = p_newv, res = p_newv;
+            INT dims = p_newv, c0 = p_cint(0), d0 = p_newv, fp = p_newv, res = p_newv;
             b_puts(b_body, "    %v"); b_puti(b_body, dims); b_puts(b_body, " = field_ptr @a68_row");
             b_puti(b_body, nods); b_puts(b_body, ", %v"); b_puti(b_body, vreg OF op);
             b_putl(b_body, ", 1");
@@ -2702,31 +2940,36 @@ ELSE
             b_puts(b_body, "    %v"); b_puti(b_body, fp); b_puts(b_body, " = field_ptr @a68_dim, %v");
             b_puti(b_body, d0); b_puts(b_body, IF opnum = 2 THEN ", 1" ELSE ", 0" FI);
             b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, res); b_puts(b_body, " = load.i64 %v");
-            b_puti(b_body, fp); b_al64(b_body);
+            b_puts(b_body, "    %v"); b_puti(b_body, res); b_puts(b_body, " = load."); b_intty(b_body);
+            b_puts(b_body, " %v"); b_puti(b_body, fp); b_alint(b_body);
             p_mkssa(pm_int, res)
         ELIF ob > 0 ANDTH ob <= p_nmodes ANDTH kind OF p_modes[ob] = mk_sten THEN
             IF opnum = 2 THEN
                 INT f2 = p_newv, res = p_newv;
                 b_puts(b_body, "    %v"); b_puti(b_body, f2); b_puts(b_body, " = field_ptr @a68_straight, %v");
                 b_puti(b_body, vreg OF op); b_putl(b_body, ", 2");
-                b_puts(b_body, "    %v"); b_puti(b_body, res); b_puts(b_body, " = load.i64 %v");
-                b_puti(b_body, f2); b_al64(b_body);
+                b_puts(b_body, "    %v"); b_puti(b_body, res); b_puts(b_body, " = load."); b_intty(b_body);
+                b_puts(b_body, " %v"); b_puti(b_body, f2); b_alint(b_body);
                 p_mkssa(pm_int, res)
             ELSE
-                p_mkssa(pm_int, p_ci64(1))
+                p_mkssa(pm_int, p_cint(1))
             FI
         ELIF ob > 0 ANDTH ob <= p_nmodes ANDTH kind OF p_modes[ob] = mk_istruct THEN
-            p_mkssa(pm_int, p_ci64(IF opnum = 2 THEN cnt OF p_modes[ob] ELSE 1 FI))
+            INT cv = IF opnum = 2 THEN cnt OF p_modes[ob] ELSE 1 FI;
+            p_mkconst(pm_int, p_cint(cv), cv)
         ELIF opnum = 2 THEN
-            INT f1 = p_newv, res = p_newv;
-            b_puts(b_body, "    %v"); b_puti(b_body, f1); b_puts(b_body, " = field_ptr @a68_vec, %v");
-            b_puti(b_body, vreg OF op); b_putl(b_body, ", 1");
-            b_puts(b_body, "    %v"); b_puti(b_body, res); b_puts(b_body, " = load.i64 %v");
-            b_puti(b_body, f1); b_al64(b_body);
-            p_mkssa(pm_int, res)
+            IF vlen OF op > 0 THEN
+                p_mkconst(pm_int, p_cint(vlen OF op), vlen OF op)
+            ELSE
+                INT f1 = p_newv, res = p_newv;
+                b_puts(b_body, "    %v"); b_puti(b_body, f1); b_puts(b_body, " = field_ptr @a68_vec, %v");
+                b_puti(b_body, vreg OF op); b_putl(b_body, ", 1");
+                b_puts(b_body, "    %v"); b_puti(b_body, res); b_puts(b_body, " = load."); b_intty(b_body);
+                b_puts(b_body, " %v"); b_puti(b_body, f1); b_alint(b_body);
+                p_mkssa(pm_int, res)
+            FI
         ELSE
-            p_mkssa(pm_int, p_ci64(1))
+            p_mkconst(pm_int, p_cint(1), 1)
         FI
     ELIF opnum = 4 THEN
         { NOT }
@@ -2747,7 +2990,8 @@ ELSE
         { ABS }
         IF om = pm_bool OREL om = pm_char THEN
             INT res = p_newv;
-            b_puts(b_body, "    %v"); b_puti(b_body, res); b_puts(b_body, " = zext.i64 %v"); b_puti(b_body, vreg OF op); b_nl(b_body);
+            b_puts(b_body, "    %v"); b_puti(b_body, res); b_puts(b_body, " = zext.");
+            b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, vreg OF op); b_nl(b_body);
             p_mkssa(pm_int, res)
         ELIF p_mbits(om) THEN
             p_mkssa(rm, p_icast(vreg OF op, om, rm))
@@ -2843,25 +3087,29 @@ ELSE
             b_puts(b_body, "    %v"); b_puti(b_body, lt); b_puts(b_body, " = fcmp_olt.f64 %v");
             b_puti(b_body, v64); b_puts(b_body, ", %v"); b_puti(b_body, z64);
             b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, g64); b_puts(b_body, " = zext.i64 %v"); b_puti(b_body, gt); b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, l64); b_puts(b_body, " = zext.i64 %v"); b_puti(b_body, lt); b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, res); b_puts(b_body, " = sub.i64 %v");
+            b_puts(b_body, "    %v"); b_puti(b_body, g64); b_puts(b_body, " = zext."); b_intty(b_body);
+            b_puts(b_body, " %v"); b_puti(b_body, gt); b_nl(b_body);
+            b_puts(b_body, "    %v"); b_puti(b_body, l64); b_puts(b_body, " = zext."); b_intty(b_body);
+            b_puts(b_body, " %v"); b_puti(b_body, lt); b_nl(b_body);
+            b_puts(b_body, "    %v"); b_puti(b_body, res); b_puts(b_body, " = sub."); b_intty(b_body); b_puts(b_body, " %v");
             b_puti(b_body, g64); b_puts(b_body, ", %v"); b_puti(b_body, l64);
             b_nl(b_body);
             p_mkssa(pm_int, res)
         ELSE
-            INT v64 = p_icast(vreg OF op, om, pm_int), z64 = p_ci64(0);
-            INT gt = p_newv, lt = p_newv, g64 = p_newv, l64 = p_newv, res = p_newv;
-            b_puts(b_body, "    %v"); b_puti(b_body, gt); b_puts(b_body, " = cmp_gt_s.i64 %v");
-            b_puti(b_body, v64); b_puts(b_body, ", %v"); b_puti(b_body, z64);
+            INT vi = p_icast(vreg OF op, om, pm_int), zi = p_cint(0);
+            INT gt = p_newv, lt = p_newv, gi = p_newv, li = p_newv, res = p_newv;
+            b_puts(b_body, "    %v"); b_puti(b_body, gt); b_puts(b_body, " = cmp_gt_s."); b_intty(b_body); b_puts(b_body, " %v");
+            b_puti(b_body, vi); b_puts(b_body, ", %v"); b_puti(b_body, zi);
             b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, lt); b_puts(b_body, " = cmp_lt_s.i64 %v");
-            b_puti(b_body, v64); b_puts(b_body, ", %v"); b_puti(b_body, z64);
+            b_puts(b_body, "    %v"); b_puti(b_body, lt); b_puts(b_body, " = cmp_lt_s."); b_intty(b_body); b_puts(b_body, " %v");
+            b_puti(b_body, vi); b_puts(b_body, ", %v"); b_puti(b_body, zi);
             b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, g64); b_puts(b_body, " = zext.i64 %v"); b_puti(b_body, gt); b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, l64); b_puts(b_body, " = zext.i64 %v"); b_puti(b_body, lt); b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, res); b_puts(b_body, " = sub.i64 %v");
-            b_puti(b_body, g64); b_puts(b_body, ", %v"); b_puti(b_body, l64);
+            b_puts(b_body, "    %v"); b_puti(b_body, gi); b_puts(b_body, " = zext."); b_intty(b_body);
+            b_puts(b_body, " %v"); b_puti(b_body, gt); b_nl(b_body);
+            b_puts(b_body, "    %v"); b_puti(b_body, li); b_puts(b_body, " = zext."); b_intty(b_body);
+            b_puts(b_body, " %v"); b_puti(b_body, lt); b_nl(b_body);
+            b_puts(b_body, "    %v"); b_puti(b_body, res); b_puts(b_body, " = sub."); b_intty(b_body); b_puts(b_body, " %v");
+            b_puti(b_body, gi); b_puts(b_body, ", %v"); b_puti(b_body, li);
             b_nl(b_body);
             p_mkssa(pm_int, res)
         FI
@@ -3084,7 +3332,7 @@ ELSE
         { + }
         IF p_mvecval(resm) OREL p_mrowval(resm) THEN
             INT lv = p_as_char_vec(lhs), rv = p_as_char_vec(rhs);
-            INT out = p_alloca_ty("@a68_vec", 8);
+            INT out = p_alloca_ty("@a68_vec", p_vec_al);
             VECTOR[3]INT a; a[1] := out; a[2] := lv; a[3] := rv;
             p_call_dir_sym("__a68_str_concat", pm_void, a, 3, TRUE, FALSE);
             p_mkssa(resm, IF p_mrowval(resm) THEN p_vec_to_row1(out, pm_char) ELSE out FI)
@@ -3121,11 +3369,11 @@ ELSE
     ELIF opnum = 2 OREL opnum = 3 THEN
         { dyadic UPB (2) / LWB (3) }
         INT nods = cnt OF p_modes[p_mbase(rm)];
-        INT dims = p_newv, c1 = p_ci64(1), d0 = p_newv, dp = p_newv, fp = p_newv, res = p_newv;
+        INT dims = p_newv, c1 = p_cint(1), d0 = p_newv, dp = p_newv, fp = p_newv, res = p_newv;
         b_puts(b_body, "    %v"); b_puti(b_body, dims); b_puts(b_body, " = field_ptr @a68_row");
         b_puti(b_body, nods); b_puts(b_body, ", %v"); b_puti(b_body, vreg OF rhs);
         b_putl(b_body, ", 1");
-        b_puts(b_body, "    %v"); b_puti(b_body, d0); b_puts(b_body, " = sub.i64 %v");
+        b_puts(b_body, "    %v"); b_puti(b_body, d0); b_puts(b_body, " = sub."); b_intty(b_body); b_puts(b_body, " %v");
         b_puti(b_body, vreg OF lhs); b_puts(b_body, ", %v"); b_puti(b_body, c1);
         b_nl(b_body);
         b_puts(b_body, "    %v"); b_puti(b_body, dp); b_puts(b_body, " = elem_ptr @a68_dim, %v");
@@ -3134,8 +3382,8 @@ ELSE
         b_puts(b_body, "    %v"); b_puti(b_body, fp); b_puts(b_body, " = field_ptr @a68_dim, %v");
         b_puti(b_body, dp); b_puts(b_body, IF opnum = 2 THEN ", 1" ELSE ", 0" FI);
         b_nl(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, res); b_puts(b_body, " = load.i64 %v");
-        b_puti(b_body, fp); b_al64(b_body);
+        b_puts(b_body, "    %v"); b_puti(b_body, res); b_puts(b_body, " = load."); b_intty(b_body); b_puts(b_body, " %v");
+        b_puti(b_body, fp); b_alint(b_body);
         p_mkssa(pm_int, res)
     ELIF opnum = 4 OREL opnum = 29 THEN
         INT v = p_newv;
@@ -3154,16 +3402,17 @@ ELSE
         IF p_mvecval(lm) OREL p_mrowval(lm) OREL p_mvecval(rm) OREL p_mrowval(rm) THEN
             VECTOR[2]INT a; a[1] := p_as_char_vec(lhs); a[2] := p_as_char_vec(rhs);
             INT cmp = p_call_dir_sym("__a68_str_cmp", pm_int, a, 2, FALSE, FALSE);
-            INT c0 = p_ci64(0), res = p_newv;
+            INT c0 = p_cint(0), res = p_newv;
             b_puts(b_body, "    %v"); b_puti(b_body, res);
             CASE opnum - 5 IN
-                b_puts(b_body, " = cmp_lt_s.i64 %v"),
-                b_puts(b_body, " = cmp_gt_s.i64 %v"),
-                b_puts(b_body, " = cmp_le_s.i64 %v"),
-                b_puts(b_body, " = cmp_ge_s.i64 %v"),
-                b_puts(b_body, " = cmp_eq.i64 %v"),
-                b_puts(b_body, " = cmp_ne.i64 %v")
+                b_puts(b_body, " = cmp_lt_s."),
+                b_puts(b_body, " = cmp_gt_s."),
+                b_puts(b_body, " = cmp_le_s."),
+                b_puts(b_body, " = cmp_ge_s."),
+                b_puts(b_body, " = cmp_eq."),
+                b_puts(b_body, " = cmp_ne.")
             ESAC;
+            b_intty(b_body); b_puts(b_body, " %v");
             b_puti(b_body, cmp); b_puts(b_body, ", %v"); b_puti(b_body, c0); b_nl(b_body);
             p_mkssa(pm_bool, res)
         ELIF p_mbits(lm) ANDTH (opnum = 8 OREL opnum = 9) THEN
@@ -3227,7 +3476,7 @@ ELSE
             IF p_mint(lm) THEN nv := p_icast(vreg OF lhs, lm, pm_int); sv := p_as_char_vec(rhs)
             ELSE sv := p_as_char_vec(lhs); nv := p_icast(vreg OF rhs, rm, pm_int)
             FI;
-            INT out = p_alloca_ty("@a68_vec", 8);
+            INT out = p_alloca_ty("@a68_vec", p_vec_al);
             VECTOR[3]INT a; a[1] := out; a[2] := nv; a[3] := sv;
             p_call_dir_sym("__a68_str_mult", pm_void, a, 3, TRUE, FALSE);
             p_mkssa(resm, IF p_mrowval(resm) THEN p_vec_to_row1(out, pm_char) ELSE out FI)
@@ -3272,50 +3521,107 @@ ELSE
         FI
     ELIF opnum = 14 OREL opnum = 15 THEN
         { OVER (14) / MOD (15) }
-        INT zr = IF p_msize(resm) = 4 THEN p_ci32(0) ELSE p_ci64(0) FI;
-        IF p_checks THEN
-            INT isz = p_newv, lbad = p_newl, lok = p_newl;
-            b_puts(b_body, "    %v"); b_puti(b_body, isz); b_puts(b_body, " = cmp_eq.");
-            p_put_mty(b_body, resm); b_puts(b_body, " %v"); b_puti(b_body, vreg OF rhs);
-            b_puts(b_body, ", %v"); b_puti(b_body, zr); b_nl(b_body);
-            p_br(isz, lbad, lok); p_lbl(lbad);
-            VECTOR[0]INT ea;
-            p_call_dir_sym("__a68_trap_divzero", pm_void, ea, 0, TRUE, FALSE);
-            b_putl(b_body, "    unreachable"); p_set_term;
-            p_lbl(lok)
-        FI;
-        IF opnum = 14 THEN
-            INT v = p_newv;
-            b_puts(b_body, "    %v"); b_puti(b_body, v); b_puts(b_body, " = div_s.");
-            p_put_mty(b_body, resm); b_puts(b_body, " %v"); b_puti(b_body, vreg OF lhs);
-            b_puts(b_body, ", %v"); b_puti(b_body, vreg OF rhs); b_nl(b_body);
-            p_mkssa(resm, v)
+        INT rsz = p_msize(resm);
+        INT rw = rsz * 8;
+        BOOL cnz = hasconst OF rhs ANDTH cval OF rhs /= 0;
+        INT rk = IF hasconst OF rhs THEN cval OF rhs ELSE 0 FI;
+        BOOL pow2 = cnz ANDTH rk > 0 ANDTH ABS (BIN rk AND BIN (rk - 1)) = 0;
+        IF pow2 THEN
+            INT sh := 0, tk := rk;
+            WHILE tk > 1 DO tk := tk OVER 2; sh +:= 1 OD;
+            IF opnum = 15 THEN
+                IF sh = 0 THEN
+                    p_mkconst(resm, IF rsz = 4 THEN p_ci32(0) ELSE p_ci64(0) FI, 0)
+                ELSE
+                    INT cmask = IF rsz = 4 THEN p_ci32(rk - 1) ELSE p_ci64(rk - 1) FI;
+                    INT v = p_newv;
+                    b_puts(b_body, "    %v"); b_puti(b_body, v); b_puts(b_body, " = and.");
+                    p_put_mty(b_body, resm); b_puts(b_body, " %v"); b_puti(b_body, vreg OF lhs);
+                    b_puts(b_body, ", %v"); b_puti(b_body, cmask); b_nl(b_body);
+                    p_mkssa(resm, v)
+                FI
+            ELIF sh = 0 THEN
+                p_mkssa(resm, vreg OF lhs)
+            ELIF sh < rw - 1 THEN
+                INT cwm1 = IF rsz = 4 THEN p_ci32(rw - 1) ELSE p_ci64(rw - 1) FI;
+                INT cmask = IF rsz = 4 THEN p_ci32(rk - 1) ELSE p_ci64(rk - 1) FI;
+                INT csh = IF rsz = 4 THEN p_ci32(sh) ELSE p_ci64(sh) FI;
+                INT sgn = p_newv, bias = p_newv, adj = p_newv, v = p_newv;
+                b_puts(b_body, "    %v"); b_puti(b_body, sgn); b_puts(b_body, " = sar.");
+                p_put_mty(b_body, resm); b_puts(b_body, " %v"); b_puti(b_body, vreg OF lhs);
+                b_puts(b_body, ", %v"); b_puti(b_body, cwm1); b_nl(b_body);
+                b_puts(b_body, "    %v"); b_puti(b_body, bias); b_puts(b_body, " = and.");
+                p_put_mty(b_body, resm); b_puts(b_body, " %v"); b_puti(b_body, sgn);
+                b_puts(b_body, ", %v"); b_puti(b_body, cmask); b_nl(b_body);
+                b_puts(b_body, "    %v"); b_puti(b_body, adj); b_puts(b_body, " = add.");
+                p_put_mty(b_body, resm); b_puts(b_body, " %v"); b_puti(b_body, vreg OF lhs);
+                b_puts(b_body, ", %v"); b_puti(b_body, bias); b_nl(b_body);
+                b_puts(b_body, "    %v"); b_puti(b_body, v); b_puts(b_body, " = sar.");
+                p_put_mty(b_body, resm); b_puts(b_body, " %v"); b_puti(b_body, adj);
+                b_puts(b_body, ", %v"); b_puti(b_body, csh); b_nl(b_body);
+                p_mkssa(resm, v)
+            ELSE
+                INT v = p_newv;
+                b_puts(b_body, "    %v"); b_puti(b_body, v); b_puts(b_body, " = div_s.");
+                p_put_mty(b_body, resm); b_puts(b_body, " %v"); b_puti(b_body, vreg OF lhs);
+                b_puts(b_body, ", %v"); b_puti(b_body, vreg OF rhs); b_putl(b_body, " [unsafe]");
+                p_mkssa(resm, v)
+            FI
         ELSE
-            INT rem = p_newv, blt = p_newv, nb = p_newv, ab = p_newv, rlt = p_newv, adj = p_newv, res = p_newv;
-            b_puts(b_body, "    %v"); b_puti(b_body, rem); b_puts(b_body, " = rem_s.");
-            p_put_mty(b_body, resm); b_puts(b_body, " %v"); b_puti(b_body, vreg OF lhs);
-            b_puts(b_body, ", %v"); b_puti(b_body, vreg OF rhs); b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, blt); b_puts(b_body, " = cmp_lt_s.");
-            p_put_mty(b_body, resm); b_puts(b_body, " %v"); b_puti(b_body, vreg OF rhs);
-            b_puts(b_body, ", %v"); b_puti(b_body, zr); b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, nb); b_puts(b_body, " = neg.");
-            p_put_mty(b_body, resm); b_puts(b_body, " %v"); b_puti(b_body, vreg OF rhs);
-            b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, ab); b_puts(b_body, " = select.");
-            p_put_mty(b_body, resm); b_puts(b_body, " %v"); b_puti(b_body, blt);
-            b_puts(b_body, ", %v"); b_puti(b_body, nb); b_puts(b_body, ", %v");
-            b_puti(b_body, vreg OF rhs); b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, rlt); b_puts(b_body, " = cmp_lt_s.");
-            p_put_mty(b_body, resm); b_puts(b_body, " %v"); b_puti(b_body, rem);
-            b_puts(b_body, ", %v"); b_puti(b_body, zr); b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, adj); b_puts(b_body, " = add.");
-            p_put_mty(b_body, resm); b_puts(b_body, " %v"); b_puti(b_body, rem);
-            b_puts(b_body, ", %v"); b_puti(b_body, ab); b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, res); b_puts(b_body, " = select.");
-            p_put_mty(b_body, resm); b_puts(b_body, " %v"); b_puti(b_body, rlt);
-            b_puts(b_body, ", %v"); b_puti(b_body, adj); b_puts(b_body, ", %v");
-            b_puti(b_body, rem); b_nl(b_body);
-            p_mkssa(resm, res)
+            INT zr = IF rsz = 4 THEN p_ci32(0) ELSE p_ci64(0) FI;
+            IF p_checks ANDTH NOT cnz THEN
+                INT isz = p_newv, lbad = p_newl, lok = p_newl;
+                b_puts(b_body, "    %v"); b_puti(b_body, isz); b_puts(b_body, " = cmp_eq.");
+                p_put_mty(b_body, resm); b_puts(b_body, " %v"); b_puti(b_body, vreg OF rhs);
+                b_puts(b_body, ", %v"); b_puti(b_body, zr); b_nl(b_body);
+                p_br(isz, lbad, lok); p_lbl(lbad);
+                VECTOR[0]INT ea;
+                p_call_dir_sym("__a68_trap_divzero", pm_void, ea, 0, TRUE, FALSE);
+                b_putl(b_body, "    unreachable"); p_set_term;
+                p_lbl(lok)
+            FI;
+            BOOL use_unsafe = NOT (hasconst OF rhs ANDTH rk = -1);
+            IF opnum = 14 THEN
+                INT v = p_newv;
+                b_puts(b_body, "    %v"); b_puti(b_body, v); b_puts(b_body, " = div_s.");
+                p_put_mty(b_body, resm); b_puts(b_body, " %v"); b_puti(b_body, vreg OF lhs);
+                b_puts(b_body, ", %v"); b_puti(b_body, vreg OF rhs);
+                IF use_unsafe THEN b_putl(b_body, " [unsafe]") ELSE b_nl(b_body) FI;
+                p_mkssa(resm, v)
+            ELSE
+                INT rem = p_newv;
+                b_puts(b_body, "    %v"); b_puti(b_body, rem); b_puts(b_body, " = rem_s.");
+                p_put_mty(b_body, resm); b_puts(b_body, " %v"); b_puti(b_body, vreg OF lhs);
+                b_puts(b_body, ", %v"); b_puti(b_body, vreg OF rhs);
+                IF use_unsafe THEN b_putl(b_body, " [unsafe]") ELSE b_nl(b_body) FI;
+                INT ab := vreg OF rhs;
+                IF NOT (cnz ANDTH rk > 0) THEN
+                    INT blt = p_newv, nb = p_newv;
+                    ab := p_newv;
+                    b_puts(b_body, "    %v"); b_puti(b_body, blt); b_puts(b_body, " = cmp_lt_s.");
+                    p_put_mty(b_body, resm); b_puts(b_body, " %v"); b_puti(b_body, vreg OF rhs);
+                    b_puts(b_body, ", %v"); b_puti(b_body, zr); b_nl(b_body);
+                    b_puts(b_body, "    %v"); b_puti(b_body, nb); b_puts(b_body, " = neg.");
+                    p_put_mty(b_body, resm); b_puts(b_body, " %v"); b_puti(b_body, vreg OF rhs);
+                    b_nl(b_body);
+                    b_puts(b_body, "    %v"); b_puti(b_body, ab); b_puts(b_body, " = select.");
+                    p_put_mty(b_body, resm); b_puts(b_body, " %v"); b_puti(b_body, blt);
+                    b_puts(b_body, ", %v"); b_puti(b_body, nb); b_puts(b_body, ", %v");
+                    b_puti(b_body, vreg OF rhs); b_nl(b_body)
+                FI;
+                INT rlt = p_newv, adj = p_newv, res = p_newv;
+                b_puts(b_body, "    %v"); b_puti(b_body, rlt); b_puts(b_body, " = cmp_lt_s.");
+                p_put_mty(b_body, resm); b_puts(b_body, " %v"); b_puti(b_body, rem);
+                b_puts(b_body, ", %v"); b_puti(b_body, zr); b_nl(b_body);
+                b_puts(b_body, "    %v"); b_puti(b_body, adj); b_puts(b_body, " = add.");
+                p_put_mty(b_body, resm); b_puts(b_body, " %v"); b_puti(b_body, rem);
+                b_puts(b_body, ", %v"); b_puti(b_body, ab); b_nl(b_body);
+                b_puts(b_body, "    %v"); b_puti(b_body, res); b_puts(b_body, " = select.");
+                p_put_mty(b_body, resm); b_puts(b_body, " %v"); b_puti(b_body, rlt);
+                b_puts(b_body, ", %v"); b_puti(b_body, adj); b_puts(b_body, ", %v");
+                b_puti(b_body, rem); b_nl(b_body);
+                p_mkssa(resm, res)
+            FI
         FI
     ELIF opnum = 16 THEN
         { ** }
@@ -3345,26 +3651,26 @@ ELSE
             b_puts(b_body, "    store."); p_put_mty(b_body, ftm); b_puts(b_body, " %v");
             b_puti(b_body, c0); b_puts(b_body, ", %v"); b_puti(b_body, f1);
             b_puts(b_body, ", align "); b_puti(b_body, fal); b_nl(b_body);
-            INT ev = p_alloca_ty("i64", 8), nv = p_icast(vreg OF rhs, rm, pm_int);
-            b_puts(b_body, "    store.i64 %v"); b_puti(b_body, nv); b_puts(b_body, ", %v");
-            b_puti(b_body, ev); b_al64(b_body);
-            INT lh = p_newl, lb = p_newl, le = p_newl, iz = p_ci64(0), i1 = p_ci64(1);
+            INT ev = p_alloca_int, nv = p_icast(vreg OF rhs, rm, pm_int);
+            b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, nv); b_puts(b_body, ", %v");
+            b_puti(b_body, ev); b_alint(b_body);
+            INT lh = p_newl, lb = p_newl, le = p_newl, iz = p_cint(0), i1 = p_cint(1);
             p_jmp(lh); p_lbl(lh);
             INT cur = p_newv, gt = p_newv;
-            b_puts(b_body, "    %v"); b_puti(b_body, cur); b_puts(b_body, " = load.i64 %v");
-            b_puti(b_body, ev); b_al64(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, gt); b_puts(b_body, " = cmp_gt_s.i64 %v");
+            b_puts(b_body, "    %v"); b_puti(b_body, cur); b_puts(b_body, " = load."); b_intty(b_body); b_puts(b_body, " %v");
+            b_puti(b_body, ev); b_alint(b_body);
+            b_puts(b_body, "    %v"); b_puti(b_body, gt); b_puts(b_body, " = cmp_gt_s."); b_intty(b_body); b_puts(b_body, " %v");
             b_puti(b_body, cur); b_puts(b_body, ", %v"); b_puti(b_body, iz);
             b_nl(b_body);
             p_br(gt, lb, le); p_lbl(lb);
             PVAL prod = p_compl_binop(resm, 12, dst, vreg OF lhs);
             p_storem(resm, vreg OF prod, dst);
             INT nxt = p_newv;
-            b_puts(b_body, "    %v"); b_puti(b_body, nxt); b_puts(b_body, " = sub.i64 %v");
+            b_puts(b_body, "    %v"); b_puti(b_body, nxt); b_puts(b_body, " = sub."); b_intty(b_body); b_puts(b_body, " %v");
             b_puti(b_body, cur); b_puts(b_body, ", %v"); b_puti(b_body, i1);
             b_nl(b_body);
-            b_puts(b_body, "    store.i64 %v"); b_puti(b_body, nxt); b_puts(b_body, ", %v");
-            b_puti(b_body, ev); b_al64(b_body);
+            b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, nxt); b_puts(b_body, ", %v");
+            b_puti(b_body, ev); b_alint(b_body);
             p_jmp(lh); p_lbl(le);
             p_mkssa(resm, dst)
         FI
@@ -3404,56 +3710,65 @@ ELSE
         p_mkssa(resm, dst)
     ELIF opnum = 18 OREL opnum = 19 THEN
         { SHL (18) / SHR (19) }
-        INT bval = p_icast(vreg OF lhs, lm, pm_bits);
-        INT sh := p_icast(vreg OF rhs, rm, pm_int);
-        INT w = IF resm = pm_sbits THEN 32 ELSE 64 FI;
-        INT c0 = p_ci64(0), cw = p_ci64(w), mask = p_ci64(w - 1);
+        INT rsz = p_msize(resm);
+        INT w = rsz * 8;
+        INT wm = IF rsz = 4 THEN pm_sbits ELSE pm_lbits FI;
+        INT bval = p_icast(vreg OF lhs, lm, wm);
+        INT sh := p_icast(vreg OF rhs, rm, IF rsz = 4 THEN pm_sint ELSE pm_lint FI);
+        INT c0 = IF rsz = 4 THEN p_ci32(0) ELSE p_ci64(0) FI;
+        INT cw = IF rsz = 4 THEN p_ci32(w) ELSE p_ci64(w) FI;
+        INT mask = IF rsz = 4 THEN p_ci32(w - 1) ELSE p_ci64(w - 1) FI;
         IF opnum = 19 THEN
             INT nsh = p_newv;
-            b_puts(b_body, "    %v"); b_puti(b_body, nsh); b_puts(b_body, " = neg.i64 %v"); b_puti(b_body, sh); b_nl(b_body);
+            b_puts(b_body, "    %v"); b_puti(b_body, nsh); b_puts(b_body, " = neg."); p_put_mty(b_body, wm);
+            b_puts(b_body, " %v"); b_puti(b_body, sh); b_nl(b_body);
             sh := nsh
         FI;
         INT neg = p_newv, nsh2 = p_newv, ash = p_newv, oob = p_newv, safe = p_newv;
         INT sl = p_newv, sr = p_newv, dir = p_newv, fin = p_newv;
-        b_puts(b_body, "    %v"); b_puti(b_body, neg); b_puts(b_body, " = cmp_lt_s.i64 %v");
+        b_puts(b_body, "    %v"); b_puti(b_body, neg); b_puts(b_body, " = cmp_lt_s."); p_put_mty(b_body, wm); b_puts(b_body, " %v");
         b_puti(b_body, sh); b_puts(b_body, ", %v"); b_puti(b_body, c0);
         b_nl(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, nsh2); b_puts(b_body, " = neg.i64 %v"); b_puti(b_body, sh); b_nl(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, ash); b_puts(b_body, " = select.i64 %v");
+        b_puts(b_body, "    %v"); b_puti(b_body, nsh2); b_puts(b_body, " = neg."); p_put_mty(b_body, wm);
+        b_puts(b_body, " %v"); b_puti(b_body, sh); b_nl(b_body);
+        b_puts(b_body, "    %v"); b_puti(b_body, ash); b_puts(b_body, " = select."); p_put_mty(b_body, wm); b_puts(b_body, " %v");
         b_puti(b_body, neg); b_puts(b_body, ", %v"); b_puti(b_body, nsh2);
         b_puts(b_body, ", %v"); b_puti(b_body, sh); b_nl(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, oob); b_puts(b_body, " = cmp_ge_s.i64 %v");
+        b_puts(b_body, "    %v"); b_puti(b_body, oob); b_puts(b_body, " = cmp_ge_s."); p_put_mty(b_body, wm); b_puts(b_body, " %v");
         b_puti(b_body, ash); b_puts(b_body, ", %v"); b_puti(b_body, cw);
         b_nl(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, safe); b_puts(b_body, " = and.i64 %v");
+        b_puts(b_body, "    %v"); b_puti(b_body, safe); b_puts(b_body, " = and."); p_put_mty(b_body, wm); b_puts(b_body, " %v");
         b_puti(b_body, ash); b_puts(b_body, ", %v"); b_puti(b_body, mask);
         b_nl(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, sl); b_puts(b_body, " = shl.i64 %v");
+        b_puts(b_body, "    %v"); b_puti(b_body, sl); b_puts(b_body, " = shl."); p_put_mty(b_body, wm); b_puts(b_body, " %v");
         b_puti(b_body, bval); b_puts(b_body, ", %v"); b_puti(b_body, safe);
         b_nl(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, sr); b_puts(b_body, " = shr.i64 %v");
+        b_puts(b_body, "    %v"); b_puti(b_body, sr); b_puts(b_body, " = shr."); p_put_mty(b_body, wm); b_puts(b_body, " %v");
         b_puti(b_body, bval); b_puts(b_body, ", %v"); b_puti(b_body, safe);
         b_nl(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, dir); b_puts(b_body, " = select.i64 %v");
+        b_puts(b_body, "    %v"); b_puti(b_body, dir); b_puts(b_body, " = select."); p_put_mty(b_body, wm); b_puts(b_body, " %v");
         b_puti(b_body, neg); b_puts(b_body, ", %v"); b_puti(b_body, sr);
         b_puts(b_body, ", %v"); b_puti(b_body, sl); b_nl(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, fin); b_puts(b_body, " = select.i64 %v");
+        b_puts(b_body, "    %v"); b_puti(b_body, fin); b_puts(b_body, " = select."); p_put_mty(b_body, wm); b_puts(b_body, " %v");
         b_puti(b_body, oob); b_puts(b_body, ", %v"); b_puti(b_body, c0);
         b_puts(b_body, ", %v"); b_puti(b_body, dir); b_nl(b_body);
-        p_mkssa(resm, p_icast(fin, pm_bits, resm))
+        p_mkssa(resm, p_icast(fin, wm, resm))
     ELIF opnum = 20 THEN
         { ELEM }
-        INT w = IF rm = pm_sbits THEN 32 ELSE 64 FI;
-        INT cw = p_ci64(w), c1 = p_ci64(1);
-        INT idx = p_icast(vreg OF lhs, lm, pm_int), bval = p_icast(vreg OF rhs, rm, pm_bits);
+        INT rsz = p_msize(rm);
+        INT w = rsz * 8;
+        INT wm = IF rsz = 4 THEN pm_sbits ELSE pm_lbits FI;
+        INT cw = IF rsz = 4 THEN p_ci32(w) ELSE p_ci64(w) FI;
+        INT c1 = IF rsz = 4 THEN p_ci32(1) ELSE p_ci64(1) FI;
+        INT idx = p_icast(vreg OF lhs, lm, IF rsz = 4 THEN pm_sint ELSE pm_lint FI), bval = p_icast(vreg OF rhs, rm, wm);
         INT sh = p_newv, s = p_newv, bit = p_newv, res = p_newv;
-        b_puts(b_body, "    %v"); b_puti(b_body, sh); b_puts(b_body, " = sub.i64 %v");
+        b_puts(b_body, "    %v"); b_puti(b_body, sh); b_puts(b_body, " = sub."); p_put_mty(b_body, wm); b_puts(b_body, " %v");
         b_puti(b_body, cw); b_puts(b_body, ", %v"); b_puti(b_body, idx);
         b_nl(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, s); b_puts(b_body, " = shr.i64 %v");
+        b_puts(b_body, "    %v"); b_puti(b_body, s); b_puts(b_body, " = shr."); p_put_mty(b_body, wm); b_puts(b_body, " %v");
         b_puti(b_body, bval); b_puts(b_body, ", %v"); b_puti(b_body, sh);
         b_nl(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, bit); b_puts(b_body, " = and.i64 %v");
+        b_puts(b_body, "    %v"); b_puti(b_body, bit); b_puts(b_body, " = and."); p_put_mty(b_body, wm); b_puts(b_body, " %v");
         b_puti(b_body, s); b_puts(b_body, ", %v"); b_puti(b_body, c1); b_nl(b_body);
         b_puts(b_body, "    %v"); b_puti(b_body, res); b_puts(b_body, " = trunc.i8 %v"); b_puti(b_body, bit); b_nl(b_body);
         p_mkssa(pm_bool, res)
@@ -3531,14 +3846,42 @@ ELSE
         IF isvoid THEN p_mkvoid ELSE p_mkssa(resm, IF ragg THEN rslot ELSE rv FI) FI
     ELIF krden OF callee > 1 THEN
         INT ridx = krden OF callee;
-        VECTOR[64]INT ca;
-        INT na := 0, rslot := -1;
-        IF ragg THEN rslot := p_alloca_m(resm); na +:= 1; ca[na] := rslot FI;
-        INT pr = parentr OF p_routs[ridx];
-        na +:= 1; ca[na] := IF pr <= 1 THEN p_cnull ELSE p_frame_ptr(pr) FI;
-        FOR i TO nargs DO na +:= 1; ca[na] := vreg OF args[i] OD;
-        INT rv = p_call_dir_rout(ridx, IF ragg THEN pm_void ELSE resm FI, ca, na, isvoid OREL ragg);
-        IF isvoid THEN p_mkvoid ELSE p_mkssa(resm, IF ragg THEN rslot ELSE rv FI) FI
+        REF PROUT cri = p_routs[ridx];
+        IF genupb OF cri > 0 ANDTH nargs = 1 ANDTH hasconst OF args[1] ANDTH cval OF args[1] /= 0 ANDTH
+           p_loop_depth = 0 ANDTH NOT (p_curr = 1 ANDTH p_isdecs) ANDTH
+           p_mbase(resm) > 0 ANDTH kind OF p_modes[p_mbase(resm)] = mk_vctor THEN
+            INT gn = genupb OF cri, gem = genem OF cri;
+            INT gesz = p_msize(gem); INT geal := p_malign(gem);
+            IF geal <= 0 THEN geal := 1 FI;
+            INT buf = p_newv;
+            b_puts(b_entry, "    %v"); b_puti(b_entry, buf);
+            b_puts(b_entry, " = alloca array("); b_puti(b_entry, gn); b_puts(b_entry, ", ");
+            p_put_mty_nz(b_entry, gem); b_puts(b_entry, "), align "); b_puti(b_entry, geal); b_nl(b_entry);
+            b_puts(b_body, "    memset %v"); b_puti(b_body, buf);
+            b_puts(b_body, ", 0, "); b_puti(b_body, gn * gesz);
+            b_puts(b_body, ", align "); b_puti(b_body, geal); b_nl(b_body);
+            INT dst = p_alloca_ty("@a68_vec", p_vec_al), f0 = p_newv, f1 = p_newv, cln = p_cint(gn);
+            b_puts(b_body, "    %v"); b_puti(b_body, f0); b_puts(b_body, " = field_ptr @a68_vec, %v");
+            b_puti(b_body, dst); b_putl(b_body, ", 0");
+            b_puts(b_body, "    %v"); b_puti(b_body, f1); b_puts(b_body, " = field_ptr @a68_vec, %v");
+            b_puti(b_body, dst); b_putl(b_body, ", 1");
+            b_puts(b_body, "    store.ptr %v"); b_puti(b_body, buf); b_puts(b_body, ", %v");
+            b_puti(b_body, f0); b_puts(b_body, ", align "); b_puti(b_body, p_ptral); b_nl(b_body);
+            b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, cln);
+            b_puts(b_body, ", %v"); b_puti(b_body, f1); b_alint(b_body);
+            PVAL gv := p_mkssa(resm, dst);
+            vbuf OF gv := buf; vlen OF gv := gn;
+            gv
+        ELSE
+            VECTOR[64]INT ca;
+            INT na := 0, rslot := -1;
+            IF ragg THEN rslot := p_alloca_m(resm); na +:= 1; ca[na] := rslot FI;
+            INT pr = parentr OF cri;
+            na +:= 1; ca[na] := IF pr > 1 ANDTH hasch OF p_routs[pr] THEN p_frame_ptr(pr) ELSE p_cnull FI;
+            FOR i TO nargs DO na +:= 1; ca[na] := vreg OF args[i] OD;
+            INT rv = p_call_dir_rout(ridx, IF ragg THEN pm_void ELSE resm FI, ca, na, isvoid OREL ragg);
+            IF isvoid THEN p_mkvoid ELSE p_mkssa(resm, IF ragg THEN rslot ELSE rv FI) FI
+        FI
     ELSE
         INT f0 = p_newv, f1 = p_newv, fnp = p_newv, envp = p_newv;
         b_puts(b_body, "    %v"); b_puti(b_body, f0); b_puts(b_body, " = field_ptr @a68_fn, %v");
@@ -3584,38 +3927,39 @@ BEGIN
         ELSE
             INT dm = p_mderef(cm);
             INT sz := p_msize(dm); IF sz <= 0 THEN sz := 1 FI;
-            INT p = p_alloc_rt(p_ci64(sz));
+            INT p = p_alloc_rt(p_cint(sz));
             p_storem(dm, vreg OF v, p);
             p_vpush(p_mkssa(cm, p))
         FI
     ELIF fn = op_parampack OREL fn = op_bdpack THEN
         REF VECTOR[]PVAL its = IF param > 0 THEN HEAP VECTOR[param]PVAL ELSE NIL FI;
         FOR i FROM param BY -1 TO 1 DO its[i] := p_vpop OD;
-        PVAL pv = (IF fn = op_parampack THEN vk_parampack ELSE vk_bdpack FI, cm, -1, 0, 0, -1, its, param);
+        PVAL pv = (IF fn = op_parampack THEN vk_parampack ELSE vk_bdpack FI,
+                   cm, -1, 0, 0, -1, its, param, FALSE, 0, -1, 0);
         p_vpush(pv)
     ELIF fn = op_defaultbd THEN
         PVAL hi = p_vpop;
-        p_vpush(p_mkssa(pm_int, p_ci64(1)));
+        p_vpush(p_mkconst(pm_int, p_cint(1), 1));
         p_vpush(hi)
     ELIF fn = op_dyngrab THEN
         PVAL locv = p_vpop;
         PVAL bds = p_vpop;
         INT b = p_mbase(cm);
         IF b > 0 ANDTH kind OF p_modes[b] = mk_vctor THEN
-            INT upb = IF nitems OF bds >= 1 THEN vreg OF (items OF bds)[1] ELSE p_ci64(0) FI;
-            INT c0 = p_ci64(0), neg = p_newv, ln = p_newv;
-            b_puts(b_body, "    %v"); b_puti(b_body, neg); b_puts(b_body, " = cmp_lt_s.i64 %v");
+            INT upb = IF nitems OF bds >= 1 THEN vreg OF (items OF bds)[1] ELSE p_cint(0) FI;
+            INT c0 = p_cint(0), neg = p_newv, ln = p_newv;
+            b_puts(b_body, "    %v"); b_puti(b_body, neg); b_puts(b_body, " = cmp_lt_s."); b_intty(b_body); b_puts(b_body, " %v");
             b_puti(b_body, upb); b_puts(b_body, ", %v"); b_puti(b_body, c0);
             b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, ln); b_puts(b_body, " = select.i64 %v");
+            b_puts(b_body, "    %v"); b_puti(b_body, ln); b_puts(b_body, " = select."); b_intty(b_body); b_puts(b_body, " %v");
             b_puti(b_body, neg); b_puts(b_body, ", %v"); b_puti(b_body, c0);
             b_puts(b_body, ", %v"); b_puti(b_body, upb); b_nl(b_body);
             INT esz := p_msize(elem OF p_modes[b]); IF esz <= 0 THEN esz := 1 FI;
-            INT cesz = p_ci64(esz), nb = p_newv;
-            b_puts(b_body, "    %v"); b_puti(b_body, nb); b_puts(b_body, " = mul.i64 %v");
+            INT cesz = p_cint(esz), nb = p_newv;
+            b_puts(b_body, "    %v"); b_puti(b_body, nb); b_puts(b_body, " = mul."); b_intty(b_body); b_puts(b_body, " %v");
             b_puti(b_body, ln); b_puts(b_body, ", %v"); b_puti(b_body, cesz);
             b_nl(b_body);
-            INT p = p_alloc_rt(nb), dst = p_alloca_ty("@a68_vec", 8), f0 = p_newv, f1 = p_newv;
+            INT p = p_alloc_rt(nb), dst = p_alloca_ty("@a68_vec", p_vec_al), f0 = p_newv, f1 = p_newv;
             b_puts(b_body, "    %v"); b_puti(b_body, f0); b_puts(b_body, " = field_ptr @a68_vec, %v");
             b_puti(b_body, dst); b_putl(b_body, ", 0");
             b_puts(b_body, "    %v"); b_puti(b_body, f1); b_puts(b_body, " = field_ptr @a68_vec, %v");
@@ -3623,8 +3967,8 @@ BEGIN
             b_puts(b_body, "    store.ptr %v"); b_puti(b_body, p); b_puts(b_body, ", %v");
             b_puti(b_body, f0); b_puts(b_body, ", align "); b_puti(b_body, p_ptral);
             b_nl(b_body);
-            b_puts(b_body, "    store.i64 %v"); b_puti(b_body, ln); b_puts(b_body, ", %v");
-            b_puti(b_body, f1); b_al64(b_body);
+            b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, ln); b_puts(b_body, ", %v");
+            b_puti(b_body, f1); b_alint(b_body);
             p_vpush(p_mkssa(cm, dst))
         ELIF b > 0 ANDTH kind OF p_modes[b] = mk_array THEN
             INT nods = IF cnt OF p_modes[b] > 0 THEN cnt OF p_modes[b] ELSE 1 FI;
@@ -3632,13 +3976,13 @@ BEGIN
             b_puts(b_body, "    %v"); b_puti(b_body, dims); b_puts(b_body, " = field_ptr @a68_row");
             b_puti(b_body, nods); b_puts(b_body, ", %v"); b_puti(b_body, dst);
             b_putl(b_body, ", 1");
-            INT c0 = p_ci64(0), c1 = p_ci64(1); INT total := c1;
+            INT c0 = p_cint(0), c1 = p_cint(1); INT total := c1;
             VECTOR[16]INT lens;
             INT nlim = IF nods < 16 THEN nods ELSE 16 FI;
             FOR d TO nlim DO
                 INT lo = IF 2 * d - 1 <= nitems OF bds THEN vreg OF (items OF bds)[2 * d - 1] ELSE c1 FI;
                 INT hi = IF 2 * d <= nitems OF bds THEN vreg OF (items OF bds)[2 * d] ELSE c0 FI;
-                INT cd = p_ci64(d - 1), dp = p_newv, fl = p_newv, fu = p_newv;
+                INT cd = p_cint(d - 1), dp = p_newv, fl = p_newv, fu = p_newv;
                 INT df = p_newv, ln = p_newv, neg = p_newv, cln = p_newv, nt = p_newv;
                 b_puts(b_body, "    %v"); b_puti(b_body, dp); b_puts(b_body, " = elem_ptr @a68_dim, %v");
                 b_puti(b_body, dims); b_puts(b_body, ", %v"); b_puti(b_body, cd);
@@ -3647,47 +3991,47 @@ BEGIN
                 b_puti(b_body, dp); b_putl(b_body, ", 0");
                 b_puts(b_body, "    %v"); b_puti(b_body, fu); b_puts(b_body, " = field_ptr @a68_dim, %v");
                 b_puti(b_body, dp); b_putl(b_body, ", 1");
-                b_puts(b_body, "    store.i64 %v"); b_puti(b_body, lo);
-                b_puts(b_body, ", %v"); b_puti(b_body, fl); b_al64(b_body);
-                b_puts(b_body, "    store.i64 %v"); b_puti(b_body, hi);
-                b_puts(b_body, ", %v"); b_puti(b_body, fu); b_al64(b_body);
-                b_puts(b_body, "    %v"); b_puti(b_body, df); b_puts(b_body, " = sub.i64 %v");
+                b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, lo);
+                b_puts(b_body, ", %v"); b_puti(b_body, fl); b_alint(b_body);
+                b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, hi);
+                b_puts(b_body, ", %v"); b_puti(b_body, fu); b_alint(b_body);
+                b_puts(b_body, "    %v"); b_puti(b_body, df); b_puts(b_body, " = sub."); b_intty(b_body); b_puts(b_body, " %v");
                 b_puti(b_body, hi); b_puts(b_body, ", %v"); b_puti(b_body, lo);
                 b_nl(b_body);
-                b_puts(b_body, "    %v"); b_puti(b_body, ln); b_puts(b_body, " = add.i64 %v");
+                b_puts(b_body, "    %v"); b_puti(b_body, ln); b_puts(b_body, " = add."); b_intty(b_body); b_puts(b_body, " %v");
                 b_puti(b_body, df); b_puts(b_body, ", %v"); b_puti(b_body, c1);
                 b_nl(b_body);
-                b_puts(b_body, "    %v"); b_puti(b_body, neg); b_puts(b_body, " = cmp_lt_s.i64 %v");
+                b_puts(b_body, "    %v"); b_puti(b_body, neg); b_puts(b_body, " = cmp_lt_s."); b_intty(b_body); b_puts(b_body, " %v");
                 b_puti(b_body, ln); b_puts(b_body, ", %v"); b_puti(b_body, c0);
                 b_nl(b_body);
-                b_puts(b_body, "    %v"); b_puti(b_body, cln); b_puts(b_body, " = select.i64 %v");
+                b_puts(b_body, "    %v"); b_puti(b_body, cln); b_puts(b_body, " = select."); b_intty(b_body); b_puts(b_body, " %v");
                 b_puti(b_body, neg); b_puts(b_body, ", %v"); b_puti(b_body, c0);
                 b_puts(b_body, ", %v"); b_puti(b_body, ln); b_nl(b_body);
                 lens[d] := cln;
-                b_puts(b_body, "    %v"); b_puti(b_body, nt); b_puts(b_body, " = mul.i64 %v");
+                b_puts(b_body, "    %v"); b_puti(b_body, nt); b_puts(b_body, " = mul."); b_intty(b_body); b_puts(b_body, " %v");
                 b_puti(b_body, total); b_puts(b_body, ", %v"); b_puti(b_body, cln);
                 b_nl(b_body);
                 total := nt
             OD;
             INT esz := p_msize(p_array_elem(b)); IF esz <= 0 THEN esz := 1 FI;
-            INT cesz = p_ci64(esz);
+            INT cesz = p_cint(esz);
             INT str := cesz;
             FOR d FROM nlim BY -1 TO 1 DO
-                INT cd = p_ci64(d - 1), dp = p_newv, fs = p_newv, ns = p_newv;
+                INT cd = p_cint(d - 1), dp = p_newv, fs = p_newv, ns = p_newv;
                 b_puts(b_body, "    %v"); b_puti(b_body, dp); b_puts(b_body, " = elem_ptr @a68_dim, %v");
                 b_puti(b_body, dims); b_puts(b_body, ", %v"); b_puti(b_body, cd);
                 b_nl(b_body);
                 b_puts(b_body, "    %v"); b_puti(b_body, fs); b_puts(b_body, " = field_ptr @a68_dim, %v");
                 b_puti(b_body, dp); b_putl(b_body, ", 2");
-                b_puts(b_body, "    store.i64 %v"); b_puti(b_body, str);
-                b_puts(b_body, ", %v"); b_puti(b_body, fs); b_al64(b_body);
-                b_puts(b_body, "    %v"); b_puti(b_body, ns); b_puts(b_body, " = mul.i64 %v");
+                b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, str);
+                b_puts(b_body, ", %v"); b_puti(b_body, fs); b_alint(b_body);
+                b_puts(b_body, "    %v"); b_puti(b_body, ns); b_puts(b_body, " = mul."); b_intty(b_body); b_puts(b_body, " %v");
                 b_puti(b_body, str); b_puts(b_body, ", %v"); b_puti(b_body, lens[d]);
                 b_nl(b_body);
                 str := ns
             OD;
             INT nb = p_newv;
-            b_puts(b_body, "    %v"); b_puti(b_body, nb); b_puts(b_body, " = mul.i64 %v");
+            b_puts(b_body, "    %v"); b_puti(b_body, nb); b_puts(b_body, " = mul."); b_intty(b_body); b_puts(b_body, " %v");
             b_puti(b_body, total); b_puts(b_body, ", %v"); b_puti(b_body, cesz);
             b_nl(b_body);
             INT p = p_alloc_rt(nb), f0 = p_newv;
@@ -3748,20 +4092,28 @@ BEGIN
     ELIF fn = op_trim THEN
         REF VECTOR[]PVAL its = IF param > 0 THEN HEAP VECTOR[param]PVAL ELSE NIL FI;
         FOR i FROM param BY -1 TO 1 DO its[i] := p_vpop OD;
-        PVAL pv = (vk_trim, pm_fault, -1, mode, 0, -1, its, param);
+        PVAL pv = (vk_trim, pm_fault, -1, mode, 0, -1, its, param, FALSE, 0, -1, 0);
         p_vpush(pv)
     ELIF fn = op_simpleindex THEN
         VECTOR[16]INT idxs;
+        BOOL idx1c := FALSE; INT idx1k := 0;
         FOR i FROM param BY -1 TO 1 DO
             PVAL iv = p_vpop;
-            IF i <= 16 THEN idxs[i] := p_icast(vreg OF iv, mode OF iv, pm_int) FI
+            IF i <= 16 THEN
+                idxs[i] := p_icast(vreg OF iv, mode OF iv, pm_int);
+                IF i = 1 ANDTH hasconst OF iv THEN idx1c := TRUE; idx1k := cval OF iv FI
+            FI
         OD;
         PVAL arr = p_vpop;
         INT am = p_mcanon(mode OF arr); INT av := vreg OF arr;
         INT ab = p_mbase(am);
-        IF p_mrefs(am) = 1 ANDTH p_mflexb(ab) THEN av := p_loadm(p_mderef(am), av) FI;
+        BOOL flexd = p_mrefs(am) = 1 ANDTH p_mflexb(ab);
+        IF flexd THEN av := p_loadm(p_mderef(am), av) FI;
         INT em = IF kind OF p_modes[ab] = mk_array THEN p_array_elem(ab) ELSE elem OF p_modes[ab] FI;
-        INT ep = IF kind OF p_modes[ab] = mk_vctor THEN p_vec_ep(av, em, idxs[1])
+        INT ep = IF kind OF p_modes[ab] = mk_vctor THEN
+                     p_vec_ep_k(av, IF flexd THEN -1 ELSE vbuf OF arr FI,
+                                IF flexd THEN 0 ELSE vlen OF arr FI,
+                                em, idxs[1], idx1c, idx1k)
                  ELSE p_row_ep(av, cnt OF p_modes[ab], em, idxs)
                  FI;
         IF p_mrefs(am) > 0 THEN
@@ -3780,7 +4132,7 @@ BEGIN
         INT am = p_mcanon(mode OF arr), ab = p_mbase(am), rb = p_mbase(cm); INT av := vreg OF arr;
         IF p_mrefs(am) = 1 ANDTH p_mflexb(ab) THEN av := p_loadm(p_mderef(am), av) FI;
         INT em = IF kind OF p_modes[ab] = mk_array THEN p_array_elem(ab) ELSE elem OF p_modes[ab] FI;
-        INT c0 = p_ci64(0), c1 = p_ci64(1);
+        INT c0 = p_cint(0), c1 = p_cint(1);
         IF kind OF p_modes[ab] = mk_vctor THEN
             INT vf0 = p_newv, vf1 = p_newv, base = p_newv, oupb = p_newv;
             b_puts(b_body, "    %v"); b_puti(b_body, vf0); b_puts(b_body, " = field_ptr @a68_vec, %v");
@@ -3790,8 +4142,8 @@ BEGIN
             b_puts(b_body, "    %v"); b_puti(b_body, base); b_puts(b_body, " = load.ptr %v");
             b_puti(b_body, vf0); b_puts(b_body, ", align "); b_puti(b_body, p_ptral);
             b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, oupb); b_puts(b_body, " = load.i64 %v");
-            b_puti(b_body, vf1); b_al64(b_body);
+            b_puts(b_body, "    %v"); b_puti(b_body, oupb); b_puts(b_body, " = load."); b_intty(b_body); b_puts(b_body, " %v");
+            b_puti(b_body, vf1); b_alint(b_body);
             PVAL tr = its[1];
             BITS tb = BIN (extra OF tr);
             INT pi := 0;
@@ -3799,19 +4151,19 @@ BEGIN
             INT hi = IF (tb AND BIN 2) /= BIN 0 THEN pi +:= 1; vreg OF (items OF tr)[pi] ELSE oupb FI;
             INT at = IF (tb AND BIN 4) /= BIN 0 THEN pi +:= 1; vreg OF (items OF tr)[pi] ELSE c1 FI;
             INT df = p_newv, ln = p_newv, neg = p_newv, cln = p_newv, off = p_newv, nb = p_newv;
-            b_puts(b_body, "    %v"); b_puti(b_body, df); b_puts(b_body, " = sub.i64 %v");
+            b_puts(b_body, "    %v"); b_puti(b_body, df); b_puts(b_body, " = sub."); b_intty(b_body); b_puts(b_body, " %v");
             b_puti(b_body, hi); b_puts(b_body, ", %v"); b_puti(b_body, lo);
             b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, ln); b_puts(b_body, " = add.i64 %v");
+            b_puts(b_body, "    %v"); b_puti(b_body, ln); b_puts(b_body, " = add."); b_intty(b_body); b_puts(b_body, " %v");
             b_puti(b_body, df); b_puts(b_body, ", %v"); b_puti(b_body, c1);
             b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, neg); b_puts(b_body, " = cmp_lt_s.i64 %v");
+            b_puts(b_body, "    %v"); b_puti(b_body, neg); b_puts(b_body, " = cmp_lt_s."); b_intty(b_body); b_puts(b_body, " %v");
             b_puti(b_body, ln); b_puts(b_body, ", %v"); b_puti(b_body, c0);
             b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, cln); b_puts(b_body, " = select.i64 %v");
+            b_puts(b_body, "    %v"); b_puti(b_body, cln); b_puts(b_body, " = select."); b_intty(b_body); b_puts(b_body, " %v");
             b_puti(b_body, neg); b_puts(b_body, ", %v"); b_puti(b_body, c0);
             b_puts(b_body, ", %v"); b_puti(b_body, ln); b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, off); b_puts(b_body, " = sub.i64 %v");
+            b_puts(b_body, "    %v"); b_puti(b_body, off); b_puts(b_body, " = sub."); b_intty(b_body); b_puts(b_body, " %v");
             b_puti(b_body, lo); b_puts(b_body, ", %v"); b_puti(b_body, c1);
             b_nl(b_body);
             b_puts(b_body, "    %v"); b_puti(b_body, nb); b_puts(b_body, " = elem_ptr ");
@@ -3820,15 +4172,15 @@ BEGIN
             IF rb > 0 ANDTH kind OF p_modes[rb] = mk_array THEN
                 INT ap = p_newv, nu = p_newv;
                 INT esz := p_msize(em); IF esz <= 0 THEN esz := 1 FI;
-                b_puts(b_body, "    %v"); b_puti(b_body, ap); b_puts(b_body, " = add.i64 %v");
+                b_puts(b_body, "    %v"); b_puti(b_body, ap); b_puts(b_body, " = add."); b_intty(b_body); b_puts(b_body, " %v");
                 b_puti(b_body, at); b_puts(b_body, ", %v"); b_puti(b_body, cln);
                 b_nl(b_body);
-                b_puts(b_body, "    %v"); b_puti(b_body, nu); b_puts(b_body, " = sub.i64 %v");
+                b_puts(b_body, "    %v"); b_puti(b_body, nu); b_puts(b_body, " = sub."); b_intty(b_body); b_puts(b_body, " %v");
                 b_puti(b_body, ap); b_puts(b_body, ", %v"); b_puti(b_body, c1);
                 b_nl(b_body);
-                p_vpush(p_mkssa(cm, p_mk_row1(nb, at, nu, p_ci64(esz))))
+                p_vpush(p_mkssa(cm, p_mk_row1(nb, at, nu, p_cint(esz))))
             ELSE
-                INT dst = p_alloca_ty("@a68_vec", 8), df0 = p_newv, df1 = p_newv;
+                INT dst = p_alloca_ty("@a68_vec", p_vec_al), df0 = p_newv, df1 = p_newv;
                 b_puts(b_body, "    %v"); b_puti(b_body, df0); b_puts(b_body, " = field_ptr @a68_vec, %v");
                 b_puti(b_body, dst); b_putl(b_body, ", 0");
                 b_puts(b_body, "    %v"); b_puti(b_body, df1); b_puts(b_body, " = field_ptr @a68_vec, %v");
@@ -3836,8 +4188,8 @@ BEGIN
                 b_puts(b_body, "    store.ptr %v"); b_puti(b_body, nb);
                 b_puts(b_body, ", %v"); b_puti(b_body, df0); b_puts(b_body, ", align ");
                 b_puti(b_body, p_ptral); b_nl(b_body);
-                b_puts(b_body, "    store.i64 %v"); b_puti(b_body, cln);
-                b_puts(b_body, ", %v"); b_puti(b_body, df1); b_al64(b_body);
+                b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, cln);
+                b_puts(b_body, ", %v"); b_puti(b_body, df1); b_alint(b_body);
                 p_vpush(p_mkssa(cm, dst))
             FI
         ELSE
@@ -3863,7 +4215,7 @@ BEGIN
             INT off := c0, od := 0;
             INT dlim = IF in_d < param THEN in_d ELSE param FI;
             FOR d TO dlim DO
-                INT cd = p_ci64(d - 1), dp = p_newv, fl = p_newv, fu = p_newv, fs = p_newv;
+                INT cd = p_cint(d - 1), dp = p_newv, fl = p_newv, fu = p_newv, fs = p_newv;
                 INT olwb = p_newv, oupb = p_newv, ostr = p_newv;
                 b_puts(b_body, "    %v"); b_puti(b_body, dp); b_puts(b_body, " = elem_ptr @a68_dim, %v");
                 b_puti(b_body, idims); b_puts(b_body, ", %v"); b_puti(b_body, cd);
@@ -3874,12 +4226,12 @@ BEGIN
                 b_puti(b_body, dp); b_putl(b_body, ", 1");
                 b_puts(b_body, "    %v"); b_puti(b_body, fs); b_puts(b_body, " = field_ptr @a68_dim, %v");
                 b_puti(b_body, dp); b_putl(b_body, ", 2");
-                b_puts(b_body, "    %v"); b_puti(b_body, olwb); b_puts(b_body, " = load.i64 %v");
-                b_puti(b_body, fl); b_al64(b_body);
-                b_puts(b_body, "    %v"); b_puti(b_body, oupb); b_puts(b_body, " = load.i64 %v");
-                b_puti(b_body, fu); b_al64(b_body);
-                b_puts(b_body, "    %v"); b_puti(b_body, ostr); b_puts(b_body, " = load.i64 %v");
-                b_puti(b_body, fs); b_al64(b_body);
+                b_puts(b_body, "    %v"); b_puti(b_body, olwb); b_puts(b_body, " = load."); b_intty(b_body); b_puts(b_body, " %v");
+                b_puti(b_body, fl); b_alint(b_body);
+                b_puts(b_body, "    %v"); b_puti(b_body, oupb); b_puts(b_body, " = load."); b_intty(b_body); b_puts(b_body, " %v");
+                b_puti(b_body, fu); b_alint(b_body);
+                b_puts(b_body, "    %v"); b_puti(b_body, ostr); b_puts(b_body, " = load."); b_intty(b_body); b_puts(b_body, " %v");
+                b_puti(b_body, fs); b_alint(b_body);
                 IF kind OF its[d] = vk_trim THEN
                     BITS tb = BIN (extra OF its[d]);
                     INT pi := 0;
@@ -3888,17 +4240,17 @@ BEGIN
                     INT at = IF (tb AND BIN 4) /= BIN 0 THEN pi +:= 1; vreg OF (items OF its[d])[pi]
                              ELIF (tb AND BIN 8) /= BIN 0 THEN c1 ELSE olwb FI;
                     INT rel = p_newv, tm = p_newv, noff = p_newv;
-                    b_puts(b_body, "    %v"); b_puti(b_body, rel); b_puts(b_body, " = sub.i64 %v");
+                    b_puts(b_body, "    %v"); b_puti(b_body, rel); b_puts(b_body, " = sub."); b_intty(b_body); b_puts(b_body, " %v");
                     b_puti(b_body, lo); b_puts(b_body, ", %v"); b_puti(b_body, olwb);
                     b_nl(b_body);
-                    b_puts(b_body, "    %v"); b_puti(b_body, tm); b_puts(b_body, " = mul.i64 %v");
+                    b_puts(b_body, "    %v"); b_puti(b_body, tm); b_puts(b_body, " = mul."); b_intty(b_body); b_puts(b_body, " %v");
                     b_puti(b_body, rel); b_puts(b_body, ", %v"); b_puti(b_body, ostr);
                     b_nl(b_body);
-                    b_puts(b_body, "    %v"); b_puti(b_body, noff); b_puts(b_body, " = add.i64 %v");
+                    b_puts(b_body, "    %v"); b_puti(b_body, noff); b_puts(b_body, " = add."); b_intty(b_body); b_puts(b_body, " %v");
                     b_puti(b_body, off); b_puts(b_body, ", %v"); b_puti(b_body, tm);
                     b_nl(b_body);
                     off := noff;
-                    INT cod = p_ci64(od), odp = p_newv, ofl = p_newv, ofu = p_newv, ofs = p_newv, sp = p_newv, nu = p_newv;
+                    INT cod = p_cint(od), odp = p_newv, ofl = p_newv, ofu = p_newv, ofs = p_newv, sp = p_newv, nu = p_newv;
                     od +:= 1;
                     b_puts(b_body, "    %v"); b_puti(b_body, odp); b_puts(b_body, " = elem_ptr @a68_dim, %v");
                     b_puti(b_body, odims); b_puts(b_body, ", %v"); b_puti(b_body, cod);
@@ -3909,28 +4261,28 @@ BEGIN
                     b_puti(b_body, odp); b_putl(b_body, ", 1");
                     b_puts(b_body, "    %v"); b_puti(b_body, ofs); b_puts(b_body, " = field_ptr @a68_dim, %v");
                     b_puti(b_body, odp); b_putl(b_body, ", 2");
-                    b_puts(b_body, "    %v"); b_puti(b_body, sp); b_puts(b_body, " = sub.i64 %v");
+                    b_puts(b_body, "    %v"); b_puti(b_body, sp); b_puts(b_body, " = sub."); b_intty(b_body); b_puts(b_body, " %v");
                     b_puti(b_body, hi); b_puts(b_body, ", %v"); b_puti(b_body, lo);
                     b_nl(b_body);
-                    b_puts(b_body, "    %v"); b_puti(b_body, nu); b_puts(b_body, " = add.i64 %v");
+                    b_puts(b_body, "    %v"); b_puti(b_body, nu); b_puts(b_body, " = add."); b_intty(b_body); b_puts(b_body, " %v");
                     b_puti(b_body, at); b_puts(b_body, ", %v"); b_puti(b_body, sp);
                     b_nl(b_body);
-                    b_puts(b_body, "    store.i64 %v"); b_puti(b_body, at);
-                    b_puts(b_body, ", %v"); b_puti(b_body, ofl); b_al64(b_body);
-                    b_puts(b_body, "    store.i64 %v"); b_puti(b_body, nu);
-                    b_puts(b_body, ", %v"); b_puti(b_body, ofu); b_al64(b_body);
-                    b_puts(b_body, "    store.i64 %v"); b_puti(b_body, ostr);
-                    b_puts(b_body, ", %v"); b_puti(b_body, ofs); b_al64(b_body)
+                    b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, at);
+                    b_puts(b_body, ", %v"); b_puti(b_body, ofl); b_alint(b_body);
+                    b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, nu);
+                    b_puts(b_body, ", %v"); b_puti(b_body, ofu); b_alint(b_body);
+                    b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, ostr);
+                    b_puts(b_body, ", %v"); b_puti(b_body, ofs); b_alint(b_body)
                 ELSE
                     INT idx = p_icast(vreg OF its[d], mode OF its[d], pm_int);
                     INT rel = p_newv, tm = p_newv, noff = p_newv;
-                    b_puts(b_body, "    %v"); b_puti(b_body, rel); b_puts(b_body, " = sub.i64 %v");
+                    b_puts(b_body, "    %v"); b_puti(b_body, rel); b_puts(b_body, " = sub."); b_intty(b_body); b_puts(b_body, " %v");
                     b_puti(b_body, idx); b_puts(b_body, ", %v"); b_puti(b_body, olwb);
                     b_nl(b_body);
-                    b_puts(b_body, "    %v"); b_puti(b_body, tm); b_puts(b_body, " = mul.i64 %v");
+                    b_puts(b_body, "    %v"); b_puti(b_body, tm); b_puts(b_body, " = mul."); b_intty(b_body); b_puts(b_body, " %v");
                     b_puti(b_body, rel); b_puts(b_body, ", %v"); b_puti(b_body, ostr);
                     b_nl(b_body);
-                    b_puts(b_body, "    %v"); b_puti(b_body, noff); b_puts(b_body, " = add.i64 %v");
+                    b_puts(b_body, "    %v"); b_puti(b_body, noff); b_puts(b_body, " = add."); b_intty(b_body); b_puts(b_body, " %v");
                     b_puti(b_body, off); b_puts(b_body, ", %v"); b_puti(b_body, tm);
                     b_nl(b_body);
                     off := noff
@@ -4020,7 +4372,7 @@ BEGIN
         b_putl(b_procs, "entry:");
         b_putl(b_procs, "    jmp L_body");
         b_putl(b_procs, "L_body:");
-        b_puts(b_procs, "    %v0 = const.i64 "); b_puti(b_procs, 174587904 + ln); b_nl(b_procs);
+        b_puts(b_procs, "    %v0 = const."); p_put_ptr_ity(b_procs); b_puts(b_procs, " "); b_puti(b_procs, p_nlgoto_base + ln); b_nl(b_procs);
         b_putl(b_procs, "    %v1 = inttoptr.ptr %v0");
         b_putl(b_procs, "    resume %v1");
         b_putl(b_procs, ".endproc");
@@ -4076,14 +4428,14 @@ BEGIN
         INT bp := vreg OF op;
         IF p_mrefs(om) = 0 THEN
             INT sz := p_msize(im); IF sz <= 0 THEN sz := 1 FI;
-            bp := p_alloc_rt(p_ci64(sz));
+            bp := p_alloc_rt(p_cint(sz));
             b_puts(b_body, "    memcpy %v"); b_puti(b_body, bp); b_puts(b_body, ", %v");
             b_puti(b_body, vreg OF op); b_puts(b_body, ", "); b_puti(b_body, sz);
             b_putl(b_body, ", align 1")
         FI;
         IF fn = op_isvec THEN
             INT ln = cnt OF p_modes[p_mbase(im)];
-            INT dst = p_alloca_ty("@a68_vec", 8), f0 = p_newv, f1 = p_newv, cln = p_ci64(ln);
+            INT dst = p_alloca_ty("@a68_vec", p_vec_al), f0 = p_newv, f1 = p_newv, cln = p_cint(ln);
             b_puts(b_body, "    %v"); b_puti(b_body, f0); b_puts(b_body, " = field_ptr @a68_vec, %v");
             b_puti(b_body, dst); b_putl(b_body, ", 0");
             b_puts(b_body, "    %v"); b_puti(b_body, f1); b_puts(b_body, " = field_ptr @a68_vec, %v");
@@ -4091,8 +4443,8 @@ BEGIN
             b_puts(b_body, "    store.ptr %v"); b_puti(b_body, bp); b_puts(b_body, ", %v");
             b_puti(b_body, f0); b_puts(b_body, ", align "); b_puti(b_body, p_ptral);
             b_nl(b_body);
-            b_puts(b_body, "    store.i64 %v"); b_puti(b_body, cln); b_puts(b_body, ", %v");
-            b_puti(b_body, f1); b_al64(b_body);
+            b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, cln); b_puts(b_body, ", %v");
+            b_puti(b_body, f1); b_alint(b_body);
             p_vpush(p_mkssa(cm, dst))
         ELSE
             INT cb = p_mbase(cm);
@@ -4111,7 +4463,7 @@ BEGIN
                 strs[d] := str;
                 str := str * lens[d]
             OD;
-            INT dst = p_alloca_m(cm), f0 = p_newv, dims = p_newv, c1 = p_ci64(1);
+            INT dst = p_alloca_m(cm), f0 = p_newv, dims = p_newv, c1 = p_cint(1);
             b_puts(b_body, "    %v"); b_puti(b_body, f0); b_puts(b_body, " = field_ptr @a68_row");
             b_puti(b_body, nods); b_puts(b_body, ", %v"); b_puti(b_body, dst);
             b_putl(b_body, ", 0");
@@ -4122,7 +4474,7 @@ BEGIN
             b_puti(b_body, f0); b_puts(b_body, ", align "); b_puti(b_body, p_ptral);
             b_nl(b_body);
             FOR d TO nlim DO
-                INT cd = p_ci64(d - 1), cu = p_ci64(lens[d]), cs = p_ci64(strs[d]);
+                INT cd = p_cint(d - 1), cu = p_cint(lens[d]), cs = p_cint(strs[d]);
                 INT dp = p_newv, fl = p_newv, fu = p_newv, fs = p_newv;
                 b_puts(b_body, "    %v"); b_puti(b_body, dp); b_puts(b_body, " = elem_ptr @a68_dim, %v");
                 b_puti(b_body, dims); b_puts(b_body, ", %v"); b_puti(b_body, cd);
@@ -4133,12 +4485,12 @@ BEGIN
                 b_puti(b_body, dp); b_putl(b_body, ", 1");
                 b_puts(b_body, "    %v"); b_puti(b_body, fs); b_puts(b_body, " = field_ptr @a68_dim, %v");
                 b_puti(b_body, dp); b_putl(b_body, ", 2");
-                b_puts(b_body, "    store.i64 %v"); b_puti(b_body, c1); b_puts(b_body, ", %v");
-                b_puti(b_body, fl); b_al64(b_body);
-                b_puts(b_body, "    store.i64 %v"); b_puti(b_body, cu); b_puts(b_body, ", %v");
-                b_puti(b_body, fu); b_al64(b_body);
-                b_puts(b_body, "    store.i64 %v"); b_puti(b_body, cs); b_puts(b_body, ", %v");
-                b_puti(b_body, fs); b_al64(b_body)
+                b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, c1); b_puts(b_body, ", %v");
+                b_puti(b_body, fl); b_alint(b_body);
+                b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, cu); b_puts(b_body, ", %v");
+                b_puti(b_body, fu); b_alint(b_body);
+                b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, cs); b_puts(b_body, ", %v");
+                b_puti(b_body, fs); b_alint(b_body)
             OD;
             p_vpush(p_mkssa(cm, dst))
         FI
@@ -4153,10 +4505,10 @@ BEGIN
         INT p := vreg OF op;
         IF p_mrefs(cm) = 0 THEN
             INT esz := p_msize(om); IF esz <= 0 THEN esz := 1 FI;
-            p := p_alloc_rt(p_ci64(esz));
+            p := p_alloc_rt(p_cint(esz));
             p_storem(om, vreg OF op, p)
         FI;
-        INT dst = p_alloca_ty("@a68_vec", 8), f0 = p_newv, f1 = p_newv, c1 = p_ci64(1);
+        INT dst = p_alloca_ty("@a68_vec", p_vec_al), f0 = p_newv, f1 = p_newv, c1 = p_cint(1);
         b_puts(b_body, "    %v"); b_puti(b_body, f0); b_puts(b_body, " = field_ptr @a68_vec, %v");
         b_puti(b_body, dst); b_putl(b_body, ", 0");
         b_puts(b_body, "    %v"); b_puti(b_body, f1); b_puts(b_body, " = field_ptr @a68_vec, %v");
@@ -4164,8 +4516,8 @@ BEGIN
         b_puts(b_body, "    store.ptr %v"); b_puti(b_body, p); b_puts(b_body, ", %v");
         b_puti(b_body, f0); b_puts(b_body, ", align "); b_puti(b_body, p_ptral);
         b_nl(b_body);
-        b_puts(b_body, "    store.i64 %v"); b_puti(b_body, c1); b_puts(b_body, ", %v");
-        b_puti(b_body, f1); b_al64(b_body);
+        b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, c1); b_puts(b_body, ", %v");
+        b_puti(b_body, f1); b_alint(b_body);
         p_vpush(p_mkssa(cm, dst))
     ELIF fn = op_arr THEN
         PVAL op = p_vpop;
@@ -4176,10 +4528,10 @@ BEGIN
         INT p := vreg OF op;
         IF p_mrefs(cm) = 0 THEN
             INT osz := p_msize(om); IF osz <= 0 THEN osz := 1 FI;
-            p := p_alloc_rt(p_ci64(osz));
+            p := p_alloc_rt(p_cint(osz));
             p_storem(om, vreg OF op, p)
         FI;
-        INT dst = p_alloca_m(cm), f0 = p_newv, dims = p_newv, c1 = p_ci64(1), cesz = p_ci64(esz);
+        INT dst = p_alloca_m(cm), f0 = p_newv, dims = p_newv, c1 = p_cint(1), cesz = p_cint(esz);
         b_puts(b_body, "    %v"); b_puti(b_body, f0); b_puts(b_body, " = field_ptr @a68_row");
         b_puti(b_body, nods); b_puts(b_body, ", %v"); b_puti(b_body, dst);
         b_putl(b_body, ", 0");
@@ -4190,7 +4542,7 @@ BEGIN
         b_puti(b_body, f0); b_puts(b_body, ", align "); b_puti(b_body, p_ptral);
         b_nl(b_body);
         FOR d TO nods DO
-            INT cd = p_ci64(d - 1), dp = p_newv, fl = p_newv, fu = p_newv, fs = p_newv;
+            INT cd = p_cint(d - 1), dp = p_newv, fl = p_newv, fu = p_newv, fs = p_newv;
             b_puts(b_body, "    %v"); b_puti(b_body, dp); b_puts(b_body, " = elem_ptr @a68_dim, %v");
             b_puti(b_body, dims); b_puts(b_body, ", %v"); b_puti(b_body, cd);
             b_nl(b_body);
@@ -4200,12 +4552,12 @@ BEGIN
             b_puti(b_body, dp); b_putl(b_body, ", 1");
             b_puts(b_body, "    %v"); b_puti(b_body, fs); b_puts(b_body, " = field_ptr @a68_dim, %v");
             b_puti(b_body, dp); b_putl(b_body, ", 2");
-            b_puts(b_body, "    store.i64 %v"); b_puti(b_body, c1); b_puts(b_body, ", %v");
-            b_puti(b_body, fl); b_al64(b_body);
-            b_puts(b_body, "    store.i64 %v"); b_puti(b_body, c1); b_puts(b_body, ", %v");
-            b_puti(b_body, fu); b_al64(b_body);
-            b_puts(b_body, "    store.i64 %v"); b_puti(b_body, cesz); b_puts(b_body, ", %v");
-            b_puti(b_body, fs); b_al64(b_body)
+            b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, c1); b_puts(b_body, ", %v");
+            b_puti(b_body, fl); b_alint(b_body);
+            b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, c1); b_puts(b_body, ", %v");
+            b_puti(b_body, fu); b_alint(b_body);
+            b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, cesz); b_puts(b_body, ", %v");
+            b_puti(b_body, fs); b_alint(b_body)
         OD;
         p_vpush(p_mkssa(cm, dst))
     ELIF fn = op_arrarr THEN
@@ -4230,10 +4582,10 @@ BEGIN
         b_puts(b_body, "    store.ptr %v"); b_puti(b_body, bp); b_puts(b_body, ", %v");
         b_puti(b_body, of0); b_puts(b_body, ", align "); b_puti(b_body, p_ptral);
         b_nl(b_body);
-        INT c0 = p_ci64(0), c1 = p_ci64(1), od0 = p_newv, fl = p_newv, fu = p_newv, fs = p_newv;
+        INT c0 = p_cint(0), c1 = p_cint(1), od0 = p_newv, fl = p_newv, fu = p_newv, fs = p_newv;
         INT em = p_array_elem(p_mbase(cm));
         INT esz := p_msize(em); IF esz <= 0 THEN esz := 1 FI;
-        INT cesz = p_ci64(esz);
+        INT cesz = p_cint(esz);
         b_puts(b_body, "    %v"); b_puti(b_body, od0); b_puts(b_body, " = elem_ptr @a68_dim, %v");
         b_puti(b_body, odims); b_puts(b_body, ", %v"); b_puti(b_body, c0);
         b_nl(b_body);
@@ -4243,15 +4595,15 @@ BEGIN
         b_puti(b_body, od0); b_putl(b_body, ", 1");
         b_puts(b_body, "    %v"); b_puti(b_body, fs); b_puts(b_body, " = field_ptr @a68_dim, %v");
         b_puti(b_body, od0); b_putl(b_body, ", 2");
-        b_puts(b_body, "    store.i64 %v"); b_puti(b_body, c1); b_puts(b_body, ", %v");
-        b_puti(b_body, fl); b_al64(b_body);
-        b_puts(b_body, "    store.i64 %v"); b_puti(b_body, c1); b_puts(b_body, ", %v");
-        b_puti(b_body, fu); b_al64(b_body);
-        b_puts(b_body, "    store.i64 %v"); b_puti(b_body, cesz); b_puts(b_body, ", %v");
-        b_puti(b_body, fs); b_al64(b_body);
+        b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, c1); b_puts(b_body, ", %v");
+        b_puti(b_body, fl); b_alint(b_body);
+        b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, c1); b_puts(b_body, ", %v");
+        b_puti(b_body, fu); b_alint(b_body);
+        b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, cesz); b_puts(b_body, ", %v");
+        b_puti(b_body, fs); b_alint(b_body);
         FOR d TO in_d DO
             IF d < out_d THEN
-                INT ci = p_ci64(d - 1), co = p_ci64(d), idp = p_newv, odp = p_newv;
+                INT ci = p_cint(d - 1), co = p_cint(d), idp = p_newv, odp = p_newv;
                 b_puts(b_body, "    %v"); b_puti(b_body, idp); b_puts(b_body, " = elem_ptr @a68_dim, %v");
                 b_puti(b_body, idims); b_puts(b_body, ", %v"); b_puti(b_body, ci);
                 b_nl(b_body);
@@ -4259,7 +4611,7 @@ BEGIN
                 b_puti(b_body, odims); b_puts(b_body, ", %v"); b_puti(b_body, co);
                 b_nl(b_body);
                 b_puts(b_body, "    memcpy %v"); b_puti(b_body, odp); b_puts(b_body, ", %v");
-                b_puti(b_body, idp); b_puts(b_body, ", 24"); b_al64(b_body)
+                b_puti(b_body, idp); b_puts(b_body, ", "); b_puti(b_body, p_dim_sz); b_alint(b_body)
             FI
         OD;
         p_vpush(p_mkssa(cm, dst))
@@ -4267,34 +4619,34 @@ BEGIN
         p_vpop;
         INT b = p_mbase(cm);
         IF b > 0 ANDTH kind OF p_modes[b] = mk_array THEN
-            INT nods = cnt OF p_modes[b], dst = p_zerom(cm), dims = p_newv, c1 = p_ci64(1);
+            INT nods = cnt OF p_modes[b], dst = p_zerom(cm), dims = p_newv, c1 = p_cint(1);
             b_puts(b_body, "    %v"); b_puti(b_body, dims); b_puts(b_body, " = field_ptr @a68_row");
             b_puti(b_body, nods); b_puts(b_body, ", %v"); b_puti(b_body, dst);
             b_putl(b_body, ", 1");
             FOR d TO nods DO
-                INT cd = p_ci64(d - 1), dp = p_newv, fl = p_newv;
+                INT cd = p_cint(d - 1), dp = p_newv, fl = p_newv;
                 b_puts(b_body, "    %v"); b_puti(b_body, dp); b_puts(b_body, " = elem_ptr @a68_dim, %v");
                 b_puti(b_body, dims); b_puts(b_body, ", %v"); b_puti(b_body, cd);
                 b_nl(b_body);
                 b_puts(b_body, "    %v"); b_puti(b_body, fl); b_puts(b_body, " = field_ptr @a68_dim, %v");
                 b_puti(b_body, dp); b_putl(b_body, ", 0");
-                b_puts(b_body, "    store.i64 %v"); b_puti(b_body, c1);
-                b_puts(b_body, ", %v"); b_puti(b_body, fl); b_al64(b_body)
+                b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, c1);
+                b_puts(b_body, ", %v"); b_puti(b_body, fl); b_alint(b_body)
             OD;
             p_vpush(p_mkssa(cm, dst))
         ELSE p_vpush(p_mkssa(cm, p_zerom(cm)))
         FI
     ELIF fn = op_unite THEN
         PVAL op = p_vpop;
-        INT dst = p_zerom(cm), ft = p_newv, fp = p_newv, ctag = p_ci64(param);
+        INT dst = p_zerom(cm), ft = p_newv, fp = p_newv, ctag = p_cint(param);
         b_puts(b_body, "    %v"); b_puti(b_body, ft); b_puts(b_body, " = field_ptr ");
         p_put_mty(b_body, cm); b_puts(b_body, ", %v"); b_puti(b_body, dst);
         b_putl(b_body, ", 0");
         b_puts(b_body, "    %v"); b_puti(b_body, fp); b_puts(b_body, " = field_ptr ");
         p_put_mty(b_body, cm); b_puts(b_body, ", %v"); b_puti(b_body, dst);
         b_putl(b_body, ", 1");
-        b_puts(b_body, "    store.i64 %v"); b_puti(b_body, ctag); b_puts(b_body, ", %v");
-        b_puti(b_body, ft); b_al64(b_body);
+        b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, ctag); b_puts(b_body, ", %v");
+        b_puti(b_body, ft); b_alint(b_body);
         IF NOT p_mvoid(mode OF op) THEN p_storem(mode OF op, vreg OF op, fp) FI;
         p_vpush(p_mkssa(cm, dst))
     ELIF fn = op_uniteu THEN
@@ -4313,15 +4665,17 @@ BEGIN
         b_puts(b_body, "    %v"); b_puti(b_body, dfp); b_puts(b_body, " = field_ptr ");
         p_put_mty(b_body, cm); b_puts(b_body, ", %v"); b_puti(b_body, dst);
         b_putl(b_body, ", 1");
-        b_puts(b_body, "    %v"); b_puti(b_body, stag); b_puts(b_body, " = load.i64 %v");
-        b_puti(b_body, sft); b_al64(b_body);
+        b_puts(b_body, "    %v"); b_puti(b_body, stag); b_puts(b_body, " = load."); b_intty(b_body); b_puts(b_body, " %v");
+        b_puti(b_body, sft); b_alint(b_body);
         INT csz = IF upay OF p_modes[sb] < upay OF p_modes[db] THEN upay OF p_modes[sb] ELSE upay OF p_modes[db] FI;
+        INT ual := IF al OF p_modes[sb] < al OF p_modes[db] THEN al OF p_modes[sb] ELSE al OF p_modes[db] FI;
+        IF ual <= 0 THEN ual := 1 FI;
         b_puts(b_body, "    memcpy %v"); b_puti(b_body, dfp); b_puts(b_body, ", %v");
         b_puti(b_body, sfp); b_puts(b_body, ", "); b_puti(b_body, csz);
-        b_al64(b_body);
-        INT ntslot = p_alloca_ty("i64", 8);
-        b_puts(b_body, "    store.i64 %v"); b_puti(b_body, stag); b_puts(b_body, ", %v");
-        b_puti(b_body, ntslot); b_al64(b_body);
+        b_puts(b_body, ", align "); b_puti(b_body, ual); b_nl(b_body);
+        INT ntslot = p_alloca_int;
+        b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, stag); b_puts(b_body, ", %v");
+        b_puti(b_body, ntslot); b_alint(b_body);
         INT scnt = cnt OF p_modes[sb], dcnt = cnt OF p_modes[db];
         INT nlim = IF scnt < 64 THEN scnt ELSE 64 FI;
         IF nlim > 0 THEN
@@ -4331,7 +4685,8 @@ BEGIN
             IF NOT p_term THEN
                 p_mark_live(ldn);
                 FOR k TO nlim DO p_mark_live(larms[k]) OD;
-                b_puts(b_body, "    switch.i64 %v"); b_puti(b_body, stag); b_puts(b_body, ", L"); b_puti(b_body, ldn); b_nl(b_body);
+                b_puts(b_body, "    switch."); b_intty(b_body); b_puts(b_body, " %v");
+                b_puti(b_body, stag); b_puts(b_body, ", L"); b_puti(b_body, ldn); b_nl(b_body);
                 FOR k TO nlim DO
                     b_puts(b_body, "        .case "); b_puti(b_body, k); b_puts(b_body, ", L"); b_puti(b_body, larms[k]); b_nl(b_body)
                 OD;
@@ -4345,18 +4700,18 @@ BEGIN
                     INT dj = p_mcanon((list OF p_modes[db])[j]);
                     IF dj = sk OREL p_mdeflex(dj) = p_mdeflex(sk) THEN mapped := j; fnd := TRUE FI
                 OD;
-                INT cmv = p_ci64(mapped);
-                b_puts(b_body, "    store.i64 %v"); b_puti(b_body, cmv);
-                b_puts(b_body, ", %v"); b_puti(b_body, ntslot); b_al64(b_body);
+                INT cmv = p_cint(mapped);
+                b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, cmv);
+                b_puts(b_body, ", %v"); b_puti(b_body, ntslot); b_alint(b_body);
                 p_jmp(ldn)
             OD;
             p_lbl(ldn)
         FI;
         INT nt = p_newv;
-        b_puts(b_body, "    %v"); b_puti(b_body, nt); b_puts(b_body, " = load.i64 %v");
-        b_puti(b_body, ntslot); b_al64(b_body);
-        b_puts(b_body, "    store.i64 %v"); b_puti(b_body, nt); b_puts(b_body, ", %v");
-        b_puti(b_body, dft); b_al64(b_body);
+        b_puts(b_body, "    %v"); b_puti(b_body, nt); b_puts(b_body, " = load."); b_intty(b_body); b_puts(b_body, " %v");
+        b_puti(b_body, ntslot); b_alint(b_body);
+        b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, nt); b_puts(b_body, ", %v");
+        b_puti(b_body, dft); b_alint(b_body);
         p_vpush(p_mkssa(cm, dst))
     ELIF fn = op_deunite THEN
         PVAL op = p_vpop;
@@ -4375,7 +4730,7 @@ BEGIN
         ELSE
             INT dm = p_mderef(cm);
             INT sz := p_msize(dm); IF sz <= 0 THEN sz := 1 FI;
-            INT p = p_alloc_rt(p_ci64(sz));
+            INT p = p_alloc_rt(p_cint(sz));
             p_storem(dm, vreg OF v, p);
             p_vpush(p_mkssa(cm, p))
         FI
@@ -4397,18 +4752,18 @@ BEGIN
         INT dp = vreg OF datav;
         INT upbv := -1;
         IF param >= 0 THEN
-            upbv := p_ci64(param)
+            upbv := p_cint(param)
         ELIF param = -1 THEN
             INT vf1 = p_newv;
             upbv := p_newv;
             b_puts(b_body, "    %v"); b_puti(b_body, vf1); b_puts(b_body, " = field_ptr @a68_vec, %v");
             b_puti(b_body, dp); b_putl(b_body, ", 1");
-            b_puts(b_body, "    %v"); b_puti(b_body, upbv); b_puts(b_body, " = load.i64 %v");
-            b_puti(b_body, vf1); b_al64(b_body)
+            b_puts(b_body, "    %v"); b_puti(b_body, upbv); b_puts(b_body, " = load."); b_intty(b_body); b_puts(b_body, " %v");
+            b_puti(b_body, vf1); b_alint(b_body)
         ELSE
             INT nods := -1 - param;
             IF nods < 1 THEN nods := 1 FI;
-            INT dims = p_newv, c0 = p_ci64(0), c1 = p_ci64(1), d0 = p_newv, fl = p_newv, fu = p_newv;
+            INT dims = p_newv, c0 = p_cint(0), c1 = p_cint(1), d0 = p_newv, fl = p_newv, fu = p_newv;
             INT lo = p_newv, hi = p_newv, df = p_newv, ln = p_newv, neg = p_newv;
             upbv := p_newv;
             b_puts(b_body, "    %v"); b_puti(b_body, dims); b_puts(b_body, " = field_ptr @a68_row");
@@ -4419,21 +4774,21 @@ BEGIN
             b_puti(b_body, d0); b_putl(b_body, ", 0");
             b_puts(b_body, "    %v"); b_puti(b_body, fu); b_puts(b_body, " = field_ptr @a68_dim, %v");
             b_puti(b_body, d0); b_putl(b_body, ", 1");
-            b_puts(b_body, "    %v"); b_puti(b_body, lo); b_puts(b_body, " = load.i64 %v");
-            b_puti(b_body, fl); b_al64(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, hi); b_puts(b_body, " = load.i64 %v");
-            b_puti(b_body, fu); b_al64(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, df); b_puts(b_body, " = sub.i64 %v");
+            b_puts(b_body, "    %v"); b_puti(b_body, lo); b_puts(b_body, " = load."); b_intty(b_body); b_puts(b_body, " %v");
+            b_puti(b_body, fl); b_alint(b_body);
+            b_puts(b_body, "    %v"); b_puti(b_body, hi); b_puts(b_body, " = load."); b_intty(b_body); b_puts(b_body, " %v");
+            b_puti(b_body, fu); b_alint(b_body);
+            b_puts(b_body, "    %v"); b_puti(b_body, df); b_puts(b_body, " = sub."); b_intty(b_body); b_puts(b_body, " %v");
             b_puti(b_body, hi); b_puts(b_body, ", %v"); b_puti(b_body, lo); b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, ln); b_puts(b_body, " = add.i64 %v");
+            b_puts(b_body, "    %v"); b_puti(b_body, ln); b_puts(b_body, " = add."); b_intty(b_body); b_puts(b_body, " %v");
             b_puti(b_body, df); b_puts(b_body, ", %v"); b_puti(b_body, c1); b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, neg); b_puts(b_body, " = cmp_lt_s.i64 %v");
+            b_puts(b_body, "    %v"); b_puti(b_body, neg); b_puts(b_body, " = cmp_lt_s."); b_intty(b_body); b_puts(b_body, " %v");
             b_puti(b_body, ln); b_puts(b_body, ", %v"); b_puti(b_body, c0); b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, upbv); b_puts(b_body, " = select.i64 %v");
+            b_puts(b_body, "    %v"); b_puti(b_body, upbv); b_puts(b_body, " = select."); b_intty(b_body); b_puts(b_body, " %v");
             b_puti(b_body, neg); b_puts(b_body, ", %v"); b_puti(b_body, c0);
             b_puts(b_body, ", %v"); b_puti(b_body, ln); b_nl(b_body)
         FI;
-        INT dst = p_alloca_ty("@a68_straight", 8), f0 = p_newv, f1 = p_newv, f2 = p_newv;
+        INT dst = p_alloca_ty("@a68_straight", p_vec_al), f0 = p_newv, f1 = p_newv, f2 = p_newv;
         b_puts(b_body, "    %v"); b_puti(b_body, f0); b_puts(b_body, " = field_ptr @a68_straight, %v");
         b_puti(b_body, dst); b_putl(b_body, ", 0");
         b_puts(b_body, "    %v"); b_puti(b_body, f1); b_puts(b_body, " = field_ptr @a68_straight, %v");
@@ -4444,8 +4799,8 @@ BEGIN
         b_puti(b_body, f0); b_puts(b_body, ", align "); b_puti(b_body, p_ptral); b_nl(b_body);
         b_puts(b_body, "    store.ptr %v"); b_puti(b_body, dp); b_puts(b_body, ", %v");
         b_puti(b_body, f1); b_puts(b_body, ", align "); b_puti(b_body, p_ptral); b_nl(b_body);
-        b_puts(b_body, "    store.i64 %v"); b_puti(b_body, upbv); b_puts(b_body, ", %v");
-        b_puti(b_body, f2); b_al64(b_body);
+        b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, upbv); b_puts(b_body, ", %v");
+        b_puti(b_body, f2); b_alint(b_body);
         p_vpush(p_mkssa(cm, dst))
     ELIF fn = op_strindex THEN
         PVAL iv = p_vpop, stv = p_vpop;
@@ -4461,13 +4816,13 @@ BEGIN
         b_puti(b_body, f0); b_puts(b_body, ", align "); b_puti(b_body, p_ptral); b_nl(b_body);
         b_puts(b_body, "    %v"); b_puti(b_body, dp); b_puts(b_body, " = load.ptr %v");
         b_puti(b_body, f1); b_puts(b_body, ", align "); b_puti(b_body, p_ptral); b_nl(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, upb); b_puts(b_body, " = load.i64 %v");
-        b_puti(b_body, f2); b_al64(b_body);
+        b_puts(b_body, "    %v"); b_puti(b_body, upb); b_puts(b_body, " = load."); b_intty(b_body); b_puts(b_body, " %v");
+        b_puti(b_body, f2); b_alint(b_body);
         IF p_checks THEN
-            INT c1 = p_ci64(1), ok1 = p_newv, ok2 = p_newv, ok = p_newv, lok = p_newl, lbad = p_newl;
-            b_puts(b_body, "    %v"); b_puti(b_body, ok1); b_puts(b_body, " = cmp_ge_s.i64 %v");
+            INT c1 = p_cint(1), ok1 = p_newv, ok2 = p_newv, ok = p_newv, lok = p_newl, lbad = p_newl;
+            b_puts(b_body, "    %v"); b_puti(b_body, ok1); b_puts(b_body, " = cmp_ge_s."); b_intty(b_body); b_puts(b_body, " %v");
             b_puti(b_body, idx); b_puts(b_body, ", %v"); b_puti(b_body, c1); b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, ok2); b_puts(b_body, " = cmp_le_s.i64 %v");
+            b_puts(b_body, "    %v"); b_puti(b_body, ok2); b_puts(b_body, " = cmp_le_s."); b_intty(b_body); b_puts(b_body, " %v");
             b_puti(b_body, idx); b_puts(b_body, ", %v"); b_puti(b_body, upb); b_nl(b_body);
             b_puts(b_body, "    %v"); b_puti(b_body, ok); b_puts(b_body, " = and.i8 %v");
             b_puti(b_body, ok1); b_puts(b_body, ", %v"); b_puti(b_body, ok2); b_nl(b_body);
@@ -4481,9 +4836,9 @@ BEGIN
         BOOL rvoid = p_mvoid(cm);
         BOOL ragg = NOT rvoid ANDTH NOT p_mscalar(cm);
         INT sb = b_new;
-        IF ragg THEN b_puts(sb, "(ptr, ptr, i64, ptr) : void")
-        ELIF rvoid THEN b_puts(sb, "(ptr, i64, ptr) : void")
-        ELSE b_puts(sb, "(ptr, i64, ptr) : "); p_put_mty(sb, cm)
+        IF ragg THEN b_puts(sb, "(ptr, ptr, "); b_intty(sb); b_puts(sb, ", ptr) : void")
+        ELIF rvoid THEN b_puts(sb, "(ptr, "); b_intty(sb); b_puts(sb, ", ptr) : void")
+        ELSE b_puts(sb, "(ptr, "); b_intty(sb); b_puts(sb, ", ptr) : "); p_put_mty(sb, cm)
         FI;
         b_puts(sb, ", cc "); b_putc(sb, REPR 34); b_puts(sb, "internal"); b_putc(sb, REPR 34);
         INT sigid = p_intern_sig(sb);
@@ -4500,25 +4855,28 @@ BEGIN
         FI
     ELIF fn = op_wbvb THEN
         PVAL op = p_vpop;
-        INT w = IF p_mcanon(mode OF op) = pm_sbits THEN 32 ELSE 64 FI;
-        INT bv = p_icast(vreg OF op, mode OF op, pm_bits);
-        INT p = p_alloc_rt(p_ci64(w)), c1 = p_ci64(1);
+        INT osz = p_msize(mode OF op);
+        INT w = osz * 8;
+        INT wm = IF osz = 4 THEN pm_sbits ELSE pm_lbits FI;
+        INT bv = p_icast(vreg OF op, mode OF op, wm);
+        INT p = p_alloc_rt(p_cint(w)), c1 = IF osz = 4 THEN p_ci32(1) ELSE p_ci64(1) FI;
         FOR i FROM 0 TO w - 1 DO
-            INT sh = p_ci64(w - 1 - i), s = p_newv, bt = p_newv, b8 = p_newv, ci = p_ci64(i), ep = p_newv;
-            b_puts(b_body, "    %v"); b_puti(b_body, s); b_puts(b_body, " = shr.i64 %v");
+            INT sh = IF osz = 4 THEN p_ci32(w - 1 - i) ELSE p_ci64(w - 1 - i) FI;
+            INT s = p_newv, bt = p_newv, b8 = p_newv, ci = p_cint(i), ep = p_newv;
+            b_puts(b_body, "    %v"); b_puti(b_body, s); b_puts(b_body, " = shr."); p_put_mty(b_body, wm); b_puts(b_body, " %v");
             b_puti(b_body, bv); b_puts(b_body, ", %v"); b_puti(b_body, sh);
             b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, bt); b_puts(b_body, " = and.i64 %v");
+            b_puts(b_body, "    %v"); b_puti(b_body, bt); b_puts(b_body, " = and."); p_put_mty(b_body, wm); b_puts(b_body, " %v");
             b_puti(b_body, s); b_puts(b_body, ", %v"); b_puti(b_body, c1);
             b_nl(b_body);
             b_puts(b_body, "    %v"); b_puti(b_body, b8); b_puts(b_body, " = trunc.i8 %v"); b_puti(b_body, bt); b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, ep); b_puts(b_body, " = elem_ptr i8, %v");
+            b_puts(b_body, "    %v"); b_puti(b_body, ep); b_puts(b_body, " = ptr_add."); b_intty(b_body); b_puts(b_body, " %v");
             b_puti(b_body, p); b_puts(b_body, ", %v"); b_puti(b_body, ci);
-            b_nl(b_body);
+            b_putl(b_body, " [inbounds]");
             b_puts(b_body, "    store.i8 %v"); b_puti(b_body, b8); b_puts(b_body, ", %v");
             b_puti(b_body, ep); b_putl(b_body, ", align 1")
         OD;
-        INT vec = p_alloca_ty("@a68_vec", 8), f0 = p_newv, f1 = p_newv, cw = p_ci64(w);
+        INT vec = p_alloca_ty("@a68_vec", p_vec_al), f0 = p_newv, f1 = p_newv, cw = p_cint(w);
         b_puts(b_body, "    %v"); b_puti(b_body, f0); b_puts(b_body, " = field_ptr @a68_vec, %v");
         b_puti(b_body, vec); b_putl(b_body, ", 0");
         b_puts(b_body, "    %v"); b_puti(b_body, f1); b_puts(b_body, " = field_ptr @a68_vec, %v");
@@ -4526,8 +4884,8 @@ BEGIN
         b_puts(b_body, "    store.ptr %v"); b_puti(b_body, p); b_puts(b_body, ", %v");
         b_puti(b_body, f0); b_puts(b_body, ", align "); b_puti(b_body, p_ptral);
         b_nl(b_body);
-        b_puts(b_body, "    store.i64 %v"); b_puti(b_body, cw); b_puts(b_body, ", %v");
-        b_puti(b_body, f1); b_al64(b_body);
+        b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, cw); b_puts(b_body, ", %v");
+        b_puti(b_body, f1); b_alint(b_body);
         p_vpush(p_mkssa(cm, IF p_mrowval(cm) THEN p_vec_to_row1(vec, pm_bool) ELSE vec FI))
     ELSE
         f_err("unsupported XOPER"); p_failed := TRUE;
@@ -4542,7 +4900,8 @@ PROC p_load_nse = (INT nse) PVAL:
 IF nse = 3 THEN p_mkssa(pm_nil, p_cnull)
 ELIF nse = 1 THEN p_mkvoid
 ELSE PVAL v; kind OF v := vk_nse; mode OF v := pm_skip; vreg OF v := -1;
-     extra OF v := nse; krden OF v := 0; kalien OF v := -1; items OF v := NIL; nitems OF v := 0; v
+     extra OF v := nse; krden OF v := 0; kalien OF v := -1; items OF v := NIL; nitems OF v := 0;
+     hasconst OF v := FALSE; cval OF v := 0; v
 FI;
 
 PROC p_load_gen = (INT gm, BOOL isloc) PVAL:
@@ -4550,7 +4909,7 @@ BEGIN
     INT cm = p_mcanon(gm);
     INT dm = p_mderef(cm);
     INT sz := p_msize(dm); IF sz <= 0 THEN sz := 1 FI;
-    p_mkssa(cm, p_alloc_rt(p_ci64(sz)))
+    p_mkssa(cm, p_alloc_rt(p_cint(sz)))
 END;
 
 PROC p_peek = PREC:
@@ -4655,7 +5014,19 @@ BEGIN
         PVAL initv = IF p_vsp > 0 THEN p_vpop ELSE p_mkvoid FI;
         IF NOT isalien OF p_ids[uid] THEN
             INT sm = p_store_mode(tp, md);
-            IF NOT p_mvoid(sm) THEN
+            IF NOT hasconst OF p_ids[uid] ANDTH hasconst OF initv ANDTH
+               (sm = pm_bool OREL sm = pm_char OREL p_mint(sm) OREL p_mbits(sm)) ANDTH
+               p_const_fits(sm, cval OF initv) THEN
+                hasconst OF p_ids[uid] := TRUE;
+                cval OF p_ids[uid] := cval OF initv
+            FI;
+            IF NOT p_mvoid(sm) ANDTH (NOT hasconst OF p_ids[uid] OREL isglob OF p_ids[uid]) THEN
+                IF vlen OF initv > 0 ANDTH (p_mfirmvec(md) OREL p_mvecval(md)) ANDTH
+                   NOT p_mflexb(p_mbase(md)) ANDTH NOT isglob OF p_ids[uid] ANDTH
+                   ownr OF p_ids[uid] = p_curr THEN
+                    vecbuf OF p_ids[uid] := vbuf OF initv;
+                    veclen OF p_ids[uid] := vlen OF initv
+                FI;
                 INT slot = p_id_slot(uid);
                 IF kind OF initv = vk_ssa THEN p_storem(sm, vreg OF initv, slot)
                 ELSE p_storem(sm, p_zerom(sm), slot)
@@ -4666,6 +5037,12 @@ BEGIN
         PVAL initv = IF p_vsp > 0 THEN p_vpop ELSE p_mkvoid FI;
         INT sm = p_store_mode(tp, md);
         IF NOT p_mvoid(sm) THEN
+            IF vlen OF initv > 0 ANDTH (p_mfirmvec(md) OREL p_mvecval(md)) ANDTH
+               NOT p_mflexb(p_mbase(md)) ANDTH NOT isglob OF p_ids[uid] ANDTH
+               ownr OF p_ids[uid] = p_curr THEN
+                vecbuf OF p_ids[uid] := vbuf OF initv;
+                veclen OF p_ids[uid] := vlen OF initv
+            FI;
             INT slot = p_id_slot(uid);
             IF kind OF initv = vk_ssa THEN
                 IF p_mfirmarr(md) THEN p_storem(sm, vreg OF initv, slot)
@@ -4766,7 +5143,7 @@ BEGIN
         FI;
         p_lbl(lend)
     ELIF sfn = ctl_case THEN
-        INT enqreg = IF kind OF enqv = vk_ssa THEN p_icast(vreg OF enqv, mode OF enqv, pm_int) ELSE p_ci64(0) FI;
+        INT enqreg = IF kind OF enqv = vk_ssa THEN p_icast(vreg OF enqv, mode OF enqv, pm_int) ELSE p_cint(0) FI;
         INT ldisp = p_newl, lout = p_newl;
         BOOL case_live = NOT p_term;
         p_jmp(ldisp);
@@ -4805,7 +5182,8 @@ BEGIN
         FI;
         p_lbl(ldisp);
         IF NOT p_term THEN
-            b_puts(b_body, "    switch.i64 %v"); b_puti(b_body, enqreg); b_puts(b_body, ", L"); b_puti(b_body, lout); b_nl(b_body);
+            b_puts(b_body, "    switch."); b_intty(b_body); b_puts(b_body, " %v");
+            b_puti(b_body, enqreg); b_puts(b_body, ", L"); b_puti(b_body, lout); b_nl(b_body);
             INT lim = IF narms <= 128 THEN narms ELSE 128 FI;
             FOR k TO lim DO
                 b_puts(b_body, "        .case "); b_puti(b_body, k); b_puts(b_body, ", L"); b_puti(b_body, larms[k]); b_nl(b_body)
@@ -4825,8 +5203,8 @@ BEGIN
         b_puts(b_body, "    %v"); b_puti(b_body, ufp); b_puts(b_body, " = field_ptr ");
         p_put_mty(b_body, um); b_puts(b_body, ", %v"); b_puti(b_body, uptr);
         b_putl(b_body, ", 1");
-        b_puts(b_body, "    %v"); b_puti(b_body, utag); b_puts(b_body, " = load.i64 %v");
-        b_puti(b_body, uft); b_al64(b_body);
+        b_puts(b_body, "    %v"); b_puti(b_body, utag); b_puts(b_body, " = load."); b_intty(b_body); b_puts(b_body, " %v");
+        b_puti(b_body, uft); b_alint(b_body);
         INT ldisp = p_newl, lout = p_newl;
         BOOL case_live = NOT p_term;
         p_jmp(ldisp);
@@ -4893,14 +5271,17 @@ BEGIN
                             b_puts(b_body, ", %v"); b_puti(b_body, slot);
                             b_putl(b_body, ", 1");
                             INT csz = IF upay OF p_modes[ub] < upay OF p_modes[cdb] THEN upay OF p_modes[ub] ELSE upay OF p_modes[cdb] FI;
+                            INT ual := IF al OF p_modes[ub] < al OF p_modes[cdb] THEN al OF p_modes[ub] ELSE al OF p_modes[cdb] FI;
+                            IF ual <= 0 THEN ual := 1 FI;
                             b_puts(b_body, "    memcpy %v"); b_puti(b_body, dfp);
                             b_puts(b_body, ", %v"); b_puti(b_body, ufp);
-                            b_puts(b_body, ", "); b_puti(b_body, csz); b_al64(b_body);
+                            b_puts(b_body, ", "); b_puti(b_body, csz);
+                            b_puts(b_body, ", align "); b_puti(b_body, ual); b_nl(b_body);
                             { Remap tag from enquiry union to sub-union }
-                            INT nts = p_alloca_ty("i64", 8);
-                            b_puts(b_body, "    store.i64 %v"); b_puti(b_body, utag);
+                            INT nts = p_alloca_int;
+                            b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, utag);
                             b_puts(b_body, ", %v"); b_puti(b_body, nts);
-                            b_al64(b_body);
+                            b_alint(b_body);
                             INT lmap = p_newl;
                             VECTOR[128]INT mlbl;
                             INT mcnt := 0;
@@ -4921,7 +5302,7 @@ BEGIN
                                 IF NOT p_term THEN
                                     p_mark_live(lmap);
                                     FOR m TO mcnt DO p_mark_live(mlbl[m]) OD;
-                                    b_puts(b_body, "    switch.i64 %v"); b_puti(b_body, utag);
+                                    b_puts(b_body, "    switch."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, utag);
                                     b_puts(b_body, ", L"); b_puti(b_body, lmap);
                                     b_nl(b_body);
                                     FOR m TO mcnt DO
@@ -4933,21 +5314,21 @@ BEGIN
                                 FI;
                                 FOR m TO mcnt DO
                                     p_lbl(mlbl[m]);
-                                    INT cv = p_ci64(mdst[m]);
-                                    b_puts(b_body, "    store.i64 %v");
+                                    INT cv = p_cint(mdst[m]);
+                                    b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v");
                                     b_puti(b_body, cv); b_puts(b_body, ", %v");
-                                    b_puti(b_body, nts); b_al64(b_body);
+                                    b_puti(b_body, nts); b_alint(b_body);
                                     p_jmp(lmap)
                                 OD;
                                 p_lbl(lmap)
                             FI;
                             INT ntv = p_newv;
                             b_puts(b_body, "    %v"); b_puti(b_body, ntv);
-                            b_puts(b_body, " = load.i64 %v"); b_puti(b_body, nts);
-                            b_al64(b_body);
-                            b_puts(b_body, "    store.i64 %v"); b_puti(b_body, ntv);
+                            b_puts(b_body, " = load."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, nts);
+                            b_alint(b_body);
+                            b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, ntv);
                             b_puts(b_body, ", %v"); b_puti(b_body, dft);
-                            b_al64(b_body)
+                            b_alint(b_body)
                         FI
                     FI
                 FI;
@@ -4973,7 +5354,8 @@ BEGIN
         FI;
         p_lbl(ldisp);
         IF NOT p_term THEN
-            b_puts(b_body, "    switch.i64 %v"); b_puti(b_body, utag); b_puts(b_body, ", L"); b_puti(b_body, lout); b_nl(b_body);
+            b_puts(b_body, "    switch."); b_intty(b_body); b_puts(b_body, " %v");
+            b_puti(b_body, utag); b_puts(b_body, ", L"); b_puti(b_body, lout); b_nl(b_body);
             FOR k TO clim DO
                 IF tag_lbl[k] > 0 THEN
                     b_puts(b_body, "        .case "); b_puti(b_body, k); b_puts(b_body, ", L"); b_puti(b_body, tag_lbl[k]); b_nl(b_body)
@@ -5019,7 +5401,7 @@ BEGIN
         ELIF is_istruct THEN
             fm := p_mcanon(elem OF p_modes[b]);
             IF NOT p_mvoid(fm) THEN
-                INT ap = p_newv, ci = p_ci64(fidx - 1);
+                INT ap = p_newv, ci = p_cint(fidx - 1);
                 fslot := p_newv;
                 b_puts(b_body, "    %v"); b_puti(b_body, ap); b_puts(b_body, " = field_ptr ");
                 p_put_mty(b_body, resm); b_puts(b_body, ", %v"); b_puti(b_body, tmp);
@@ -5052,6 +5434,7 @@ END;
 
 PROC p_emit_loop_body = (INT lhead, lstep, lexit) VOID:
 BEGIN
+    p_loop_depth +:= 1;
     IF tag OF p_peek = rec_ctl ANDTH a OF p_peek = ctl_while THEN
         p_next;
         REF PANS wans = p_mk_ans(pm_bool, -1, -1, FALSE, TRUE);
@@ -5067,6 +5450,7 @@ BEGIN
         p_serial1(bans, FALSE)
     FI;
     IF tag OF p_peek = rec_ctl ANDTH a OF p_peek = ctl_od THEN p_next FI;
+    p_loop_depth -:= 1;
     p_jmp(lstep)
 END;
 
@@ -5087,36 +5471,51 @@ BEGIN
         ctl_slot := p_id_slot(e OF idr)
     FI;
     IF ctl_slot < 0 ANDTH (has_from OREL has_by OREL has_to) THEN
-        ctl_slot := p_alloca_ty("i64", 8)
+        ctl_slot := p_alloca_int
     FI;
 
-    INT vfrom = IF has_from ANDTH kind OF fromv = vk_ssa THEN p_icast(vreg OF fromv, mode OF fromv, pm_int) ELSE p_ci64(1) FI;
-    INT vby   = IF has_by   ANDTH kind OF byv   = vk_ssa THEN p_icast(vreg OF byv, mode OF byv, pm_int) ELSE p_ci64(1) FI;
-    INT vto   = IF has_to   ANDTH kind OF tov   = vk_ssa THEN p_icast(vreg OF tov, mode OF tov, pm_int) ELSE p_ci64(0) FI;
+    INT vfrom = IF has_from ANDTH kind OF fromv = vk_ssa THEN p_icast(vreg OF fromv, mode OF fromv, pm_int) ELSE p_cint(1) FI;
+    INT vby   = IF has_by   ANDTH kind OF byv   = vk_ssa THEN p_icast(vreg OF byv, mode OF byv, pm_int) ELSE p_cint(1) FI;
+    INT vto   = IF has_to   ANDTH kind OF tov   = vk_ssa THEN p_icast(vreg OF tov, mode OF tov, pm_int) ELSE p_cint(0) FI;
+    BOOL by_known_pos = NOT has_by OREL (hasconst OF byv ANDTH cval OF byv >= 0);
+    BOOL by_known_neg = has_by ANDTH hasconst OF byv ANDTH cval OF byv < 0;
 
     IF ctl_slot >= 0 THEN
-        b_puts(b_body, "    store.i64 %v"); b_puti(b_body, vfrom); b_puts(b_body, ", %v");
-        b_puti(b_body, ctl_slot); b_al64(b_body)
+        b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, vfrom); b_puts(b_body, ", %v");
+        b_puti(b_body, ctl_slot); b_alint(b_body)
     FI;
     INT lhead = p_newl, lstep = p_newl, lexit = p_newl;
     p_jmp(lhead);
     p_lbl(lhead);
     IF has_to THEN
-        INT cur = p_newv, z0 = p_ci64(0), pos = p_newv, cpos = p_newv, cneg = p_newv, ok = p_newv, lgo = p_newl;
-        b_puts(b_body, "    %v"); b_puti(b_body, cur); b_puts(b_body, " = load.i64 %v");
-        b_puti(b_body, ctl_slot); b_al64(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, pos); b_puts(b_body, " = cmp_ge_s.i64 %v");
-        b_puti(b_body, vby); b_puts(b_body, ", %v"); b_puti(b_body, z0);
-        b_nl(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, cpos); b_puts(b_body, " = cmp_le_s.i64 %v");
-        b_puti(b_body, cur); b_puts(b_body, ", %v"); b_puti(b_body, vto);
-        b_nl(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, cneg); b_puts(b_body, " = cmp_ge_s.i64 %v");
-        b_puti(b_body, cur); b_puts(b_body, ", %v"); b_puti(b_body, vto);
-        b_nl(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, ok); b_puts(b_body, " = select.i8 %v");
-        b_puti(b_body, pos); b_puts(b_body, ", %v"); b_puti(b_body, cpos);
-        b_puts(b_body, ", %v"); b_puti(b_body, cneg); b_nl(b_body);
+        INT cur = p_newv, lgo = p_newl;
+        b_puts(b_body, "    %v"); b_puti(b_body, cur); b_puts(b_body, " = load."); b_intty(b_body); b_puts(b_body, " %v");
+        b_puti(b_body, ctl_slot); b_alint(b_body);
+        INT ok := -1;
+        IF by_known_pos THEN
+            ok := p_newv;
+            b_puts(b_body, "    %v"); b_puti(b_body, ok); b_puts(b_body, " = cmp_le_s."); b_intty(b_body); b_puts(b_body, " %v");
+            b_puti(b_body, cur); b_puts(b_body, ", %v"); b_puti(b_body, vto); b_nl(b_body)
+        ELIF by_known_neg THEN
+            ok := p_newv;
+            b_puts(b_body, "    %v"); b_puti(b_body, ok); b_puts(b_body, " = cmp_ge_s."); b_intty(b_body); b_puts(b_body, " %v");
+            b_puti(b_body, cur); b_puts(b_body, ", %v"); b_puti(b_body, vto); b_nl(b_body)
+        ELSE
+            INT z0 = p_cint(0), pos = p_newv, cpos = p_newv, cneg = p_newv;
+            ok := p_newv;
+            b_puts(b_body, "    %v"); b_puti(b_body, pos); b_puts(b_body, " = cmp_ge_s."); b_intty(b_body); b_puts(b_body, " %v");
+            b_puti(b_body, vby); b_puts(b_body, ", %v"); b_puti(b_body, z0);
+            b_nl(b_body);
+            b_puts(b_body, "    %v"); b_puti(b_body, cpos); b_puts(b_body, " = cmp_le_s."); b_intty(b_body); b_puts(b_body, " %v");
+            b_puti(b_body, cur); b_puts(b_body, ", %v"); b_puti(b_body, vto);
+            b_nl(b_body);
+            b_puts(b_body, "    %v"); b_puti(b_body, cneg); b_puts(b_body, " = cmp_ge_s."); b_intty(b_body); b_puts(b_body, " %v");
+            b_puti(b_body, cur); b_puts(b_body, ", %v"); b_puti(b_body, vto);
+            b_nl(b_body);
+            b_puts(b_body, "    %v"); b_puti(b_body, ok); b_puts(b_body, " = select.i8 %v");
+            b_puti(b_body, pos); b_puts(b_body, ", %v"); b_puti(b_body, cpos);
+            b_puts(b_body, ", %v"); b_puti(b_body, cneg); b_nl(b_body)
+        FI;
         p_br(ok, lgo, lexit);
         p_lbl(lgo)
     FI;
@@ -5124,13 +5523,13 @@ BEGIN
     p_lbl(lstep);
     IF ctl_slot >= 0 THEN
         INT cur = p_newv, nxt = p_newv;
-        b_puts(b_body, "    %v"); b_puti(b_body, cur); b_puts(b_body, " = load.i64 %v");
-        b_puti(b_body, ctl_slot); b_al64(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, nxt); b_puts(b_body, " = add.i64 %v");
+        b_puts(b_body, "    %v"); b_puti(b_body, cur); b_puts(b_body, " = load."); b_intty(b_body); b_puts(b_body, " %v");
+        b_puti(b_body, ctl_slot); b_alint(b_body);
+        b_puts(b_body, "    %v"); b_puti(b_body, nxt); b_puts(b_body, " = add."); b_intty(b_body); b_puts(b_body, " %v");
         b_puti(b_body, cur); b_puts(b_body, ", %v"); b_puti(b_body, vby);
         b_nl(b_body);
-        b_puts(b_body, "    store.i64 %v"); b_puti(b_body, nxt); b_puts(b_body, ", %v");
-        b_puti(b_body, ctl_slot); b_al64(b_body)
+        b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, nxt); b_puts(b_body, ", %v");
+        b_puti(b_body, ctl_slot); b_alint(b_body)
     FI;
     p_jmp(lhead);
     p_lbl(lexit);
@@ -5177,13 +5576,13 @@ BEGIN
             b_puts(b_body, "    %v"); b_puti(b_body, bp); b_puts(b_body, " = load.ptr %v");
             b_puti(b_body, f0); b_puts(b_body, ", align "); b_puti(b_body, p_ptral);
             b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, ln); b_puts(b_body, " = load.i64 %v");
-            b_puti(b_body, f1); b_al64(b_body);
-            baseps[k] := bp; strides[k] := p_ci64(ebsz); lens[k] := ln
+            b_puts(b_body, "    %v"); b_puti(b_body, ln); b_puts(b_body, " = load."); b_intty(b_body); b_puts(b_body, " %v");
+            b_puti(b_body, f1); b_alint(b_body);
+            baseps[k] := bp; strides[k] := p_cint(ebsz); lens[k] := ln
         ELIF ak = mk_array THEN
             INT nods = cnt OF p_modes[ab];
-            INT f0 = p_newv, dims = p_newv, bp = p_newv, c0 = p_ci64(0), d0 = p_newv, fl = p_newv, fu = p_newv, fs = p_newv;
-            INT lo = p_newv, hi = p_newv, st = p_newv, df = p_newv, c1 = p_ci64(1), ln0 = p_newv, z0 = p_ci64(0), neg = p_newv, ln = p_newv;
+            INT f0 = p_newv, dims = p_newv, bp = p_newv, c0 = p_cint(0), d0 = p_newv, fl = p_newv, fu = p_newv, fs = p_newv;
+            INT lo = p_newv, hi = p_newv, st = p_newv, df = p_newv, c1 = p_cint(1), ln0 = p_newv, z0 = p_cint(0), neg = p_newv, ln = p_newv;
             b_puts(b_body, "    %v"); b_puti(b_body, f0); b_puts(b_body, " = field_ptr @a68_row");
             b_puti(b_body, nods); b_puts(b_body, ", %v"); b_puti(b_body, av);
             b_putl(b_body, ", 0");
@@ -5202,22 +5601,22 @@ BEGIN
             b_puti(b_body, d0); b_putl(b_body, ", 1");
             b_puts(b_body, "    %v"); b_puti(b_body, fs); b_puts(b_body, " = field_ptr @a68_dim, %v");
             b_puti(b_body, d0); b_putl(b_body, ", 2");
-            b_puts(b_body, "    %v"); b_puti(b_body, lo); b_puts(b_body, " = load.i64 %v");
-            b_puti(b_body, fl); b_al64(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, hi); b_puts(b_body, " = load.i64 %v");
-            b_puti(b_body, fu); b_al64(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, st); b_puts(b_body, " = load.i64 %v");
-            b_puti(b_body, fs); b_al64(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, df); b_puts(b_body, " = sub.i64 %v");
+            b_puts(b_body, "    %v"); b_puti(b_body, lo); b_puts(b_body, " = load."); b_intty(b_body); b_puts(b_body, " %v");
+            b_puti(b_body, fl); b_alint(b_body);
+            b_puts(b_body, "    %v"); b_puti(b_body, hi); b_puts(b_body, " = load."); b_intty(b_body); b_puts(b_body, " %v");
+            b_puti(b_body, fu); b_alint(b_body);
+            b_puts(b_body, "    %v"); b_puti(b_body, st); b_puts(b_body, " = load."); b_intty(b_body); b_puts(b_body, " %v");
+            b_puti(b_body, fs); b_alint(b_body);
+            b_puts(b_body, "    %v"); b_puti(b_body, df); b_puts(b_body, " = sub."); b_intty(b_body); b_puts(b_body, " %v");
             b_puti(b_body, hi); b_puts(b_body, ", %v"); b_puti(b_body, lo);
             b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, ln0); b_puts(b_body, " = add.i64 %v");
+            b_puts(b_body, "    %v"); b_puti(b_body, ln0); b_puts(b_body, " = add."); b_intty(b_body); b_puts(b_body, " %v");
             b_puti(b_body, df); b_puts(b_body, ", %v"); b_puti(b_body, c1);
             b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, neg); b_puts(b_body, " = cmp_lt_s.i64 %v");
+            b_puts(b_body, "    %v"); b_puti(b_body, neg); b_puts(b_body, " = cmp_lt_s."); b_intty(b_body); b_puts(b_body, " %v");
             b_puti(b_body, ln0); b_puts(b_body, ", %v"); b_puti(b_body, z0);
             b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, ln); b_puts(b_body, " = select.i64 %v");
+            b_puts(b_body, "    %v"); b_puti(b_body, ln); b_puts(b_body, " = select."); b_intty(b_body); b_puts(b_body, " %v");
             b_puti(b_body, neg); b_puts(b_body, ", %v"); b_puti(b_body, z0);
             b_puts(b_body, ", %v"); b_puti(b_body, ln0); b_nl(b_body);
             baseps[k] := bp; strides[k] := st; lens[k] := ln;
@@ -5227,45 +5626,47 @@ BEGIN
             b_puts(b_body, "    %v"); b_puti(b_body, bp); b_puts(b_body, " = field_ptr ");
             p_put_mty(b_body, am); b_puts(b_body, ", %v"); b_puti(b_body, av);
             b_putl(b_body, ", 0");
-            baseps[k] := bp; strides[k] := p_ci64(ebsz); lens[k] := p_ci64(cnt OF p_modes[ab])
+            baseps[k] := bp; strides[k] := p_cint(ebsz); lens[k] := p_cint(cnt OF p_modes[ab])
         ELSE
-            baseps[k] := p_cnull; strides[k] := p_ci64(1); lens[k] := p_ci64(0)
+            baseps[k] := p_cnull; strides[k] := p_cint(1); lens[k] := p_cint(0)
         FI;
         IF minlen < 0 THEN minlen := lens[k]
         ELSE
             INT lt = p_newv, ml = p_newv;
-            b_puts(b_body, "    %v"); b_puti(b_body, lt); b_puts(b_body, " = cmp_lt_s.i64 %v");
+            b_puts(b_body, "    %v"); b_puti(b_body, lt); b_puts(b_body, " = cmp_lt_s."); b_intty(b_body); b_puts(b_body, " %v");
             b_puti(b_body, lens[k]); b_puts(b_body, ", %v"); b_puti(b_body, minlen);
             b_nl(b_body);
-            b_puts(b_body, "    %v"); b_puti(b_body, ml); b_puts(b_body, " = select.i64 %v");
+            b_puts(b_body, "    %v"); b_puti(b_body, ml); b_puts(b_body, " = select."); b_intty(b_body); b_puts(b_body, " %v");
             b_puti(b_body, lt); b_puts(b_body, ", %v"); b_puti(b_body, lens[k]);
             b_puts(b_body, ", %v"); b_puti(b_body, minlen); b_nl(b_body);
             minlen := ml
         FI
     OD;
-    INT islot = p_alloca_ty("i64", 8), c0 = p_ci64(0);
-    b_puts(b_body, "    store.i64 %v"); b_puti(b_body, c0); b_puts(b_body, ", %v"); b_puti(b_body, islot); b_al64(b_body);
+    INT islot = p_alloca_int, c0 = p_cint(0);
+    b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, c0);
+    b_puts(b_body, ", %v"); b_puti(b_body, islot); b_alint(b_body);
     INT lhead = p_newl, lbody = p_newl, lstep = p_newl, lexit = p_newl;
     p_jmp(lhead);
     p_lbl(lhead);
     INT iv = p_newv, ok = p_newv;
-    b_puts(b_body, "    %v"); b_puti(b_body, iv); b_puts(b_body, " = load.i64 %v"); b_puti(b_body, islot); b_al64(b_body);
-    b_puts(b_body, "    %v"); b_puti(b_body, ok); b_puts(b_body, " = cmp_lt_s.i64 %v");
+    b_puts(b_body, "    %v"); b_puti(b_body, iv); b_puts(b_body, " = load."); b_intty(b_body);
+    b_puts(b_body, " %v"); b_puti(b_body, islot); b_alint(b_body);
+    b_puts(b_body, "    %v"); b_puti(b_body, ok); b_puts(b_body, " = cmp_lt_s."); b_intty(b_body); b_puts(b_body, " %v");
     b_puti(b_body, iv); b_puts(b_body, ", %v"); b_puti(b_body, minlen);
     b_nl(b_body);
     p_br(ok, lbody, lexit);
     p_lbl(lbody);
     FOR k TO lim DO
         INT off = p_newv, ep = p_newv;
-        b_puts(b_body, "    %v"); b_puti(b_body, off); b_puts(b_body, " = mul.i64 %v");
+        b_puts(b_body, "    %v"); b_puti(b_body, off); b_puts(b_body, " = mul."); b_intty(b_body); b_puts(b_body, " %v");
         b_puti(b_body, iv); b_puts(b_body, ", %v"); b_puti(b_body, strides[k]);
         b_nl(b_body);
-        b_puts(b_body, "    %v"); b_puti(b_body, ep); b_puts(b_body, " = elem_ptr i8, %v");
-        b_puti(b_body, baseps[k]); b_puts(b_body, ", %v"); b_puti(b_body, off); b_nl(b_body);
+        b_puts(b_body, "    %v"); b_puti(b_body, ep); b_puts(b_body, " = ptr_add."); b_intty(b_body); b_puts(b_body, " %v");
+        b_puti(b_body, baseps[k]); b_puts(b_body, ", %v"); b_puti(b_body, off); b_putl(b_body, " [inbounds]");
         INT cm = cmodes[k];
         IF arrkinds[k] = mk_array ANDTH arrnods[k] > 1 THEN
             INT onods = arrnods[k] - 1;
-            INT of0 = p_newv, odims = p_newv, s1 = p_newv, c1 = p_ci64(1);
+            INT of0 = p_newv, odims = p_newv, s1 = p_newv, c1 = p_cint(1);
             b_puts(b_body, "    %v"); b_puti(b_body, of0); b_puts(b_body, " = field_ptr @a68_row");
             b_puti(b_body, onods); b_puts(b_body, ", %v"); b_puti(b_body, cslots[k]); b_putl(b_body, ", 0");
             b_puts(b_body, "    %v"); b_puti(b_body, odims); b_puts(b_body, " = field_ptr @a68_row");
@@ -5275,7 +5676,7 @@ BEGIN
             b_puts(b_body, "    %v"); b_puti(b_body, s1); b_puts(b_body, " = elem_ptr @a68_dim, %v");
             b_puti(b_body, arrdims[k]); b_puts(b_body, ", %v"); b_puti(b_body, c1); b_nl(b_body);
             b_puts(b_body, "    memcpy %v"); b_puti(b_body, odims); b_puts(b_body, ", %v");
-            b_puti(b_body, s1); b_puts(b_body, ", "); b_puti(b_body, onods * 24); b_al64(b_body)
+            b_puti(b_body, s1); b_puts(b_body, ", "); b_puti(b_body, onods * p_dim_sz); b_alint(b_body)
         ELIF p_mrefs(cm) > p_mrefs(emodes[k]) THEN
             { Control variable is REF elem -> store pointer ep }
             p_storem(cm, ep, cslots[k])
@@ -5286,13 +5687,13 @@ BEGIN
     OD;
     p_emit_loop_body(lhead, lstep, lexit);
     p_lbl(lstep);
-    INT cur = p_newv, c1 = p_ci64(1), nxt = p_newv;
-    b_puts(b_body, "    %v"); b_puti(b_body, cur); b_puts(b_body, " = load.i64 %v");
-    b_puti(b_body, islot); b_al64(b_body);
-    b_puts(b_body, "    %v"); b_puti(b_body, nxt); b_puts(b_body, " = add.i64 %v");
+    INT cur = p_newv, c1 = p_cint(1), nxt = p_newv;
+    b_puts(b_body, "    %v"); b_puti(b_body, cur); b_puts(b_body, " = load."); b_intty(b_body); b_puts(b_body, " %v");
+    b_puti(b_body, islot); b_alint(b_body);
+    b_puts(b_body, "    %v"); b_puti(b_body, nxt); b_puts(b_body, " = add."); b_intty(b_body); b_puts(b_body, " %v");
     b_puti(b_body, cur); b_puts(b_body, ", %v"); b_puti(b_body, c1); b_nl(b_body);
-    b_puts(b_body, "    store.i64 %v"); b_puti(b_body, nxt); b_puts(b_body, ", %v");
-    b_puti(b_body, islot); b_al64(b_body);
+    b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, nxt); b_puts(b_body, ", %v");
+    b_puti(b_body, islot); b_alint(b_body);
     p_jmp(lhead);
     p_lbl(lexit);
     p_deliver(ans, p_mkvoid)
@@ -5415,7 +5816,7 @@ BEGIN
             p_oper(a OF r, b OF r, c OF r)
         ELIF tg = rec_bool THEN
             p_next;
-            p_vpush(p_mkssa(pm_bool, p_ci8(a OF r)))
+            p_vpush(p_mkconst(pm_bool, p_ci8(a OF r), a OF r))
         ELIF tg = rec_id THEN
             p_next;
             p_vpush(p_load_id(b OF r))
@@ -5423,6 +5824,7 @@ BEGIN
             p_next;
             PVAL lv; kind OF lv := vk_lab; mode OF lv := pm_goto; vreg OF lv := -1;
             extra OF lv := a OF r; krden OF lv := 0; kalien OF lv := 0; items OF lv := NIL; nitems OF lv := 0;
+            hasconst OF lv := FALSE; cval OF lv := 0;
             p_vpush(lv)
         ELIF tg = rec_nse THEN
             p_next;
@@ -5443,6 +5845,7 @@ BEGIN
             INT aid = p_reg_extc(as, a OF r);
             PVAL av; kind OF av := vk_alien; mode OF av := a OF r; vreg OF av := 0;
             extra OF av := 0; krden OF av := 0; kalien OF av := -aid; items OF av := NIL; nitems OF av := 0;
+            hasconst OF av := FALSE; cval OF av := 0;
             p_vpush(av)
         ELIF tg = rec_code THEN
             p_next;
@@ -5519,14 +5922,16 @@ BEGIN
     INT s_curr = p_curr, s_nextv = p_nextv, s_nextl = p_nextl,
         s_frptr = p_frptr, s_envp = p_envp, s_unwl = p_unwl,
         s_entry = b_entry, s_body = b_body, s_rbody = b_rbody,
-        s_pos = p_pos, s_vsp = p_vsp, s_nllive = p_nllive;
-    BOOL s_term = p_term, s_unwlive = p_unwlive;
+        s_pos = p_pos, s_vsp = p_vsp, s_nllive = p_nllive,
+        s_ldep = p_loop_depth;
+    BOOL s_term = p_term, s_unwlive = p_unwlive, s_ind = p_cur_indcall;
     REF VECTOR[]BOOL s_llive = p_llive;
 
     p_curr := ridx;
     p_nextv := 0; p_nextl := 0;
     p_frptr := -1; p_envp := -1; p_unwl := -1;
     p_term := FALSE; p_unwlive := FALSE;
+    p_loop_depth := 0; p_cur_indcall := FALSE;
     p_llive := NIL; p_nllive := 0;
     b_entry := b_new;
     b_rbody := b_new;
@@ -5578,7 +5983,8 @@ BEGIN
             OD;
             est := p_alignup(est, maxal);
             INT cs = p_newv, fp = p_newv;
-            b_puts(b_entry, "    %v"); b_puti(b_entry, cs); b_puts(b_entry, " = const.i64 "); b_puti(b_entry, est); b_nl(b_entry);
+            b_puts(b_entry, "    %v"); b_puti(b_entry, cs); b_puts(b_entry, " = const."); b_intty(b_entry);
+            b_puts(b_entry, " "); b_puti(b_entry, est); b_nl(b_entry);
             b_puts(b_entry, "    %v"); b_puti(b_entry, fp); b_puts(b_entry, " = call @__a68_alloc_zero(%v");
             b_puti(b_entry, cs); b_putl(b_entry, ")");
             p_frptr := fp
@@ -5608,6 +6014,25 @@ BEGIN
                     b_puts(b_body, "    store."); p_put_mty(b_body, fm); b_puts(b_body, " %arg_"); b_puti(b_body, k - 1);
                     b_puts(b_body, ", %v"); b_puti(b_body, slot); b_puts(b_body, ", align ");
                     b_puti(b_body, p_malign(fm)); b_nl(b_body)
+                ELIF p_mvecval(fm) OREL p_mfirmvec(fm) THEN
+                    INT sf0 = p_newv, sf1 = p_newv, df0 = p_newv, df1 = p_newv;
+                    INT vp = p_newv, vl = p_newv;
+                    b_puts(b_body, "    %v"); b_puti(b_body, sf0);
+                    b_puts(b_body, " = field_ptr @a68_vec, %arg_"); b_puti(b_body, k - 1); b_putl(b_body, ", 0");
+                    b_puts(b_body, "    %v"); b_puti(b_body, sf1);
+                    b_puts(b_body, " = field_ptr @a68_vec, %arg_"); b_puti(b_body, k - 1); b_putl(b_body, ", 1");
+                    b_puts(b_body, "    %v"); b_puti(b_body, vp); b_puts(b_body, " = load.ptr %v");
+                    b_puti(b_body, sf0); b_alptr(b_body);
+                    b_puts(b_body, "    %v"); b_puti(b_body, vl); b_puts(b_body, " = load.");
+                    b_intty(b_body); b_puts(b_body, " %v"); b_puti(b_body, sf1); b_alint(b_body);
+                    b_puts(b_body, "    %v"); b_puti(b_body, df0);
+                    b_puts(b_body, " = field_ptr @a68_vec, %v"); b_puti(b_body, slot); b_putl(b_body, ", 0");
+                    b_puts(b_body, "    %v"); b_puti(b_body, df1);
+                    b_puts(b_body, " = field_ptr @a68_vec, %v"); b_puti(b_body, slot); b_putl(b_body, ", 1");
+                    b_puts(b_body, "    store.ptr %v"); b_puti(b_body, vp);
+                    b_puts(b_body, ", %v"); b_puti(b_body, df0); b_alptr(b_body);
+                    b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v");
+                    b_puti(b_body, vl); b_puts(b_body, ", %v"); b_puti(b_body, df1); b_alint(b_body)
                 ELSE
                     INT sz = p_msize(fm), al = p_malign(fm);
                     IF sz > 0 THEN
@@ -5661,7 +6086,9 @@ BEGIN
     OD;
     b_puts(b_procs, ") : ");
     IF ragg OREL rvoid THEN b_puts(b_procs, "void") ELSE p_put_mty(b_procs, retm) FI;
-    b_puts(b_procs, ", cc "); b_putc(b_procs, REPR 34); b_puts(b_procs, "internal"); b_putc(b_procs, REPR 34); b_nl(b_procs);
+    b_puts(b_procs, ", cc "); b_putc(b_procs, REPR 34); b_puts(b_procs, "internal"); b_putc(b_procs, REPR 34);
+    IF NOT p_mod_hasnl ANDTH NOT p_cur_indcall THEN b_puts(b_procs, ", nounwind") FI;
+    b_nl(b_procs);
     b_putl(b_procs, "entry:");
     b_append(b_procs, b_entry);
     b_putl(b_procs, "    jmp L_body");
@@ -5677,6 +6104,7 @@ BEGIN
     b_entry := s_entry; b_body := s_body; b_rbody := s_rbody;
     p_pos := s_pos; p_vsp := s_vsp;
     p_term := s_term; p_unwlive := s_unwlive;
+    p_loop_depth := s_ldep; p_cur_indcall := s_ind;
     p_llive := s_llive; p_nllive := s_nllive
 END;
 
@@ -5703,24 +6131,30 @@ BEGIN
     b_nl(b_hdr);
 
     { Runtime extern C procs }
-    b_putl(b_hdr, ".proc extern @__a68_init (%argc: i32, %argv: ptr) : void, cc ""c""");
-    b_putl(b_hdr, ".proc extern @__a68_fini () : void, cc ""c""");
-    b_putl(b_hdr, ".proc extern @__a68_alloc (%sz: i64) : ptr, cc ""c""");
-    b_putl(b_hdr, ".proc extern @__a68_alloc_zero (%sz: i64) : ptr, cc ""c""");
-    b_putl(b_hdr, ".proc extern @__a68_trap_bounds (%idx: i64, %lo: i64, %hi: i64) : void, cc ""c""");
-    b_putl(b_hdr, ".proc extern @__a68_trap_divzero () : void, cc ""c""");
-    b_putl(b_hdr, ".proc extern @__a68_memmove (%d: ptr, %s: ptr, %n: i64) : ptr, cc ""c""");
-    b_putl(b_hdr, ".proc extern @__a68_str_pack (%__ret: retbuf(@a68_vec), %data: ptr, %len: i64, %stride: i64) : void, cc ""c""");
-    b_putl(b_hdr, ".proc extern @__a68_str_concat (%__ret: retbuf(@a68_vec), %a: byval(@a68_vec), %b: byval(@a68_vec)) : void, cc ""c""");
-    b_putl(b_hdr, ".proc extern @__a68_str_cmp (%a: byval(@a68_vec), %b: byval(@a68_vec)) : i64, cc ""c""");
-    b_putl(b_hdr, ".proc extern @__a68_str_mult (%__ret: retbuf(@a68_vec), %n: i64, %s: byval(@a68_vec)) : void, cc ""c""");
-    b_putl(b_hdr, ".proc extern @__a68_ipow (%a: i64, %b: i64) : i64, cc ""c""");
-    b_putl(b_hdr, ".proc extern @__a68_rpow (%a: f64, %b: f64) : f64, cc ""c""");
-    b_putl(b_hdr, ".proc extern @__a68_ripow (%a: f64, %b: i64) : f64, cc ""c""");
-    b_putl(b_hdr, ".proc extern @__a68_hypot (%a: f64, %b: f64) : f64, cc ""c""");
-    b_putl(b_hdr, ".proc extern @__a68_atan2 (%y: f64, %x: f64) : f64, cc ""c""");
-    b_putl(b_hdr, ".proc extern @__a68_entier (%x: f64) : i64, cc ""c""");
-    b_putl(b_hdr, ".proc extern @__a68_round (%x: f64) : i64, cc ""c""");
+    b_putl(b_hdr, ".proc extern @__a68_init (%argc: i32, %argv: ptr) : void, cc ""c"", nounwind");
+    b_putl(b_hdr, ".proc extern @__a68_fini () : void, cc ""c"", nounwind");
+    b_puts(b_hdr, ".proc extern @__a68_alloc (%sz: "); b_intty(b_hdr); b_putl(b_hdr, ") : ptr, cc ""c"", nounwind");
+    b_puts(b_hdr, ".proc extern @__a68_alloc_zero (%sz: "); b_intty(b_hdr); b_putl(b_hdr, ") : ptr, cc ""c"", nounwind");
+    b_puts(b_hdr, ".proc extern @__a68_trap_bounds (%idx: "); b_intty(b_hdr);
+    b_puts(b_hdr, ", %lo: "); b_intty(b_hdr); b_puts(b_hdr, ", %hi: "); b_intty(b_hdr);
+    b_putl(b_hdr, ") : void, cc ""c"", noreturn, nounwind");
+    b_putl(b_hdr, ".proc extern @__a68_trap_divzero () : void, cc ""c"", noreturn, nounwind");
+    b_puts(b_hdr, ".proc extern @__a68_memmove (%d: ptr, %s: ptr, %n: "); b_intty(b_hdr); b_putl(b_hdr, ") : ptr, cc ""c"", nounwind");
+    b_puts(b_hdr, ".proc extern @__a68_str_pack (%__ret: retbuf(@a68_vec), %data: ptr, %len: "); b_intty(b_hdr);
+    b_puts(b_hdr, ", %stride: "); b_intty(b_hdr); b_putl(b_hdr, ") : void, cc ""c"", nounwind");
+    b_putl(b_hdr, ".proc extern @__a68_str_concat (%__ret: retbuf(@a68_vec), %a: byval(@a68_vec), %b: byval(@a68_vec)) : void, cc ""c"", nounwind");
+    b_puts(b_hdr, ".proc extern @__a68_str_cmp (%a: byval(@a68_vec), %b: byval(@a68_vec)) : ");
+    b_intty(b_hdr); b_putl(b_hdr, ", cc ""c"", readonly, nounwind");
+    b_puts(b_hdr, ".proc extern @__a68_str_mult (%__ret: retbuf(@a68_vec), %n: ");
+    b_intty(b_hdr); b_putl(b_hdr, ", %s: byval(@a68_vec)) : void, cc ""c"", nounwind");
+    b_puts(b_hdr, ".proc extern @__a68_ipow (%a: "); b_intty(b_hdr); b_puts(b_hdr, ", %b: ");
+    b_intty(b_hdr); b_puts(b_hdr, ") : "); b_intty(b_hdr); b_putl(b_hdr, ", cc ""c"", readonly, nounwind");
+    b_putl(b_hdr, ".proc extern @__a68_rpow (%a: f64, %b: f64) : f64, cc ""c"", readonly, nounwind");
+    b_puts(b_hdr, ".proc extern @__a68_ripow (%a: f64, %b: "); b_intty(b_hdr); b_putl(b_hdr, ") : f64, cc ""c"", readonly, nounwind");
+    b_putl(b_hdr, ".proc extern @__a68_hypot (%a: f64, %b: f64) : f64, cc ""c"", readonly, nounwind");
+    b_putl(b_hdr, ".proc extern @__a68_atan2 (%y: f64, %x: f64) : f64, cc ""c"", readonly, nounwind");
+    b_puts(b_hdr, ".proc extern @__a68_entier (%x: f64) : "); b_intty(b_hdr); b_putl(b_hdr, ", cc ""c"", readonly, nounwind");
+    b_puts(b_hdr, ".proc extern @__a68_round (%x: f64) : "); b_intty(b_hdr); b_putl(b_hdr, ", cc ""c"", readonly, nounwind");
 
     { User ALIEN extern C procs }
     FOR i TO p_nexts DO
@@ -5732,7 +6166,7 @@ BEGIN
     { Imported DECS module initializers & extern kept globals }
     FOR i TO p_nimpmods DO
         ID mn := name OF p_impmods[i];
-        b_puts(b_hdr, ".proc extern @__a68_init_"); b_putid(b_hdr, mn); b_putl(b_hdr, " () : void, cc ""c""")
+        b_puts(b_hdr, ".proc extern @__a68_init_"); b_putid(b_hdr, mn); b_putl(b_hdr, " () : void, cc ""c"", nounwind")
     OD;
     FOR i TO p_nimpdecs DO
         INT dm = p_mcanon(mode OF p_impdecs[i]);
@@ -5892,9 +6326,15 @@ BEGIN
 
     ID mn := p_modname;
     IF p_isdecs THEN
-        b_puts(b_procs, ".proc export @__a68_init_"); b_putid(b_procs, mn); b_putl(b_procs, " () : void, cc ""c""")
+        b_puts(b_procs, ".proc export @__a68_init_"); b_putid(b_procs, mn);
+        IF NOT p_mod_hasnl THEN b_putl(b_procs, " () : void, cc ""c"", nounwind")
+        ELSE b_putl(b_procs, " () : void, cc ""c""")
+        FI
     ELSE
-        b_puts(b_procs, ".proc @__a68_prog_"); b_putid(b_procs, mn); b_putl(b_procs, " () : void, cc ""c""")
+        b_puts(b_procs, ".proc @__a68_prog_"); b_putid(b_procs, mn);
+        IF NOT p_mod_hasnl THEN b_putl(b_procs, " () : void, cc ""c"", nounwind")
+        ELSE b_putl(b_procs, " () : void, cc ""c""")
+        FI
     FI;
     b_putl(b_procs, "entry:");
     b_append(b_procs, b_entry);
@@ -5905,7 +6345,7 @@ BEGIN
     b_nl(b_procs);
 
     IF NOT p_isdecs THEN
-        b_putl(b_procs, ".proc export @main (%argc: i32, %argv: ptr) : i32, cc ""c""");
+        b_putl(b_procs, ".proc export @main (%argc: i32, %argv: ptr) : i32, cc ""c"", nounwind");
         b_putl(b_procs, "entry:");
         b_putl(b_procs, "    call @__a68_init(%argc, %argv)");
         b_puts(b_procs, "    call @__a68_prog_"); b_putid(b_procs, mn); b_putl(b_procs, "()");
@@ -6008,6 +6448,13 @@ IF f_init = 0 THEN
     p_i64al := f_i64align;
     IF p_i64al <= 0 THEN p_i64al := 8 FI;
     p_i32al := IF p_i64al < 4 THEN p_i64al ELSE 4 FI;
+    IF p_ptrsz <= 4 THEN
+        p_intsz := 4;
+        p_intal := p_i32al
+    ELSE
+        p_intsz := 8;
+        p_intal := p_i64al
+    FI;
     p_init_builtin_modes;
     b_types := b_new;
     b_procs := b_new;

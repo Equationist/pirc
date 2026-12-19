@@ -85,7 +85,7 @@ if [ "$MODE" = "all" ] || [ "$MODE" = "c" ]; then
     fetch_tgz "bzip2"      "https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz"
     fetch_tgz "zstd"       "https://github.com/facebook/zstd/releases/download/v1.5.6/zstd-1.5.6.tar.gz"
     fetch_tgz "pcre2"      "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.44/pcre2-10.44.tar.gz"
-    fetch_tgz "libtommath" "https://github.com/libtom/libtommath/archive/refs/tags/v1.3.0.tar.gz"
+    fetch_tgz "libbf"      "https://bellard.org/libbf/libbf-2025-06-03.tar.gz"
     fetch_tgz "stb"        "https://github.com/nothings/stb/archive/21866938dc8288aec83f31bb02e655a0d3847cd7.tar.gz"
 fi
 

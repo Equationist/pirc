@@ -645,7 +645,7 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
         limSlot := AllocFrame(4, TypeAlign(dbltyp));
         EnsureOpenBlock;
         sp := NewReg();
-        EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(limSlot); ELn;
+        EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(limSlot); EStr(" [inbounds]"); ELn;
         EStr("    store.i32 "); EReg(limR); EStr(", "); EReg(sp);
         EStr(", align "); EInt(TypeAlign(dbltyp)); ELn;
       END;
@@ -666,7 +666,7 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
       RETURN r
     ELSE
       sp := NewReg();
-      EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(limSlot); ELn;
+      EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(limSlot); EStr(" [inbounds]"); ELn;
       r := NewReg();
       EStr("    "); EReg(r); EStr(" = load.i32 "); EReg(sp);
       EStr(", align "); EInt(TypeAlign(dbltyp)); ELn;

@@ -26,7 +26,7 @@ A representative, multi-language, multi-target benchmark suite designed to guide
   * `sqlite3` (3.47.2 amalgamation — in-memory B-tree DB engine, SQL parser, VDBE VM, joins & aggregates)
   * `pcre2` (10.44 — regex compilation, NFA backtracking & DFA matching across log corpus)
   * `cblas` (Reference C BLAS `dgemm`/`sgemm`/`dgemv`/`dtrsm`/`daxpy`/`ddot`, paired 1-to-1 with Fortran BLAS)
-  * `libtommath` (1.3.0 — arbitrary-precision bignum Karatsuba/Toom-Cook multiply, Knuth div, binary GCD, Montgomery `mp_exptmod`)
+  * `libbf` (2025-06-03 — Fabrice Bellard's arbitrary-precision library: Chudnovsky $\pi$ to 20,000 bits with NTT/FFT multiply, `bf_divrem`, `bf_sqrt`, `bf_pow`, base-10 conversion, large-integer GCD & modular exponentiation)
   * `yyjson` (0.10.0 — single-file JSON parser, DOM traversal, serializer)
   * `xxhash` (0.8.2 — XXH64 + XXH3-64/128 portable scalar hashing)
   * `kissfft` (131.1.0 — mixed-radix 2/3/4/5 complex & real FFT, paired with F77 `fftpack`)

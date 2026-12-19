@@ -333,11 +333,14 @@ static void analyze_callee_inline_info(const PirModule *mod, const PirFunction *
             }
             if (ins->op == PIR_OP_CALL && ins->operand_count >= 1u &&
                 ins->operands[0].kind == PIR_OPER_SYM) {
-                /* Cold noreturn trap/unwind calls never return to the caller and do not
-                 * add hot-path call or caller-saved register pressure overhead. */
+                /* Cold noreturn traps and non-entry explicit noinline slow paths do not
+                 * add hot-path call overhead when evaluating callee leaf status. */
                 uint32_t tcid = pir_mod_find_func(mod, &ins->operands[0]);
-                if (tcid >= mod->funcs.len ||
-                    (mod->funcs.data[tcid].attrs & PIR_FATTR_NORETURN) == 0u) {
+                bool cold_call = (tcid < mod->funcs.len &&
+                                  ((mod->funcs.data[tcid].attrs & PIR_FATTR_NORETURN) != 0u ||
+                                   (cb != 0u &&
+                                    (mod->funcs.data[tcid].attrs & PIR_FATTR_NOINLINE) != 0u)));
+                if (!cold_call) {
                     has_call = true;
                 }
                 /* Never inline returns_twice functions (setjmp / shadow-stack invoke frames / vfork). */
@@ -381,6 +384,8 @@ static bool check_callee_inline_limits(const PirFunction *callee,
     bool allow_single_o3_inline = (o3_wide && single_internal && !is_addr_taken && has_inline_attr);
     bool allow_multi_const_spec = (o3_wide && callee->linkage == PIR_LINK_INTERNAL &&
                                    !is_addr_taken && has_inline_attr && const_arg_cnt >= 2u);
+    bool allow_o3_explicit_inline = (o3_wide && callee->linkage == PIR_LINK_INTERNAL &&
+                                     !is_addr_taken && has_inline_attr);
     bool allow_large_single_const = (single_internal && !is_addr_taken && has_const_arg &&
                                      (!target || target->caps.max_int_bits == 0u ||
                                       target->caps.max_int_bits > 16u));
@@ -398,6 +403,7 @@ static bool check_callee_inline_limits(const PirFunction *callee,
                                    target && target->caps.alloc_gpr >= 10u);
     uint32_t max_blocks = allow_single_o3_inline   ? INLINE_MAX_BLOCKS_SINGLE_O3_INL
                         : allow_multi_const_spec   ? INLINE_MAX_BLOCKS_CONST_SPEC
+                        : allow_o3_explicit_inline ? 160u
                         : allow_large_single_const ? INLINE_MAX_BLOCKS_SINGLE_CONST
                         : prefer_inline            ? INLINE_MAX_BLOCKS_SINGLE_CALL
                         : allow_o3_internal        ? INLINE_MAX_BLOCKS_O3_INTERNAL
@@ -405,6 +411,7 @@ static bool check_callee_inline_limits(const PirFunction *callee,
                                                    : INLINE_MAX_BLOCKS_GENERAL;
     uint32_t max_insts  = allow_single_o3_inline   ? INLINE_MAX_INSTS_SINGLE_O3_INL
                         : allow_multi_const_spec   ? INLINE_MAX_INSTS_CONST_SPEC
+                        : allow_o3_explicit_inline ? 960u
                         : allow_large_single_const ? INLINE_MAX_INSTS_SINGLE_CONST
                         : prefer_inline            ? INLINE_MAX_INSTS_SINGLE_CALL
                         : allow_o3_internal        ? INLINE_MAX_INSTS_O3_INTERNAL
@@ -414,8 +421,9 @@ static bool check_callee_inline_limits(const PirFunction *callee,
     /* Bound non-leaf multi-call callees to control register pressure across calls, while
      * allowing explicit `inline` helpers and multi-const-arg specializations room to fold. */
     if (!single_internal && !allow_o3_single_export && info->has_call && !allow_multi_const_spec) {
-        uint32_t max_nonleaf = has_inline_attr ? (o3_internal_boost ? 160u : 96u)
-                                               : (has_const_arg ? 64u : 32u);
+        uint32_t max_nonleaf = allow_o3_explicit_inline ? 640u
+                             : has_inline_attr          ? (o3_internal_boost ? 160u : 96u)
+                                                        : (has_const_arg ? 64u : 32u);
         if (info->inst_cost > max_nonleaf) return false;
     }
     return true;
@@ -1331,11 +1339,18 @@ bool pir_opt_inline_ex(PirModule *mod, const PirTargetSpec *target, bool o3) {
                      (callee->attrs & PIR_FATTR_INLINE) != 0u &&
                      (call_counts[cid] == 1u || const_arg_cnt >= 2u) &&
                      caller->insts.len <= 256u);
+                bool is_o3_explicit_inl =
+                    (o3 && target && target->caps.alloc_gpr >= 16u &&
+                     callee->linkage == PIR_LINK_INTERNAL && !is_addr_taken[cid] &&
+                     (callee->attrs & PIR_FATTR_INLINE) != 0u);
                 bool budget_ok = is_tiny_leaf
                                  ? (caller->insts.len + callee_insts <= INLINE_MAX_CALLER_TINY_HARD)
                                  : is_o3_spec_into_wrapper
                                  ? (caller->insts.len + callee_insts <= 8000u &&
                                     added_insts + callee_insts <= 5000u)
+                                 : is_o3_explicit_inl
+                                 ? (caller->insts.len + callee_insts <= 8000u &&
+                                    added_insts + callee_insts <= 3600u)
                                  : (caller->insts.len + callee_insts <= INLINE_MAX_CALLER_INSTS &&
                                     added_insts + callee_insts <= INLINE_MAX_ADDED_PER_CALLER);
                 if (ok && budget_ok) {

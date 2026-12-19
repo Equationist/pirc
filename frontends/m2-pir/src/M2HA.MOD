@@ -5,14 +5,14 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
   FROM M2DA IMPORT
        ObjPtr, StrPtr, ParPtr, ObjClass, StrForm, Standard, ConstValue,
        PtrSize, TargetAlign, rngchk, ovflchk, TypeAlign,
-       MinInt, MaxInt, MinDouble,
+       MinInt, MaxInt, MinDouble, MaxDouble,
        notyp, undftyp, booltyp, chartyp, inttyp, cardtyp, bitstyp,
        dbltyp, lwordtyp, realtyp, lrltyp, proctyp, stringtyp,
        addrtyp, wordtyp, bytetyp, mainmod;
   FROM M2SA IMPORT Symbol, Mark;
   FROM M2RA IMPORT FindModByNo;
   FROM M2LA IMPORT
-       blockTerm, curFrameSz,
+       nextReg, blockTerm, curFrameSz,
        NewReg, NewLabel, AllocFrame, PirTypeName,
        EnsureExtGlobal, EnsureExtFunc, EnsureRtFunc, InternSig,
        SetEntryMode, EnsureOpenBlock, EmitLabelDef,
@@ -21,11 +21,15 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
        EProcSym, EModGlobalSym, EModPrivGlobalSym;
 
   CONST MaxForTrack = 16;
+        MaxDynParams = 32;
 
   VAR forObj: ARRAY [0..MaxForTrack-1] OF ObjPtr;
       forLo:  ARRAY [0..MaxForTrack-1] OF LONGINT;
       forHi:  ARRAY [0..MaxForTrack-1] OF LONGINT;
       forTop: INTEGER;
+      dynAdr: ARRAY [0..MaxDynParams-1] OF INTEGER;
+      dynIdx: ARRAY [0..MaxDynParams-1] OF INTEGER;
+      nDynParams: INTEGER;
 
   (* ---- Classification & Constant Helpers ---- *)
 
@@ -205,7 +209,7 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
     IF x.lev < 0 THEN
       r := NewReg();
       EStr("    "); EReg(r); EStr(" = ptr_add.iptr %fp, ");
-      EInt(x.adr); ELn;
+      EInt(x.adr); EStr(" [inbounds]"); ELn;
       RETURN r
     END;
     IF x.mod > 0 THEN
@@ -224,14 +228,16 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
       EStr("    "); EReg(base); EStr(" = addr "); EModGlobalSym(mainmod); ELn;
     ELSE
       IF x.lev = curLev THEN
-        IF x.adr = 0 THEN
+        IF x.adr < 0 THEN
+          RETURN LONG(-x.adr - 1)
+        ELSIF x.adr = 0 THEN
           r := NewReg();
           EStr("    "); EReg(r); EStr(" = copy.ptr %fp"); ELn;
           RETURN r
         ELSE
           r := NewReg();
           EStr("    "); EReg(r); EStr(" = ptr_add.iptr %fp, ");
-          EInt(x.adr); ELn;
+          EInt(x.adr); EStr(" [inbounds]"); ELn;
           RETURN r
         END;
       ELSE
@@ -252,7 +258,7 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
     IF x.adr # 0 THEN
       r := NewReg();
       EStr("    "); EReg(r); EStr(" = ptr_add.iptr "); EReg(base);
-      EStr(", "); EInt(x.adr); ELn;
+      EStr(", "); EInt(x.adr); EStr(" [inbounds]"); ELn;
       RETURN r
     ELSE
       RETURN base
@@ -290,7 +296,7 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
     IF x.off # 0 THEN
       p2 := NewReg();
       EStr("    "); EReg(p2); EStr(" = ptr_add.iptr "); EReg(p);
-      EStr(", "); EInt(x.off); ELn;
+      EStr(", "); EInt(x.off); EStr(" [inbounds]"); ELn;
       p := p2;
     END;
     RETURN p
@@ -642,7 +648,7 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
       IF (src.val.D1 = 1) & (copyLen < sz) THEN
         zp := NewReg();
         EStr("    "); EReg(zp); EStr(" = ptr_add.iptr "); EReg(dp);
-        EStr(", "); EInt(copyLen); ELn;
+        EStr(", "); EInt(copyLen); EStr(" [inbounds]"); ELn;
         EStr("    store.i8 0, "); EReg(zp); EStr(", align 1"); ELn;
       END;
     ELSIF sz > 0 THEN
@@ -949,18 +955,80 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
   BEGIN EmitBinInt("xor", x, y, FALSE)
   END Eor2;
 
+  PROCEDURE Pow2Exp(v: LONGINT): INTEGER;
+    VAR k: INTEGER;
+  BEGIN
+    IF v <= 0D THEN RETURN -1 END;
+    k := 0;
+    WHILE (v MOD 2D) = 0D DO
+      v := v DIV 2D;
+      INC(k);
+    END;
+    IF v = 1D THEN RETURN k ELSE RETURN -1 END;
+  END Pow2Exp;
+
   PROCEDURE Div2(VAR x, y: Item);
-    VAR vx, vy, q, rem, rnz, xb, neg, adj, qm1, res: LONGINT;
-        bt: StrPtr;
+    VAR vx, vy, q, rem, rnz, xb, neg, adj, qm1, res, cv: LONGINT;
+        bt, yt: StrPtr;
         ty: ARRAY [0..15] OF CHAR;
+        isUnsigned: BOOLEAN;
+        k: INTEGER;
   BEGIN
     EnsureOpenBlock;
     bt := BaseTyp(x.typ);
+    yt := BaseTyp(y.typ);
     vx := LoadVal(x);
+    PirTypeName(bt, ty);
+    isUnsigned := (bt^.form = LWord) OR (bt^.form = Word) OR (bt^.form = Byte);
+    IF (y.mode = conMd) & (yt^.form = bt^.form) THEN
+      cv := LongVal(y);
+      IF isUnsigned & (bt^.form = LWord) & (cv = MinDouble) THEN
+        k := 31;
+      ELSE
+        k := Pow2Exp(cv);
+      END;
+      IF k >= 0 THEN
+        IF k = 0 THEN
+          x.mode := regMd; x.reg := vx;
+          RETURN
+        END;
+        q := NewReg();
+        EStr("    "); EReg(q);
+        IF isUnsigned THEN EStr(" = shr.") ELSE EStr(" = sar.") END;
+        EStr(ty); ECh(" "); EReg(vx); EStr(", "); EInt(k); ELn;
+        x.mode := regMd; x.reg := q;
+        RETURN
+      ELSIF cv > 0D THEN
+        IF isUnsigned THEN
+          q := NewReg();
+          EStr("    "); EReg(q); EStr(" = div_u."); EStr(ty); ECh(" ");
+          EReg(vx); EStr(", "); ELong(cv); EStr(" [unsafe]"); ELn;
+          x.mode := regMd; x.reg := q;
+          RETURN
+        END;
+        (* Exact PIM4 floored division for positive constant divisor cv > 0 *)
+        q := NewReg();
+        EStr("    "); EReg(q); EStr(" = div_s."); EStr(ty); ECh(" ");
+        EReg(vx); EStr(", "); ELong(cv); EStr(" [unsafe]"); ELn;
+        rem := NewReg();
+        EStr("    "); EReg(rem); EStr(" = rem_s."); EStr(ty); ECh(" ");
+        EReg(vx); EStr(", "); ELong(cv); EStr(" [unsafe]"); ELn;
+        adj := NewReg();
+        EStr("    "); EReg(adj); EStr(" = cmp_lt_s."); EStr(ty); ECh(" ");
+        EReg(rem); EStr(", 0"); ELn;
+        qm1 := NewReg();
+        EStr("    "); EReg(qm1); EStr(" = sub."); EStr(ty); ECh(" ");
+        EReg(q); EStr(", 1"); ELn;
+        res := NewReg();
+        EStr("    "); EReg(res); EStr(" = select."); EStr(ty); ECh(" ");
+        EReg(adj); EStr(", "); EReg(qm1); EStr(", "); EReg(q); ELn;
+        x.mode := regMd; x.reg := res;
+        RETURN
+      END;
+    END;
     vy := LoadVal(y);
     vy := EmitCast(vy, y.typ, bt);
-    PirTypeName(bt, ty);
-    IF (bt^.form = LWord) OR (bt^.form = Word) OR (bt^.form = Byte) THEN
+    IF isUnsigned THEN
       q := NewReg();
       EStr("    "); EReg(q); EStr(" = div_u."); EStr(ty); ECh(" ");
       EReg(vx); EStr(", "); EReg(vy); ELn;
@@ -995,17 +1063,64 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
   END Div2;
 
   PROCEDURE Mod2(VAR x, y: Item);
-    VAR vx, vy, rem, rnz, xb, neg, adj, rpb, res: LONGINT;
-        bt: StrPtr;
+    VAR vx, vy, rem, rnz, xb, neg, adj, rpb, res, cv, mask: LONGINT;
+        bt, yt: StrPtr;
         ty: ARRAY [0..15] OF CHAR;
+        isUnsigned: BOOLEAN;
+        k: INTEGER;
   BEGIN
     EnsureOpenBlock;
     bt := BaseTyp(x.typ);
+    yt := BaseTyp(y.typ);
     vx := LoadVal(x);
+    PirTypeName(bt, ty);
+    isUnsigned := (bt^.form = LWord) OR (bt^.form = Word) OR (bt^.form = Byte);
+    IF (y.mode = conMd) & (yt^.form = bt^.form) THEN
+      cv := LongVal(y);
+      IF isUnsigned & (bt^.form = LWord) & (cv = MinDouble) THEN
+        k := 31;
+      ELSE
+        k := Pow2Exp(cv);
+      END;
+      IF k >= 0 THEN
+        rem := NewReg();
+        IF k = 0 THEN
+          EStr("    "); EReg(rem); EStr(" = const."); EStr(ty); EStr(" 0"); ELn;
+        ELSE
+          IF k = 31 THEN mask := MaxDouble ELSE mask := cv - 1D END;
+          EStr("    "); EReg(rem); EStr(" = and."); EStr(ty); ECh(" ");
+          EReg(vx); EStr(", "); ELong(mask); ELn;
+        END;
+        x.mode := regMd; x.reg := rem;
+        RETURN
+      ELSIF cv > 0D THEN
+        IF isUnsigned THEN
+          rem := NewReg();
+          EStr("    "); EReg(rem); EStr(" = rem_u."); EStr(ty); ECh(" ");
+          EReg(vx); EStr(", "); ELong(cv); EStr(" [unsafe]"); ELn;
+          x.mode := regMd; x.reg := rem;
+          RETURN
+        END;
+        (* Exact PIM4 floored MOD for positive constant divisor cv > 0 *)
+        rem := NewReg();
+        EStr("    "); EReg(rem); EStr(" = rem_s."); EStr(ty); ECh(" ");
+        EReg(vx); EStr(", "); ELong(cv); EStr(" [unsafe]"); ELn;
+        adj := NewReg();
+        EStr("    "); EReg(adj); EStr(" = cmp_lt_s."); EStr(ty); ECh(" ");
+        EReg(rem); EStr(", 0"); ELn;
+        rpb := NewReg();
+        EStr("    "); EReg(rpb); EStr(" = add."); EStr(ty); ECh(" ");
+        EReg(rem); EStr(", "); ELong(cv); ELn;
+        res := NewReg();
+        EStr("    "); EReg(res); EStr(" = select."); EStr(ty); ECh(" ");
+        EReg(adj); EStr(", "); EReg(rpb); EStr(", "); EReg(rem); ELn;
+        x.mode := regMd; x.reg := res;
+        RETURN
+      END;
+    END;
     vy := LoadVal(y);
     vy := EmitCast(vy, y.typ, bt);
-    PirTypeName(bt, ty);
-    IF (bt^.form = LWord) OR (bt^.form = Word) OR (bt^.form = Byte) THEN
+    IF isUnsigned THEN
       rem := NewReg();
       EStr("    "); EReg(rem); EStr(" = rem_u."); EStr(ty); ECh(" ");
       EReg(vx); EStr(", "); EReg(vy); ELn;
@@ -1330,7 +1445,7 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
   BEGIN
     x.obj := NIL;
     IF inc = 0 THEN RETURN END;
-    IF x.indir OR x.hasPtr OR ((x.mod = 0) & (x.lev = 0) & (x.adr < 0)) THEN
+    IF x.indir OR x.hasPtr OR ((x.mod = 0) & (x.adr < 0)) THEN
       x.off := x.off + inc;
     ELSE
       x.adr := x.adr + inc;
@@ -1352,7 +1467,7 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
     END;
     p := NewReg();
     EStr("    "); EReg(p); EStr(" = ptr_add.iptr "); EReg(base);
-    EStr(", "); EReg(byteOff); ELn;
+    EStr(", "); EReg(byteOff); EStr(" [inbounds]"); ELn;
     ClearItem(x);
     x.mode := varMd;
     x.hasPtr := TRUE;
@@ -1361,13 +1476,24 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
 
   PROCEDURE GetHighI32(VAR x: Item): LONGINT;
     VAR slotP, hiP, hiR: LONGINT;
-        hiAlign: INTEGER;
+        hiAlign, i: INTEGER;
   BEGIN
     EnsureOpenBlock;
+    IF x.dynArr & (x.lev = curLev) & (NOT x.hasPtr) THEN
+      i := 0;
+      WHILE i < nDynParams DO
+        IF dynAdr[i] = x.adr THEN
+          hiR := NewReg();
+          EStr("    "); EReg(hiR); EStr(" = copy.i32 %p"); EInt(dynIdx[i]); EStr("_hi"); ELn;
+          RETURN hiR
+        END;
+        INC(i);
+      END;
+    END;
     slotP := EmitSlotAddr(x);
     hiP := NewReg();
     EStr("    "); EReg(hiP); EStr(" = ptr_add.iptr "); EReg(slotP);
-    EStr(", "); EInt(PtrSize); ELn;
+    EStr(", "); EInt(PtrSize); EStr(" [inbounds]"); ELn;
     hiAlign := TypeAlign(addrtyp);
     IF hiAlign > 4 THEN hiAlign := 4 END;
     hiR := NewReg();
@@ -1468,17 +1594,13 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
   END CheckClimit;
 
   PROCEDURE CheckHigh(VAR x: Item; hiReg: LONGINT);
-    VAR v, cLo, cHi, bad: LONGINT;
+    VAR v, bad: LONGINT;
   BEGIN
     IF NOT rngchk THEN RETURN END;
     EnsureOpenBlock;
     v := LoadI32(x);
-    cLo := NewReg();
-    EStr("    "); EReg(cLo); EStr(" = cmp_lt_s.i32 "); EReg(v); EStr(", 0"); ELn;
-    cHi := NewReg();
-    EStr("    "); EReg(cHi); EStr(" = cmp_gt_s.i32 "); EReg(v); EStr(", "); EReg(hiReg); ELn;
     bad := NewReg();
-    EStr("    "); EReg(bad); EStr(" = or.i8 "); EReg(cLo); EStr(", "); EReg(cHi); ELn;
+    EStr("    "); EReg(bad); EStr(" = cmp_gt_u.i32 "); EReg(v); EStr(", "); EReg(hiReg); ELn;
     EStr("    trap_if "); EReg(bad); ELn;
   END CheckHigh;
 
@@ -1496,7 +1618,7 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
   PROCEDURE GenHalt(code: INTEGER);
   BEGIN
     EnsureOpenBlock;
-    EnsureRtFunc("M2__M2RT__Halt", '(%code: i16 signext) : void, cc "c"');
+    EnsureRtFunc("M2__M2RT__Halt", '(%code: i16 signext) : void, cc "c", noreturn, nounwind');
     EStr("    call @M2__M2RT__Halt("); EInt(code); EStr(")"); ELn;
     EStr("    unreachable"); ELn;
     blockTerm := TRUE;
@@ -1506,7 +1628,7 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
     VAR r: LONGINT;
   BEGIN
     EnsureOpenBlock;
-    EnsureRtFunc("M2__M2RT__Halt", '(%code: i16 signext) : void, cc "c"');
+    EnsureRtFunc("M2__M2RT__Halt", '(%code: i16 signext) : void, cc "c", noreturn, nounwind');
     r := LoadVal(x);
     r := EmitCast(r, x.typ, inttyp);
     EStr("    call @M2__M2RT__Halt("); EReg(r); EStr(")"); ELn;
@@ -1516,30 +1638,58 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
 
   (* ---- Procedure Prologue, Calls, Control Flow ---- *)
 
-  PROCEDURE EmitProcPrologue(procObj: ObjPtr; VAR frameAdr: INTEGER);
-    (* Copy incoming PIR parameters into their local frame slots in %fp *)
+  PROCEDURE EmitProcPrologue(procObj: ObjPtr; VAR frameAdr: INTEGER;
+                             useIndiv: BOOLEAN);
+    (* Copy incoming PIR parameters into their local slots (individual allocas or %fp) *)
     VAR p: ParPtr;
         obj: ObjPtr;
         idx, slotOff, al, hiAlign, esz: INTEGER;
         ty: ARRAY [0..15] OF CHAR;
         sp, hiP, cnt, bytes, copyP, one, ge1, safeB: LONGINT;
+        indiv, isDyn: BOOLEAN;
   BEGIN
     SetEntryMode(TRUE);
-    (* Ensure curFrameSz reflects all declared locals & params *)
-    IF LONG(frameAdr) > curFrameSz THEN curFrameSz := LONG(frameAdr) END;
+    nDynParams := 0;
+    IF NOT useIndiv THEN
+      IF LONG(frameAdr) > curFrameSz THEN curFrameSz := LONG(frameAdr) END;
+    END;
 
     (* Parameters were inserted as local Var objects in procObj^.firstLocal *)
     idx := 0;
     p := procObj^.firstParam;
     obj := procObj^.firstLocal;
     WHILE (p # NIL) & (obj # NIL) DO
-      slotOff := obj^.vadr;
-      sp := NewReg();
-      EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, ");
-      EInt(slotOff); ELn;
+      isDyn := (p^.typ^.form = Array) & p^.typ^.dyn;
+      indiv := useIndiv & (nextReg < 32766D) &
+               (isDyn OR p^.varpar OR
+                ((p^.typ^.form # Array) & (p^.typ^.form # Record))) &
+               ((NOT isDyn) OR (nDynParams < MaxDynParams));
+      IF indiv THEN
+        sp := NewReg();
+        IF isDyn OR p^.varpar THEN
+          EStr("    "); EReg(sp); EStr(" = alloca ptr, align ");
+          EInt(TypeAlign(addrtyp)); ELn;
+        ELSE
+          PirTypeName(p^.typ, ty);
+          EStr("    "); EReg(sp); EStr(" = alloca "); EStr(ty);
+          EStr(", align "); EInt(TypeAlign(p^.typ)); ELn;
+        END;
+        obj^.vadr := -(SHORT(sp) + 1);
+      ELSE
+        IF LONG(frameAdr) > curFrameSz THEN curFrameSz := LONG(frameAdr) END;
+        slotOff := obj^.vadr;
+        sp := NewReg();
+        EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, ");
+        EInt(slotOff); EStr(" [inbounds]"); ELn;
+      END;
 
-      IF (p^.typ^.form = Array) & p^.typ^.dyn THEN
+      IF isDyn THEN
         (* Open array parameter: %p<idx>: ptr, %p<idx>_hi: i32 *)
+        IF nDynParams < MaxDynParams THEN
+          dynAdr[nDynParams] := obj^.vadr;
+          dynIdx[nDynParams] := idx;
+          INC(nDynParams);
+        END;
         IF p^.varpar THEN
           EStr("    store.ptr %p"); EInt(idx); EStr(", "); EReg(sp);
           EStr(", align "); EInt(TypeAlign(addrtyp)); ELn;
@@ -1575,13 +1725,15 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
           EStr("    store.ptr "); EReg(copyP); EStr(", "); EReg(sp);
           EStr(", align "); EInt(TypeAlign(addrtyp)); ELn;
         END;
-        hiP := NewReg();
-        EStr("    "); EReg(hiP); EStr(" = ptr_add.iptr "); EReg(sp);
-        EStr(", "); EInt(PtrSize); ELn;
-        hiAlign := TypeAlign(addrtyp);
-        IF hiAlign > 4 THEN hiAlign := 4 END;
-        EStr("    store.i32 %p"); EInt(idx); EStr("_hi, "); EReg(hiP);
-        EStr(", align "); EInt(hiAlign); ELn;
+        IF NOT indiv THEN
+          hiP := NewReg();
+          EStr("    "); EReg(hiP); EStr(" = ptr_add.iptr "); EReg(sp);
+          EStr(", "); EInt(PtrSize); EStr(" [inbounds]"); ELn;
+          hiAlign := TypeAlign(addrtyp);
+          IF hiAlign > 4 THEN hiAlign := 4 END;
+          EStr("    store.i32 %p"); EInt(idx); EStr("_hi, "); EReg(hiP);
+          EStr(", align "); EInt(hiAlign); ELn;
+        END;
       ELSIF p^.varpar THEN
         EStr("    store.ptr %p"); EInt(idx); EStr(", "); EReg(sp);
         EStr(", align "); EInt(TypeAlign(addrtyp)); ELn;
@@ -1605,16 +1757,29 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
       p := p^.next;
       obj := obj^.next;
     END;
-    IF DebugEnabled() THEN
-      WHILE obj # NIL DO
-        IF (obj^.class = Var) & (obj^.vlev = curLev) & (obj^.name > 0) THEN
+    WHILE obj # NIL DO
+      IF (obj^.class = Var) & (obj^.vlev = curLev) THEN
+        IF useIndiv & (nextReg < 32766D) &
+           (obj^.typ^.form # Array) & (obj^.typ^.form # Record) THEN
           sp := NewReg();
-          EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, ");
-          EInt(obj^.vadr); ELn;
-          EmitDbgVar(obj^.name, obj^.typ, 0, sp);
+          PirTypeName(obj^.typ, ty);
+          EStr("    "); EReg(sp); EStr(" = alloca "); EStr(ty);
+          EStr(", align "); EInt(TypeAlign(obj^.typ)); ELn;
+          obj^.vadr := -(SHORT(sp) + 1);
+          IF DebugEnabled() & (obj^.name > 0) THEN
+            EmitDbgVar(obj^.name, obj^.typ, 0, sp);
+          END;
+        ELSE
+          IF LONG(frameAdr) > curFrameSz THEN curFrameSz := LONG(frameAdr) END;
+          IF DebugEnabled() & (obj^.name > 0) THEN
+            sp := NewReg();
+            EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, ");
+            EInt(obj^.vadr); EStr(" [inbounds]"); ELn;
+            EmitDbgVar(obj^.name, obj^.typ, 0, sp);
+          END;
         END;
-        obj := obj^.next;
       END;
+      obj := obj^.next;
     END;
     SetEntryMode(FALSE);
   END EmitProcPrologue;
@@ -1771,6 +1936,7 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
   BEGIN
     curLev := 0;
     forTop := 0;
+    nDynParams := 0;
   END InitM2HM;
 
 END M2HA. (* Copyright Departement Informatik, ETH Zuerich, Switzerland, 1992 *)

@@ -685,7 +685,7 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
   END ExportList;
 
   PROCEDURE Block(ancestor: ObjPtr; qual: BOOLEAN; VAR adr: INTEGER);
-    VAR obj, last, eobj, locProc: ObjPtr; newtypdef: BOOLEAN;
+    VAR obj, last, eobj, locProc: ObjPtr; newtypdef, hasChildren: BOOLEAN;
         id0: INTEGER; x, initItem: Item; typ: StrPtr;
         curExitLbl: INTEGER;
         myLocIdx, baseLocInit, k, initCid, gsz, gid: INTEGER;
@@ -1146,6 +1146,7 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
 
   BEGIN (* Block *)
     baseLocInit := nProcLocInits;
+    hasChildren := FALSE;
     LOOP
       IF sym = const THEN
         GetSym;
@@ -1233,8 +1234,10 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
           CheckSym(semicolon, 12)
         END
       ELSIF sym = procedure THEN
+        hasChildren := TRUE;
         GetSym; ProcedureDeclaration(obj)
       ELSIF sym = module THEN
+        hasChildren := TRUE;
         GetSym; ModuleDeclaration(obj, adr); CheckSym(semicolon, 12)
       ELSE
         IF (sym # begin) & (sym # end) THEN err(36);
@@ -1259,7 +1262,7 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
     IF NOT isdef THEN
       IF ancestor^.class = Proc THEN
         BeginFunc(mainmod, ancestor, ancestor^.pd^.exp, ancestor^.pd^.lev > 0);
-        EmitProcPrologue(ancestor, adr);
+        EmitProcPrologue(ancestor, adr, NOT hasChildren);
         FOR k := baseLocInit TO nProcLocInits - 1 DO
           SetConInt(initItem, 0D, notyp);
           initItem.mode := procMd;

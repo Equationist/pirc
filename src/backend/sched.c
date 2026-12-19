@@ -500,6 +500,84 @@ static void sched_region(MInst *insts, const SchedNode *nodes, uint32_t n, bool 
     memcpy(insts, tmp, (size_t)n * sizeof(MInst));
 }
 
+/* Post-RA intra-region anti-dependency (WAR/WAW) renaming for RISC-V using
+ * untouched reserved scratch registers. Breaks single-register serialization
+ * in unrolled MAC/load-use loops when RA had <= 1 free allocatable register. */
+static void sched_rename_rv_anti_deps(MInst *insts, SchedNode *nodes, uint32_t n, PirArch arch) {
+    if (n < 4u) return;
+    MPReg scratch[3];
+    if (arch == PIR_ARCH_RV32EC) {
+        scratch[0] = RV32_GP(5);  /* t0 */
+        scratch[1] = RV32_GP(6);  /* t1 */
+        scratch[2] = RV32_GP(7);  /* t2 */
+    } else {
+        scratch[0] = RV32_GP(29); /* t4 */
+        scratch[1] = RV32_GP(30); /* t5 */
+        scratch[2] = RV32_GP(31); /* t6 */
+    }
+    uint64_t smask = (UINT64_C(1) << scratch[0]) |
+                     (UINT64_C(1) << scratch[1]) |
+                     (UINT64_C(1) << scratch[2]);
+    for (uint32_t k = 0u; k < n; ++k) {
+        if (((nodes[k].def_mask | nodes[k].use_mask) & smask) != 0u) return;
+    }
+
+    uint32_t busy_until[3] = { 0u, 0u, 0u };
+    uint32_t rr = 0u;
+    for (uint32_t i = 0u; i + 2u < n; ++i) {
+        uint64_t dm = nodes[i].def_mask;
+        if (dm == 0u || (dm & (dm - 1u)) != 0u) continue;
+        if ((nodes[i].use_mask & dm) != 0u) continue;
+        /* Only rename integer GP registers (bits 1..31), never x0/sp/fp. */
+        if ((dm & UINT64_C(0xFFFFFFFF)) == 0u) continue;
+        MPReg r = 0u;
+        uint64_t tmp = dm;
+        while ((tmp & 1u) == 0u) { tmp >>= 1u; r++; }
+        if (r == RV32_ZERO || r == RV32_SP || r == RV32_GP(8)) continue;
+
+        /* Find a later pure redefinition j of r so web [i, j) is provably dead at j. */
+        uint32_t j = UINT32_MAX;
+        bool has_use = false;
+        for (uint32_t k = i + 1u; k < n; ++k) {
+            bool u = (nodes[k].use_mask & dm) != 0u;
+            bool d = (nodes[k].def_mask & dm) != 0u;
+            if (d && !u) {
+                j = k;
+                break;
+            }
+            if (u) has_use = true;
+        }
+        if (j == UINT32_MAX || !has_use) continue;
+
+        uint32_t pick = 3u;
+        for (uint32_t t = 0u; t < 3u; ++t) {
+            uint32_t idx = (rr + t) % 3u;
+            if (busy_until[idx] <= i) {
+                pick = idx;
+                rr = (idx + 1u) % 3u;
+                break;
+            }
+        }
+        if (pick >= 3u) continue;
+
+        MPReg nr = scratch[pick];
+        uint64_t nbit = UINT64_C(1) << nr;
+        for (uint32_t k = i; k < j; ++k) {
+            if (((nodes[k].def_mask | nodes[k].use_mask) & dm) == 0u) continue;
+            for (uint8_t m = 0u; m < insts[k].op_count; ++m) {
+                if (insts[k].ops[m].kind == MOP_PREG && insts[k].ops[m].u.preg == r) {
+                    insts[k].ops[m].u.preg = nr;
+                }
+            }
+            if (nodes[k].def_mask & dm)      nodes[k].def_mask      = (nodes[k].def_mask & ~dm) | nbit;
+            if (nodes[k].use_mask & dm)      nodes[k].use_mask      = (nodes[k].use_mask & ~dm) | nbit;
+            if (nodes[k].addr_use_mask & dm) nodes[k].addr_use_mask = (nodes[k].addr_use_mask & ~dm) | nbit;
+            if (nodes[k].has_mem_addr && nodes[k].mem_base == r) nodes[k].mem_base = nr;
+        }
+        busy_until[pick] = j;
+    }
+}
+
 void pir_sched_run(MFunc *mf) {
     if (!mf || !mf->target) return;
     PirArch arch = mf->target->arch;
@@ -524,6 +602,9 @@ void pir_sched_run(MFunc *mf) {
                 rlen++;
             }
             if (rlen >= 3u) {
+                if (is_rv) {
+                    sched_rename_rv_anti_deps(&blk->insts.data[i], nodes, rlen, arch);
+                }
                 sched_region(&blk->insts.data[i], nodes, rlen, arch == PIR_ARCH_THUMB2);
             }
             i += (rlen > 0u) ? rlen : 1u;

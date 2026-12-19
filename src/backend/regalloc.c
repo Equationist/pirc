@@ -1802,6 +1802,26 @@ static void run_linear_scan_class(MFunc *mf, MRegClass rc, const uint32_t *blk_w
                     add_copy_hint(&hints[dv], sv, bw);
                     add_copy_hint(&hints[sv], dv, bw);
                 }
+            } else if (mf->target &&
+                       (mf->target->arch == PIR_ARCH_THUMB2 ||
+                        mf->target->arch == PIR_ARCH_ARM32) &&
+                       ins->op_count >= 4u && ins->ops[0].kind == MOP_VREG &&
+                       (ins->op == MI_T2_SELECT || ins->op == MI_T2_FSELECT ||
+                        ins->op == MI_T2_CMP_SELECT)) {
+                /* Coalescing dst with either select arm turns 2-arm `ite` into 1-arm `it`. */
+                MVReg dv = ins->ops[0].u.vreg;
+                uint32_t sw = (bw > 1u) ? (bw / 2u) : 1u;
+                uint8_t arm0 = (ins->op == MI_T2_CMP_SELECT) ? 3u : 2u;
+                for (uint8_t k = arm0; k < arm0 + 2u && k < ins->op_count; ++k) {
+                    if (ins->ops[k].kind != MOP_VREG) continue;
+                    MVReg sv = ins->ops[k].u.vreg;
+                    if (dv < nv && sv < nv && dv != sv &&
+                        mf->vregs.data[dv].rclass == rc &&
+                        mf->vregs.data[sv].rclass == rc) {
+                        add_copy_hint(&hints[dv], sv, sw);
+                        add_copy_hint(&hints[sv], dv, sw);
+                    }
+                }
             }
         }
     }

@@ -80,6 +80,10 @@ OUT_TSV="${OUT_TSV:-$RESULTS_DIR/mainframe_f77_${ARCH}.tsv}"
 TMPB="$(mktemp -d "${TMPDIR:-/tmp}/pirc_mff77.XXXXXX")"
 trap 'rm -rf "$TMPB"' EXIT
 
+STATS_REPORT="$TMPB/stats_report"
+cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -Wconversion -Wshadow \
+    "$SUITE_DIR/lib/stats_report.c" -o "$STATS_REPORT" -lm
+
 want_bench() {
     [ "$BENCHES" = "all" ] && return 0
     case " $BENCHES " in *" $1 "*) return 0 ;; *) return 1 ;; esac
@@ -277,6 +281,6 @@ fi
 BASE_F="${FLANG:+flang}"
 [ -z "$BASE_F" ] && BASE_F="${GFORTRAN:+gfortran}"
 [ -z "$BASE_F" ] && BASE_F="pirc"
-python3 "$SUITE_DIR/lib/stats_report.py" mainframe "$OUT_TSV" "$BASE_F"
+"$STATS_REPORT" mainframe "$OUT_TSV" "$BASE_F"
 echo ""
 echo "Results written to: $OUT_TSV"
