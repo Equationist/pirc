@@ -242,7 +242,7 @@ if [ -n "$RVCC" ]; then
 
     # RVV 1.0 (128-bit rvv, 256-bit rvv256, 512-bit rvv512) + vector FMA live QEMU verification
     echo "[RV64 gate] Checking RVV 128/256/512-bit (--caps=rvv/rvv256/rvv512) & FMA..."
-    for vf in tests/hir_exec/42_x64_avx512_fma_bmi2.pir tests/opt/46_loopvec_avx2_avx512_fma.pir; do
+    for vf in tests/hir_exec/42_x64_avx512_fma_bmi2.pir tests/opt/46_loopvec_avx2_avx512_fma.pir tests/opt/53_stride2_interleave_and_f77_vec.pir; do
         [ -f "$vf" ] || continue
         vbase="$(basename "$vf" .pir)"
         for cap in rvv rvv256 rvv512; do

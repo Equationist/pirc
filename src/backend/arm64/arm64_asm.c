@@ -912,10 +912,17 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_VEC_SHUFFLE: {
-            const char *ba = (ins->width == 8u) ? "8b" : "16b";
             fmt_v(r0, sizeof(r0), ins->ops[0].u.preg);
             fmt_v(r1, sizeof(r1), ins->ops[1].u.preg);
             fmt_v(r2, sizeof(r2), ins->ops[2].u.preg);
+            if (ins->aux_id >= 1u && ins->aux_id <= 4u) {
+                static const char *const PM[4] = { "uzp1", "uzp2", "zip1", "zip2" };
+                const char *a = arr_str(ins->arr);
+                fprintf(out, "\t%s %s.%s, %s.%s, %s.%s\n",
+                        PM[ins->aux_id - 1u], r0, a, r1, a, r2, a);
+                return;
+            }
+            const char *ba = (ins->width == 8u) ? "8b" : "16b";
             fprintf(out, "\text %s.%s, %s.%s, %s.%s, #%u\n",
                     r0, ba, r1, ba, r2, ba, (unsigned)ins->aux_width);
             return;

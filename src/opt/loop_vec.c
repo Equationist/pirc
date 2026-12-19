@@ -41,13 +41,18 @@ typedef struct {
     PirOperand mem_base;      /* loop-invariant base ptr (for load/store) */
     PirOperand mem_row_off;   /* optional loop-invariant i64 element row offset */
     bool       has_row_off;
+    uint8_t    row_shift;     /* extra log2 shift on row_off (1 for pair-scaled row_off) */
     int64_t    mem_delta;     /* constant element index offset (e.g. -1 for 1-based arrays) */
+    bool       has_pair;      /* stride-2 paired load/store */
+    bool       pair_is_hi;    /* true for odd partner (d0 + 1), false for even (d0) */
+    uint32_t   pair_other;    /* body index of stride-2 partner */
 } BodyInstInfo;
 
 typedef struct {
     PirOperand base;
     PirOperand row_off;
     bool       has_row_off;
+    uint8_t    row_shift;
     int64_t    delta;
 } MemAccessDesc;
 
@@ -178,27 +183,103 @@ static PirVecType vec_type_for_scalar_lane(PirScalarType sc, uint32_t vf) {
     return PIR_VEC_NONE;
 }
 
-/* Match `iv` or `add/sub iv, const_delta` (with optional sext/zext matching `is_signed`,
- * either outside `sext(sub(iv, C))` or inside `sub(sext(iv), C)`). */
+/* Match `iv` or `2*iv` (shl 1 / mul 2), optionally through sext/zext. */
+static bool match_iv_scaled(const PirFunction *fn, PirBlockId body_bid,
+                            PirValueId iv, bool is_signed, bool allow_ext,
+                            PirOperand op, uint32_t *out_scale,
+                            bool *out_zext_signed, PirInstId *out_ext,
+                            PirInstId *out_scale_id) {
+    *out_scale    = 1u;
+    *out_scale_id = PIR_INVALID_ID;
+    if (op.kind != PIR_OPER_VAL) return false;
+    PirValueId v = op.u.val;
+    if (v == iv) return true;
+
+    PirOpcode expect_ext = is_signed ? PIR_OP_SEXT : PIR_OP_ZEXT;
+    /* Check direct `shl/mul(inner, 2)` where inner is `iv` or `ext(iv)`. */
+    if (v < fn->values.len && fn->values.data[v].def_inst != PIR_INVALID_ID &&
+        fn->values.data[v].def_block == body_bid) {
+        PirInstId id = fn->values.data[v].def_inst;
+        const PirInst *ins = &fn->insts.data[id];
+        if ((ins->flags & (PIR_FLAG_TRAP | PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) == 0u) {
+            PirOperand base_op;
+            bool is_x2 = false;
+            uint64_t c = 0u;
+            if (ins->op == PIR_OP_SHL && ins->operand_count == 2u &&
+                ins->operands[0].kind == PIR_OPER_VAL &&
+                op_is_imm_u64(ins->operands[1], &c) && c == 1u) {
+                base_op = ins->operands[0]; is_x2 = true;
+            } else if (ins->op == PIR_OP_MUL && ins->operand_count == 2u) {
+                if (ins->operands[0].kind == PIR_OPER_VAL &&
+                    op_is_imm_u64(ins->operands[1], &c) && c == 2u) {
+                    base_op = ins->operands[0]; is_x2 = true;
+                } else if (ins->operands[1].kind == PIR_OPER_VAL &&
+                           op_is_imm_u64(ins->operands[0], &c) && c == 2u) {
+                    base_op = ins->operands[1]; is_x2 = true;
+                }
+            }
+            if (is_x2) {
+                if (base_op.u.val == iv) {
+                    *out_scale    = 2u;
+                    *out_scale_id = id;
+                    return true;
+                }
+                if (allow_ext && base_op.u.val < fn->values.len &&
+                    fn->values.data[base_op.u.val].def_inst != PIR_INVALID_ID &&
+                    fn->values.data[base_op.u.val].def_block == body_bid) {
+                    PirInstId xid = fn->values.data[base_op.u.val].def_inst;
+                    const PirInst *xins = &fn->insts.data[xid];
+                    if ((xins->op == expect_ext || (is_signed && xins->op == PIR_OP_ZEXT)) &&
+                        xins->operand_count == 1u &&
+                        xins->operands[0].kind == PIR_OPER_VAL && xins->operands[0].u.val == iv) {
+                        if (is_signed && xins->op == PIR_OP_ZEXT && out_zext_signed) {
+                            *out_zext_signed = true;
+                        }
+                        *out_ext      = xid;
+                        *out_scale    = 2u;
+                        *out_scale_id = id;
+                        return true;
+                    }
+                }
+            }
+            if (allow_ext && (ins->op == expect_ext || (is_signed && ins->op == PIR_OP_ZEXT)) &&
+                ins->operand_count == 1u &&
+                ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val == iv) {
+                if (is_signed && ins->op == PIR_OP_ZEXT && out_zext_signed) {
+                    *out_zext_signed = true;
+                }
+                *out_ext = id;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* Match `(scale * iv) + const_delta` (scale in {1, 2}, with optional sext/zext matching
+ * `is_signed`, either outside `sext(add(2*iv, C))` or inside `add(2*sext(iv), C)`). */
 static bool match_iv_plus_const(const PirFunction *fn, PirBlockId body_bid,
                                 PirValueId iv, bool is_signed, PirOperand idx_op,
-                                int64_t *out_delta, bool *out_narrow_shift,
-                                bool *out_zext_signed,
-                                PirInstId *out_ext, PirInstId *out_adj) {
+                                int64_t *out_delta, uint32_t *out_scale,
+                                bool *out_narrow_shift, bool *out_zext_signed,
+                                PirInstId *out_ext, PirInstId *out_adj,
+                                PirInstId *out_scale_id) {
     *out_delta        = 0;
+    *out_scale        = 1u;
     *out_narrow_shift = false;
     if (out_zext_signed) *out_zext_signed = false;
     *out_ext          = PIR_INVALID_ID;
     *out_adj          = PIR_INVALID_ID;
+    *out_scale_id     = PIR_INVALID_ID;
     if (idx_op.kind != PIR_OPER_VAL) return false;
     PirValueId cur = idx_op.u.val;
     if (cur == iv) return true;
 
     PirOpcode expect_ext = is_signed ? PIR_OP_SEXT : PIR_OP_ZEXT;
     bool saw_ext = false;
-    /* Unwrap optional sext/zext of i32 IV (or i32 IV + const) to i64.
+    /* Unwrap optional sext/zext of i32 IV (or i32 IV*scale + const) to i64.
      * For signed IVs, also accept zext (e.g. GVN-narrowed non-negative `iv - 1`)
-     * by recording `*out_zext_signed` so the vector preheader guards `iv + delta >= 0`. */
+     * by recording `*out_zext_signed` so the vector preheader guards `scale*iv + delta >= 0`. */
     if (cur < fn->values.len && fn->values.data[cur].def_inst != PIR_INVALID_ID &&
         fn->values.data[cur].def_block == body_bid) {
         PirInstId xid = fn->values.data[cur].def_inst;
@@ -215,7 +296,22 @@ static bool match_iv_plus_const(const PirFunction *fn, PirBlockId body_bid,
         }
     }
 
-    /* Allow `add/sub iv, C` or `add/sub (sext/zext iv), C` (e.g. Ada 1-based `sub.i64 (sext.i64 %iv), 1`). */
+    /* Direct `2 * iv` or `2 * ext(iv)` without constant delta */
+    {
+        uint32_t sc = 1u;
+        PirInstId xid2 = PIR_INVALID_ID, sid2 = PIR_INVALID_ID;
+        if (match_iv_scaled(fn, body_bid, iv, is_signed, !saw_ext,
+                            pir_op_val(cur, fn->values.data[cur].type),
+                            &sc, out_zext_signed, &xid2, &sid2)) {
+            if (xid2 != PIR_INVALID_ID) *out_ext = xid2;
+            *out_scale        = sc;
+            *out_scale_id     = sid2;
+            *out_narrow_shift = (saw_ext && sc > 1u);
+            return true;
+        }
+    }
+
+    /* Allow `add/sub (scale*iv), C` or `add/sub (scale*ext(iv)), C`. */
     if (cur < fn->values.len && fn->values.data[cur].def_inst != PIR_INVALID_ID &&
         fn->values.data[cur].def_block == body_bid) {
         PirInstId aid = fn->values.data[cur].def_inst;
@@ -236,29 +332,17 @@ static bool match_iv_plus_const(const PirFunction *fn, PirBlockId body_bid,
                 }
             }
             if (ok) {
-                if (var_op.u.val == iv) {
+                uint32_t sc = 1u;
+                PirInstId xid2 = PIR_INVALID_ID, sid2 = PIR_INVALID_ID;
+                if (match_iv_scaled(fn, body_bid, iv, is_signed, !saw_ext, var_op,
+                                    &sc, out_zext_signed, &xid2, &sid2)) {
+                    if (xid2 != PIR_INVALID_ID) *out_ext = xid2;
                     *out_delta        = c;
+                    *out_scale        = sc;
+                    *out_scale_id     = sid2;
                     *out_narrow_shift = saw_ext;
                     *out_adj          = aid;
                     return true;
-                }
-                if (!saw_ext && var_op.u.val < fn->values.len &&
-                    fn->values.data[var_op.u.val].def_inst != PIR_INVALID_ID &&
-                    fn->values.data[var_op.u.val].def_block == body_bid) {
-                    PirInstId xid = fn->values.data[var_op.u.val].def_inst;
-                    const PirInst *xins = &fn->insts.data[xid];
-                    if ((xins->op == expect_ext || (is_signed && xins->op == PIR_OP_ZEXT)) &&
-                        xins->operand_count == 1u &&
-                        xins->operands[0].kind == PIR_OPER_VAL && xins->operands[0].u.val == iv) {
-                        if (is_signed && xins->op == PIR_OP_ZEXT && out_zext_signed) {
-                            *out_zext_signed = true;
-                        }
-                        *out_delta        = c;
-                        *out_narrow_shift = false;
-                        *out_ext          = xid;
-                        *out_adj          = aid;
-                        return true;
-                    }
                 }
             }
         }
@@ -266,26 +350,34 @@ static bool match_iv_plus_const(const PirFunction *fn, PirBlockId body_bid,
     return false;
 }
 
-/* Check if `off_op` equals `((row_off +)? iv + delta) * elem_bytes (+ C * elem_bytes)`. */
+/* Check if `off_op` equals `((row_off +)? stride*iv + delta) * elem_bytes (+ C * elem_bytes)`
+ * with `stride` in {1, 2}. */
 static bool match_unit_stride_offset(const PirFunction *fn, const PirLoop *loop, PirBlockId body_bid,
                                      PirValueId iv, bool is_signed, uint32_t elem_bytes,
+                                     bool allow_stride2,
                                      PirOperand off_op, PirOperand *out_row_off, bool *out_has_row,
+                                     uint8_t *out_row_shift, uint32_t *out_elem_stride,
                                      int64_t *out_delta, int64_t *out_narrow_delta,
-                                     bool *out_narrow_shift, bool *out_zext_signed,
+                                     bool *out_narrow_shift, uint32_t *out_narrow_scale,
+                                     bool *out_zext_signed,
                                      PirInstId *out_inst1, PirInstId *out_inst2,
                                      PirInstId *out_inst3, PirInstId *out_inst4,
-                                     PirInstId *out_inst5) {
+                                     PirInstId *out_inst5, PirInstId *out_inst6) {
     memset(out_row_off, 0, sizeof(*out_row_off));
     *out_has_row      = false;
+    *out_row_shift    = 0u;
+    *out_elem_stride  = 1u;
     *out_delta        = 0;
     *out_narrow_delta = 0;
     *out_narrow_shift = false;
+    *out_narrow_scale = 1u;
     if (out_zext_signed) *out_zext_signed = false;
     *out_inst1        = PIR_INVALID_ID;
     *out_inst2        = PIR_INVALID_ID;
     *out_inst3        = PIR_INVALID_ID;
     *out_inst4        = PIR_INVALID_ID;
     *out_inst5        = PIR_INVALID_ID;
+    *out_inst6        = PIR_INVALID_ID;
 
     /* Peel optional outer 64-bit constant byte adjustment: add/sub.i64(scaled_off, C*elem_bytes). */
     int64_t outer_byte_delta = 0;
@@ -324,6 +416,7 @@ static bool match_unit_stride_offset(const PirFunction *fn, const PirLoop *loop,
     }
 
     PirOperand idx_op;
+    uint32_t byte_scale = 1u;
     if (elem_bytes == 1u) {
         idx_op = off_op;
     } else {
@@ -339,35 +432,49 @@ static bool match_unit_stride_offset(const PirFunction *fn, const PirLoop *loop,
         bool matched = false;
         if (ins->op == PIR_OP_SHL && ins->operand_count == 2u) {
             uint64_t sh = 0u;
-            if (op_is_imm_u64(ins->operands[1], &sh) && sh == (uint64_t)shift_expect) {
-                idx_op = ins->operands[0];
-                matched = true;
+            if (op_is_imm_u64(ins->operands[1], &sh)) {
+                if (sh == (uint64_t)shift_expect) {
+                    idx_op = ins->operands[0]; matched = true;
+                } else if (allow_stride2 && sh == (uint64_t)(shift_expect + 1u)) {
+                    idx_op = ins->operands[0]; byte_scale = 2u; matched = true;
+                }
             }
         } else if (ins->op == PIR_OP_MUL && ins->operand_count == 2u) {
             uint64_t sc = 0u;
-            if (op_is_imm_u64(ins->operands[1], &sc) && sc == (uint64_t)elem_bytes) {
-                idx_op = ins->operands[0];
-                matched = true;
-            } else if (op_is_imm_u64(ins->operands[0], &sc) && sc == (uint64_t)elem_bytes) {
-                idx_op = ins->operands[1];
-                matched = true;
+            if (op_is_imm_u64(ins->operands[1], &sc)) {
+                if (sc == (uint64_t)elem_bytes) {
+                    idx_op = ins->operands[0]; matched = true;
+                } else if (allow_stride2 && sc == (uint64_t)elem_bytes * 2u) {
+                    idx_op = ins->operands[0]; byte_scale = 2u; matched = true;
+                }
+            } else if (op_is_imm_u64(ins->operands[0], &sc)) {
+                if (sc == (uint64_t)elem_bytes) {
+                    idx_op = ins->operands[1]; matched = true;
+                } else if (allow_stride2 && sc == (uint64_t)elem_bytes * 2u) {
+                    idx_op = ins->operands[1]; byte_scale = 2u; matched = true;
+                }
             }
         }
         if (!matched) return false;
         *out_inst1 = vd->def_inst;
     }
 
-    if (match_iv_plus_const(fn, body_bid, iv, is_signed, idx_op, out_delta, out_narrow_shift,
-                            out_zext_signed, out_inst2, out_inst3)) {
+    uint32_t iv_scale = 1u;
+    if (match_iv_plus_const(fn, body_bid, iv, is_signed, idx_op, out_delta, &iv_scale,
+                            out_narrow_shift, out_zext_signed, out_inst2, out_inst3, out_inst6)) {
+        uint32_t total_stride = byte_scale * iv_scale;
+        if (total_stride > (allow_stride2 ? 2u : 1u)) return false;
+        *out_elem_stride  = total_stride;
         *out_narrow_delta = *out_delta;
-        int64_t comb = *out_delta + outer_byte_delta;
+        *out_narrow_scale = iv_scale;
+        int64_t comb = (*out_delta) * (int64_t)byte_scale + outer_byte_delta;
         if (comb < -1048576 || comb > 1048576) return false;
         *out_delta = comb;
         return true;
     }
 
     /* Allow 2D/strided outer row offset:
-     *   (a) add.i64 row_off, (iv + delta)
+     *   (a) add.i64 row_off, (iv_scale*iv + delta)
      *   (b) sext.i64(add.i32 row_off, iv) or sext.i64(add/sub.i32(add.i32 row_off, iv), delta) */
     if (idx_op.kind == PIR_OPER_VAL && idx_op.u.val < fn->values.len &&
         fn->values.data[idx_op.u.val].def_inst != PIR_INVALID_ID &&
@@ -382,15 +489,20 @@ static bool match_unit_stride_offset(const PirFunction *fn, const PirLoop *loop,
                 PirOperand var_op = rins->operands[1u - side];
                 if (inv_op.kind == PIR_OPER_VAL && operand_outside_loop(fn, loop, inv_op) &&
                     match_iv_plus_const(fn, body_bid, iv, is_signed, var_op,
-                                        out_delta, out_narrow_shift, out_zext_signed,
-                                        out_inst2, out_inst3)) {
+                                        out_delta, &iv_scale, out_narrow_shift, out_zext_signed,
+                                        out_inst2, out_inst3, out_inst6)) {
+                    uint32_t total_stride = byte_scale * iv_scale;
+                    if (total_stride > (allow_stride2 ? 2u : 1u)) return false;
+                    *out_elem_stride  = total_stride;
                     *out_narrow_delta = *out_delta;
-                    int64_t comb = *out_delta + outer_byte_delta;
+                    *out_narrow_scale = iv_scale;
+                    int64_t comb = (*out_delta) * (int64_t)byte_scale + outer_byte_delta;
                     if (comb < -1048576 || comb > 1048576) return false;
-                    *out_delta   = comb;
-                    *out_row_off = inv_op;
-                    *out_has_row = true;
-                    *out_inst4   = rid;
+                    *out_delta     = comb;
+                    *out_row_off   = inv_op;
+                    *out_has_row   = true;
+                    *out_row_shift = (byte_scale == 2u) ? 1u : 0u;
+                    *out_inst4     = rid;
                     return true;
                 }
             }
@@ -442,8 +554,11 @@ static bool match_unit_stride_offset(const PirFunction *fn, const PirLoop *loop,
                         inv_op.kind == PIR_OPER_VAL && operand_outside_loop(fn, loop, inv_op)) {
                         *out_row_off      = inv_op;
                         *out_has_row      = true;
+                        *out_row_shift    = (byte_scale == 2u) ? 1u : 0u;
+                        *out_elem_stride  = byte_scale;
                         *out_narrow_delta = delta;
-                        int64_t comb = delta + outer_byte_delta;
+                        *out_narrow_scale = 1u;
+                        int64_t comb = delta * (int64_t)byte_scale + outer_byte_delta;
                         if (comb < -1048576 || comb > 1048576) return false;
                         *out_delta        = comb;
                         *out_narrow_shift = true;
@@ -459,15 +574,19 @@ static bool match_unit_stride_offset(const PirFunction *fn, const PirLoop *loop,
     return false;
 }
 
-/* Match `ptr_add base, (((row_off +)? iv + delta) * elem_bytes)` (with optional outer
+/* Match `ptr_add base, (((row_off +)? stride*iv + delta) * elem_bytes)` (with optional outer
  * constant-byte-offset `ptr_add inner, C*elem_bytes`) where `base` is loop-invariant. */
 static bool match_unit_stride_ptr(const PirModule *mod, const PirFunction *fn, const PirLoop *loop, PirBlockId body_bid,
-                                  PirValueId iv, bool is_signed, uint32_t elem_bytes, PirOperand ptr_op,
+                                  PirValueId iv, bool is_signed, uint32_t elem_bytes,
+                                  bool allow_stride2, PirOperand ptr_op,
                                   PirOperand *out_base, PirOperand *out_row_off, bool *out_has_row,
+                                  uint8_t *out_row_shift, uint32_t *out_elem_stride,
                                   int64_t *out_delta, int64_t *out_narrow_delta,
-                                  bool *out_narrow_shift, bool *out_zext_signed, PirInstId *out_pa,
+                                  bool *out_narrow_shift, uint32_t *out_narrow_scale,
+                                  bool *out_zext_signed, PirInstId *out_pa,
                                   PirInstId *out_pa2, PirInstId *out_off1, PirInstId *out_off2,
-                                  PirInstId *out_off3, PirInstId *out_off4, PirInstId *out_off5) {
+                                  PirInstId *out_off3, PirInstId *out_off4, PirInstId *out_off5,
+                                  PirInstId *out_off6) {
     *out_pa2 = PIR_INVALID_ID;
     if (ptr_op.kind != PIR_OPER_VAL) return false;
     PirValueId pv = ptr_op.u.val;
@@ -503,10 +622,11 @@ static bool match_unit_stride_ptr(const PirModule *mod, const PirFunction *fn, c
         if (pir_op_is_tls_sym(mod, &pa->operands[0])) return false;
         if (!operand_outside_loop(fn, loop, pa->operands[0])) return false;
     }
-    if (!match_unit_stride_offset(fn, loop, body_bid, iv, is_signed, elem_bytes, pa->operands[1],
-                                  out_row_off, out_has_row, out_delta, out_narrow_delta,
-                                  out_narrow_shift, out_zext_signed,
-                                  out_off1, out_off2, out_off3, out_off4, out_off5)) {
+    if (!match_unit_stride_offset(fn, loop, body_bid, iv, is_signed, elem_bytes, allow_stride2,
+                                  pa->operands[1], out_row_off, out_has_row, out_row_shift,
+                                  out_elem_stride, out_delta, out_narrow_delta,
+                                  out_narrow_shift, out_narrow_scale, out_zext_signed,
+                                  out_off1, out_off2, out_off3, out_off4, out_off5, out_off6)) {
         return false;
     }
     if (outer_pa_id != PIR_INVALID_ID) {
@@ -590,7 +710,7 @@ static inline PirValueId lv_emit_bin(PirModule *mod, PirFunction *fn, PirBlockId
 }
 
 static bool mem_desc_same_row(const MemAccessDesc *a, const MemAccessDesc *b) {
-    if (a->has_row_off != b->has_row_off) return false;
+    if (a->has_row_off != b->has_row_off || a->row_shift != b->row_shift) return false;
     return !a->has_row_off || op_same_base(a->row_off, b->row_off);
 }
 
@@ -611,7 +731,7 @@ static bool lv_add_may_pair(const PirModule *mod, const PirFunction *fn, const P
             return true;
         }
     }
-    if (*cnt >= 8u) return false;
+    if (*cnt >= 16u) return false;
     pairs[*cnt].a = *a;
     pairs[*cnt].b = *b;
     pairs[*cnt].allow_equal = allow_eq;
@@ -631,9 +751,10 @@ static PirOperand emit_vec_eff_base(PirModule *mod, PirFunction *fn, PirBlockId 
         if (rbt.kind == PIR_TYPE_SCALAR && rbt.u.scalar == PIR_SCALAR_I32) {
             rb = pir_op_val(lv_emit_un(mod, fn, bid, PIR_OP_SEXT, i64_ty, i64_ty, rb, "vr64", sline), i64_ty);
         }
-        if (shift_amt > 0u) {
+        uint32_t rsh = shift_amt + (uint32_t)desc->row_shift;
+        if (rsh > 0u) {
             rb = pir_op_val(lv_emit_bin(mod, fn, bid, PIR_OP_SHL, i64_ty, i64_ty, PIR_FLAG_NONE,
-                                        rb, pir_op_imm_i((uint64_t)shift_amt, false, i64_ty), "vrb", sline), i64_ty);
+                                        rb, pir_op_imm_i((uint64_t)rsh, false, i64_ty), "vrb", sline), i64_ty);
         }
         eff = pir_op_val(lv_emit_bin(mod, fn, bid, PIR_OP_PTR_ADD, i64_ty, bptr_ty, PIR_FLAG_NONE,
                                      eff, rb, "vrp", sline), bptr_ty);
@@ -939,6 +1060,31 @@ static PirValueId get_or_emit_splat(PirModule *mod, PirFunction *fn, PirBlockId 
     return sv;
 }
 
+static PirValueId lv_emit_shuffle(PirModule *mod, PirFunction *fn, PirBlockId bid,
+                                  PirType vty, PirValueId va, PirValueId vb,
+                                  uint32_t vf, uint32_t kind, const char *name,
+                                  uint32_t sline, uint32_t loc_idx) {
+    /* kind: 0=uzp1, 1=uzp2, 2=zip1, 3=zip2 */
+    PirValueId rv = pir_fn_new_val(mod, fn, name, vty, bid, PIR_INVALID_ID, 0u);
+    PirInst sh = pir_make_inst(PIR_OP_SHUFFLE, vty, sline, loc_idx);
+    sh.operands = pir_alloc_ops(mod, 2u);
+    sh.operands[0] = pir_op_val(va, vty);
+    sh.operands[1] = pir_op_val(vb, vty);
+    sh.operand_count = 2u;
+    sh.shuffle_len   = vf;
+    sh.shuffle_mask  = (uint8_t *)pir_arena_alloc(&mod->arena, vf);
+    uint32_t half = vf >> 1u;
+    for (uint32_t l = 0u; l < vf; ++l) {
+        if (kind == 0u)      sh.shuffle_mask[l] = (uint8_t)(2u * l);
+        else if (kind == 1u) sh.shuffle_mask[l] = (uint8_t)(2u * l + 1u);
+        else if (kind == 2u) sh.shuffle_mask[l] = (uint8_t)(((l & 1u) == 0u) ? (l >> 1u) : (vf + (l >> 1u)));
+        else                 sh.shuffle_mask[l] = (uint8_t)(((l & 1u) == 0u) ? (half + (l >> 1u)) : (vf + half + (l >> 1u)));
+    }
+    sh.results[0] = rv;
+    pir_fn_append_inst(fn, &fn->blocks.data[bid].insts, sh);
+    return rv;
+}
+
 static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetSpec *target,
                                const PirCfg *cfg, const PirLoop *loop) {
     if (loop->blocks.len != 2u && loop->blocks.len != 1u) return false;
@@ -951,7 +1097,8 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
     const PirBlock *hdr  = &fn->blocks.data[hdr_bid];
     const PirBlock *body = &fn->blocks.data[body_bid];
 
-    if (hdr->params.len != 1u || cfg->preds[hdr_bid].len != 2u) return false;
+    if ((hdr->params.len != 1u && !( !is_rotated_1blk && hdr->params.len == 2u )) ||
+        cfg->preds[hdr_bid].len != 2u) return false;
     uint32_t hdr_real = pir_block_non_dbg_count(fn, hdr);
     if (is_rotated_1blk) {
         if (hdr_real < 4u) return false;
@@ -966,21 +1113,16 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                             : cfg->preds[hdr_bid].data[0];
     if (entry_pred == body_bid || loop->in_loop[entry_pred]) return false;
 
-    /* Entry predecessor must jump cleanly to header (single target or br whose target matches). */
+    const uint32_t hdr_nparams = hdr->params.len;
+    /* Entry predecessor must jump cleanly to header (single target). */
     const PirBlock *ep_blk = &fn->blocks.data[entry_pred];
     if (ep_blk->insts.len == 0u) return false;
     PirInstId ep_term_id = ep_blk->insts.data[ep_blk->insts.len - 1u];
     const PirInst *ep_term = &fn->insts.data[ep_term_id];
     if (ep_term->op != PIR_OP_JMP || ep_term->targets[0].target != hdr_bid ||
-        ep_term->targets[0].arg_count != 1u) return false;
-    PirOperand iv_init = ep_term->targets[0].args[0];
+        ep_term->targets[0].arg_count != hdr_nparams) return false;
 
-    PirValueId iv = hdr->params.data[0];
-    PirType iv_ty = fn->values.data[iv].type;
-    if (iv_ty.kind != PIR_TYPE_SCALAR ||
-        (iv_ty.u.scalar != PIR_SCALAR_I64 && iv_ty.u.scalar != PIR_SCALAR_I32)) return false;
-
-    /* Match header/latch compare & branch and backedge IV step (`%iv_next = add %iv, 1`). */
+    /* Match header/latch compare & branch and backedge IV step (`%iv_next = add %iv, 1|2`). */
     uint32_t hcmp_idx = 0u;
     if (!lv_find_last_non_dbg_before_term(fn, hdr, &hcmp_idx)) return false;
     const PirInst *hcmp = &fn->insts.data[hdr->insts.data[hcmp_idx]];
@@ -996,7 +1138,26 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
     if (exit_bid == PIR_INVALID_ID || loop->in_loop[exit_bid]) return false;
     if (!operand_outside_loop(fn, loop, limit_op)) return false;
 
+    uint32_t iv_idx = 0u;
+    bool has_sec_iv = (hdr_nparams == 2u);
+    if (has_sec_iv) {
+        if (hdr->params.data[0] == hcmp->operands[0].u.val) iv_idx = 0u;
+        else if (hdr->params.data[1] == hcmp->operands[0].u.val) iv_idx = 1u;
+        else return false;
+    }
+    PirValueId iv = hdr->params.data[iv_idx];
+    PirType iv_ty = fn->values.data[iv].type;
+    if (iv_ty.kind != PIR_TYPE_SCALAR ||
+        (iv_ty.u.scalar != PIR_SCALAR_I64 && iv_ty.u.scalar != PIR_SCALAR_I32)) return false;
+    PirOperand iv_init = ep_term->targets[0].args[iv_idx];
+
     PirValueId iv_next = PIR_INVALID_ID;
+    uint32_t sec_idx = 1u - iv_idx;
+    PirValueId sec_iv = PIR_INVALID_ID;
+    PirType    sec_ty = pir_type_scalar(PIR_SCALAR_VOID);
+    PirOperand sec_init;
+    memset(&sec_init, 0, sizeof(sec_init));
+    PirInstId  sec_step_id = PIR_INVALID_ID;
     if (is_rotated_1blk) {
         uint32_t back_side = (hbr->targets[0].target == hdr_bid) ? 0u : 1u;
         uint32_t exit_side = 1u - back_side;
@@ -1011,10 +1172,37 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
         if (hcmp->operands[0].u.val != iv) return false;
         const PirInst *bterm = &fn->insts.data[body->insts.data[body->insts.len - 1u]];
         if (bterm->op != PIR_OP_JMP || bterm->targets[0].target != hdr_bid ||
-            bterm->targets[0].arg_count != 1u || bterm->targets[0].args[0].kind != PIR_OPER_VAL) {
+            bterm->targets[0].arg_count != hdr_nparams ||
+            bterm->targets[0].args[iv_idx].kind != PIR_OPER_VAL) {
             return false;
         }
-        iv_next = bterm->targets[0].args[0].u.val;
+        iv_next = bterm->targets[0].args[iv_idx].u.val;
+        if (has_sec_iv) {
+            /* Lockstep secondary IV: primary iv starts at 0 (+1), secondary starts at sec_init (+1). */
+            int64_t iv0_c = 0;
+            if (!op_is_imm_i64(fn, iv_init, &iv0_c) || iv0_c != 0) return false;
+            if (bterm->targets[0].args[sec_idx].kind != PIR_OPER_VAL) return false;
+            sec_iv   = hdr->params.data[sec_idx];
+            sec_ty   = fn->values.data[sec_iv].type;
+            sec_init = ep_term->targets[0].args[sec_idx];
+            if (sec_ty.kind != PIR_TYPE_SCALAR ||
+                (sec_ty.u.scalar != PIR_SCALAR_I32 && sec_ty.u.scalar != PIR_SCALAR_I64)) return false;
+            if (!operand_outside_loop(fn, loop, sec_init)) return false;
+            PirValueId sec_next = bterm->targets[0].args[sec_idx].u.val;
+            if (sec_next >= fn->values.len || fn->values.data[sec_next].def_block != body_bid ||
+                fn->values.data[sec_next].def_inst == PIR_INVALID_ID) return false;
+            sec_step_id = fn->values.data[sec_next].def_inst;
+            const PirInst *ss = &fn->insts.data[sec_step_id];
+            uint64_t sc = 0u;
+            if (ss->op != PIR_OP_ADD || (ss->flags & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) != 0u ||
+                !((ss->operands[0].kind == PIR_OPER_VAL && ss->operands[0].u.val == sec_iv &&
+                   op_is_imm_u64(ss->operands[1], &sc) && sc == 1u) ||
+                  (ss->operands[1].kind == PIR_OPER_VAL && ss->operands[1].u.val == sec_iv &&
+                   op_is_imm_u64(ss->operands[0], &sc) && sc == 1u))) {
+                return false;
+            }
+            if (lv_hdr_has_external_uses(fn, hdr_bid, body_bid, PIR_INVALID_ID)) return false;
+        }
     }
     if (iv_next >= fn->values.len || fn->values.data[iv_next].def_block != body_bid ||
         fn->values.data[iv_next].def_inst == PIR_INVALID_ID) return false;
@@ -1025,10 +1213,13 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
     }
     uint64_t step_c = 0u;
     bool step_ok = (step_ins->operands[0].kind == PIR_OPER_VAL && step_ins->operands[0].u.val == iv &&
-                    op_is_imm_u64(step_ins->operands[1], &step_c) && step_c == 1u) ||
+                    op_is_imm_u64(step_ins->operands[1], &step_c) && (step_c == 1u || (!has_sec_iv && step_c == 2u))) ||
                    (step_ins->operands[1].kind == PIR_OPER_VAL && step_ins->operands[1].u.val == iv &&
-                    op_is_imm_u64(step_ins->operands[0], &step_c) && step_c == 1u);
+                    op_is_imm_u64(step_ins->operands[0], &step_c) && (step_c == 1u || (!has_sec_iv && step_c == 2u)));
     if (!step_ok) return false;
+    const uint32_t iv_step = (uint32_t)step_c;
+    const PirValueId addr_iv     = has_sec_iv ? sec_iv : iv;
+    const bool       addr_signed = has_sec_iv ? true : is_signed;
 
     /* Analyze all body instructions (excluding terminator, and latch cmp for rotated 1-block). */
     uint32_t nb = is_rotated_1blk ? hcmp_idx : (body->insts.len - 1u);
@@ -1038,15 +1229,18 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
     }
     if (real_nb == 0u || real_nb > 768u) return false;
 
-    uint32_t elem_bytes = 0u, vf = 0u;
+    uint32_t elem_bytes = 0u, vf = 0u, loop_stride = 0u;
     uint32_t store_cnt = 0u, load_cnt = 0u;
     MemAccessDesc *store_descs = (MemAccessDesc *)calloc(nb, sizeof(MemAccessDesc));
     MemAccessDesc *load_descs  = (MemAccessDesc *)calloc(nb, sizeof(MemAccessDesc));
-    bool    has_narrow_delta = false;
-    int64_t min_narrow_delta = 0;
-    int64_t max_narrow_delta = 0;
-    bool    has_zext_signed  = false;
-    int64_t min_zext_delta   = INT64_MAX;
+    uint32_t      *store_bidx  = (uint32_t *)calloc(nb, sizeof(uint32_t));
+    uint32_t      *load_bidx   = (uint32_t *)calloc(nb, sizeof(uint32_t));
+    bool    has_narrow_delta   = false;
+    bool    has_narrow_stride2 = false;
+    int64_t min_narrow_delta   = 0;
+    int64_t max_narrow_delta   = 0;
+    bool    has_zext_signed    = false;
+    int64_t min_zext_delta     = INT64_MAX;
     typedef struct { PirOperand row_off; int64_t min_d; int64_t max_d; } NarrowRowGuard;
     NarrowRowGuard narrow_rows[24];
     uint32_t       narrow_row_cnt = 0u;
@@ -1066,18 +1260,20 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
     } InvMayPair;
     InvMayPair inv_may_pairs[16];
     uint32_t   inv_may_cnt = 0u;
-    if (!store_descs || !load_descs || !binfo || !in_body_val ||
-        !is_addr_inst || !is_vec_val || !is_inv_val) abort();
+    if (!store_descs || !load_descs || !store_bidx || !load_bidx ||
+        !binfo || !in_body_val || !is_addr_inst || !is_vec_val || !is_inv_val) abort();
+
+    if (sec_step_id != PIR_INVALID_ID) is_addr_inst[sec_step_id] = true;
 
     bool legal = true;
 
-    /* Pass 1: Identify loads/stores, uniform element byte size, and unit-stride address chains. */
+    /* Pass 1: Identify loads/stores, uniform element byte size, and stride-1/2 address chains. */
     for (uint32_t j = 0u; j < nb; ++j) {
         PirInstId iid = body->insts.data[j];
         const PirInst *ins = &fn->insts.data[iid];
         if (pir_inst_is_dbg(ins)) continue;
         if (ins->results[0] != PIR_INVALID_ID && ins->results[0] < fn->values.len) {
-            if (iid != iv_step_id) in_body_val[ins->results[0]] = true;
+            if (iid != iv_step_id && iid != sec_step_id) in_body_val[ins->results[0]] = true;
         }
         if (ins->results[1] != PIR_INVALID_ID) { legal = false; break; }
 
@@ -1088,9 +1284,11 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
             PirOperand pop = (ins->op == PIR_OP_LOAD) ? ins->operands[0] : ins->operands[1];
             PirOperand base, row_off;
             bool has_row_off = false;
+            uint8_t row_shift = 0u;
+            uint32_t elem_stride = 1u, narrow_scale = 1u;
             int64_t delta = 0, narrow_delta = 0;
             bool narrow_shift = false, zext_signed = false;
-            PirInstId pa_id, pa2_id, off1, off2, off3, off4, off5;
+            PirInstId pa_id, pa2_id, off1, off2, off3, off4, off5, off6;
             if (ins->op == PIR_OP_LOAD && operand_outside_loop(fn, loop, pop) &&
                 !pir_op_is_tls_sym(mod, &pop)) {
                 /* Loop-invariant load: hoist into guarded vpre_bid if disjoint from all loop stores. */
@@ -1106,12 +1304,23 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
             } else if (elem_bytes != eb) {
                 legal = false; break;
             }
-            if (!match_unit_stride_ptr(mod, fn, loop, body_bid, iv, is_signed, elem_bytes, pop,
-                                       &base, &row_off, &has_row_off, &delta, &narrow_delta,
-                                       &narrow_shift, &zext_signed,
-                                       &pa_id, &pa2_id, &off1, &off2, &off3, &off4, &off5)) {
+            bool allow_s2 = (iv_step == 1u) && (elem_bytes == 4u || elem_bytes == 8u);
+            if (!match_unit_stride_ptr(mod, fn, loop, body_bid, addr_iv, addr_signed, elem_bytes,
+                                       allow_s2, pop,
+                                       &base, &row_off, &has_row_off, &row_shift, &elem_stride,
+                                       &delta, &narrow_delta, &narrow_shift, &narrow_scale,
+                                       &zext_signed, &pa_id, &pa2_id,
+                                       &off1, &off2, &off3, &off4, &off5, &off6)) {
                 legal = false; break;
             }
+            if (has_sec_iv && (narrow_scale > 1u || (narrow_shift && has_row_off))) {
+                legal = false; break;
+            }
+            uint32_t total_stride = iv_step * elem_stride;
+            if (total_stride != 1u && total_stride != 2u) { legal = false; break; }
+            if (total_stride == 2u && elem_bytes != 4u && elem_bytes != 8u) { legal = false; break; }
+            if (loop_stride == 0u) loop_stride = total_stride;
+            else if (loop_stride != total_stride) { legal = false; break; }
             if (zext_signed) {
                 has_zext_signed = true;
                 int64_t zd = narrow_shift ? narrow_delta : 0;
@@ -1124,6 +1333,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
             PirType rot = lv_op_type(fn, row_off);
             if (narrow_shift && has_row_off &&
                 rot.kind == PIR_TYPE_SCALAR && rot.u.scalar == PIR_SCALAR_I32) {
+                if (narrow_scale > 1u) { legal = false; break; }
                 uint32_t ri = 0u;
                 for (; ri < narrow_row_cnt; ++ri) {
                     if (op_same_base(narrow_rows[ri].row_off, row_off)) break;
@@ -1137,8 +1347,9 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                 }
                 if (narrow_delta < narrow_rows[ri].min_d) narrow_rows[ri].min_d = narrow_delta;
                 if (narrow_delta > narrow_rows[ri].max_d) narrow_rows[ri].max_d = narrow_delta;
-            } else if (narrow_shift && narrow_delta != 0) {
+            } else if (narrow_shift && (narrow_delta != 0 || narrow_scale > 1u)) {
                 has_narrow_delta = true;
+                if (narrow_scale > 1u) has_narrow_stride2 = true;
                 if (narrow_delta < min_narrow_delta) min_narrow_delta = narrow_delta;
                 if (narrow_delta > max_narrow_delta) max_narrow_delta = narrow_delta;
             }
@@ -1149,38 +1360,136 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
             if (off3 != PIR_INVALID_ID) is_addr_inst[off3] = true;
             if (off4 != PIR_INVALID_ID) is_addr_inst[off4] = true;
             if (off5 != PIR_INVALID_ID) is_addr_inst[off5] = true;
+            if (off6 != PIR_INVALID_ID) is_addr_inst[off6] = true;
             binfo[j].is_vec_op   = true;
             binfo[j].mem_base    = base;
             binfo[j].mem_row_off = row_off;
             binfo[j].has_row_off = has_row_off;
+            binfo[j].row_shift   = row_shift;
             binfo[j].mem_delta   = delta;
             if (ins->op == PIR_OP_STORE) {
                 store_descs[store_cnt].base        = base;
                 store_descs[store_cnt].row_off     = row_off;
                 store_descs[store_cnt].has_row_off = has_row_off;
+                store_descs[store_cnt].row_shift   = row_shift;
                 store_descs[store_cnt].delta       = delta;
+                store_bidx[store_cnt]              = j;
                 store_cnt++;
             } else {
                 load_descs[load_cnt].base        = base;
                 load_descs[load_cnt].row_off     = row_off;
                 load_descs[load_cnt].has_row_off = has_row_off;
+                load_descs[load_cnt].row_shift   = row_shift;
                 load_descs[load_cnt].delta       = delta;
+                load_bidx[load_cnt]              = j;
                 load_cnt++;
             }
         }
     }
 
-    if (!legal || store_cnt == 0u || elem_bytes == 0u) goto cleanup;
+    if (!legal || store_cnt == 0u || elem_bytes == 0u || loop_stride == 0u) goto cleanup;
+
+    /* Pass 1.5 (stride-2): Pair every stride-2 store and load into adjacent (d0, d0+1) pairs
+     * on identical (base, row_off, row_shift) so vector loads/stores cover exact scalar spans
+     * with zero over-read/over-write, and deduplicate descriptors at the pair level. */
+    uint32_t alias_store_cnt = store_cnt;
+    uint32_t alias_load_cnt  = load_cnt;
+    MemAccessDesc *alias_stores = store_descs;
+    MemAccessDesc *alias_loads  = load_descs;
+    if (loop_stride == 2u) {
+        if ((store_cnt & 1u) != 0u || (load_cnt & 1u) != 0u) goto cleanup;
+        /* Pair stores */
+        uint32_t sp_cnt = 0u;
+        for (uint32_t si = 0u; si < store_cnt && legal; ++si) {
+            uint32_t bi = store_bidx[si];
+            if (binfo[bi].has_pair) continue;
+            uint32_t match_sj = UINT32_MAX;
+            for (uint32_t sj = si + 1u; sj < store_cnt; ++sj) {
+                if (op_same_base(store_descs[si].base, store_descs[sj].base) &&
+                    mem_desc_same_row(&store_descs[si], &store_descs[sj])) {
+                    if (store_descs[si].delta == store_descs[sj].delta) { legal = false; break; }
+                    if (store_descs[sj].delta == store_descs[si].delta + 1 ||
+                        store_descs[si].delta == store_descs[sj].delta + 1) {
+                        if (binfo[store_bidx[sj]].has_pair || match_sj != UINT32_MAX) {
+                            legal = false; break;
+                        }
+                        match_sj = sj;
+                    }
+                }
+            }
+            if (!legal || match_sj == UINT32_MAX) { legal = false; break; }
+            uint32_t bj = store_bidx[match_sj];
+            bool i_is_lo = (store_descs[si].delta < store_descs[match_sj].delta);
+            uint32_t j_lo = i_is_lo ? bi : bj;
+            uint32_t j_hi = i_is_lo ? bj : bi;
+            binfo[j_lo].has_pair   = true;
+            binfo[j_lo].pair_is_hi = false;
+            binfo[j_lo].pair_other = j_hi;
+            binfo[j_hi].has_pair   = true;
+            binfo[j_hi].pair_is_hi = true;
+            binfo[j_hi].pair_other = j_lo;
+            store_descs[sp_cnt]       = i_is_lo ? store_descs[si] : store_descs[match_sj];
+            store_bidx[sp_cnt]        = (j_lo < j_hi) ? j_lo : j_hi; /* min body idx of store pair */
+            sp_cnt++;
+        }
+        /* Pair loads */
+        uint32_t lp_cnt = 0u;
+        for (uint32_t li = 0u; li < load_cnt && legal; ++li) {
+            uint32_t bi = load_bidx[li];
+            if (binfo[bi].has_pair) continue;
+            uint32_t match_lj = UINT32_MAX;
+            for (uint32_t lj = li + 1u; lj < load_cnt; ++lj) {
+                if (op_same_base(load_descs[li].base, load_descs[lj].base) &&
+                    mem_desc_same_row(&load_descs[li], &load_descs[lj])) {
+                    if (load_descs[li].delta == load_descs[lj].delta) { legal = false; break; }
+                    if (load_descs[lj].delta == load_descs[li].delta + 1 ||
+                        load_descs[li].delta == load_descs[lj].delta + 1) {
+                        if (binfo[load_bidx[lj]].has_pair || match_lj != UINT32_MAX) {
+                            legal = false; break;
+                        }
+                        match_lj = lj;
+                    }
+                }
+            }
+            if (!legal || match_lj == UINT32_MAX) { legal = false; break; }
+            uint32_t bj = load_bidx[match_lj];
+            bool i_is_lo = (load_descs[li].delta < load_descs[match_lj].delta);
+            uint32_t j_lo = i_is_lo ? bi : bj;
+            uint32_t j_hi = i_is_lo ? bj : bi;
+            binfo[j_lo].has_pair   = true;
+            binfo[j_lo].pair_is_hi = false;
+            binfo[j_lo].pair_other = j_hi;
+            binfo[j_hi].has_pair   = true;
+            binfo[j_hi].pair_is_hi = true;
+            binfo[j_hi].pair_other = j_lo;
+            load_descs[lp_cnt]        = i_is_lo ? load_descs[li] : load_descs[match_lj];
+            load_bidx[lp_cnt]         = (j_lo > j_hi) ? j_lo : j_hi; /* max body idx of load pair */
+            lp_cnt++;
+        }
+        if (!legal) goto cleanup;
+        /* Verify in-place RMW pairs load both lanes strictly before storing either lane. */
+        for (uint32_t si = 0u; si < sp_cnt && legal; ++si) {
+            for (uint32_t li = 0u; li < lp_cnt; ++li) {
+                if (mem_desc_eq(&store_descs[si], &load_descs[li]) &&
+                    load_bidx[li] >= store_bidx[si]) {
+                    legal = false; break;
+                }
+            }
+        }
+        if (!legal) goto cleanup;
+        alias_store_cnt = sp_cnt;
+        alias_load_cnt  = lp_cnt;
+    }
 
     /* Pass 2: Static alias safety check (disjoint bases, exact same-index RMW, or runtime overlap guard). */
     for (uint32_t k = 0u; k < inv_load_cnt && legal; ++k) {
         MemAccessDesc inv_d;
         memset(&inv_d, 0, sizeof(inv_d));
         inv_d.base = inv_load_ptrs[k];
-        for (uint32_t si = 0u; si < store_cnt; ++si) {
-            if (classify_loop_pair(mod, fn, &store_descs[si], &inv_d,
+        for (uint32_t si = 0u; si < alias_store_cnt; ++si) {
+            if (classify_loop_pair(mod, fn, &alias_stores[si], &inv_d,
                                    elem_bytes, target->ptr_bytes) != LV_ALIAS_NONE) {
-                PirType ta = base_ptr_type_of(mod, fn, store_descs[si].base);
+                PirType ta = base_ptr_type_of(mod, fn, alias_stores[si].base);
                 PirType tb = base_ptr_type_of(mod, fn, inv_load_ptrs[k]);
                 if (target->ptr_bytes != 8u || ta.addrspace != 0u || tb.addrspace != 0u) {
                     legal = false;
@@ -1188,7 +1497,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                 }
                 bool dup = false;
                 for (uint32_t im = 0u; im < inv_may_cnt; ++im) {
-                    if (mem_desc_eq(&inv_may_pairs[im].store_desc, &store_descs[si]) &&
+                    if (mem_desc_eq(&inv_may_pairs[im].store_desc, &alias_stores[si]) &&
                         op_same_base(inv_may_pairs[im].inv_ptr, inv_load_ptrs[k])) {
                         if (inv_load_sizes[k] > inv_may_pairs[im].inv_bytes) {
                             inv_may_pairs[im].inv_bytes = inv_load_sizes[k];
@@ -1202,7 +1511,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                         legal = false;
                         break;
                     }
-                    inv_may_pairs[inv_may_cnt].store_desc = store_descs[si];
+                    inv_may_pairs[inv_may_cnt].store_desc = alias_stores[si];
                     inv_may_pairs[inv_may_cnt].inv_ptr    = inv_load_ptrs[k];
                     inv_may_pairs[inv_may_cnt].inv_bytes  = inv_load_sizes[k];
                     inv_may_cnt++;
@@ -1212,25 +1521,27 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
     }
     if (!legal) goto cleanup;
 
-    MayAliasPair may_pairs[8];
+    MayAliasPair may_pairs[16];
     uint32_t     may_pair_cnt = 0u;
 
-    for (uint32_t si = 0u; si < store_cnt && legal; ++si) {
-        for (uint32_t sj = si + 1u; sj < store_cnt; ++sj) {
-            LoopVecAlias al = classify_loop_pair(mod, fn, &store_descs[si], &store_descs[sj],
+    for (uint32_t si = 0u; si < alias_store_cnt && legal; ++si) {
+        for (uint32_t sj = si + 1u; sj < alias_store_cnt; ++sj) {
+            LoopVecAlias al = classify_loop_pair(mod, fn, &alias_stores[si], &alias_stores[sj],
                                                  elem_bytes, target->ptr_bytes);
-            if (al == LV_ALIAS_DIFF_OFF ||
+            if (al == LV_ALIAS_DIFF_OFF || (loop_stride == 2u && al == LV_ALIAS_EXACT_SAME) ||
                 (al == LV_ALIAS_MAY && !lv_add_may_pair(mod, fn, target, may_pairs, &may_pair_cnt,
-                                                        &store_descs[si], &store_descs[sj], false))) {
+                                                        &alias_stores[si], &alias_stores[sj], false))) {
                 legal = false; break;
             }
         }
-        for (uint32_t li = 0u; li < load_cnt && legal; ++li) {
-            LoopVecAlias al = classify_loop_pair(mod, fn, &store_descs[si], &load_descs[li],
+        for (uint32_t li = 0u; li < alias_load_cnt && legal; ++li) {
+            LoopVecAlias al = classify_loop_pair(mod, fn, &alias_stores[si], &alias_loads[li],
                                                  elem_bytes, target->ptr_bytes);
+            bool allow_eq = (alias_store_cnt == 1u) &&
+                            (loop_stride == 1u || load_bidx[li] < store_bidx[si]);
             if (al == LV_ALIAS_DIFF_OFF ||
                 (al == LV_ALIAS_MAY && !lv_add_may_pair(mod, fn, target, may_pairs, &may_pair_cnt,
-                                                        &store_descs[si], &load_descs[li], store_cnt == 1u))) {
+                                                        &alias_stores[si], &alias_loads[li], allow_eq))) {
                 legal = false; break;
             }
         }
@@ -1325,9 +1636,16 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                                  ? (uint32_t)target->caps.alloc_fpr : 12u;
         uint32_t est_vregs   = (load_cnt > 0u ? load_cnt : 1u) + 1u;
         bool fits_4x_regs    = (4u * est_vregs + 2u <= avail_vregs);
+        if (loop_stride == 2u && target->arch == PIR_ARCH_X86_64 && vf * elem_bytes > 16u) {
+            /* Keep stride-2 on 128-bit XMM on x64 so shufps/unpcklps/unpckhps/punpck* stay 1-inst. */
+            vf = 16u / elem_bytes;
+        }
         uint32_t init_vec_bytes = vf * elem_bytes;
         uint32_t unroll;
-        if (init_vec_bytes >= 64u) {
+        if (loop_stride == 2u) {
+            unroll = (init_vec_bytes <= 16u && load_cnt <= 4u && store_cnt <= 2u && real_nb <= 20u)
+                     ? 2u : 1u;
+        } else if (init_vec_bytes >= 64u) {
             unroll = (2u * est_vregs + 2u <= avail_vregs && real_nb <= 40u) ? 2u : 1u;
         } else if (init_vec_bytes >= 32u) {
             if (real_nb > 40u || load_cnt > 10u || store_cnt > 4u) {
@@ -1349,6 +1667,9 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
         uint64_t const_trips = 0u;
         bool has_const_trips = loop_const_trip_count(fn, iv_ty, is_signed, is_inclusive,
                                                      iv_init, limit_op, false, &const_trips);
+        if (has_const_trips && iv_step == 2u) {
+            const_trips = (const_trips + 1u) / 2u;
+        }
         while (has_const_trips && const_trips < (uint64_t)(vf * unroll)) {
             if (unroll > 1u) {
                 unroll /= 2u;
@@ -1359,6 +1680,9 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
             }
         }
         const uint32_t step      = vf * unroll;
+        const uint32_t iv_inc    = iv_step * step;
+        const uint64_t min_diff  = (uint64_t)iv_step * (uint64_t)(step - 1u) + 1u;
+        const uint64_t vlim_sub  = (uint64_t)iv_step * (uint64_t)(step - 1u);
         const uint32_t shift_amt = (elem_bytes == 1u) ? 0u
                                  : (elem_bytes == 2u) ? 1u
                                  : (elem_bytes == 4u) ? 2u : 3u;
@@ -1368,14 +1692,16 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
         uint32_t hbr_exit_side = (hbr->targets[0].target == exit_bid) ? 0u : 1u;
         uint32_t hbr_exit_argc = hbr->targets[hbr_exit_side].arg_count;
         uint64_t exact_trips = 0u;
-        bool exact_const = loop_const_trip_count(fn, iv_ty, is_signed, is_inclusive,
+        bool exact_const = (iv_step == 1u && !has_sec_iv) &&
+                           loop_const_trip_count(fn, iv_ty, is_signed, is_inclusive,
                                                  iv_init, limit_op, true, &exact_trips);
         bool exact_mult = (exact_const && exact_trips >= (uint64_t)step &&
                            (exact_trips % (uint64_t)step) == 0u);
         bool elide_tail = (exact_mult && hbr_exit_argc == 0u &&
                            !lv_hdr_has_external_uses(fn, hdr_bid, body_bid, PIR_INVALID_ID));
         bool elide_guard = (elide_tail && may_pair_cnt == 0u && inv_may_cnt == 0u &&
-                            !has_narrow_delta && !has_zext_signed && narrow_row_cnt == 0u);
+                            !has_narrow_delta && !has_narrow_stride2 && !has_zext_signed &&
+                            narrow_row_cnt == 0u);
 
         PirBlockId guard_bid = pir_fn_new_block(mod, fn, "vguard", sline);
         PirBlockId vpre_bid  = pir_fn_new_block(mod, fn, "vpre",   sline);
@@ -1421,34 +1747,38 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
             pir_fn_append_inst(fn, &fn->blocks.data[guard_bid].insts, gjmp);
         } else {
 
-        if (is_inclusive) {
+        if (is_inclusive || iv_step == 2u) {
             uint64_t max_val = 0u;
             if (iv_ty.u.scalar == PIR_SCALAR_I32) {
                 max_val = is_signed ? 0x7FFFFFFFu : 0xFFFFFFFFu;
             } else {
                 max_val = is_signed ? 0x7FFFFFFFFFFFFFFFULL : 0xFFFFFFFFFFFFFFFFULL;
             }
+            /* When iv_step == 2, viv + 2*step can overshoot excl_limit by 1, so require
+             * excl_limit < max_val (i.e. limit < max_val - 1 when also inclusive). */
+            uint64_t max_lim = (is_inclusive && iv_step == 2u) ? (max_val - 1u) : max_val;
             PirValueId c_max = pir_fn_new_val(mod, fn, "vg_max", i8_ty, guard_bid, PIR_INVALID_ID, 0u);
             PirInst i_max = pir_make_inst(is_signed ? PIR_OP_CMP_LT_S : PIR_OP_CMP_LT_U, iv_ty, sline, 0u);
             i_max.operands = pir_alloc_ops(mod, 2u);
             i_max.operands[0] = limit_op;
-            i_max.operands[1] = pir_op_imm_i(max_val, false, iv_ty);
+            i_max.operands[1] = pir_op_imm_i(max_lim, false, iv_ty);
             i_max.operand_count = 2u;
             i_max.results[0] = c_max;
             pir_fn_append_inst(fn, &fn->blocks.data[guard_bid].insts, i_max);
-
-            PirValueId elim_v = pir_fn_new_val(mod, fn, "vg_elim", iv_ty, guard_bid, PIR_INVALID_ID, 0u);
-            PirInst i_elim = pir_make_inst(PIR_OP_ADD, iv_ty, sline, 0u);
-            i_elim.flags = PIR_FLAG_NONE;
-            i_elim.operands = pir_alloc_ops(mod, 2u);
-            i_elim.operands[0] = limit_op;
-            i_elim.operands[1] = pir_op_imm_i(1u, false, iv_ty);
-            i_elim.operand_count = 2u;
-            i_elim.results[0] = elim_v;
-            pir_fn_append_inst(fn, &fn->blocks.data[guard_bid].insts, i_elim);
-
-            excl_limit = pir_op_val(elim_v, iv_ty);
             c_ok = c_max;
+
+            if (is_inclusive) {
+                PirValueId elim_v = pir_fn_new_val(mod, fn, "vg_elim", iv_ty, guard_bid, PIR_INVALID_ID, 0u);
+                PirInst i_elim = pir_make_inst(PIR_OP_ADD, iv_ty, sline, 0u);
+                i_elim.flags = PIR_FLAG_NONE;
+                i_elim.operands = pir_alloc_ops(mod, 2u);
+                i_elim.operands[0] = limit_op;
+                i_elim.operands[1] = pir_op_imm_i(1u, false, iv_ty);
+                i_elim.operand_count = 2u;
+                i_elim.results[0] = elim_v;
+                pir_fn_append_inst(fn, &fn->blocks.data[guard_bid].insts, i_elim);
+                excl_limit = pir_op_val(elim_v, iv_ty);
+            }
         }
 
         PirValueId c_lt = pir_fn_new_val(mod, fn, "vg_lt", i8_ty, guard_bid, PIR_INVALID_ID, 0u);
@@ -1474,7 +1804,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
         PirInst i_ge = pir_make_inst(PIR_OP_CMP_GE_U, iv_ty, sline, 0u);
         i_ge.operands = pir_alloc_ops(mod, 2u);
         i_ge.operands[0] = pir_op_val(v_diff, iv_ty);
-        i_ge.operands[1] = pir_op_imm_i((uint64_t)step, false, iv_ty);
+        i_ge.operands[1] = pir_op_imm_i(min_diff, false, iv_ty);
         i_ge.operand_count = 2u;
         i_ge.results[0] = c_ge;
         pir_fn_append_inst(fn, &fn->blocks.data[guard_bid].insts, i_ge);
@@ -1502,9 +1832,43 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
             c_ok = c_ok0;
         }
 
-        /* Guard that signed i32 IV + delta >= 0 when matched via zext.i64. */
-        if (has_zext_signed && is_signed && iv_ty.u.scalar == PIR_SCALAR_I32) {
-            int64_t req_lo = -min_zext_delta;
+        /* Guard secondary lockstep i32 IV against 32-bit wraparound across [0..diff-1]. */
+        if (has_sec_iv && sec_ty.u.scalar == PIR_SCALAR_I32) {
+            PirOperand s0_64 = pir_op_val(
+                lv_emit_un(mod, fn, guard_bid, PIR_OP_SEXT, i64_ty, i64_ty, sec_init, "vg_s0", sline), i64_ty);
+            PirOperand d64 = (iv_ty.u.scalar == PIR_SCALAR_I32)
+                ? pir_op_val(lv_emit_un(mod, fn, guard_bid, PIR_OP_ZEXT, i64_ty, i64_ty, pir_op_val(v_diff, iv_ty), "vg_sd", sline), i64_ty)
+                : pir_op_val(v_diff, i64_ty);
+            if (iv_ty.u.scalar == PIR_SCALAR_I64) {
+                PirValueId c_smax = lv_emit_bin(mod, fn, guard_bid, PIR_OP_CMP_LE_U, i64_ty, i8_ty, PIR_FLAG_NONE,
+                                                d64, pir_op_imm_i(UINT64_C(0x7FFFFFFF), false, i64_ty), "vg_sm", sline);
+                c_ok = lv_emit_bin(mod, fn, guard_bid, PIR_OP_AND, i8_ty, i8_ty, PIR_FLAG_NONE,
+                                   pir_op_val(c_ok, i8_ty), pir_op_val(c_smax, i8_ty), "vg_oksm", sline);
+            }
+            int64_t lo_adj = has_narrow_delta ? min_narrow_delta : 0;
+            int64_t hi_adj = (has_narrow_delta ? max_narrow_delta : 0) - 1;
+            int64_t lo_lim = has_zext_signed ? (min_zext_delta < lo_adj ? -min_zext_delta : -lo_adj) : (-2147483648LL - lo_adj);
+            if (has_zext_signed && -2147483648LL - lo_adj > lo_lim) lo_lim = -2147483648LL - lo_adj;
+            PirValueId c_slo = lv_emit_bin(mod, fn, guard_bid, PIR_OP_CMP_GE_S, i64_ty, i8_ty, PIR_FLAG_NONE,
+                                           s0_64, pir_op_imm_i(lo_lim < 0 ? (uint64_t)(-lo_lim) : (uint64_t)lo_lim, lo_lim < 0, i64_ty),
+                                           "vg_slo", sline);
+            PirValueId end_s = lv_emit_bin(mod, fn, guard_bid, PIR_OP_ADD, i64_ty, i64_ty, PIR_FLAG_NONE,
+                                           s0_64, d64, "vg_send", sline);
+            int64_t hi_lim = 2147483647LL - hi_adj;
+            PirValueId c_shi = lv_emit_bin(mod, fn, guard_bid, PIR_OP_CMP_LE_S, i64_ty, i8_ty, PIR_FLAG_NONE,
+                                           pir_op_val(end_s, i64_ty),
+                                           pir_op_imm_i((uint64_t)hi_lim, false, i64_ty), "vg_shi", sline);
+            PirValueId c_sb = lv_emit_bin(mod, fn, guard_bid, PIR_OP_AND, i8_ty, i8_ty, PIR_FLAG_NONE,
+                                          pir_op_val(c_slo, i8_ty), pir_op_val(c_shi, i8_ty), "vg_sb", sline);
+            c_ok = lv_emit_bin(mod, fn, guard_bid, PIR_OP_AND, i8_ty, i8_ty, PIR_FLAG_NONE,
+                               pir_op_val(c_ok, i8_ty), pir_op_val(c_sb, i8_ty), "vg_oksb", sline);
+        }
+
+        /* Guard that signed i32 (scale*iv + delta) >= 0 when matched via zext.i64. */
+        if (!has_sec_iv && has_zext_signed && is_signed && iv_ty.u.scalar == PIR_SCALAR_I32) {
+            int64_t req_lo = has_narrow_stride2
+                ? ((-min_zext_delta >= 0) ? ((-min_zext_delta + 1) / 2) : (-min_zext_delta / 2))
+                : -min_zext_delta;
             bool req_neg = (req_lo < 0);
             uint64_t req_mag = req_neg ? (uint64_t)(-req_lo) : (uint64_t)req_lo;
             PirValueId c_zlo = pir_fn_new_val(mod, fn, "vg_zlo", i8_ty, guard_bid, PIR_INVALID_ID, 0u);
@@ -1527,14 +1891,16 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
             c_ok = c_nz;
         }
 
-        /* Guard against i32 wraparound when `sext(iv + delta)` was hoisted across an i32 shift. */
-        if (has_narrow_delta && iv_ty.u.scalar == PIR_SCALAR_I32) {
-            if (min_narrow_delta < 0) {
-                uint64_t lo_bound = is_signed
-                    ? (uint64_t)(-(int64_t)0x80000000LL - min_narrow_delta) /* INT32_MIN + |d| */
-                    : (uint64_t)(-min_narrow_delta);
-                bool lo_neg = is_signed && ((int64_t)(-2147483648LL - min_narrow_delta) < 0);
-                uint64_t lo_mag = lo_neg ? (uint64_t)(2147483648LL + min_narrow_delta) : lo_bound;
+        /* Guard against i32 wraparound when `sext(scale*iv + delta)` was hoisted across an i32 shift. */
+        if (!has_sec_iv && (has_narrow_delta || has_narrow_stride2) && iv_ty.u.scalar == PIR_SCALAR_I32) {
+            if (min_narrow_delta < 0 || has_narrow_stride2) {
+                int64_t lo_s = is_signed
+                    ? (has_narrow_stride2 ? ((-2147483648LL - min_narrow_delta + 1) / 2)
+                                          : (-2147483648LL - min_narrow_delta))
+                    : (has_narrow_stride2 ? ((min_narrow_delta < 0) ? ((-min_narrow_delta + 1) / 2) : 0)
+                                          : -min_narrow_delta);
+                bool lo_neg = is_signed && (lo_s < 0);
+                uint64_t lo_mag = lo_neg ? (uint64_t)(-lo_s) : (uint64_t)lo_s;
                 PirValueId c_dlo = pir_fn_new_val(mod, fn, "vg_dlo", i8_ty, guard_bid, PIR_INVALID_ID, 0u);
                 PirInst i_dlo = pir_make_inst(is_signed ? PIR_OP_CMP_GE_S : PIR_OP_CMP_GE_U, iv_ty, sline, 0u);
                 i_dlo.operands = pir_alloc_ops(mod, 2u);
@@ -1554,8 +1920,12 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                 pir_fn_append_inst(fn, &fn->blocks.data[guard_bid].insts, i_n);
                 c_ok = c_n;
             }
-            if (max_narrow_delta > 0) {
-                uint64_t hi_bound = (is_signed ? 0x7FFFFFFFu : 0xFFFFFFFFu) - (uint64_t)max_narrow_delta + 1u;
+            if (max_narrow_delta > 0 || has_narrow_stride2) {
+                uint64_t raw_max = is_signed ? 0x7FFFFFFFu : 0xFFFFFFFFu;
+                int64_t adj_max = (int64_t)raw_max - (max_narrow_delta > 0 ? max_narrow_delta : 0);
+                uint64_t hi_bound = has_narrow_stride2
+                    ? ((uint64_t)(adj_max / 2) + 1u)
+                    : ((uint64_t)adj_max + 1u);
                 PirValueId c_dhi = pir_fn_new_val(mod, fn, "vg_dhi", i8_ty, guard_bid, PIR_INVALID_ID, 0u);
                 PirInst i_dhi = pir_make_inst(is_signed ? PIR_OP_CMP_LE_S : PIR_OP_CMP_LE_U, iv_ty, sline, 0u);
                 i_dhi.operands = pir_alloc_ops(mod, 2u);
@@ -1620,62 +1990,99 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
         }
 
         /* Runtime non-overlap guard for may-alias pointer pairs:
+         * Split into a dedicated `valias` block gated by the cheap trip-count/bounds `c_ok`
+         * so short loops (< step) never pay runtime pointer-overlap check overhead.
          * [a, a+L) and [b, b+L) are disjoint (even across wrap) iff (a-b) >=_u L && (b-a) >=_u L
          * (plus a == b for single-store exact same-index RMW).
          * For loop-invariant scalar loads [b, b+Lb) vs store range [a, a+L), strict disjointness
          * is (a-b) >=_u Lb && (b-a) >=_u L. */
+        PirBlockId end_guard_bid = guard_bid;
         if (may_pair_cnt > 0u || inv_may_cnt > 0u) {
+            PirBlockId alias_bid = pir_fn_new_block(mod, fn, "valias", sline);
+            PirInst cbr = pir_make_inst(PIR_OP_BR, pir_type_scalar(PIR_SCALAR_VOID), sline, 0u);
+            cbr.operands = pir_alloc_ops(mod, 1u);
+            cbr.operands[0] = pir_op_val(c_ok, i8_ty);
+            cbr.operand_count = 1u;
+            cbr.targets[0].target    = alias_bid;
+            cbr.targets[0].arg_count = 0u;
+            cbr.targets[1].target    = hdr_bid;
+            cbr.targets[1].args      = pir_alloc_ops(mod, hdr_nparams);
+            cbr.targets[1].args[iv_idx] = iv_init;
+            if (has_sec_iv) cbr.targets[1].args[sec_idx] = sec_init;
+            cbr.targets[1].arg_count = hdr_nparams;
+            pir_fn_append_inst(fn, &fn->blocks.data[guard_bid].insts, cbr);
+            end_guard_bid = alias_bid;
+            c_ok = PIR_INVALID_ID;
+
             PirType ptr0_ty = pir_type_scalar(PIR_SCALAR_PTR);
             PirOperand diff64 = pir_op_val(v_diff, iv_ty);
             if (iv_ty.u.scalar == PIR_SCALAR_I32) {
-                diff64 = pir_op_val(lv_emit_un(mod, fn, guard_bid, PIR_OP_ZEXT, i64_ty, i64_ty, diff64, "vg_d64", sline), i64_ty);
+                diff64 = pir_op_val(lv_emit_un(mod, fn, alias_bid, PIR_OP_ZEXT, i64_ty, i64_ty, diff64, "vg_d64", sline), i64_ty);
             } else {
-                PirValueId c_sz = lv_emit_bin(mod, fn, guard_bid, PIR_OP_CMP_LT_U, i64_ty, i8_ty, PIR_FLAG_NONE,
-                                              diff64, pir_op_imm_i(UINT64_C(1) << 58u, false, i64_ty), "vg_sz", sline);
-                c_ok = lv_emit_bin(mod, fn, guard_bid, PIR_OP_AND, i8_ty, i8_ty, PIR_FLAG_NONE,
-                                   pir_op_val(c_ok, i8_ty), pir_op_val(c_sz, i8_ty), "vg_oks", sline);
+                PirValueId c_sz = lv_emit_bin(mod, fn, alias_bid, PIR_OP_CMP_LT_U, i64_ty, i8_ty, PIR_FLAG_NONE,
+                                              diff64, pir_op_imm_i(UINT64_C(1) << 57u, false, i64_ty), "vg_sz", sline);
+                c_ok = c_sz;
             }
-            PirOperand sh_op = pir_op_imm_i((uint64_t)shift_amt, false, i64_ty);
-            PirOperand len_bytes = (shift_amt > 0u)
-                ? pir_op_val(lv_emit_bin(mod, fn, guard_bid, PIR_OP_SHL, i64_ty, i64_ty, PIR_FLAG_NONE, diff64, sh_op, "vg_lb", sline), i64_ty)
-                : diff64;
-            PirOperand init64 = (iv_ty.u.scalar == PIR_SCALAR_I32)
-                ? pir_op_val(lv_emit_un(mod, fn, guard_bid, is_signed ? PIR_OP_SEXT : PIR_OP_ZEXT, i64_ty, i64_ty, iv_init, "vg_i64", sline), i64_ty)
-                : iv_init;
-            PirOperand init_bytes = (shift_amt > 0u)
-                ? pir_op_val(lv_emit_bin(mod, fn, guard_bid, PIR_OP_SHL, i64_ty, i64_ty, PIR_FLAG_NONE, init64, sh_op, "vg_ib", sline), i64_ty)
+            uint32_t span_shift = shift_amt + ((loop_stride == 2u) ? 1u : 0u);
+            uint32_t init_shift = shift_amt + ((loop_stride == 2u && iv_step == 1u) ? 1u : 0u);
+            PirOperand trip64 = diff64;
+            if (iv_step == 2u) {
+                PirValueId dp1 = lv_emit_bin(mod, fn, alias_bid, PIR_OP_ADD, i64_ty, i64_ty, PIR_FLAG_NONE,
+                                             diff64, pir_op_imm_i(1u, false, i64_ty), "vg_dp1", sline);
+                trip64 = pir_op_val(lv_emit_bin(mod, fn, alias_bid, PIR_OP_SHR, i64_ty, i64_ty, PIR_FLAG_NONE,
+                                                pir_op_val(dp1, i64_ty), pir_op_imm_i(1u, false, i64_ty),
+                                                "vg_trp", sline), i64_ty);
+            }
+            PirOperand sh_span = pir_op_imm_i((uint64_t)span_shift, false, i64_ty);
+            PirOperand len_bytes = (span_shift > 0u)
+                ? pir_op_val(lv_emit_bin(mod, fn, alias_bid, PIR_OP_SHL, i64_ty, i64_ty, PIR_FLAG_NONE, trip64, sh_span, "vg_lb", sline), i64_ty)
+                : trip64;
+            PirOperand init64 = has_sec_iv
+                ? ((sec_ty.u.scalar == PIR_SCALAR_I32)
+                    ? pir_op_val(lv_emit_un(mod, fn, alias_bid, PIR_OP_SEXT, i64_ty, i64_ty, sec_init, "vg_i64", sline), i64_ty)
+                    : sec_init)
+                : ((iv_ty.u.scalar == PIR_SCALAR_I32)
+                    ? pir_op_val(lv_emit_un(mod, fn, alias_bid, is_signed ? PIR_OP_SEXT : PIR_OP_ZEXT, i64_ty, i64_ty, iv_init, "vg_i64", sline), i64_ty)
+                    : iv_init);
+            PirOperand sh_init = pir_op_imm_i((uint64_t)init_shift, false, i64_ty);
+            PirOperand init_bytes = (init_shift > 0u)
+                ? pir_op_val(lv_emit_bin(mod, fn, alias_bid, PIR_OP_SHL, i64_ty, i64_ty, PIR_FLAG_NONE, init64, sh_init, "vg_ib", sline), i64_ty)
                 : init64;
             for (uint32_t m = 0u; m < may_pair_cnt; ++m) {
-                PirOperand ea = emit_vec_eff_base(mod, fn, guard_bid, &may_pairs[m].a, elem_bytes, shift_amt, sline);
-                PirOperand eb = emit_vec_eff_base(mod, fn, guard_bid, &may_pairs[m].b, elem_bytes, shift_amt, sline);
-                PirValueId pa_v = lv_emit_bin(mod, fn, guard_bid, PIR_OP_PTR_ADD, i64_ty, ptr0_ty, PIR_FLAG_NONE, ea, init_bytes, "vg_pa", sline);
-                PirValueId pb_v = lv_emit_bin(mod, fn, guard_bid, PIR_OP_PTR_ADD, i64_ty, ptr0_ty, PIR_FLAG_NONE, eb, init_bytes, "vg_pb", sline);
-                PirOperand ai = pir_op_val(lv_emit_un(mod, fn, guard_bid, PIR_OP_PTRTOINT, i64_ty, i64_ty, pir_op_val(pa_v, ptr0_ty), "vg_ai", sline), i64_ty);
-                PirOperand bi_op = pir_op_val(lv_emit_un(mod, fn, guard_bid, PIR_OP_PTRTOINT, i64_ty, i64_ty, pir_op_val(pb_v, ptr0_ty), "vg_bi", sline), i64_ty);
-                PirValueId d1 = lv_emit_bin(mod, fn, guard_bid, PIR_OP_SUB, i64_ty, i64_ty, PIR_FLAG_NONE, ai, bi_op, "vg_d1", sline);
-                PirValueId d2 = lv_emit_bin(mod, fn, guard_bid, PIR_OP_SUB, i64_ty, i64_ty, PIR_FLAG_NONE, bi_op, ai, "vg_d2", sline);
-                PirValueId ok1 = lv_emit_bin(mod, fn, guard_bid, PIR_OP_CMP_GE_U, i64_ty, i8_ty, PIR_FLAG_NONE, pir_op_val(d1, i64_ty), len_bytes, "vg_a1", sline);
-                PirValueId ok2 = lv_emit_bin(mod, fn, guard_bid, PIR_OP_CMP_GE_U, i64_ty, i8_ty, PIR_FLAG_NONE, pir_op_val(d2, i64_ty), len_bytes, "vg_a2", sline);
-                PirValueId pair_ok = lv_emit_bin(mod, fn, guard_bid, PIR_OP_AND, i8_ty, i8_ty, PIR_FLAG_NONE, pir_op_val(ok1, i8_ty), pir_op_val(ok2, i8_ty), "vg_aa", sline);
+                PirOperand ea = emit_vec_eff_base(mod, fn, alias_bid, &may_pairs[m].a, elem_bytes, shift_amt, sline);
+                PirOperand eb = emit_vec_eff_base(mod, fn, alias_bid, &may_pairs[m].b, elem_bytes, shift_amt, sline);
+                PirValueId pa_v = lv_emit_bin(mod, fn, alias_bid, PIR_OP_PTR_ADD, i64_ty, ptr0_ty, PIR_FLAG_NONE, ea, init_bytes, "vg_pa", sline);
+                PirValueId pb_v = lv_emit_bin(mod, fn, alias_bid, PIR_OP_PTR_ADD, i64_ty, ptr0_ty, PIR_FLAG_NONE, eb, init_bytes, "vg_pb", sline);
+                PirOperand ai = pir_op_val(lv_emit_un(mod, fn, alias_bid, PIR_OP_PTRTOINT, i64_ty, i64_ty, pir_op_val(pa_v, ptr0_ty), "vg_ai", sline), i64_ty);
+                PirOperand bi_op = pir_op_val(lv_emit_un(mod, fn, alias_bid, PIR_OP_PTRTOINT, i64_ty, i64_ty, pir_op_val(pb_v, ptr0_ty), "vg_bi", sline), i64_ty);
+                PirValueId d1 = lv_emit_bin(mod, fn, alias_bid, PIR_OP_SUB, i64_ty, i64_ty, PIR_FLAG_NONE, ai, bi_op, "vg_d1", sline);
+                PirValueId d2 = lv_emit_bin(mod, fn, alias_bid, PIR_OP_SUB, i64_ty, i64_ty, PIR_FLAG_NONE, bi_op, ai, "vg_d2", sline);
+                PirValueId ok1 = lv_emit_bin(mod, fn, alias_bid, PIR_OP_CMP_GE_U, i64_ty, i8_ty, PIR_FLAG_NONE, pir_op_val(d1, i64_ty), len_bytes, "vg_a1", sline);
+                PirValueId ok2 = lv_emit_bin(mod, fn, alias_bid, PIR_OP_CMP_GE_U, i64_ty, i8_ty, PIR_FLAG_NONE, pir_op_val(d2, i64_ty), len_bytes, "vg_a2", sline);
+                PirValueId pair_ok = lv_emit_bin(mod, fn, alias_bid, PIR_OP_AND, i8_ty, i8_ty, PIR_FLAG_NONE, pir_op_val(ok1, i8_ty), pir_op_val(ok2, i8_ty), "vg_aa", sline);
                 if (may_pairs[m].allow_equal) {
-                    PirValueId eq_v = lv_emit_bin(mod, fn, guard_bid, PIR_OP_CMP_EQ, i64_ty, i8_ty, PIR_FLAG_NONE, ai, bi_op, "vg_eq", sline);
-                    pair_ok = lv_emit_bin(mod, fn, guard_bid, PIR_OP_OR, i8_ty, i8_ty, PIR_FLAG_NONE, pir_op_val(pair_ok, i8_ty), pir_op_val(eq_v, i8_ty), "vg_ao", sline);
+                    PirValueId eq_v = lv_emit_bin(mod, fn, alias_bid, PIR_OP_CMP_EQ, i64_ty, i8_ty, PIR_FLAG_NONE, ai, bi_op, "vg_eq", sline);
+                    pair_ok = lv_emit_bin(mod, fn, alias_bid, PIR_OP_OR, i8_ty, i8_ty, PIR_FLAG_NONE, pir_op_val(pair_ok, i8_ty), pir_op_val(eq_v, i8_ty), "vg_ao", sline);
                 }
-                c_ok = lv_emit_bin(mod, fn, guard_bid, PIR_OP_AND, i8_ty, i8_ty, PIR_FLAG_NONE, pir_op_val(c_ok, i8_ty), pir_op_val(pair_ok, i8_ty), "vg_oka", sline);
+                c_ok = (c_ok == PIR_INVALID_ID)
+                    ? pair_ok
+                    : lv_emit_bin(mod, fn, alias_bid, PIR_OP_AND, i8_ty, i8_ty, PIR_FLAG_NONE, pir_op_val(c_ok, i8_ty), pir_op_val(pair_ok, i8_ty), "vg_oka", sline);
             }
             for (uint32_t im = 0u; im < inv_may_cnt; ++im) {
-                PirOperand ea = emit_vec_eff_base(mod, fn, guard_bid, &inv_may_pairs[im].store_desc, elem_bytes, shift_amt, sline);
-                PirValueId pa_v = lv_emit_bin(mod, fn, guard_bid, PIR_OP_PTR_ADD, i64_ty, ptr0_ty, PIR_FLAG_NONE, ea, init_bytes, "vg_isa", sline);
-                PirOperand ai = pir_op_val(lv_emit_un(mod, fn, guard_bid, PIR_OP_PTRTOINT, i64_ty, i64_ty, pir_op_val(pa_v, ptr0_ty), "vg_iai", sline), i64_ty);
-                PirOperand ip = lv_materialize_sym_base(mod, fn, guard_bid, inv_may_pairs[im].inv_ptr, ptr0_ty, sline);
-                PirOperand bi_op = pir_op_val(lv_emit_un(mod, fn, guard_bid, PIR_OP_PTRTOINT, i64_ty, i64_ty, ip, "vg_ibi", sline), i64_ty);
-                PirValueId d1 = lv_emit_bin(mod, fn, guard_bid, PIR_OP_SUB, i64_ty, i64_ty, PIR_FLAG_NONE, ai, bi_op, "vg_id1", sline);
-                PirValueId d2 = lv_emit_bin(mod, fn, guard_bid, PIR_OP_SUB, i64_ty, i64_ty, PIR_FLAG_NONE, bi_op, ai, "vg_id2", sline);
+                PirOperand ea = emit_vec_eff_base(mod, fn, alias_bid, &inv_may_pairs[im].store_desc, elem_bytes, shift_amt, sline);
+                PirValueId pa_v = lv_emit_bin(mod, fn, alias_bid, PIR_OP_PTR_ADD, i64_ty, ptr0_ty, PIR_FLAG_NONE, ea, init_bytes, "vg_isa", sline);
+                PirOperand ai = pir_op_val(lv_emit_un(mod, fn, alias_bid, PIR_OP_PTRTOINT, i64_ty, i64_ty, pir_op_val(pa_v, ptr0_ty), "vg_iai", sline), i64_ty);
+                PirOperand ip = lv_materialize_sym_base(mod, fn, alias_bid, inv_may_pairs[im].inv_ptr, ptr0_ty, sline);
+                PirOperand bi_op = pir_op_val(lv_emit_un(mod, fn, alias_bid, PIR_OP_PTRTOINT, i64_ty, i64_ty, ip, "vg_ibi", sline), i64_ty);
+                PirValueId d1 = lv_emit_bin(mod, fn, alias_bid, PIR_OP_SUB, i64_ty, i64_ty, PIR_FLAG_NONE, ai, bi_op, "vg_id1", sline);
+                PirValueId d2 = lv_emit_bin(mod, fn, alias_bid, PIR_OP_SUB, i64_ty, i64_ty, PIR_FLAG_NONE, bi_op, ai, "vg_id2", sline);
                 PirOperand inv_len = pir_op_imm_i((uint64_t)inv_may_pairs[im].inv_bytes, false, i64_ty);
-                PirValueId ok1 = lv_emit_bin(mod, fn, guard_bid, PIR_OP_CMP_GE_U, i64_ty, i8_ty, PIR_FLAG_NONE, pir_op_val(d1, i64_ty), inv_len, "vg_ia1", sline);
-                PirValueId ok2 = lv_emit_bin(mod, fn, guard_bid, PIR_OP_CMP_GE_U, i64_ty, i8_ty, PIR_FLAG_NONE, pir_op_val(d2, i64_ty), len_bytes, "vg_ia2", sline);
-                PirValueId pair_ok = lv_emit_bin(mod, fn, guard_bid, PIR_OP_AND, i8_ty, i8_ty, PIR_FLAG_NONE, pir_op_val(ok1, i8_ty), pir_op_val(ok2, i8_ty), "vg_iaa", sline);
-                c_ok = lv_emit_bin(mod, fn, guard_bid, PIR_OP_AND, i8_ty, i8_ty, PIR_FLAG_NONE, pir_op_val(c_ok, i8_ty), pir_op_val(pair_ok, i8_ty), "vg_iok", sline);
+                PirValueId ok1 = lv_emit_bin(mod, fn, alias_bid, PIR_OP_CMP_GE_U, i64_ty, i8_ty, PIR_FLAG_NONE, pir_op_val(d1, i64_ty), inv_len, "vg_ia1", sline);
+                PirValueId ok2 = lv_emit_bin(mod, fn, alias_bid, PIR_OP_CMP_GE_U, i64_ty, i8_ty, PIR_FLAG_NONE, pir_op_val(d2, i64_ty), len_bytes, "vg_ia2", sline);
+                PirValueId pair_ok = lv_emit_bin(mod, fn, alias_bid, PIR_OP_AND, i8_ty, i8_ty, PIR_FLAG_NONE, pir_op_val(ok1, i8_ty), pir_op_val(ok2, i8_ty), "vg_iaa", sline);
+                c_ok = (c_ok == PIR_INVALID_ID)
+                    ? pair_ok
+                    : lv_emit_bin(mod, fn, alias_bid, PIR_OP_AND, i8_ty, i8_ty, PIR_FLAG_NONE, pir_op_val(c_ok, i8_ty), pir_op_val(pair_ok, i8_ty), "vg_iok", sline);
             }
         }
 
@@ -1686,19 +2093,20 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
         gbr.targets[0].target    = vpre_bid;
         gbr.targets[0].arg_count = 0u;
         gbr.targets[1].target    = hdr_bid;
-        gbr.targets[1].args      = pir_alloc_ops(mod, 1u);
-        gbr.targets[1].args[0]   = iv_init;
-        gbr.targets[1].arg_count = 1u;
-        pir_fn_append_inst(fn, &fn->blocks.data[guard_bid].insts, gbr);
+        gbr.targets[1].args      = pir_alloc_ops(mod, hdr_nparams);
+        gbr.targets[1].args[iv_idx] = iv_init;
+        if (has_sec_iv) gbr.targets[1].args[sec_idx] = sec_init;
+        gbr.targets[1].arg_count = hdr_nparams;
+        pir_fn_append_inst(fn, &fn->blocks.data[end_guard_bid].insts, gbr);
         }
 
-        /* Preheader: compute vlimit = excl_limit - (step - 1) and splat loop-invariant operands. */
+        /* Preheader: compute vlimit = excl_limit - vlim_sub and splat loop-invariant operands. */
         PirValueId vlimit = pir_fn_new_val(mod, fn, "vlim", iv_ty, vpre_bid, PIR_INVALID_ID, 0u);
         PirInst i_vlim = pir_make_inst(PIR_OP_SUB, iv_ty, sline, 0u);
         i_vlim.flags = PIR_FLAG_NONE;
         i_vlim.operands = pir_alloc_ops(mod, 2u);
         i_vlim.operands[0] = excl_limit;
-        i_vlim.operands[1] = pir_op_imm_i((uint64_t)(step - 1u), false, iv_ty);
+        i_vlim.operands[1] = pir_op_imm_i(vlim_sub, false, iv_ty);
         i_vlim.operand_count = 2u;
         i_vlim.results[0] = vlimit;
         pir_fn_append_inst(fn, &fn->blocks.data[vpre_bid].insts, i_vlim);
@@ -1756,6 +2164,26 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
             tbr.targets[1].target    = exit_bid;
             tbr.targets[1].arg_count = 0u;
             pir_fn_append_inst(fn, &fn->blocks.data[vtail_bid].insts, tbr);
+        } else if (has_sec_iv) {
+            /* Compute secondary IV tail value = sec_init + (sec_ty)viv before falling into scalar hdr. */
+            PirBlockId vtail_bid = pir_fn_new_block(mod, fn, "vtail", sline);
+            vbr.targets[0].target    = vtail_bid;
+            vbr.targets[0].arg_count = 0u;
+            PirOperand viv_s = pir_op_val(viv, iv_ty);
+            if (sec_ty.u.scalar == PIR_SCALAR_I32 && iv_ty.u.scalar == PIR_SCALAR_I64) {
+                viv_s = pir_op_val(lv_emit_un(mod, fn, vtail_bid, PIR_OP_TRUNC, sec_ty, sec_ty, viv_s, "vts", sline), sec_ty);
+            } else if (sec_ty.u.scalar == PIR_SCALAR_I64 && iv_ty.u.scalar == PIR_SCALAR_I32) {
+                viv_s = pir_op_val(lv_emit_un(mod, fn, vtail_bid, is_signed ? PIR_OP_SEXT : PIR_OP_ZEXT, sec_ty, sec_ty, viv_s, "vts", sline), sec_ty);
+            }
+            PirValueId sec_tail = lv_emit_bin(mod, fn, vtail_bid, PIR_OP_ADD, sec_ty, sec_ty, PIR_FLAG_NONE,
+                                              sec_init, viv_s, "vtsec", sline);
+            PirInst tj = pir_make_inst(PIR_OP_JMP, pir_type_scalar(PIR_SCALAR_VOID), sline, 0u);
+            tj.targets[0].target        = hdr_bid;
+            tj.targets[0].args          = pir_alloc_ops(mod, 2u);
+            tj.targets[0].args[iv_idx]  = pir_op_val(viv, iv_ty);
+            tj.targets[0].args[sec_idx] = pir_op_val(sec_tail, sec_ty);
+            tj.targets[0].arg_count     = 2u;
+            pir_fn_append_inst(fn, &fn->blocks.data[vtail_bid].insts, tj);
         } else {
             vbr.targets[0].target    = hdr_bid;
             vbr.targets[0].args      = pir_alloc_ops(mod, 1u);
@@ -1779,16 +2207,29 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
         }
 
         PirValueId voff = viv64;
-        if (shift_amt > 0u) {
+        uint32_t voff_shift = shift_amt + ((loop_stride == 2u && iv_step == 1u) ? 1u : 0u);
+        if (voff_shift > 0u) {
             voff = pir_fn_new_val(mod, fn, "voff", i64_ty, vbody_bid, PIR_INVALID_ID, 0u);
             PirInst i_off = pir_make_inst(PIR_OP_SHL, i64_ty, sline, 0u);
             i_off.flags = PIR_FLAG_NONE;
             i_off.operands = pir_alloc_ops(mod, 2u);
             i_off.operands[0] = pir_op_val(viv64, i64_ty);
-            i_off.operands[1] = pir_op_imm_i((uint64_t)shift_amt, false, i64_ty);
+            i_off.operands[1] = pir_op_imm_i((uint64_t)voff_shift, false, i64_ty);
             i_off.operand_count = 2u;
             i_off.results[0] = voff;
             pir_fn_append_inst(fn, &fn->blocks.data[vbody_bid].insts, i_off);
+        }
+
+        PirOperand sec_byte_off;
+        memset(&sec_byte_off, 0, sizeof(sec_byte_off));
+        if (has_sec_iv) {
+            PirOperand s0_64 = (sec_ty.u.scalar == PIR_SCALAR_I32)
+                ? pir_op_val(lv_emit_un(mod, fn, vpre_bid, PIR_OP_SEXT, i64_ty, i64_ty, sec_init, "vs64", sline), i64_ty)
+                : sec_init;
+            sec_byte_off = (voff_shift > 0u)
+                ? pir_op_val(lv_emit_bin(mod, fn, vpre_bid, PIR_OP_SHL, i64_ty, i64_ty, PIR_FLAG_NONE,
+                                         s0_64, pir_op_imm_i((uint64_t)voff_shift, false, i64_ty), "vsb", sline), i64_ty)
+                : s0_64;
         }
 
         /* Cache `(base + row_off*elem_bytes) + voff` once per unique (base, row_off) pair,
@@ -1845,11 +2286,19 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
             PirInst orig = fn->insts.data[body_iids[j]];
 
             if (orig.op == PIR_OP_LOAD || orig.op == PIR_OP_STORE) {
-                /* Compute adj_base + voff once per unique (base, row_off) tuple */
+                /* For stride-2 pairs: emit paired load at min(j_lo, j_hi) so both results are
+                 * ready before either use, and paired store at max(j_lo, j_hi) after both values
+                 * are defined. */
+                if (loop_stride == 2u) {
+                    if (orig.op == PIR_OP_LOAD && j > binfo[j].pair_other) continue;
+                    if (orig.op == PIR_OP_STORE && j < binfo[j].pair_other) continue;
+                }
+                /* Compute adj_base + voff once per unique (base, row_off, row_shift) tuple */
                 MemAccessDesc cur_desc;
                 cur_desc.base        = binfo[j].mem_base;
                 cur_desc.row_off     = binfo[j].mem_row_off;
                 cur_desc.has_row_off = binfo[j].has_row_off;
+                cur_desc.row_shift   = binfo[j].row_shift;
                 cur_desc.delta       = 0;
                 uint32_t bi = nuniq_bases;
                 for (uint32_t k = 0u; k < nuniq_bases; ++k) {
@@ -1861,6 +2310,10 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                     PirType bptr_ty = base_ptr_type_of(mod, fn, cur_desc.base);
                     PirOperand eff_base = emit_vec_eff_base(mod, fn, vpre_bid, &cur_desc,
                                                             elem_bytes, shift_amt, sline);
+                    if (has_sec_iv) {
+                        eff_base = pir_op_val(lv_emit_bin(mod, fn, vpre_bid, PIR_OP_PTR_ADD, i64_ty, bptr_ty,
+                                                          PIR_FLAG_NONE, eff_base, sec_byte_off, "vsbp", sline), bptr_ty);
+                    }
                     PirValueId bp = pir_fn_new_val(mod, fn, "vbp", bptr_ty, vbody_bid, PIR_INVALID_ID, 0u);
                     PirInst pa = pir_make_inst(PIR_OP_PTR_ADD, i64_ty, orig.src_line, orig.loc_idx);
                     /* Never fabricate [inbounds]: base may have been pre-shifted out of bounds
@@ -1884,6 +2337,88 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                  * vector alignment; scalar align > elem_bytes also cannot hold across adjacent
                  * unit-stride elements without runtime peeling, so clamp to elem_bytes. */
                 uint32_t vec_align = pir_clamp_vec_align(orig.align, elem_bytes);
+
+                if (loop_stride == 2u) {
+                    uint32_t j_lo = binfo[j].pair_is_hi ? binfo[j].pair_other : j;
+                    uint32_t j_hi = binfo[j].pair_is_hi ? j : binfo[j].pair_other;
+                    PirInst orig_lo = fn->insts.data[body_iids[j_lo]];
+                    PirInst orig_hi = fn->insts.data[body_iids[j_hi]];
+                    int64_t delta_bytes = binfo[j_lo].mem_delta * (int64_t)elem_bytes;
+                    uint32_t pair_align = pir_clamp_vec_align(orig_lo.align, elem_bytes);
+                    for (uint32_t u = 0u; u < unroll; ++u) {
+                        int64_t off0 = delta_bytes + (int64_t)(u * 2u * vec_bytes);
+                        int64_t off1 = off0 + (int64_t)vec_bytes;
+                        PirValueId p0 = base_ptrs[bi];
+                        if (off0 != 0) {
+                            p0 = lv_emit_bin(mod, fn, vbody_bid, PIR_OP_PTR_ADD, i64_ty, bptr_ty,
+                                             PIR_FLAG_NONE, pir_op_val(p0, bptr_ty),
+                                             pir_op_imm_i(off0 < 0 ? (UINT64_C(0) - (uint64_t)off0) : (uint64_t)off0,
+                                                          off0 < 0, i64_ty),
+                                             "vbp", orig.src_line);
+                        }
+                        PirValueId p1 = lv_emit_bin(mod, fn, vbody_bid, PIR_OP_PTR_ADD, i64_ty, bptr_ty,
+                                                    PIR_FLAG_NONE, pir_op_val(base_ptrs[bi], bptr_ty),
+                                                    pir_op_imm_i(off1 < 0 ? (UINT64_C(0) - (uint64_t)off1) : (uint64_t)off1,
+                                                                 off1 < 0, i64_ty),
+                                                    "vbp", orig.src_line);
+                        if (orig.op == PIR_OP_LOAD) {
+                            PirValueId v0 = pir_fn_new_val(mod, fn, "vld", vty, vbody_bid, PIR_INVALID_ID, 0u);
+                            PirInst ld0 = pir_make_inst(PIR_OP_LOAD, vty, orig_lo.src_line, orig_lo.loc_idx);
+                            ld0.align = pair_align; ld0.operands = pir_alloc_ops(mod, 1u);
+                            ld0.operands[0] = pir_op_val(p0, bptr_ty); ld0.operand_count = 1u; ld0.results[0] = v0;
+                            pir_fn_append_inst(fn, &fn->blocks.data[vbody_bid].insts, ld0);
+
+                            PirValueId v1 = pir_fn_new_val(mod, fn, "vld", vty, vbody_bid, PIR_INVALID_ID, 0u);
+                            PirInst ld1 = pir_make_inst(PIR_OP_LOAD, vty, orig_hi.src_line, orig_hi.loc_idx);
+                            ld1.align = pair_align; ld1.operands = pir_alloc_ops(mod, 1u);
+                            ld1.operands[0] = pir_op_val(p1, bptr_ty); ld1.operand_count = 1u; ld1.results[0] = v1;
+                            pir_fn_append_inst(fn, &fn->blocks.data[vbody_bid].insts, ld1);
+
+                            vmap[u][orig_lo.results[0]] = lv_emit_shuffle(mod, fn, vbody_bid, vty, v0, v1,
+                                                                          vf, 0u, "vuzp1", orig_lo.src_line, orig_lo.loc_idx);
+                            vmap[u][orig_hi.results[0]] = lv_emit_shuffle(mod, fn, vbody_bid, vty, v0, v1,
+                                                                          vf, 1u, "vuzp2", orig_hi.src_line, orig_hi.loc_idx);
+                        } else {
+                            PirOperand sv_lo = orig_lo.operands[0];
+                            PirOperand sv_hi = orig_hi.operands[0];
+                            PirValueId vlo_in = PIR_INVALID_ID, vhi_in = PIR_INVALID_ID;
+                            if (sv_lo.kind == PIR_OPER_VAL && sv_lo.u.val < orig_nvals && vmap[u][sv_lo.u.val] != PIR_INVALID_ID) {
+                                vlo_in = vmap[u][sv_lo.u.val];
+                            } else {
+                                if (sv_lo.kind == PIR_OPER_VAL && sv_lo.u.val < orig_nvals && inv_map[sv_lo.u.val] != PIR_INVALID_ID) {
+                                    sv_lo.u.val = inv_map[sv_lo.u.val];
+                                }
+                                vlo_in = get_or_emit_splat(mod, fn, vpre_bid, splats, &nsplats, 64u, sv_lo, vty, sline);
+                            }
+                            if (sv_hi.kind == PIR_OPER_VAL && sv_hi.u.val < orig_nvals && vmap[u][sv_hi.u.val] != PIR_INVALID_ID) {
+                                vhi_in = vmap[u][sv_hi.u.val];
+                            } else {
+                                if (sv_hi.kind == PIR_OPER_VAL && sv_hi.u.val < orig_nvals && inv_map[sv_hi.u.val] != PIR_INVALID_ID) {
+                                    sv_hi.u.val = inv_map[sv_hi.u.val];
+                                }
+                                vhi_in = get_or_emit_splat(mod, fn, vpre_bid, splats, &nsplats, 64u, sv_hi, vty, sline);
+                            }
+                            PirValueId z0 = lv_emit_shuffle(mod, fn, vbody_bid, vty, vlo_in, vhi_in,
+                                                            vf, 2u, "vzip1", orig_lo.src_line, orig_lo.loc_idx);
+                            PirValueId z1 = lv_emit_shuffle(mod, fn, vbody_bid, vty, vlo_in, vhi_in,
+                                                            vf, 3u, "vzip2", orig_hi.src_line, orig_hi.loc_idx);
+
+                            PirInst st0 = pir_make_inst(PIR_OP_STORE, vty, orig_lo.src_line, orig_lo.loc_idx);
+                            st0.align = pair_align; st0.operands = pir_alloc_ops(mod, 2u);
+                            st0.operands[0] = pir_op_val(z0, vty); st0.operands[1] = pir_op_val(p0, bptr_ty);
+                            st0.operand_count = 2u;
+                            pir_fn_append_inst(fn, &fn->blocks.data[vbody_bid].insts, st0);
+
+                            PirInst st1 = pir_make_inst(PIR_OP_STORE, vty, orig_hi.src_line, orig_hi.loc_idx);
+                            st1.align = pair_align; st1.operands = pir_alloc_ops(mod, 2u);
+                            st1.operands[0] = pir_op_val(z1, vty); st1.operands[1] = pir_op_val(p1, bptr_ty);
+                            st1.operand_count = 2u;
+                            pir_fn_append_inst(fn, &fn->blocks.data[vbody_bid].insts, st1);
+                        }
+                    }
+                    continue;
+                }
+
                 int64_t delta_bytes = binfo[j].mem_delta * (int64_t)elem_bytes;
                 for (uint32_t u = 0u; u < unroll; ++u) {
                     PirValueId mem_ptr = base_ptrs[bi];
@@ -1979,13 +2514,13 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
         pre_jmp.targets[0].arg_count = 1u;
         pir_fn_append_inst(fn, &fn->blocks.data[vpre_bid].insts, pre_jmp);
 
-        /* Advance viv += step and jump back to vhdr_bid. */
+        /* Advance viv += iv_inc and jump back to vhdr_bid. */
         PirValueId viv_next = pir_fn_new_val(mod, fn, "viv1", iv_ty, vbody_bid, PIR_INVALID_ID, 0u);
         PirInst i_step = pir_make_inst(PIR_OP_ADD, iv_ty, sline, 0u);
         i_step.flags = PIR_FLAG_NONE;
         i_step.operands = pir_alloc_ops(mod, 2u);
         i_step.operands[0] = pir_op_val(viv, iv_ty);
-        i_step.operands[1] = pir_op_imm_i((uint64_t)step, false, iv_ty);
+        i_step.operands[1] = pir_op_imm_i((uint64_t)iv_inc, false, iv_ty);
         i_step.operand_count = 2u;
         i_step.results[0] = viv_next;
         pir_fn_append_inst(fn, &fn->blocks.data[vbody_bid].insts, i_step);
@@ -2004,6 +2539,8 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
 
     free(store_descs);
     free(load_descs);
+    free(store_bidx);
+    free(load_bidx);
     free(binfo);
     free(in_body_val);
     free(is_addr_inst);
@@ -2014,6 +2551,8 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
 cleanup:
     free(store_descs);
     free(load_descs);
+    free(store_bidx);
+    free(load_bidx);
     free(binfo);
     free(in_body_val);
     free(is_addr_inst);
@@ -2190,7 +2729,8 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
     const PirBlock *body = &fn->blocks.data[body_bid];
     uint32_t hdr_real  = pir_block_non_dbg_count(fn, hdr);
     uint32_t body_real = pir_block_non_dbg_count(fn, body);
-    if (hdr->params.len != 2u || hdr_real < 2u || hdr_real > 5u) return false;
+    const uint32_t hdr_nparams = hdr->params.len;
+    if ((hdr_nparams != 2u && hdr_nparams != 3u) || hdr_real < 2u || hdr_real > 5u) return false;
     if (cfg->preds[hdr_bid].len != 2u) return false;
     if (body->params.len != 0u || body_real < 4u || body_real > 48u ||
         cfg->preds[body_bid].len != 1u || cfg->preds[body_bid].data[0] != hdr_bid) return false;
@@ -2204,11 +2744,11 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
     PirInstId ep_term_id = ep_blk->insts.data[ep_blk->insts.len - 1u];
     const PirInst *ep_term = &fn->insts.data[ep_term_id];
     if (ep_term->op != PIR_OP_JMP || ep_term->targets[0].target != hdr_bid ||
-        ep_term->targets[0].arg_count != 2u) return false;
+        ep_term->targets[0].arg_count != hdr_nparams) return false;
 
     const PirInst *bterm = &fn->insts.data[body->insts.data[body->insts.len - 1u]];
     if (bterm->op != PIR_OP_JMP || bterm->targets[0].target != hdr_bid ||
-        bterm->targets[0].arg_count != 2u) return false;
+        bterm->targets[0].arg_count != hdr_nparams) return false;
 
     /* Match header terminator `cmp + br` (preceded optionally by zext for u16 IV). */
     uint32_t hcmp_idx = 0u;
@@ -2230,7 +2770,7 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
     PirValueId iv_hdr_ext = PIR_INVALID_ID;
     PirInstId  hdr_limit_zext_id = PIR_INVALID_ID;
 
-    for (uint32_t k = 0u; k < 2u; ++k) {
+    for (uint32_t k = 0u; k < hdr_nparams; ++k) {
         if (hdr->params.data[k] == cmp_lhs) {
             PirType t = fn->values.data[cmp_lhs].type;
             if (t.kind == PIR_TYPE_SCALAR &&
@@ -2240,7 +2780,7 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
             }
         }
     }
-    if (iv_idx == UINT32_MAX) {
+    if (iv_idx == UINT32_MAX && hdr_nparams == 2u) {
         /* Check counted non-wrapping u16 IV: %iv32 = zext.i32 %iv_i16 inside hdr. */
         if (cmp_lhs < fn->values.len && fn->values.data[cmp_lhs].def_block == hdr_bid &&
             fn->values.data[cmp_lhs].def_inst != PIR_INVALID_ID) {
@@ -2301,7 +2841,55 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
         return false;
     }
 
-    uint32_t acc_idx = 1u - iv_idx;
+    /* Identify optional secondary lockstep IV (3-param header: iv_trip, sec_iv, acc). */
+    bool has_sec_iv = (hdr_nparams == 3u);
+    uint32_t acc_idx = 0u, sec_idx = UINT32_MAX;
+    PirValueId sec_iv = PIR_INVALID_ID;
+    PirType    sec_ty = pir_type_scalar(PIR_SCALAR_VOID);
+    PirOperand sec_init;
+    memset(&sec_init, 0, sizeof(sec_init));
+    PirInstId  sec_step_id = PIR_INVALID_ID;
+    if (!has_sec_iv) {
+        acc_idx = 1u - iv_idx;
+    } else {
+        int64_t iv0_c = 0;
+        if (!op_is_imm_i64(fn, ep_term->targets[0].args[iv_idx], &iv0_c) || iv0_c != 0) return false;
+        /* Among the two non-iv_idx params, find the lockstep +1 integer secondary IV. */
+        uint32_t rem[2], rn = 0u;
+        for (uint32_t k = 0u; k < 3u; ++k) {
+            if (k != iv_idx) rem[rn++] = k;
+        }
+        for (uint32_t r = 0u; r < 2u; ++r) {
+            uint32_t ci = rem[r];
+            PirValueId cv = hdr->params.data[ci];
+            PirType ct = fn->values.data[cv].type;
+            if (ct.kind != PIR_TYPE_SCALAR ||
+                (ct.u.scalar != PIR_SCALAR_I32 && ct.u.scalar != PIR_SCALAR_I64)) continue;
+            if (bterm->targets[0].args[ci].kind != PIR_OPER_VAL) continue;
+            PirValueId cn = bterm->targets[0].args[ci].u.val;
+            if (cn >= fn->values.len || fn->values.data[cn].def_block != body_bid ||
+                fn->values.data[cn].def_inst == PIR_INVALID_ID) continue;
+            PirInstId sid = fn->values.data[cn].def_inst;
+            const PirInst *ss = &fn->insts.data[sid];
+            uint64_t sc = 0u;
+            if (ss->op == PIR_OP_ADD && (ss->flags & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) == 0u &&
+                ((ss->operands[0].kind == PIR_OPER_VAL && ss->operands[0].u.val == cv &&
+                  op_is_imm_u64(ss->operands[1], &sc) && sc == 1u) ||
+                 (ss->operands[1].kind == PIR_OPER_VAL && ss->operands[1].u.val == cv &&
+                  op_is_imm_u64(ss->operands[0], &sc) && sc == 1u))) {
+                sec_idx     = ci;
+                acc_idx     = rem[1u - r];
+                sec_iv      = cv;
+                sec_ty      = ct;
+                sec_init    = ep_term->targets[0].args[ci];
+                sec_step_id = sid;
+                break;
+            }
+        }
+        if (sec_idx == UINT32_MAX || !operand_outside_loop(fn, loop, sec_init)) return false;
+        if (lv_hdr_has_external_uses(fn, hdr_bid, body_bid, hdr->params.data[acc_idx])) return false;
+    }
+
     PirValueId iv  = hdr->params.data[iv_idx];
     PirValueId acc = hdr->params.data[acc_idx];
     PirType iv_ty  = fn->values.data[iv].type;
@@ -2309,6 +2897,8 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
     uint32_t acc_bytes = 0u, vf = 0u;
     if (!is_vectorizable_elem_type(target, acc_ty, &acc_bytes, &vf)) return false;
     bool acc_is_float = pir_type_is_float(acc_ty);
+    const PirValueId addr_iv     = has_sec_iv ? sec_iv : iv;
+    const bool       addr_signed = has_sec_iv ? true : is_signed;
 
     PirOperand iv_init  = ep_term->targets[0].args[iv_idx];
     PirOperand acc_init = ep_term->targets[0].args[acc_idx];
@@ -2434,10 +3024,15 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
     if (!check_no_external_uses(fn, body_bid, NULL)) return false;
 
     /* Mark the pure body DAG feeding `red_rhs` (walking backwards). */
-    uint8_t *in_dag = (uint8_t *)calloc(nb + 1u, sizeof(uint8_t));
-    PirOperand *load_base = (PirOperand *)calloc(nb + 1u, sizeof(PirOperand));
-    uint32_t   *load_eb   = (uint32_t *)calloc(nb + 1u, sizeof(uint32_t));
-    if (!in_dag || !load_base || !load_eb) abort();
+    uint8_t       *in_dag    = (uint8_t *)calloc(nb + 1u, sizeof(uint8_t));
+    MemAccessDesc *load_desc = (MemAccessDesc *)calloc(nb + 1u, sizeof(MemAccessDesc));
+    uint32_t      *load_eb   = (uint32_t *)calloc(nb + 1u, sizeof(uint32_t));
+    bool    has_narrow_delta = false;
+    int64_t min_narrow_delta = 0;
+    int64_t max_narrow_delta = 0;
+    bool    has_zext_signed  = false;
+    int64_t min_zext_delta   = INT64_MAX;
+    if (!in_dag || !load_desc || !load_eb) abort();
 
     if (!red_is_fma && (red_rhs.kind != PIR_OPER_VAL || red_rhs.u.val >= fn->values.len ||
                         fn->values.data[red_rhs.u.val].def_block != body_bid)) {
@@ -2487,9 +3082,47 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
 
             if (ins->op == PIR_OP_LOAD) {
                 uint32_t eb = pir_scalar_bits(ins->ty.u.scalar, 8u) / 8u;
-                if (!red_match_load_ptr(mod, fn, loop, body_bid, iv, iv_is_u16, is_signed, eb,
-                                        ins->operands[0], &load_base[j])) {
-                    goto red_fail;
+                if (iv_is_u16) {
+                    if (!red_match_load_ptr(mod, fn, loop, body_bid, iv, true, is_signed, eb,
+                                            ins->operands[0], &load_desc[j].base)) {
+                        goto red_fail;
+                    }
+                } else {
+                    PirOperand base, row_off;
+                    bool has_row_off = false, narrow_shift = false, zext_signed = false;
+                    uint8_t row_shift = 0u;
+                    uint32_t elem_stride = 1u, narrow_scale = 1u;
+                    int64_t delta = 0, narrow_delta = 0;
+                    PirInstId pa_id, pa2_id, off1, off2, off3, off4, off5, off6;
+                    if (!match_unit_stride_ptr(mod, fn, loop, body_bid, addr_iv, addr_signed, eb,
+                                               false, ins->operands[0],
+                                               &base, &row_off, &has_row_off, &row_shift, &elem_stride,
+                                               &delta, &narrow_delta, &narrow_shift, &narrow_scale,
+                                               &zext_signed, &pa_id, &pa2_id,
+                                               &off1, &off2, &off3, &off4, &off5, &off6)) {
+                        goto red_fail;
+                    }
+                    if (elem_stride != 1u || narrow_scale > 1u) goto red_fail;
+                    if (narrow_shift && has_row_off) goto red_fail;
+                    if (zext_signed) {
+                        has_zext_signed = true;
+                        int64_t zd = narrow_shift ? narrow_delta : 0;
+                        if (zd < min_zext_delta) min_zext_delta = zd;
+                        if (narrow_shift && narrow_delta > 0) {
+                            has_narrow_delta = true;
+                            if (narrow_delta > max_narrow_delta) max_narrow_delta = narrow_delta;
+                        }
+                    }
+                    if (narrow_shift && narrow_delta != 0) {
+                        has_narrow_delta = true;
+                        if (narrow_delta < min_narrow_delta) min_narrow_delta = narrow_delta;
+                        if (narrow_delta > max_narrow_delta) max_narrow_delta = narrow_delta;
+                    }
+                    load_desc[j].base        = base;
+                    load_desc[j].row_off     = row_off;
+                    load_desc[j].has_row_off = has_row_off;
+                    load_desc[j].row_shift   = row_shift;
+                    load_desc[j].delta       = delta;
                 }
                 load_eb[j] = eb;
                 load_cnt++;
@@ -2520,7 +3153,7 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
             for (uint32_t k = 0u; k < ins->operand_count; ++k) {
                 PirOperand op = ins->operands[k];
                 if (op.kind == PIR_OPER_VAL && op.u.val == acc) goto red_fail; /* extra acc dependence */
-                if (op.kind == PIR_OPER_VAL && op.u.val == iv) goto red_fail;
+                if (op.kind == PIR_OPER_VAL && (op.u.val == iv || (has_sec_iv && op.u.val == sec_iv))) goto red_fail;
                 if (operand_outside_loop(fn, loop, op)) continue;
                 if (op.kind != PIR_OPER_VAL || op.u.val >= fn->values.len ||
                     fn->values.data[op.u.val].def_block != body_bid) goto red_fail;
@@ -2547,7 +3180,7 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
                 goto red_fail;
             }
             if (in_dag[j] ||
-                iid == iv_step_id || iid == iv_trunc_id ||
+                iid == iv_step_id || iid == iv_trunc_id || iid == sec_step_id ||
                 iid == red_inst_id || iid == acc_ext_id ||
                 iid == red_trunc_id || iid == rhs_ext_id ||
                 pir_inst_is_dbg(ins)) {
@@ -2615,7 +3248,7 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
             h_exit_bt.args = ea;
         }
         uint64_t exact_trips = 0u;
-        bool exact_const = (!iv_is_u16 &&
+        bool exact_const = (!iv_is_u16 && !has_sec_iv && !has_narrow_delta && !has_zext_signed &&
                             loop_const_trip_count(fn, iv_ty, eff_signed, is_inclusive,
                                                   iv_init, limit_outside_op, true, &exact_trips));
         bool bypass_hdr = (exact_const && exact_trips >= (uint64_t)step &&
@@ -2694,14 +3327,60 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
                                pir_op_val(c_go, i8_ty), pir_op_val(c_max, i8_ty), "rv_gom", sline);
         }
 
+        /* Guard against i32 wraparound for narrow delta / zext / secondary lockstep i32 IV. */
+        if (has_sec_iv && sec_ty.u.scalar == PIR_SCALAR_I32) {
+            PirOperand s0_64 = pir_op_val(
+                lv_emit_un(mod, fn, guard_bid, PIR_OP_SEXT, i64_ty, i64_ty, sec_init, "rv_s0", sline), i64_ty);
+            PirValueId c_sm = lv_emit_bin(mod, fn, guard_bid, PIR_OP_CMP_LE_U, i64_ty, i8_ty, PIR_FLAG_NONE,
+                                          pir_op_val(rem_cnt, i64_ty),
+                                          pir_op_imm_i(UINT64_C(0x7FFFFFFF), false, i64_ty), "rv_sm", sline);
+            int64_t lo_adj = has_narrow_delta ? min_narrow_delta : 0;
+            int64_t hi_adj = (has_narrow_delta ? max_narrow_delta : 0) - 1;
+            int64_t lo_lim = -2147483648LL - lo_adj;
+            if (has_zext_signed && -min_zext_delta > lo_lim) lo_lim = -min_zext_delta;
+            PirValueId c_slo = lv_emit_bin(mod, fn, guard_bid, PIR_OP_CMP_GE_S, i64_ty, i8_ty, PIR_FLAG_NONE,
+                                           s0_64, pir_op_imm_i(lo_lim < 0 ? (uint64_t)(-lo_lim) : (uint64_t)lo_lim, lo_lim < 0, i64_ty),
+                                           "rv_slo", sline);
+            PirValueId end_s = lv_emit_bin(mod, fn, guard_bid, PIR_OP_ADD, i64_ty, i64_ty, PIR_FLAG_NONE,
+                                           s0_64, pir_op_val(rem_cnt, i64_ty), "rv_send", sline);
+            PirValueId c_shi = lv_emit_bin(mod, fn, guard_bid, PIR_OP_CMP_LE_S, i64_ty, i8_ty, PIR_FLAG_NONE,
+                                           pir_op_val(end_s, i64_ty),
+                                           pir_op_imm_i((uint64_t)(2147483647LL - hi_adj), false, i64_ty), "rv_shi", sline);
+            PirValueId c_s1 = lv_emit_bin(mod, fn, guard_bid, PIR_OP_AND, i8_ty, i8_ty, PIR_FLAG_NONE,
+                                          pir_op_val(c_sm, i8_ty), pir_op_val(c_slo, i8_ty), "rv_s1", sline);
+            PirValueId c_s2 = lv_emit_bin(mod, fn, guard_bid, PIR_OP_AND, i8_ty, i8_ty, PIR_FLAG_NONE,
+                                          pir_op_val(c_s1, i8_ty), pir_op_val(c_shi, i8_ty), "rv_s2", sline);
+            c_go = lv_emit_bin(mod, fn, guard_bid, PIR_OP_AND, i8_ty, i8_ty, PIR_FLAG_NONE,
+                               pir_op_val(c_go, i8_ty), pir_op_val(c_s2, i8_ty), "rv_gos", sline);
+        } else if (!has_sec_iv && (has_narrow_delta || has_zext_signed) && iv_ty.u.scalar == PIR_SCALAR_I32) {
+            int64_t lo_adj = has_narrow_delta ? min_narrow_delta : 0;
+            int64_t hi_adj = (has_narrow_delta ? max_narrow_delta : 0) - 1;
+            int64_t lo_lim = eff_signed ? (-2147483648LL - lo_adj) : (-lo_adj);
+            if (eff_signed && has_zext_signed && -min_zext_delta > lo_lim) lo_lim = -min_zext_delta;
+            int64_t hi_lim = (eff_signed ? 2147483647LL : 4294967295LL) - hi_adj;
+            PirValueId c_dlo = lv_emit_bin(mod, fn, guard_bid, PIR_OP_CMP_GE_S, i64_ty, i8_ty, PIR_FLAG_NONE,
+                                           iv0_64, pir_op_imm_i(lo_lim < 0 ? (uint64_t)(-lo_lim) : (uint64_t)lo_lim, lo_lim < 0, i64_ty),
+                                           "rv_dlo", sline);
+            PirValueId end_i = lv_emit_bin(mod, fn, guard_bid, PIR_OP_ADD, i64_ty, i64_ty, PIR_FLAG_NONE,
+                                           iv0_64, pir_op_val(rem_cnt, i64_ty), "rv_iend", sline);
+            PirValueId c_dhi = lv_emit_bin(mod, fn, guard_bid, PIR_OP_CMP_LE_S, i64_ty, i8_ty, PIR_FLAG_NONE,
+                                           pir_op_val(end_i, i64_ty),
+                                           pir_op_imm_i((uint64_t)hi_lim, false, i64_ty), "rv_dhi", sline);
+            PirValueId c_db = lv_emit_bin(mod, fn, guard_bid, PIR_OP_AND, i8_ty, i8_ty, PIR_FLAG_NONE,
+                                          pir_op_val(c_dlo, i8_ty), pir_op_val(c_dhi, i8_ty), "rv_db", sline);
+            c_go = lv_emit_bin(mod, fn, guard_bid, PIR_OP_AND, i8_ty, i8_ty, PIR_FLAG_NONE,
+                               pir_op_val(c_go, i8_ty), pir_op_val(c_db, i8_ty), "rv_god", sline);
+        }
+
         PirInst gbr = pir_make_inst(PIR_OP_BR, void_ty, sline, 0u);
         gbr.operands = pir_alloc_ops(mod, 1u); gbr.operands[0] = pir_op_val(c_go, i8_ty); gbr.operand_count = 1u;
         gbr.targets[0].target = vpre_bid;
         gbr.targets[1].target = hdr_bid;
-        gbr.targets[1].args   = pir_alloc_ops(mod, 2u);
+        gbr.targets[1].args   = pir_alloc_ops(mod, hdr_nparams);
         gbr.targets[1].args[iv_idx]  = iv_init;
         gbr.targets[1].args[acc_idx] = acc_init;
-        gbr.targets[1].arg_count = 2u;
+        if (has_sec_iv) gbr.targets[1].args[sec_idx] = sec_init;
+        gbr.targets[1].arg_count = hdr_nparams;
         pir_fn_append_inst(fn, &fn->blocks.data[guard_bid].insts, gbr);
 
         /* vpre: compute vend = iv0_64 + (rem_cnt & ~(step - 1)), splat identity vector */
@@ -2762,6 +3441,14 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
             for (uint32_t v = 0u; v < orig_nvals; ++v) vmap[u][v] = PIR_INVALID_ID;
         }
 
+        PirOperand sec0_64;
+        memset(&sec0_64, 0, sizeof(sec0_64));
+        if (has_sec_iv) {
+            sec0_64 = (sec_ty.u.scalar == PIR_SCALAR_I32)
+                ? pir_op_val(lv_emit_un(mod, fn, vpre_bid, PIR_OP_SEXT, i64_ty, i64_ty, sec_init, "rv_s64", sline), i64_ty)
+                : sec_init;
+        }
+
         for (uint32_t j = 0u; j < nb; ++j) {
             if (!in_dag[j]) continue;
             PirInst orig = fn->insts.data[body_iids[j]];
@@ -2769,7 +3456,7 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
             PirType vty = pir_type_vec(vvt);
             if (orig.op == PIR_OP_LOAD) {
                 uint32_t eb = load_eb[j];
-                uint64_t sh = (eb == 2u) ? 1u : (eb == 4u) ? 2u : (eb == 8u) ? 3u : 0u;
+                uint32_t sh = (eb == 2u) ? 1u : (eb == 4u) ? 2u : (eb == 8u) ? 3u : 0u;
                 PirValueId boff = viv;
                 if (sh > 0u) {
                     boff = pir_fn_new_val(mod, fn, "rv_off", i64_ty, vbody_bid, PIR_INVALID_ID, 0u);
@@ -2777,12 +3464,20 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
                     is.flags = PIR_FLAG_NONE;
                     is.operands = pir_alloc_ops(mod, 2u);
                     is.operands[0] = pir_op_val(viv, i64_ty);
-                    is.operands[1] = pir_op_imm_i(sh, false, i64_ty);
+                    is.operands[1] = pir_op_imm_i((uint64_t)sh, false, i64_ty);
                     is.operand_count = 2u; is.results[0] = boff;
                     pir_fn_append_inst(fn, &fn->blocks.data[vbody_bid].insts, is);
                 }
-                PirType bptr_ty = base_ptr_type_of(mod, fn, load_base[j]);
-                PirOperand eff_base = lv_materialize_sym_base(mod, fn, vbody_bid, load_base[j], bptr_ty, orig.src_line);
+                PirType bptr_ty = base_ptr_type_of(mod, fn, load_desc[j].base);
+                PirOperand eff_base = emit_vec_eff_base(mod, fn, vpre_bid, &load_desc[j], eb, sh, orig.src_line);
+                if (has_sec_iv) {
+                    PirOperand sb = (sh > 0u)
+                        ? pir_op_val(lv_emit_bin(mod, fn, vpre_bid, PIR_OP_SHL, i64_ty, i64_ty, PIR_FLAG_NONE,
+                                                 sec0_64, pir_op_imm_i((uint64_t)sh, false, i64_ty), "rv_sb", orig.src_line), i64_ty)
+                        : sec0_64;
+                    eff_base = pir_op_val(lv_emit_bin(mod, fn, vpre_bid, PIR_OP_PTR_ADD, i64_ty, bptr_ty,
+                                                      PIR_FLAG_NONE, eff_base, sb, "rv_sbp", orig.src_line), bptr_ty);
+                }
                 PirValueId bp = pir_fn_new_val(mod, fn, "rv_bp", bptr_ty, vbody_bid, PIR_INVALID_ID, 0u);
                 PirInst pa = pir_make_inst(PIR_OP_PTR_ADD, i64_ty, orig.src_line, orig.loc_idx);
                 pa.operands = pir_alloc_ops(mod, 2u);
@@ -2966,10 +3661,19 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
 
             PirInst ej = pir_make_inst(PIR_OP_JMP, void_ty, sline, 0u);
             ej.targets[0].target = hdr_bid;
-            ej.targets[0].args   = pir_alloc_ops(mod, 2u);
+            ej.targets[0].args   = pir_alloc_ops(mod, hdr_nparams);
             ej.targets[0].args[iv_idx]  = iv_tail;
             ej.targets[0].args[acc_idx] = pir_op_val(acc_mid, acc_ty);
-            ej.targets[0].arg_count = 2u;
+            if (has_sec_iv) {
+                PirOperand viv_s = pir_op_val(viv, i64_ty);
+                if (sec_ty.u.scalar == PIR_SCALAR_I32) {
+                    viv_s = pir_op_val(lv_emit_un(mod, fn, vexit_bid, PIR_OP_TRUNC, sec_ty, sec_ty, viv_s, "rv_st", sline), sec_ty);
+                }
+                PirValueId sec_tail = lv_emit_bin(mod, fn, vexit_bid, PIR_OP_ADD, sec_ty, sec_ty, PIR_FLAG_NONE,
+                                                  sec_init, viv_s, "rv_sect", sline);
+                ej.targets[0].args[sec_idx] = pir_op_val(sec_tail, sec_ty);
+            }
+            ej.targets[0].arg_count = hdr_nparams;
             pir_fn_append_inst(fn, &fn->blocks.data[vexit_bid].insts, ej);
         }
 
@@ -2977,13 +3681,13 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
     }
 
     free(in_dag);
-    free(load_base);
+    free(load_desc);
     free(load_eb);
     return true;
 
 red_fail:
     free(in_dag);
-    free(load_base);
+    free(load_desc);
     free(load_eb);
     return false;
 }

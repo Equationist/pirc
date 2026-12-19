@@ -954,7 +954,9 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_X64_MULPS: case MI_X64_MULPD: case MI_X64_DIVPS: case MI_X64_DIVPD:
         case MI_X64_PCMPEQB: case MI_X64_PCMPEQW: case MI_X64_PCMPEQD: case MI_X64_PCMPEQQ:
         case MI_X64_PCMPGTB: case MI_X64_PCMPGTW: case MI_X64_PCMPGTD: case MI_X64_PCMPGTQ:
-        case MI_X64_PUNPCKLBW: case MI_X64_PUNPCKLWD: case MI_X64_PUNPCKLDQ: case MI_X64_PUNPCKLQDQ:
+        case MI_X64_PUNPCKLBW: case MI_X64_PUNPCKLWD: case MI_X64_PUNPCKLDQ:
+        case MI_X64_PUNPCKLQDQ: case MI_X64_PUNPCKHQDQ:
+        case MI_X64_UNPCKLPS: case MI_X64_UNPCKHPS:
         case MI_X64_PMAXUB: case MI_X64_PMINUB:
         case MI_X64_CVTDQ2PS: case MI_X64_CVTTPS2DQ: {
             if (ins->op == MI_X64_PCMPEQD && ins->width == 64u && ins->op_count == 1u) {
@@ -1011,6 +1013,9 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                           : (ins->op == MI_X64_PUNPCKLWD) ? "punpcklwd"
                           : (ins->op == MI_X64_PUNPCKLDQ) ? "punpckldq"
                           : (ins->op == MI_X64_PUNPCKLQDQ)? "punpcklqdq"
+                          : (ins->op == MI_X64_PUNPCKHQDQ)? "punpckhqdq"
+                          : (ins->op == MI_X64_UNPCKLPS)  ? "unpcklps"
+                          : (ins->op == MI_X64_UNPCKHPS)  ? "unpckhps"
                           : (ins->op == MI_X64_PMAXUB)    ? "pmaxub"
                           : (ins->op == MI_X64_PMINUB)    ? "pminub"
                           : (ins->op == MI_X64_CVTDQ2PS)  ? "cvtdq2ps" : "cvttps2dq";
@@ -1088,20 +1093,20 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_X64_CMPPS:
         case MI_X64_CMPPD:
+        case MI_X64_SHUFPS: {
+            const char *m = (ins->op == MI_X64_CMPPS) ? "cmpps"
+                          : (ins->op == MI_X64_CMPPD) ? "cmppd" : "shufps";
             if (ins->width == 32u || use_vex) {
                 fmt_vec_reg(x0, sizeof(x0), ins->ops[0].u.preg, ins->width);
                 fmt_vec_reg(x1, sizeof(x1), ins->ops[1].u.preg, ins->width);
-                fprintf(out, "\t%s %s, %s, %s, %u\n",
-                        ins->op == MI_X64_CMPPS ? "vcmpps" : "vcmppd",
-                        x0, x0, x1, (unsigned)ins->aux_width);
+                fprintf(out, "\tv%s %s, %s, %s, %u\n", m, x0, x0, x1, (unsigned)ins->aux_width);
                 return;
             }
             fmt_xmm(x0, sizeof(x0), ins->ops[0].u.preg);
             fmt_xmm(x1, sizeof(x1), ins->ops[1].u.preg);
-            fprintf(out, "\t%s %s, %s, %u\n",
-                    ins->op == MI_X64_CMPPS ? "cmpps" : "cmppd",
-                    x0, x1, (unsigned)ins->aux_width);
+            fprintf(out, "\t%s %s, %s, %u\n", m, x0, x1, (unsigned)ins->aux_width);
             return;
+        }
 
         case MI_X64_VPCMP_MASK: {
             /* aux_id: 0=i8, 1=i16, 2=i32, 3=i64, 4=u8, 5=u16, 6=u32, 7=u64, 8=f32, 9=f64 */

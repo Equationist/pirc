@@ -2,23 +2,25 @@
 # Copyright (c) 2026 Ummon Karpe
 # SPDX-License-Identifier: MIT
 #
-# 7-Target Embedded C Cycle-Accurate Benchmark Suite:
+# 9-Target Embedded C Cycle-Accurate Benchmark Suite:
 #   1. cortex-m4f  (thumbv7em-none-eabihf,   cm4_cycle_sim    DDI 0439B + FPv4-SP)
-#   2. cortex-m0   (thumbv6m-none-eabi,      cm0_cycle_sim    DDI 0432C §3.3.1)
-#   3. rv32imac    (riscv32imac-unknown-elf, rv_cycle_sim     5-stage in-order, soft-FP + RVC)
-#   4. rv32imafc   (riscv32imafc-unknown-elf,rv_cycle_sim     5-stage in-order, HW f32 + RVC)
-#   5. rv32ec      (riscv32ec-unknown-elf,   rv_cycle_sim     5-stage in-order, 16-reg RVC)
-#   6. avr         (avr-unknown-elf,         avr_cycle_sim    ATmega1280 DS40002198A)
-#   7. msp430      (msp430-unknown-elf,      msp430_cycle_sim TI SLAU144J)
+#   2. cortex-m4   (thumbv7em-none-eabi,     cm4_cycle_sim    DDI 0439B, soft-FP Thumb-2)
+#   3. cortex-m0   (thumbv6m-none-eabi,      cm0_cycle_sim    DDI 0432C §3.3.1)
+#   4. rv32imac    (riscv32imac-unknown-elf, rv_cycle_sim     5-stage in-order, soft-FP + RVC)
+#   5. rv32imafc   (riscv32imafc-unknown-elf,rv_cycle_sim     5-stage in-order, HW f32 + RVC)
+#   6. rv32ec      (riscv32ec-unknown-elf,   rv_cycle_sim     5-stage in-order, 16-reg RVC)
+#   7. rv64gcv     (riscv64-unknown-elf+rvv, rv_cycle_sim     5-stage in-order + RVV 1.0 VLEN=128)
+#   8. avr         (avr-unknown-elf,         avr_cycle_sim    ATmega1280 DS40002198A)
+#   9. msp430      (msp430-unknown-elf,      msp430_cycle_sim TI SLAU144J)
 #
-# Compares cc-pir + pirc against Clang (all 7 targets) and arm-none-eabi-gcc (M4F, M0),
+# Compares cc-pir + pirc against Clang (all 9 targets) and arm-none-eabi-gcc (M4F, M4, M0),
 # measuring Exact Cycles, Benchmark Object Code Size (.text + .rodata), Peak Stack Bytes,
 # and Differential Checksums.
 #
 # Env knobs:
 #   OPT=-O2|-O3       Optimization level (default: -O3)
 #   TARGETS=all|...   Space-separated subset of:
-#                       cortex-m4f cortex-m0 rv32imac rv32imafc rv32ec avr msp430
+#                       cortex-m4f cortex-m4 cortex-m0 rv32imac rv32imafc rv32ec rv64gcv avr msp430
 #   BENCHES=all|...   Space-separated subset of benchmark basenames
 
 set -euo pipefail
@@ -60,13 +62,13 @@ want_bench() {
     case " $BENCHES " in *" $1 "*) return 0 ;; *) return 1 ;; esac
 }
 
-# Measure benchmark object code + rodata bytes directly from ELF32 section headers
+# Measure benchmark object code + rodata bytes directly from ELF32/ELF64 section headers
 obj_code_bytes() {
     "$STATS_REPORT" elf32-code-bytes "$1"
 }
 
 # Build all 5 exact cycle simulators
-echo "=== 7-Target Embedded C Cycle-Accurate Benchmark Suite (${OPT}) ==="
+echo "=== 9-Target Embedded C Cycle-Accurate Benchmark Suite (${OPT}) ==="
 echo "  pirc   : $("$PIRC" --version)"
 echo "  clang  : ${CLANG:-none}"
 echo "  arm-gcc: ${ARM_GCC:-none}"
@@ -144,7 +146,7 @@ run_sim_record() {
 # 1. ARM Cortex-M4F (thumbv7em-none-eabihf)
 # ---------------------------------------------------------------------------
 if want_target cortex-m4f; then
-    echo "--- [1/7] ARM Cortex-M4F (thumbv7em-none-eabihf, cm4_cycle_sim DDI 0439B + FPv4-SP) ---"
+    echo "--- [1/9] ARM Cortex-M4F (thumbv7em-none-eabihf, cm4_cycle_sim DDI 0439B + FPv4-SP) ---"
     "$CLANG" --target=thumbv7em-none-eabihf -mcpu=cortex-m4 -mfpu=fpv4-sp-d16 -mfloat-abi=hard \
         -c "$ROOT/runtime/pir_rt_thumb2.S" -o "$TMPD/m4_rt_s.o"
     "$CLANG" --target=thumbv7em-none-eabihf -mcpu=cortex-m4 -mfpu=fpv4-sp-d16 -mfloat-abi=hard \
@@ -197,10 +199,66 @@ if want_target cortex-m4f; then
 fi
 
 # ---------------------------------------------------------------------------
-# 2. ARM Cortex-M0 (thumbv6m-none-eabi)
+# 2. ARM Cortex-M4 without FPU (thumbv7em-none-eabi, soft-FP Thumb-2)
+# ---------------------------------------------------------------------------
+if want_target cortex-m4; then
+    echo "--- [2/9] ARM Cortex-M4 (thumbv7em-none-eabi, cm4_cycle_sim DDI 0439B, soft-FP Thumb-2) ---"
+    "$CLANG" --target=thumbv7em-none-eabi -mcpu=cortex-m4 -mthumb -mfloat-abi=soft \
+        -c "$ROOT/runtime/pir_rt_thumb2.S" -o "$TMPD/m4s_rt_s.o"
+    "$CLANG" --target=thumbv7em-none-eabi -mcpu=cortex-m4 -mthumb -mfloat-abi=soft \
+        -ffreestanding -fno-builtin -O2 -DPIR_RT_NEED_GCC_FCMP=1 -c "$ROOT/runtime/pir_rt_thumb2.c" -o "$TMPD/m4s_rt_c.o"
+
+    for src in "$SCRIPT_DIR"/[0-9][0-9]_*.c; do
+        bname="$(basename "$src" .c)"
+        want_bench "$bname" || continue
+        rm -f "$TMPD/ref_chk.txt"
+
+        # pirc
+        if "$CC_PIR" --pirc="$PIRC" --target=thumbv7em-none-eabi -I"$INC_EMB" -I"$INC_SLIM" \
+            --emit-pir -S "$src" -o "$TMPD/m4s_${bname}.pir" 2>"$TMPD/cerr.txt" && \
+           "$PIRC" --target=thumbv7em-none-eabi "$OPT" -c "$TMPD/m4s_${bname}.pir" -o "$TMPD/m4s_${bname}_pirc.o" 2>"$TMPD/cerr.txt" && \
+           "$LD" -T "$ROOT/runtime/thumb2_mps2_an500.ld" "$TMPD/m4s_rt_s.o" "$TMPD/m4s_${bname}_pirc.o" "$TMPD/m4s_rt_c.o" -o "$TMPD/m4s_${bname}_pirc.elf" 2>"$TMPD/cerr.txt"; then
+            run_sim_record cortex-m4 "$bname" pirc "$TMPD/m4s_${bname}_pirc.o" "$TMPD/m4s_${bname}_pirc.elf" "$TMPD/ref_chk.txt" \
+                "$SIM_CM4" --cycles --max-steps 100000000
+        else
+            echo "  [$bname/pirc] BUILD FAIL"; head -n 5 "$TMPD/cerr.txt" | sed 's/^/    /'
+            printf "cortex-m4\t%s\tpirc\t0\t0\t0\t0\t\tBUILD_FAIL\n" "$bname" >> "$OUT_TSV"
+        fi
+
+        # clang
+        if [ -n "$CLANG" ]; then
+            if "$CLANG" --target=thumbv7em-none-eabi -mcpu=cortex-m4 -mthumb -mfloat-abi=soft \
+                -ffreestanding -fno-builtin "$OPT" -I"$INC_EMB" -c "$src" -o "$TMPD/m4s_${bname}_clang.o" 2>"$TMPD/cerr.txt" && \
+               "$LD" -T "$ROOT/runtime/thumb2_mps2_an500.ld" "$TMPD/m4s_rt_s.o" "$TMPD/m4s_${bname}_clang.o" "$TMPD/m4s_rt_c.o" -o "$TMPD/m4s_${bname}_clang.elf" 2>"$TMPD/cerr.txt"; then
+                run_sim_record cortex-m4 "$bname" clang "$TMPD/m4s_${bname}_clang.o" "$TMPD/m4s_${bname}_clang.elf" "$TMPD/ref_chk.txt" \
+                    "$SIM_CM4" --cycles --max-steps 100000000
+            else
+                echo "  [$bname/clang] BUILD FAIL"; head -n 5 "$TMPD/cerr.txt" | sed 's/^/    /'
+                printf "cortex-m4\t%s\tclang\t0\t0\t0\t0\t\tBUILD_FAIL\n" "$bname" >> "$OUT_TSV"
+            fi
+        fi
+
+        # arm-none-eabi-gcc
+        if [ -n "$ARM_GCC" ]; then
+            if "$ARM_GCC" -mcpu=cortex-m4 -mthumb -mfloat-abi=soft \
+                -ffreestanding -fno-builtin "$OPT" -I"$INC_EMB" -c "$src" -o "$TMPD/m4s_${bname}_gcc.o" 2>"$TMPD/cerr.txt" && \
+               "$LD" -T "$ROOT/runtime/thumb2_mps2_an500.ld" "$TMPD/m4s_rt_s.o" "$TMPD/m4s_${bname}_gcc.o" "$TMPD/m4s_rt_c.o" -o "$TMPD/m4s_${bname}_gcc.elf" 2>"$TMPD/cerr.txt"; then
+                run_sim_record cortex-m4 "$bname" gcc "$TMPD/m4s_${bname}_gcc.o" "$TMPD/m4s_${bname}_gcc.elf" "$TMPD/ref_chk.txt" \
+                    "$SIM_CM4" --cycles --max-steps 100000000
+            else
+                echo "  [$bname/gcc] BUILD FAIL"; head -n 5 "$TMPD/cerr.txt" | sed 's/^/    /'
+                printf "cortex-m4\t%s\tgcc\t0\t0\t0\t0\t\tBUILD_FAIL\n" "$bname" >> "$OUT_TSV"
+            fi
+        fi
+    done
+    echo ""
+fi
+
+# ---------------------------------------------------------------------------
+# 3. ARM Cortex-M0 (thumbv6m-none-eabi)
 # ---------------------------------------------------------------------------
 if want_target cortex-m0; then
-    echo "--- [2/7] ARM Cortex-M0 (thumbv6m-none-eabi, cm0_cycle_sim DDI 0432C §3.3.1) ---"
+    echo "--- [3/9] ARM Cortex-M0 (thumbv6m-none-eabi, cm0_cycle_sim DDI 0432C §3.3.1) ---"
     sed 's/LENGTH = 16K/LENGTH = 512K/; s/LENGTH = 256K/LENGTH = 512K/' \
         "$ROOT/runtime/cortex_m0.ld" > "$TMPD/cm0_bench.ld"
     "$CLANG" --target=thumbv6m-none-eabi -mcpu=cortex-m0 -mthumb -mfloat-abi=soft \
@@ -301,23 +359,64 @@ run_rv_target() {
 }
 
 if want_target rv32imac; then
-    run_rv_target "3/7" "rv32imac" "riscv32imac-unknown-elf" "rv32imac" "ilp32" \
+    run_rv_target "4/9" "rv32imac" "riscv32imac-unknown-elf" "rv32imac" "ilp32" \
         "runtime/pir_rt_rv32.S" "runtime/pir_rt_rv32.c"
 fi
 if want_target rv32imafc; then
-    run_rv_target "4/7" "rv32imafc" "riscv32imafc-unknown-elf" "rv32imafc" "ilp32f" \
+    run_rv_target "5/9" "rv32imafc" "riscv32imafc-unknown-elf" "rv32imafc" "ilp32f" \
         "runtime/pir_rt_rv32.S" "runtime/pir_rt_rv32.c"
 fi
 if want_target rv32ec; then
-    run_rv_target "5/7" "rv32ec" "riscv32ec-unknown-elf" "rv32ec" "ilp32e" \
+    run_rv_target "6/9" "rv32ec" "riscv32ec-unknown-elf" "rv32ec" "ilp32e" \
         "runtime/pir_rt_rv32ec.S" "runtime/pir_rt_rv32ec.c"
 fi
 
 # ---------------------------------------------------------------------------
-# 6. AVR ATmega1280 (avr-unknown-elf)
+# 7. RISC-V RV64GCV (riscv64-unknown-elf + RVV 1.0, VLEN=128)
+# ---------------------------------------------------------------------------
+if want_target rv64gcv; then
+    echo "--- [7/9] RISC-V rv64gcv (riscv64-unknown-elf --caps=rvv, rv_cycle_sim RVV 1.0 VLEN=128) ---"
+    "$CLANG" --target=riscv64-unknown-elf -march=rv64gcv -mabi=lp64d -mcmodel=medany -mrvv-vector-bits=128 -mno-relax \
+        -c "$ROOT/runtime/pir_rt_rv64.S" -o "$TMPD/rv64gcv_rt_s.o"
+    "$CLANG" --target=riscv64-unknown-elf -march=rv64gcv -mabi=lp64d -mcmodel=medany -mrvv-vector-bits=128 -mno-relax \
+        -ffreestanding -fno-builtin -O2 -c "$ROOT/runtime/pir_rt_rv64.c" -o "$TMPD/rv64gcv_rt_c.o"
+
+    for src in "$SCRIPT_DIR"/[0-9][0-9]_*.c; do
+        bname="$(basename "$src" .c)"
+        want_bench "$bname" || continue
+        rm -f "$TMPD/ref_chk.txt"
+
+        if "$CC_PIR" --pirc="$PIRC" --target=riscv64-unknown-elf -I"$INC_EMB" -I"$INC_SLIM" \
+            --emit-pir -S "$src" -o "$TMPD/rv64gcv_${bname}.pir" 2>"$TMPD/cerr.txt" && \
+           "$PIRC" --target=riscv64-unknown-elf --caps=rvv "$OPT" -c "$TMPD/rv64gcv_${bname}.pir" -o "$TMPD/rv64gcv_${bname}_pirc.o" 2>"$TMPD/cerr.txt" && \
+           "$LD" -m elf64lriscv -T "$ROOT/runtime/rv64_virt.ld" "$TMPD/rv64gcv_rt_s.o" "$TMPD/rv64gcv_rt_c.o" "$TMPD/rv64gcv_${bname}_pirc.o" -o "$TMPD/rv64gcv_${bname}_pirc.elf" 2>"$TMPD/cerr.txt"; then
+            run_sim_record rv64gcv "$bname" pirc "$TMPD/rv64gcv_${bname}_pirc.o" "$TMPD/rv64gcv_${bname}_pirc.elf" "$TMPD/ref_chk.txt" \
+                "$SIM_RV" --cycles --arch=rv64gcv --max-steps 50000000
+        else
+            echo "  [$bname/pirc] BUILD FAIL"; head -n 5 "$TMPD/cerr.txt" | sed 's/^/    /'
+            printf "rv64gcv\t%s\tpirc\t0\t0\t0\t0\t\tBUILD_FAIL\n" "$bname" >> "$OUT_TSV"
+        fi
+
+        if [ -n "$CLANG" ]; then
+            if "$CLANG" --target=riscv64-unknown-elf -march=rv64gcv -mabi=lp64d -mcmodel=medany -mrvv-vector-bits=128 -mno-relax \
+                -ffreestanding -fno-builtin "$OPT" -I"$INC_EMB" -c "$src" -o "$TMPD/rv64gcv_${bname}_clang.o" 2>"$TMPD/cerr.txt" && \
+               "$LD" -m elf64lriscv -T "$ROOT/runtime/rv64_virt.ld" "$TMPD/rv64gcv_rt_s.o" "$TMPD/rv64gcv_rt_c.o" "$TMPD/rv64gcv_${bname}_clang.o" -o "$TMPD/rv64gcv_${bname}_clang.elf" 2>"$TMPD/cerr.txt"; then
+                run_sim_record rv64gcv "$bname" clang "$TMPD/rv64gcv_${bname}_clang.o" "$TMPD/rv64gcv_${bname}_clang.elf" "$TMPD/ref_chk.txt" \
+                    "$SIM_RV" --cycles --arch=rv64gcv --max-steps 50000000
+            else
+                echo "  [$bname/clang] BUILD FAIL"; head -n 5 "$TMPD/cerr.txt" | sed 's/^/    /'
+                printf "rv64gcv\t%s\tclang\t0\t0\t0\t0\t\tBUILD_FAIL\n" "$bname" >> "$OUT_TSV"
+            fi
+        fi
+    done
+    echo ""
+fi
+
+# ---------------------------------------------------------------------------
+# 8. AVR ATmega1280 (avr-unknown-elf)
 # ---------------------------------------------------------------------------
 if want_target avr; then
-    echo "--- [6/7] AVR ATmega1280 (avr-unknown-elf, avr_cycle_sim DS40002198A) ---"
+    echo "--- [8/9] AVR ATmega1280 (avr-unknown-elf, avr_cycle_sim DS40002198A) ---"
     "$CLANG" --target=avr -mmcu=atmega1280 -c "$ROOT/runtime/pir_rt_avr.S" -o "$TMPD/avr_rt_s.o"
     "$CLANG" --target=avr -mmcu=atmega1280 -mdouble=64 -ffreestanding -fno-builtin -O2 -DPIR_RT_NEED_GCC_FCMP=1 \
         -c "$ROOT/runtime/pir_rt_avr.c" -o "$TMPD/avr_rt_c.o"
@@ -354,10 +453,10 @@ if want_target avr; then
 fi
 
 # ---------------------------------------------------------------------------
-# 7. TI MSP430 (msp430-unknown-elf)
+# 9. TI MSP430 (msp430-unknown-elf)
 # ---------------------------------------------------------------------------
 if want_target msp430; then
-    echo "--- [7/7] TI MSP430 (msp430-unknown-elf, msp430_cycle_sim TI SLAU144J) ---"
+    echo "--- [9/9] TI MSP430 (msp430-unknown-elf, msp430_cycle_sim TI SLAU144J) ---"
     "$CLANG" --target=msp430-unknown-elf -c "$ROOT/runtime/pir_rt_msp430.S" -o "$TMPD/msp_rt_s.o"
     "$CLANG" --target=msp430-unknown-elf -ffreestanding -fno-builtin -Os -ffunction-sections -fdata-sections \
         -c "$ROOT/runtime/pir_rt_msp430.c" -o "$TMPD/msp_rt_c.o"

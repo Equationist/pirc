@@ -69,8 +69,8 @@ A representative, multi-language, multi-target benchmark suite designed to guide
   * `06_sym_diff_eval` (Symbolic algebra expression differentiator & evaluator using `UNION`/`CASE` ASTs)
   * `07_sor_pde_2d` (2D elliptic Poisson PDE Red-Black SOR relaxation solver on `[,]REAL` grids)
 
-### 3. Embedded C — 7 Targets with Exact Cycle Counts (`embedded_c/`)
-Benchmarks 12 real freestanding MCU workloads comparing `cc-pir + pirc` against **Clang** (all 7 targets) and **`arm-none-eabi-gcc`** (Cortex-M4F & Cortex-M0):
+### 3. Embedded C — 9 Targets with Exact Cycle Counts (`embedded_c/`)
+Benchmarks 12 real freestanding MCU/embedded workloads comparing `cc-pir + pirc` against **Clang** (all 9 targets) and **`arm-none-eabi-gcc`** (Cortex-M4F, Cortex-M4 soft-FP, & Cortex-M0):
 * `01_dsp_fir_iir` (CMSIS-DSP Q15 FIR + f32 Biquad IIR cascade)
 * `02_dsp_fft_imu` (Radix-2 f32 FFT + Madgwick IMU sensor fusion + FOC PID)
 * `03_crypto_chacha_sha` (RFC 8439 ChaCha20 + SHA-256 + AES-128)
@@ -87,10 +87,12 @@ Benchmarks 12 real freestanding MCU workloads comparing `cc-pir + pirc` against 
 | Target | Triple | Cycle Simulator | Architecture Model |
 |---|---|---|---|
 | `cortex-m4f` | `thumbv7em-none-eabihf` | `sim/cm4_cycle_sim.c` | ARM DDI 0439B + FPv4-SP |
+| `cortex-m4` | `thumbv7em-none-eabi` | `sim/cm4_cycle_sim.c` | ARM DDI 0439B, soft-FP Thumb-2 |
 | `cortex-m0` | `thumbv6m-none-eabi` | `../benchmarks_embedded/cm0_cycle_sim.c` | ARMv6-M DDI 0432C §3.3.1 |
 | `rv32imac` | `riscv32imac-unknown-elf` | `../benchmarks_embedded/rv_cycle_sim.c` | 5-stage in-order, soft-FP + RVC |
 | `rv32imafc` | `riscv32imafc-unknown-elf` | `../benchmarks_embedded/rv_cycle_sim.c` | 5-stage in-order, HW `f32` + RVC |
 | `rv32ec` | `riscv32ec-unknown-elf` | `../benchmarks_embedded/rv_cycle_sim.c` | 5-stage in-order, 16-reg RVC |
+| `rv64gcv` | `riscv64-unknown-elf` (`--caps=rvv`) | `../benchmarks_embedded/rv_cycle_sim.c` | 5-stage in-order + RVV 1.0 (`VLEN=128`, `DLEN=128`) |
 | `avr` | `avr-unknown-elf` | `sim/avr_cycle_sim.c` | ATmega1280 DS40002198A |
 | `msp430` | `msp430-unknown-elf` | `sim/msp430_cycle_sim.c` | TI MSP430 SLAU144J |
 

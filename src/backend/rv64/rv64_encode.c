@@ -799,6 +799,83 @@ static bool encode_inst(Rv64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t nb  = (ins->width > 16u) ? (uint32_t)ins->width : 16u;
             uint32_t gp_t = rnum(RV32_SCRATCH_GP2);
 
+            /* Fast path: register-only RVV interleave/deinterleave (mirrors rv64_asm.c). */
+            uint32_t ikind = 0u, ieb = 0u, ilanes = 0u;
+            bool iswap = false;
+            if (dst > 0u && dst < 30u && va > 0u && va < 30u && vb > 0u && vb < 30u &&
+                rv64_match_interleave_shuffle(mf, ins, &ikind, &ieb, &ilanes, &iswap)) {
+                uint32_t sa = iswap ? vb : va;
+                uint32_t sb = iswap ? va : vb;
+                uint32_t sew = ieb * 8u;
+                uint32_t half = ilanes >> 1u;
+                if (ieb == 8u) {
+                    enc_vsetvl(ctx, 2u, 64u, false, false, RV32_SCRATCH_GP2);
+                    uint32_t d = (dst != sb) ? dst : 30u;
+                    if (ikind == 1u) {
+                        if (d != sa) emit32(ctx, rv_vmv1r(d, sa));
+                        emit32(ctx, rv_v(0x0Eu, 1u, sb, 1u, 3u, d)); /* vslideup.vi d, sb, 1 */
+                    } else {
+                        emit32(ctx, rv_v(0x0Fu, 1u, sa, 1u, 3u, d));    /* vslidedown.vi d, sa, 1 */
+                        emit32(ctx, rv_v(0x0Fu, 1u, sb, 1u, 3u, 31u));  /* vslidedown.vi v31, sb, 1 */
+                        emit32(ctx, rv_v(0x0Eu, 1u, 31u, 1u, 3u, d));   /* vslideup.vi d, v31, 1 */
+                    }
+                    if (d != dst) emit32(ctx, rv_vmv1r(dst, d));
+                    return true;
+                }
+                if (ikind == 1u || ikind == 2u) {
+                    uint32_t d = (dst != sb) ? dst : 30u;
+                    enc_vsetvl(ctx, half, sew, true, false, RV32_SCRATCH_GP2);
+                    if (ikind == 1u) {
+                        emit32(ctx, rv_v(0x2Cu, 1u, sa, 0u, 3u, d));    /* vnsrl.wi d, sa, 0 */
+                        emit32(ctx, rv_v(0x2Cu, 1u, sb, 0u, 3u, 31u));  /* vnsrl.wi v31, sb, 0 */
+                    } else if (sew <= 16u) {
+                        emit32(ctx, rv_v(0x2Cu, 1u, sa, sew, 3u, d));   /* vnsrl.wi d, sa, sew */
+                        emit32(ctx, rv_v(0x2Cu, 1u, sb, sew, 3u, 31u)); /* vnsrl.wi v31, sb, sew */
+                    } else {
+                        emit32(ctx, rv_i(32, 0u, 0u, gp_t, 0x13u));
+                        emit32(ctx, rv_v(0x2Cu, 1u, sa, gp_t, 4u, d));   /* vnsrl.wx d, sa, gp_t */
+                        emit32(ctx, rv_v(0x2Cu, 1u, sb, gp_t, 4u, 31u)); /* vnsrl.wx v31, sb, gp_t */
+                    }
+                    enc_vsetvl(ctx, ilanes, sew, false, false, RV32_SCRATCH_GP2);
+                    if (half <= 31u) {
+                        emit32(ctx, rv_v(0x0Eu, 1u, 31u, half, 3u, d)); /* vslideup.vi d, v31, half */
+                    } else {
+                        emit32(ctx, rv_i((int32_t)half, 0u, 0u, gp_t, 0x13u));
+                        emit32(ctx, rv_v(0x0Eu, 1u, 31u, gp_t, 4u, d)); /* vslideup.vx d, v31, gp_t */
+                    }
+                    if (d != dst) emit32(ctx, rv_vmv1r(dst, d));
+                    return true;
+                }
+                uint32_t lo_reg = 30u;
+                if (ikind == 4u) {
+                    enc_vsetvl(ctx, half, sew, false, false, RV32_SCRATCH_GP2);
+                    if (half <= 31u) {
+                        emit32(ctx, rv_v(0x0Fu, 1u, sa, half, 3u, 30u)); /* vslidedown.vi v30, sa, half */
+                        emit32(ctx, rv_v(0x0Fu, 1u, sb, half, 3u, 0u));  /* vslidedown.vi v0, sb, half */
+                    } else {
+                        emit32(ctx, rv_i((int32_t)half, 0u, 0u, gp_t, 0x13u));
+                        emit32(ctx, rv_v(0x0Fu, 1u, sa, gp_t, 4u, 30u)); /* vslidedown.vx v30, sa, gp_t */
+                        emit32(ctx, rv_v(0x0Fu, 1u, sb, gp_t, 4u, 0u));  /* vslidedown.vx v0, sb, gp_t */
+                    }
+                    enc_vsetvl(ctx, half, sew * 2u, false, false, RV32_SCRATCH_GP2);
+                    emit32(ctx, rv_v(0x12u, 1u, 0u, 6u, 2u, 31u));  /* vzext.vf2 v31, v0 */
+                    emit32(ctx, rv_v(0x12u, 1u, 30u, 6u, 2u, 0u));  /* vzext.vf2 v0, v30 */
+                    lo_reg = 0u;
+                } else {
+                    enc_vsetvl(ctx, half, sew * 2u, false, false, RV32_SCRATCH_GP2);
+                    emit32(ctx, rv_v(0x12u, 1u, sa, 6u, 2u, 30u));  /* vzext.vf2 v30, sa */
+                    emit32(ctx, rv_v(0x12u, 1u, sb, 6u, 2u, 31u));  /* vzext.vf2 v31, sb */
+                }
+                if (sew <= 16u) {
+                    emit32(ctx, rv_v(0x25u, 1u, 31u, sew, 3u, 31u)); /* vsll.vi v31, v31, sew */
+                } else {
+                    emit32(ctx, rv_i(32, 0u, 0u, gp_t, 0x13u));
+                    emit32(ctx, rv_v(0x25u, 1u, 31u, gp_t, 4u, 31u)); /* vsll.vx v31, v31, gp_t */
+                }
+                emit32(ctx, rv_v(0x0Au, 1u, lo_reg, 31u, 0u, dst)); /* vor.vv dst, lo_reg, v31 */
+                return true;
+            }
+
             uint32_t t_res = 0u, t_idx = 0u;
             bool save_res = false, save_idx = false;
             rv64_pick_shuffle_tmps(dst, va, vb, &t_res, &t_idx, &save_res, &save_idx);

@@ -794,8 +794,89 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             uint32_t va  = rv64_vnum(ins->ops[1].u.preg);
             uint32_t vb  = rv64_vnum(ins->ops[2].u.preg);
             uint32_t nb  = (ins->width > 16u) ? (uint32_t)ins->width : 16u;
-            uint32_t seq = ctx->local_lbl_seq++;
             const char *gp_t = gp_name(RV32_SCRATCH_GP2);
+
+            /* Fast path: register-only RVV interleave/deinterleave (zero .rodata / vrgather). */
+            uint32_t ikind = 0u, ieb = 0u, ilanes = 0u;
+            bool iswap = false;
+            if (dst > 0u && dst < 30u && va > 0u && va < 30u && vb > 0u && vb < 30u &&
+                rv64_match_interleave_shuffle(mf, ins, &ikind, &ieb, &ilanes, &iswap)) {
+                uint32_t sa = iswap ? vb : va;
+                uint32_t sb = iswap ? va : vb;
+                uint32_t sew = ieb * 8u;
+                uint32_t half = ilanes >> 1u;
+                if (ieb == 8u) {
+                    /* 2x64-bit [0,2] or [1,3] */
+                    emit_vsetvl(out, 2u, 64u, false, false, RV32_SCRATCH_GP2);
+                    uint32_t d = (dst != sb) ? dst : 30u;
+                    if (ikind == 1u) {
+                        if (d != sa) fprintf(out, "\tvmv1r.v %s, %s\n", vec_name_raw(d), vec_name_raw(sa));
+                        fprintf(out, "\tvslideup.vi %s, %s, 1\n", vec_name_raw(d), vec_name_raw(sb));
+                    } else {
+                        fprintf(out, "\tvslidedown.vi %s, %s, 1\n", vec_name_raw(d), vec_name_raw(sa));
+                        fprintf(out, "\tvslidedown.vi v31, %s, 1\n", vec_name_raw(sb));
+                        fprintf(out, "\tvslideup.vi %s, v31, 1\n", vec_name_raw(d));
+                    }
+                    if (d != dst) fprintf(out, "\tvmv1r.v %s, %s\n", vec_name_raw(dst), vec_name_raw(d));
+                    return;
+                }
+                if (ikind == 1u || ikind == 2u) {
+                    /* Deinterleave (uzp1/uzp2): narrowing shift right + vslideup */
+                    uint32_t d = (dst != sb) ? dst : 30u;
+                    emit_vsetvl(out, half, sew, true, false, RV32_SCRATCH_GP2);
+                    if (ikind == 1u) {
+                        fprintf(out, "\tvnsrl.wi %s, %s, 0\n", vec_name_raw(d), vec_name_raw(sa));
+                        fprintf(out, "\tvnsrl.wi v31, %s, 0\n", vec_name_raw(sb));
+                    } else if (sew <= 16u) {
+                        fprintf(out, "\tvnsrl.wi %s, %s, %u\n", vec_name_raw(d), vec_name_raw(sa), sew);
+                        fprintf(out, "\tvnsrl.wi v31, %s, %u\n", vec_name_raw(sb), sew);
+                    } else {
+                        fprintf(out, "\tli %s, 32\n", gp_t);
+                        fprintf(out, "\tvnsrl.wx %s, %s, %s\n", vec_name_raw(d), vec_name_raw(sa), gp_t);
+                        fprintf(out, "\tvnsrl.wx v31, %s, %s\n", vec_name_raw(sb), gp_t);
+                    }
+                    emit_vsetvl(out, ilanes, sew, false, false, RV32_SCRATCH_GP2);
+                    if (half <= 31u) {
+                        fprintf(out, "\tvslideup.vi %s, v31, %u\n", vec_name_raw(d), half);
+                    } else {
+                        fprintf(out, "\tli %s, %u\n", gp_t, half);
+                        fprintf(out, "\tvslideup.vx %s, v31, %s\n", vec_name_raw(d), gp_t);
+                    }
+                    if (d != dst) fprintf(out, "\tvmv1r.v %s, %s\n", vec_name_raw(dst), vec_name_raw(d));
+                    return;
+                }
+                /* Interleave (zip1/zip2): optional vslidedown + vzext.vf2 + vsll + vor.vv */
+                uint32_t lo_reg = 30u;
+                if (ikind == 4u) {
+                    emit_vsetvl(out, half, sew, false, false, RV32_SCRATCH_GP2);
+                    if (half <= 31u) {
+                        fprintf(out, "\tvslidedown.vi v30, %s, %u\n", vec_name_raw(sa), half);
+                        fprintf(out, "\tvslidedown.vi v0, %s, %u\n", vec_name_raw(sb), half);
+                    } else {
+                        fprintf(out, "\tli %s, %u\n", gp_t, half);
+                        fprintf(out, "\tvslidedown.vx v30, %s, %s\n", vec_name_raw(sa), gp_t);
+                        fprintf(out, "\tvslidedown.vx v0, %s, %s\n", vec_name_raw(sb), gp_t);
+                    }
+                    emit_vsetvl(out, half, sew * 2u, false, false, RV32_SCRATCH_GP2);
+                    fprintf(out, "\tvzext.vf2 v31, v0\n");
+                    fprintf(out, "\tvzext.vf2 v0, v30\n");
+                    lo_reg = 0u;
+                } else {
+                    emit_vsetvl(out, half, sew * 2u, false, false, RV32_SCRATCH_GP2);
+                    fprintf(out, "\tvzext.vf2 v30, %s\n", vec_name_raw(sa));
+                    fprintf(out, "\tvzext.vf2 v31, %s\n", vec_name_raw(sb));
+                }
+                if (sew <= 16u) {
+                    fprintf(out, "\tvsll.vi v31, v31, %u\n", sew);
+                } else {
+                    fprintf(out, "\tli %s, 32\n", gp_t);
+                    fprintf(out, "\tvsll.vx v31, v31, %s\n", gp_t);
+                }
+                fprintf(out, "\tvor.vv %s, %s, v31\n", vec_name_raw(dst), vec_name_raw(lo_reg));
+                return;
+            }
+
+            uint32_t seq = ctx->local_lbl_seq++;
 
             /* Pick t_res != {0, va, vb} and t_idx != {0, va, vb, t_res}. */
             uint32_t t_res = 0u, t_idx = 0u;

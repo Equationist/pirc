@@ -1202,11 +1202,19 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_VEC_SHUFFLE: {
+            uint32_t rd = fp_num(ins->ops[0].u.preg);
+            uint32_t rn = fp_num(ins->ops[1].u.preg);
+            uint32_t rm = fp_num(ins->ops[2].u.preg);
+            if (ins->aux_id >= 1u && ins->aux_id <= 4u) {
+                static const uint32_t OP[4] = { 1u, 5u, 3u, 7u }; /* uzp1, uzp2, zip1, zip2 */
+                uint32_t q = 0u, sz = 0u;
+                neon_arr_bits(ins->arr, &q, &sz);
+                emit32(ctx, 0x0E000800u | (q << 30u) | (sz << 22u)
+                          | (rm << 16u) | (OP[ins->aux_id - 1u] << 12u) | (rn << 5u) | rd);
+                return true;
+            }
             uint32_t q    = (ins->width == 8u) ? 0u : 1u;
             uint32_t imm4 = (uint32_t)ins->aux_width & (q ? 0xFu : 0x7u);
-            uint32_t rd   = fp_num(ins->ops[0].u.preg);
-            uint32_t rn   = fp_num(ins->ops[1].u.preg);
-            uint32_t rm   = fp_num(ins->ops[2].u.preg);
             /* EXT Vd.<8B|16B>, Vn.<8B|16B>, Vm.<8B|16B>, #imm */
             emit32(ctx, 0x2E000000u | (q << 30u) | (rm << 16u) | (imm4 << 11u) | (rn << 5u) | rd);
             return true;

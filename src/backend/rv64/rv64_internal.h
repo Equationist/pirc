@@ -84,6 +84,90 @@ static inline void rv64_pick_shuffle_tmps(uint32_t dst, uint32_t va, uint32_t vb
     *out_save_idx = save_idx;
 }
 
+/* Match 2-source interleave/deinterleave shuffle masks for register-only RVV lowering:
+ *   kind 1 = uzp1 ([0,2,4,...]), 2 = uzp2 ([1,3,5,...]),
+ *   kind 3 = zip1 ([0,n,1,n+1,...]), 4 = zip2 ([n/2,n+n/2,...]).
+ * Handles eb in {1,2,4} at any VLEN (16/32/64B) and eb==8 at 16B (2 lanes). */
+static inline bool rv64_match_interleave_shuffle(const MFunc *mf, const MInst *ins,
+                                                 uint32_t *out_kind, uint32_t *out_eb,
+                                                 uint32_t *out_lanes, bool *out_swap) {
+    uint32_t nb     = (ins->width > 16u) ? (uint32_t)ins->width : 16u;
+    uint32_t vbytes = pir_isel_vec_arr_mem_bytes(ins->arr);
+    uint32_t lanes  = pir_isel_vec_arr_lanes(ins->arr);
+    uint32_t eb     = pir_isel_vec_arr_elem_bytes(ins->arr);
+    if (vbytes != nb || lanes < 2u || (lanes & 1u) != 0u || lanes > 64u) return false;
+    if (eb != 1u && eb != 2u && eb != 4u && !(eb == 8u && lanes == 2u)) return false;
+
+    uint8_t bmask[64];
+    if (nb <= 16u) {
+        uint64_t lo = (uint64_t)ins->ops[3].u.imm;
+        uint64_t hi = (uint64_t)ins->ops[4].u.imm;
+        for (uint32_t b = 0u; b < 8u; ++b) {
+            bmask[b]      = (uint8_t)((lo >> (b * 8u)) & 0xFFu);
+            bmask[8u + b] = (uint8_t)((hi >> (b * 8u)) & 0xFFu);
+        }
+    } else {
+        const MVecShufMask *sm = &mf->vec_shuf_masks.data[ins->aux_id];
+        for (uint32_t b = 0u; b < nb; ++b) bmask[b] = sm->bytes[b];
+    }
+
+    uint8_t lmask[64];
+    for (uint32_t l = 0u; l < lanes; ++l) {
+        uint8_t b0 = bmask[l * eb];
+        uint32_t src_l = 0u;
+        if (b0 < nb) {
+            if ((b0 % eb) != 0u) return false;
+            src_l = b0 / eb;
+        } else if (b0 < 2u * nb) {
+            if (((b0 - nb) % eb) != 0u) return false;
+            src_l = lanes + (b0 - nb) / eb;
+        } else {
+            return false;
+        }
+        for (uint32_t k = 1u; k < eb; ++k) {
+            if (bmask[l * eb + k] != (uint8_t)(b0 + k)) return false;
+        }
+        lmask[l] = (uint8_t)src_l;
+    }
+
+    uint32_t half = lanes >> 1u;
+    bool uzp1_ab = true, uzp1_ba = true, uzp2_ab = true, uzp2_ba = true;
+    bool zip1_ab = true, zip1_ba = true, zip2_ab = true, zip2_ba = true;
+    for (uint32_t l = 0u; l < lanes; ++l) {
+        uint8_t m = lmask[l];
+        uint32_t u1  = 2u * l;
+        uint32_t u1s = (u1 < lanes) ? (lanes + u1) : (u1 - lanes);
+        uint32_t u2  = 2u * l + 1u;
+        uint32_t u2s = (u2 < lanes) ? (lanes + u2) : (u2 - lanes);
+        uint32_t k   = l >> 1u;
+        uint32_t z1  = ((l & 1u) == 0u) ? k : (lanes + k);
+        uint32_t z1s = ((l & 1u) == 0u) ? (lanes + k) : k;
+        uint32_t z2  = ((l & 1u) == 0u) ? (half + k) : (lanes + half + k);
+        uint32_t z2s = ((l & 1u) == 0u) ? (lanes + half + k) : (half + k);
+        if (m != u1)  uzp1_ab = false;
+        if (m != u1s) uzp1_ba = false;
+        if (m != u2)  uzp2_ab = false;
+        if (m != u2s) uzp2_ba = false;
+        if (m != z1)  zip1_ab = false;
+        if (m != z1s) zip1_ba = false;
+        if (m != z2)  zip2_ab = false;
+        if (m != z2s) zip2_ba = false;
+    }
+
+    uint32_t kind = 0u;
+    bool swap = false;
+    if (uzp1_ab || uzp1_ba)      { kind = 1u; swap = !uzp1_ab; }
+    else if (uzp2_ab || uzp2_ba) { kind = 2u; swap = !uzp2_ab; }
+    else if (zip1_ab || zip1_ba) { kind = 3u; swap = !zip1_ab; }
+    else if (zip2_ab || zip2_ba) { kind = 4u; swap = !zip2_ab; }
+    if (kind == 0u) return false;
+    *out_kind  = kind;
+    *out_eb    = eb;
+    *out_lanes = lanes;
+    *out_swap  = swap;
+    return true;
+}
+
 /* Conservative upper bound on 32-bit instruction words emitted for `ins`. */
 static inline uint32_t rv64_max_inst_words(const MInst *ins) {
     switch ((unsigned)ins->op) {

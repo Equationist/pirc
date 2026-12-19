@@ -3,14 +3,15 @@
  * SPDX-License-Identifier: MIT
  *
  * Zero-dependency C99 cycle-accurate in-order RISC-V simulator supporting
- * RV32EC, RV32IMAFD, and RV64IMAFD (RV64GC) bare-metal ELF binaries.
+ * RV32EC, RV32IMAFD, RV64IMAFD (RV64GC), and RV64GCV (RVV 1.0, VLEN=128) ELFs.
  *
- * Pipeline model: classic 5-stage in-order RISC-V core (SiFive E21 / U54 / Rocket)
- * with per-register ready-cycle scoreboard, load-use hazard stalls, pipelined
- * multiplier, iterative integer/FP dividers, and branch/jump redirection penalties.
+ * Pipeline model: classic 5-stage in-order RISC-V core (SiFive E21 / U54 / Rocket /
+ * P270 / AndesCore NX27V / XuanTie C908-style 128-bit vector datapath) with
+ * per-register ready-cycle scoreboard, load-use hazard stalls, pipelined
+ * multiplier, iterative integer/FP/vector dividers, and branch penalties.
  *
  * Usage:
- *   rv_cycle_sim [--cycles] [--max-steps N] [--arch=auto|rv32ec|rv32|rv64] <binary.elf>
+ *   rv_cycle_sim [--cycles] [--max-steps N] [--arch=auto|rv32ec|rv32imac|rv32imafc|rv32|rv64|rv64gcv] <binary.elf>
  */
 
 #include <inttypes.h>
@@ -35,13 +36,17 @@
 #define F32_QNAN              UINT32_C(0x7FC00000)
 #define F64_QNAN              UINT64_C(0x7FF8000000000000)
 
+#define RVV_VLEN              128u
+#define RVV_VLENB             16u
+
 typedef enum {
     ARCH_AUTO = 0,
     ARCH_RV32EC,
     ARCH_RV32IMAC,
     ARCH_RV32IMAFC,
     ARCH_RV32,
-    ARCH_RV64
+    ARCH_RV64,
+    ARCH_RV64GCV
 } rv_arch_t;
 
 typedef struct {
@@ -52,9 +57,11 @@ typedef struct {
     bool has_a;
     bool has_fd;
     bool has_d;
+    bool has_v;
 
     uint64_t x[32];
     uint64_t f[32];
+    uint8_t  v[32][RVV_VLENB];
     uint64_t pc;
 
     /* CSRs */
@@ -68,6 +75,13 @@ typedef struct {
     uint64_t mip;
     uint32_t fcsr;
 
+    /* RVV 1.0 CSRs */
+    uint64_t vl;
+    uint64_t vtype;
+    uint64_t vstart;
+    uint32_t vxsat;
+    uint32_t vxrm;
+
     /* LR/SC reservation */
     bool resv_valid;
     uint64_t resv_addr;
@@ -80,8 +94,10 @@ typedef struct {
     /* In-order 5-stage pipeline scoreboard & counters */
     uint64_t gpr_ready[32];
     uint64_t fpr_ready[32];
+    uint64_t vreg_ready[32];
     uint64_t div_ready;
     uint64_t fdiv_ready;
+    uint64_t vdiv_ready;
     uint64_t cycle;
     uint64_t insns;
     uint64_t stalls;
@@ -1492,10 +1508,27 @@ static bool csr_read(const rv_cpu_t *cpu, uint32_t csr, uint64_t *val) {
             if (!cpu->has_fd) return false;
             *val = cpu->fcsr & 0xFFu;
             return true;
+        case 0x008u: /* vstart */
+            if (!cpu->has_v) return false;
+            *val = cpu->vstart;
+            return true;
+        case 0x009u: /* vxsat */
+            if (!cpu->has_v) return false;
+            *val = cpu->vxsat & 1u;
+            return true;
+        case 0x00Au: /* vxrm */
+            if (!cpu->has_v) return false;
+            *val = cpu->vxrm & 3u;
+            return true;
+        case 0x00Fu: /* vcsr */
+            if (!cpu->has_v) return false;
+            *val = ((cpu->vxrm & 3u) << 1) | (cpu->vxsat & 1u);
+            return true;
         case 0x300u: *val = cpu->mstatus; return true;
         case 0x301u: /* misa */
             if (cpu->is_rv64) {
-                *val = (UINT64_C(2) << 62) | (1u << 0) | (1u << 2) | (1u << 3) | (1u << 5) | (1u << 8) | (1u << 12);
+                *val = (UINT64_C(2) << 62) | (1u << 0) | (1u << 2) | (1u << 3) | (1u << 5) | (1u << 8) | (1u << 12)
+                     | (cpu->has_v ? (UINT64_C(1) << 21) : UINT64_C(0));
             } else if (cpu->is_rve) {
                 *val = (UINT64_C(1) << 30) | (1u << 2) | (1u << 4);
             } else {
@@ -1529,6 +1562,18 @@ static bool csr_read(const rv_cpu_t *cpu, uint32_t csr, uint64_t *val) {
             if (cpu->is_rv64) return false;
             *val = (cpu->insns >> 32) & UINT64_C(0xFFFFFFFF);
             return true;
+        case 0xC20u: /* vl */
+            if (!cpu->has_v) return false;
+            *val = cpu->vl;
+            return true;
+        case 0xC21u: /* vtype */
+            if (!cpu->has_v) return false;
+            *val = cpu->vtype;
+            return true;
+        case 0xC22u: /* vlenb */
+            if (!cpu->has_v) return false;
+            *val = RVV_VLENB;
+            return true;
         case 0xF11u:
         case 0xF12u:
         case 0xF13u:
@@ -1557,6 +1602,23 @@ static bool csr_write(rv_cpu_t *cpu, uint32_t csr, uint64_t val) {
             if (!cpu->has_fd) return false;
             cpu->fcsr = (uint32_t)val & 0xFFu;
             return true;
+        case 0x008u: /* vstart */
+            if (!cpu->has_v) return false;
+            cpu->vstart = val & 0xFFFFu;
+            return true;
+        case 0x009u: /* vxsat */
+            if (!cpu->has_v) return false;
+            cpu->vxsat = (uint32_t)val & 1u;
+            return true;
+        case 0x00Au: /* vxrm */
+            if (!cpu->has_v) return false;
+            cpu->vxrm = (uint32_t)val & 3u;
+            return true;
+        case 0x00Fu: /* vcsr */
+            if (!cpu->has_v) return false;
+            cpu->vxsat = (uint32_t)val & 1u;
+            cpu->vxrm  = ((uint32_t)val >> 1) & 3u;
+            return true;
         case 0x300u: cpu->mstatus = mask_xlen(cpu, val); return true;
         case 0x301u: return true; /* misa WARL ignore */
         case 0x304u: cpu->mie = mask_xlen(cpu, val); return true;
@@ -1573,6 +1635,2014 @@ static bool csr_write(rv_cpu_t *cpu, uint32_t csr, uint64_t val) {
             return true; /* allow counter writes without perturbing simulator cycle count */
         default:
             return false;
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/* RVV 1.0 Vector Execution Engine (VLEN=128, DLEN=128, SEW=8/16/32/64)       */
+/* -------------------------------------------------------------------------- */
+
+typedef struct {
+    uint32_t sew;
+    uint32_t lmul_x8;
+    uint32_t vlmax;
+    bool vill;
+} rvv_cfg_t;
+
+static void rvv_unimpl(rv_cpu_t *cpu, uint32_t insn) {
+    fprintf(stderr,
+            "rv_cycle_sim: unimplemented RVV insn 0x%08" PRIx32
+            " (opcode=0x%02x funct3=%u funct6=0x%02x vm=%u rs1=%u vs2=%u vd=%u) at pc=0x%" PRIx64 "\n",
+            insn, (unsigned)(insn & 0x7Fu), (unsigned)((insn >> 12) & 7u),
+            (unsigned)((insn >> 26) & 0x3Fu), (unsigned)((insn >> 25) & 1u),
+            (unsigned)((insn >> 15) & 31u), (unsigned)((insn >> 20) & 31u),
+            (unsigned)((insn >> 7) & 31u), cpu->pc);
+    cpu->halted = true;
+    cpu->exit_code = 133;
+}
+
+static rvv_cfg_t rvv_decode_vtype(uint64_t vtype) {
+    rvv_cfg_t cfg;
+    cfg.sew = 0u;
+    cfg.lmul_x8 = 0u;
+    cfg.vlmax = 0u;
+    cfg.vill = true;
+    if ((vtype >> 63) != 0u || (vtype & ~UINT64_C(0xFF)) != 0u) {
+        return cfg;
+    }
+    static const uint32_t lmul_tbl[8] = {8u, 16u, 32u, 64u, 0u, 1u, 2u, 4u};
+    static const uint32_t sew_tbl[8]  = {8u, 16u, 32u, 64u, 0u, 0u, 0u, 0u};
+    uint32_t lmul_x8 = lmul_tbl[vtype & 7u];
+    uint32_t sew = sew_tbl[(vtype >> 3) & 7u];
+    if (lmul_x8 == 0u || sew == 0u || sew > 8u * lmul_x8) {
+        return cfg;
+    }
+    cfg.sew = sew;
+    cfg.lmul_x8 = lmul_x8;
+    cfg.vlmax = (16u * lmul_x8) / sew;
+    cfg.vill = false;
+    return cfg;
+}
+
+static inline uint32_t rvv_nregs(uint32_t emul_x8) {
+    uint32_t n = (emul_x8 + 7u) / 8u;
+    return (n < 1u) ? 1u : n;
+}
+
+static inline uint64_t rvv_sew_mask(uint32_t sew) {
+    return (sew >= 64u) ? UINT64_MAX : ((UINT64_C(1) << sew) - 1u);
+}
+
+static inline int64_t rvv_sext(uint64_t val, uint32_t sew) {
+    return (sew >= 64u) ? (int64_t)val : sext_bits(val, sew);
+}
+
+static inline void stall_vreg(rv_cpu_t *cpu, uint32_t reg, uint32_t nregs) {
+    for (uint32_t r = 0u; r < nregs; ++r) {
+        stall_until(cpu, cpu->vreg_ready[(reg + r) & 31u]);
+    }
+}
+
+static inline void set_vreg_ready(rv_cpu_t *cpu, uint32_t reg, uint32_t nregs, uint64_t lat) {
+    for (uint32_t r = 0u; r < nregs; ++r) {
+        cpu->vreg_ready[(reg + r) & 31u] = cpu->cycle + lat;
+    }
+}
+
+static inline void rvv_charge_beats(rv_cpu_t *cpu, uint32_t beats) {
+    if (beats > 1u) {
+        cpu->cycle += (uint64_t)(beats - 1u);
+    }
+}
+
+static inline uint64_t rvv_get_elem(const uint8_t v[32][RVV_VLENB], uint32_t reg,
+                                    uint32_t idx, uint32_t eew) {
+    uint32_t eb = eew / 8u;
+    uint32_t boff = idx * eb;
+    uint32_t r = (reg + boff / RVV_VLENB) & 31u;
+    uint32_t o = boff % RVV_VLENB;
+    const uint8_t *p = &v[r][o];
+    switch (eb) {
+        case 1u: return p[0];
+        case 2u: return rd_le16(p);
+        case 4u: return rd_le32(p);
+        case 8u: return rd_le64(p);
+        default: return 0u;
+    }
+}
+
+static inline void rvv_set_elem(uint8_t buf[8][RVV_VLENB], uint32_t idx,
+                                uint32_t eew, uint64_t val) {
+    uint32_t eb = eew / 8u;
+    uint32_t boff = idx * eb;
+    uint32_t r = (boff / RVV_VLENB) & 7u;
+    uint32_t o = boff % RVV_VLENB;
+    uint8_t *p = &buf[r][o];
+    switch (eb) {
+        case 1u: p[0] = (uint8_t)(val & 0xFFu); break;
+        case 2u: wr_le16(p, (uint16_t)(val & 0xFFFFu)); break;
+        case 4u: wr_le32(p, (uint32_t)(val & UINT32_C(0xFFFFFFFF))); break;
+        case 8u: wr_le64(p, val); break;
+        default: break;
+    }
+}
+
+static inline uint32_t rvv_get_mask(const uint8_t v[32][RVV_VLENB], uint32_t reg, uint32_t idx) {
+    return ((uint32_t)v[reg & 31u][idx >> 3] >> (idx & 7u)) & 1u;
+}
+
+static inline void rvv_set_mask_buf(uint8_t buf[RVV_VLENB], uint32_t idx, uint32_t bit) {
+    uint8_t m = (uint8_t)(1u << (idx & 7u));
+    if (bit != 0u) {
+        buf[idx >> 3] |= m;
+    } else {
+        buf[idx >> 3] &= (uint8_t)~m;
+    }
+}
+
+static inline bool rvv_active(const rv_cpu_t *cpu, uint32_t vm, uint32_t idx) {
+    return vm != 0u || rvv_get_mask(cpu->v, 0u, idx) != 0u;
+}
+
+static inline void rvv_load_dst_buf(uint8_t buf[8][RVV_VLENB], const rv_cpu_t *cpu,
+                                    uint32_t vd, uint32_t nregs) {
+    for (uint32_t r = 0u; r < nregs; ++r) {
+        memcpy(buf[r], cpu->v[(vd + r) & 31u], RVV_VLENB);
+    }
+}
+
+static inline void rvv_store_dst_buf(rv_cpu_t *cpu, uint32_t vd,
+                                     const uint8_t buf[8][RVV_VLENB], uint32_t nregs) {
+    for (uint32_t r = 0u; r < nregs; ++r) {
+        memcpy(cpu->v[(vd + r) & 31u], buf[r], RVV_VLENB);
+    }
+}
+
+static inline uint64_t rvv_vxrm_inc(uint32_t vxrm, uint64_t round_bit, bool sticky, uint64_t lsb) {
+    switch (vxrm & 3u) {
+        case 0u: return round_bit;                                      /* rnu */
+        case 1u: return (round_bit != 0u && (sticky || lsb != 0u)) ? 1u : 0u; /* rne */
+        case 2u: return 0u;                                             /* rdn */
+        case 3u: return (lsb == 0u && (round_bit != 0u || sticky)) ? 1u : 0u; /* rod */
+        default: return 0u;
+    }
+}
+
+static uint64_t rvv_round_shr_u(uint64_t v, uint32_t d, uint32_t vxrm) {
+    if (d == 0u) {
+        return v;
+    }
+    if (d >= 64u) {
+        uint64_t rb = (d == 64u) ? (v >> 63) : 0u;
+        bool st = (d == 64u) ? ((v & (UINT64_MAX >> 1)) != 0u) : (v != 0u);
+        return rvv_vxrm_inc(vxrm, rb, st, 0u);
+    }
+    uint64_t q = v >> d;
+    uint64_t rb = (v >> (d - 1u)) & 1u;
+    bool st = (d > 1u) && ((v & ((UINT64_C(1) << (d - 1u)) - 1u)) != 0u);
+    return q + rvv_vxrm_inc(vxrm, rb, st, q & 1u);
+}
+
+static int64_t rvv_round_shr_s(int64_t sv, uint32_t d, uint32_t vxrm) {
+    if (d == 0u) {
+        return sv;
+    }
+    uint64_t v = (uint64_t)sv;
+    if (d >= 64u) {
+        int64_t q = (sv < 0) ? -1 : 0;
+        uint64_t rb = (d == 64u) ? (v >> 63) : (uint64_t)(sv < 0 ? 1u : 0u);
+        bool st = (d == 64u) ? ((v & (UINT64_MAX >> 1)) != 0u) : (v != 0u);
+        return (int64_t)((uint64_t)q + rvv_vxrm_inc(vxrm, rb, st, (uint64_t)q & 1u));
+    }
+    int64_t q = sv >> d;
+    uint64_t rb = (v >> (d - 1u)) & 1u;
+    bool st = (d > 1u) && ((v & ((UINT64_C(1) << (d - 1u)) - 1u)) != 0u);
+    return (int64_t)((uint64_t)q + rvv_vxrm_inc(vxrm, rb, st, (uint64_t)q & 1u));
+}
+
+static uint64_t rvv_sat_u(uint64_t v, uint32_t sew, uint32_t *vxsat) {
+    uint64_t max_u = rvv_sew_mask(sew);
+    if (v > max_u) {
+        *vxsat = 1u;
+        return max_u;
+    }
+    return v;
+}
+
+static uint64_t rvv_sat_s(int64_t v, uint32_t sew, uint32_t *vxsat) {
+    int64_t max_s = (int64_t)((UINT64_C(1) << (sew - 1u)) - 1u);
+    int64_t min_s = -max_s - 1;
+    if (v > max_s) {
+        *vxsat = 1u;
+        return (uint64_t)max_s;
+    }
+    if (v < min_s) {
+        *vxsat = 1u;
+        return (uint64_t)min_s;
+    }
+    return (uint64_t)v;
+}
+
+static uint64_t rvv_vsmul(uint64_t ua, uint64_t ub, uint32_t sew, uint32_t vxrm, uint32_t *vxsat) {
+    int64_t sa = rvv_sext(ua, sew);
+    int64_t sb = rvv_sext(ub, sew);
+    int64_t min_s = -(int64_t)((UINT64_C(1) << (sew - 1u)) - 1u) - 1;
+    int64_t max_s = (int64_t)((UINT64_C(1) << (sew - 1u)) - 1u);
+    if (sa == min_s && sb == min_s) {
+        *vxsat = 1u;
+        return (uint64_t)max_s;
+    }
+    if (sew < 64u) {
+        int64_t p = sa * sb;
+        return (uint64_t)rvv_round_shr_s(p, sew - 1u, vxrm);
+    }
+    uint64_t lo = ua * ub;
+    uint64_t hi = mulh64(ua, ub);
+    uint64_t q = (hi << 1) | (lo >> 63);
+    uint64_t rb = (lo >> 62) & 1u;
+    bool st = (lo & ((UINT64_C(1) << 62) - 1u)) != 0u;
+    return q + rvv_vxrm_inc(vxrm, rb, st, q & 1u);
+}
+
+static uint64_t rvv_fcvt_f64_to_int_w(uint64_t d_bits, bool is_signed, uint32_t bits, uint32_t rm) {
+    if (bits == 64u) {
+        return fcvt_f64_to_int(d_bits, is_signed, true, rm);
+    }
+    if (bits == 32u) {
+        return fcvt_f64_to_int(d_bits, is_signed, false, rm) & UINT64_C(0xFFFFFFFF);
+    }
+    uint64_t v64 = fcvt_f64_to_int(d_bits, is_signed, true, rm);
+    if (is_signed) {
+        int64_t s = (int64_t)v64;
+        int64_t max_s = (int64_t)((UINT64_C(1) << (bits - 1u)) - 1u);
+        int64_t min_s = -max_s - 1;
+        if (s > max_s) s = max_s;
+        if (s < min_s) s = min_s;
+        return (uint64_t)s & rvv_sew_mask(bits);
+    }
+    uint64_t max_u = rvv_sew_mask(bits);
+    return (v64 > max_u) ? max_u : v64;
+}
+
+static uint32_t rvv_f64_to_f32_rod(uint64_t u) {
+    if (f64_is_nan(u)) return F32_QNAN;
+    uint32_t sign = (uint32_t)((u >> 32) & UINT32_C(0x80000000));
+    if (f64_is_inf(u)) return sign | UINT32_C(0x7F800000);
+    if (f64_is_zero(u)) return sign;
+    double d = u64_to_f64(u);
+    double ad = (d < 0.0) ? -d : d;
+    if (ad > (double)u32_to_f32(UINT32_C(0x7F7FFFFF))) {
+        return sign | UINT32_C(0x7F7FFFFF);
+    }
+    float f = (float)ad;
+    uint32_t fu = f32_to_u32(f);
+    double back = (double)f;
+    if (back != ad) {
+        if (back > ad && fu > 0u) {
+            fu -= 1u;
+        }
+        fu |= 1u;
+    }
+    return sign | fu;
+}
+
+static uint32_t rvv_f32_rec7(uint32_t u, uint32_t rm) {
+    if (f32_is_nan(u)) return F32_QNAN;
+    uint32_t sign = u & UINT32_C(0x80000000);
+    if (f32_is_zero(u)) return sign | UINT32_C(0x7F800000);
+    if (f32_is_inf(u)) return sign;
+    int32_t exp_bits = (int32_t)((u >> 23) & 0xFFu);
+    uint32_t mant = u & UINT32_C(0x007FFFFF);
+    int32_t e = exp_bits - 127;
+    if (exp_bits == 0) {
+        e = -126;
+        while ((mant & UINT32_C(0x00800000)) == 0u) {
+            mant <<= 1;
+            e--;
+        }
+        mant &= UINT32_C(0x007FFFFF);
+    }
+    uint32_t idx = mant >> 16;
+    double sig_in = 1.0 + ((double)idx + 0.5) / 128.0;
+    double val = 2.0 / sig_in;
+    uint32_t out_sig7 = (uint32_t)((val - 1.0) * 128.0);
+    if (out_sig7 > 127u) out_sig7 = 127u;
+    int32_t out_e = -e - 1;
+    if (out_e > 127) {
+        bool trunc = (rm == 1u) || (rm == 2u && sign == 0u) || (rm == 3u && sign != 0u);
+        return sign | (trunc ? UINT32_C(0x7F7FFFFF) : UINT32_C(0x7F800000));
+    }
+    if (out_e >= -126) {
+        return sign | ((uint32_t)(out_e + 127) << 23) | (out_sig7 << 16);
+    }
+    if (out_e == -127) {
+        return sign | ((0x80u | out_sig7) << 15);
+    }
+    if (out_e == -128) {
+        return sign | ((0x80u | out_sig7) << 14);
+    }
+    return sign;
+}
+
+static uint64_t rvv_f64_rec7(uint64_t u, uint32_t rm) {
+    if (f64_is_nan(u)) return F64_QNAN;
+    uint64_t sign = u & UINT64_C(0x8000000000000000);
+    if (f64_is_zero(u)) return sign | UINT64_C(0x7FF0000000000000);
+    if (f64_is_inf(u)) return sign;
+    int32_t exp_bits = (int32_t)((u >> 52) & 0x7FFu);
+    uint64_t mant = u & UINT64_C(0x000FFFFFFFFFFFFF);
+    int32_t e = exp_bits - 1023;
+    if (exp_bits == 0) {
+        e = -1022;
+        while ((mant & (UINT64_C(1) << 52)) == 0u) {
+            mant <<= 1;
+            e--;
+        }
+        mant &= UINT64_C(0x000FFFFFFFFFFFFF);
+    }
+    uint32_t idx = (uint32_t)(mant >> 45);
+    double sig_in = 1.0 + ((double)idx + 0.5) / 128.0;
+    double val = 2.0 / sig_in;
+    uint64_t out_sig7 = (uint64_t)((val - 1.0) * 128.0);
+    if (out_sig7 > 127u) out_sig7 = 127u;
+    int32_t out_e = -e - 1;
+    if (out_e > 1023) {
+        bool trunc = (rm == 1u) || (rm == 2u && sign == 0u) || (rm == 3u && sign != 0u);
+        return sign | (trunc ? UINT64_C(0x7FEFFFFFFFFFFFFF) : UINT64_C(0x7FF0000000000000));
+    }
+    if (out_e >= -1022) {
+        return sign | ((uint64_t)(out_e + 1023) << 52) | (out_sig7 << 45);
+    }
+    if (out_e == -1023) {
+        return sign | ((UINT64_C(0x80) | out_sig7) << 44);
+    }
+    if (out_e == -1024) {
+        return sign | ((UINT64_C(0x80) | out_sig7) << 43);
+    }
+    return sign;
+}
+
+static uint32_t rvv_f32_rsqrt7(uint32_t u) {
+    if (f32_is_nan(u)) return F32_QNAN;
+    uint32_t sign = u & UINT32_C(0x80000000);
+    if (f32_is_zero(u)) return sign | UINT32_C(0x7F800000);
+    if (sign != 0u) return F32_QNAN;
+    if (f32_is_inf(u)) return 0u;
+    int32_t exp_bits = (int32_t)((u >> 23) & 0xFFu);
+    uint32_t mant = u & UINT32_C(0x007FFFFF);
+    int32_t e = exp_bits - 127;
+    if (exp_bits == 0) {
+        e = -126;
+        while ((mant & UINT32_C(0x00800000)) == 0u) {
+            mant <<= 1;
+            e--;
+        }
+        mant &= UINT32_C(0x007FFFFF);
+    }
+    uint32_t m6 = mant >> 17;
+    double x = ((e & 1) != 0) ? (2.0 + ((double)m6 + 0.5) / 32.0)
+                              : (1.0 + ((double)m6 + 0.5) / 64.0);
+    double rt = u64_to_f64(f64_sqrt_u64(f64_to_u64(x)));
+    double val = 2.0 / rt;
+    uint32_t out_sig7 = (uint32_t)((val - 1.0) * 128.0);
+    if (out_sig7 > 127u) out_sig7 = 127u;
+    int32_t out_e = -(e >= 0 ? (e / 2) : ((e - 1) / 2)) - 1;
+    return ((uint32_t)(out_e + 127) << 23) | (out_sig7 << 16);
+}
+
+static uint64_t rvv_f64_rsqrt7(uint64_t u) {
+    if (f64_is_nan(u)) return F64_QNAN;
+    uint64_t sign = u & UINT64_C(0x8000000000000000);
+    if (f64_is_zero(u)) return sign | UINT64_C(0x7FF0000000000000);
+    if (sign != 0u) return F64_QNAN;
+    if (f64_is_inf(u)) return 0u;
+    int32_t exp_bits = (int32_t)((u >> 52) & 0x7FFu);
+    uint64_t mant = u & UINT64_C(0x000FFFFFFFFFFFFF);
+    int32_t e = exp_bits - 1023;
+    if (exp_bits == 0) {
+        e = -1022;
+        while ((mant & (UINT64_C(1) << 52)) == 0u) {
+            mant <<= 1;
+            e--;
+        }
+        mant &= UINT64_C(0x000FFFFFFFFFFFFF);
+    }
+    uint32_t m6 = (uint32_t)(mant >> 46);
+    double x = ((e & 1) != 0) ? (2.0 + ((double)m6 + 0.5) / 32.0)
+                              : (1.0 + ((double)m6 + 0.5) / 64.0);
+    double rt = u64_to_f64(f64_sqrt_u64(f64_to_u64(x)));
+    double val = 2.0 / rt;
+    uint64_t out_sig7 = (uint64_t)((val - 1.0) * 128.0);
+    if (out_sig7 > 127u) out_sig7 = 127u;
+    int32_t out_e = -(e >= 0 ? (e / 2) : ((e - 1) / 2)) - 1;
+    return ((uint64_t)(out_e + 1023) << 52) | (out_sig7 << 45);
+}
+
+static void rvv_exec_vset(rv_cpu_t *cpu, uint32_t insn, uint64_t next_pc) {
+    uint32_t rd  = (insn >> 7) & 31u;
+    uint32_t rs1 = (insn >> 15) & 31u;
+    uint32_t rs2 = (insn >> 20) & 31u;
+    uint64_t new_vtype = 0u;
+    uint64_t avl = 0u;
+    bool keep_vl = false;
+    bool set_max = false;
+
+    if ((insn >> 31) == 0u) {
+        /* vsetvli */
+        new_vtype = (uint64_t)((insn >> 20) & 0x7FFu);
+        if (rs1 != 0u) {
+            stall_gpr(cpu, rs1);
+            avl = cpu->x[rs1];
+        } else if (rd != 0u) {
+            set_max = true;
+        } else {
+            keep_vl = true;
+        }
+    } else if (((insn >> 30) & 3u) == 3u) {
+        /* vsetivli */
+        new_vtype = (uint64_t)((insn >> 20) & 0x3FFu);
+        avl = (uint64_t)rs1;
+    } else if ((insn >> 25) == 0x40u) {
+        /* vsetvl */
+        stall_gpr(cpu, rs2);
+        new_vtype = cpu->x[rs2];
+        if (rs1 != 0u) {
+            stall_gpr(cpu, rs1);
+            avl = cpu->x[rs1];
+        } else if (rd != 0u) {
+            set_max = true;
+        } else {
+            keep_vl = true;
+        }
+    } else {
+        rvv_unimpl(cpu, insn);
+        return;
+    }
+
+    rvv_cfg_t old_cfg = rvv_decode_vtype(cpu->vtype);
+    rvv_cfg_t cfg = rvv_decode_vtype(new_vtype);
+    if (cfg.vill || (keep_vl && (old_cfg.vill || old_cfg.vlmax != cfg.vlmax))) {
+        cpu->vtype = UINT64_C(1) << 63;
+        cpu->vl = 0u;
+    } else {
+        cpu->vtype = new_vtype;
+        if (set_max) {
+            cpu->vl = cfg.vlmax;
+        } else if (keep_vl) {
+            /* preserve cpu->vl */
+        } else {
+            cpu->vl = (avl <= (uint64_t)cfg.vlmax) ? avl : (uint64_t)cfg.vlmax;
+        }
+    }
+    cpu->vstart = 0u;
+    write_gpr(cpu, rd, cpu->vl);
+    set_gpr_ready(cpu, rd, 1u);
+    cpu->pc = next_pc;
+}
+
+static void rvv_exec_load_store(rv_cpu_t *cpu, uint32_t insn, bool is_store, uint64_t next_pc) {
+    uint32_t vd_vs3 = (insn >> 7) & 31u;
+    uint32_t width  = (insn >> 12) & 7u;
+    uint32_t rs1    = (insn >> 15) & 31u;
+    uint32_t rs2    = (insn >> 20) & 31u;
+    uint32_t vm     = (insn >> 25) & 1u;
+    uint32_t mop    = (insn >> 26) & 3u;
+    uint32_t mew    = (insn >> 28) & 1u;
+    uint32_t nf     = (insn >> 29) & 7u;
+
+    uint32_t enc_eew = 0u;
+    switch (width) {
+        case 0u: enc_eew = 8u;  break;
+        case 5u: enc_eew = 16u; break;
+        case 6u: enc_eew = 32u; break;
+        case 7u: enc_eew = 64u; break;
+        default: rvv_unimpl(cpu, insn); return;
+    }
+    if (mew != 0u) {
+        rvv_unimpl(cpu, insn);
+        return;
+    }
+
+    stall_gpr(cpu, rs1);
+    uint64_t base = cpu->x[rs1];
+
+    /* Whole-register load/store: mop=0, lumop/sumop=0x08, vm=1 */
+    if (mop == 0u && rs2 == 0x08u) {
+        uint32_t nregs = nf + 1u;
+        if (vm == 0u || (nregs != 1u && nregs != 2u && nregs != 4u && nregs != 8u)) {
+            rvv_unimpl(cpu, insn);
+            return;
+        }
+        uint32_t total_bytes = nregs * RVV_VLENB;
+        uint32_t start_byte = (uint32_t)cpu->vstart * (enc_eew / 8u);
+        if (is_store) {
+            stall_vreg(cpu, vd_vs3, nregs);
+            for (uint32_t b = start_byte; b < total_bytes; ++b) {
+                uint32_t r = (vd_vs3 + b / RVV_VLENB) & 31u;
+                uint32_t o = b % RVV_VLENB;
+                if (!mem_write(cpu, base + b, 1u, cpu->v[r][o])) {
+                    take_trap(cpu, 7u, base + b);
+                    return;
+                }
+            }
+            rvv_charge_beats(cpu, nregs);
+        } else {
+            uint8_t tmp[8][RVV_VLENB];
+            rvv_load_dst_buf(tmp, cpu, vd_vs3, nregs);
+            for (uint32_t b = start_byte; b < total_bytes; ++b) {
+                uint64_t raw = 0u;
+                if (!mem_read(cpu, base + b, 1u, &raw)) {
+                    take_trap(cpu, 5u, base + b);
+                    return;
+                }
+                tmp[b / RVV_VLENB][b % RVV_VLENB] = (uint8_t)raw;
+            }
+            rvv_store_dst_buf(cpu, vd_vs3, tmp, nregs);
+            rvv_charge_beats(cpu, nregs);
+            set_vreg_ready(cpu, vd_vs3, nregs, 3u);
+        }
+        cpu->vstart = 0u;
+        cpu->pc = next_pc;
+        return;
+    }
+
+    /* Mask load/store: mop=0, lumop/sumop=0x0B, width=0 (EEW=8), nf=0, vm=1 */
+    if (mop == 0u && rs2 == 0x0Bu) {
+        if (enc_eew != 8u || nf != 0u || vm == 0u) {
+            rvv_unimpl(cpu, insn);
+            return;
+        }
+        uint32_t evl = (uint32_t)((cpu->vl + 7u) / 8u);
+        uint32_t i0 = (uint32_t)cpu->vstart;
+        if (is_store) {
+            stall_vreg(cpu, vd_vs3, 1u);
+            for (uint32_t i = i0; i < evl; ++i) {
+                if (!mem_write(cpu, base + i, 1u, cpu->v[vd_vs3][i])) {
+                    take_trap(cpu, 7u, base + i);
+                    return;
+                }
+            }
+        } else {
+            for (uint32_t i = i0; i < evl; ++i) {
+                uint64_t raw = 0u;
+                if (!mem_read(cpu, base + i, 1u, &raw)) {
+                    take_trap(cpu, 5u, base + i);
+                    return;
+                }
+                cpu->v[vd_vs3][i] = (uint8_t)raw;
+            }
+            set_vreg_ready(cpu, vd_vs3, 1u, 3u);
+        }
+        cpu->vstart = 0u;
+        cpu->pc = next_pc;
+        return;
+    }
+
+    rvv_cfg_t cfg = rvv_decode_vtype(cpu->vtype);
+    if (cfg.vill) {
+        take_trap(cpu, 2u, insn);
+        return;
+    }
+
+    bool is_indexed = (mop == 1u || mop == 3u);
+    bool is_strided = (mop == 2u);
+    bool is_ff = (mop == 0u && !is_store && rs2 == 0x10u);
+    if (mop == 0u && rs2 != 0x00u && !is_ff) {
+        rvv_unimpl(cpu, insn);
+        return;
+    }
+
+    uint32_t data_eew = is_indexed ? cfg.sew : enc_eew;
+    uint32_t data_eb  = data_eew / 8u;
+    uint32_t data_emul_x8 = is_indexed ? cfg.lmul_x8 : ((enc_eew * cfg.lmul_x8) / cfg.sew);
+    if (data_emul_x8 == 0u || data_emul_x8 > 64u) {
+        take_trap(cpu, 2u, insn);
+        return;
+    }
+    uint32_t data_nregs = rvv_nregs(data_emul_x8);
+    uint32_t nfields = nf + 1u;
+    if (data_nregs * nfields > 8u) {
+        take_trap(cpu, 2u, insn);
+        return;
+    }
+
+    uint32_t idx_eew = enc_eew;
+    uint32_t idx_nregs = 1u;
+    if (is_indexed) {
+        uint32_t idx_emul_x8 = (idx_eew * cfg.lmul_x8) / cfg.sew;
+        if (idx_emul_x8 == 0u || idx_emul_x8 > 64u) {
+            take_trap(cpu, 2u, insn);
+            return;
+        }
+        idx_nregs = rvv_nregs(idx_emul_x8);
+        stall_vreg(cpu, rs2, idx_nregs);
+    } else if (is_strided) {
+        stall_gpr(cpu, rs2);
+    }
+    if (vm == 0u) {
+        stall_vreg(cpu, 0u, 1u);
+    }
+
+    uint64_t stride = is_strided ? cpu->x[rs2] : 0u;
+    uint32_t vl = (uint32_t)cpu->vl;
+    uint32_t i0 = (uint32_t)cpu->vstart;
+
+    if (is_store) {
+        for (uint32_t f = 0u; f < nfields; ++f) {
+            stall_vreg(cpu, (vd_vs3 + f * data_nregs) & 31u, data_nregs);
+        }
+        for (uint32_t i = i0; i < vl; ++i) {
+            if (!rvv_active(cpu, vm, i)) {
+                continue;
+            }
+            uint64_t eaddr;
+            if (is_indexed) {
+                eaddr = base + rvv_get_elem(cpu->v, rs2, i, idx_eew);
+            } else if (is_strided) {
+                eaddr = base + (uint64_t)i * stride;
+            } else {
+                eaddr = base + (uint64_t)i * (uint64_t)nfields * (uint64_t)data_eb;
+            }
+            for (uint32_t f = 0u; f < nfields; ++f) {
+                uint32_t sreg = (vd_vs3 + f * data_nregs) & 31u;
+                uint64_t val = rvv_get_elem(cpu->v, sreg, i, data_eew);
+                uint64_t a = eaddr + (uint64_t)f * (uint64_t)data_eb;
+                if (!mem_write(cpu, a, data_eb, val)) {
+                    take_trap(cpu, 7u, a);
+                    return;
+                }
+            }
+        }
+        rvv_charge_beats(cpu, data_nregs * nfields);
+    } else {
+        uint8_t tmp[8][RVV_VLENB];
+        rvv_load_dst_buf(tmp, cpu, vd_vs3, data_nregs * nfields);
+        for (uint32_t i = i0; i < vl; ++i) {
+            if (!rvv_active(cpu, vm, i)) {
+                continue;
+            }
+            uint64_t eaddr;
+            if (is_indexed) {
+                eaddr = base + rvv_get_elem(cpu->v, rs2, i, idx_eew);
+            } else if (is_strided) {
+                eaddr = base + (uint64_t)i * stride;
+            } else {
+                eaddr = base + (uint64_t)i * (uint64_t)nfields * (uint64_t)data_eb;
+            }
+            bool ff_stop = false;
+            for (uint32_t f = 0u; f < nfields; ++f) {
+                uint64_t raw = 0u;
+                uint64_t a = eaddr + (uint64_t)f * (uint64_t)data_eb;
+                if (!mem_read(cpu, a, data_eb, &raw)) {
+                    if (is_ff && i > 0u) {
+                        cpu->vl = (uint64_t)i;
+                        ff_stop = true;
+                        break;
+                    }
+                    take_trap(cpu, 5u, a);
+                    return;
+                }
+                uint32_t boff = i * data_eb;
+                uint32_t r = f * data_nregs + (boff / RVV_VLENB);
+                uint32_t o = boff % RVV_VLENB;
+                uint8_t *p = &tmp[r & 7u][o];
+                switch (data_eb) {
+                    case 1u: p[0] = (uint8_t)(raw & 0xFFu); break;
+                    case 2u: wr_le16(p, (uint16_t)(raw & 0xFFFFu)); break;
+                    case 4u: wr_le32(p, (uint32_t)(raw & UINT32_C(0xFFFFFFFF))); break;
+                    case 8u: wr_le64(p, raw); break;
+                    default: break;
+                }
+            }
+            if (ff_stop) {
+                break;
+            }
+        }
+        rvv_store_dst_buf(cpu, vd_vs3, tmp, data_nregs * nfields);
+        rvv_charge_beats(cpu, data_nregs * nfields);
+        set_vreg_ready(cpu, vd_vs3, data_nregs * nfields, 3u);
+    }
+
+    cpu->vstart = 0u;
+    cpu->pc = next_pc;
+}
+
+static void rvv_exec_op_iv(rv_cpu_t *cpu, uint32_t insn, uint64_t next_pc) {
+    uint32_t vd     = (insn >> 7) & 31u;
+    uint32_t funct3 = (insn >> 12) & 7u; /* 0=OPIVV, 3=OPIVI, 4=OPIVX */
+    uint32_t rs1    = (insn >> 15) & 31u;
+    uint32_t vs2    = (insn >> 20) & 31u;
+    uint32_t vm     = (insn >> 25) & 1u;
+    uint32_t funct6 = (insn >> 26) & 0x3Fu;
+
+    /* Whole register move: vmv<nr>r.v (OPIVI, funct6=0x27, vm=1) */
+    if (funct3 == 3u && funct6 == 0x27u && vm == 1u) {
+        uint32_t nr = (rs1 & 7u) + 1u;
+        if (nr != 1u && nr != 2u && nr != 4u && nr != 8u) {
+            rvv_unimpl(cpu, insn);
+            return;
+        }
+        stall_vreg(cpu, vs2, nr);
+        uint8_t tmp[8][RVV_VLENB];
+        rvv_load_dst_buf(tmp, cpu, vs2, nr);
+        rvv_store_dst_buf(cpu, vd, tmp, nr);
+        rvv_charge_beats(cpu, nr);
+        set_vreg_ready(cpu, vd, nr, 1u);
+        cpu->vstart = 0u;
+        cpu->pc = next_pc;
+        return;
+    }
+
+    rvv_cfg_t cfg = rvv_decode_vtype(cpu->vtype);
+    if (cfg.vill) {
+        take_trap(cpu, 2u, insn);
+        return;
+    }
+    uint32_t sew = cfg.sew;
+    uint32_t nregs = rvv_nregs(cfg.lmul_x8);
+    uint32_t vl = (uint32_t)cpu->vl;
+    uint32_t i0 = (uint32_t)cpu->vstart;
+    uint64_t smask = rvv_sew_mask(sew);
+
+    /* Widening integer reductions: vwredsumu.vs (0x30) / vwredsum.vs (0x31) */
+    if (funct3 == 0u && (funct6 == 0x30u || funct6 == 0x31u)) {
+        if (sew >= 64u) { take_trap(cpu, 2u, insn); return; }
+        uint32_t wsew = sew * 2u;
+        stall_vreg(cpu, vs2, nregs);
+        stall_vreg(cpu, rs1, 1u);
+        if (vm == 0u) stall_vreg(cpu, 0u, 1u);
+        if (vl > 0u) {
+            uint64_t acc = rvv_get_elem(cpu->v, rs1, 0u, wsew);
+            for (uint32_t i = 0u; i < vl; ++i) {
+                if (!rvv_active(cpu, vm, i)) continue;
+                uint64_t e = rvv_get_elem(cpu->v, vs2, i, sew);
+                if (funct6 == 0x31u) acc += (uint64_t)rvv_sext(e, sew);
+                else acc += e;
+            }
+            uint8_t tmp[8][RVV_VLENB];
+            rvv_load_dst_buf(tmp, cpu, vd, 1u);
+            rvv_set_elem(tmp, 0u, wsew, acc & rvv_sew_mask(wsew));
+            rvv_store_dst_buf(cpu, vd, tmp, 1u);
+        }
+        rvv_charge_beats(cpu, nregs);
+        set_vreg_ready(cpu, vd, 1u, 4u);
+        cpu->vstart = 0u;
+        cpu->pc = next_pc;
+        return;
+    }
+
+    /* Narrowing shifts & clips: vnsrl(0x2C), vnsra(0x2D), vnclipu(0x2E), vnclip(0x2F) */
+    if (funct6 >= 0x2Cu && funct6 <= 0x2Fu) {
+        if (sew >= 64u || cfg.lmul_x8 * 2u > 64u) { take_trap(cpu, 2u, insn); return; }
+        uint32_t wsew = sew * 2u;
+        uint32_t wnregs = rvv_nregs(cfg.lmul_x8 * 2u);
+        stall_vreg(cpu, vs2, wnregs);
+        if (funct3 == 0u) stall_vreg(cpu, rs1, nregs);
+        else if (funct3 == 4u) stall_gpr(cpu, rs1);
+        if (vm == 0u) stall_vreg(cpu, 0u, 1u);
+        uint8_t tmp[8][RVV_VLENB];
+        rvv_load_dst_buf(tmp, cpu, vd, nregs);
+        for (uint32_t i = i0; i < vl; ++i) {
+            if (!rvv_active(cpu, vm, i)) continue;
+            uint64_t a = rvv_get_elem(cpu->v, vs2, i, wsew);
+            uint64_t b = (funct3 == 0u) ? rvv_get_elem(cpu->v, rs1, i, sew)
+                       : (funct3 == 4u) ? cpu->x[rs1] : (uint64_t)rs1;
+            uint32_t sh = (uint32_t)(b & (wsew - 1u));
+            uint64_t res = 0u;
+            if (funct6 == 0x2Cu) {
+                res = (a >> sh) & smask;
+            } else if (funct6 == 0x2Du) {
+                res = (uint64_t)(rvv_sext(a, wsew) >> sh) & smask;
+            } else if (funct6 == 0x2Eu) {
+                res = rvv_sat_u(rvv_round_shr_u(a, sh, cpu->vxrm), sew, &cpu->vxsat);
+            } else {
+                res = rvv_sat_s(rvv_round_shr_s(rvv_sext(a, wsew), sh, cpu->vxrm), sew, &cpu->vxsat);
+            }
+            rvv_set_elem(tmp, i, sew, res);
+        }
+        rvv_store_dst_buf(cpu, vd, tmp, nregs);
+        rvv_charge_beats(cpu, wnregs);
+        set_vreg_ready(cpu, vd, nregs, 2u);
+        cpu->vstart = 0u;
+        cpu->pc = next_pc;
+        return;
+    }
+
+    /* vrgatherei16.vv (OPIVV, funct6=0x0E) */
+    if (funct3 == 0u && funct6 == 0x0Eu) {
+        uint32_t idx_emul_x8 = (16u * cfg.lmul_x8) / sew;
+        if (idx_emul_x8 == 0u || idx_emul_x8 > 64u) { take_trap(cpu, 2u, insn); return; }
+        uint32_t idx_nregs = rvv_nregs(idx_emul_x8);
+        stall_vreg(cpu, vs2, nregs);
+        stall_vreg(cpu, rs1, idx_nregs);
+        if (vm == 0u) stall_vreg(cpu, 0u, 1u);
+        uint8_t tmp[8][RVV_VLENB];
+        rvv_load_dst_buf(tmp, cpu, vd, nregs);
+        for (uint32_t i = i0; i < vl; ++i) {
+            if (!rvv_active(cpu, vm, i)) continue;
+            uint32_t idx = (uint32_t)rvv_get_elem(cpu->v, rs1, i, 16u);
+            uint64_t val = (idx < cfg.vlmax) ? rvv_get_elem(cpu->v, vs2, idx, sew) : 0u;
+            rvv_set_elem(tmp, i, sew, val);
+        }
+        rvv_store_dst_buf(cpu, vd, tmp, nregs);
+        rvv_charge_beats(cpu, nregs);
+        set_vreg_ready(cpu, vd, nregs, 2u);
+        cpu->vstart = 0u;
+        cpu->pc = next_pc;
+        return;
+    }
+
+    /* vslideup (0x0E, vx/vi) & vslidedown (0x0F, vx/vi) */
+    if ((funct6 == 0x0Eu || funct6 == 0x0Fu) && (funct3 == 3u || funct3 == 4u)) {
+        stall_vreg(cpu, vs2, nregs);
+        if (funct3 == 4u) stall_gpr(cpu, rs1);
+        if (vm == 0u) stall_vreg(cpu, 0u, 1u);
+        uint64_t off = (funct3 == 4u) ? cpu->x[rs1] : (uint64_t)rs1;
+        uint8_t tmp[8][RVV_VLENB];
+        rvv_load_dst_buf(tmp, cpu, vd, nregs);
+        for (uint32_t i = i0; i < vl; ++i) {
+            if (!rvv_active(cpu, vm, i)) continue;
+            if (funct6 == 0x0Eu) {
+                if ((uint64_t)i >= off) {
+                    uint32_t src_i = (uint32_t)((uint64_t)i - off);
+                    rvv_set_elem(tmp, i, sew, rvv_get_elem(cpu->v, vs2, src_i, sew));
+                }
+            } else {
+                uint64_t src_i = (uint64_t)i + off;
+                uint64_t val = (src_i < (uint64_t)cfg.vlmax)
+                             ? rvv_get_elem(cpu->v, vs2, (uint32_t)src_i, sew) : 0u;
+                rvv_set_elem(tmp, i, sew, val);
+            }
+        }
+        rvv_store_dst_buf(cpu, vd, tmp, nregs);
+        rvv_charge_beats(cpu, nregs);
+        set_vreg_ready(cpu, vd, nregs, 2u);
+        cpu->vstart = 0u;
+        cpu->pc = next_pc;
+        return;
+    }
+
+    /* vrgather (0x0C, vv/vx/vi) */
+    if (funct6 == 0x0Cu) {
+        stall_vreg(cpu, vs2, nregs);
+        if (funct3 == 0u) stall_vreg(cpu, rs1, nregs);
+        else if (funct3 == 4u) stall_gpr(cpu, rs1);
+        if (vm == 0u) stall_vreg(cpu, 0u, 1u);
+        uint8_t tmp[8][RVV_VLENB];
+        rvv_load_dst_buf(tmp, cpu, vd, nregs);
+        for (uint32_t i = i0; i < vl; ++i) {
+            if (!rvv_active(cpu, vm, i)) continue;
+            uint64_t idx = (funct3 == 0u) ? rvv_get_elem(cpu->v, rs1, i, sew)
+                         : (funct3 == 4u) ? cpu->x[rs1] : (uint64_t)rs1;
+            uint64_t val = (idx < (uint64_t)cfg.vlmax)
+                         ? rvv_get_elem(cpu->v, vs2, (uint32_t)idx, sew) : 0u;
+            rvv_set_elem(tmp, i, sew, val);
+        }
+        rvv_store_dst_buf(cpu, vd, tmp, nregs);
+        rvv_charge_beats(cpu, nregs);
+        set_vreg_ready(cpu, vd, nregs, 2u);
+        cpu->vstart = 0u;
+        cpu->pc = next_pc;
+        return;
+    }
+
+    /* Mask-producing ops: vmadc(0x11), vmsbc(0x13), vmseq..vmsgt(0x18..0x1F) */
+    bool is_mask_dst = (funct6 == 0x11u || funct6 == 0x13u || (funct6 >= 0x18u && funct6 <= 0x1Fu));
+    if (is_mask_dst) {
+        if ((funct6 == 0x13u || funct6 == 0x1Au || funct6 == 0x1Bu) && funct3 == 3u) {
+            rvv_unimpl(cpu, insn); return;
+        }
+        if ((funct6 == 0x1Eu || funct6 == 0x1Fu) && funct3 == 0u) {
+            rvv_unimpl(cpu, insn); return;
+        }
+        stall_vreg(cpu, vs2, nregs);
+        if (funct3 == 0u) stall_vreg(cpu, rs1, nregs);
+        else if (funct3 == 4u) stall_gpr(cpu, rs1);
+        if (vm == 0u) stall_vreg(cpu, 0u, 1u);
+
+        uint8_t mbuf[RVV_VLENB];
+        memcpy(mbuf, cpu->v[vd], RVV_VLENB);
+        uint64_t s_op2 = (funct3 == 4u) ? (cpu->x[rs1] & smask)
+                                        : ((uint64_t)sext_bits(rs1, 5u) & smask);
+        for (uint32_t i = i0; i < vl; ++i) {
+            bool carry_op = (funct6 == 0x11u || funct6 == 0x13u);
+            if (!carry_op && !rvv_active(cpu, vm, i)) continue;
+            uint64_t a = rvv_get_elem(cpu->v, vs2, i, sew);
+            uint64_t b = (funct3 == 0u) ? rvv_get_elem(cpu->v, rs1, i, sew) : s_op2;
+            int64_t sa = rvv_sext(a, sew);
+            int64_t sb = rvv_sext(b, sew);
+            uint32_t res = 0u;
+            switch (funct6) {
+                case 0x11u: { /* vmadc */
+                    uint64_t c = (vm == 0u) ? (uint64_t)rvv_get_mask(cpu->v, 0u, i) : 0u;
+                    if (sew < 64u) {
+                        res = ((a + b + c) > smask) ? 1u : 0u;
+                    } else {
+                        uint64_t s1 = a + b;
+                        uint64_t s2 = s1 + c;
+                        res = (s1 < a || s2 < s1) ? 1u : 0u;
+                    }
+                    break;
+                }
+                case 0x13u: { /* vmsbc */
+                    uint64_t c = (vm == 0u) ? (uint64_t)rvv_get_mask(cpu->v, 0u, i) : 0u;
+                    res = (a < b || (c != 0u && a == b)) ? 1u : 0u;
+                    break;
+                }
+                case 0x18u: res = (a == b) ? 1u : 0u; break;
+                case 0x19u: res = (a != b) ? 1u : 0u; break;
+                case 0x1Au: res = (a < b) ? 1u : 0u; break;
+                case 0x1Bu: res = (sa < sb) ? 1u : 0u; break;
+                case 0x1Cu: res = (a <= b) ? 1u : 0u; break;
+                case 0x1Du: res = (sa <= sb) ? 1u : 0u; break;
+                case 0x1Eu: res = (a > b) ? 1u : 0u; break;
+                case 0x1Fu: res = (sa > sb) ? 1u : 0u; break;
+                default: break;
+            }
+            rvv_set_mask_buf(mbuf, i, res);
+        }
+        memcpy(cpu->v[vd], mbuf, RVV_VLENB);
+        rvv_charge_beats(cpu, nregs);
+        set_vreg_ready(cpu, vd, 1u, 2u);
+        cpu->vstart = 0u;
+        cpu->pc = next_pc;
+        return;
+    }
+
+    /* Element-wise OPIVV / OPIVX / OPIVI */
+    bool is_mv = (funct6 == 0x17u && vm == 1u);
+    if (!is_mv) stall_vreg(cpu, vs2, nregs);
+    if (funct3 == 0u) stall_vreg(cpu, rs1, nregs);
+    else if (funct3 == 4u) stall_gpr(cpu, rs1);
+    if (vm == 0u) stall_vreg(cpu, 0u, 1u);
+
+    uint8_t tmp[8][RVV_VLENB];
+    rvv_load_dst_buf(tmp, cpu, vd, nregs);
+    uint64_t s_simm = (uint64_t)sext_bits(rs1, 5u) & smask;
+    uint64_t s_xreg = (funct3 == 4u) ? (cpu->x[rs1] & smask) : 0u;
+    uint64_t lat = (funct6 == 0x27u) ? 4u : 2u;
+
+    for (uint32_t i = i0; i < vl; ++i) {
+        bool unmasked_special = (funct6 == 0x10u || funct6 == 0x12u || funct6 == 0x17u);
+        if (!unmasked_special && !rvv_active(cpu, vm, i)) continue;
+        uint64_t a = is_mv ? 0u : rvv_get_elem(cpu->v, vs2, i, sew);
+        uint64_t b = (funct3 == 0u) ? rvv_get_elem(cpu->v, rs1, i, sew)
+                   : (funct3 == 4u) ? s_xreg : s_simm;
+        uint64_t bu = (funct3 == 0u) ? rvv_get_elem(cpu->v, rs1, i, sew)
+                    : (funct3 == 4u) ? cpu->x[rs1] : (uint64_t)rs1;
+        int64_t sa = rvv_sext(a, sew);
+        int64_t sb = rvv_sext(b, sew);
+        uint64_t res = 0u;
+
+        switch (funct6) {
+            case 0x00u: res = a + b; break; /* vadd */
+            case 0x02u: /* vsub */
+                if (funct3 == 3u) { rvv_unimpl(cpu, insn); return; }
+                res = a - b; break;
+            case 0x03u: /* vrsub */
+                if (funct3 == 0u) { rvv_unimpl(cpu, insn); return; }
+                res = b - a; break;
+            case 0x04u: /* vminu */
+                if (funct3 == 3u) { rvv_unimpl(cpu, insn); return; }
+                res = (a < b) ? a : b; break;
+            case 0x05u: /* vmin */
+                if (funct3 == 3u) { rvv_unimpl(cpu, insn); return; }
+                res = (sa < sb) ? a : b; break;
+            case 0x06u: /* vmaxu */
+                if (funct3 == 3u) { rvv_unimpl(cpu, insn); return; }
+                res = (a > b) ? a : b; break;
+            case 0x07u: /* vmax */
+                if (funct3 == 3u) { rvv_unimpl(cpu, insn); return; }
+                res = (sa > sb) ? a : b; break;
+            case 0x09u: res = a & b; break; /* vand */
+            case 0x0Au: res = a | b; break; /* vor */
+            case 0x0Bu: res = a ^ b; break; /* vxor */
+            case 0x10u: /* vadc */
+                if (vm != 0u) { rvv_unimpl(cpu, insn); return; }
+                res = a + b + (uint64_t)rvv_get_mask(cpu->v, 0u, i); break;
+            case 0x12u: /* vsbc */
+                if (vm != 0u || funct3 == 3u) { rvv_unimpl(cpu, insn); return; }
+                res = a - b - (uint64_t)rvv_get_mask(cpu->v, 0u, i); break;
+            case 0x17u: /* vmerge / vmv.v.* */
+                res = (vm != 0u || rvv_get_mask(cpu->v, 0u, i) != 0u) ? b : a; break;
+            case 0x20u: /* vsaddu */
+                if (sew < 64u) {
+                    res = rvv_sat_u(a + b, sew, &cpu->vxsat);
+                } else {
+                    res = a + b;
+                    if (res < a) { res = UINT64_MAX; cpu->vxsat = 1u; }
+                }
+                break;
+            case 0x21u: /* vsadd */
+                if (sew < 64u) {
+                    res = rvv_sat_s(sa + sb, sew, &cpu->vxsat);
+                } else {
+                    uint64_t sum = a + b;
+                    bool ovf = (((~(a ^ b)) & (a ^ sum)) >> 63) != 0u;
+                    if (ovf) {
+                        cpu->vxsat = 1u;
+                        res = (sa < 0) ? (UINT64_C(1) << 63) : (uint64_t)INT64_MAX;
+                    } else {
+                        res = sum;
+                    }
+                }
+                break;
+            case 0x22u: /* vssubu */
+                if (funct3 == 3u) { rvv_unimpl(cpu, insn); return; }
+                if (a < b) { res = 0u; cpu->vxsat = 1u; }
+                else { res = a - b; }
+                break;
+            case 0x23u: /* vssub */
+                if (funct3 == 3u) { rvv_unimpl(cpu, insn); return; }
+                if (sew < 64u) {
+                    res = rvv_sat_s(sa - sb, sew, &cpu->vxsat);
+                } else {
+                    uint64_t diff = a - b;
+                    bool ovf = (((a ^ b) & (a ^ diff)) >> 63) != 0u;
+                    if (ovf) {
+                        cpu->vxsat = 1u;
+                        res = (sa < 0) ? (UINT64_C(1) << 63) : (uint64_t)INT64_MAX;
+                    } else {
+                        res = diff;
+                    }
+                }
+                break;
+            case 0x25u: res = a << (uint32_t)(bu & (sew - 1u)); break; /* vsll */
+            case 0x27u: /* vsmul */
+                res = rvv_vsmul(a, b, sew, cpu->vxrm, &cpu->vxsat); break;
+            case 0x28u: res = a >> (uint32_t)(bu & (sew - 1u)); break; /* vsrl */
+            case 0x29u: res = (uint64_t)(sa >> (uint32_t)(bu & (sew - 1u))); break; /* vsra */
+            case 0x2Au: res = rvv_round_shr_u(a, (uint32_t)(bu & (sew - 1u)), cpu->vxrm); break;
+            case 0x2Bu: res = (uint64_t)rvv_round_shr_s(sa, (uint32_t)(bu & (sew - 1u)), cpu->vxrm); break;
+            default:
+                rvv_unimpl(cpu, insn);
+                return;
+        }
+        rvv_set_elem(tmp, i, sew, res & smask);
+    }
+
+    rvv_store_dst_buf(cpu, vd, tmp, nregs);
+    rvv_charge_beats(cpu, nregs);
+    set_vreg_ready(cpu, vd, nregs, lat);
+    cpu->vstart = 0u;
+    cpu->pc = next_pc;
+}
+
+static void rvv_exec_op_mv(rv_cpu_t *cpu, uint32_t insn, uint64_t next_pc) {
+    uint32_t vd     = (insn >> 7) & 31u;
+    uint32_t funct3 = (insn >> 12) & 7u; /* 2=OPMVV, 6=OPMVX */
+    uint32_t rs1    = (insn >> 15) & 31u;
+    uint32_t vs2    = (insn >> 20) & 31u;
+    uint32_t vm     = (insn >> 25) & 1u;
+    uint32_t funct6 = (insn >> 26) & 0x3Fu;
+
+    rvv_cfg_t cfg = rvv_decode_vtype(cpu->vtype);
+    if (cfg.vill) {
+        take_trap(cpu, 2u, insn);
+        return;
+    }
+    uint32_t sew = cfg.sew;
+    uint32_t nregs = rvv_nregs(cfg.lmul_x8);
+    uint32_t vl = (uint32_t)cpu->vl;
+    uint32_t i0 = (uint32_t)cpu->vstart;
+    uint64_t smask = rvv_sew_mask(sew);
+
+    /* Single-width reductions: 0x00..0x07 (OPMVV) */
+    if (funct3 == 2u && funct6 <= 0x07u) {
+        stall_vreg(cpu, vs2, nregs);
+        stall_vreg(cpu, rs1, 1u);
+        if (vm == 0u) stall_vreg(cpu, 0u, 1u);
+        if (vl > 0u) {
+            uint64_t acc = rvv_get_elem(cpu->v, rs1, 0u, sew);
+            for (uint32_t i = 0u; i < vl; ++i) {
+                if (!rvv_active(cpu, vm, i)) continue;
+                uint64_t e = rvv_get_elem(cpu->v, vs2, i, sew);
+                switch (funct6) {
+                    case 0x00u: acc = (acc + e) & smask; break;
+                    case 0x01u: acc = (acc & e) & smask; break;
+                    case 0x02u: acc = (acc | e) & smask; break;
+                    case 0x03u: acc = (acc ^ e) & smask; break;
+                    case 0x04u: acc = (e < acc) ? e : acc; break;
+                    case 0x05u: acc = (rvv_sext(e, sew) < rvv_sext(acc, sew)) ? e : acc; break;
+                    case 0x06u: acc = (e > acc) ? e : acc; break;
+                    case 0x07u: acc = (rvv_sext(e, sew) > rvv_sext(acc, sew)) ? e : acc; break;
+                    default: break;
+                }
+            }
+            uint8_t tmp[8][RVV_VLENB];
+            rvv_load_dst_buf(tmp, cpu, vd, 1u);
+            rvv_set_elem(tmp, 0u, sew, acc);
+            rvv_store_dst_buf(cpu, vd, tmp, 1u);
+        }
+        rvv_charge_beats(cpu, nregs);
+        set_vreg_ready(cpu, vd, 1u, 4u);
+        cpu->vstart = 0u;
+        cpu->pc = next_pc;
+        return;
+    }
+
+    /* vslide1up.vx (0x0E) / vslide1down.vx (0x0F) (OPMVX) */
+    if (funct3 == 6u && (funct6 == 0x0Eu || funct6 == 0x0Fu)) {
+        stall_vreg(cpu, vs2, nregs);
+        stall_gpr(cpu, rs1);
+        if (vm == 0u) stall_vreg(cpu, 0u, 1u);
+        uint64_t sx = cpu->x[rs1] & smask;
+        uint8_t tmp[8][RVV_VLENB];
+        rvv_load_dst_buf(tmp, cpu, vd, nregs);
+        for (uint32_t i = i0; i < vl; ++i) {
+            if (!rvv_active(cpu, vm, i)) continue;
+            uint64_t val;
+            if (funct6 == 0x0Eu) {
+                val = (i == 0u) ? sx : rvv_get_elem(cpu->v, vs2, i - 1u, sew);
+            } else {
+                val = (i + 1u == vl) ? sx : rvv_get_elem(cpu->v, vs2, i + 1u, sew);
+            }
+            rvv_set_elem(tmp, i, sew, val);
+        }
+        rvv_store_dst_buf(cpu, vd, tmp, nregs);
+        rvv_charge_beats(cpu, nregs);
+        set_vreg_ready(cpu, vd, nregs, 2u);
+        cpu->vstart = 0u;
+        cpu->pc = next_pc;
+        return;
+    }
+
+    /* VWXUNARY0 (0x10 OPMVV): vmv.x.s, vcpop.m, vfirst.m; VRXUNARY0 (0x10 OPMVX): vmv.s.x */
+    if (funct6 == 0x10u) {
+        if (funct3 == 2u) {
+            if (rs1 == 0x00u && vm == 1u) {
+                /* vmv.x.s */
+                stall_vreg(cpu, vs2, 1u);
+                uint64_t val = (uint64_t)rvv_sext(rvv_get_elem(cpu->v, vs2, 0u, sew), sew);
+                write_gpr(cpu, vd, val);
+                set_gpr_ready(cpu, vd, 2u);
+            } else if (rs1 == 0x10u) {
+                /* vcpop.m */
+                stall_vreg(cpu, vs2, 1u);
+                if (vm == 0u) stall_vreg(cpu, 0u, 1u);
+                uint64_t cnt = 0u;
+                for (uint32_t i = 0u; i < vl; ++i) {
+                    if (rvv_active(cpu, vm, i) && rvv_get_mask(cpu->v, vs2, i) != 0u) {
+                        cnt++;
+                    }
+                }
+                write_gpr(cpu, vd, cnt);
+                set_gpr_ready(cpu, vd, 2u);
+            } else if (rs1 == 0x11u) {
+                /* vfirst.m */
+                stall_vreg(cpu, vs2, 1u);
+                if (vm == 0u) stall_vreg(cpu, 0u, 1u);
+                uint64_t found = ~UINT64_C(0);
+                for (uint32_t i = 0u; i < vl; ++i) {
+                    if (rvv_active(cpu, vm, i) && rvv_get_mask(cpu->v, vs2, i) != 0u) {
+                        found = (uint64_t)i;
+                        break;
+                    }
+                }
+                write_gpr(cpu, vd, found);
+                set_gpr_ready(cpu, vd, 2u);
+            } else {
+                rvv_unimpl(cpu, insn);
+                return;
+            }
+        } else {
+            /* vmv.s.x */
+            if (vs2 != 0u || vm != 1u) { rvv_unimpl(cpu, insn); return; }
+            stall_gpr(cpu, rs1);
+            if (vl > 0u) {
+                uint8_t tmp[8][RVV_VLENB];
+                rvv_load_dst_buf(tmp, cpu, vd, 1u);
+                rvv_set_elem(tmp, 0u, sew, cpu->x[rs1] & smask);
+                rvv_store_dst_buf(cpu, vd, tmp, 1u);
+            }
+            set_vreg_ready(cpu, vd, 1u, 2u);
+        }
+        cpu->vstart = 0u;
+        cpu->pc = next_pc;
+        return;
+    }
+
+    /* VXUNARY0 (0x12 OPMVV): vzext.vf{2,4,8} / vsext.vf{2,4,8} */
+    if (funct3 == 2u && funct6 == 0x12u) {
+        uint32_t factor = 0u;
+        bool is_sext = false;
+        switch (rs1) {
+            case 0x02u: factor = 8u; is_sext = false; break;
+            case 0x03u: factor = 8u; is_sext = true;  break;
+            case 0x04u: factor = 4u; is_sext = false; break;
+            case 0x05u: factor = 4u; is_sext = true;  break;
+            case 0x06u: factor = 2u; is_sext = false; break;
+            case 0x07u: factor = 2u; is_sext = true;  break;
+            default: rvv_unimpl(cpu, insn); return;
+        }
+        if (sew < 8u * factor) { take_trap(cpu, 2u, insn); return; }
+        uint32_t src_eew = sew / factor;
+        uint32_t src_nregs = rvv_nregs((cfg.lmul_x8 + factor - 1u) / factor);
+        stall_vreg(cpu, vs2, src_nregs);
+        if (vm == 0u) stall_vreg(cpu, 0u, 1u);
+        uint8_t tmp[8][RVV_VLENB];
+        rvv_load_dst_buf(tmp, cpu, vd, nregs);
+        for (uint32_t i = i0; i < vl; ++i) {
+            if (!rvv_active(cpu, vm, i)) continue;
+            uint64_t e = rvv_get_elem(cpu->v, vs2, i, src_eew);
+            uint64_t res = is_sext ? ((uint64_t)rvv_sext(e, src_eew) & smask) : e;
+            rvv_set_elem(tmp, i, sew, res);
+        }
+        rvv_store_dst_buf(cpu, vd, tmp, nregs);
+        rvv_charge_beats(cpu, nregs);
+        set_vreg_ready(cpu, vd, nregs, 2u);
+        cpu->vstart = 0u;
+        cpu->pc = next_pc;
+        return;
+    }
+
+    /* VMUNARY0 (0x14 OPMVV): vmsbf.m, vmsof.m, vmsif.m, viota.m, vid.v */
+    if (funct3 == 2u && funct6 == 0x14u) {
+        if (vm == 0u) stall_vreg(cpu, 0u, 1u);
+        if (rs1 == 0x01u || rs1 == 0x02u || rs1 == 0x03u) {
+            stall_vreg(cpu, vs2, 1u);
+            uint8_t mbuf[RVV_VLENB];
+            memcpy(mbuf, cpu->v[vd], RVV_VLENB);
+            bool seen = false;
+            for (uint32_t i = 0u; i < vl; ++i) {
+                if (!rvv_active(cpu, vm, i)) continue;
+                uint32_t bit = rvv_get_mask(cpu->v, vs2, i);
+                uint32_t out = 0u;
+                if (rs1 == 0x01u) out = (!seen && bit == 0u) ? 1u : 0u;      /* vmsbf */
+                else if (rs1 == 0x02u) out = (!seen && bit != 0u) ? 1u : 0u; /* vmsof */
+                else out = (!seen) ? 1u : 0u;                                /* vmsif */
+                if (bit != 0u) seen = true;
+                rvv_set_mask_buf(mbuf, i, out);
+            }
+            memcpy(cpu->v[vd], mbuf, RVV_VLENB);
+            set_vreg_ready(cpu, vd, 1u, 2u);
+        } else if (rs1 == 0x10u || (rs1 == 0x11u && vs2 == 0u)) {
+            if (rs1 == 0x10u) stall_vreg(cpu, vs2, 1u);
+            uint8_t tmp[8][RVV_VLENB];
+            rvv_load_dst_buf(tmp, cpu, vd, nregs);
+            uint64_t sum = 0u;
+            for (uint32_t i = (rs1 == 0x10u ? 0u : i0); i < vl; ++i) {
+                if (!rvv_active(cpu, vm, i)) continue;
+                if (rs1 == 0x10u) {
+                    rvv_set_elem(tmp, i, sew, sum & smask);
+                    if (rvv_get_mask(cpu->v, vs2, i) != 0u) sum++;
+                } else {
+                    rvv_set_elem(tmp, i, sew, (uint64_t)i & smask);
+                }
+            }
+            rvv_store_dst_buf(cpu, vd, tmp, nregs);
+            rvv_charge_beats(cpu, nregs);
+            set_vreg_ready(cpu, vd, nregs, 2u);
+        } else {
+            rvv_unimpl(cpu, insn);
+            return;
+        }
+        cpu->vstart = 0u;
+        cpu->pc = next_pc;
+        return;
+    }
+
+    /* vcompress.vm (0x17 OPMVV, vm=1) */
+    if (funct3 == 2u && funct6 == 0x17u && vm == 1u) {
+        stall_vreg(cpu, vs2, nregs);
+        stall_vreg(cpu, rs1, 1u);
+        uint8_t tmp[8][RVV_VLENB];
+        rvv_load_dst_buf(tmp, cpu, vd, nregs);
+        uint32_t dst_i = 0u;
+        for (uint32_t i = 0u; i < vl; ++i) {
+            if (rvv_get_mask(cpu->v, rs1, i) != 0u) {
+                rvv_set_elem(tmp, dst_i++, sew, rvv_get_elem(cpu->v, vs2, i, sew));
+            }
+        }
+        rvv_store_dst_buf(cpu, vd, tmp, nregs);
+        rvv_charge_beats(cpu, nregs);
+        set_vreg_ready(cpu, vd, nregs, 3u);
+        cpu->vstart = 0u;
+        cpu->pc = next_pc;
+        return;
+    }
+
+    /* Mask-register logical ops: 0x18..0x1F (OPMVV, vm=1) */
+    if (funct3 == 2u && funct6 >= 0x18u && funct6 <= 0x1Fu && vm == 1u) {
+        stall_vreg(cpu, vs2, 1u);
+        stall_vreg(cpu, rs1, 1u);
+        uint8_t mbuf[RVV_VLENB];
+        memcpy(mbuf, cpu->v[vd], RVV_VLENB);
+        for (uint32_t i = i0; i < vl; ++i) {
+            uint32_t a = rvv_get_mask(cpu->v, vs2, i);
+            uint32_t b = rvv_get_mask(cpu->v, rs1, i);
+            uint32_t r = 0u;
+            switch (funct6) {
+                case 0x18u: r = a & (b ^ 1u); break;        /* vmandn */
+                case 0x19u: r = a & b; break;               /* vmand  */
+                case 0x1Au: r = a | b; break;               /* vmor   */
+                case 0x1Bu: r = a ^ b; break;               /* vmxor  */
+                case 0x1Cu: r = a | (b ^ 1u); break;        /* vmorn  */
+                case 0x1Du: r = (a & b) ^ 1u; break;        /* vmnand */
+                case 0x1Eu: r = (a | b) ^ 1u; break;        /* vmnor  */
+                case 0x1Fu: r = (a ^ b) ^ 1u; break;        /* vmxnor */
+                default: break;
+            }
+            rvv_set_mask_buf(mbuf, i, r);
+        }
+        memcpy(cpu->v[vd], mbuf, RVV_VLENB);
+        set_vreg_ready(cpu, vd, 1u, 2u);
+        cpu->vstart = 0u;
+        cpu->pc = next_pc;
+        return;
+    }
+
+    /* Widening integer arithmetic & multiply-accumulate: 0x30..0x3F */
+    if (funct6 >= 0x30u && funct6 <= 0x3Fu) {
+        if (funct6 == 0x39u || (funct6 == 0x3Eu && funct3 != 6u)) {
+            rvv_unimpl(cpu, insn);
+            return;
+        }
+        if (sew >= 64u || cfg.lmul_x8 * 2u > 64u) { take_trap(cpu, 2u, insn); return; }
+        uint32_t wsew = sew * 2u;
+        uint64_t wmask = rvv_sew_mask(wsew);
+        uint32_t wnregs = rvv_nregs(cfg.lmul_x8 * 2u);
+        bool vs2_wide = (funct6 >= 0x34u && funct6 <= 0x37u);
+        bool is_macc  = (funct6 >= 0x3Cu);
+        stall_vreg(cpu, vs2, vs2_wide ? wnregs : nregs);
+        if (funct3 == 2u) stall_vreg(cpu, rs1, nregs);
+        else stall_gpr(cpu, rs1);
+        if (is_macc) stall_vreg(cpu, vd, wnregs);
+        if (vm == 0u) stall_vreg(cpu, 0u, 1u);
+
+        uint8_t tmp[8][RVV_VLENB];
+        rvv_load_dst_buf(tmp, cpu, vd, wnregs);
+        uint64_t sx = (funct3 == 6u) ? (cpu->x[rs1] & smask) : 0u;
+        for (uint32_t i = i0; i < vl; ++i) {
+            if (!rvv_active(cpu, vm, i)) continue;
+            uint64_t a = rvv_get_elem(cpu->v, vs2, i, vs2_wide ? wsew : sew);
+            uint64_t b = (funct3 == 2u) ? rvv_get_elem(cpu->v, rs1, i, sew) : sx;
+            int64_t sa = rvv_sext(a, vs2_wide ? wsew : sew);
+            int64_t sb = rvv_sext(b, sew);
+            uint64_t res = 0u;
+            switch (funct6) {
+                case 0x30u: res = a + b; break;                                   /* vwaddu.vv/vx */
+                case 0x31u: res = (uint64_t)(sa + sb); break;                     /* vwadd.vv/vx  */
+                case 0x32u: res = a - b; break;                                   /* vwsubu.vv/vx */
+                case 0x33u: res = (uint64_t)(sa - sb); break;                     /* vwsub.vv/vx  */
+                case 0x34u: res = a + b; break;                                   /* vwaddu.wv/wx */
+                case 0x35u: res = (uint64_t)(sa + sb); break;                     /* vwadd.wv/wx  */
+                case 0x36u: res = a - b; break;                                   /* vwsubu.wv/wx */
+                case 0x37u: res = (uint64_t)(sa - sb); break;                     /* vwsub.wv/wx  */
+                case 0x38u: res = a * b; break;                                   /* vwmulu       */
+                case 0x3Au: res = (uint64_t)(sa * (int64_t)b); break;             /* vwmulsu      */
+                case 0x3Bu: res = (uint64_t)(sa * sb); break;                     /* vwmul        */
+                case 0x3Cu: res = rvv_get_elem(cpu->v, vd, i, wsew) + b * a; break; /* vwmaccu */
+                case 0x3Du: res = rvv_get_elem(cpu->v, vd, i, wsew) + (uint64_t)(sb * sa); break; /* vwmacc */
+                case 0x3Eu: res = rvv_get_elem(cpu->v, vd, i, wsew) + (uint64_t)((int64_t)b * sa); break; /* vwmaccus */
+                case 0x3Fu: res = rvv_get_elem(cpu->v, vd, i, wsew) + (uint64_t)(sb * (int64_t)a); break; /* vwmaccsu */
+                default: break;
+            }
+            rvv_set_elem(tmp, i, wsew, res & wmask);
+        }
+        rvv_store_dst_buf(cpu, vd, tmp, wnregs);
+        rvv_charge_beats(cpu, wnregs);
+        set_vreg_ready(cpu, vd, wnregs, (funct6 >= 0x38u) ? 4u : 3u);
+        cpu->vstart = 0u;
+        cpu->pc = next_pc;
+        return;
+    }
+
+    /* Single-width OPMVV/OPMVX: vaadd/vasub, vdiv/vrem, vmul*, vmadd/vmacc */
+    bool is_div = (funct6 >= 0x20u && funct6 <= 0x23u);
+    bool is_mul = (funct6 >= 0x24u && funct6 <= 0x27u);
+    bool is_mac = (funct6 == 0x29u || funct6 == 0x2Bu || funct6 == 0x2Du || funct6 == 0x2Fu);
+    bool is_avg = (funct6 >= 0x08u && funct6 <= 0x0Bu);
+    if (!is_div && !is_mul && !is_mac && !is_avg) {
+        rvv_unimpl(cpu, insn);
+        return;
+    }
+
+    stall_vreg(cpu, vs2, nregs);
+    if (funct3 == 2u) stall_vreg(cpu, rs1, nregs);
+    else stall_gpr(cpu, rs1);
+    if (is_mac) stall_vreg(cpu, vd, nregs);
+    if (vm == 0u) stall_vreg(cpu, 0u, 1u);
+
+    uint64_t lat = is_avg ? 2u : 4u;
+    if (is_div) {
+        stall_until(cpu, cpu->vdiv_ready);
+        lat = ((sew == 64u) ? 32u : 16u) * (uint64_t)nregs;
+        cpu->vdiv_ready = cpu->cycle + lat;
+    }
+
+    uint8_t tmp[8][RVV_VLENB];
+    rvv_load_dst_buf(tmp, cpu, vd, nregs);
+    uint64_t sx = (funct3 == 6u) ? (cpu->x[rs1] & smask) : 0u;
+    int64_t min_s = -(int64_t)((UINT64_C(1) << (sew - 1u)) - 1u) - 1;
+
+    for (uint32_t i = i0; i < vl; ++i) {
+        if (!rvv_active(cpu, vm, i)) continue;
+        uint64_t a = rvv_get_elem(cpu->v, vs2, i, sew);
+        uint64_t b = (funct3 == 2u) ? rvv_get_elem(cpu->v, rs1, i, sew) : sx;
+        int64_t sa = rvv_sext(a, sew);
+        int64_t sb = rvv_sext(b, sew);
+        uint64_t res = 0u;
+        switch (funct6) {
+            case 0x08u: /* vaaddu */
+                if (sew < 64u) {
+                    res = rvv_round_shr_u(a + b, 1u, cpu->vxrm);
+                } else {
+                    uint64_t s = a + b;
+                    uint64_t c = (s < a) ? 1u : 0u;
+                    uint64_t q = (s >> 1) | (c << 63);
+                    res = q + rvv_vxrm_inc(cpu->vxrm, s & 1u, false, q & 1u);
+                }
+                break;
+            case 0x09u: /* vaadd */
+                if (sew < 64u) {
+                    res = (uint64_t)rvv_round_shr_s(sa + sb, 1u, cpu->vxrm);
+                } else {
+                    uint64_t s = a + b;
+                    uint64_t c = (s < a) ? 1u : 0u;
+                    uint64_t b64 = (a >> 63) ^ (b >> 63) ^ c;
+                    uint64_t q = (s >> 1) | (b64 << 63);
+                    res = q + rvv_vxrm_inc(cpu->vxrm, s & 1u, false, q & 1u);
+                }
+                break;
+            case 0x0Au: /* vasubu */
+                if (sew < 64u) {
+                    res = (uint64_t)rvv_round_shr_s((int64_t)a - (int64_t)b, 1u, cpu->vxrm);
+                } else {
+                    uint64_t d = a - b;
+                    uint64_t brw = (a < b) ? 1u : 0u;
+                    uint64_t q = (d >> 1) | (brw << 63);
+                    res = q + rvv_vxrm_inc(cpu->vxrm, d & 1u, false, q & 1u);
+                }
+                break;
+            case 0x0Bu: /* vasub */
+                if (sew < 64u) {
+                    res = (uint64_t)rvv_round_shr_s(sa - sb, 1u, cpu->vxrm);
+                } else {
+                    uint64_t d = a - b;
+                    uint64_t brw = (a < b) ? 1u : 0u;
+                    uint64_t b64 = (a >> 63) ^ (b >> 63) ^ brw;
+                    uint64_t q = (d >> 1) | (b64 << 63);
+                    res = q + rvv_vxrm_inc(cpu->vxrm, d & 1u, false, q & 1u);
+                }
+                break;
+            case 0x20u: res = (b == 0u) ? smask : (a / b); break; /* vdivu */
+            case 0x21u: /* vdiv */
+                if (sb == 0) res = smask;
+                else if (sa == min_s && sb == -1) res = (uint64_t)min_s;
+                else res = (uint64_t)(sa / sb);
+                break;
+            case 0x22u: res = (b == 0u) ? a : (a % b); break; /* vremu */
+            case 0x23u: /* vrem */
+                if (sb == 0) res = a;
+                else if (sa == min_s && sb == -1) res = 0u;
+                else res = (uint64_t)(sa % sb);
+                break;
+            case 0x24u: /* vmulhu */
+                res = (sew == 64u) ? mulhu64(a, b) : ((a * b) >> sew); break;
+            case 0x25u: /* vmul */
+                res = a * b; break;
+            case 0x26u: /* vmulhsu */
+                res = (sew == 64u) ? mulhsu64(a, b) : ((uint64_t)(sa * (int64_t)b) >> sew); break;
+            case 0x27u: /* vmulh */
+                res = (sew == 64u) ? mulh64(a, b) : ((uint64_t)(sa * sb) >> sew); break;
+            case 0x29u: res = b * rvv_get_elem(cpu->v, vd, i, sew) + a; break; /* vmadd  */
+            case 0x2Bu: res = a - b * rvv_get_elem(cpu->v, vd, i, sew); break; /* vnmsub */
+            case 0x2Du: res = rvv_get_elem(cpu->v, vd, i, sew) + b * a; break; /* vmacc  */
+            case 0x2Fu: res = rvv_get_elem(cpu->v, vd, i, sew) - b * a; break; /* vnmsac */
+            default: break;
+        }
+        rvv_set_elem(tmp, i, sew, res & smask);
+    }
+
+    rvv_store_dst_buf(cpu, vd, tmp, nregs);
+    rvv_charge_beats(cpu, nregs);
+    set_vreg_ready(cpu, vd, nregs, lat);
+    cpu->vstart = 0u;
+    cpu->pc = next_pc;
+}
+
+static void rvv_exec_op_fv(rv_cpu_t *cpu, uint32_t insn, uint64_t next_pc) {
+    uint32_t vd     = (insn >> 7) & 31u;
+    uint32_t funct3 = (insn >> 12) & 7u; /* 1=OPFVV, 5=OPFVF */
+    uint32_t rs1    = (insn >> 15) & 31u;
+    uint32_t vs2    = (insn >> 20) & 31u;
+    uint32_t vm     = (insn >> 25) & 1u;
+    uint32_t funct6 = (insn >> 26) & 0x3Fu;
+
+    rvv_cfg_t cfg = rvv_decode_vtype(cpu->vtype);
+    if (cfg.vill) {
+        take_trap(cpu, 2u, insn);
+        return;
+    }
+    uint32_t sew = cfg.sew;
+    uint32_t nregs = rvv_nregs(cfg.lmul_x8);
+    uint32_t vl = (uint32_t)cpu->vl;
+    uint32_t i0 = (uint32_t)cpu->vstart;
+    uint32_t frm = (cpu->fcsr >> 5) & 7u;
+
+    /* VFUNARY0 (0x12 OPFVV): vfcvt / vfwcvt / vfncvt (note SEW=16 allowed for widening/narrowing!) */
+    if (funct3 == 1u && funct6 == 0x12u) {
+        bool is_wide   = (rs1 >= 0x08u && rs1 <= 0x0Fu);
+        bool is_narrow = (rs1 >= 0x10u && rs1 <= 0x17u);
+        uint32_t wsew = sew * 2u;
+        uint32_t wnregs = (is_wide || is_narrow) ? rvv_nregs(cfg.lmul_x8 * 2u) : nregs;
+        if ((is_wide || is_narrow) && (sew >= 64u || cfg.lmul_x8 * 2u > 64u)) {
+            take_trap(cpu, 2u, insn);
+            return;
+        }
+        uint32_t dst_eew = is_wide ? wsew : sew;
+        uint32_t src_eew = is_narrow ? wsew : sew;
+        uint32_t dst_nregs = is_wide ? wnregs : nregs;
+        uint32_t src_nregs = is_narrow ? wnregs : nregs;
+        stall_vreg(cpu, vs2, src_nregs);
+        if (vm == 0u) stall_vreg(cpu, 0u, 1u);
+
+        uint8_t tmp[8][RVV_VLENB];
+        rvv_load_dst_buf(tmp, cpu, vd, dst_nregs);
+        for (uint32_t i = i0; i < vl; ++i) {
+            if (!rvv_active(cpu, vm, i)) continue;
+            uint64_t s = rvv_get_elem(cpu->v, vs2, i, src_eew);
+            uint64_t d = 0u;
+            switch (rs1) {
+                case 0x00u: /* vfcvt.xu.f.v */
+                case 0x01u: /* vfcvt.x.f.v  */
+                case 0x06u: /* vfcvt.rtz.xu.f.v */
+                case 0x07u: /* vfcvt.rtz.x.f.v  */ {
+                    if (sew != 32u && sew != 64u) { rvv_unimpl(cpu, insn); return; }
+                    uint64_t db = (sew == 32u) ? (f32_is_nan((uint32_t)s) ? F64_QNAN : f64_to_u64((double)u32_to_f32((uint32_t)s))) : s;
+                    uint32_t rm = (rs1 >= 0x06u) ? 1u : frm;
+                    d = rvv_fcvt_f64_to_int_w(db, (rs1 & 1u) != 0u, sew, rm);
+                    break;
+                }
+                case 0x02u: /* vfcvt.f.xu.v */
+                    if (sew == 32u) d = f32_to_u32((float)(uint32_t)s);
+                    else if (sew == 64u) d = f64_to_u64((double)s);
+                    else { rvv_unimpl(cpu, insn); return; }
+                    break;
+                case 0x03u: /* vfcvt.f.x.v */
+                    if (sew == 32u) d = f32_to_u32((float)(int32_t)(uint32_t)s);
+                    else if (sew == 64u) d = f64_to_u64((double)(int64_t)s);
+                    else { rvv_unimpl(cpu, insn); return; }
+                    break;
+                case 0x08u: /* vfwcvt.xu.f.v */
+                case 0x09u: /* vfwcvt.x.f.v  */
+                case 0x0Eu: /* vfwcvt.rtz.xu.f.v */
+                case 0x0Fu: /* vfwcvt.rtz.x.f.v  */ {
+                    if (sew != 32u) { rvv_unimpl(cpu, insn); return; }
+                    uint64_t db = f32_is_nan((uint32_t)s) ? F64_QNAN : f64_to_u64((double)u32_to_f32((uint32_t)s));
+                    uint32_t rm = (rs1 >= 0x0Eu) ? 1u : frm;
+                    d = rvv_fcvt_f64_to_int_w(db, (rs1 & 1u) != 0u, 64u, rm);
+                    break;
+                }
+                case 0x0Au: /* vfwcvt.f.xu.v */
+                    if (sew == 16u) d = f32_to_u32((float)(uint16_t)s);
+                    else if (sew == 32u) d = f64_to_u64((double)(uint32_t)s);
+                    else { rvv_unimpl(cpu, insn); return; }
+                    break;
+                case 0x0Bu: /* vfwcvt.f.x.v */
+                    if (sew == 16u) d = f32_to_u32((float)(int16_t)(uint16_t)s);
+                    else if (sew == 32u) d = f64_to_u64((double)(int32_t)(uint32_t)s);
+                    else { rvv_unimpl(cpu, insn); return; }
+                    break;
+                case 0x0Cu: /* vfwcvt.f.f.v */
+                    if (sew != 32u) { rvv_unimpl(cpu, insn); return; }
+                    d = f32_is_nan((uint32_t)s) ? F64_QNAN : f64_canon(f64_to_u64((double)u32_to_f32((uint32_t)s)));
+                    break;
+                case 0x10u: /* vfncvt.xu.f.w */
+                case 0x11u: /* vfncvt.x.f.w  */
+                case 0x16u: /* vfncvt.rtz.xu.f.w */
+                case 0x17u: /* vfncvt.rtz.x.f.w  */ {
+                    uint64_t db;
+                    if (wsew == 64u) db = s;
+                    else if (wsew == 32u) db = f32_is_nan((uint32_t)s) ? F64_QNAN : f64_to_u64((double)u32_to_f32((uint32_t)s));
+                    else { rvv_unimpl(cpu, insn); return; }
+                    uint32_t rm = (rs1 >= 0x16u) ? 1u : frm;
+                    d = rvv_fcvt_f64_to_int_w(db, (rs1 & 1u) != 0u, sew, rm);
+                    break;
+                }
+                case 0x12u: /* vfncvt.f.xu.w */
+                    if (sew != 32u) { rvv_unimpl(cpu, insn); return; }
+                    d = f32_to_u32((float)s);
+                    break;
+                case 0x13u: /* vfncvt.f.x.w */
+                    if (sew != 32u) { rvv_unimpl(cpu, insn); return; }
+                    d = f32_to_u32((float)(int64_t)s);
+                    break;
+                case 0x14u: /* vfncvt.f.f.w */
+                    if (sew != 32u) { rvv_unimpl(cpu, insn); return; }
+                    d = f32_canon(f32_to_u32((float)u64_to_f64(s)));
+                    break;
+                case 0x15u: /* vfncvt.rod.f.f.w */
+                    if (sew != 32u) { rvv_unimpl(cpu, insn); return; }
+                    d = rvv_f64_to_f32_rod(s);
+                    break;
+                default:
+                    rvv_unimpl(cpu, insn);
+                    return;
+            }
+            rvv_set_elem(tmp, i, dst_eew, d);
+        }
+        rvv_store_dst_buf(cpu, vd, tmp, dst_nregs);
+        rvv_charge_beats(cpu, wnregs);
+        set_vreg_ready(cpu, vd, dst_nregs, 4u);
+        cpu->vstart = 0u;
+        cpu->pc = next_pc;
+        return;
+    }
+
+    if (sew != 32u && sew != 64u) {
+        rvv_unimpl(cpu, insn);
+        return;
+    }
+
+    uint64_t f_scalar = (funct3 == 5u) ? ((sew == 32u) ? (uint64_t)f32_unbox(cpu->f[rs1]) : cpu->f[rs1]) : 0u;
+
+    /* FP reductions: vfredusum(0x01), vfredosum(0x03), vfredmin(0x05), vfredmax(0x07) */
+    if (funct3 == 1u && (funct6 == 0x01u || funct6 == 0x03u || funct6 == 0x05u || funct6 == 0x07u)) {
+        stall_vreg(cpu, vs2, nregs);
+        stall_vreg(cpu, rs1, 1u);
+        if (vm == 0u) stall_vreg(cpu, 0u, 1u);
+        if (vl > 0u) {
+            uint64_t acc = rvv_get_elem(cpu->v, rs1, 0u, sew);
+            for (uint32_t i = 0u; i < vl; ++i) {
+                if (!rvv_active(cpu, vm, i)) continue;
+                uint64_t e = rvv_get_elem(cpu->v, vs2, i, sew);
+                if (sew == 32u) {
+                    if (funct6 == 0x01u || funct6 == 0x03u) {
+                        acc = f32_canon(f32_to_u32(u32_to_f32((uint32_t)acc) + u32_to_f32((uint32_t)e)));
+                    } else {
+                        acc = f32_minmax((uint32_t)acc, (uint32_t)e, funct6 == 0x07u);
+                    }
+                } else {
+                    if (funct6 == 0x01u || funct6 == 0x03u) {
+                        acc = f64_canon(f64_to_u64(u64_to_f64(acc) + u64_to_f64(e)));
+                    } else {
+                        acc = f64_minmax(acc, e, funct6 == 0x07u);
+                    }
+                }
+            }
+            uint8_t tmp[8][RVV_VLENB];
+            rvv_load_dst_buf(tmp, cpu, vd, 1u);
+            rvv_set_elem(tmp, 0u, sew, acc);
+            rvv_store_dst_buf(cpu, vd, tmp, 1u);
+        }
+        rvv_charge_beats(cpu, nregs);
+        set_vreg_ready(cpu, vd, 1u, 5u);
+        cpu->vstart = 0u;
+        cpu->pc = next_pc;
+        return;
+    }
+
+    /* Widening FP reductions: vfwredusum(0x31), vfwredosum(0x33) */
+    if (funct3 == 1u && (funct6 == 0x31u || funct6 == 0x33u)) {
+        if (sew != 32u) { rvv_unimpl(cpu, insn); return; }
+        stall_vreg(cpu, vs2, nregs);
+        stall_vreg(cpu, rs1, 1u);
+        if (vm == 0u) stall_vreg(cpu, 0u, 1u);
+        if (vl > 0u) {
+            uint64_t acc = rvv_get_elem(cpu->v, rs1, 0u, 64u);
+            for (uint32_t i = 0u; i < vl; ++i) {
+                if (!rvv_active(cpu, vm, i)) continue;
+                uint32_t e32 = (uint32_t)rvv_get_elem(cpu->v, vs2, i, 32u);
+                double ed = f32_is_nan(e32) ? u64_to_f64(F64_QNAN) : (double)u32_to_f32(e32);
+                acc = f64_canon(f64_to_u64(u64_to_f64(acc) + ed));
+            }
+            uint8_t tmp[8][RVV_VLENB];
+            rvv_load_dst_buf(tmp, cpu, vd, 1u);
+            rvv_set_elem(tmp, 0u, 64u, acc);
+            rvv_store_dst_buf(cpu, vd, tmp, 1u);
+        }
+        rvv_charge_beats(cpu, nregs);
+        set_vreg_ready(cpu, vd, 1u, 5u);
+        cpu->vstart = 0u;
+        cpu->pc = next_pc;
+        return;
+    }
+
+    /* vfslide1up.vf (0x0E) / vfslide1down.vf (0x0F) (OPFVF) */
+    if (funct3 == 5u && (funct6 == 0x0Eu || funct6 == 0x0Fu)) {
+        stall_vreg(cpu, vs2, nregs);
+        stall_fpr(cpu, rs1);
+        if (vm == 0u) stall_vreg(cpu, 0u, 1u);
+        uint8_t tmp[8][RVV_VLENB];
+        rvv_load_dst_buf(tmp, cpu, vd, nregs);
+        for (uint32_t i = i0; i < vl; ++i) {
+            if (!rvv_active(cpu, vm, i)) continue;
+            uint64_t val = (funct6 == 0x0Eu)
+                ? ((i == 0u) ? f_scalar : rvv_get_elem(cpu->v, vs2, i - 1u, sew))
+                : ((i + 1u == vl) ? f_scalar : rvv_get_elem(cpu->v, vs2, i + 1u, sew));
+            rvv_set_elem(tmp, i, sew, val);
+        }
+        rvv_store_dst_buf(cpu, vd, tmp, nregs);
+        rvv_charge_beats(cpu, nregs);
+        set_vreg_ready(cpu, vd, nregs, 2u);
+        cpu->vstart = 0u;
+        cpu->pc = next_pc;
+        return;
+    }
+
+    /* vfmv.f.s (0x10 OPFVV) / vfmv.s.f (0x10 OPFVF) */
+    if (funct6 == 0x10u) {
+        if (funct3 == 1u) {
+            if (rs1 != 0u || vm != 1u) { rvv_unimpl(cpu, insn); return; }
+            stall_vreg(cpu, vs2, 1u);
+            uint64_t val = rvv_get_elem(cpu->v, vs2, 0u, sew);
+            cpu->f[vd] = (sew == 32u) ? f32_box((uint32_t)val) : val;
+            set_fpr_ready(cpu, vd, 2u);
+        } else {
+            if (vs2 != 0u || vm != 1u) { rvv_unimpl(cpu, insn); return; }
+            stall_fpr(cpu, rs1);
+            if (vl > 0u) {
+                uint8_t tmp[8][RVV_VLENB];
+                rvv_load_dst_buf(tmp, cpu, vd, 1u);
+                rvv_set_elem(tmp, 0u, sew, f_scalar);
+                rvv_store_dst_buf(cpu, vd, tmp, 1u);
+            }
+            set_vreg_ready(cpu, vd, 1u, 2u);
+        }
+        cpu->vstart = 0u;
+        cpu->pc = next_pc;
+        return;
+    }
+
+    /* VFUNARY1 (0x13 OPFVV): vfsqrt(0x00), vfrsqrt7(0x04), vfrec7(0x05), vfclass(0x10) */
+    if (funct3 == 1u && funct6 == 0x13u) {
+        stall_vreg(cpu, vs2, nregs);
+        if (vm == 0u) stall_vreg(cpu, 0u, 1u);
+        uint64_t lat = 2u;
+        if (rs1 == 0x00u) {
+            stall_until(cpu, cpu->vdiv_ready);
+            lat = ((sew == 64u) ? 20u : 12u) * (uint64_t)nregs;
+            cpu->vdiv_ready = cpu->cycle + lat;
+        } else if (rs1 == 0x04u || rs1 == 0x05u) {
+            lat = 4u;
+        } else if (rs1 != 0x10u) {
+            rvv_unimpl(cpu, insn);
+            return;
+        }
+        uint8_t tmp[8][RVV_VLENB];
+        rvv_load_dst_buf(tmp, cpu, vd, nregs);
+        for (uint32_t i = i0; i < vl; ++i) {
+            if (!rvv_active(cpu, vm, i)) continue;
+            uint64_t a = rvv_get_elem(cpu->v, vs2, i, sew);
+            uint64_t r = 0u;
+            if (sew == 32u) {
+                uint32_t u = (uint32_t)a;
+                if (rs1 == 0x00u) r = f32_sqrt_u32(u);
+                else if (rs1 == 0x04u) r = rvv_f32_rsqrt7(u);
+                else if (rs1 == 0x05u) r = rvv_f32_rec7(u, frm);
+                else r = f32_classify(u);
+            } else {
+                if (rs1 == 0x00u) r = f64_sqrt_u64(a);
+                else if (rs1 == 0x04u) r = rvv_f64_rsqrt7(a);
+                else if (rs1 == 0x05u) r = rvv_f64_rec7(a, frm);
+                else r = f64_classify(a);
+            }
+            rvv_set_elem(tmp, i, sew, r);
+        }
+        rvv_store_dst_buf(cpu, vd, tmp, nregs);
+        rvv_charge_beats(cpu, nregs);
+        set_vreg_ready(cpu, vd, nregs, lat);
+        cpu->vstart = 0u;
+        cpu->pc = next_pc;
+        return;
+    }
+
+    /* vfmerge.vfm (0x17 OPFVF vm=0) / vfmv.v.f (0x17 OPFVF vm=1) */
+    if (funct3 == 5u && funct6 == 0x17u) {
+        if (vm == 0u) { stall_vreg(cpu, vs2, nregs); stall_vreg(cpu, 0u, 1u); }
+        stall_fpr(cpu, rs1);
+        uint8_t tmp[8][RVV_VLENB];
+        rvv_load_dst_buf(tmp, cpu, vd, nregs);
+        for (uint32_t i = i0; i < vl; ++i) {
+            uint64_t val = (vm != 0u || rvv_get_mask(cpu->v, 0u, i) != 0u)
+                         ? f_scalar : rvv_get_elem(cpu->v, vs2, i, sew);
+            rvv_set_elem(tmp, i, sew, val);
+        }
+        rvv_store_dst_buf(cpu, vd, tmp, nregs);
+        rvv_charge_beats(cpu, nregs);
+        set_vreg_ready(cpu, vd, nregs, 2u);
+        cpu->vstart = 0u;
+        cpu->pc = next_pc;
+        return;
+    }
+
+    /* FP compares: vmfeq(0x18), vmfle(0x19), vmflt(0x1B), vmfne(0x1C), vmfgt(0x1D), vmfge(0x1F) */
+    if (funct6 == 0x18u || funct6 == 0x19u || funct6 == 0x1Bu ||
+        funct6 == 0x1Cu || funct6 == 0x1Du || funct6 == 0x1Fu) {
+        if ((funct6 == 0x1Du || funct6 == 0x1Fu) && funct3 != 5u) {
+            rvv_unimpl(cpu, insn); return;
+        }
+        stall_vreg(cpu, vs2, nregs);
+        if (funct3 == 1u) stall_vreg(cpu, rs1, nregs);
+        else stall_fpr(cpu, rs1);
+        if (vm == 0u) stall_vreg(cpu, 0u, 1u);
+        uint8_t mbuf[RVV_VLENB];
+        memcpy(mbuf, cpu->v[vd], RVV_VLENB);
+        for (uint32_t i = i0; i < vl; ++i) {
+            if (!rvv_active(cpu, vm, i)) continue;
+            uint64_t a = rvv_get_elem(cpu->v, vs2, i, sew);
+            uint64_t b = (funct3 == 1u) ? rvv_get_elem(cpu->v, rs1, i, sew) : f_scalar;
+            bool nan = (sew == 32u) ? (f32_is_nan((uint32_t)a) || f32_is_nan((uint32_t)b))
+                                    : (f64_is_nan(a) || f64_is_nan(b));
+            uint32_t bit = 0u;
+            if (nan) {
+                bit = (funct6 == 0x1Cu) ? 1u : 0u;
+            } else if (sew == 32u) {
+                float fa = u32_to_f32((uint32_t)a), fb = u32_to_f32((uint32_t)b);
+                switch (funct6) {
+                    case 0x18u: bit = (fa == fb) ? 1u : 0u; break;
+                    case 0x19u: bit = (fa <= fb) ? 1u : 0u; break;
+                    case 0x1Bu: bit = (fa <  fb) ? 1u : 0u; break;
+                    case 0x1Cu: bit = (fa != fb) ? 1u : 0u; break;
+                    case 0x1Du: bit = (fa >  fb) ? 1u : 0u; break;
+                    case 0x1Fu: bit = (fa >= fb) ? 1u : 0u; break;
+                    default: break;
+                }
+            } else {
+                double da = u64_to_f64(a), db = u64_to_f64(b);
+                switch (funct6) {
+                    case 0x18u: bit = (da == db) ? 1u : 0u; break;
+                    case 0x19u: bit = (da <= db) ? 1u : 0u; break;
+                    case 0x1Bu: bit = (da <  db) ? 1u : 0u; break;
+                    case 0x1Cu: bit = (da != db) ? 1u : 0u; break;
+                    case 0x1Du: bit = (da >  db) ? 1u : 0u; break;
+                    case 0x1Fu: bit = (da >= db) ? 1u : 0u; break;
+                    default: break;
+                }
+            }
+            rvv_set_mask_buf(mbuf, i, bit);
+        }
+        memcpy(cpu->v[vd], mbuf, RVV_VLENB);
+        rvv_charge_beats(cpu, nregs);
+        set_vreg_ready(cpu, vd, 1u, 2u);
+        cpu->vstart = 0u;
+        cpu->pc = next_pc;
+        return;
+    }
+
+    /* Widening FP arithmetic & FMA: 0x30, 0x32, 0x34, 0x36, 0x38, 0x3C..0x3F (SEW=32 -> 64) */
+    if (funct6 >= 0x30u) {
+        if (sew != 32u || cfg.lmul_x8 * 2u > 64u) { rvv_unimpl(cpu, insn); return; }
+        bool vs2_wide = (funct6 == 0x34u || funct6 == 0x36u);
+        bool is_fma = (funct6 >= 0x3Cu && funct6 <= 0x3Fu);
+        if (!vs2_wide && !is_fma && funct6 != 0x30u && funct6 != 0x32u && funct6 != 0x38u) {
+            rvv_unimpl(cpu, insn);
+            return;
+        }
+        uint32_t wnregs = rvv_nregs(cfg.lmul_x8 * 2u);
+        stall_vreg(cpu, vs2, vs2_wide ? wnregs : nregs);
+        if (funct3 == 1u) stall_vreg(cpu, rs1, nregs);
+        else stall_fpr(cpu, rs1);
+        if (is_fma) stall_vreg(cpu, vd, wnregs);
+        if (vm == 0u) stall_vreg(cpu, 0u, 1u);
+
+        uint8_t tmp[8][RVV_VLENB];
+        rvv_load_dst_buf(tmp, cpu, vd, wnregs);
+        for (uint32_t i = i0; i < vl; ++i) {
+            if (!rvv_active(cpu, vm, i)) continue;
+            uint64_t a64;
+            if (vs2_wide) {
+                a64 = rvv_get_elem(cpu->v, vs2, i, 64u);
+            } else {
+                uint32_t a32 = (uint32_t)rvv_get_elem(cpu->v, vs2, i, 32u);
+                a64 = f32_is_nan(a32) ? F64_QNAN : f64_to_u64((double)u32_to_f32(a32));
+            }
+            uint32_t b32 = (funct3 == 1u) ? (uint32_t)rvv_get_elem(cpu->v, rs1, i, 32u) : (uint32_t)f_scalar;
+            uint64_t b64 = f32_is_nan(b32) ? F64_QNAN : f64_to_u64((double)u32_to_f32(b32));
+            uint64_t res = 0u;
+            switch (funct6) {
+                case 0x30u:
+                case 0x34u: res = f64_canon(f64_to_u64(u64_to_f64(a64) + u64_to_f64(b64))); break;
+                case 0x32u:
+                case 0x36u: res = f64_canon(f64_to_u64(u64_to_f64(a64) - u64_to_f64(b64))); break;
+                case 0x38u: res = f64_canon(f64_to_u64(u64_to_f64(a64) * u64_to_f64(b64))); break;
+                case 0x3Cu: res = f64_fma_u64(b64, a64, rvv_get_elem(cpu->v, vd, i, 64u)); break;
+                case 0x3Du: res = f64_fma_u64(b64 ^ UINT64_C(0x8000000000000000), a64,
+                                              rvv_get_elem(cpu->v, vd, i, 64u) ^ UINT64_C(0x8000000000000000)); break;
+                case 0x3Eu: res = f64_fma_u64(b64, a64,
+                                              rvv_get_elem(cpu->v, vd, i, 64u) ^ UINT64_C(0x8000000000000000)); break;
+                case 0x3Fu: res = f64_fma_u64(b64 ^ UINT64_C(0x8000000000000000), a64,
+                                              rvv_get_elem(cpu->v, vd, i, 64u)); break;
+                default: break;
+            }
+            rvv_set_elem(tmp, i, 64u, res);
+        }
+        rvv_store_dst_buf(cpu, vd, tmp, wnregs);
+        rvv_charge_beats(cpu, wnregs);
+        set_vreg_ready(cpu, vd, wnregs, is_fma ? 5u : 4u);
+        cpu->vstart = 0u;
+        cpu->pc = next_pc;
+        return;
+    }
+
+    /* Single-width FP ALU, sign-inject, div, mul, FMA */
+    bool is_div = (funct6 == 0x20u || funct6 == 0x21u);
+    bool is_fma = (funct6 >= 0x28u && funct6 <= 0x2Fu);
+    bool is_fast = (funct6 == 0x04u || funct6 == 0x06u || (funct6 >= 0x08u && funct6 <= 0x0Au));
+    if ((funct6 == 0x21u || funct6 == 0x27u) && funct3 != 5u) {
+        rvv_unimpl(cpu, insn);
+        return;
+    }
+    if (!is_div && !is_fma && !is_fast && funct6 != 0x00u && funct6 != 0x02u &&
+        funct6 != 0x24u && funct6 != 0x27u) {
+        rvv_unimpl(cpu, insn);
+        return;
+    }
+
+    stall_vreg(cpu, vs2, nregs);
+    if (funct3 == 1u) stall_vreg(cpu, rs1, nregs);
+    else stall_fpr(cpu, rs1);
+    if (is_fma) stall_vreg(cpu, vd, nregs);
+    if (vm == 0u) stall_vreg(cpu, 0u, 1u);
+
+    uint64_t lat = is_fast ? 2u : (is_fma ? 5u : 4u);
+    if (is_div) {
+        stall_until(cpu, cpu->vdiv_ready);
+        lat = ((sew == 64u) ? 20u : 12u) * (uint64_t)nregs;
+        cpu->vdiv_ready = cpu->cycle + lat;
+    }
+
+    uint8_t tmp[8][RVV_VLENB];
+    rvv_load_dst_buf(tmp, cpu, vd, nregs);
+    for (uint32_t i = i0; i < vl; ++i) {
+        if (!rvv_active(cpu, vm, i)) continue;
+        uint64_t a = rvv_get_elem(cpu->v, vs2, i, sew);
+        uint64_t b = (funct3 == 1u) ? rvv_get_elem(cpu->v, rs1, i, sew) : f_scalar;
+        uint64_t res = 0u;
+        if (sew == 32u) {
+            uint32_t ua = (uint32_t)a, ub = (uint32_t)b;
+            uint32_t ud = is_fma ? (uint32_t)rvv_get_elem(cpu->v, vd, i, 32u) : 0u;
+            switch (funct6) {
+                case 0x00u: res = f32_canon(f32_to_u32(u32_to_f32(ua) + u32_to_f32(ub))); break;
+                case 0x02u: res = f32_canon(f32_to_u32(u32_to_f32(ua) - u32_to_f32(ub))); break;
+                case 0x04u: res = f32_minmax(ua, ub, false); break;
+                case 0x06u: res = f32_minmax(ua, ub, true);  break;
+                case 0x08u: res = (ua & UINT32_C(0x7FFFFFFF)) | (ub & UINT32_C(0x80000000)); break;
+                case 0x09u: res = (ua & UINT32_C(0x7FFFFFFF)) | ((~ub) & UINT32_C(0x80000000)); break;
+                case 0x0Au: res = ua ^ (ub & UINT32_C(0x80000000)); break;
+                case 0x20u: res = f32_canon(f32_to_u32(u32_to_f32(ua) / u32_to_f32(ub))); break;
+                case 0x21u: res = f32_canon(f32_to_u32(u32_to_f32(ub) / u32_to_f32(ua))); break;
+                case 0x24u: res = f32_canon(f32_to_u32(u32_to_f32(ua) * u32_to_f32(ub))); break;
+                case 0x27u: res = f32_canon(f32_to_u32(u32_to_f32(ub) - u32_to_f32(ua))); break;
+                case 0x28u: res = f32_fma_u32(ub, ud, ua); break;
+                case 0x29u: res = f32_fma_u32(ub ^ UINT32_C(0x80000000), ud, ua ^ UINT32_C(0x80000000)); break;
+                case 0x2Au: res = f32_fma_u32(ub, ud, ua ^ UINT32_C(0x80000000)); break;
+                case 0x2Bu: res = f32_fma_u32(ub ^ UINT32_C(0x80000000), ud, ua); break;
+                case 0x2Cu: res = f32_fma_u32(ub, ua, ud); break;
+                case 0x2Du: res = f32_fma_u32(ub ^ UINT32_C(0x80000000), ua, ud ^ UINT32_C(0x80000000)); break;
+                case 0x2Eu: res = f32_fma_u32(ub, ua, ud ^ UINT32_C(0x80000000)); break;
+                case 0x2Fu: res = f32_fma_u32(ub ^ UINT32_C(0x80000000), ua, ud); break;
+                default: break;
+            }
+        } else {
+            uint64_t ud = is_fma ? rvv_get_elem(cpu->v, vd, i, 64u) : 0u;
+            switch (funct6) {
+                case 0x00u: res = f64_canon(f64_to_u64(u64_to_f64(a) + u64_to_f64(b))); break;
+                case 0x02u: res = f64_canon(f64_to_u64(u64_to_f64(a) - u64_to_f64(b))); break;
+                case 0x04u: res = f64_minmax(a, b, false); break;
+                case 0x06u: res = f64_minmax(a, b, true);  break;
+                case 0x08u: res = (a & UINT64_C(0x7FFFFFFFFFFFFFFF)) | (b & UINT64_C(0x8000000000000000)); break;
+                case 0x09u: res = (a & UINT64_C(0x7FFFFFFFFFFFFFFF)) | ((~b) & UINT64_C(0x8000000000000000)); break;
+                case 0x0Au: res = a ^ (b & UINT64_C(0x8000000000000000)); break;
+                case 0x20u: res = f64_canon(f64_to_u64(u64_to_f64(a) / u64_to_f64(b))); break;
+                case 0x21u: res = f64_canon(f64_to_u64(u64_to_f64(b) / u64_to_f64(a))); break;
+                case 0x24u: res = f64_canon(f64_to_u64(u64_to_f64(a) * u64_to_f64(b))); break;
+                case 0x27u: res = f64_canon(f64_to_u64(u64_to_f64(b) - u64_to_f64(a))); break;
+                case 0x28u: res = f64_fma_u64(b, ud, a); break;
+                case 0x29u: res = f64_fma_u64(b ^ UINT64_C(0x8000000000000000), ud, a ^ UINT64_C(0x8000000000000000)); break;
+                case 0x2Au: res = f64_fma_u64(b, ud, a ^ UINT64_C(0x8000000000000000)); break;
+                case 0x2Bu: res = f64_fma_u64(b ^ UINT64_C(0x8000000000000000), ud, a); break;
+                case 0x2Cu: res = f64_fma_u64(b, a, ud); break;
+                case 0x2Du: res = f64_fma_u64(b ^ UINT64_C(0x8000000000000000), a, ud ^ UINT64_C(0x8000000000000000)); break;
+                case 0x2Eu: res = f64_fma_u64(b, a, ud ^ UINT64_C(0x8000000000000000)); break;
+                case 0x2Fu: res = f64_fma_u64(b ^ UINT64_C(0x8000000000000000), a, ud); break;
+                default: break;
+            }
+        }
+        rvv_set_elem(tmp, i, sew, res);
+    }
+
+    rvv_store_dst_buf(cpu, vd, tmp, nregs);
+    rvv_charge_beats(cpu, nregs);
+    set_vreg_ready(cpu, vd, nregs, lat);
+    cpu->vstart = 0u;
+    cpu->pc = next_pc;
+}
+
+static void rvv_exec_opv(rv_cpu_t *cpu, uint32_t insn, uint64_t next_pc) {
+    uint32_t funct3 = (insn >> 12) & 7u;
+    switch (funct3) {
+        case 7u: rvv_exec_vset(cpu, insn, next_pc); return;
+        case 0u:
+        case 3u:
+        case 4u: rvv_exec_op_iv(cpu, insn, next_pc); return;
+        case 2u:
+        case 6u: rvv_exec_op_mv(cpu, insn, next_pc); return;
+        case 1u:
+        case 5u: rvv_exec_op_fv(cpu, insn, next_pc); return;
+        default: rvv_unimpl(cpu, insn); return;
     }
 }
 
@@ -2136,7 +4206,12 @@ static void rv_step(rv_cpu_t *cpu) {
             return;
         }
 
-        case 0x07u: { /* LOAD-FP: FLW / FLD */
+        case 0x07u: { /* LOAD-FP: FLW / FLD / RVV Vector Loads */
+            if (funct3 == 0u || funct3 == 5u || funct3 == 6u || funct3 == 7u) {
+                if (!cpu->has_v) { take_trap(cpu, 2u, insn); return; }
+                rvv_exec_load_store(cpu, insn, false, next_pc);
+                return;
+            }
             if (!cpu->has_fd) { take_trap(cpu, 2u, insn); return; }
             stall_gpr(cpu, rs1);
             int64_t imm = sext_bits(insn >> 20, 12u);
@@ -2158,7 +4233,12 @@ static void rv_step(rv_cpu_t *cpu) {
             return;
         }
 
-        case 0x27u: { /* STORE-FP: FSW / FSD */
+        case 0x27u: { /* STORE-FP: FSW / FSD / RVV Vector Stores */
+            if (funct3 == 0u || funct3 == 5u || funct3 == 6u || funct3 == 7u) {
+                if (!cpu->has_v) { take_trap(cpu, 2u, insn); return; }
+                rvv_exec_load_store(cpu, insn, true, next_pc);
+                return;
+            }
             if (!cpu->has_fd) { take_trap(cpu, 2u, insn); return; }
             stall_gpr(cpu, rs1);
             stall_fpr(cpu, rs2);
@@ -2473,6 +4553,12 @@ static void rv_step(rv_cpu_t *cpu) {
             }
         }
 
+        case 0x57u: { /* OP-V: RVV 1.0 */
+            if (!cpu->has_v) { take_trap(cpu, 2u, insn); return; }
+            rvv_exec_opv(cpu, insn, next_pc);
+            return;
+        }
+
         case 0x73u: { /* SYSTEM & Zicsr */
             if (funct3 == 0u) {
                 if (insn == UINT32_C(0x00000073)) {
@@ -2624,8 +4710,8 @@ static bool load_elf(rv_cpu_t *cpu, const char *path, rv_arch_t req_arch) {
             cpu->arch = ARCH_RV32;
         }
     } else {
-        if (req_arch == ARCH_RV64 && !elf64) {
-            fprintf(stderr, "rv_cycle_sim: --arch=rv64 requires ELF64 binary\n");
+        if ((req_arch == ARCH_RV64 || req_arch == ARCH_RV64GCV) && !elf64) {
+            fprintf(stderr, "rv_cycle_sim: --arch=rv64* requires ELF64 binary\n");
             free(buf);
             return false;
         }
@@ -2638,12 +4724,16 @@ static bool load_elf(rv_cpu_t *cpu, const char *path, rv_arch_t req_arch) {
         cpu->arch = req_arch;
     }
 
-    cpu->is_rv64 = (cpu->arch == ARCH_RV64);
+    cpu->is_rv64 = (cpu->arch == ARCH_RV64 || cpu->arch == ARCH_RV64GCV);
     cpu->is_rve  = (cpu->arch == ARCH_RV32EC);
     cpu->has_m   = (cpu->arch != ARCH_RV32EC);
     cpu->has_a   = (cpu->arch != ARCH_RV32EC);
     cpu->has_fd  = (cpu->arch != ARCH_RV32EC && cpu->arch != ARCH_RV32IMAC);
-    cpu->has_d   = (cpu->arch == ARCH_RV32 || cpu->arch == ARCH_RV64);
+    cpu->has_d   = (cpu->arch == ARCH_RV32 || cpu->arch == ARCH_RV64 || cpu->arch == ARCH_RV64GCV);
+    cpu->has_v   = (cpu->arch == ARCH_RV64GCV);
+    if (cpu->has_v) {
+        cpu->vtype = UINT64_C(1) << 63; /* vill=1 on reset */
+    }
 
     uint32_t min_phent = elf64 ? 56u : 32u;
     if (e_phnum == 0u || e_phentsize < min_phent ||
@@ -2743,12 +4833,13 @@ static bool parse_arch(const char *s, rv_arch_t *out) {
     if (strcmp(s, "rv32imafc") == 0) { *out = ARCH_RV32IMAFC; return true; }
     if (strcmp(s, "rv32") == 0) { *out = ARCH_RV32; return true; }
     if (strcmp(s, "rv64") == 0) { *out = ARCH_RV64; return true; }
+    if (strcmp(s, "rv64gcv") == 0) { *out = ARCH_RV64GCV; return true; }
     return false;
 }
 
 static void usage(void) {
     fprintf(stderr,
-            "Usage: rv_cycle_sim [--cycles] [--max-steps N] [--arch=auto|rv32ec|rv32imac|rv32imafc|rv32|rv64] <binary.elf>\n");
+            "Usage: rv_cycle_sim [--cycles] [--max-steps N] [--arch=auto|rv32ec|rv32imac|rv32imafc|rv32|rv64|rv64gcv] <binary.elf>\n");
 }
 
 int main(int argc, char **argv) {

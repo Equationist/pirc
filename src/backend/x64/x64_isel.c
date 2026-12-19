@@ -3947,7 +3947,7 @@ static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                     emit(c, sh);
                     return true;
                 }
-                /* 2-source 64-bit low-lane interleave [0, 2] or [2, 0] -> punpcklqdq */
+                /* 2-source 64-bit low/high-lane interleave/deinterleave -> punpcklqdq / punpckhqdq */
                 if (lanes == 2u && eb == 8u) {
                     if (inst->shuffle_mask[0] == 0u && inst->shuffle_mask[1] == 2u) {
                         emit_copy(c, dst0, va, 16u, loc);
@@ -3958,6 +3958,60 @@ static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                     if (inst->shuffle_mask[0] == 2u && inst->shuffle_mask[1] == 0u) {
                         emit_copy(c, dst0, vb_r, 16u, loc);
                         emit(c, minst_make_2(MI_X64_PUNPCKLQDQ, 16u, loc,
+                                             mop_vreg_defuse(dst0), mop_vreg_use(va)));
+                        return true;
+                    }
+                    if (inst->shuffle_mask[0] == 1u && inst->shuffle_mask[1] == 3u) {
+                        emit_copy(c, dst0, va, 16u, loc);
+                        emit(c, minst_make_2(MI_X64_PUNPCKHQDQ, 16u, loc,
+                                             mop_vreg_defuse(dst0), mop_vreg_use(vb_r)));
+                        return true;
+                    }
+                    if (inst->shuffle_mask[0] == 3u && inst->shuffle_mask[1] == 1u) {
+                        emit_copy(c, dst0, vb_r, 16u, loc);
+                        emit(c, minst_make_2(MI_X64_PUNPCKHQDQ, 16u, loc,
+                                             mop_vreg_defuse(dst0), mop_vreg_use(va)));
+                        return true;
+                    }
+                }
+                /* 2-source 4x32-bit deinterleave/interleave -> shufps / unpcklps / unpckhps */
+                if (vb == 16u && lanes == 4u && eb == 4u) {
+                    const uint8_t *m = inst->shuffle_mask;
+                    bool lo_a = (m[0] < 4u && m[1] < 4u && m[2] >= 4u && m[3] >= 4u);
+                    bool lo_b = (m[0] >= 4u && m[1] >= 4u && m[2] < 4u && m[3] < 4u);
+                    if (lo_a || lo_b) {
+                        MVReg s0 = lo_a ? va : vb_r;
+                        MVReg s1 = lo_a ? vb_r : va;
+                        uint8_t imm = (uint8_t)((m[0] & 3u) | ((m[1] & 3u) << 2u) |
+                                                ((m[2] & 3u) << 4u) | ((m[3] & 3u) << 6u));
+                        emit_copy(c, dst0, s0, 16u, loc);
+                        MInst sh = minst_make_2(MI_X64_SHUFPS, 16u, loc,
+                                                mop_vreg_defuse(dst0), mop_vreg_use(s1));
+                        sh.aux_width = imm;
+                        emit(c, sh);
+                        return true;
+                    }
+                    if (m[0] == 0u && m[1] == 4u && m[2] == 1u && m[3] == 5u) {
+                        emit_copy(c, dst0, va, 16u, loc);
+                        emit(c, minst_make_2(MI_X64_UNPCKLPS, 16u, loc,
+                                             mop_vreg_defuse(dst0), mop_vreg_use(vb_r)));
+                        return true;
+                    }
+                    if (m[0] == 4u && m[1] == 0u && m[2] == 5u && m[3] == 1u) {
+                        emit_copy(c, dst0, vb_r, 16u, loc);
+                        emit(c, minst_make_2(MI_X64_UNPCKLPS, 16u, loc,
+                                             mop_vreg_defuse(dst0), mop_vreg_use(va)));
+                        return true;
+                    }
+                    if (m[0] == 2u && m[1] == 6u && m[2] == 3u && m[3] == 7u) {
+                        emit_copy(c, dst0, va, 16u, loc);
+                        emit(c, minst_make_2(MI_X64_UNPCKHPS, 16u, loc,
+                                             mop_vreg_defuse(dst0), mop_vreg_use(vb_r)));
+                        return true;
+                    }
+                    if (m[0] == 6u && m[1] == 2u && m[2] == 7u && m[3] == 3u) {
+                        emit_copy(c, dst0, vb_r, 16u, loc);
+                        emit(c, minst_make_2(MI_X64_UNPCKHPS, 16u, loc,
                                              mop_vreg_defuse(dst0), mop_vreg_use(va)));
                         return true;
                     }

@@ -1100,6 +1100,9 @@ typedef enum {
     MI_X64_CMPPD,
     MI_X64_VPCMP_MASK,  /* AVX-512 compare to k1 + vpmovm2{b,w,d,q} zmm, k1 (aux_id=kind, aux_width=pred) */
     MI_X64_PSHUFD,
+    MI_X64_SHUFPS,      /* [v]shufps dst, src, imm8 (aux_width=imm8, width=16/32) */
+    MI_X64_UNPCKLPS,    /* [v]unpcklps dst, src */
+    MI_X64_UNPCKHPS,    /* [v]unpckhps dst, src */
     MI_X64_VPSHUFLW,    /* [v]pshuflw dst, src, imm8 (width=16/32/64, aux_width=imm8) */
     MI_X64_VPSHUFHW,    /* [v]pshufhw dst, src, imm8 (width=16/32/64, aux_width=imm8) */
     MI_X64_VPMOVX,      /* vpmov{zx,sx}{bw,wd,dq,bd,wq,bq} dst, src (width=16/32/64, aux_id=0..11) */
@@ -1110,6 +1113,7 @@ typedef enum {
     MI_X64_PUNPCKLWD,
     MI_X64_PUNPCKLDQ,
     MI_X64_PUNPCKLQDQ,
+    MI_X64_PUNPCKHQDQ,
     MI_X64_CVTDQ2PS,
     MI_X64_CVTTPS2DQ,
     MI_X64_PMAXUB,      /* [v]pmaxub dst, src (width=16/32/64) */

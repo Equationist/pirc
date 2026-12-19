@@ -492,6 +492,10 @@ static uint32_t rd_u32_le(const uint8_t *p) {
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+static uint64_t rd_u64_le(const uint8_t *p) {
+    return (uint64_t)rd_u32_le(p) | ((uint64_t)rd_u32_le(p + 4) << 32);
+}
+
 static int cmd_elf32_code_bytes(const char *obj_path) {
     FILE *f = fopen(obj_path, "rb");
     if (!f) {
@@ -519,24 +523,42 @@ static int cmd_elf32_code_bytes(const char *obj_path) {
     }
     size_t nread = fread(buf, 1, len, f);
     fclose(f);
-    if (nread != len || buf[0] != 0x7fu || buf[1] != 'E' || buf[2] != 'L' || buf[3] != 'F' || buf[4] != 1u) {
+    if (nread != len || buf[0] != 0x7fu || buf[1] != 'E' || buf[2] != 'L' || buf[3] != 'F' ||
+        (buf[4] != 1u && buf[4] != 2u)) {
         free(buf);
         printf("0\n");
         return 0;
     }
-    uint32_t e_shoff     = rd_u32_le(buf + 32);
-    uint16_t e_shentsize = rd_u16_le(buf + 46);
-    uint16_t e_shnum     = rd_u16_le(buf + 48);
     uint64_t total = 0;
-    for (uint16_t i = 0; i < e_shnum; ++i) {
-        uint64_t off = (uint64_t)e_shoff + (uint64_t)i * (uint64_t)e_shentsize;
-        if (off + 24u > (uint64_t)len) break;
-        uint32_t sh_type  = rd_u32_le(buf + off + 4);
-        uint32_t sh_flags = rd_u32_le(buf + off + 8);
-        uint32_t sh_size  = rd_u32_le(buf + off + 20);
-        /* SHF_ALLOC (0x2) & not SHT_NOBITS (8) & (SHF_EXECINSTR 0x4 or not SHF_WRITE 0x1) */
-        if ((sh_flags & 0x2u) && sh_type != 8u && ((sh_flags & 0x4u) || !(sh_flags & 0x1u))) {
-            total += sh_size;
+    if (buf[4] == 1u) {
+        uint32_t e_shoff     = rd_u32_le(buf + 32);
+        uint16_t e_shentsize = rd_u16_le(buf + 46);
+        uint16_t e_shnum     = rd_u16_le(buf + 48);
+        for (uint16_t i = 0; i < e_shnum; ++i) {
+            uint64_t off = (uint64_t)e_shoff + (uint64_t)i * (uint64_t)e_shentsize;
+            if (off + 24u > (uint64_t)len) break;
+            uint32_t sh_type  = rd_u32_le(buf + off + 4);
+            uint32_t sh_flags = rd_u32_le(buf + off + 8);
+            uint32_t sh_size  = rd_u32_le(buf + off + 20);
+            /* SHF_ALLOC (0x2) & not SHT_NOBITS (8) & (SHF_EXECINSTR 0x4 or not SHF_WRITE 0x1) */
+            if ((sh_flags & 0x2u) && sh_type != 8u && ((sh_flags & 0x4u) || !(sh_flags & 0x1u))) {
+                total += sh_size;
+            }
+        }
+    } else if (len >= 64u) {
+        uint64_t e_shoff     = rd_u64_le(buf + 40);
+        uint16_t e_shentsize = rd_u16_le(buf + 58);
+        uint16_t e_shnum     = rd_u16_le(buf + 60);
+        for (uint16_t i = 0; i < e_shnum; ++i) {
+            uint64_t off = e_shoff + (uint64_t)i * (uint64_t)e_shentsize;
+            if (off + 40u > (uint64_t)len) break;
+            uint32_t sh_type  = rd_u32_le(buf + off + 4);
+            uint64_t sh_flags = rd_u64_le(buf + off + 8);
+            uint64_t sh_size  = rd_u64_le(buf + off + 32);
+            /* SHF_ALLOC (0x2) & not SHT_NOBITS (8) & (SHF_EXECINSTR 0x4 or not SHF_WRITE 0x1) */
+            if ((sh_flags & 0x2u) && sh_type != 8u && ((sh_flags & 0x4u) || !(sh_flags & 0x1u))) {
+                total += sh_size;
+            }
         }
     }
     free(buf);

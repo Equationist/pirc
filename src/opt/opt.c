@@ -2048,6 +2048,126 @@ static void fma_mark_serial_scalar_accum_chains(const PirFunction *fn, PirBlockI
     free(chain);
 }
 
+/* Reassociate serial `[fast]` scalar FP `fadd` reduction chains of length >= 4 onto
+ * a loop block's FP accumulator parameter into a balanced pairwise tree plus a single
+ * `fadd [fast] %acc, %tree_sum`. Breaks long serial loop-carried latency chains (e.g.
+ * manually unrolled BLAS DDOT / 4x-unrolled scalar reductions) and enables SLP/FMA. */
+static bool pir_opt_reassoc_fast_accum_chains(PirModule *mod, PirFunction *fn) {
+    if (fn->values.len == 0u) return false;
+    bool changed = false;
+    uint32_t orig_nvals = fn->values.len;
+    uint32_t *uses = pir_fn_build_use_counts(fn);
+
+    for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+        const PirBlock *blk = &fn->blocks.data[b];
+        if (blk->insts.len < 5u) continue;
+        PirBlockId param_blk = PIR_INVALID_ID;
+        if (block_term_targets(fn, b, b)) {
+            param_blk = b;
+        } else if (blk->params.len == 0u) {
+            const PirInst *term = &fn->insts.data[blk->insts.data[blk->insts.len - 1u]];
+            uint32_t nt = pir_inst_target_count(term);
+            for (uint32_t ti = 0u; ti < nt; ++ti) {
+                PirBlockId dst = pir_inst_target_const(term, ti)->target;
+                if (dst < fn->blocks.len && dst != b && block_term_targets(fn, dst, b)) {
+                    param_blk = dst;
+                    break;
+                }
+            }
+        }
+        if (param_blk == PIR_INVALID_ID) continue;
+
+        const PirBlock *pblk = &fn->blocks.data[param_blk];
+        PirValueId fp_params[2];
+        uint32_t fp_param_cnt = 0u;
+        for (uint32_t k = 0u; k < pblk->params.len; ++k) {
+            PirValueId pv = pblk->params.data[k];
+            if (pv >= orig_nvals) continue;
+            PirType pt = fn->values.data[pv].type;
+            if (pt.kind == PIR_TYPE_SCALAR &&
+                (pt.u.scalar == PIR_SCALAR_F32 || pt.u.scalar == PIR_SCALAR_F64)) {
+                if (fp_param_cnt < 2u) fp_params[fp_param_cnt] = pv;
+                fp_param_cnt++;
+            }
+        }
+        if (fp_param_cnt == 0u || fp_param_cnt > 2u) continue;
+
+        for (uint32_t pi = 0u; pi < fp_param_cnt; ++pi) {
+            PirValueId acc = fp_params[pi];
+            PirValueId cur = acc;
+            uint32_t   chain_idx[32];
+            PirInstId  chain_iid[32];
+            PirOperand terms[32];
+            uint32_t   clen = 0u;
+            bool       ok = true;
+            uint32_t   ninsts_b = fn->blocks.data[b].insts.len;
+            for (uint32_t j = 0u; j < ninsts_b; ++j) {
+                PirInstId iid = fn->blocks.data[b].insts.data[j];
+                const PirInst *ins = &fn->insts.data[iid];
+                if (ins->op != PIR_OP_FADD || (ins->flags & PIR_FLAG_FAST) == 0u ||
+                    ins->ty.kind != PIR_TYPE_SCALAR || ins->operand_count != 2u ||
+                    ins->results[0] == PIR_INVALID_ID || ins->results[0] >= orig_nvals) {
+                    continue;
+                }
+                PirOperand t_op;
+                if (ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val == cur) {
+                    t_op = ins->operands[1];
+                } else if (ins->operands[1].kind == PIR_OPER_VAL && ins->operands[1].u.val == cur) {
+                    t_op = ins->operands[0];
+                } else {
+                    continue;
+                }
+                if (t_op.kind == PIR_OPER_VAL && (t_op.u.val == acc || t_op.u.val == cur)) {
+                    ok = false; break;
+                }
+                if (clen >= 32u) { ok = false; break; }
+                chain_idx[clen] = j;
+                chain_iid[clen] = iid;
+                terms[clen]     = t_op;
+                clen++;
+                cur = ins->results[0];
+            }
+            if (!ok || clen < 4u) continue;
+            for (uint32_t k = 0u; k + 1u < clen; ++k) {
+                PirValueId rv = fn->insts.data[chain_iid[k]].results[0];
+                if (rv >= orig_nvals || uses[rv] != 1u) { ok = false; break; }
+            }
+            if (!ok) continue;
+
+            PirOperand cur_terms[32];
+            uint32_t nt = clen;
+            for (uint32_t k = 0u; k < clen; ++k) cur_terms[k] = terms[k];
+            uint32_t ins_pos = chain_idx[clen - 1u];
+            PirType  fty = fn->values.data[acc].type;
+            uint32_t ln  = fn->insts.data[chain_iid[clen - 1u]].src_line;
+            uint32_t lc  = fn->insts.data[chain_iid[clen - 1u]].loc_idx;
+            while (nt > 1u) {
+                uint32_t next_nt = 0u;
+                for (uint32_t k = 0u; k + 1u < nt; k += 2u) {
+                    PirValueId sv = pir_fn_new_val(mod, fn, "rsum", fty, b, PIR_INVALID_ID, 0u);
+                    PirInst si = pir_make_inst(PIR_OP_FADD, fty, ln, lc);
+                    si.flags         = PIR_FLAG_FAST;
+                    si.operand_count = 2u;
+                    si.operands      = pir_alloc_ops(mod, 2u);
+                    si.operands[0]   = cur_terms[k];
+                    si.operands[1]   = cur_terms[k + 1u];
+                    si.results[0]    = sv;
+                    pir_block_insert_inst_at(fn, b, ins_pos++, si);
+                    cur_terms[next_nt++] = pir_op_val(sv, fty);
+                }
+                if ((nt & 1u) != 0u) cur_terms[next_nt++] = cur_terms[nt - 1u];
+                nt = next_nt;
+            }
+            PirInst *last = &fn->insts.data[chain_iid[clen - 1u]];
+            last->operands[0] = pir_op_val(acc, fty);
+            last->operands[1] = cur_terms[0];
+            changed = true;
+        }
+    }
+    free(uses);
+    return changed;
+}
+
 /* Contract `fadd/fsub [fast]` with a single-use `fmul [fast]` into single-rounding
  * `fma [fast]` when the target provides native hardware FMA (scalar via `has_hw_fma`,
  * vector via `has_hw_vec_fma`). Only transforms `[fast]` FP ops so strict IEEE 754
@@ -4083,6 +4203,8 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
         if (o3) {
             if (!run_gvn(&pipe, true, true))        return false;
         }
+        if (!run_simple(&pipe, pir_opt_reassoc_fast_accum_chains, NULL)) return false;
+        if (!run_dce(&pipe)) return false;
         if (target && target->ptr_bytes == 8u && target->caps.max_simd_bits >= 128u) {
             bool any_slp = false;
             for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {

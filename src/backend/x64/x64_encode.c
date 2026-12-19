@@ -1330,7 +1330,9 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_X64_MULPS: case MI_X64_MULPD: case MI_X64_DIVPS: case MI_X64_DIVPD:
         case MI_X64_PCMPEQB: case MI_X64_PCMPEQW: case MI_X64_PCMPEQD: case MI_X64_PCMPEQQ:
         case MI_X64_PCMPGTB: case MI_X64_PCMPGTW: case MI_X64_PCMPGTD: case MI_X64_PCMPGTQ:
-        case MI_X64_PUNPCKLBW: case MI_X64_PUNPCKLWD: case MI_X64_PUNPCKLDQ: case MI_X64_PUNPCKLQDQ:
+        case MI_X64_PUNPCKLBW: case MI_X64_PUNPCKLWD: case MI_X64_PUNPCKLDQ:
+        case MI_X64_PUNPCKLQDQ: case MI_X64_PUNPCKHQDQ:
+        case MI_X64_UNPCKLPS: case MI_X64_UNPCKHPS:
         case MI_X64_PMAXUB: case MI_X64_PMINUB:
         case MI_X64_CVTDQ2PS: case MI_X64_CVTTPS2DQ: {
             uint32_t d = rnum(ins->ops[0].u.preg);
@@ -1396,6 +1398,9 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 case MI_X64_PUNPCKLWD:  pp = 1u; op = 0x61u; break;
                 case MI_X64_PUNPCKLDQ:  pp = 1u; op = 0x62u; break;
                 case MI_X64_PUNPCKLQDQ: pp = 1u; op = 0x6Cu; evex_w = true; break;
+                case MI_X64_PUNPCKHQDQ: pp = 1u; op = 0x6Du; evex_w = true; break;
+                case MI_X64_UNPCKLPS:   pp = 0u; op = 0x14u; break;
+                case MI_X64_UNPCKHPS:   pp = 0u; op = 0x15u; break;
                 case MI_X64_PMAXUB:     pp = 1u; op = 0xDEu; break;
                 case MI_X64_PMINUB:     pp = 1u; op = 0xDAu; break;
                 case MI_X64_CVTDQ2PS:   pp = 0u; op = 0x5Bu; is_unary = true; break;
@@ -1468,10 +1473,12 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_X64_CMPPS:
-        case MI_X64_CMPPD: {
+        case MI_X64_CMPPD:
+        case MI_X64_SHUFPS: {
             uint32_t d = rnum(ins->ops[0].u.preg);
             uint32_t s = rnum(ins->ops[1].u.preg);
-            enc_vec_rr(ctx, w, use_vex, 1u, ins->op == MI_X64_CMPPD ? 1u : 0u, false, 0xC2u, d, d, s);
+            uint8_t op = (ins->op == MI_X64_SHUFPS) ? 0xC6u : 0xC2u;
+            enc_vec_rr(ctx, w, use_vex, 1u, ins->op == MI_X64_CMPPD ? 1u : 0u, false, op, d, d, s);
             b1(ctx, ins->aux_width);
             return true;
         }

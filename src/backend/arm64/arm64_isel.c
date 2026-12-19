@@ -3187,6 +3187,48 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                     emit(c, ex);
                     return true;
                 }
+                /* Fast path: 1-instruction NEON UZP1/UZP2/ZIP1/ZIP2 interleave & deinterleave! */
+                if (lanes >= 2u && (lanes & 1u) == 0u) {
+                    uint32_t half = lanes >> 1u;
+                    bool uzp1_ab = true, uzp1_ba = true, uzp2_ab = true, uzp2_ba = true;
+                    bool zip1_ab = true, zip1_ba = true, zip2_ab = true, zip2_ba = true;
+                    for (uint32_t l = 0u; l < lanes; ++l) {
+                        uint8_t m = inst->shuffle_mask[l];
+                        uint32_t u1 = 2u * l;
+                        uint32_t u1s = (u1 < lanes) ? (lanes + u1) : (u1 - lanes);
+                        uint32_t u2 = 2u * l + 1u;
+                        uint32_t u2s = (u2 < lanes) ? (lanes + u2) : (u2 - lanes);
+                        uint32_t k = l >> 1u;
+                        uint32_t z1  = ((l & 1u) == 0u) ? k : (lanes + k);
+                        uint32_t z1s = ((l & 1u) == 0u) ? (lanes + k) : k;
+                        uint32_t z2  = ((l & 1u) == 0u) ? (half + k) : (lanes + half + k);
+                        uint32_t z2s = ((l & 1u) == 0u) ? (lanes + half + k) : (half + k);
+                        if (m != u1)  uzp1_ab = false;
+                        if (m != u1s) uzp1_ba = false;
+                        if (m != u2)  uzp2_ab = false;
+                        if (m != u2s) uzp2_ba = false;
+                        if (m != z1)  zip1_ab = false;
+                        if (m != z1s) zip1_ba = false;
+                        if (m != z2)  zip2_ab = false;
+                        if (m != z2s) zip2_ba = false;
+                    }
+                    uint32_t perm_kind = 0u;
+                    bool swap_ab = false;
+                    if (uzp1_ab || uzp1_ba)      { perm_kind = 1u; swap_ab = !uzp1_ab; }
+                    else if (uzp2_ab || uzp2_ba) { perm_kind = 2u; swap_ab = !uzp2_ab; }
+                    else if (zip1_ab || zip1_ba) { perm_kind = 3u; swap_ab = !zip1_ab; }
+                    else if (zip2_ab || zip2_ba) { perm_kind = 4u; swap_ab = !zip2_ab; }
+                    if (perm_kind != 0u) {
+                        MVReg sn = swap_ab ? vb_r : va;
+                        MVReg sm = swap_ab ? va : vb_r;
+                        MInst pm = minst_make_3(MI_VEC_SHUFFLE, vb, loc,
+                                                mop_vreg_def(dst0), mop_vreg_use(sn), mop_vreg_use(sm));
+                        pm.arr    = arr;
+                        pm.aux_id = perm_kind;
+                        emit(c, pm);
+                        return true;
+                    }
+                }
             }
 
             /* Build into fresh temp register to avoid aliasing va or vb_r, then copy to dst0. */
