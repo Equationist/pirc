@@ -1226,14 +1226,14 @@ void __pir_unwind_resume(void *exn) {
 
 void        *memcpy(void *dst, const void *src, size_t n);
 void        *memmove(void *dst, const void *src, size_t n);
-void        *memset(void *dst, pir_rt_int_t c, size_t n);
-pir_rt_int_t memcmp(const void *a, const void *b, size_t n);
+void        *memset(void *dst, int c, size_t n);
+int          memcmp(const void *a, const void *b, size_t n);
 size_t       strlen(const char *s);
-pir_rt_int_t strcmp(const char *a, const char *b);
-pir_rt_int_t strncmp(const char *a, const char *b, size_t n);
+int          strcmp(const char *a, const char *b);
+int          strncmp(const char *a, const char *b, size_t n);
 char        *strcpy(char *dst, const char *src);
 char        *strncpy(char *dst, const char *src, size_t n);
-char        *strchr(const char *s, pir_rt_int_t c);
+char        *strchr(const char *s, int c);
 char        *strstr(const char *hay, const char *ndl);
 
 void *memcpy(void *dst, const void *src, size_t n) {
@@ -1254,7 +1254,7 @@ void *memmove(void *dst, const void *src, size_t n) {
     return dst;
 }
 
-void *memset(void *dst, pir_rt_int_t c, size_t n) {
+void *memset(void *dst, int c, size_t n) {
     uint8_t *d = (uint8_t *)dst;
     uint8_t b = (uint8_t)c;
     size_t i = 0u;
@@ -1274,11 +1274,11 @@ void *memset(void *dst, pir_rt_int_t c, size_t n) {
     return dst;
 }
 
-pir_rt_int_t memcmp(const void *a, const void *b, size_t n) {
+int memcmp(const void *a, const void *b, size_t n) {
     const uint8_t *x = (const uint8_t *)a;
     const uint8_t *y = (const uint8_t *)b;
     for (size_t i = 0u; i < n; ++i) {
-        if (x[i] != y[i]) return (pir_rt_int_t)x[i] - (pir_rt_int_t)y[i];
+        if (x[i] != y[i]) return (int)x[i] - (int)y[i];
     }
     return 0;
 }
@@ -1289,15 +1289,15 @@ size_t strlen(const char *s) {
     return n;
 }
 
-pir_rt_int_t strcmp(const char *a, const char *b) {
+int strcmp(const char *a, const char *b) {
     while (*a && *a == *b) { a++; b++; }
-    return (pir_rt_int_t)(unsigned char)*a - (pir_rt_int_t)(unsigned char)*b;
+    return (int)(unsigned char)*a - (int)(unsigned char)*b;
 }
 
-pir_rt_int_t strncmp(const char *a, const char *b, size_t n) {
+int strncmp(const char *a, const char *b, size_t n) {
     for (size_t i = 0u; i < n; ++i) {
         if (a[i] != b[i] || a[i] == '\0') {
-            return (pir_rt_int_t)(unsigned char)a[i] - (pir_rt_int_t)(unsigned char)b[i];
+            return (int)(unsigned char)a[i] - (int)(unsigned char)b[i];
         }
     }
     return 0;
@@ -1316,7 +1316,7 @@ char *strncpy(char *dst, const char *src, size_t n) {
     return dst;
 }
 
-char *strchr(const char *s, pir_rt_int_t c) {
+char *strchr(const char *s, int c) {
     char ch = (char)c;
     for (;; ++s) {
         if (*s == ch) return (char *)s;

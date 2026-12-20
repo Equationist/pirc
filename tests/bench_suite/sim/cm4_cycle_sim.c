@@ -315,8 +315,8 @@ static void exec_vfp(Cm4State *c, uint16_t hw1, uint16_t hw2, uint32_t pc) {
         uint32_t imm8 = hw2 & 0xFFu;
         uint32_t reg_idx = is_d ? ((D << 4u) | vd) : ((vd << 1u) | D);
 
-        /* VMOV between two core regs and 64-bit / two 32-bit VFP regs: P=0,U=0,W=1,rn=rt2 */
-        if (P == 0u && U == 0u && W == 1u) {
+        /* VMOV between two core regs and 64-bit / two 32-bit VFP regs: P=0,U=0,D=1,W=0,rn=rt2 */
+        if (P == 0u && U == 0u && D == 1u && W == 0u) {
             uint32_t rt  = (hw2 >> 12u) & 0xFu;
             uint32_t rt2 = rn;
             uint32_t M   = (hw2 >> 5u) & 1u;
@@ -428,7 +428,7 @@ static void exec_vfp(Cm4State *c, uint16_t hw1, uint16_t hw2, uint32_t pc) {
                 uint32_t sign = (imm8 >> 7u) & 1u;
                 uint32_t b6   = (imm8 >> 6u) & 1u;
                 if (is_d) {
-                    uint64_t exp = ((b6 ^ 1u) << 10u) | (b6 ? 0x3F8u : 0x000u) | ((imm8 >> 4u) & 3u);
+                    uint64_t exp = ((b6 ^ 1u) << 10u) | (b6 ? 0x3FCu : 0x000u) | ((imm8 >> 4u) & 3u);
                     uint64_t bits = ((uint64_t)sign << 63u) | (exp << 52u) | ((uint64_t)(imm8 & 0xFu) << 48u);
                     double dv; memcpy(&dv, &bits, 8u); set_dreg(c, sd, dv);
                 } else {
@@ -1094,6 +1094,10 @@ static void exec_thumb32(Cm4State *c, uint16_t hw1, uint16_t hw2, uint32_t pc) {
             } else if (l_op1 == 6u && l_op2 == 0u) { /* UMLAL */
                 uint64_t acc = ((uint64_t)c->r[rdhi] << 32u) | (uint64_t)c->r[rdlo];
                 uint64_t p   = acc + (uint64_t)c->r[rn] * (uint64_t)c->r[rm];
+                c->r[rdlo] = (uint32_t)p; c->r[rdhi] = (uint32_t)(p >> 32u);
+            } else if (l_op1 == 6u && l_op2 == 6u) { /* UMAAL */
+                uint64_t p = (uint64_t)c->r[rn] * (uint64_t)c->r[rm] +
+                             (uint64_t)c->r[rdlo] + (uint64_t)c->r[rdhi];
                 c->r[rdlo] = (uint32_t)p; c->r[rdhi] = (uint32_t)(p >> 32u);
             } else if (l_op1 == 1u && l_op2 == 0xFu) { /* SDIV */
                 int32_t a = (int32_t)c->r[rn], b = (int32_t)c->r[rm];

@@ -5,7 +5,8 @@
 # Mainframe C Benchmark Suite Runner (x86_64 & AArch64):
 #   Compares cc-pir/pirc against Clang and GNU GCC on real-world C libraries:
 #     zlib, lz4, monocypher, lua, cblas, yyjson, xxhash, kissfft, libxml2,
-#     bzip2, zstd, pcre2, libbf, stb, sqlite3
+#     bzip2, zstd, pcre2, libbf, stb, sqlite3, brotli, libpng, bearssl,
+#     cmark, libyaml, duktape, qhull, opus
 #
 # Env knobs:
 #   ARCH=aarch64|x86_64   Target architecture (default: host arch)
@@ -172,6 +173,29 @@ setup_pcre2_cfg() {
     cp "$UP/pcre2/src/config.h.generic" "$TMPB/pcre2cfg/config.h"
     cp "$UP/pcre2/src/pcre2.h.generic" "$TMPB/pcre2cfg/pcre2.h"
     cp "$UP/pcre2/src/pcre2_chartables.c.dist" "$TMPB/pcre2cfg/pcre2_chartables.c"
+}
+
+# Generate minimal pure-C cmark config/export/version headers in $TMPB/cmarkcfg
+setup_cmark_cfg() {
+    mkdir -p "$TMPB/cmarkcfg"
+    cat > "$TMPB/cmarkcfg/cmark_export.h" <<'EOF'
+#define CMARK_EXPORT
+#define CMARK_NO_EXPORT
+EOF
+    cat > "$TMPB/cmarkcfg/cmark_version.h" <<'EOF'
+#define CMARK_VERSION ((0 << 16) | (31 << 8) | 1)
+#define CMARK_VERSION_STRING "0.31.1"
+EOF
+    cat > "$TMPB/cmarkcfg/config.h" <<'EOF'
+#define HAVE_STDBOOL_H 1
+#define HAVE___BUILTIN_EXPECT 0
+EOF
+}
+
+# Generate prebuilt libpng pnglibconf.h in $TMPB/pngcfg
+setup_libpng_cfg() {
+    mkdir -p "$TMPB/pngcfg"
+    cp "$UP/libpng/scripts/pnglibconf.h.prebuilt" "$TMPB/pngcfg/pnglibconf.h"
 }
 
 compile_and_link() {
@@ -445,6 +469,220 @@ if want_bench sqlite3; then
         -I"$SQ" -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION=1 \
         -DSQLITE_OMIT_WAL=1 -DSQLITE_TEMP_STORE=3 -DSQLITE_DQS=0 -- \
         "$SQ/sqlite3.c" "$SCRIPT_DIR/bench_sqlite3.c"
+fi
+
+# 16. Brotli (Google web compression: LZ77 + context-modeled Huffman + static dictionary)
+if want_bench brotli; then
+    BR="$UP/brotli/c"
+    BROTLI_SRCS=(
+        "$BR/common/constants.c" "$BR/common/context.c" "$BR/common/dictionary.c"
+        "$BR/common/platform.c" "$BR/common/shared_dictionary.c" "$BR/common/transform.c"
+        "$BR/dec/bit_reader.c" "$BR/dec/decode.c" "$BR/dec/huffman.c" "$BR/dec/state.c"
+        "$BR/enc/backward_references.c" "$BR/enc/backward_references_hq.c"
+        "$BR/enc/bit_cost.c" "$BR/enc/block_splitter.c" "$BR/enc/brotli_bit_stream.c"
+        "$BR/enc/cluster.c" "$BR/enc/command.c" "$BR/enc/compound_dictionary.c"
+        "$BR/enc/compress_fragment.c" "$BR/enc/compress_fragment_two_pass.c"
+        "$BR/enc/dictionary_hash.c" "$BR/enc/encode.c" "$BR/enc/encoder_dict.c"
+        "$BR/enc/entropy_encode.c" "$BR/enc/fast_log.c" "$BR/enc/histogram.c"
+        "$BR/enc/literal_cost.c" "$BR/enc/memory.c" "$BR/enc/metablock.c"
+        "$BR/enc/static_dict.c" "$BR/enc/utf8_util.c"
+        "$SCRIPT_DIR/bench_brotli.c"
+    )
+    run_one_bench brotli \
+        -I"$BR/include" -- \
+        "${BROTLI_SRCS[@]}"
+fi
+
+# 17. libpng (PNG Reference Library encode + decode with zlib)
+if want_bench libpng; then
+    setup_libpng_cfg
+    PNG="$UP/libpng"
+    Z="$UP/zlib"
+    PNG_SRCS=(
+        "$PNG/png.c" "$PNG/pngerror.c" "$PNG/pngget.c" "$PNG/pngmem.c"
+        "$PNG/pngpread.c" "$PNG/pngread.c" "$PNG/pngrio.c" "$PNG/pngrtran.c"
+        "$PNG/pngrutil.c" "$PNG/pngset.c" "$PNG/pngtrans.c" "$PNG/pngwio.c"
+        "$PNG/pngwrite.c" "$PNG/pngwtran.c" "$PNG/pngwutil.c"
+        "$Z/adler32.c" "$Z/crc32.c" "$Z/deflate.c" "$Z/inffast.c"
+        "$Z/inflate.c" "$Z/inftrees.c" "$Z/trees.c" "$Z/zutil.c"
+        "$SCRIPT_DIR/bench_libpng.c"
+    )
+    run_one_bench libpng \
+        -I"$TMPB/pngcfg" -I"$PNG" -I"$Z" \
+        -DPNG_ARM_NEON_OPT=0 -DPNG_INTEL_SSE_OPT=0 -DPNG_POWERPC_VSX_OPT=0 \
+        -Wno-deprecated-non-prototype -- \
+        "${PNG_SRCS[@]}"
+fi
+
+# 18. BearSSL (pure portable C99 TLS crypto: AES-128-GCM, SHA-256/512, RSA-1024, ECDSA P-256)
+if want_bench bearssl; then
+    BS="$UP/bearssl"
+    BEAR_SRCS=(
+        "$BS/src/aead/gcm.c"
+        "$BS/src/codec/ccopy.c" "$BS/src/codec/dec16be.c" "$BS/src/codec/dec32be.c"
+        "$BS/src/codec/dec32le.c" "$BS/src/codec/dec64be.c" "$BS/src/codec/enc16be.c"
+        "$BS/src/codec/enc32be.c" "$BS/src/codec/enc32le.c" "$BS/src/codec/enc64be.c"
+        "$BS/src/hash/dig_oid.c" "$BS/src/hash/dig_size.c"
+        "$BS/src/hash/ghash_ctmul64.c" "$BS/src/hash/sha2big.c" "$BS/src/hash/sha2small.c"
+        "$BS/src/mac/hmac.c" "$BS/src/rand/hmac_drbg.c"
+        "$BS/src/symcipher/aes_common.c" "$BS/src/symcipher/aes_ct64.c"
+        "$BS/src/symcipher/aes_ct64_ctr.c" "$BS/src/symcipher/aes_ct64_enc.c"
+        "$BS/src/int/i31_add.c" "$BS/src/int/i31_bitlen.c" "$BS/src/int/i31_decmod.c"
+        "$BS/src/int/i31_decode.c" "$BS/src/int/i31_decred.c" "$BS/src/int/i31_encode.c"
+        "$BS/src/int/i31_fmont.c" "$BS/src/int/i31_iszero.c" "$BS/src/int/i31_moddiv.c"
+        "$BS/src/int/i31_modpow.c" "$BS/src/int/i31_modpow2.c" "$BS/src/int/i31_montmul.c"
+        "$BS/src/int/i31_mulacc.c" "$BS/src/int/i31_muladd.c" "$BS/src/int/i31_ninv31.c"
+        "$BS/src/int/i31_reduce.c" "$BS/src/int/i31_rshift.c" "$BS/src/int/i31_sub.c"
+        "$BS/src/int/i31_tmont.c" "$BS/src/int/i32_div32.c"
+        "$BS/src/rsa/rsa_i31_keygen.c" "$BS/src/rsa/rsa_i31_keygen_inner.c"
+        "$BS/src/rsa/rsa_i31_pkcs1_sign.c" "$BS/src/rsa/rsa_i31_pkcs1_vrfy.c"
+        "$BS/src/rsa/rsa_i31_priv.c" "$BS/src/rsa/rsa_i31_pub.c"
+        "$BS/src/rsa/rsa_pkcs1_sig_pad.c" "$BS/src/rsa/rsa_pkcs1_sig_unpad.c"
+        "$BS/src/ec/ec_keygen.c" "$BS/src/ec/ec_p256_m31.c" "$BS/src/ec/ec_pubkey.c"
+        "$BS/src/ec/ec_secp256r1.c" "$BS/src/ec/ec_secp384r1.c" "$BS/src/ec/ec_secp521r1.c"
+        "$BS/src/ec/ecdsa_i31_bits.c"
+        "$BS/src/ec/ecdsa_i31_sign_raw.c" "$BS/src/ec/ecdsa_i31_vrfy_raw.c"
+        "$SCRIPT_DIR/bench_bearssl.c"
+    )
+    run_one_bench bearssl \
+        -I"$BS/inc" -I"$BS/src" -- \
+        "${BEAR_SRCS[@]}"
+fi
+
+# 19. cmark (CommonMark Markdown parser, AST builder, and HTML renderer)
+if want_bench cmark; then
+    setup_cmark_cfg
+    CM="$UP/cmark/src"
+    CMARK_SRCS=(
+        "$CM/blocks.c" "$CM/buffer.c" "$CM/cmark.c" "$CM/cmark_ctype.c"
+        "$CM/commonmark.c" "$CM/houdini_href_e.c" "$CM/houdini_html_e.c"
+        "$CM/houdini_html_u.c" "$CM/html.c" "$CM/inlines.c" "$CM/iterator.c"
+        "$CM/node.c" "$CM/references.c" "$CM/render.c" "$CM/scanners.c"
+        "$CM/utf8.c"
+        "$SCRIPT_DIR/bench_cmark.c"
+    )
+    run_one_bench cmark \
+        -I"$TMPB/cmarkcfg" -I"$CM" -- \
+        "${CMARK_SRCS[@]}"
+fi
+
+# 20. LibYAML (YAML 1.1 lexer, streaming event parser, DOM loader, emitter)
+if want_bench libyaml; then
+    YM="$UP/libyaml"
+    run_one_bench libyaml \
+        -I"$YM/include" -I"$YM/src" \
+        -DYAML_VERSION_MAJOR=0 -DYAML_VERSION_MINOR=2 -DYAML_VERSION_PATCH=5 \
+        '-DYAML_VERSION_STRING="0.2.5"' -DYAML_DECLARE_STATIC -- \
+        "$YM/src/api.c" "$YM/src/dumper.c" "$YM/src/emitter.c" \
+        "$YM/src/loader.c" "$YM/src/parser.c" "$YM/src/reader.c" \
+        "$YM/src/scanner.c" "$YM/src/writer.c" \
+        "$SCRIPT_DIR/bench_libyaml.c"
+fi
+
+# 21. Duktape (portable C89/C99 ECMAScript E5.1 VM, compiler, GC, JSON, RegExp)
+if want_bench duktape; then
+    DK="$UP/duktape/src"
+    run_one_bench duktape \
+        -I"$DK" -- \
+        "$DK/duktape.c" "$SCRIPT_DIR/bench_duktape.c"
+fi
+
+# 22. Qhull (reentrant 3D convex hull & 3D Delaunay computational geometry)
+if want_bench qhull; then
+    QH="$UP/qhull/src"
+    QHULL_SRCS=(
+        "$QH/libqhull_r/geom_r.c" "$QH/libqhull_r/geom2_r.c"
+        "$QH/libqhull_r/global_r.c" "$QH/libqhull_r/io_r.c"
+        "$QH/libqhull_r/libqhull_r.c" "$QH/libqhull_r/mem_r.c"
+        "$QH/libqhull_r/merge_r.c" "$QH/libqhull_r/poly_r.c"
+        "$QH/libqhull_r/poly2_r.c" "$QH/libqhull_r/qset_r.c"
+        "$QH/libqhull_r/random_r.c" "$QH/libqhull_r/stat_r.c"
+        "$QH/libqhull_r/user_r.c" "$QH/libqhull_r/usermem_r.c"
+        "$QH/libqhull_r/userprintf_r.c"
+        "$SCRIPT_DIR/bench_qhull.c"
+    )
+    run_one_bench qhull \
+        -I"$QH" -- \
+        "${QHULL_SRCS[@]}"
+fi
+
+# 23. Opus (IETF RFC 6716 pure-C audio codec: CELT MDCT/range-coder + SILK LPC)
+if want_bench opus; then
+    OP="$UP/opus"
+    OPUS_SRCS=(
+        "$OP/celt/bands.c" "$OP/celt/celt.c" "$OP/celt/celt_decoder.c"
+        "$OP/celt/celt_encoder.c" "$OP/celt/celt_lpc.c" "$OP/celt/cwrs.c"
+        "$OP/celt/entcode.c" "$OP/celt/entdec.c" "$OP/celt/entenc.c"
+        "$OP/celt/kiss_fft.c" "$OP/celt/laplace.c" "$OP/celt/mathops.c"
+        "$OP/celt/mdct.c" "$OP/celt/modes.c" "$OP/celt/pitch.c"
+        "$OP/celt/quant_bands.c" "$OP/celt/rate.c" "$OP/celt/vq.c"
+        "$OP/silk/A2NLSF.c" "$OP/silk/CNG.c" "$OP/silk/HP_variable_cutoff.c"
+        "$OP/silk/LPC_analysis_filter.c" "$OP/silk/LPC_fit.c"
+        "$OP/silk/LPC_inv_pred_gain.c" "$OP/silk/LP_variable_cutoff.c"
+        "$OP/silk/NLSF2A.c" "$OP/silk/NLSF_VQ.c" "$OP/silk/NLSF_VQ_weights_laroia.c"
+        "$OP/silk/NLSF_decode.c" "$OP/silk/NLSF_del_dec_quant.c"
+        "$OP/silk/NLSF_encode.c" "$OP/silk/NLSF_stabilize.c" "$OP/silk/NLSF_unpack.c"
+        "$OP/silk/NSQ.c" "$OP/silk/NSQ_del_dec.c" "$OP/silk/PLC.c"
+        "$OP/silk/VAD.c" "$OP/silk/VQ_WMat_EC.c" "$OP/silk/ana_filt_bank_1.c"
+        "$OP/silk/biquad_alt.c" "$OP/silk/bwexpander.c" "$OP/silk/bwexpander_32.c"
+        "$OP/silk/check_control_input.c" "$OP/silk/code_signs.c"
+        "$OP/silk/control_SNR.c" "$OP/silk/control_audio_bandwidth.c"
+        "$OP/silk/control_codec.c" "$OP/silk/debug.c" "$OP/silk/dec_API.c"
+        "$OP/silk/decode_core.c" "$OP/silk/decode_frame.c" "$OP/silk/decode_indices.c"
+        "$OP/silk/decode_parameters.c" "$OP/silk/decode_pitch.c"
+        "$OP/silk/decode_pulses.c" "$OP/silk/decoder_set_fs.c" "$OP/silk/enc_API.c"
+        "$OP/silk/encode_indices.c" "$OP/silk/encode_pulses.c" "$OP/silk/gain_quant.c"
+        "$OP/silk/init_decoder.c" "$OP/silk/init_encoder.c"
+        "$OP/silk/inner_prod_aligned.c" "$OP/silk/interpolate.c"
+        "$OP/silk/lin2log.c" "$OP/silk/log2lin.c" "$OP/silk/pitch_est_tables.c"
+        "$OP/silk/process_NLSFs.c" "$OP/silk/quant_LTP_gains.c"
+        "$OP/silk/resampler.c" "$OP/silk/resampler_down2.c"
+        "$OP/silk/resampler_down2_3.c" "$OP/silk/resampler_private_AR2.c"
+        "$OP/silk/resampler_private_IIR_FIR.c" "$OP/silk/resampler_private_down_FIR.c"
+        "$OP/silk/resampler_private_up2_HQ.c" "$OP/silk/resampler_rom.c"
+        "$OP/silk/shell_coder.c" "$OP/silk/sigm_Q15.c" "$OP/silk/sort.c"
+        "$OP/silk/stereo_LR_to_MS.c" "$OP/silk/stereo_MS_to_LR.c"
+        "$OP/silk/stereo_decode_pred.c" "$OP/silk/stereo_encode_pred.c"
+        "$OP/silk/stereo_find_predictor.c" "$OP/silk/stereo_quant_pred.c"
+        "$OP/silk/sum_sqr_shift.c" "$OP/silk/table_LSF_cos.c"
+        "$OP/silk/tables_LTP.c" "$OP/silk/tables_NLSF_CB_NB_MB.c"
+        "$OP/silk/tables_NLSF_CB_WB.c" "$OP/silk/tables_gain.c"
+        "$OP/silk/tables_other.c" "$OP/silk/tables_pitch_lag.c"
+        "$OP/silk/tables_pulses_per_block.c"
+        "$OP/silk/fixed/LTP_analysis_filter_FIX.c"
+        "$OP/silk/fixed/LTP_scale_ctrl_FIX.c"
+        "$OP/silk/fixed/apply_sine_window_FIX.c"
+        "$OP/silk/fixed/autocorr_FIX.c"
+        "$OP/silk/fixed/burg_modified_FIX.c"
+        "$OP/silk/fixed/corrMatrix_FIX.c"
+        "$OP/silk/fixed/encode_frame_FIX.c"
+        "$OP/silk/fixed/find_LPC_FIX.c"
+        "$OP/silk/fixed/find_LTP_FIX.c"
+        "$OP/silk/fixed/find_pitch_lags_FIX.c"
+        "$OP/silk/fixed/find_pred_coefs_FIX.c"
+        "$OP/silk/fixed/k2a_FIX.c"
+        "$OP/silk/fixed/k2a_Q16_FIX.c"
+        "$OP/silk/fixed/noise_shape_analysis_FIX.c"
+        "$OP/silk/fixed/pitch_analysis_core_FIX.c"
+        "$OP/silk/fixed/process_gains_FIX.c"
+        "$OP/silk/fixed/regularize_correlations_FIX.c"
+        "$OP/silk/fixed/residual_energy16_FIX.c"
+        "$OP/silk/fixed/residual_energy_FIX.c"
+        "$OP/silk/fixed/schur64_FIX.c"
+        "$OP/silk/fixed/schur_FIX.c"
+        "$OP/silk/fixed/vector_ops_FIX.c"
+        "$OP/silk/fixed/warped_autocorrelation_FIX.c"
+        "$OP/src/analysis.c" "$OP/src/extensions.c" "$OP/src/mapping_matrix.c"
+        "$OP/src/mlp.c" "$OP/src/mlp_data.c" "$OP/src/opus.c"
+        "$OP/src/opus_decoder.c" "$OP/src/opus_encoder.c"
+        "$OP/src/repacketizer.c"
+        "$SCRIPT_DIR/bench_opus.c"
+    )
+    run_one_bench opus \
+        -I"$OP/include" -I"$OP/celt" -I"$OP/silk" -I"$OP/silk/fixed" -I"$OP" \
+        -DOPUS_BUILD -DFIXED_POINT=1 -DUSE_ALLOCA -DVAR_ARRAYS -DHAVE_LRINT -DHAVE_LRINTF \
+        -DOPUS_HAVE_RTCD=0 -- \
+        "${OPUS_SRCS[@]}"
 fi
 
 "$STATS_REPORT" mainframe "$OUT_TSV" clang

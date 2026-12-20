@@ -1,0 +1,152 @@
+{ Copyright (c) 2026 Ummon Karpe
+  SPDX-License-Identifier: MIT
+  Secondary Algol 68RS Benchmark: DRA Malvern ELLA Command Syntax & Reader
+  Exercises real UK DRA Algol 68RS commandreader.a68 (714 LOC), commandsyntax.a68
+  (242 LOC), putstrings.a68 (626 LOC), messageproc.a68 (323 LOC), iobasics.a68,
+  and strops.a68 (~2,200 LOC total; Crown Copyright 1984-1993, LICENCE-DRA). }
+
+PROGRAM bench_dra_commandsyntax CONTEXT VOID USE standard, strops, messageproc,
+                                                 iobasics, putstrings,
+                                                 commandsyntax, commandreader
+BEGIN
+    INT acc := 0;
+
+    PROC hash_str = (STR s) VOID:
+    BEGIN
+        FOR k TO UPB s DO
+            acc := (acc * 31 + ABS s[k]) MOD 100000007
+        OD
+    END;
+
+    PROC silent_msg = (MSGNO no, VECSTR params) VOID:
+    BEGIN
+        acc := (acc + msg_number(no)) MOD 100000007
+    END;
+
+    { Custom readers for integers and identifiers using DRA commandreader primitives }
+    PROC read_ident = (MESSAGEPROC msg) RVC:
+    BEGIN
+        CHAR c := first_char(msg);
+        IF letter(c) OREL bold(c) THEN
+            VECTOR [64] CHAR buf;
+            INT n := 0;
+            WHILE (letter(c) OREL bold(c) OREL digit(c) OREL visible_space(c)) ANDTH n < 64 DO
+                n PLUSAB 1;
+                buf[n] := c;
+                c := next_char(msg)
+            OD;
+            put_back_char(msg);
+            MAKERVC buf[:n]
+        ELSE
+            put_back_char(msg);
+            nothing_read
+        FI
+    END;
+
+    PROC read_number = (MESSAGEPROC msg) RVC:
+    BEGIN
+        CHAR c := first_char(msg);
+        IF digit(c) THEN
+            VECTOR [32] CHAR buf;
+            INT n := 0;
+            WHILE digit(c) ANDTH n < 32 DO
+                n PLUSAB 1;
+                buf[n] := c;
+                c := next_char(msg)
+            OD;
+            put_back_char(msg);
+            MAKERVC buf[:n]
+        ELSE
+            put_back_char(msg);
+            nothing_read
+        FI
+    END;
+
+    PROC read_kw_to = (MESSAGEPROC msg) RVC:
+        read_token((TRUE, FALSE), "TO", msg);
+
+    PROC read_kw_as = (MESSAGEPROC msg) RVC:
+        read_token((TRUE, FALSE), "AS", msg);
+
+    INT cmd_no := 0, id_no := 0, num_no := 0, to_no := 0, as_no := 0;
+    REF READERS rlist := HEAP READERS :=
+        ((cmd_no, read_command_name, MAKERVC "<cmd>", MAKERVC "command"), NIL);
+    rlist := add_readers(rlist, (
+        (id_no,  read_ident,  "<ident>",  "identifier"),
+        (num_no, read_number, "<number>", "decimal integer"),
+        (to_no,  read_kw_to,  "TO",       "target keyword"),
+        (as_no,  read_kw_as,  "AS",       "alias keyword")
+    ));
+
+    { Flatten READERS linked list into dense ANALYSER table (as in DRA command.a68) }
+    INT max_no = sort OF rule OF rlist;
+    REF VECTOR [] ANALYSER analysers = HEAP VECTOR [max_no] ANALYSER;
+    REF READERS rp := rlist;
+    WHILE rp ISNT REF READERS(NIL) DO
+        INT s = sort OF rule OF rp;
+        IF s >= 1 ANDTH s <= max_no THEN analysers[s] := rule OF rp FI;
+        rp := rest OF rp
+    OD;
+
+    { Build nested ELLA-style command grammars }
+    COMMANDSYNTAX syn1 = prod((id_no, opt(prod((to_no, id_no))), opt(num_no)));
+    COMMANDSYNTAX syn2 = prod((id_no, star(alt((num_no, id_no)))));
+    COMMANDSYNTAX syn3 = alt((prod((id_no, as_no, id_no)), prod((num_no, to_no, num_no)), id_no));
+
+    VECTOR [] STR script = (
+        "compile module_alpha TO target_beta 42",
+        "link unit_one 10 20 unit_two 30 unit_three",
+        "rename old_sym AS new_sym",
+        "range 100 TO 250",
+        "compile kernel_core 99",
+        "link a1 b2 7 8 9 c3 d4",
+        "export main_entry",
+        "compile dralib TO arm64_out 128"
+    );
+
+    INT line_idx := 0;
+    PROC feed_line = (REF RVC buf, MESSAGEPROC msg) INT:
+    BEGIN
+        IF line_idx >= UPB script THEN
+            -1
+        ELSE
+            line_idx PLUSAB 1;
+            STR s = script[line_idx];
+            INT n = UPB s;
+            IF UPB buf < n + 2 THEN buf := HEAP VECTOR [n + 16] CHAR FI;
+            buf[:n] := s;
+            n
+        FI
+    END;
+
+    RVC rdbuf := HEAP VECTOR [128] CHAR;
+
+    FOR round TO 140 DO
+        { 1. Pretty-print command grammars via DRA commandsyntax }
+        hash_str(show_syntax(syn1, analysers));
+        hash_str(show_syntax(syn2, analysers));
+        hash_str(show_syntax(syn3, analysers));
+
+        { 2. Parse all 8 command lines through DRA commandreader }
+        line_idx := 0;
+        set_reader(rdbuf, feed_line);
+        FOR k TO UPB script DO
+            RVC cmd = read_command(silent_msg);
+            hash_str(cmd);
+            COMMANDSYNTAX syn =
+                IF k = 1 OREL k = 5 OREL k = 8 THEN syn1
+                ELIF k = 2 OREL k = 6 THEN syn2
+                ELSE syn3 FI;
+            COMMANDPARAM cp = read_parameters(analysers, syn, silent_msg);
+            VALUES vals = simplify_params(cp);
+            FOR v TO UPB vals DO
+                acc := (acc * 31 + sort OF vals[v]) MOD 100000007;
+                hash_str(value OF vals[v])
+            OD
+        OD
+    OD;
+    print_str("CHK=");
+    print_int(acc);
+    newline
+END
+FINISH

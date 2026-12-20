@@ -2364,7 +2364,8 @@ static bool pir_opt_norm_mem_ret(PirModule *mod, PirFunction *fn) {
                 for (uint32_t v = 0u; v < nv; ++v) alias[v] = PIR_INVALID_ID;
             }
             alias[rv] = dst_v;
-            ins->results[0] = PIR_INVALID_ID;
+            ins->results[0]   = PIR_INVALID_ID;
+            ins->result_count = 0u;
             fn->values.data[rv].def_inst  = PIR_INVALID_ID;
             fn->values.data[rv].def_block = PIR_INVALID_ID;
             changed = true;

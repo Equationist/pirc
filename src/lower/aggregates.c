@@ -517,9 +517,11 @@ static bool lower_mem_intrinsic(PirModule *mod, const PirTargetSpec *target,
     /* Large or dynamic length -> extern C call (@memcpy / @memmove / @memset). */
     const char *cname = (inst->op == PIR_OP_MEMCPY)  ? "memcpy"
                       : (inst->op == PIR_OP_MEMMOVE) ? "memmove" : "memset";
+    PirType c_int_ty = (target->ptr_bytes == 2u) ? pir_type_scalar(PIR_SCALAR_I16)
+                                                 : pir_type_scalar(PIR_SCALAR_I32);
     PirType ptys[3];
     ptys[0] = pir_type_scalar(PIR_SCALAR_PTR);
-    ptys[1] = (inst->op == PIR_OP_MEMSET) ? pir_type_scalar(PIR_SCALAR_I32)
+    ptys[1] = (inst->op == PIR_OP_MEMSET) ? c_int_ty
                                           : pir_type_scalar(PIR_SCALAR_PTR);
     ptys[2] = idx_ty;
     PirFuncId cid = pir_ensure_verified_extern_func(mod, cname, ptys, 3u,
@@ -536,12 +538,11 @@ static bool lower_mem_intrinsic(PirModule *mod, const PirTargetSpec *target,
             uint8_t byte_v = (uint8_t)(src.u.imm_int.is_negative
                                        ? (UINT64_C(0) - src.u.imm_int.lo)
                                        : src.u.imm_int.lo);
-            arg1 = pir_op_imm_i((uint64_t)byte_v, false, pir_type_scalar(PIR_SCALAR_I32));
+            arg1 = pir_op_imm_i((uint64_t)byte_v, false, c_int_ty);
         } else {
-            PirType ti32 = pir_type_scalar(PIR_SCALAR_I32);
-            PirValueId zv = pir_lower_emit_un(mod, fn, blk_id, out, PIR_OP_ZEXT, ti32,
+            PirValueId zv = pir_lower_emit_un(mod, fn, blk_id, out, PIR_OP_ZEXT, c_int_ty,
                                               src, ln, lc, PIR_INVALID_ID);
-            arg1 = pir_op_val(zv, ti32);
+            arg1 = pir_op_val(zv, c_int_ty);
         }
     }
 

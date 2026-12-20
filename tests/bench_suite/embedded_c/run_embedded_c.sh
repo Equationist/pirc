@@ -45,6 +45,8 @@ RESULTS_DIR="$SUITE_DIR/results"
 mkdir -p "$RESULTS_DIR"
 OUT_TSV="${OUT_TSV:-$RESULTS_DIR/embedded_c_${OPT#-}.tsv}"
 
+"$SUITE_DIR/fetch_upstream.sh" emb_c
+
 TMPD="$(mktemp -d "${TMPDIR:-/tmp}/pirc_embc.XXXXXX")"
 trap 'rm -rf "$TMPD"' EXIT
 
@@ -418,6 +420,7 @@ fi
 if want_target avr; then
     echo "--- [8/9] AVR ATmega1280 (avr-unknown-elf, avr_cycle_sim DS40002198A) ---"
     "$CLANG" --target=avr -mmcu=atmega1280 -c "$ROOT/runtime/pir_rt_avr.S" -o "$TMPD/avr_rt_s.o"
+    "$CLANG" --target=avr -mmcu=atmega1280 -c "$SCRIPT_DIR/rt/avr_divmod.S" -o "$TMPD/avr_divmod.o"
     "$CLANG" --target=avr -mmcu=atmega1280 -mdouble=64 -ffreestanding -fno-builtin -O2 -DPIR_RT_NEED_GCC_FCMP=1 \
         -c "$ROOT/runtime/pir_rt_avr.c" -o "$TMPD/avr_rt_c.o"
 
@@ -429,7 +432,7 @@ if want_target avr; then
         if "$CC_PIR" --pirc="$PIRC" --target=avr-unknown-elf -I"$INC_EMB" -I"$INC_SLIM" \
             --emit-pir -S "$src" -o "$TMPD/avr_${bname}.pir" 2>"$TMPD/cerr.txt" && \
            "$PIRC" --target=avr-unknown-elf "$OPT" -c "$TMPD/avr_${bname}.pir" -o "$TMPD/avr_${bname}_pirc.o" 2>"$TMPD/cerr.txt" && \
-           "$LD" -T "$ROOT/runtime/avr_mega1280.ld" "$TMPD/avr_rt_s.o" "$TMPD/avr_${bname}_pirc.o" "$TMPD/avr_rt_c.o" -o "$TMPD/avr_${bname}_pirc.elf" 2>"$TMPD/cerr.txt"; then
+           "$LD" -T "$ROOT/runtime/avr_mega1280.ld" "$TMPD/avr_rt_s.o" "$TMPD/avr_${bname}_pirc.o" "$TMPD/avr_rt_c.o" "$TMPD/avr_divmod.o" -o "$TMPD/avr_${bname}_pirc.elf" 2>"$TMPD/cerr.txt"; then
             run_sim_record avr "$bname" pirc "$TMPD/avr_${bname}_pirc.o" "$TMPD/avr_${bname}_pirc.elf" "$TMPD/ref_chk.txt" \
                 "$SIM_AVR" --cycles --max-steps 100000000
         else
@@ -440,7 +443,7 @@ if want_target avr; then
         if [ -n "$CLANG" ]; then
             if "$CLANG" --target=avr -mmcu=atmega1280 -mdouble=64 -ffreestanding -fno-builtin "$OPT" \
                 -I"$INC_EMB" -c "$src" -o "$TMPD/avr_${bname}_clang.o" 2>"$TMPD/cerr.txt" && \
-               "$LD" -T "$ROOT/runtime/avr_mega1280.ld" "$TMPD/avr_rt_s.o" "$TMPD/avr_${bname}_clang.o" "$TMPD/avr_rt_c.o" -o "$TMPD/avr_${bname}_clang.elf" 2>"$TMPD/cerr.txt"; then
+               "$LD" -T "$ROOT/runtime/avr_mega1280.ld" "$TMPD/avr_rt_s.o" "$TMPD/avr_${bname}_clang.o" "$TMPD/avr_rt_c.o" "$TMPD/avr_divmod.o" -o "$TMPD/avr_${bname}_clang.elf" 2>"$TMPD/cerr.txt"; then
                 run_sim_record avr "$bname" clang "$TMPD/avr_${bname}_clang.o" "$TMPD/avr_${bname}_clang.elf" "$TMPD/ref_chk.txt" \
                     "$SIM_AVR" --cycles --max-steps 100000000
             else

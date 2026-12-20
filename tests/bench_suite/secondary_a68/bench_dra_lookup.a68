@@ -1,0 +1,32 @@
+{ Copyright (c) 2026 Ummon Karpe
+  SPDX-License-Identifier: MIT
+  Secondary Algol 68RS Benchmark: DRA Malvern ctrans Keyword Lookup (lookup.a68)
+  Exercises real UK DRA Algol 68RS compiler keyword & bold-tag lookup tables
+  (Crown Copyright 1993, LICENCE-DRA). }
+
+PROGRAM bench_dra_lookup CONTEXT VOID USE standard, environment, lookup
+BEGIN
+    VECTOR [] VECTOR [] CHAR words = (
+        "i", "of", "co", "if", "fi", "do", "in", "to", "by", "at",
+        "end", "ref", "int", "loc", "out", "for", "abs", "not", "and", "or",
+        "real", "bool", "char", "bits", "void", "mode", "proc", "then", "else", "elif",
+        "begin", "while", "union", "bytes", "short", "struct", "vector", "format",
+        "comment", "nonexistent"
+    );
+
+    INT acc := 0;
+    FOR round TO 280 DO
+        long long option := (round MOD 2) = 0;
+        FOR i TO UPB words DO
+            VECTOR [UPB words[i]] CHAR w := words[i];
+            INT r1 = lookup(w, TRUE);
+            INT r2 = lookup(w, FALSE);
+            INT r3 = optbool lookup(w, TRUE);
+            acc := (acc * 31 + r1 + r2 * 3 + r3 * 7) MOD 100000007
+        OD
+    OD;
+    print_str("CHK=");
+    print_int(acc);
+    newline
+END
+FINISH

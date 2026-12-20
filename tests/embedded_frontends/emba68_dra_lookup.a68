@@ -1,0 +1,36 @@
+{ Copyright (c) 2026 Ummon Karpe
+  SPDX-License-Identifier: MIT
+
+  Embedded Algol 68RS MCU Benchmark: DRA Malvern ctrans Keyword Lookup (src/lookup.a68)
+  Upstream: UK DRA Malvern Algol 68RS ctrans compiler (Crown Copyright 1993, LICENCE-DRA). }
+DECS emba68_dra_lookup CONTEXT VOID USE environment, lookup:
+
+  PROC emb run = INT:
+  BEGIN
+    VECTOR [] VECTOR [] CHAR words = (
+      "i", "of", "co", "if", "fi", "do", "in", "to", "by", "at",
+      "end", "ref", "int", "loc", "out", "for", "abs", "not", "and", "or",
+      "real", "bool", "char", "bits", "void", "mode", "proc", "then", "else", "elif",
+      "begin", "while", "union", "bytes", "short", "struct", "vector", "format",
+      "comment", "nonexistent"
+    );
+
+    INT s1 := 1, s2 := 0;
+    FOR round TO 6 DO
+      long long option := (round MOD 2) = 0;
+      FOR i TO UPB words DO
+        VECTOR [UPB words[i]] CHAR w := words[i];
+        INT r1 = lookup(w, TRUE);
+        INT r2 = lookup(w, FALSE);
+        INT r3 = optbool lookup(w, TRUE);
+        INT v = (r1 + r2 * 3 + r3 * 7) MOD 65521;
+        s1 := (s1 + v) MOD 65521;
+        s2 := (s2 + s1) MOD 32749
+      OD
+    OD;
+    s2 * 65536 + s1
+  END;
+
+  SKIP
+KEEP emb run
+FINISH

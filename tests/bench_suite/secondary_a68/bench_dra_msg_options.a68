@@ -1,0 +1,61 @@
+{ Copyright (c) 2026 Ummon Karpe
+  SPDX-License-Identifier: MIT
+  Secondary Algol 68RS Benchmark: DRA Malvern Diagnostics & Options Bitset
+  Exercises real UK DRA Algol 68RS messageproc.a68 (323 LOC), options.a68 (123 LOC),
+  osmessages.a68 (122 LOC), iomessages.a68 (101 LOC), strops.a68 (90 LOC)
+  (Crown Copyright 1989-1993, LICENCE-DRA). }
+
+PROGRAM bench_dra_msg_options CONTEXT VOID USE standard, strops, options,
+                                               messageproc, osmessages, iomessages
+BEGIN
+    INT acc := 0;
+
+    PROC hash_str = (STR s) VOID:
+    BEGIN
+        FOR k TO UPB s DO
+            acc := (acc * 31 + ABS s[k]) MOD 100000007
+        OD
+    END;
+
+    FOR round TO 160 DO
+        { 1. DRA options.a68 bitset algebra }
+        OPTIONS opt_a := MAKEOPTIONS 1 + MAKEOPTIONS 4 + MAKEOPTIONS 7;
+        OPTIONS opt_b := MAKEOPTIONS 2 + MAKEOPTIONS 4 + MAKEOPTIONS 9;
+        FOR i TO 400 DO
+            INT k = (i + round) MOD 16 + 1;
+            OPTIONS bit = MAKEOPTIONS k;
+            opt_a PLUSAB bit;
+            OPTIONS u = opt_a + opt_b;
+            OPTIONS d = u - opt_b;
+            IF u INCLUDES k THEN acc := (acc + k) MOD 100000007 FI;
+            IF d EXCLUDES 2 THEN acc := (acc + 3) MOD 100000007 FI;
+            IF d /= opt_b THEN acc := (acc + 1) MOD 100000007 FI;
+            opt_a MINUSAB bit;
+            opt_b := d + MAKEOPTIONS ((k * 3) MOD 16 + 1)
+        OD;
+
+        { 2. DRA messageproc / osmessages / iomessages formatting & classification }
+        FOR n TO 12 DO
+            MSGNO om = os_msg(n);
+            VECSTR args = (intchars(round), intchars(n * 17));
+            MESSAGE m = translate_msg(om, args);
+            hash_str(text OF m);
+            INT flags = (error_msg(m) | 1 | 0) + (cli_msg(m) | 2 | 0)
+                      + (out_msg(m) | 4 | 0) + (log_msg(m) | 8 | 0)
+                      + (is_os_msg(om) | 16 | 0);
+            acc := (acc * 31 + flags + msg_number(om)) MOD 100000007
+        OD;
+
+        FOR n TO 8 DO
+            MSGNO im = io_msg(n);
+            VECSTR args = (concat(("unit_", intchars(n))), intchars(round * 13));
+            MESSAGE m = translate_msg(im, args);
+            hash_str(text OF m);
+            acc := (acc * 31 + msg_number(im)) MOD 100000007
+        OD
+    OD;
+    print_str("CHK=");
+    print_int(acc);
+    newline
+END
+FINISH

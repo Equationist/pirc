@@ -1046,6 +1046,96 @@ procedure LIBPHASE is
       end ATTACH_GEN_BODIES;
 
       procedure SCAN_INST_IN_DECLS(DS: TREE; DEPTH: NATURAL := 0);
+      procedure SCAN_INST_IN_BLOCK(BLK: TREE; DEPTH: NATURAL := 0);
+
+      procedure SCAN_INST_IN_STMS(SS: TREE; DEPTH: NATURAL := 0) is
+        SL: SEQ_TYPE;
+        ST: TREE;
+      begin
+        if DEPTH > 12 or else SS = CONST_VOID then return; end if;
+        SL := LIST(SS);
+        while not IS_EMPTY(SL) loop
+          POP(SL, ST);
+          if ST /= CONST_VOID then
+            case KIND(ST) is
+              when DN_BLOCK =>
+                SCAN_INST_IN_BLOCK(D(AS_BLOCK_BODY, ST), DEPTH + 1);
+              when DN_LOOP | DN_ACCEPT =>
+                SCAN_INST_IN_STMS(D(AS_STM_S, ST), DEPTH + 1);
+              when DN_LABELED =>
+                declare
+                  Inner: constant TREE := D(AS_STM, ST);
+                begin
+                  if Inner /= CONST_VOID and then KIND(Inner) = DN_BLOCK then
+                    SCAN_INST_IN_BLOCK(D(AS_BLOCK_BODY, Inner), DEPTH + 1);
+                  elsif Inner /= CONST_VOID and then (KIND(Inner) = DN_LOOP or else KIND(Inner) = DN_ACCEPT) then
+                    SCAN_INST_IN_STMS(D(AS_STM_S, Inner), DEPTH + 1);
+                  end if;
+                end;
+              when DN_IF | DN_SELECTIVE_WAIT =>
+                declare
+                  TCE: constant TREE := D(AS_TEST_CLAUSE_ELEM_S, ST);
+                  CL: SEQ_TYPE;
+                  CE: TREE;
+                begin
+                  if TCE /= CONST_VOID then
+                    CL := LIST(TCE);
+                    while not IS_EMPTY(CL) loop
+                      POP(CL, CE);
+                      if CE /= CONST_VOID and then (KIND(CE) = DN_COND_CLAUSE or else KIND(CE) = DN_SELECT_ALTERNATIVE) then
+                        SCAN_INST_IN_STMS(D(AS_STM_S, CE), DEPTH + 1);
+                      end if;
+                    end loop;
+                  end if;
+                  SCAN_INST_IN_STMS(D(AS_STM_S, ST), DEPTH + 1);
+                end;
+              when DN_CASE =>
+                declare
+                  ALTS: constant TREE := D(AS_ALTERNATIVE_S, ST);
+                  AL: SEQ_TYPE;
+                  AE: TREE;
+                begin
+                  if ALTS /= CONST_VOID then
+                    AL := LIST(ALTS);
+                    while not IS_EMPTY(AL) loop
+                      POP(AL, AE);
+                      if AE /= CONST_VOID and then KIND(AE) = DN_ALTERNATIVE then
+                        SCAN_INST_IN_STMS(D(AS_STM_S, AE), DEPTH + 1);
+                      end if;
+                    end loop;
+                  end if;
+                end;
+              when DN_TIMED_ENTRY | DN_COND_ENTRY =>
+                SCAN_INST_IN_STMS(D(AS_STM_S1, ST), DEPTH + 1);
+                SCAN_INST_IN_STMS(D(AS_STM_S2, ST), DEPTH + 1);
+              when others =>
+                null;
+            end case;
+          end if;
+        end loop;
+      end SCAN_INST_IN_STMS;
+
+      procedure SCAN_INST_IN_BLOCK(BLK: TREE; DEPTH: NATURAL := 0) is
+        ALTS: TREE;
+        AL: SEQ_TYPE;
+        AE: TREE;
+      begin
+        if DEPTH > 12 or else BLK = CONST_VOID or else KIND(BLK) /= DN_BLOCK_BODY then
+          return;
+        end if;
+        SCAN_INST_IN_DECLS(D(AS_ITEM_S, BLK), DEPTH + 1);
+        SCAN_INST_IN_STMS(D(AS_STM_S, BLK), DEPTH + 1);
+        ALTS := D(AS_ALTERNATIVE_S, BLK);
+        if ALTS /= CONST_VOID then
+          AL := LIST(ALTS);
+          while not IS_EMPTY(AL) loop
+            POP(AL, AE);
+            if AE /= CONST_VOID and then KIND(AE) = DN_ALTERNATIVE then
+              SCAN_INST_IN_STMS(D(AS_STM_S, AE), DEPTH + 1);
+            end if;
+          end loop;
+        end if;
+      end SCAN_INST_IN_BLOCK;
 
       procedure ATTACH_INST_PKG_GENS(PD: TREE; DEPTH: NATURAL := 0) is
         PID_I: constant TREE := D(AS_SOURCE_NAME, PD);
@@ -1053,7 +1143,7 @@ procedure LIBPHASE is
         HDR_I: TREE := CONST_VOID;
         TMPL_N, TMPL_DEF, TMPL_AD, PB_BLK: TREE;
       begin
-        if DEPTH > 8 or else PID_I = CONST_VOID or else UK_I = CONST_VOID or else KIND(UK_I) /= DN_INSTANTIATION then
+        if DEPTH > 12 or else PID_I = CONST_VOID or else UK_I = CONST_VOID or else KIND(UK_I) /= DN_INSTANTIATION then
           return;
         end if;
         HDR_I := D(SM_SPEC, PID_I);
@@ -1065,7 +1155,9 @@ procedure LIBPHASE is
         TMPL_DEF := D(SM_DEFN, TMPL_N);
         if TMPL_DEF = CONST_VOID then return; end if;
         TMPL_AD := D(SM_BODY, TMPL_DEF);
-        if TMPL_AD = CONST_VOID then
+        if TMPL_AD = CONST_VOID
+          and then not IS_BODY_BEING_COMPILED(D(LX_SYMREP, TMPL_DEF), ALLOW_SUBP => FALSE)
+        then
           TMPL_AD := LOAD_AND_ATTACH_BODY(TMPL_DEF, ALLOW_PKG => TRUE, ALLOW_SUBP => FALSE);
         end if;
         if TMPL_AD /= CONST_VOID and then KIND(TMPL_AD) = DN_PACKAGE_BODY then
@@ -1073,7 +1165,7 @@ procedure LIBPHASE is
           if PB_BLK /= CONST_VOID and then KIND(PB_BLK) = DN_BLOCK_BODY then
             ATTACH_GEN_BODIES(D(AS_DECL_S1, HDR_I), D(AS_ITEM_S, PB_BLK));
             ATTACH_GEN_BODIES(D(AS_DECL_S2, HDR_I), D(AS_ITEM_S, PB_BLK));
-            SCAN_INST_IN_DECLS(D(AS_ITEM_S, PB_BLK), DEPTH + 1);
+            SCAN_INST_IN_BLOCK(PB_BLK, DEPTH + 1);
           end if;
         end if;
       end ATTACH_INST_PKG_GENS;
@@ -1083,7 +1175,7 @@ procedure LIBPHASE is
         IT: TREE;
         NH: TREE;
       begin
-        if DEPTH > 8 or else DS = CONST_VOID then return; end if;
+        if DEPTH > 12 or else DS = CONST_VOID then return; end if;
         DL := LIST(DS);
         while not IS_EMPTY(DL) loop
           POP(DL, IT);
@@ -1097,6 +1189,12 @@ procedure LIBPHASE is
                 SCAN_INST_IN_DECLS(D(AS_DECL_S2, NH), DEPTH + 1);
               end if;
             end if;
+          elsif KIND(IT) = DN_GENERIC_DECL then
+            NH := D(AS_HEADER, IT);
+            if NH /= CONST_VOID and then KIND(NH) = DN_PACKAGE_SPEC then
+              SCAN_INST_IN_DECLS(D(AS_DECL_S1, NH), DEPTH + 1);
+              SCAN_INST_IN_DECLS(D(AS_DECL_S2, NH), DEPTH + 1);
+            end if;
           elsif KIND(IT) = DN_SUBPROG_ENTRY_DECL
             and then D(AS_UNIT_KIND, IT) /= CONST_VOID
             and then KIND(D(AS_UNIT_KIND, IT)) = DN_INSTANTIATION
@@ -1107,21 +1205,24 @@ procedure LIBPHASE is
             begin
               if TMPL_N /= CONST_VOID then
                 TMPL_DEF := D(SM_DEFN, TMPL_N);
-                if TMPL_DEF /= CONST_VOID and then KIND(TMPL_DEF) = DN_GENERIC_ID
-                  and then D(SM_BODY, TMPL_DEF) = CONST_VOID
-                then
-                  DUMMY_BDY := LOAD_AND_ATTACH_BODY(TMPL_DEF, ALLOW_PKG => FALSE, ALLOW_SUBP => TRUE);
+                if TMPL_DEF /= CONST_VOID and then KIND(TMPL_DEF) = DN_GENERIC_ID then
+                  DUMMY_BDY := D(SM_BODY, TMPL_DEF);
+                  if DUMMY_BDY = CONST_VOID
+                    and then not IS_BODY_BEING_COMPILED(D(LX_SYMREP, TMPL_DEF), ALLOW_SUBP => TRUE)
+                  then
+                    DUMMY_BDY := LOAD_AND_ATTACH_BODY(TMPL_DEF, ALLOW_PKG => FALSE, ALLOW_SUBP => TRUE);
+                  end if;
+                  if DUMMY_BDY /= CONST_VOID and then KIND(DUMMY_BDY) = DN_SUBPROGRAM_BODY then
+                    SCAN_INST_IN_BLOCK(D(AS_BODY, DUMMY_BDY), DEPTH + 1);
+                  end if;
                 end if;
               end if;
             end;
-          elsif KIND(IT) = DN_PACKAGE_BODY then
-            declare
-              NB: constant TREE := D(AS_BODY, IT);
-            begin
-              if NB /= CONST_VOID and then KIND(NB) = DN_BLOCK_BODY then
-                SCAN_INST_IN_DECLS(D(AS_ITEM_S, NB), DEPTH + 1);
-              end if;
-            end;
+          elsif KIND(IT) = DN_PACKAGE_BODY
+            or else KIND(IT) = DN_SUBPROGRAM_BODY
+            or else KIND(IT) = DN_TASK_BODY
+          then
+            SCAN_INST_IN_BLOCK(D(AS_BODY, IT), DEPTH + 1);
           end if;
         end loop;
       end SCAN_INST_IN_DECLS;
@@ -1190,6 +1291,7 @@ procedure LIBPHASE is
 			ATTACH_UNIT_SUBUNITS(GNAME, PB_BLK);
 			ATTACH_GEN_BODIES(D(AS_DECL_S1, HDR), D(AS_ITEM_S, PB_BLK));
 			ATTACH_GEN_BODIES(D(AS_DECL_S2, HDR), D(AS_ITEM_S, PB_BLK));
+			SCAN_INST_IN_BLOCK(PB_BLK);
 		      end if;
 		    end;
 		  end if;
@@ -1207,7 +1309,7 @@ procedure LIBPHASE is
 	      if BDY_AD /= CONST_VOID
 	      and then D(AS_BODY, BDY_AD) /= CONST_VOID
 	      and then KIND(D(AS_BODY, BDY_AD)) = DN_BLOCK_BODY then
-		SCAN_INST_IN_DECLS(D(AS_ITEM_S, D(AS_BODY, BDY_AD)));
+		SCAN_INST_IN_BLOCK(D(AS_BODY, BDY_AD));
 	      end if;
 	    end if;
 	  end if;

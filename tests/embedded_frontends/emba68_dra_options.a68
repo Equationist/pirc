@@ -1,0 +1,43 @@
+{ Copyright (c) 2026 Ummon Karpe
+  SPDX-License-Identifier: MIT
+
+  Embedded Algol 68RS MCU Benchmark: DRA Malvern Prelude Options & Strops
+  Upstream: UK DRA Malvern liba68prel options.a68 + strops.a68
+  (Crown Copyright 1989-1993, LICENCE-DRA). }
+DECS emba68_dra_options CONTEXT VOID USE strops, options:
+
+  PROC emb run = INT:
+  BEGIN
+    INT s1 := 1, s2 := 0;
+    FOR round TO 12 DO
+      OPTIONS opt_a := MAKEOPTIONS 1 + MAKEOPTIONS 4 + MAKEOPTIONS 7;
+      OPTIONS opt_b := MAKEOPTIONS 2 + MAKEOPTIONS 4 + MAKEOPTIONS 9;
+      FOR i TO 48 DO
+        INT k = (i + round) MOD 16 + 1;
+        OPTIONS bit = MAKEOPTIONS k;
+        opt_a PLUSAB bit;
+        OPTIONS u = opt_a + opt_b;
+        OPTIONS d = u - opt_b;
+        INT v := 0;
+        IF u INCLUDES k THEN v PLUSAB k FI;
+        IF d EXCLUDES 2 THEN v PLUSAB 3 FI;
+        IF d /= opt_b THEN v PLUSAB 1 FI;
+        opt_a MINUSAB bit;
+        opt_b := d + MAKEOPTIONS ((k * 3) MOD 16 + 1);
+        s1 := (s1 + v) MOD 65521;
+        s2 := (s2 + s1) MOD 32749
+      OD;
+      FOR n TO 12 DO
+        VECTOR [] CHAR s = intchars(round * 97 + n * 13);
+        FOR j TO UPB s DO
+          s1 := (s1 + ABS s[j]) MOD 65521;
+          s2 := (s2 + s1) MOD 32749
+        OD
+      OD
+    OD;
+    s2 * 65536 + s1
+  END;
+
+  SKIP
+KEEP emb run
+FINISH

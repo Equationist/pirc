@@ -16,61 +16,75 @@ A representative, multi-language, multi-target benchmark suite designed to guide
 ## Suite Matrix
 
 ### 1. Mainframe / Server / Desktop (`x86_64` & `AArch64`)
-* **C (`mainframe_c/`)** — `cc-pir + pirc` vs. **Clang** and **GNU GCC** (15 widely deployed real-world libraries):
-  * `zlib` (1.3.1 — DEFLATE/inflate on mixed 512 KiB corpus + Adler32/CRC32)
-  * `lz4` (1.10.0 — high-speed block compress + decompress)
-  * `bzip2` (1.0.8 — Burrows-Wheeler block sorting, MTF, canonical Huffman)
-  * `zstd` (1.5.6 — FSE/ANS entropy coding + LZ77 + Huffman at levels 1 & 5)
-  * `monocypher` (4.0.2 — XChaCha20-Poly1305 AEAD, BLAKE2b, X25519)
-  * `lua` (5.4.7 — ANSI C bytecode VM, GC, tables, string patterns, numerics)
-  * `sqlite3` (3.47.2 amalgamation — in-memory B-tree DB engine, SQL parser, VDBE VM, joins & aggregates)
-  * `pcre2` (10.44 — regex compilation, NFA backtracking & DFA matching across log corpus)
-  * `cblas` (Reference C BLAS `dgemm`/`sgemm`/`dgemv`/`dtrsm`/`daxpy`/`ddot`, paired 1-to-1 with Fortran BLAS)
-  * `libbf` (2025-06-03 — Fabrice Bellard's arbitrary-precision library: Chudnovsky $\pi$ to 20,000 bits with NTT/FFT multiply, `bf_divrem`, `bf_sqrt`, `bf_pow`, base-10 conversion, large-integer GCD & modular exponentiation)
-  * `yyjson` (0.10.0 — single-file JSON parser, DOM traversal, serializer)
-  * `xxhash` (0.8.2 — XXH64 + XXH3-64/128 portable scalar hashing)
-  * `kissfft` (131.1.0 — mixed-radix 2/3/4/5 complex & real FFT, paired with F77 `fftpack`)
-  * `stb` (`stb_perlin`, `stb_image_write`, `stb_image`, `stb_dxt` — 3D Perlin synthesis, PNG/JPEG encode & decode, DXT5 texture compression)
-  * `libxml2` (2.12.9 — XML DOM parse, tree traversal, attribute lookup, XPath)
-* **Fortran 77 (`mainframe_f77/`)** — `f77-pir + pirc` vs. **Flang** and **gfortran** (9 Netlib / HPC scientific codes):
+* **C (`mainframe_c/`)** — `cc-pir + pirc` vs. **Clang** and **GNU GCC** (23 widely deployed permissive-licensed real-world libraries):
+  * `zlib` (1.3.1, zlib — DEFLATE/inflate on mixed 512 KiB corpus + Adler32/CRC32)
+  * `lz4` (1.10.0, BSD-2-Clause — high-speed block compress + decompress)
+  * `bzip2` (1.0.8, bzip2 — Burrows-Wheeler block sorting, MTF, canonical Huffman)
+  * `zstd` (1.5.6, BSD-3-Clause — FSE/ANS entropy coding + LZ77 + Huffman at levels 1 & 5)
+  * `brotli` (1.1.0, MIT — Google web compression: LZ77 + 2nd-order context-modeled canonical Huffman + static dictionary)
+  * `monocypher` (4.0.2, CC0/BSD-2-Clause — XChaCha20-Poly1305 AEAD, BLAKE2b, X25519)
+  * `bearssl` (0.6, MIT — pure portable C99 TLS cryptography: constant-time bitsliced AES-128-GCM, SHA-256/512, RSA-1024 PKCS#1 sign/verify, NIST P-256 ECDSA)
+  * `lua` (5.4.7, MIT — ANSI C bytecode VM, GC, tables, string patterns, numerics)
+  * `duktape` (2.7.0, MIT — portable C89/C99 ECMAScript E5.1 VM, compiler, GC, JSON, RegExp)
+  * `sqlite3` (3.47.2, Public Domain — in-memory B-tree DB engine, SQL parser, VDBE VM, joins & aggregates)
+  * `pcre2` (10.44, BSD-3-Clause — regex compilation, NFA backtracking & DFA matching across log corpus)
+  * `cblas` (MIT — Reference C BLAS `dgemm`/`sgemm`/`dgemv`/`dtrsm`/`daxpy`/`ddot`, paired 1-to-1 with Fortran BLAS)
+  * `libbf` (2025-06-03, MIT — Fabrice Bellard's arbitrary-precision library: Chudnovsky $\pi$ to 20,000 bits with NTT/FFT multiply, `bf_divrem`, `bf_sqrt`, `bf_pow`, base-10 conversion, large-integer GCD & modular exponentiation)
+  * `yyjson` (0.10.0, MIT — single-file JSON parser, DOM traversal, serializer)
+  * `libyaml` (0.2.5, MIT — YAML 1.1 lexer, streaming event parser, DOM loader & emitter)
+  * `cmark` (0.31.1, BSD-2-Clause — CommonMark Markdown parser, AST iterator, HTML & CommonMark renderer)
+  * `xxhash` (0.8.2, BSD-2-Clause — XXH64 + XXH3-64/128 portable scalar hashing)
+  * `kissfft` (131.1.0, BSD-3-Clause — mixed-radix 2/3/4/5 complex & real FFT, paired with F77 `fftpack`)
+  * `stb` (MIT/PD — `stb_perlin`, `stb_image_write`, `stb_image`, `stb_dxt` — 3D Perlin synthesis, PNG/JPEG encode & decode, DXT5 texture compression)
+  * `libpng` (1.6.44, PNG Reference Library License v2 — reference PNG RGBA encode + decode with Paeth/Sub/Up/Avg scanline filters + zlib)
+  * `libxml2` (2.12.9, MIT — XML DOM parse, tree traversal, attribute lookup, XPath)
+  * `qhull` (8.0.2, Qhull permissive — reentrant 3D convex hull & 3D Delaunay triangulation computational geometry)
+  * `opus` (1.5.2, BSD-3-Clause — IETF RFC 6716 pure-C fixed-point audio codec: CELT MDCT/range-coder music + SILK VoIP speech LPC)
+* **Fortran 77 (`mainframe_f77/`)** — `f77-pir + pirc` vs. **Flang** and **gfortran** (15 Netlib / HPC scientific libraries & codes):
   * `f77_blas` (Netlib Reference BLAS L1/L2/L3, paired 1-to-1 with `cblas`)
   * `f77_linpack` (Netlib LINPACK `DGEFA`/`DGESL` + EISPACK `TQL2`)
+  * `f77_lapack` (Netlib LAPACK BSD-3-Clause blocked Level-3 BLAS Cholesky `DPOTRF`/`DPOTRS` + LU `DGETRF`/`DGETRS`)
+  * `f77_eispack` (Netlib EISPACK Golub-Reinsch `SVD` + unsymmetric QR eigensolver `BALANC`/`ELMHES`/`ELTRAN`/`HQR2`/`BALBAK`)
   * `f77_fftpack` (Netlib FFTPACK mixed-radix 2/3/4/5 complex & real FFT)
   * `f77_minpack` (Netlib MINPACK `LMDIF1` Levenberg-Marquardt nonlinear least squares)
+  * `f77_lbfgs` (Netlib Jorge Nocedal `LBFGS` large-scale limited-memory BFGS quasi-Newton unconstrained optimization)
   * `f77_sparskit` (SPARSKIT-style CSR SpMV `AMUX` + Conjugate Gradient on 2D Poisson PDE)
   * `f77_quadpack` (Netlib QUADPACK `DQAGS` adaptive Gauss-Kronrod 21-point quadrature + Wynn epsilon extrapolation)
   * `f77_rkf45` (Netlib ODE `RKF45` adaptive Runge-Kutta-Fehlberg 4(5) integrator on Arenstorf 3-body orbit + Lorenz)
+  * `f77_odepack` (Netlib LLNL Alan Hindmarsh `DLSODE` stiff BDF ODE solver with dense Jacobian & Newton iteration on Robertson kinetics + stiff Van der Pol)
   * `f77_fitpack` (Netlib Dierckx FITPACK `CURFIT`/`SPLEV` smoothing cubic B-spline approximation & evaluation)
+  * `f77_fishpack` (Netlib NCAR Swarztrauber & Sweet `HWSCRT`/`GENBUN` direct 2D elliptic Helmholtz/Poisson PDE solver via cyclic reduction)
   * `f77_shallow` (NCAR Shallow-Water 2D atmospheric PDE finite-difference stencil with Asselin time filter)
+  * `f77_slatec` (Netlib SLATEC `FNLIB` Wayne Fullerton double-precision special functions: Bessel J0/J1/Y0/Y1, Gamma, Erf/Erfc, Airy Ai)
 
 ### 2. Secondary Languages (vs. GCC)
-* **Ada 83 (`secondary_ada83/`)** — `ada-pir + pirc` vs. **GNAT (`-gnat83`)** (7 workloads):
-  * `01_booch_containers` (Booch-style generic bounded heap + open-addressed map)
-  * `02_avionics_ekf` (6-state Extended Kalman Filter + saturated 3-axis PID)
-  * `03_telemetry_crc_lz` (CRC-16 telemetry framing + Ada 83 LZ77 codec)
-  * `04_dense_lu_chol` (Dense LU with partial pivoting + Cholesky on unconstrained 2D arrays)
-  * `05_atc_radar_track` (Air Traffic Control 3D alpha-beta-gamma radar tracker + pairwise CPA conflict probe)
-  * `06_arinc429_sched` (ARINC-429 32-bit avionics bus codec, odd parity, TMR sensor voting & cyclic executive)
-  * `07_sparse_fem_cg` (Structural FEM 2D 9-point CSR sparse matrix assembly + Jacobi-preconditioned CG solver)
-* **Modula-2 PIM4 (`secondary_m2/`)** — `m2-pir + pirc` vs. **GNU Modula-2 (`gm2 -fpim4`)** (7 workloads):
-  * `01_compiler_front` (MacMETH/Coco-R-style scanner, recursive-descent parser & symbol table)
-  * `02_bitset_dataflow` (CFG backward liveness fixed-point solver using `BITSET`)
-  * `03_lzw_codec` (LZW dictionary compressor + decompressor)
-  * `04_numlib_fft_lu` (ETH `NumLib`-style dense LU + radix-2 FFT using open arrays)
-  * `05_btree_index` (Niklaus Wirth *Algorithms + Data Structures* B-Tree insert, split, lookup & ordered traversal)
-  * `06_dijkstra_mst` (Dijkstra shortest paths + Prim MST network/PCB router with binary min-heap)
-  * `07_lilith_raster` (ETH Lilith 1-bit `BITSET` scanline polygon rasterizer, Bresenham lines & circles)
-* **Algol 68RS (`secondary_a68/`)** — `a68-pir + pirc` vs. **GCC `ga68`** (when installed; else `-O0` vs `-O2` vs `-O3`) (7 workloads):
-  * `01_nag_lu_cheb` (NAG-style `[,]REAL` LU solver + Clenshaw Chebyshev evaluation)
-  * `02_compl_fft` (Complex radix-2 FFT using built-in `COMPL` mode)
-  * `03_adaptive_quad` (Adaptive Simpson quadrature with `PROC (REAL) REAL` closures)
-  * `04_ella_sim` (DRA/RSRE ELLA-style gate-level circuit simulator using `UNION`/`CASE`/`STRUCT`)
-  * `05_rk4_nbody_ode` (NAG-style RK4 gravitational N-body ODE integrator with custom `VEC3` operators `OP +`/`-`/`*`)
-  * `06_sym_diff_eval` (Symbolic algebra expression differentiator & evaluator using `UNION`/`CASE` ASTs)
-  * `07_sor_pde_2d` (2D elliptic Poisson PDE Red-Black SOR relaxation solver on `[,]REAL` grids)
+* **Ada 83 (`secondary_ada83/`)** — `ada-pir + pirc` vs. **GNAT (`-gnat83`)** (9 upstream permissive-licensed Ada 83 libraries from the Public Ada Library / ASE2):
+  * `ada_dlist` (Richard Conn 1988 SIMTEL20 `Double_List_With_Sort`, Public Domain — generic doubly-linked list & in-place list Quicksort)
+  * `ada_stab` (Stanford Anna Compiler `Symbol_Table_Manager`, Geoffrey O. Mendal 1987, 3,083 LOC, Public Domain — generic scoped compiler symbol table)
+  * `ada_kalle` (Kalle Utilities Library, Wasiliy W. Molostoff 1995, unrestricted free software — generic balanced AVL tree `B_Tree_Avl`, generic `Deque_Types`, and packed `Boolean_Set`)
+  * `ada_nwg` (ISO/SIGAda Numerics Working Group `Generic_Real_Types`, Rolf Ebert 1992, Public Domain — ISO/IEC 11729-style generic vector & matrix algebra)
+  * `ada_codywait` (USAF Whitaker & Eicholz `Generic_Math_Functions`, 1986, 1,856 LOC, Public Domain — Cody-Waite generic transcendental math library)
+  * `ada_sort_search` (Stanford `Sort_Utilities` + `Search_Utilities`, Geoffrey O. Mendal 1985–88, Public Domain — generic Quicksort/Heapsort/Merge_Sort + binary search)
+  * `ada_vstring` (Rational Software Corp `Vstring`, 1988–90, 17 units, MIT/X11-equivalent permissive — heap dynamic strings, assign/append/prepend, breakset scan, compare & hash)
+  * `ada_lparse_gset` (Richard Conn `Line_Parser` 1988 + TI/Booch Ch. 15 `Set_Package` 1985, Public Domain — lexical token parser + generic set algebra)
+  * `ada_occ` (The Aerospace Corporation 1992–93 MIL-STD-1750A Object Code Compression, Public Domain — space-borne ROM lossless pattern-token compressor/decompressor with nested generic `Compression_Primitives` → `Memory_Hash_Table`)
+* **Modula-2 PIM4 (`secondary_m2/`)** — `m2-pir + pirc` vs. **GNU Modula-2 (`gm2 -fpim4`)** (6 upstream permissive-licensed Modula-2 libraries):
+  * `m2_cocktail_sets` (GMD Karlsruhe Cocktail `Sets`, Apache-2.0 — compiler arbitrary-size bitset algebra)
+  * `m2_cocktail_rel` (GMD Karlsruhe Cocktail `Relation` + `Sets`, Apache-2.0 — directed-graph Warshall transitive closure & topological cycle detection)
+  * `m2_cocktail_sort` (GMD Karlsruhe Cocktail `Sort`, Apache-2.0 — generic Quicksort with procedure-variable callbacks)
+  * `m2_cocktail_lists` (GMD Karlsruhe Cocktail `Lists`, Apache-2.0 — generic pointer linked lists)
+  * `m2_ack_mathlib` (Vrije Universiteit ACK `Mathlib`, Ceriel Jacobs 1988, BSD-3-Clause — 15-KB pure Modula-2 polynomial transcendental math library)
+  * `m2_ack_strings_conv` (Vrije Universiteit ACK `Strings` + `Conversions`, BSD-3-Clause — string manipulation & decimal/hex/octal radix formatting)
+* **Algol 68RS (`secondary_a68/`)** — `a68-pir + pirc` (`-O0` vs `-O2` vs `-O3`) on 6 upstream permissive-licensed UK Defence Research Agency (DRA) Malvern Algol 68RS `ctrans` compiler & `liba68prel` prelude libraries (Crown Copyright 1984–1994, `LICENCE-DRA` permissive; strictly excludes GPL `examples/` and `qad/`):
+  * `a68_dra_lookup` (DRA `ctrans` `src/lookup.a68`, 413 LOC — Algol 68RS compiler keyword & bold-tag lookup tables)
+  * `a68_dra_denotations` (DRA `ctrans` `src/denotations.a68` + `incinstallation.a68` + `centities.a68` + `strops.a68`, 681 LOC — radix string conversion, literal denotation translation & C string control-char escaping)
+  * `a68_dra_modes` (DRA `ctrans` `src/modes.a68` + `incmode.a68` + `incinstallation.a68` + `centities.a68` + `incvalue.a68` + `incenviron.a68`, 1,976 LOC — two-pass mutually-recursive structural mode table, layout/sizeof & C typedef/temporary emitter)
+  * `a68_dra_putstrings` (DRA `liba68prel` `putstrings.a68` + `iobasics.a68` + `strops.a68`, 921 LOC — ELLA/Algol 68RS formatted channel transput & text layout engine)
+  * `a68_dra_commandsyntax` (DRA `liba68prel` `commandreader.a68` + `commandsyntax.a68` + `putstrings.a68` + `messageproc.a68` + `iobasics.a68` + `strops.a68`, ~2,200 LOC — ELLA recursive-descent command language grammar & parser)
+  * `a68_dra_msg_options` (DRA `liba68prel` `messageproc.a68` + `options.a68` + `osmessages.a68` + `iomessages.a68` + `strops.a68`, 759 LOC — structured diagnostic message formatter & bitset options algebra)
 
 ### 3. Embedded C — 9 Targets with Exact Cycle Counts (`embedded_c/`)
-Benchmarks 12 real freestanding MCU/embedded workloads comparing `cc-pir + pirc` against **Clang** (all 9 targets) and **`arm-none-eabi-gcc`** (Cortex-M4F, Cortex-M4 soft-FP, & Cortex-M0):
+Benchmarks 18 real freestanding MCU/embedded workloads (12 embedded domain kernels + 6 upstream permissive-licensed zero-heap C libraries) comparing `cc-pir + pirc` against **Clang** (all 9 targets) and **`arm-none-eabi-gcc`** (Cortex-M4F, Cortex-M4 soft-FP, & Cortex-M0):
 * `01_dsp_fir_iir` (CMSIS-DSP Q15 FIR + f32 Biquad IIR cascade)
 * `02_dsp_fft_imu` (Radix-2 f32 FFT + Madgwick IMU sensor fusion + FOC PID)
 * `03_crypto_chacha_sha` (RFC 8439 ChaCha20 + SHA-256 + AES-128)
@@ -83,6 +97,12 @@ Benchmarks 12 real freestanding MCU/embedded workloads comparing `cc-pir + pirc`
 * `10_tinyml_int8_nn` (CMSIS-NN / TFLite-Micro int8 quantized 1D Conv + depthwise-separable Conv + FC inference)
 * `11_nmea_at_base64` (Zero-libc GPS NMEA-0183 & cellular AT-command ASCII parser, fixed-point formatter & Base64 codec)
 * `12_fec_reed_solomon` (GF(2^8) Reed-Solomon `RS(31,23)` Berlekamp-Massey/Chien/Forney FEC + Hamming(12,8) ECC)
+* `13_heatshrink` (`atomicobject/heatshrink` 0.4.1, ISC — static zero-heap LZSS embedded streaming compression & decompression)
+* `14_ascon_aead` (`ascon/ascon-c`, CC0-1.0 — NIST SP 800-232 lightweight IoT cryptography: Ascon-AEAD128 authenticated encryption + Ascon-Hash256)
+* `15_jsmn_json` (`zserge/jsmn` 1.1.0, MIT — single-pass zero-malloc embedded JSON tokenizer on IoT telemetry payloads)
+* `16_nanopb_proto` (`nanopb/nanopb` 0.4.9, zlib — zero-malloc embedded Protocol Buffers wire encoder & decoder)
+* `17_libfixmath` (`PetteriAimonen/libfixmath`, MIT — Q16.16 fixed-point trigonometry, sqrt, exp/log & linear interpolation)
+* `18_tiny_aes` (`kokke/tiny-AES-c` 1.0.0, Unlicense — freestanding AES-128 CBC & CTR block cipher)
 
 | Target | Triple | Cycle Simulator | Architecture Model |
 |---|---|---|---|
@@ -97,11 +117,11 @@ Benchmarks 12 real freestanding MCU/embedded workloads comparing `cc-pir + pirc`
 | `msp430` | `msp430-unknown-elf` | `sim/msp430_cycle_sim.c` | TI MSP430 SLAU144J |
 
 ### 4. Embedded Secondary Languages (`../embedded_frontends/`)
-Benchmarks **12 bare-metal MCU kernels** (3 per language) across 4 targets (`cortex-m4f`, `cortex-m0`, `rv32imafc`, `rv32imac`), comparing `pirc` `-O0` vs `-O3` against bare-metal **GCC/GNAT 16 (`-O3`)** for Ada 83, **Flang + Clang (`-O3`)** for Fortran 77, **GCC 16 `gm2` (`-O3`)** for Modula-2, and **GCC 16 `ga68` (`-O3`)** for Algol 68:
-* **Ada 83**: `ada_pid_ring` (3-axis Q12 PID + telemetry ring), `ada_can_crc` (CAN/ARINC-429 frame codec + CRC-16-CCITT + TMR voter), `ada_kalman_q12` (4-state fixed-point Q12 IMU attitude filter)
-* **Fortran 77**: `f77_dsp_fir` (12-tap Q12 FIR + 4×4 state-space), `f77_biquad_fft` (single-precision `REAL` 4-stage biquad IIR + 32-pt radix-2 FFT), `f77_svpwm_lut` (Q15 sin LUT + Clarke/Park + SVPWM + 5-tap median)
-* **Modula-2 PIM4**: `m2_rtos_cfg` (RTOS priority scheduler + `BITSET` CFG liveness), `m2_proto_modbus` (UART ring + COBS + Modbus-RTU CRC-16), `m2_flash_kv` (NOR-flash log-structured TLV KV store + GC)
-* **Algol 68RS**: `a68_ella_net` (gate-level logic netlist simulator), `a68_dsp_lut` (Q12 FIR/IIR + NTC thermistor LUT + 5-tap median), `a68_fsm_heap` (RTOS timer binary heap + protocol FSM)
+Benchmarks **20 bare-metal MCU kernels** (5 per language: 3 MCU control/DSP kernels + 2 upstream permissive-licensed libraries per language) across 4 targets (`cortex-m4f`, `cortex-m0`, `rv32imafc`, `rv32imac`), comparing `pirc` `-O0` vs `-O3` against bare-metal **GCC/GNAT 16 (`-O3`)** for Ada 83, **Flang + Clang (`-O3`)** for Fortran 77, **GCC 16 `gm2` (`-O3`)** for Modula-2, and **GCC 16 `ga68` (`-O3`)** for Algol 68:
+* **Ada 83**: `ada_pid_ring` (3-axis Q12 PID + telemetry ring), `ada_can_crc` (CAN/ARINC-429 frame codec + CRC-16-CCITT + TMR voter), `ada_kalman_q12` (4-state fixed-point Q12 IMU attitude filter), `ada_sort_search` (Stanford `Sort_Utilities` + `Search_Utilities`, Public Domain — generic Quicksort/Heapsort & binary search), `ada_nwg_mat` (ISO/SIGAda `Generic_Real_Types`, Public Domain — single-precision matrix/vector algebra)
+* **Fortran 77**: `f77_dsp_fir` (12-tap Q12 FIR + 4×4 state-space), `f77_biquad_fft` (single-precision `REAL` 4-stage biquad IIR + 32-pt radix-2 FFT), `f77_svpwm_lut` (Q15 sin LUT + Clarke/Park + SVPWM + 5-tap median), `f77_netlib_linpack` (Netlib single-precision LINPACK `SGEFA`/`SGESL` + BLAS, Public Domain), `f77_netlib_fft` (Netlib NCAR FFTPACK `RFFTI`/`RFFTF`/`RFFTB` mixed-radix 60-pt & 64-pt real FFT, Public Domain)
+* **Modula-2 PIM4**: `m2_rtos_cfg` (RTOS priority scheduler + `BITSET` CFG liveness), `m2_proto_modbus` (UART ring + COBS + Modbus-RTU CRC-16), `m2_flash_kv` (NOR-flash log-structured TLV KV store + GC), `m2_cocktail_sort` (GMD Karlsruhe Cocktail `Sort`, Apache-2.0 — generic Quicksort), `m2_ack_mathlib` (Vrije Universiteit ACK `Mathlib`, BSD-3-Clause — polynomial transcendental math)
+* **Algol 68RS**: `a68_ella_net` (gate-level logic netlist simulator), `a68_dsp_lut` (Q12 FIR/IIR + NTC thermistor LUT + 5-tap median), `a68_fsm_heap` (RTOS timer binary heap + protocol FSM), `a68_dra_lookup` (UK DRA Malvern `ctrans` `src/lookup.a68`, `LICENCE-DRA` — compiler keyword lookup tables), `a68_dra_options` (UK DRA Malvern `liba68prel` `options.a68` + `strops.a68`, `LICENCE-DRA` — bitset options algebra & string utilities)
 
 ## Usage
 

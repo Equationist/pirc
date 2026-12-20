@@ -1016,7 +1016,6 @@ package body Cg_Stmt_Generics is
                   begin
                      Tree_Maps.Include (Ctx.Generic_Subst, Tree_Key (GN), IN_N);
                      if not Is_Void_Tree (GT) and then not Is_Void_Tree (IT) then
-                        Tree_Maps.Include (Ctx.Generic_Subst, Tree_Key (GT), IT);
                         declare
                            RGT : constant TREE := Resolve_Type_Spec (GT);
                            RIT : constant TREE := Resolve_Type_Spec (IT);
@@ -1081,6 +1080,18 @@ package body Cg_Stmt_Generics is
                               end;
                            end Map_Comp_List_Pair;
                         begin
+                           -- Incomplete type declared in generic spec (e.g. private part) and completed
+                           -- in the generic body: semphase clones IT without XD_FULL_TYPE_SPEC while GT
+                           -- resolves via XD_FULL_TYPE_SPEC to RGT. Map both IT and GT to RGT so access
+                           -- types designating IT resolve to the full record/type in the generic body.
+                           if KIND (IT) = DN_INCOMPLETE and then KIND (RIT) = DN_INCOMPLETE
+                             and then not Is_Void_Tree (RGT) and then KIND (RGT) /= DN_INCOMPLETE
+                           then
+                              Tree_Maps.Include (Ctx.Generic_Subst, Tree_Key (IT), RGT);
+                              Tree_Maps.Include (Ctx.Generic_Subst, Tree_Key (GT), RGT);
+                           else
+                              Tree_Maps.Include (Ctx.Generic_Subst, Tree_Key (GT), IT);
+                           end if;
                            Map_Disc_Pair (GT, IT);
                            Map_Disc_Pair (GT, RIT);
                            Map_Disc_Pair (RGT, RIT);

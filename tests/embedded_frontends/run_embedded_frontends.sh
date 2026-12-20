@@ -40,6 +40,12 @@ TARGETS="${TARGETS:-all}"
 FRONTENDS="${FRONTENDS:-all}"
 KERNELS="${KERNELS:-all}"
 OUT_TSV="${OUT_TSV:-$ROOT/tests/bench_suite/results/embedded_frontends.tsv}"
+UP="$ROOT/tests/bench_suite/.upstream"
+
+"$ROOT/tests/bench_suite/fetch_upstream.sh" f77
+"$ROOT/tests/bench_suite/fetch_upstream.sh" ada
+"$ROOT/tests/bench_suite/fetch_upstream.sh" m2
+"$ROOT/tests/bench_suite/fetch_upstream.sh" a68
 
 ADA_PIR="$ROOT/frontends/ada-pir/ada-pir"
 F77_PIR="$ROOT/frontends/f77-pir/f77-pir"
@@ -96,43 +102,59 @@ kernel_fe() {
 
 golden_chk() {
     case "$1" in
-        ada_pid_ring)    echo "0x0257e062" ;;
-        ada_can_crc)     echo "0x10602291" ;;
-        ada_kalman_q12)  echo "0x3f01c78a" ;;
-        f77_dsp_fir)     echo "0x2fc31a28" ;;
-        f77_biquad_fft)  echo "0x00aede0c" ;;
-        f77_svpwm_lut)   echo "0x0f5c6e29" ;;
-        m2_rtos_cfg)     echo "0x5e57a932" ;;
-        m2_proto_modbus) echo "0x387c6f4e" ;;
-        m2_flash_kv)     echo "0x40d64549" ;;
-        a68_ella_net)    echo "0x1ca2556e" ;;
-        a68_dsp_lut)     echo "0x01704557" ;;
-        a68_fsm_heap)    echo "0x2dc3902b" ;;
+        ada_pid_ring)       echo "0x0257e062" ;;
+        ada_can_crc)        echo "0x10602291" ;;
+        ada_kalman_q12)     echo "0x3f01c78a" ;;
+        ada_sort_search)    echo "0x000db988" ;;
+        ada_nwg_mat)        echo "0x54a80f2d" ;;
+        f77_dsp_fir)        echo "0x2fc31a28" ;;
+        f77_biquad_fft)     echo "0x00aede0c" ;;
+        f77_svpwm_lut)      echo "0x0f5c6e29" ;;
+        f77_netlib_linpack) echo "0x5541aa27" ;;
+        f77_netlib_fft)     echo "AUTO" ;;
+        m2_rtos_cfg)        echo "0x5e57a932" ;;
+        m2_proto_modbus)    echo "0x387c6f4e" ;;
+        m2_flash_kv)        echo "0x40d64549" ;;
+        m2_cocktail_sort)   echo "0x10e54cd3" ;;
+        m2_ack_mathlib)     echo "0x576a3daf" ;;
+        a68_ella_net)       echo "0x1ca2556e" ;;
+        a68_dsp_lut)        echo "0x01704557" ;;
+        a68_fsm_heap)       echo "0x2dc3902b" ;;
+        a68_dra_lookup)     echo "0x459ebb10" ;;
+        a68_dra_options)    echo "0x3a187aec" ;;
     esac
 }
 
 fe_label() {
     case "$1" in
-        ada_pid_ring)    echo "ada83 (pid+ring)" ;;
-        ada_can_crc)     echo "ada83 (can+crc)"  ;;
-        ada_kalman_q12)  echo "ada83 (ekf+q12)"  ;;
-        f77_dsp_fir)     echo "f77   (fir+mat4)" ;;
-        f77_biquad_fft)  echo "f77   (iir+fft)"  ;;
-        f77_svpwm_lut)   echo "f77   (svpwm)"    ;;
-        m2_rtos_cfg)     echo "m2    (rtos+cfg)" ;;
-        m2_proto_modbus) echo "m2    (cobs+mb)"  ;;
-        m2_flash_kv)     echo "m2    (flash+kv)" ;;
-        a68_ella_net)    echo "a68   (ella+net)" ;;
-        a68_dsp_lut)     echo "a68   (dsp+lut)"  ;;
-        a68_fsm_heap)    echo "a68   (fsm+heap)" ;;
+        ada_pid_ring)       echo "ada83 (pid+ring)" ;;
+        ada_can_crc)        echo "ada83 (can+crc)"  ;;
+        ada_kalman_q12)     echo "ada83 (ekf+q12)"  ;;
+        ada_sort_search)    echo "ada83 (sort+bin)" ;;
+        ada_nwg_mat)        echo "ada83 (nwg+mat)"  ;;
+        f77_dsp_fir)        echo "f77   (fir+mat4)" ;;
+        f77_biquad_fft)     echo "f77   (iir+fft)"  ;;
+        f77_svpwm_lut)      echo "f77   (svpwm)"    ;;
+        f77_netlib_linpack) echo "f77   (linpack)"  ;;
+        f77_netlib_fft)     echo "f77   (fftpack)"  ;;
+        m2_rtos_cfg)        echo "m2    (rtos+cfg)" ;;
+        m2_proto_modbus)    echo "m2    (cobs+mb)"  ;;
+        m2_flash_kv)        echo "m2    (flash+kv)" ;;
+        m2_cocktail_sort)   echo "m2    (cock+srt)" ;;
+        m2_ack_mathlib)     echo "m2    (ack+math)" ;;
+        a68_ella_net)       echo "a68   (ella+net)" ;;
+        a68_dsp_lut)        echo "a68   (dsp+lut)"  ;;
+        a68_fsm_heap)       echo "a68   (fsm+heap)" ;;
+        a68_dra_lookup)     echo "a68   (dra+lkp)"  ;;
+        a68_dra_options)    echo "a68   (dra+opt)"  ;;
     esac
 }
 
 ALL_KERNELS=(
-    ada_pid_ring ada_can_crc ada_kalman_q12
-    f77_dsp_fir f77_biquad_fft f77_svpwm_lut
-    m2_rtos_cfg m2_proto_modbus m2_flash_kv
-    a68_ella_net a68_dsp_lut a68_fsm_heap
+    ada_pid_ring ada_can_crc ada_kalman_q12 ada_sort_search ada_nwg_mat
+    f77_dsp_fir f77_biquad_fft f77_svpwm_lut f77_netlib_linpack f77_netlib_fft
+    m2_rtos_cfg m2_proto_modbus m2_flash_kv m2_cocktail_sort m2_ack_mathlib
+    a68_ella_net a68_dsp_lut a68_fsm_heap a68_dra_lookup a68_dra_options
 )
 
 # Build exact cycle-accurate MCU simulators & C99 stats reporter once
@@ -168,39 +190,93 @@ echo "  arm-ga68 : ${ARM_GA68:-none}"
 echo "  rv-ga68  : ${RV_GA68:-none}"
 echo ""
 
-# Emit PIR for one kernel targeting $tgt, appending the uniform @emb_fe_run adapter
+# Emit PIR for one kernel targeting $tgt, appending the uniform @emb_fe_run adapter.
+# Multi-module kernels populate EXTRA_PIRS=() with additional dependency PIR files.
 emit_fe_pir() {
     local kern="$1" tgt="$2" wdir="$3" out_pir="$4" err_f="$5"
     local raw="$wdir/raw.pir"
+    EXTRA_PIRS=()
     mkdir -p "$wdir"
     rm -f "$raw" "$out_pir"
 
     case "$kern" in
-        ada_pid_ring|ada_can_crc|ada_kalman_q12)
+        ada_pid_ring|ada_can_crc|ada_kalman_q12|ada_sort_search|ada_nwg_mat)
             local src_adb="" ada_sym=""
             case "$kern" in
-                ada_pid_ring)   src_adb="$SCRIPT_DIR/ada_pid_ring.adb";   ada_sym="@ada__ada_emb_kernel__ret_integer" ;;
-                ada_can_crc)    src_adb="$SCRIPT_DIR/ada_can_crc.adb";    ada_sym="@ada__ada_can_crc__ret_integer" ;;
-                ada_kalman_q12) src_adb="$SCRIPT_DIR/ada_kalman_q12.adb"; ada_sym="@ada__ada_kalman_q12__ret_integer" ;;
+                ada_pid_ring)    src_adb="$SCRIPT_DIR/ada_pid_ring.adb";   ada_sym="@ada__ada_emb_kernel__ret_integer" ;;
+                ada_can_crc)     src_adb="$SCRIPT_DIR/ada_can_crc.adb";    ada_sym="@ada__ada_can_crc__ret_integer" ;;
+                ada_kalman_q12)  src_adb="$SCRIPT_DIR/ada_kalman_q12.adb"; ada_sym="@ada__ada_kalman_q12__ret_integer" ;;
+                ada_sort_search)
+                    src_adb="$wdir/ada_sort_search_all.ada"
+                    ada_sym="@ada__ada_sort_search__ret_integer"
+                    {
+                        LC_ALL=C tr -d '\r' < "$UP/ada_sortarry/sortarry.ada"
+                        echo ""
+                        LC_ALL=C tr -d '\r' < "$UP/ada_search/search.ada"
+                        echo ""
+                        cat "$SCRIPT_DIR/ada_sort_search.adb"
+                    } > "$src_adb"
+                    ;;
+                ada_nwg_mat)
+                    src_adb="$wdir/ada_nwg_mat_all.ada"
+                    ada_sym="@ada__ada_nwg_mat__ret_integer"
+                    {
+                        LC_ALL=C tr -d '\r' < "$UP/ada_nwg1/ae.a"
+                        echo ""
+                        LC_ALL=C tr -d '\r' < "$UP/ada_nwg1/grt.a"
+                        echo ""
+                        LC_ALL=C tr -d '\r' < "$UP/ada_nwg1/grt_b.a"
+                        echo ""
+                        cat "$SCRIPT_DIR/ada_nwg_mat.adb"
+                    } > "$src_adb"
+                    ;;
             esac
             "$ADA_PIR" --pirc="$PIRC" --target="$tgt" --checks --emit-pir \
                 -o "$raw" "$src_adb" >"$err_f" 2>&1 || return 1
+            local ada_elabs=""
+            local esym
+            while IFS= read -r esym; do
+                [ -n "$esym" ] && ada_elabs="${ada_elabs}    call ${esym}()
+"
+            done < <(grep -oE '@ada__[A-Za-z0-9_]+__elab_(spec|body)' "$raw" | awk '!seen[$0]++')
             cat "$raw" > "$out_pir"
             cat >> "$out_pir" <<EOF
 
 .proc export @emb_fe_run () : i32, cc "c"
 entry:
-    %r = call ${ada_sym}()
+${ada_elabs}    %r = call ${ada_sym}()
     ret %r
 .endproc
 EOF
             ;;
-        f77_dsp_fir|f77_biquad_fft|f77_svpwm_lut)
+        f77_dsp_fir|f77_biquad_fft|f77_svpwm_lut|f77_netlib_linpack|f77_netlib_fft)
             local src_f="" f77_sym=""
             case "$kern" in
                 f77_dsp_fir)    src_f="$SCRIPT_DIR/f77_dsp_fir.f";    f77_sym="@f77emb_" ;;
                 f77_biquad_fft) src_f="$SCRIPT_DIR/f77_biquad_fft.f"; f77_sym="@f77fft_" ;;
                 f77_svpwm_lut)  src_f="$SCRIPT_DIR/f77_svpwm_lut.f";  f77_sym="@f77mot_" ;;
+                f77_netlib_linpack)
+                    src_f="$wdir/netlib_linpack.f"
+                    f77_sym="@f77lin_"
+                    cat "$UP/netlib_blas_s/saxpy.f" "$UP/netlib_blas_s/sdot.f" \
+                        "$UP/netlib_blas_s/sscal.f" "$UP/netlib_blas_s/isamax.f" \
+                        "$UP/netlib_linpack_s/sgefa.f" "$UP/netlib_linpack_s/sgesl.f" \
+                        "$SCRIPT_DIR/f77_netlib_linpack.f" > "$src_f"
+                    ;;
+                f77_netlib_fft)
+                    src_f="$wdir/netlib_fft.f"
+                    f77_sym="@f77fpk_"
+                    cat "$UP/netlib_fftpack/rffti.f"  "$UP/netlib_fftpack/rffti1.f" \
+                        "$UP/netlib_fftpack/rfftf.f"  "$UP/netlib_fftpack/rfftf1.f" \
+                        "$UP/netlib_fftpack/rfftb.f"  "$UP/netlib_fftpack/rfftb1.f" \
+                        "$UP/netlib_fftpack/radf2.f"  "$UP/netlib_fftpack/radf3.f" \
+                        "$UP/netlib_fftpack/radf4.f"  "$UP/netlib_fftpack/radf5.f" \
+                        "$UP/netlib_fftpack/radfg.f" \
+                        "$UP/netlib_fftpack/radb2.f"  "$UP/netlib_fftpack/radb3.f" \
+                        "$UP/netlib_fftpack/radb4.f"  "$UP/netlib_fftpack/radb5.f" \
+                        "$UP/netlib_fftpack/radbg.f" \
+                        "$SCRIPT_DIR/f77_netlib_fft.f" > "$src_f"
+                    ;;
             esac
             "$F77_PIR" --target="$tgt" \
                 -o "$raw" "$src_f" >"$err_f" 2>&1 || return 1
@@ -214,37 +290,151 @@ entry:
 .endproc
 EOF
             ;;
-        m2_rtos_cfg|m2_proto_modbus|m2_flash_kv)
-            local m2_mod=""
+        m2_rtos_cfg|m2_proto_modbus|m2_flash_kv|m2_cocktail_sort|m2_ack_mathlib)
+            local m2_mod="" dep_decls="" dep_init=""
             case "$kern" in
-                m2_rtos_cfg)     m2_mod="EmbM2" ;;
-                m2_proto_modbus) m2_mod="EmbM2Proto" ;;
-                m2_flash_kv)     m2_mod="EmbM2Flash" ;;
+                m2_rtos_cfg)      m2_mod="EmbM2" ;;
+                m2_proto_modbus)  m2_mod="EmbM2Proto" ;;
+                m2_flash_kv)      m2_mod="EmbM2Flash" ;;
+                m2_cocktail_sort)
+                    m2_mod="EmbM2Sort"
+                    cp "$UP/m2_cocktail/Sort.md" "$wdir/Sort.def"
+                    cp "$UP/m2_cocktail/Sort.mi" "$wdir/Sort.mod"
+                    "$M2_PIR" --target="$tgt" --out-dir "$wdir" "$wdir/Sort.def" >"$err_f" 2>&1 || return 1
+                    "$M2_PIR" --target="$tgt" -I "$wdir" -o "$wdir/Sort.pir" "$wdir/Sort.mod" >>"$err_f" 2>&1 || return 1
+                    EXTRA_PIRS+=("$wdir/Sort.pir")
+                    dep_init="    call @M2__Sort__init()"
+                    ;;
+                m2_ack_mathlib)
+                    m2_mod="EmbM2Math"
+                    cat > "$wdir/EM.def" << 'M2EOF'
+DEFINITION MODULE EM;
+TYPE TrapHandler = PROCEDURE (INTEGER);
+PROCEDURE FIF (arg1, arg2: LONGREAL; VAR intres: LONGREAL): LONGREAL;
+PROCEDURE FEF (arg: LONGREAL; VAR exp: INTEGER): LONGREAL;
+PROCEDURE TRP (n: INTEGER);
+END EM.
+M2EOF
+                    cat > "$wdir/EM.mod" << 'M2EOF'
+IMPLEMENTATION MODULE EM;
+PROCEDURE FIF (arg1, arg2: LONGREAL; VAR intres: LONGREAL): LONGREAL;
+VAR p, t: LONGREAL;
+    neg: BOOLEAN;
+    iv: LONGINT;
+BEGIN
+  p := arg1 * arg2;
+  neg := p < 0.0;
+  IF neg THEN t := -p ELSE t := p END;
+  iv := VAL (LONGINT, TRUNC (t));
+  intres := VAL (LONGREAL, iv);
+  IF neg THEN intres := -intres END;
+  RETURN p - intres;
+END FIF;
+PROCEDURE FEF (arg: LONGREAL; VAR exp: INTEGER): LONGREAL;
+VAR neg: BOOLEAN;
+    x: LONGREAL;
+BEGIN
+  exp := 0;
+  IF arg = 0.0 THEN RETURN 0.0 END;
+  neg := arg < 0.0;
+  IF neg THEN x := -arg ELSE x := arg END;
+  WHILE x >= 1.0 DO x := x * 0.5; INC (exp); END;
+  WHILE x < 0.5 DO x := x * 2.0; DEC (exp); END;
+  IF neg THEN x := -x END;
+  RETURN x;
+END FEF;
+PROCEDURE TRP (n: INTEGER);
+BEGIN HALT; END TRP;
+END EM.
+M2EOF
+                    cat > "$wdir/Traps.def" << 'M2EOF'
+DEFINITION MODULE Traps;
+PROCEDURE Message (str: ARRAY OF CHAR);
+PROCEDURE Trap (n: INTEGER);
+END Traps.
+M2EOF
+                    cat > "$wdir/Traps.mod" << 'M2EOF'
+IMPLEMENTATION MODULE Traps;
+PROCEDURE Message (str: ARRAY OF CHAR); BEGIN END Message;
+PROCEDURE Trap (n: INTEGER); BEGIN HALT; END Trap;
+END Traps.
+M2EOF
+                    sed -E -e 's/([0-9])D([+-]?[0-9])/\1E\2/g' -e 's/([0-9])D([^A-Za-z0-9_]|$)/\1\2/g' \
+                        "$UP/m2_ack/Mathlib.def" > "$wdir/Mathlib.def"
+                    sed -E \
+                        -e 's/([0-9])D([+-]?[0-9])/\1E\2/g' -e 's/([0-9])D([^A-Za-z0-9_]|$)/\1\2/g' \
+                        -e 's/SHORT\(/VAL(REAL, /g' -e 's/LONG\(/VAL(LONGREAL, /g' \
+                        -e 's/FLOATD\(/VAL(LONGREAL, /g' -e 's/TRUNCD\(/TRUNC(/g' \
+                        "$UP/m2_ack/Mathlib.mod" > "$wdir/Mathlib.mod"
+                    "$M2_PIR" --target="$tgt" --out-dir "$wdir" "$wdir/EM.def" >"$err_f" 2>&1 || return 1
+                    "$M2_PIR" --target="$tgt" -I "$wdir" -o "$wdir/EM.pir" "$wdir/EM.mod" >>"$err_f" 2>&1 || return 1
+                    "$M2_PIR" --target="$tgt" --out-dir "$wdir" "$wdir/Traps.def" >>"$err_f" 2>&1 || return 1
+                    "$M2_PIR" --target="$tgt" -I "$wdir" -o "$wdir/Traps.pir" "$wdir/Traps.mod" >>"$err_f" 2>&1 || return 1
+                    "$M2_PIR" --target="$tgt" -I "$wdir" --out-dir "$wdir" "$wdir/Mathlib.def" >>"$err_f" 2>&1 || return 1
+                    "$M2_PIR" --target="$tgt" -I "$wdir" -o "$wdir/Mathlib.pir" "$wdir/Mathlib.mod" >>"$err_f" 2>&1 || return 1
+                    EXTRA_PIRS+=("$wdir/EM.pir" "$wdir/Traps.pir" "$wdir/Mathlib.pir")
+                    dep_decls='.proc extern @M2__EM__init () : void, cc "c", nounwind
+.proc extern @M2__Traps__init () : void, cc "c", nounwind'
+                    dep_init="    call @M2__EM__init()
+    call @M2__Traps__init()
+    call @M2__Mathlib__init()"
+                    ;;
             esac
-            "$M2_PIR" --target="$tgt" --out-dir "$wdir" \
-                "$SCRIPT_DIR/${m2_mod}.def" >"$err_f" 2>&1 || return 1
+            "$M2_PIR" --target="$tgt" -I "$wdir" --out-dir "$wdir" \
+                "$SCRIPT_DIR/${m2_mod}.def" >>"$err_f" 2>&1 || return 1
             "$M2_PIR" --target="$tgt" -I "$wdir" \
                 -o "$raw" "$SCRIPT_DIR/${m2_mod}.mod" >>"$err_f" 2>&1 || return 1
             cat "$raw" > "$out_pir"
             cat >> "$out_pir" <<EOF
 
+${dep_decls}
 .proc export @emb_fe_run () : i32, cc "c"
 entry:
+${dep_init}
     call @M2__${m2_mod}__init()
     %r = call @M2__${m2_mod}__EmbRun()
     ret %r
 .endproc
 EOF
             ;;
-        a68_ella_net|a68_dsp_lut|a68_fsm_heap)
-            local a68_base=""
+        a68_ella_net|a68_dsp_lut|a68_fsm_heap|a68_dra_lookup|a68_dra_options)
+            local a68_base="" dep_inits=""
             case "$kern" in
                 a68_ella_net) a68_base="emba68" ;;
                 a68_dsp_lut)  a68_base="emba68_dsp" ;;
                 a68_fsm_heap) a68_base="emba68_fsm" ;;
+                a68_dra_lookup)
+                    a68_base="emba68_dra_lookup"
+                    cat > "$wdir/environment.a68" << 'A68EOF'
+DECS environment CONTEXT VOID:
+  BOOL long long option := TRUE;
+  SKIP
+KEEP long long option
+FINISH
+A68EOF
+                    sed '/^configinfo[[:space:]]*A68CONFIG[[:space:]]*"[^"]*";[[:space:]]*$/d' \
+                        "$UP/a68_dra_src/lookup.a68" > "$wdir/lookup.a68"
+                    "$A68_PIR" --target="$tgt" -I "$wdir" --out-dir "$wdir" -o "$wdir/environment.pir" "$wdir/environment.a68" >"$err_f" 2>&1 || return 1
+                    "$A68_PIR" --target="$tgt" -I "$wdir" --out-dir "$wdir" -o "$wdir/lookup.pir" "$wdir/lookup.a68" >>"$err_f" 2>&1 || return 1
+                    EXTRA_PIRS+=("$wdir/environment.pir" "$wdir/lookup.pir")
+                    dep_inits="    call @__a68_init_environment()
+    call @__a68_init_lookup()"
+                    ;;
+                a68_dra_options)
+                    a68_base="emba68_dra_options"
+                    sed '/^configinfo[[:space:]]*A68CONFIG[[:space:]]*"[^"]*";[[:space:]]*$/d' \
+                        "$UP/a68_dra_prel/strops.a68" > "$wdir/strops.a68"
+                    sed '/^configinfo[[:space:]]*A68CONFIG[[:space:]]*"[^"]*";[[:space:]]*$/d' \
+                        "$UP/a68_dra_prel/options.a68" > "$wdir/options.a68"
+                    "$A68_PIR" --target="$tgt" -I "$wdir" --out-dir "$wdir" -o "$wdir/strops.pir" "$wdir/strops.a68" >"$err_f" 2>&1 || return 1
+                    "$A68_PIR" --target="$tgt" -I "$wdir" --out-dir "$wdir" -o "$wdir/options.pir" "$wdir/options.a68" >>"$err_f" 2>&1 || return 1
+                    EXTRA_PIRS+=("$wdir/strops.pir" "$wdir/options.pir")
+                    dep_inits="    call @__a68_init_strops()
+    call @__a68_init_options()"
+                    ;;
             esac
-            "$A68_PIR" --target="$tgt" --out-dir "$wdir" \
-                -o "$raw" "$SCRIPT_DIR/${a68_base}.a68" >"$err_f" 2>&1 || return 1
+            "$A68_PIR" --target="$tgt" -I "$wdir" --out-dir "$wdir" \
+                -o "$raw" "$SCRIPT_DIR/${a68_base}.a68" >>"$err_f" 2>&1 || return 1
             local a68_fn
             a68_fn="$(grep -oE "@__a68_${a68_base}_[A-Za-z0-9_]*embrun" "$raw" | head -n 1)"
             if [ -z "$a68_fn" ]; then
@@ -257,6 +447,7 @@ EOF
 
 .proc export @emb_fe_run () : i32, cc "c"
 entry:
+${dep_inits}
     call @__a68_init_${a68_base}()
     %np = const.ptr null
     %r = call ${a68_fn}(%np)
@@ -268,6 +459,7 @@ EOF
 
 .proc export @emb_fe_run () : i32, cc "c"
 entry:
+${dep_inits}
     call @__a68_init_${a68_base}()
     %np = const.ptr null
     %r64 = call ${a68_fn}(%np)
@@ -344,11 +536,39 @@ build_ref_objs() {
                 ;;
         esac
         REF_NAME="gnat16"
-        local src_adb="" unit_name=""
+        local src_adb="" unit_name="" gnat_extra_objs=()
         case "$kern" in
-            ada_pid_ring)   src_adb="$SCRIPT_DIR/ada_pid_ring.adb";   unit_name="ada_emb_kernel" ;;
-            ada_can_crc)    src_adb="$SCRIPT_DIR/ada_can_crc.adb";    unit_name="ada_can_crc" ;;
-            ada_kalman_q12) src_adb="$SCRIPT_DIR/ada_kalman_q12.adb"; unit_name="ada_kalman_q12" ;;
+            ada_pid_ring)    src_adb="$SCRIPT_DIR/ada_pid_ring.adb";    unit_name="ada_emb_kernel" ;;
+            ada_can_crc)     src_adb="$SCRIPT_DIR/ada_can_crc.adb";     unit_name="ada_can_crc" ;;
+            ada_kalman_q12)  src_adb="$SCRIPT_DIR/ada_kalman_q12.adb";  unit_name="ada_kalman_q12" ;;
+            ada_sort_search)
+                src_adb="$SCRIPT_DIR/ada_sort_search.adb"
+                unit_name="ada_sort_search"
+                LC_ALL=C tr -d '\r' < "$UP/ada_sortarry/sortarry.ada" | awk '
+                    /^package body Sort_Utilities/ { b=1 }
+                    { if (!b) print > "'"$rdir"'/sort_utilities.ads"; else print > "'"$rdir"'/sort_utilities.adb" }
+                '
+                LC_ALL=C tr -d '\r' < "$UP/ada_search/search.ada" | awk '
+                    /^package body Search_Utilities/ { b=1 }
+                    { if (!b) print > "'"$rdir"'/search_utilities.ads"; else print > "'"$rdir"'/search_utilities.adb" }
+                '
+                (cd "$rdir" && "$gnat_cc" -c -gnat83 -O3 "${gnat_flags[@]}" sort_utilities.adb -o sort_utilities.o && \
+                               "$gnat_cc" -c -gnat83 -O3 "${gnat_flags[@]}" search_utilities.adb -o search_utilities.o) >"$err_f" 2>&1 || return 1
+                gnat_extra_objs=("$rdir/sort_utilities.o" "$rdir/search_utilities.o")
+                ;;
+            ada_nwg_mat)
+                src_adb="$SCRIPT_DIR/ada_nwg_mat.adb"
+                unit_name="ada_nwg_mat"
+                LC_ALL=C tr -d '\r' < "$UP/ada_nwg1/ae.a" | awk '
+                    /^package body Array_Exceptions/ { b=1 }
+                    { if (!b) print > "'"$rdir"'/array_exceptions.ads"; else print > "'"$rdir"'/array_exceptions.adb" }
+                '
+                LC_ALL=C tr -d '\r' < "$UP/ada_nwg1/grt.a"   > "$rdir/generic_real_types.ads"
+                LC_ALL=C tr -d '\r' < "$UP/ada_nwg1/grt_b.a" > "$rdir/generic_real_types.adb"
+                (cd "$rdir" && "$gnat_cc" -c -gnat83 -O3 "${gnat_flags[@]}" array_exceptions.adb -o array_exceptions.o && \
+                               "$gnat_cc" -c -gnat83 -O3 "${gnat_flags[@]}" generic_real_types.adb -o generic_real_types.o) >"$err_f" 2>&1 || return 1
+                gnat_extra_objs=("$rdir/array_exceptions.o" "$rdir/generic_real_types.o")
+                ;;
         esac
         cp "$src_adb" "$rdir/${unit_name}.adb"
         cat > "$rdir/bridge.c" <<EOF
@@ -356,9 +576,9 @@ build_ref_objs() {
 extern int _ada_${unit_name}(void);
 uint32_t emb_fe_run(void) { return (uint32_t)_ada_${unit_name}(); }
 EOF
-        (cd "$rdir" && "$gnat_cc" -c -gnat83 -O3 "${gnat_flags[@]}" "${unit_name}.adb" -o "${unit_name}.o") >"$err_f" 2>&1 || return 1
+        (cd "$rdir" && "$gnat_cc" -c -gnat83 -O3 "${gnat_flags[@]}" "${unit_name}.adb" -o "${unit_name}.o") >>"$err_f" 2>&1 || return 1
         "$CLANG" "${clang_tgt_flags[@]}" -ffreestanding -O2 -c "$rdir/bridge.c" -o "$rdir/bridge.o" >>"$err_f" 2>&1 || return 1
-        REF_OBJS=("$rdir/${unit_name}.o" "$rdir/bridge.o")
+        REF_OBJS=(${gnat_extra_objs[@]+"${gnat_extra_objs[@]}"} "$rdir/${unit_name}.o" "$rdir/bridge.o")
         return 0
     fi
 
@@ -366,14 +586,20 @@ EOF
         REF_NAME="flang"
         local src_f="" f77_fn=""
         case "$kern" in
-            f77_dsp_fir)    src_f="$SCRIPT_DIR/f77_dsp_fir.f";    f77_fn="f77emb_" ;;
-            f77_biquad_fft) src_f="$SCRIPT_DIR/f77_biquad_fft.f"; f77_fn="f77fft_" ;;
-            f77_svpwm_lut)  src_f="$SCRIPT_DIR/f77_svpwm_lut.f";  f77_fn="f77mot_" ;;
+            f77_dsp_fir)        src_f="$SCRIPT_DIR/f77_dsp_fir.f";    f77_fn="f77emb_" ;;
+            f77_biquad_fft)     src_f="$SCRIPT_DIR/f77_biquad_fft.f"; f77_fn="f77fft_" ;;
+            f77_svpwm_lut)      src_f="$SCRIPT_DIR/f77_svpwm_lut.f";  f77_fn="f77mot_" ;;
+            f77_netlib_linpack) src_f="$wdir/netlib_linpack.f";       f77_fn="f77lin_" ;;
+            f77_netlib_fft)     src_f="$wdir/netlib_fft.f";           f77_fn="f77fpk_" ;;
         esac
-        # Flang 23 TargetRewrite handles 32-bit LE via i386-unknown-elf; lower the
-        # resulting target-neutral LLVM IR to the exact MCU target with Clang -O3.
-        "$FLANG" --target=i386-unknown-elf -O0 -emit-llvm -S "$src_f" \
-            -o "$rdir/f77.ll" >"$err_f" 2>&1 || return 1
+        # Flang 23 TargetRewrite handles 32-bit LE via i386-unknown-elf (falling back
+        # to x86_64-unknown-linux-gnu for modernized BLAS loops); lower the resulting
+        # target-neutral LLVM IR to the exact MCU target with Clang -O3.
+        if ! "$FLANG" --target=i386-unknown-elf -O0 -emit-llvm -S "$src_f" \
+                -o "$rdir/f77.ll" >"$err_f" 2>&1; then
+            "$FLANG" --target=x86_64-unknown-linux-gnu -O0 -emit-llvm -S "$src_f" \
+                -o "$rdir/f77.ll" >"$err_f" 2>&1 || return 1
+        fi
         sed -e '/^target triple =/d' -e '/^target datalayout =/d' \
             -e 's/"target-cpu"="[^"]*"//g' -e 's/"target-features"="[^"]*"//g' \
             "$rdir/f77.ll" > "$rdir/f77_clean.ll"
@@ -395,7 +621,11 @@ EOF
             cortex-m4f)
                 [ -n "$ARM_GM2" ] || return 0
                 gm2_cc="$ARM_GM2"
-                gm2_flags=(-mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard)
+                if [ "$kern" = "m2_ack_mathlib" ]; then
+                    gm2_flags=(-mcpu=cortex-m7 -mthumb -mfpu=fpv5-d16 -mfloat-abi=hard)
+                else
+                    gm2_flags=(-mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard)
+                fi
                 ;;
             cortex-m0)
                 [ -n "$ARM_GM2" ] || return 0
@@ -403,40 +633,68 @@ EOF
                 gm2_flags=(-mcpu=cortex-m0 -mthumb -mfloat-abi=soft)
                 ;;
             rv32imafc)
+                [ "$kern" = "m2_ack_mathlib" ] && return 0
                 [ -n "$RV_GM2" ] || return 0
                 gm2_cc="$RV_GM2"
                 gm2_flags=(-march=rv32imafc -mabi=ilp32f -mno-relax)
                 ;;
             rv32imac)
+                [ "$kern" = "m2_ack_mathlib" ] && return 0
                 [ -n "$RV_GM2" ] || return 0
                 gm2_cc="$RV_GM2"
                 gm2_flags=(-march=rv32imac -mabi=ilp32 -mno-relax)
                 ;;
         esac
         REF_NAME="gm216"
-        local m2_mod=""
+        local m2_mod="" m2_extra_objs=()
         case "$kern" in
-            m2_rtos_cfg)     m2_mod="EmbM2" ;;
-            m2_proto_modbus) m2_mod="EmbM2Proto" ;;
-            m2_flash_kv)     m2_mod="EmbM2Flash" ;;
+            m2_rtos_cfg)      m2_mod="EmbM2" ;;
+            m2_proto_modbus)  m2_mod="EmbM2Proto" ;;
+            m2_flash_kv)      m2_mod="EmbM2Flash" ;;
+            m2_cocktail_sort)
+                m2_mod="EmbM2Sort"
+                cp "$UP/m2_cocktail/Sort.md" "$rdir/Sort.def"
+                cp "$UP/m2_cocktail/Sort.mi" "$rdir/Sort.mod"
+                "$gm2_cc" -c -fpim4 -O3 -ffunction-sections -fdata-sections "${gm2_flags[@]}" \
+                    -I"$rdir" "$rdir/Sort.mod" -o "$rdir/Sort.o" >"$err_f" 2>&1 || return 1
+                m2_extra_objs=("$rdir/Sort.o")
+                ;;
+            m2_ack_mathlib)
+                m2_mod="EmbM2Math"
+                cp "$wdir/EM.def" "$wdir/EM.mod" "$wdir/Traps.def" "$wdir/Traps.mod" \
+                   "$wdir/Mathlib.def" "$wdir/Mathlib.mod" "$rdir/"
+                "$gm2_cc" -c -fpim4 -O3 -ffunction-sections -fdata-sections "${gm2_flags[@]}" \
+                    -I"$rdir" "$rdir/EM.mod" -o "$rdir/EM.o" >"$err_f" 2>&1 || return 1
+                "$gm2_cc" -c -fpim4 -O3 -ffunction-sections -fdata-sections "${gm2_flags[@]}" \
+                    -I"$rdir" "$rdir/Traps.mod" -o "$rdir/Traps.o" >>"$err_f" 2>&1 || return 1
+                "$gm2_cc" -c -fpim4 -O3 -ffunction-sections -fdata-sections "${gm2_flags[@]}" \
+                    -I"$rdir" "$rdir/Mathlib.mod" -o "$rdir/Mathlib.o" >>"$err_f" 2>&1 || return 1
+                m2_extra_objs=("$rdir/EM.o" "$rdir/Traps.o" "$rdir/Mathlib.o")
+                ;;
         esac
         cp "$SCRIPT_DIR/${m2_mod}.def" "$rdir/${m2_mod}.def"
         # Translate m2-pir's Swiss LONGINT suffix (nnnD) and LONG()/INTEGER() casts to standard PIM4 for gm2
         sed -E -e 's/([0-9]+)D/\1/g' -e 's/LONG\(/VAL(LONGINT, /g' -e 's/INTEGER\(/VAL(INTEGER, /g' \
             "$SCRIPT_DIR/${m2_mod}.mod" > "$rdir/${m2_mod}.mod"
         "$gm2_cc" -c -fpim4 -O3 -ffunction-sections -fdata-sections "${gm2_flags[@]}" \
-            -I"$rdir" "$rdir/${m2_mod}.mod" -o "$rdir/${m2_mod}.o" >"$err_f" 2>&1 || return 1
+            -I"$rdir" "$rdir/${m2_mod}.mod" -o "$rdir/${m2_mod}.o" >>"$err_f" 2>&1 || return 1
         cat > "$rdir/bridge.c" <<EOF
 #include <stdint.h>
 extern long long ${m2_mod}_EmbRun(void);
 uint32_t emb_fe_run(void) { return (uint32_t)${m2_mod}_EmbRun(); }
 EOF
         "$CLANG" "${clang_tgt_flags[@]}" -ffreestanding -O2 -c "$rdir/bridge.c" -o "$rdir/bridge.o" >>"$err_f" 2>&1 || return 1
-        REF_OBJS=("$rdir/${m2_mod}.o" "$rdir/bridge.o")
+        REF_OBJS=(${m2_extra_objs[@]+"${m2_extra_objs[@]}"} "$rdir/${m2_mod}.o" "$rdir/bridge.o")
         return 0
     fi
 
     if [ "$fe" = "a68" ]; then
+        case "$kern" in
+            a68_dra_lookup|a68_dra_options)
+                # DRA Algol 68RS multi-module DECS units use RS-specific FORALL/VECTOR/DECS syntax
+                return 0
+                ;;
+        esac
         local ga68_cc="" ga68_flags=()
         case "$tname" in
             cortex-m4f)
@@ -539,7 +797,15 @@ run_target_suite() {
             continue
         fi
 
-        if ! "$PIRC" --target="$ptgt" --verify-hir "$pir" >"$err_f" 2>&1; then
+        local all_pirs=(${EXTRA_PIRS[@]+"${EXTRA_PIRS[@]}"} "$pir")
+        local vfail=0
+        for p in "${all_pirs[@]}"; do
+            if ! "$PIRC" --target="$ptgt" --verify-hir "$p" >"$err_f" 2>&1; then
+                vfail=1
+                break
+            fi
+        done
+        if [ "$vfail" -ne 0 ]; then
             printf "  %-18s  %-10s  %10s  %10s  %17s  %7s  FAIL (verify-hir)\n" "$lbl" "-" "-" "-" "-" "-"
             head -n 6 "$err_f" | sed 's/^/    /'
             printf "%s\t%s\t%s\tpirc_O0\t0\t0\t\tVERIFY_FAIL\n" "$tname" "$fe" "$kern" >> "$OUT_TSV"
@@ -548,12 +814,22 @@ run_target_suite() {
             continue
         fi
 
-        local o0_obj="$wdir/prog_O0.o" o3_obj="$wdir/prog_O3.o"
+        local o0_objs=() o3_objs=()
         local o0_elf="$wdir/prog_O0.elf" o3_elf="$wdir/prog_O3.elf"
+        local b0_ok=1 b3_ok=1
+        local pidx=0
+        for p in "${all_pirs[@]}"; do
+            local po0="$wdir/u${pidx}_O0.o" po3="$wdir/u${pidx}_O3.o"
+            if ! "$PIRC" --target="$ptgt" -O0 -c "$p" -o "$po0" >"$err_f" 2>&1; then
+                b0_ok=0; break
+            fi
+            o0_objs+=("$po0")
+            pidx=$((pidx + 1))
+        done
 
-        # Compile & link -O0
-        if ! "$PIRC" --target="$ptgt" -O0 -c "$pir" -o "$o0_obj" >"$err_f" 2>&1 || \
-           ! "$PIRLD" --gc-sections $ld_flags -T "$ld_script" "$rt_s_o" "$harness_o" "$o0_obj" "$rt_c_o" -o "$o0_elf" >>"$err_f" 2>&1; then
+        # Link -O0
+        if [ "$b0_ok" -eq 0 ] || \
+           ! "$PIRLD" --gc-sections $ld_flags -T "$ld_script" "$rt_s_o" "$harness_o" "${o0_objs[@]}" "$rt_c_o" -o "$o0_elf" >>"$err_f" 2>&1; then
             printf "  %-18s  %-10s  %10s  %10s  %17s  %7s  FAIL (build -O0)\n" "$lbl" "-" "-" "-" "-" "-"
             head -n 6 "$err_f" | sed 's/^/    /'
             printf "%s\t%s\t%s\tpirc_O0\t0\t0\t\tBUILD_FAIL\n" "$tname" "$fe" "$kern" >> "$OUT_TSV"
@@ -562,8 +838,17 @@ run_target_suite() {
         fi
 
         # Compile & link -O3
-        if ! "$PIRC" --target="$ptgt" -O3 -c "$pir" -o "$o3_obj" >"$err_f" 2>&1 || \
-           ! "$PIRLD" --gc-sections $ld_flags -T "$ld_script" "$rt_s_o" "$harness_o" "$o3_obj" "$rt_c_o" -o "$o3_elf" >>"$err_f" 2>&1; then
+        pidx=0
+        for p in "${all_pirs[@]}"; do
+            local po3="$wdir/u${pidx}_O3.o"
+            if ! "$PIRC" --target="$ptgt" -O3 -c "$p" -o "$po3" >"$err_f" 2>&1; then
+                b3_ok=0; break
+            fi
+            o3_objs+=("$po3")
+            pidx=$((pidx + 1))
+        done
+        if [ "$b3_ok" -eq 0 ] || \
+           ! "$PIRLD" --gc-sections $ld_flags -T "$ld_script" "$rt_s_o" "$harness_o" "${o3_objs[@]}" "$rt_c_o" -o "$o3_elf" >>"$err_f" 2>&1; then
             printf "  %-18s  %-10s  %10s  %10s  %17s  %7s  FAIL (build -O3)\n" "$lbl" "-" "-" "-" "-" "-"
             head -n 6 "$err_f" | sed 's/^/    /'
             printf "%s\t%s\t%s\tpirc_O3\t0\t0\t\tBUILD_FAIL\n" "$tname" "$fe" "$kern" >> "$OUT_TSV"

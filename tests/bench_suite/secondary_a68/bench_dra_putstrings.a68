@@ -1,0 +1,46 @@
+{ Copyright (c) 2026 Ummon Karpe
+  SPDX-License-Identifier: MIT
+  Secondary Algol 68RS Benchmark: DRA Malvern Formatted Transput (putstrings.a68)
+  Exercises real UK DRA Algol 68RS putstrings.a68 (626 LOC), iobasics.a68 (205 LOC),
+  and strops.a68 (Crown Copyright 1984-1993, LICENCE-DRA). }
+
+PROGRAM bench_dra_putstrings CONTEXT VOID USE standard, strops, iobasics, putstrings
+BEGIN
+    INT acc := 0;
+
+    PROC sink = (STR s) VOID:
+    BEGIN
+        FOR k TO UPB s DO
+            acc := (acc * 31 + ABS s[k]) MOD 100000007
+        OD
+    END;
+
+    RCH ch = make_channel(80, sink);
+    VECTOR [120] CHAR buf;
+
+    FOR round TO 140 DO
+        FOR i TO 40 DO
+            INT v = (i * 173 + round * 29) MOD 9973 - 4000;
+            BITS b = BIN (ABS v * 257 + i);
+            put(ch, (setindent(2), width("REC", 6), intwidth(i, 4),
+                     tab(16), justify(intchars(v), 8), spaces(2),
+                     "0x", hexchars(b), newline));
+            add_number(ch, v * 3, 10);
+            add_bits(ch, b, 16);
+            add_real(ch, v / 13.0, 10, 3);
+            newline(ch);
+
+            RVC one = oneline(("item=", intwidth(i, 3), " val=", v,
+                               " hex=", hexchars(b), " pad=", "*" * (i MOD 7 + 1)));
+            sink(one);
+
+            RVC pb = putb(buf, (width("BUF", 5), intwidth(v, 7), pos(20), "end"));
+            sink(pb)
+        OD;
+        resetindent(ch)
+    OD;
+    print_str("CHK=");
+    print_int(acc);
+    newline
+END
+FINISH

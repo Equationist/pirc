@@ -1,0 +1,6 @@
+(* Copyright (c) 2026 Ummon Karpe
+ * SPDX-License-Identifier: MIT
+ * Embedded Modula-2 (PIM4) MCU Benchmark: Vrije Universiteit ACK Mathlib (BSD-3-Clause). *)
+DEFINITION MODULE EmbM2Math;
+  PROCEDURE EmbRun(): LONGINT;
+END EmbM2Math.

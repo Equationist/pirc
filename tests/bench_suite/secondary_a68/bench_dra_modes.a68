@@ -1,0 +1,151 @@
+{ Copyright (c) 2026 Ummon Karpe
+  SPDX-License-Identifier: MIT
+  Secondary Algol 68RS Benchmark: DRA Malvern ctrans Mode Table & C-Type Generator
+  Exercises real UK DRA Algol 68RS compiler modes.a68 (1,498 LOC), incmode.a68,
+  incinstallation.a68, centities.a68, incvalue.a68 (Crown Copyright 1993, LICENCE-DRA). }
+
+PROGRAM bench_dra_modes CONTEXT VOID USE standard, common, incmode, incinstallation,
+                                         centities, incvalue, coutput, modes
+BEGIN
+    PROC mk_id = (VECTOR [] CHAR s) ID:
+    BEGIN
+        ID res;
+        FOR i TO 32 DO
+            res[i] := IF i <= UPB s THEN s[i] ELSE " " FI
+        OD;
+        res
+    END;
+
+    PROC hash_str = (VECTOR [] CHAR s, INT h0) INT:
+    BEGIN
+        INT h := h0;
+        FOR k TO UPB s DO
+            h := (h * 31 + ABS s[k]) MOD 100000007
+        OD;
+        h
+    END;
+
+    { Build a realistic Algol 68RS mode table (indices 1..52) matching rscompiler:
+      1..30 are the fixed primitive modes, 31..52 are user composite modes }
+    INT n_modes = 52;
+    [1 : n_modes] MDE mdes;
+    FOR k TO first non fixed mode - 1 DO
+        mdes[k] := k
+    OD;
+    { 26: vector row of char, 27: row of char }
+    mdes[vector row of char mode] := HEAP VCTOR := (vector row of char mode, charmode, 0);
+    mdes[row of char mode]        := HEAP ARRAY := (row of char mode, charmode, 1, 0);
+
+    { 31: [] INT (1D row of int) }
+    mdes[31] := HEAP ARRAY := (31, int mode, 1, 0);
+    { 32: [,] REAL (2D row of real) }
+    mdes[32] := HEAP ARRAY := (32, real mode, 2, 0);
+    { 33: VECTOR [] INT }
+    mdes[33] := HEAP VCTOR := (33, int mode, 0);
+    { 34: VECTOR [] REAL }
+    mdes[34] := HEAP VCTOR := (34, real mode, 0);
+    { 35: STRUCT 16 CHAR (istruct) }
+    mdes[35] := HEAP ISTRUCT := (35, charmode, 16, 0);
+    { 36: STRUCT 8 INT (istruct) }
+    mdes[36] := HEAP ISTRUCT := (36, int mode, 8, 0);
+    { 37: STRUCT (INT x, REAL y, BOOL flag) }
+    REF SELIST s37_3 = HEAP SELIST := (boolmode, 3, mk_id("flag"), NIL);
+    REF SELIST s37_2 = HEAP SELIST := (real mode, 2, mk_id("y"), s37_3);
+    REF SELIST s37_1 = HEAP SELIST := (int mode, 1, mk_id("x"), s37_2);
+    mdes[37] := HEAP STRCT := (37, 0, s37_1);
+    { 38: STRUCT (INT key, REF NODE next, STRUCT 16 CHAR tag) — recursive via refmark + 38 }
+    REF SELIST s38_3 = HEAP SELIST := (35, 3, mk_id("tag"), NIL);
+    REF SELIST s38_2 = HEAP SELIST := (refmark + 38, 2, mk_id("next"), s38_3);
+    REF SELIST s38_1 = HEAP SELIST := (int mode, 1, mk_id("key"), s38_2);
+    mdes[38] := HEAP STRCT := (38, 0, s38_1);
+    { 39: UNION (INT, REAL, BOOL, CHAR) }
+    REF MODELIST u39_4 = HEAP MODELIST := (charmode, NIL);
+    REF MODELIST u39_3 = HEAP MODELIST := (boolmode, u39_4);
+    REF MODELIST u39_2 = HEAP MODELIST := (real mode, u39_3);
+    REF MODELIST u39_1 = HEAP MODELIST := (int mode, u39_2);
+    mdes[39] := HEAP UNN := (39, u39_1);
+    { 40: UNION (INT, 37, 33, vector row of char mode) }
+    REF MODELIST u40_4 = HEAP MODELIST := (vector row of char mode, NIL);
+    REF MODELIST u40_3 = HEAP MODELIST := (33, u40_4);
+    REF MODELIST u40_2 = HEAP MODELIST := (37, u40_3);
+    REF MODELIST u40_1 = HEAP MODELIST := (int mode, u40_2);
+    mdes[40] := HEAP UNN := (40, u40_1);
+    { 41: PROC INT }
+    REF PRC p41 = HEAP PRC;
+    deproc OF p41 := int mode;
+    mdes[41] := p41;
+    { 42: PROC (INT, REAL) BOOL }
+    REF MODELIST p42_2 = HEAP MODELIST := (real mode, NIL);
+    REF MODELIST p42_1 = HEAP MODELIST := (int mode, p42_2);
+    mdes[42] := HEAP PROCP := (boolmode, p42_1);
+    { 43: PROC (REF 38, 39) VOID }
+    REF MODELIST p43_2 = HEAP MODELIST := (39, NIL);
+    REF MODELIST p43_1 = HEAP MODELIST := (refmark + 38, p43_2);
+    mdes[43] := HEAP PROCP := (voidmode, p43_1);
+    { 44: STRUCT (37 pt, 39 val, 42 fn, 31 arr) }
+    REF SELIST s44_4 = HEAP SELIST := (31, 4, mk_id("arr"), NIL);
+    REF SELIST s44_3 = HEAP SELIST := (42, 3, mk_id("fn"), s44_4);
+    REF SELIST s44_2 = HEAP SELIST := (39, 2, mk_id("val"), s44_3);
+    REF SELIST s44_1 = HEAP SELIST := (37, 1, mk_id("pt"), s44_2);
+    mdes[44] := HEAP STRCT := (44, 0, s44_1);
+    { 45: FLEX VECTOR [] INT (negative deflex marks flex in DRA modes.a68) }
+    mdes[45] := HEAP VCTOR := (45, int mode, -33);
+    { 46: FLEX [,] REAL }
+    mdes[46] := HEAP ARRAY := (46, real mode, 2, -32);
+    { 47: VECTOR [] 37 }
+    mdes[47] := HEAP VCTOR := (47, 37, 0);
+    { 48: [] 38 }
+    mdes[48] := HEAP ARRAY := (48, 38, 1, 0);
+    { 49: STRUCT 4 37 }
+    mdes[49] := HEAP ISTRUCT := (49, 37, 4, 0);
+    { 50: UNION (37, 38, 44, 47) }
+    REF MODELIST u50_4 = HEAP MODELIST := (47, NIL);
+    REF MODELIST u50_3 = HEAP MODELIST := (44, u50_4);
+    REF MODELIST u50_2 = HEAP MODELIST := (38, u50_3);
+    REF MODELIST u50_1 = HEAP MODELIST := (37, u50_2);
+    mdes[50] := HEAP UNN := (50, u50_1);
+    { 51: PROC (50, 44) 40 }
+    REF MODELIST p51_2 = HEAP MODELIST := (44, NIL);
+    REF MODELIST p51_1 = HEAP MODELIST := (50, p51_2);
+    mdes[51] := HEAP PROCP := (40, p51_1);
+    { 52: STRUCT (50 item, 51 cb, 45 flexv, 49 quad) }
+    REF SELIST s52_4 = HEAP SELIST := (49, 4, mk_id("quad"), NIL);
+    REF SELIST s52_3 = HEAP SELIST := (45, 3, mk_id("flexv"), s52_4);
+    REF SELIST s52_2 = HEAP SELIST := (51, 2, mk_id("cb"), s52_3);
+    REF SELIST s52_1 = HEAP SELIST := (50, 1, mk_id("item"), s52_2);
+    mdes[52] := HEAP STRCT := (52, 0, s52_1);
+
+    INT acc := 0;
+    FOR round TO 220 DO
+        coutput_acc := 0;
+        initialise mode table(mdes, n_modes);
+        FOR m FROM first non fixed mode TO n_modes DO
+            CFRAGMENT ct = ctype(m);
+            CFRAGMENT cv = cvartype(m);
+            CFRAGMENT cs = c sizeof(m);
+            acc := hash_str(ct, acc);
+            acc := hash_str(cv, acc);
+            acc := hash_str(cs, acc);
+            INT mt = mode type(m);
+            INT df = find deflex mode(m);
+            INT flags = (is c struct(m) | 1 | 0) + (is array(m) | 2 | 0)
+                      + (is struct(m) | 4 | 0) + (is union(m) | 8 | 0)
+                      + (is proc(m) | 16 | 0) + (is procp(m) | 32 | 0)
+                      + (has refs(m) | 64 | 0);
+            acc := (acc * 31 + mt * 7 + df + flags) MOD 100000007;
+            IF is struct(m) THEN
+                CFRAGMENT sel1 = select(m, 1);
+                CFRAGMENT sel2 = select(m, 2);
+                acc := hash_str(sel1, acc);
+                acc := hash_str(sel2, acc)
+            FI;
+            TEMPORARY tmp = declare c temporary(m, "bench");
+            acc := hash_str(name OF tmp, acc)
+        OD;
+        acc := (acc + coutput_acc) MOD 100000007
+    OD;
+    print_str("CHK=");
+    print_int(acc);
+    newline
+END
+FINISH

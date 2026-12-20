@@ -1462,6 +1462,133 @@ run_a83_support_lib_case
 run_prerel_fixes_case
 run_host_target_agnostic_case
 
+run_gen_incomplete_and_nested_lib_case() {
+    local name="50_gen_inc_nested_lib"
+    local wdir="$TMP/$name"
+    mkdir -p "$wdir"
+    cat > "$wdir/gen_inc_node.ads" << 'EOF'
+generic
+   type Item_Type is private;
+package Gen_Inc_Node is
+   type Tree_Type is limited private;
+   procedure Put (T : in out Tree_Type; V : Item_Type);
+   function Get (T : Tree_Type) return Item_Type;
+private
+   type Node;
+   type Tree_Type is access Node;
+end Gen_Inc_Node;
+EOF
+    cat > "$wdir/gen_inc_node.adb" << 'EOF'
+package body Gen_Inc_Node is
+   type Node is record
+      Val  : Item_Type;
+      Next : Tree_Type;
+   end record;
+   procedure Put (T : in out Tree_Type; V : Item_Type) is
+   begin
+      T := new Node'(Val => V, Next => T);
+   end Put;
+   function Get (T : Tree_Type) return Item_Type is
+   begin
+      return T.Val;
+   end Get;
+end Gen_Inc_Node;
+EOF
+    cat > "$wdir/inner_lib_gen.ads" << 'EOF'
+generic
+   type T is (<>);
+package Inner_Lib_Gen is
+   procedure Add (X : T);
+   function Get return Integer;
+end Inner_Lib_Gen;
+EOF
+    cat > "$wdir/inner_lib_gen.adb" << 'EOF'
+package body Inner_Lib_Gen is
+   Acc : Integer := 0;
+   procedure Add (X : T) is
+   begin
+      Acc := Acc + T'Pos(X);
+   end Add;
+   function Get return Integer is
+   begin
+      return Acc;
+   end Get;
+end Inner_Lib_Gen;
+EOF
+    cat > "$wdir/outer_lib_gen.ads" << 'EOF'
+generic
+   type E is (<>);
+package Outer_Lib_Gen is
+   function Run (A, B : E) return Integer;
+end Outer_Lib_Gen;
+EOF
+    cat > "$wdir/outer_lib_gen.adb" << 'EOF'
+with Inner_Lib_Gen;
+package body Outer_Lib_Gen is
+   function Run (A, B : E) return Integer is
+      package H is new Inner_Lib_Gen (T => E);
+   begin
+      H.Add (A);
+      H.Add (B);
+      return H.Get;
+   end Run;
+end Outer_Lib_Gen;
+EOF
+    cat > "$wdir/main_50.adb" << 'EOF'
+with Gen_Inc_Node; with Outer_Lib_Gen; with Text_IO;
+procedure Main_50 is
+   package Int_Tree is new Gen_Inc_Node (Integer);
+   type Pair is record A, B : Integer; end record;
+   package Pair_Tree is new Gen_Inc_Node (Pair);
+   package Outer_Int is new Outer_Lib_Gen (E => Integer);
+   T1 : Int_Tree.Tree_Type;
+   T2 : Pair_Tree.Tree_Type;
+begin
+   Int_Tree.Put (T1, 42);
+   Pair_Tree.Put (T2, (A => 10, B => 20));
+   if Int_Tree.Get (T1) = 42
+     and then Pair_Tree.Get (T2).A + Pair_Tree.Get (T2).B = 30
+     and then Outer_Int.Run (15, 27) = 42
+   then
+      Text_IO.Put_Line ("GEN_50_OK");
+   end if;
+end Main_50;
+EOF
+    for cfg in "${ADA_CFGS[@]}"; do
+        local tgt="${cfg%%:*}"
+        local opt="${cfg##*:}"
+        local ldir="$wdir/lib_${tgt}_${opt#-}"
+        local bin="$wdir/bin_${tgt}_${opt#-}"
+        local out="$wdir/out_${tgt}_${opt#-}"
+        rm -rf "$ldir"
+        if ! "$ADA_CC" --pirc="$PIRC" --target="$tgt" "$opt" -L "$ldir" \
+                "$wdir/gen_inc_node.ads" "$wdir/gen_inc_node.adb" \
+                "$wdir/inner_lib_gen.ads" "$wdir/inner_lib_gen.adb" \
+                "$wdir/outer_lib_gen.ads" "$wdir/outer_lib_gen.adb" \
+                "$wdir/main_50.adb" -o "$bin" 2>"$TMP/cc.err"; then
+            echo "FAIL [$name $tgt $opt] compile/link failed:"
+            cat "$TMP/cc.err"
+            FAIL=$((FAIL + 1))
+            continue
+        fi
+        if ! run_ada_bin "$tgt" "$bin" >"$out" 2>"$TMP/run.err"; then
+            echo "FAIL [$name $tgt $opt] runtime crash:"
+            cat "$out" "$TMP/run.err"
+            FAIL=$((FAIL + 1))
+            continue
+        fi
+        if ! grep -qx "GEN_50_OK" "$out"; then
+            echo "FAIL [$name $tgt $opt] unexpected output:"
+            cat "$out"
+            FAIL=$((FAIL + 1))
+        else
+            PASS=$((PASS + 1))
+        fi
+    done
+    echo "  DONE $name"
+}
+run_gen_incomplete_and_nested_lib_case
+
 NEG_OK=0
 NEG_FAIL_BEFORE=$FAIL
 for nsrc in "$TDIR"/neg/*.ada; do

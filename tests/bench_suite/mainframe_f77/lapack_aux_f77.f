@@ -1,0 +1,39 @@
+C     Copyright (c) 2026 Ummon Karpe
+C     SPDX-License-Identifier: MIT
+C     Portable IEEE-754 Fortran 77 DLAMCH and DISNAN auxiliaries for
+C     Netlib LAPACK (avoiding Fortran 90 inquiry intrinsics).
+      DOUBLE PRECISION FUNCTION DLAMCH(CMACH)
+      CHARACTER*1 CMACH
+      LOGICAL LSAME
+      EXTERNAL LSAME
+      IF (LSAME(CMACH, 'E')) THEN
+         DLAMCH = 1.1102230246251565D-16
+      ELSE IF (LSAME(CMACH, 'S')) THEN
+         DLAMCH = 2.2250738585072014D-308
+      ELSE IF (LSAME(CMACH, 'B')) THEN
+         DLAMCH = 2.0D0
+      ELSE IF (LSAME(CMACH, 'P')) THEN
+         DLAMCH = 2.2204460492503131D-16
+      ELSE IF (LSAME(CMACH, 'N')) THEN
+         DLAMCH = 53.0D0
+      ELSE IF (LSAME(CMACH, 'R')) THEN
+         DLAMCH = 1.0D0
+      ELSE IF (LSAME(CMACH, 'M')) THEN
+         DLAMCH = -1021.0D0
+      ELSE IF (LSAME(CMACH, 'U')) THEN
+         DLAMCH = 2.2250738585072014D-308
+      ELSE IF (LSAME(CMACH, 'L')) THEN
+         DLAMCH = 1024.0D0
+      ELSE IF (LSAME(CMACH, 'O')) THEN
+         DLAMCH = 1.7976931348623157D+308
+      ELSE
+         DLAMCH = 0.0D0
+      END IF
+      RETURN
+      END
+
+      LOGICAL FUNCTION DISNAN(DIN)
+      DOUBLE PRECISION DIN
+      DISNAN = (DIN .NE. DIN)
+      RETURN
+      END

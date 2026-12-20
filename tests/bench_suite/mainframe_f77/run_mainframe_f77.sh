@@ -7,7 +7,10 @@
 #     f77_blas (Netlib BLAS), f77_linpack (LINPACK+EISPACK),
 #     f77_fftpack (FFTPACK), f77_minpack (MINPACK), f77_sparskit (CSR SpMV+CG),
 #     f77_quadpack (QUADPACK), f77_rkf45 (ODE RKF45), f77_fitpack (Dierckx FITPACK),
-#     f77_shallow (NCAR Shallow-Water 2D PDE)
+#     f77_shallow (NCAR Shallow-Water 2D PDE), f77_odepack (LLNL DLSODE stiff ODE),
+#     f77_fishpack (NCAR HWSCRT elliptic PDE), f77_lapack (LAPACK Cholesky+LU),
+#     f77_eispack (EISPACK SVD+HQR2), f77_lbfgs (Nocedal L-BFGS),
+#     f77_slatec (SLATEC FNLIB special functions)
 #
 # Env knobs:
 #   ARCH=aarch64|x86_64   Target architecture (default: host arch)
@@ -276,6 +279,71 @@ fi
 # 9. NCAR Shallow-Water 2D Atmospheric PDE Stencil
 if want_bench f77_shallow; then
     run_one_f77 f77_shallow "$SCRIPT_DIR/bench_shallow.f"
+fi
+
+# 10. Netlib ODEPACK (LLNL DLSODE stiff BDF ODE solver)
+if want_bench f77_odepack; then
+    O="$UP/netlib_odepack"
+    run_one_f77 f77_odepack \
+        "$O/opkdmain.f" "$O/opkda1.f" "$O/opkda2.f" \
+        "$SCRIPT_DIR/bench_odepack.f"
+fi
+
+# 11. Netlib FISHPACK (NCAR HWSCRT/GENBUN direct 2D elliptic PDE solver)
+if want_bench f77_fishpack; then
+    FP="$UP/netlib_fishpack"
+    run_one_f77 f77_fishpack \
+        "$FP/hwscrt.f" "$FP/genbun.f" "$FP/poisd2.f" "$FP/poisn2.f" \
+        "$FP/poisp2.f" "$FP/cosgen.f" "$FP/merge.f" "$FP/tri3.f" \
+        "$FP/trix.f" "$FP/pimach.f" "$FP/epmach.f" "$FP/store.f" \
+        "$SCRIPT_DIR/bench_fishpack.f"
+fi
+
+# 12. Netlib LAPACK (blocked Level-3 BLAS Cholesky DPOTRF/DPOTRS + LU DGETRF/DGETRS)
+if want_bench f77_lapack; then
+    B="$UP/netlib_blas"
+    B3="$UP/netlib_blas_l3"
+    LP="$UP/netlib_lapack"
+    LU="$UP/netlib_lapack_util"
+    run_one_f77 f77_lapack \
+        "$B/daxpy.f" "$B/ddot.f" "$B/dgemv.f" "$B/dgemm.f" "$B/dtrsm.f" \
+        "$B/dscal.f" "$B/dswap.f" "$B/idamax.f" "$B/lsame.f" \
+        "$B3/dsyrk.f" "$B3/dtrmm.f" "$B3/dger.f" "$B3/dtrsv.f" \
+        "$SCRIPT_DIR/xerbla_f77.f" "$SCRIPT_DIR/lapack_aux_f77.f" \
+        "$LP/dpotrf.f" "$LP/dpotf2.f" "$LP/dpotrs.f" \
+        "$LP/dgetrf.f" "$LP/dgetf2.f" "$LP/dgetrs.f" "$LP/dlaswp.f" \
+        "$LU/ilaenv.f" "$LU/ieeeck.f" "$LU/iparmq.f" \
+        "$SCRIPT_DIR/bench_lapack.f"
+fi
+
+# 13. Netlib EISPACK (Golub-Reinsch SVD + unsymmetric QR eigenproblem HQR2)
+if want_bench f77_eispack; then
+    E0="$UP/netlib_eispack"
+    E1="$UP/netlib_eispack_full"
+    run_one_f77 f77_eispack \
+        "$E0/pythag.f" "$E1/svd.f" "$E1/balanc.f" "$E1/elmhes.f" \
+        "$E1/eltran.f" "$E1/hqr2.f" "$E1/balbak.f" "$E1/cdiv.f" \
+        "$SCRIPT_DIR/bench_eispack.f"
+fi
+
+# 14. Netlib L-BFGS (Jorge Nocedal limited-memory quasi-Newton optimization)
+if want_bench f77_lbfgs; then
+    LB="$UP/netlib_lbfgs"
+    run_one_f77 f77_lbfgs \
+        "$LB/lbfgs.f" \
+        "$SCRIPT_DIR/bench_lbfgs.f"
+fi
+
+# 15. Netlib SLATEC FNLIB (Bessel J0/J1/Y0/Y1, Gamma, Erf/Erfc, Airy Ai)
+if want_bench f77_slatec; then
+    SL="$UP/netlib_slatec_fn"
+    run_one_f77 f77_slatec \
+        "$SCRIPT_DIR/d1mach_f77.f" "$SCRIPT_DIR/slatec_stub_f77.f" \
+        "$SL/dbesj0.f" "$SL/dbesj1.f" "$SL/dbesy0.f" "$SL/dbesy1.f" \
+        "$SL/d9b0mp.f" "$SL/d9b1mp.f" "$SL/dcsevl.f" "$SL/initds.f" \
+        "$SL/dgamma.f" "$SL/d9lgmc.f" "$SL/dgamlm.f" "$SL/dlgams.f" "$SL/dlngam.f" \
+        "$SL/derf.f" "$SL/derfc.f" "$SL/dai.f" "$SL/d9aimp.f" "$SL/daie.f" \
+        "$SCRIPT_DIR/bench_slatec.f"
 fi
 
 BASE_F="${FLANG:+flang}"

@@ -1,0 +1,83 @@
+{ Copyright (c) 2026 Ummon Karpe
+  SPDX-License-Identifier: MIT
+  Secondary Algol 68RS Benchmark: DRA Malvern ctrans Denotation Translator
+  Exercises real UK DRA Algol 68RS compiler denotations.a68, incinstallation.a68,
+  centities.a68, and strops.a68 (Crown Copyright 1993, LICENCE-DRA). }
+
+PROGRAM bench_dra_denotations CONTEXT VOID USE standard, strops, centities, denotations
+BEGIN
+    VECTOR [] VECTOR [] CHAR dens = (
+        "a0004294967",
+        "a0000000001",
+        "r0003d14159265p02",
+        "r0000d00125n04",
+        "877553311",
+        "g1a2b3c4d",
+        "21011010111001010",
+        "432103210321",
+        "a987654321",
+        "r0012d34567p10"
+    );
+
+    VECTOR [] VECTOR [] CHAR rad_hex = (
+        "48 65 6c 6c 6f 20 41 6c 67 6f 6c 36 38",
+        "0a 0d 09 20 22 5c 27 7e 7f",
+        "30 31 32 33 34 35 36 37 38 39",
+        "41 42 43 44 45 46 47 48 49 4a",
+        "61 62 63 64 65 66 67 68 69 6a",
+        "21 40 23 24 25 5e 26 2a 28 29"
+    );
+
+    VECTOR [] VECTOR [] CHAR rad_oct = (
+        "101 102 103 104 105 106 107 110",
+        "012 015 040 042 134 047 176",
+        "060 061 062 063 064 065 066 067",
+        "141 142 143 144 145 146 147 150"
+    );
+
+    VECTOR [] VECTOR [] CHAR ctrl_strs = (
+        "Hello, ""Algol 68RS"" \world!",
+        "Line1" + REPR 10 + "Tab" + REPR 9 + "Nul" + REPR 0 + "End",
+        "'" ,
+        "C:\DRA\Malvern\ctrans\src\denotations.a68",
+        "Control: " + REPR 1 + REPR 7 + REPR 27 + REPR 127 + " done",
+        "Plain ASCII text with quotes ""here"" and ""there""."
+    );
+
+    PROC hash_str = (VECTOR [] CHAR s, INT h0) INT:
+    BEGIN
+        INT h := h0;
+        FOR k TO UPB s DO
+            h := (h * 31 + ABS s[k]) MOD 100000007
+        OD;
+        h
+    END;
+
+    INT acc := 0;
+    FOR round TO 160 DO
+        FOR i TO UPB dens DO
+            VECTOR [UPB dens[i]] CHAR buf := dens[i];
+            CFRAGMENT res = translate denotation(buf);
+            acc := hash_str(res, acc)
+        OD;
+        FOR i TO UPB rad_hex DO
+            VECTOR [UPB rad_hex[i]] CHAR buf := rad_hex[i];
+            VECTOR [] CHAR res = convert radix string(buf, 16);
+            acc := hash_str(res, acc)
+        OD;
+        FOR i TO UPB rad_oct DO
+            VECTOR [UPB rad_oct[i]] CHAR buf := rad_oct[i];
+            VECTOR [] CHAR res = convert radix string(buf, 8);
+            acc := hash_str(res, acc)
+        OD;
+        FOR i TO UPB ctrl_strs DO
+            VECTOR [UPB ctrl_strs[i]] CHAR buf := ctrl_strs[i];
+            RVC res = replace control chars(buf);
+            acc := hash_str(res, acc)
+        OD
+    OD;
+    print_str("CHK=");
+    print_int(acc);
+    newline
+END
+FINISH

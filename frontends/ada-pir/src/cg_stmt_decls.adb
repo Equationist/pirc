@@ -1384,6 +1384,32 @@ package body Cg_Stmt_Decls is
                TS    : constant TREE := D (SM_TYPE_SPEC, TID);
                Dummy : Type_Info;
             begin
+               -- Generic body completing an incomplete type from the generic spec: ensure both
+               -- the generic incomplete spec and its uncompleted instantiated clone map to TS.
+               if KIND (Item) = DN_TYPE_DECL and then not Is_Void_Tree (TID)
+                 and then KIND (TID) = DN_TYPE_ID
+                 and then not Is_Void_Tree (TS) and then KIND (TS) /= DN_INCOMPLETE
+                 and then not Tree_Maps.Is_Empty (Ctx.Generic_Subst)
+               then
+                  declare
+                     First_Id : constant TREE := D (SM_FIRST, TID);
+                  begin
+                     if not Is_Void_Tree (First_Id) and then First_Id /= TID then
+                        declare
+                           First_TS : constant TREE := D (SM_TYPE_SPEC, First_Id);
+                           Inst_TS  : TREE;
+                        begin
+                           if not Is_Void_Tree (First_TS) and then KIND (First_TS) = DN_INCOMPLETE then
+                              Inst_TS := Subst_Tree (Ctx, First_TS);
+                              if not Is_Void_Tree (Inst_TS) and then KIND (Inst_TS) = DN_INCOMPLETE then
+                                 Tree_Maps.Include (Ctx.Generic_Subst, Tree_Key (Inst_TS), TS);
+                              end if;
+                              Tree_Maps.Include (Ctx.Generic_Subst, Tree_Key (First_TS), TS);
+                           end if;
+                        end;
+                     end if;
+                  end;
+               end if;
                if not Is_Void_Tree (TS) then
                   Dummy := Get_Type_Info (Ctx, TS);
                   pragma Unreferenced (Dummy);
