@@ -389,9 +389,11 @@ bench: $(BIN)
 	PIRC=./$(BIN) bash tests/benchmarks/run_benchmarks.sh
 
 # M7.5: cc-pir frontend & 3-stage self-hosting bootstrap
-CC_PIR ?= frontends/cc-pir/cc-pir
-cc-pir:
+CC_PIR      ?= frontends/cc-pir/cc-pir
+CC_PIR_DEPS := $(wildcard frontends/cc-pir/*.c frontends/cc-pir/*.h frontends/cc-pir/platform/*.c frontends/cc-pir/platform/*.h)
+$(CC_PIR): $(CC_PIR_DEPS)
 	$(MAKE) -C frontends/cc-pir -f Makefile.pir
+cc-pir: $(CC_PIR)
 
 bootstrap: $(BIN) cc-pir
 	PIRC_SRCS="src/main.c $(CORE_SRCS)" sh tests/bootstrap/run_bootstrap.sh
@@ -576,13 +578,14 @@ test-f77: $(BIN_SAN) f77-pir
 # Build entire compiler suite (only Make, a bootstrap C compiler, linker/ar, and POSIX sh needed)
 suite: $(BIN) $(LD_BIN) $(BOOT_BIN) cc-pir f77-pir ada-pir blaise-pir fpc-pir hare-pir c2-pir c3-pir nim-pir v-pir zig-pir m2-pir o7-pir p5-pir a68-pir dmd-pir fbc-pir
 
-# Package prebuilt core toolchain tarballs + SHA256SUMS.txt for GitHub Releases.
-# - `make release` builds both aarch64-apple-darwin (on macOS, or on Linux with MACOS_SDK=...)
+# Package prebuilt self-hosted (-O3) core + full toolchain tarballs + SHA256SUMS.txt for GitHub Releases.
+# - `make release` builds both aarch64-apple-darwin (on macOS)
 #   and static x86_64-unknown-linux-musl (using SHA-256-pinned musl + pirld on macOS or Linux).
 # - Individual targets: `make release-macos-arm64`, `make release-linux-x64`.
 RELEASE_VERSION ?= 1.1.2
 RELEASE_DIR     ?= $(BUILD_DIR)/release
 RELEASE_CLANG   ?= clang
+RELEASE_OPT     ?= -O3
 MUSL_VERSION    := 1.2.5
 MUSL_URL        := https://musl.libc.org/releases/musl-$(MUSL_VERSION).tar.gz
 MUSL_MIRROR_URL := https://deb.debian.org/debian/pool/main/m/musl/musl_$(MUSL_VERSION).orig.tar.gz
@@ -591,34 +594,17 @@ MUSL_TARBALL    := $(RELEASE_DIR)/cache/musl-$(MUSL_VERSION).tar.gz
 MUSL_X64_DIR    := $(RELEASE_DIR)/musl-x86_64
 MUSL_X64_STAMP  := $(MUSL_X64_DIR)/.built
 
-LX64_OBJ_DIR    := $(RELEASE_DIR)/obj-linux-x64
-LX64_BIN_DIR    := $(RELEASE_DIR)/bin-linux-x64
-LX64_BASE_FLAGS := --target=x86_64-unknown-linux-musl -nostdinc -isystem $(MUSL_X64_DIR)/sysroot/include \
-                   -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -D_POSIX_C_SOURCE=200809L $(WARN) $(OPT) -Isrc
-LX64_C99_FLAGS  := -std=c99 $(LX64_BASE_FLAGS)
-LX64_C11_FLAGS  := -std=c11 $(LX64_BASE_FLAGS)
-LX64_CC_FLAGS   := --target=x86_64-unknown-linux-musl -nostdinc -isystem $(MUSL_X64_DIR)/sysroot/include \
-                   -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -DBOOTSTRAP_NO_LDOUBLE -Wno-switch $(OPT) -Ifrontends/cc-pir
-LX64_F77_F2C_FLAGS := --target=x86_64-unknown-linux-musl -nostdinc -isystem $(MUSL_X64_DIR)/sysroot/include \
-                      -fno-stack-protector -mno-red-zone -fno-pic -fno-pie $(OPT) \
-                      -Wno-parentheses -Wno-dangling-else -Wno-strict-prototypes \
-                      -Wno-logical-op-parentheses -Wno-shift-op-parentheses \
-                      -Wno-bitwise-op-parentheses -Wno-deprecated-non-prototype -Ifrontends/f77-pir
-LX64_F77_PIR_FLAGS := --target=x86_64-unknown-linux-musl -nostdinc -isystem $(MUSL_X64_DIR)/sysroot/include \
-                      -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 -D_POSIX_C_SOURCE=200809L $(OPT) \
-                      -Wall -Wextra -Werror -Wno-unused-parameter -DF77_PIR_REPO_ROOT=\"\" -Ifrontends/f77-pir
-LX64_CORE_OBJS  := $(patsubst %.c,$(LX64_OBJ_DIR)/%.o,$(CORE_SRCS))
-LX64_PIRC_OBJS  := $(LX64_OBJ_DIR)/src/main.o $(LX64_CORE_OBJS)
-LX64_LD_OBJS    := $(patsubst %.c,$(LX64_OBJ_DIR)/%.o,src/ld/ld_main.c $(LD_SRCS) $(OBJ_IO_SRCS))
-LX64_BOOT_OBJS  := $(patsubst %.c,$(LX64_OBJ_DIR)/%.o,$(BOOT_SRCS))
-CC_PIR_LX64_SRCS := \
+HOST_OS_NAME    := $(shell uname -s)
+HOST_ARCH_NAME  := $(shell uname -m)
+
+CC_PIR_COMMON_SRCS := \
 	frontends/cc-pir/alloc.c frontends/cc-pir/bitint.c frontends/cc-pir/codegen_pir.c \
 	frontends/cc-pir/hashmap.c frontends/cc-pir/main.c frontends/cc-pir/parse.c \
-	frontends/cc-pir/platform/linux-pir.c frontends/cc-pir/preprocess.c \
-	frontends/cc-pir/strings.c frontends/cc-pir/tokenize.c frontends/cc-pir/type.c \
-	frontends/cc-pir/unicode.c
-LX64_CC_OBJS    := $(patsubst %.c,$(LX64_OBJ_DIR)/%.o,$(CC_PIR_LX64_SRCS))
-F77_PIR_F2C_LX64_SRCS := \
+	frontends/cc-pir/preprocess.c frontends/cc-pir/strings.c frontends/cc-pir/tokenize.c \
+	frontends/cc-pir/type.c frontends/cc-pir/unicode.c
+CC_PIR_MACOS_SRCS := $(CC_PIR_COMMON_SRCS) frontends/cc-pir/platform/macos-arm64-pir.c
+CC_PIR_LX64_SRCS  := $(CC_PIR_COMMON_SRCS) frontends/cc-pir/platform/linux-pir.c
+F77_PIR_F2C_SRCS  := \
 	frontends/f77-pir/main.c frontends/f77-pir/init.c frontends/f77-pir/gram.c \
 	frontends/f77-pir/lex.c frontends/f77-pir/proc.c frontends/f77-pir/equiv.c \
 	frontends/f77-pir/data.c frontends/f77-pir/expr.c frontends/f77-pir/exec.c \
@@ -627,9 +613,115 @@ F77_PIR_F2C_LX64_SRCS := \
 	frontends/f77-pir/p1output.c frontends/f77-pir/put.c frontends/f77-pir/putpcc.c \
 	frontends/f77-pir/vax.c frontends/f77-pir/parse_args.c frontends/f77-pir/cds.c \
 	frontends/f77-pir/sysdep.c frontends/f77-pir/version.c
-F77_PIR_PIR_LX64_SRCS := \
-	frontends/f77-pir/pir_emit.c frontends/f77-pir/pir_data.c
-LX64_F77_OBJS   := $(patsubst %.c,$(LX64_OBJ_DIR)/%.o,$(F77_PIR_F2C_LX64_SRCS) $(F77_PIR_PIR_LX64_SRCS))
+F77_PIR_PIR_SRCS  := frontends/f77-pir/pir_emit.c frontends/f77-pir/pir_data.c
+
+# ---- macOS ARM64 self-hosted release build (Stage 0 -> Stage 1 -> Stage 2 at -O3) ----
+MACOS_S1_OBJ_DIR := $(RELEASE_DIR)/obj-s1-macos-arm64
+MACOS_S1_BIN_DIR := $(RELEASE_DIR)/bin-s1-macos-arm64
+MACOS_OBJ_DIR    := $(RELEASE_DIR)/obj-macos-arm64
+MACOS_BIN_DIR    := $(RELEASE_DIR)/bin-macos-arm64
+
+MACOS_S1_PIRC_OBJS := $(patsubst %.c,$(MACOS_S1_OBJ_DIR)/%.o,src/main.c $(CORE_SRCS))
+MACOS_S1_CC_OBJS   := $(patsubst %.c,$(MACOS_S1_OBJ_DIR)/%.o,$(CC_PIR_MACOS_SRCS))
+
+MACOS_PIRC_OBJS    := $(patsubst %.c,$(MACOS_OBJ_DIR)/%.o,src/main.c $(CORE_SRCS))
+MACOS_LD_OBJS      := $(patsubst %.c,$(MACOS_OBJ_DIR)/%.o,src/ld/ld_main.c $(LD_SRCS) $(OBJ_IO_SRCS))
+MACOS_BOOT_OBJS    := $(patsubst %.c,$(MACOS_OBJ_DIR)/%.o,$(BOOT_SRCS))
+MACOS_CC_OBJS      := $(patsubst %.c,$(MACOS_OBJ_DIR)/%.o,$(CC_PIR_MACOS_SRCS))
+MACOS_F77_OBJS     := $(patsubst %.c,$(MACOS_OBJ_DIR)/%.o,$(F77_PIR_F2C_SRCS) $(F77_PIR_PIR_SRCS))
+
+$(MACOS_S1_OBJ_DIR)/frontends/cc-pir/%.o: frontends/cc-pir/%.c $(BIN) $(CC_PIR)
+	@mkdir -p $(dir $@)
+	./$(CC_PIR) --pirc=./$(BIN) $(RELEASE_OPT) -Ifrontends/cc-pir -DBOOTSTRAP_NO_LDOUBLE -c $< -o $@
+
+$(MACOS_S1_OBJ_DIR)/%.o: %.c $(BIN) $(CC_PIR)
+	@mkdir -p $(dir $@)
+	./$(CC_PIR) --pirc=./$(BIN) $(RELEASE_OPT) -Isrc -D_POSIX_C_SOURCE=200809L -DBOOTSTRAP_NO_LDOUBLE -c $< -o $@
+
+$(MACOS_S1_BIN_DIR)/pirc: $(MACOS_S1_PIRC_OBJS)
+	@mkdir -p $(MACOS_S1_BIN_DIR)
+	$(CC) $(MACOS_S1_PIRC_OBJS) -lm -o $@
+
+$(MACOS_S1_BIN_DIR)/cc-pir: $(MACOS_S1_CC_OBJS)
+	@mkdir -p $(MACOS_S1_BIN_DIR)
+	$(CC) $(MACOS_S1_CC_OBJS) -o $@
+
+$(MACOS_OBJ_DIR)/frontends/cc-pir/%.o: frontends/cc-pir/%.c $(MACOS_S1_BIN_DIR)/pirc $(MACOS_S1_BIN_DIR)/cc-pir
+	@mkdir -p $(dir $@)
+	./$(MACOS_S1_BIN_DIR)/cc-pir --pirc=./$(MACOS_S1_BIN_DIR)/pirc $(RELEASE_OPT) -Ifrontends/cc-pir -DBOOTSTRAP_NO_LDOUBLE -c $< -o $@
+
+$(MACOS_OBJ_DIR)/frontends/f77-pir/pir_emit.o: frontends/f77-pir/pir_emit.c $(MACOS_S1_BIN_DIR)/pirc $(MACOS_S1_BIN_DIR)/cc-pir
+	@mkdir -p $(dir $@)
+	./$(MACOS_S1_BIN_DIR)/cc-pir --pirc=./$(MACOS_S1_BIN_DIR)/pirc $(RELEASE_OPT) -Ifrontends/f77-pir -D_POSIX_C_SOURCE=200809L -DF77_PIR_REPO_ROOT=\"\" -c $< -o $@
+
+$(MACOS_OBJ_DIR)/frontends/f77-pir/pir_data.o: frontends/f77-pir/pir_data.c $(MACOS_S1_BIN_DIR)/pirc $(MACOS_S1_BIN_DIR)/cc-pir
+	@mkdir -p $(dir $@)
+	./$(MACOS_S1_BIN_DIR)/cc-pir --pirc=./$(MACOS_S1_BIN_DIR)/pirc $(RELEASE_OPT) -Ifrontends/f77-pir -D_POSIX_C_SOURCE=200809L -c $< -o $@
+
+$(MACOS_OBJ_DIR)/frontends/f77-pir/%.o: frontends/f77-pir/%.c $(MACOS_S1_BIN_DIR)/pirc $(MACOS_S1_BIN_DIR)/cc-pir
+	@mkdir -p $(dir $@)
+	./$(MACOS_S1_BIN_DIR)/cc-pir --pirc=./$(MACOS_S1_BIN_DIR)/pirc $(RELEASE_OPT) -Ifrontends/f77-pir -c $< -o $@
+
+$(MACOS_OBJ_DIR)/%.o: %.c $(MACOS_S1_BIN_DIR)/pirc $(MACOS_S1_BIN_DIR)/cc-pir
+	@mkdir -p $(dir $@)
+	./$(MACOS_S1_BIN_DIR)/cc-pir --pirc=./$(MACOS_S1_BIN_DIR)/pirc $(RELEASE_OPT) -Isrc -D_POSIX_C_SOURCE=200809L -DBOOTSTRAP_NO_LDOUBLE -c $< -o $@
+
+$(MACOS_BIN_DIR)/pirc: $(MACOS_PIRC_OBJS)
+	@mkdir -p $(MACOS_BIN_DIR)
+	$(CC) $(MACOS_PIRC_OBJS) -lm -o $@
+
+$(MACOS_BIN_DIR)/pirld: $(MACOS_LD_OBJS)
+	@mkdir -p $(MACOS_BIN_DIR)
+	$(CC) $(MACOS_LD_OBJS) -o $@
+
+$(MACOS_BIN_DIR)/pirboot: $(MACOS_BOOT_OBJS)
+	@mkdir -p $(MACOS_BIN_DIR)
+	$(CC) $(MACOS_BOOT_OBJS) -lm -o $@
+
+$(MACOS_BIN_DIR)/cc-pir: $(MACOS_CC_OBJS)
+	@mkdir -p $(MACOS_BIN_DIR)
+	$(CC) $(MACOS_CC_OBJS) -o $@
+
+$(MACOS_BIN_DIR)/f77-pir: $(MACOS_F77_OBJS)
+	@mkdir -p $(MACOS_BIN_DIR)
+	$(CC) $(MACOS_F77_OBJS) -o $@
+
+# ---- Linux x86_64 static musl self-hosted release build (Stage 0 -> Stage 1 -> Stage 2 at -O3) ----
+LX64_S1_OBJ_DIR := $(RELEASE_DIR)/obj-s1-linux-x64
+LX64_S1_BIN_DIR := $(RELEASE_DIR)/bin-s1-linux-x64
+LX64_OBJ_DIR    := $(RELEASE_DIR)/obj-linux-x64
+LX64_BIN_DIR    := $(RELEASE_DIR)/bin-linux-x64
+
+LX64_MUSL_SYSINC := -nostdinc -isystem frontends/cc-pir/slimcc_headers/include -isystem $(MUSL_X64_DIR)/sysroot/include
+
+LX64_S1_PIRC_OBJS := $(patsubst %.c,$(LX64_S1_OBJ_DIR)/%.o,src/main.c $(CORE_SRCS))
+LX64_S1_LD_OBJS   := $(patsubst %.c,$(LX64_S1_OBJ_DIR)/%.o,src/ld/ld_main.c $(LD_SRCS) $(OBJ_IO_SRCS))
+LX64_S1_CC_OBJS   := $(patsubst %.c,$(LX64_S1_OBJ_DIR)/%.o,$(CC_PIR_LX64_SRCS))
+
+LX64_CORE_OBJS  := $(patsubst %.c,$(LX64_OBJ_DIR)/%.o,$(CORE_SRCS))
+LX64_PIRC_OBJS  := $(LX64_OBJ_DIR)/src/main.o $(LX64_CORE_OBJS)
+LX64_LD_OBJS    := $(patsubst %.c,$(LX64_OBJ_DIR)/%.o,src/ld/ld_main.c $(LD_SRCS) $(OBJ_IO_SRCS))
+LX64_BOOT_OBJS  := $(patsubst %.c,$(LX64_OBJ_DIR)/%.o,$(BOOT_SRCS))
+LX64_CC_OBJS    := $(patsubst %.c,$(LX64_OBJ_DIR)/%.o,$(CC_PIR_LX64_SRCS))
+LX64_F77_OBJS   := $(patsubst %.c,$(LX64_OBJ_DIR)/%.o,$(F77_PIR_F2C_SRCS) $(F77_PIR_PIR_SRCS))
+
+# Stage-2 compiler/linker used to emit the released static Linux x86_64 binaries:
+# - On Linux x86_64: Stage-1 self-hosted static musl cc-pir + pirc + pirld (native!).
+# - On macOS ARM64:  Stage-1 self-hosted macOS ARM64 cc-pir + pirc + Stage-2 pirld (cross!).
+# - On other hosts:  Stage-0 cc-pir + pirc + pirld.
+ifeq ($(HOST_OS_NAME)/$(HOST_ARCH_NAME),Linux/x86_64)
+  LX64_S2_PIRC   := $(LX64_S1_BIN_DIR)/pirc
+  LX64_S2_CC_PIR := $(LX64_S1_BIN_DIR)/cc-pir
+  LX64_S2_PIRLD  := $(LX64_S1_BIN_DIR)/pirld
+else ifeq ($(HOST_OS_NAME)/$(HOST_ARCH_NAME),Darwin/arm64)
+  LX64_S2_PIRC   := $(MACOS_S1_BIN_DIR)/pirc
+  LX64_S2_CC_PIR := $(MACOS_S1_BIN_DIR)/cc-pir
+  LX64_S2_PIRLD  := $(MACOS_BIN_DIR)/pirld
+else
+  LX64_S2_PIRC   := $(BIN)
+  LX64_S2_CC_PIR := $(CC_PIR)
+  LX64_S2_PIRLD  := $(LD_BIN)
+endif
 
 $(MUSL_X64_STAMP):
 	@set -e; \
@@ -676,77 +768,106 @@ $(MUSL_X64_STAMP):
 
 release-musl-x64: $(MUSL_X64_STAMP)
 
-$(LX64_OBJ_DIR)/frontends/cc-pir/%.o: frontends/cc-pir/%.c | $(MUSL_X64_STAMP)
+$(LX64_S1_OBJ_DIR)/frontends/cc-pir/%.o: frontends/cc-pir/%.c $(BIN) $(CC_PIR) | $(MUSL_X64_STAMP)
 	@mkdir -p $(dir $@)
-	$(RELEASE_CLANG) $(LX64_CC_FLAGS) -c $< -o $@
+	./$(CC_PIR) --target=x86_64-unknown-linux-gnu --pirc=./$(BIN) $(RELEASE_OPT) $(LX64_MUSL_SYSINC) -Ifrontends/cc-pir -DBOOTSTRAP_NO_LDOUBLE -c $< -o $@
 
-$(LX64_OBJ_DIR)/frontends/f77-pir/pir_emit.o: frontends/f77-pir/pir_emit.c | $(MUSL_X64_STAMP)
+$(LX64_S1_OBJ_DIR)/%.o: %.c $(BIN) $(CC_PIR) | $(MUSL_X64_STAMP)
 	@mkdir -p $(dir $@)
-	$(RELEASE_CLANG) $(LX64_F77_PIR_FLAGS) -c $< -o $@
+	./$(CC_PIR) --target=x86_64-unknown-linux-gnu --pirc=./$(BIN) $(RELEASE_OPT) $(LX64_MUSL_SYSINC) -Isrc -D_POSIX_C_SOURCE=200809L -DBOOTSTRAP_NO_LDOUBLE -c $< -o $@
 
-$(LX64_OBJ_DIR)/frontends/f77-pir/pir_data.o: frontends/f77-pir/pir_data.c | $(MUSL_X64_STAMP)
-	@mkdir -p $(dir $@)
-	$(RELEASE_CLANG) $(LX64_F77_PIR_FLAGS) -c $< -o $@
-
-$(LX64_OBJ_DIR)/frontends/f77-pir/%.o: frontends/f77-pir/%.c | $(MUSL_X64_STAMP)
-	@mkdir -p $(dir $@)
-	$(RELEASE_CLANG) $(LX64_F77_F2C_FLAGS) -c $< -o $@
-
-$(LX64_OBJ_DIR)/src/boot/%.o: src/boot/%.c | $(MUSL_X64_STAMP)
-	@mkdir -p $(dir $@)
-	$(RELEASE_CLANG) $(LX64_C11_FLAGS) -c $< -o $@
-
-$(LX64_OBJ_DIR)/%.o: %.c | $(MUSL_X64_STAMP)
-	@mkdir -p $(dir $@)
-	$(RELEASE_CLANG) $(LX64_C99_FLAGS) -c $< -o $@
-
-$(LX64_BIN_DIR)/pirc: $(LX64_PIRC_OBJS) $(LD_BIN) $(MUSL_X64_STAMP)
-	@mkdir -p $(LX64_BIN_DIR)
+$(LX64_S1_BIN_DIR)/pirc: $(LX64_S1_PIRC_OBJS) $(LD_BIN) $(MUSL_X64_STAMP)
+	@mkdir -p $(LX64_S1_BIN_DIR)
 	./$(LD_BIN) --format=elf -e _start \
+		$(MUSL_X64_DIR)/sysroot/lib/crt1.o $(MUSL_X64_DIR)/sysroot/lib/crti.o \
+		$(LX64_S1_PIRC_OBJS) \
+		$(MUSL_X64_DIR)/sysroot/lib/libc.a $(MUSL_X64_DIR)/sysroot/lib/crtn.o \
+		-o $@
+
+$(LX64_S1_BIN_DIR)/pirld: $(LX64_S1_LD_OBJS) $(LD_BIN) $(MUSL_X64_STAMP)
+	@mkdir -p $(LX64_S1_BIN_DIR)
+	./$(LD_BIN) --format=elf -e _start \
+		$(MUSL_X64_DIR)/sysroot/lib/crt1.o $(MUSL_X64_DIR)/sysroot/lib/crti.o \
+		$(LX64_S1_LD_OBJS) \
+		$(MUSL_X64_DIR)/sysroot/lib/libc.a $(MUSL_X64_DIR)/sysroot/lib/crtn.o \
+		-o $@
+
+$(LX64_S1_BIN_DIR)/cc-pir: $(LX64_S1_CC_OBJS) $(LD_BIN) $(MUSL_X64_STAMP)
+	@mkdir -p $(LX64_S1_BIN_DIR)
+	./$(LD_BIN) --format=elf -e _start \
+		$(MUSL_X64_DIR)/sysroot/lib/crt1.o $(MUSL_X64_DIR)/sysroot/lib/crti.o \
+		$(LX64_S1_CC_OBJS) \
+		$(MUSL_X64_DIR)/sysroot/lib/libc.a $(MUSL_X64_DIR)/sysroot/lib/crtn.o \
+		-o $@
+
+$(LX64_OBJ_DIR)/frontends/cc-pir/%.o: frontends/cc-pir/%.c $(LX64_S2_PIRC) $(LX64_S2_CC_PIR) | $(MUSL_X64_STAMP)
+	@mkdir -p $(dir $@)
+	./$(LX64_S2_CC_PIR) --target=x86_64-unknown-linux-gnu --pirc=./$(LX64_S2_PIRC) $(RELEASE_OPT) $(LX64_MUSL_SYSINC) -Ifrontends/cc-pir -DBOOTSTRAP_NO_LDOUBLE -c $< -o $@
+
+$(LX64_OBJ_DIR)/frontends/f77-pir/pir_emit.o: frontends/f77-pir/pir_emit.c $(LX64_S2_PIRC) $(LX64_S2_CC_PIR) | $(MUSL_X64_STAMP)
+	@mkdir -p $(dir $@)
+	./$(LX64_S2_CC_PIR) --target=x86_64-unknown-linux-gnu --pirc=./$(LX64_S2_PIRC) $(RELEASE_OPT) $(LX64_MUSL_SYSINC) -Ifrontends/f77-pir -D_POSIX_C_SOURCE=200809L -DF77_PIR_REPO_ROOT=\"\" -c $< -o $@
+
+$(LX64_OBJ_DIR)/frontends/f77-pir/pir_data.o: frontends/f77-pir/pir_data.c $(LX64_S2_PIRC) $(LX64_S2_CC_PIR) | $(MUSL_X64_STAMP)
+	@mkdir -p $(dir $@)
+	./$(LX64_S2_CC_PIR) --target=x86_64-unknown-linux-gnu --pirc=./$(LX64_S2_PIRC) $(RELEASE_OPT) $(LX64_MUSL_SYSINC) -Ifrontends/f77-pir -D_POSIX_C_SOURCE=200809L -c $< -o $@
+
+$(LX64_OBJ_DIR)/frontends/f77-pir/%.o: frontends/f77-pir/%.c $(LX64_S2_PIRC) $(LX64_S2_CC_PIR) | $(MUSL_X64_STAMP)
+	@mkdir -p $(dir $@)
+	./$(LX64_S2_CC_PIR) --target=x86_64-unknown-linux-gnu --pirc=./$(LX64_S2_PIRC) $(RELEASE_OPT) $(LX64_MUSL_SYSINC) -Ifrontends/f77-pir -c $< -o $@
+
+$(LX64_OBJ_DIR)/%.o: %.c $(LX64_S2_PIRC) $(LX64_S2_CC_PIR) | $(MUSL_X64_STAMP)
+	@mkdir -p $(dir $@)
+	./$(LX64_S2_CC_PIR) --target=x86_64-unknown-linux-gnu --pirc=./$(LX64_S2_PIRC) $(RELEASE_OPT) $(LX64_MUSL_SYSINC) -Isrc -D_POSIX_C_SOURCE=200809L -DBOOTSTRAP_NO_LDOUBLE -c $< -o $@
+
+$(LX64_BIN_DIR)/pirc: $(LX64_PIRC_OBJS) $(LX64_S2_PIRLD) $(MUSL_X64_STAMP)
+	@mkdir -p $(LX64_BIN_DIR)
+	./$(LX64_S2_PIRLD) --format=elf -e _start \
 		$(MUSL_X64_DIR)/sysroot/lib/crt1.o $(MUSL_X64_DIR)/sysroot/lib/crti.o \
 		$(LX64_PIRC_OBJS) \
 		$(MUSL_X64_DIR)/sysroot/lib/libc.a $(MUSL_X64_DIR)/sysroot/lib/crtn.o \
 		-o $@
 
-$(LX64_BIN_DIR)/pirld: $(LX64_LD_OBJS) $(LD_BIN) $(MUSL_X64_STAMP)
+$(LX64_BIN_DIR)/pirld: $(LX64_LD_OBJS) $(LX64_S2_PIRLD) $(MUSL_X64_STAMP)
 	@mkdir -p $(LX64_BIN_DIR)
-	./$(LD_BIN) --format=elf -e _start \
+	./$(LX64_S2_PIRLD) --format=elf -e _start \
 		$(MUSL_X64_DIR)/sysroot/lib/crt1.o $(MUSL_X64_DIR)/sysroot/lib/crti.o \
 		$(LX64_LD_OBJS) \
 		$(MUSL_X64_DIR)/sysroot/lib/libc.a $(MUSL_X64_DIR)/sysroot/lib/crtn.o \
 		-o $@
 
-$(LX64_BIN_DIR)/pirboot: $(LX64_BOOT_OBJS) $(LD_BIN) $(MUSL_X64_STAMP)
+$(LX64_BIN_DIR)/pirboot: $(LX64_BOOT_OBJS) $(LX64_S2_PIRLD) $(MUSL_X64_STAMP)
 	@mkdir -p $(LX64_BIN_DIR)
-	./$(LD_BIN) --format=elf -e _start \
+	./$(LX64_S2_PIRLD) --format=elf -e _start \
 		$(MUSL_X64_DIR)/sysroot/lib/crt1.o $(MUSL_X64_DIR)/sysroot/lib/crti.o \
 		$(LX64_BOOT_OBJS) \
 		$(MUSL_X64_DIR)/sysroot/lib/libc.a $(MUSL_X64_DIR)/sysroot/lib/crtn.o \
 		-o $@
 
-$(LX64_BIN_DIR)/cc-pir: $(LX64_CC_OBJS) $(LD_BIN) $(MUSL_X64_STAMP)
+$(LX64_BIN_DIR)/cc-pir: $(LX64_CC_OBJS) $(LX64_S2_PIRLD) $(MUSL_X64_STAMP)
 	@mkdir -p $(LX64_BIN_DIR)
-	./$(LD_BIN) --format=elf -e _start \
+	./$(LX64_S2_PIRLD) --format=elf -e _start \
 		$(MUSL_X64_DIR)/sysroot/lib/crt1.o $(MUSL_X64_DIR)/sysroot/lib/crti.o \
 		$(LX64_CC_OBJS) \
 		$(MUSL_X64_DIR)/sysroot/lib/libc.a $(MUSL_X64_DIR)/sysroot/lib/crtn.o \
 		-o $@
 
-$(LX64_BIN_DIR)/f77-pir: $(LX64_F77_OBJS) $(LD_BIN) $(MUSL_X64_STAMP)
+$(LX64_BIN_DIR)/f77-pir: $(LX64_F77_OBJS) $(LX64_S2_PIRLD) $(MUSL_X64_STAMP)
 	@mkdir -p $(LX64_BIN_DIR)
-	./$(LD_BIN) --format=elf -e _start \
+	./$(LX64_S2_PIRLD) --format=elf -e _start \
 		$(MUSL_X64_DIR)/sysroot/lib/crt1.o $(MUSL_X64_DIR)/sysroot/lib/crti.o \
 		$(LX64_F77_OBJS) \
 		$(MUSL_X64_DIR)/sysroot/lib/libc.a $(MUSL_X64_DIR)/sysroot/lib/crtn.o \
 		-o $@
 
 release-linux-x64: $(LX64_BIN_DIR)/pirc $(LX64_BIN_DIR)/pirld $(LX64_BIN_DIR)/pirboot $(LX64_BIN_DIR)/cc-pir $(LX64_BIN_DIR)/f77-pir
-	@RELEASE_CLANG="$(RELEASE_CLANG)" OPT="$(OPT)" MAKE="$(MAKE)" \
+	@RELEASE_CLANG="$(RELEASE_CLANG)" OPT="$(RELEASE_OPT)" MAKE="$(MAKE)" \
+		PIRC_SELFHOST="$(LX64_S2_PIRC)" CC_PIR_SELFHOST="$(LX64_S2_CC_PIR)" PIRLD_SELFHOST="$(LX64_S2_PIRLD)" \
 		sh scripts/package_release.sh linux-x64 "$(RELEASE_VERSION)" "$(RELEASE_DIR)"
 	@$(MAKE) --no-print-directory release-checksums
 
-release-macos-arm64:
-	@RELEASE_CLANG="$(RELEASE_CLANG)" OPT="$(OPT)" MAKE="$(MAKE)" \
+release-macos-arm64: $(MACOS_BIN_DIR)/pirc $(MACOS_BIN_DIR)/pirld $(MACOS_BIN_DIR)/pirboot $(MACOS_BIN_DIR)/cc-pir $(MACOS_BIN_DIR)/f77-pir
+	@RELEASE_CLANG="$(RELEASE_CLANG)" OPT="$(RELEASE_OPT)" MAKE="$(MAKE)" \
 		sh scripts/package_release.sh macos-arm64 "$(RELEASE_VERSION)" "$(RELEASE_DIR)"
 	@$(MAKE) --no-print-directory release-checksums
 

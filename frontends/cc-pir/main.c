@@ -154,7 +154,7 @@ static void append_pir_cap(const char *cap) {
 }
 
 static void append_native_pir_caps(void) {
-#if defined(__x86_64__) || defined(_M_X64)
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__CC_PIR__)
   uint32_t eax = 0u, ebx = 0u, ecx = 0u, edx = 0u;
   __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0u), "c"(0u));
   if (eax < 7u) return;
@@ -176,6 +176,44 @@ static void append_native_pir_caps(void) {
   bool has_avx512bw = ((ebx >> 30u) & 1u) != 0u;
   bool has_avx512vl = ((ebx >> 31u) & 1u) != 0u;
   if (os_zmm && has_avx512f && has_avx512dq && has_avx512bw && has_avx512vl &&
+      has_avx2 && has_fma && has_bmi2) {
+    append_pir_cap("x86-64-v4");
+  } else if (has_avx2 && has_fma && has_bmi2) {
+    append_pir_cap("x86-64-v3");
+  } else {
+    if (has_avx2) append_pir_cap("avx2");
+    if (has_fma)  append_pir_cap("fma");
+    if (has_bmi2) append_pir_cap("bmi2");
+  }
+#elif defined(__linux__) && (defined(__x86_64__) || defined(_M_X64))
+  FILE *fp = fopen("/proc/cpuinfo", "r");
+  if (!fp) return;
+  char line[4096];
+  bool has_avx2 = false, has_fma = false, has_bmi2 = false;
+  bool has_avx512f = false, has_avx512dq = false, has_avx512bw = false, has_avx512vl = false;
+  while (fgets(line, sizeof(line), fp)) {
+    if (strncmp(line, "flags", 5) != 0) continue;
+    char *colon = strchr(line, ':');
+    if (!colon) continue;
+    char *p = colon + 1;
+    while (*p) {
+      while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+      if (!*p) break;
+      char *tok = p;
+      while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
+      size_t n = (size_t)(p - tok);
+      if (n == 4 && memcmp(tok, "avx2", 4) == 0) has_avx2 = true;
+      else if (n == 3 && memcmp(tok, "fma", 3) == 0) has_fma = true;
+      else if (n == 4 && memcmp(tok, "bmi2", 4) == 0) has_bmi2 = true;
+      else if (n == 7 && memcmp(tok, "avx512f", 7) == 0) has_avx512f = true;
+      else if (n == 8 && memcmp(tok, "avx512dq", 8) == 0) has_avx512dq = true;
+      else if (n == 8 && memcmp(tok, "avx512bw", 8) == 0) has_avx512bw = true;
+      else if (n == 8 && memcmp(tok, "avx512vl", 8) == 0) has_avx512vl = true;
+    }
+    break;
+  }
+  fclose(fp);
+  if (has_avx512f && has_avx512dq && has_avx512bw && has_avx512vl &&
       has_avx2 && has_fma && has_bmi2) {
     append_pir_cap("x86-64-v4");
   } else if (has_avx2 && has_fma && has_bmi2) {
