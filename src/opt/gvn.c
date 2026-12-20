@@ -7932,8 +7932,8 @@ static bool gvn_diff_range_disjoint(int64_t dlo, int64_t dhi,
                                     uint32_t sz1, uint32_t sz2, uint32_t pbits) {
     if (dlo > dhi || sz1 == 0u || sz2 == 0u) return false;
     if (pbits == 64u) {
-        if ((uint64_t)sz1 >= (UINT64_C(1) << 62u) || (uint64_t)sz2 >= (UINT64_C(1) << 62u)) return false;
-        if (dlo >= (int64_t)sz1) return true; /* dhi <= INT64_MAX < 2^64 - sz2 */
+        /* sz1, sz2 are uint32_t (< 2^32), so dhi <= INT64_MAX < 2^64 - sz2. */
+        if (dlo >= (int64_t)sz1) return true;
         if (dhi <= -(int64_t)sz2 && dlo >= -INT64_MAX) return true;
         return false;
     }

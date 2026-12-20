@@ -2469,6 +2469,7 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
             bool allow_cold_evict = (ev_pass == 1u);
             for (uint32_t pi = 0u; pi < pool_len; ++pi) {
                 MPReg p = pool[pi];
+                if (p >= 64u) continue;
                 bool is_cs_p = (rc == MREG_CLASS_GP) ? is_callee_saved_gp(desc, p)
                                                      : is_callee_saved_fp(desc, p);
                 if (!allow_cold_evict) {

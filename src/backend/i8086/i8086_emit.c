@@ -868,16 +868,16 @@ static void emit_mir_inst(I8086Ctx *c, const MFunc *mf, const MInst *ins,
                 /* SI/DI shift/rotate by 8: use CL safely preserving CX */
                 x86_push(c, 1u);
                 x86_mov_ri8(c, 1u, 8u);
-                uint8_t ext = (ins->op == MI_X64_SHL_RI) ? 4u : (ins->op == MI_X64_SHR_RI) ? 5u
-                            : (ins->op == MI_X64_SAR_RI) ? 7u : (ins->op == MI_X64_ROL_RI) ? 0u : 1u;
+                uint8_t ext = (uint8_t)((ins->op == MI_X64_SHL_RI) ? 4u : (ins->op == MI_X64_SHR_RI) ? 5u
+                            : (ins->op == MI_X64_SAR_RI) ? 7u : (ins->op == MI_X64_ROL_RI) ? 0u : 1u);
                 const char *mn = (ins->op == MI_X64_SHL_RI) ? "shl" : (ins->op == MI_X64_SHR_RI) ? "shr"
                                : (ins->op == MI_X64_SAR_RI) ? "sar" : (ins->op == MI_X64_ROL_RI) ? "rol" : "ror";
                 x86_shift_cl(c, ext, mn, r, 2u);
                 x86_pop(c, 1u);
                 return;
             }
-            uint8_t ext = (ins->op == MI_X64_SHL_RI) ? 4u : (ins->op == MI_X64_SHR_RI) ? 5u
-                        : (ins->op == MI_X64_SAR_RI) ? 7u : (ins->op == MI_X64_ROL_RI) ? 0u : 1u;
+            uint8_t ext = (uint8_t)((ins->op == MI_X64_SHL_RI) ? 4u : (ins->op == MI_X64_SHR_RI) ? 5u
+                        : (ins->op == MI_X64_SAR_RI) ? 7u : (ins->op == MI_X64_ROL_RI) ? 0u : 1u);
             const char *mn = (ins->op == MI_X64_SHL_RI) ? "shl" : (ins->op == MI_X64_SHR_RI) ? "shr"
                            : (ins->op == MI_X64_SAR_RI) ? "sar" : (ins->op == MI_X64_ROL_RI) ? "rol" : "ror";
             for (uint32_t i = 0u; i < k; ++i) x86_shift1(c, ext, mn, r, ins->width);
