@@ -319,6 +319,45 @@ static void emit_inst_sparc64(void *vctx, const MFunc *mf, const MInst *ins) {
             break;
         }
 
+        case MI_T2_LD_IDX: {
+            MPReg d    = ins->ops[0].u.preg;
+            MPReg base = ins->ops[1].u.preg;
+            MPReg idx  = ins->ops[2].u.preg;
+            bool is_fp = (ins->aux_id == 1u || d >= 32u);
+            if (is_fp) {
+                fprintf(out, "\t%s [%s+%s], %s\n",
+                        (ins->width == 8u) ? "ldd" : "ld",
+                        sparc64_reg_name(base), sparc64_reg_name(idx), sparc64_reg_name(d));
+            } else {
+                const char *mn = (ins->width == 1u) ? (ins->is_signed ? "ldsb" : "ldub")
+                               : (ins->width == 2u) ? (ins->is_signed ? "ldsh" : "lduh")
+                               : (ins->width == 4u) ? (ins->is_signed ? "ldsw" : "lduw")
+                                                    : "ldx";
+                fprintf(out, "\t%s [%s+%s], %s\n", mn,
+                        sparc64_reg_name(base), sparc64_reg_name(idx), sparc64_reg_name(d));
+            }
+            break;
+        }
+
+        case MI_T2_ST_IDX: {
+            MPReg s    = ins->ops[0].u.preg;
+            MPReg base = ins->ops[1].u.preg;
+            MPReg idx  = ins->ops[2].u.preg;
+            bool is_fp = (ins->aux_id == 1u || s >= 32u);
+            if (is_fp) {
+                fprintf(out, "\t%s %s, [%s+%s]\n",
+                        (ins->width == 8u) ? "std" : "st",
+                        sparc64_reg_name(s), sparc64_reg_name(base), sparc64_reg_name(idx));
+            } else {
+                const char *mn = (ins->width == 1u) ? "stb"
+                               : (ins->width == 2u) ? "sth"
+                               : (ins->width == 4u) ? "stw" : "stx";
+                fprintf(out, "\t%s %s, [%s+%s]\n", mn,
+                        sparc64_reg_name(s), sparc64_reg_name(base), sparc64_reg_name(idx));
+            }
+            break;
+        }
+
         case MI_T2_VLD: {
             MPReg d = ins->ops[0].u.preg;
             MPReg base = ins->ops[1].u.preg;
@@ -1246,6 +1285,7 @@ static void sparc64_asm_rw_masks(const MInst *ins, uint64_t *out_rd, uint64_t *o
 static bool sparc64_asm_is_mem_op(const MInst *ins) {
     switch ((unsigned)ins->op) {
         case MI_T2_LD:       case MI_T2_ST:       case MI_T2_VLD:      case MI_T2_VST:
+        case MI_T2_LD_IDX:   case MI_T2_ST_IDX:
         case MI_T2_ATOMIC_RMW: case MI_T2_ATOMIC_CAS:
         case MI_T2_VMOV_G2S: case MI_T2_VMOV_S2G:
         case MI_T2_FCVT_I2F: case MI_T2_FCVT_F2I:
@@ -1318,6 +1358,9 @@ static bool sparc64_is_single_ds_insn(const MInst *ins) {
             bool unaligned = (ins->aux_width > 0u && ins->aux_width < ins->width);
             return !unaligned && fits_simm13(ins->ops[2].u.imm);
         }
+        case MI_T2_LD_IDX:
+        case MI_T2_ST_IDX:
+            return true;
         case MI_T2_VMOV_F:
             return ins->op_count >= 2u && ins->ops[0].kind == MOP_PREG &&
                    ins->ops[1].kind == MOP_PREG && ins->ops[0].u.preg != ins->ops[1].u.preg;

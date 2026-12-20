@@ -300,7 +300,7 @@ package body Cg_Stmt_Decls is
                VR : constant String :=
                  Emit_Typed_Scalar_Convert
                    (Ctx, To_String (V.Reg), V.Ada_Type, To_String (V.Pir_Type),
-                    Ada_T, DP, Check_Range => True);
+                    Ada_T, DP, Check_Range => True, Src_Exp => Init_Exp);
             begin
                Emit_Discriminant_Check (Ctx, VR, Ada_T, Is_Access => True);
                declare

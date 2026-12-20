@@ -1488,9 +1488,6 @@ static bool tailcall_is_native_eligible(const PirModule *mod, const PirTargetSpe
         fn->cabi_ret.kind != PIR_CABI_RET_NONE) {
         return false;
     }
-    if (target->arch != PIR_ARCH_ARM64 && target->arch != PIR_ARCH_X86_64) {
-        return false;
-    }
     if ((fn->attrs & (PIR_FATTR_RET_SIGNEXT | PIR_FATTR_RET_ZEROEXT)) != 0u) {
         return false;
     }

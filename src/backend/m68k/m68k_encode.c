@@ -540,16 +540,17 @@ static void enc_div_l(M68kEncCtx *ctx, bool is_signed, const M68kEa *src, uint8_
     emit_ea_ext(ctx, src, 4u);
 }
 
-static void enc_shift_l_imm(M68kEncCtx *ctx, bool is_left, bool is_logical, uint32_t step, uint8_t dst_d) {
+/* kind: 0 = arithmetic (as), 1 = logical (ls), 3 = rotate (ro). */
+static void enc_shift_l_imm(M68kEncCtx *ctx, bool is_left, uint32_t kind, uint32_t step, uint8_t dst_d) {
     uint32_t dr = is_left ? (1u << 8u) : 0u;
-    uint32_t tp = is_logical ? (1u << 3u) : 0u;
+    uint32_t tp = (kind & 3u) << 3u;
     uint32_t c3 = step & 7u;
     emit16(ctx, (uint16_t)(0xE080u | (c3 << 9u) | dr | tp | (dst_d & 7u)));
 }
 
-static void enc_shift_l_reg(M68kEncCtx *ctx, bool is_left, bool is_logical, uint8_t cnt_d, uint8_t dst_d) {
+static void enc_shift_l_reg(M68kEncCtx *ctx, bool is_left, uint32_t kind, uint8_t cnt_d, uint8_t dst_d) {
     uint32_t dr = is_left ? (1u << 8u) : 0u;
-    uint32_t tp = is_logical ? (1u << 3u) : 0u;
+    uint32_t tp = (kind & 3u) << 3u;
     emit16(ctx, (uint16_t)(0xE0A0u | ((uint32_t)(cnt_d & 7u) << 9u) | dr | tp | (dst_d & 7u)));
 }
 
@@ -776,7 +777,7 @@ static void emit_fp_binop(M68kEncCtx *ctx, uint8_t opm, MPReg dst, MPReg lhs, MP
     }
 }
 
-static void emit_shift_imm(M68kEncCtx *ctx, bool is_left, bool is_logical,
+static void emit_shift_imm(M68kEncCtx *ctx, bool is_left, uint32_t kind,
                            MPReg dst, MPReg src, uint32_t sh) {
     uint8_t d = m68k_dnum(dst);
     if (dst != src) {
@@ -786,21 +787,21 @@ static void emit_shift_imm(M68kEncCtx *ctx, bool is_left, bool is_logical,
     }
     while (sh > 0u) {
         uint32_t step = (sh > 8u) ? 8u : sh;
-        enc_shift_l_imm(ctx, is_left, is_logical, step, d);
+        enc_shift_l_imm(ctx, is_left, kind, step, d);
         sh -= step;
     }
 }
 
-static void emit_shift_reg(M68kEncCtx *ctx, bool is_left, bool is_logical,
+static void emit_shift_reg(M68kEncCtx *ctx, bool is_left, uint32_t kind,
                            MPReg dst, MPReg lhs, MPReg cnt) {
     uint8_t d = m68k_dnum(dst);
     if (dst == lhs) {
-        enc_shift_l_reg(ctx, is_left, is_logical, m68k_dnum(cnt), d);
+        enc_shift_l_reg(ctx, is_left, kind, m68k_dnum(cnt), d);
     } else if (dst != cnt) {
         M68kEa e_lhs = ea_preg(lhs);
         M68kEa e_dst = ea_dn(d);
         enc_move(ctx, 4u, &e_lhs, &e_dst);
-        enc_shift_l_reg(ctx, is_left, is_logical, m68k_dnum(cnt), d);
+        enc_shift_l_reg(ctx, is_left, kind, m68k_dnum(cnt), d);
     } else {
         MPReg tmp  = pick_tmp_d(dst, lhs, MREG_NONE);
         uint8_t td = m68k_dnum(tmp);
@@ -812,7 +813,7 @@ static void emit_shift_reg(M68kEncCtx *ctx, bool is_left, bool is_logical,
         enc_movea_l(ctx, &e_tmp, 0u);
         enc_move(ctx, 4u, &e_cnt, &e_tmp);
         enc_move(ctx, 4u, &e_lhs, &e_dst);
-        enc_shift_l_reg(ctx, is_left, is_logical, td, d);
+        enc_shift_l_reg(ctx, is_left, kind, td, d);
         enc_move(ctx, 4u, &e_a0, &e_tmp);
     }
 }
@@ -1298,27 +1299,31 @@ static bool encode_inst_m68k(M68kEncCtx *ctx, const MFunc *mf, const MInst *ins)
         }
 
         case MI_T2_SHLI:
-            emit_shift_imm(ctx, true, true, ins->ops[0].u.preg, ins->ops[1].u.preg, (uint32_t)ins->ops[2].u.imm);
+            emit_shift_imm(ctx, true, (ins->aux_id == 1u) ? 3u : 1u,
+                           ins->ops[0].u.preg, ins->ops[1].u.preg, (uint32_t)ins->ops[2].u.imm);
             return true;
 
         case MI_T2_LSRI:
-            emit_shift_imm(ctx, false, true, ins->ops[0].u.preg, ins->ops[1].u.preg, (uint32_t)ins->ops[2].u.imm);
+            emit_shift_imm(ctx, false, (ins->aux_id == 1u) ? 3u : 1u,
+                           ins->ops[0].u.preg, ins->ops[1].u.preg, (uint32_t)ins->ops[2].u.imm);
             return true;
 
         case MI_T2_ASRI:
-            emit_shift_imm(ctx, false, false, ins->ops[0].u.preg, ins->ops[1].u.preg, (uint32_t)ins->ops[2].u.imm);
+            emit_shift_imm(ctx, false, 0u, ins->ops[0].u.preg, ins->ops[1].u.preg, (uint32_t)ins->ops[2].u.imm);
             return true;
 
         case MI_T2_SHL:
-            emit_shift_reg(ctx, true, true, ins->ops[0].u.preg, ins->ops[1].u.preg, ins->ops[2].u.preg);
+            emit_shift_reg(ctx, true, (ins->aux_id == 1u) ? 3u : 1u,
+                           ins->ops[0].u.preg, ins->ops[1].u.preg, ins->ops[2].u.preg);
             return true;
 
         case MI_T2_LSR:
-            emit_shift_reg(ctx, false, true, ins->ops[0].u.preg, ins->ops[1].u.preg, ins->ops[2].u.preg);
+            emit_shift_reg(ctx, false, (ins->aux_id == 1u) ? 3u : 1u,
+                           ins->ops[0].u.preg, ins->ops[1].u.preg, ins->ops[2].u.preg);
             return true;
 
         case MI_T2_ASR:
-            emit_shift_reg(ctx, false, false, ins->ops[0].u.preg, ins->ops[1].u.preg, ins->ops[2].u.preg);
+            emit_shift_reg(ctx, false, 0u, ins->ops[0].u.preg, ins->ops[1].u.preg, ins->ops[2].u.preg);
             return true;
 
         case MI_T2_EXT: {

@@ -308,6 +308,12 @@ static uint32_t arm_usat(uint32_t rd, uint32_t sat_imm, uint32_t rn) {
     return 0xE6E00010u | ((sat_imm & 31u) << 16u) | ((rd & 15u) << 12u) | (rn & 15u);
 }
 
+static uint32_t arm_ssat(uint32_t rd, uint32_t sat, uint32_t rn, uint32_t asr_sh) {
+    uint32_t sh_bits = (asr_sh > 0u) ? (((asr_sh & 31u) << 7u) | (1u << 6u)) : 0u;
+    return 0xE6A00010u | (((sat - 1u) & 31u) << 16u)
+         | ((rd & 15u) << 12u) | sh_bits | (rn & 15u);
+}
+
 static uint32_t arm_b_delta(uint32_t cc, int32_t byte_delta) {
     uint32_t imm24 = ((uint32_t)(byte_delta - 8) >> 2u) & 0x00FFFFFFu;
     return (cc << 28u) | 0x0A000000u | imm24;
@@ -1276,6 +1282,9 @@ static bool encode_inst(Arm32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 emit32(ctx, arm_ubfx(dn, sn, imm & 0xFFu, (imm >> 8u) & 0xFFu));
             } else if (ins->aux_id == 6u) {
                 emit32(ctx, arm_usat(dn, (uint32_t)ins->ops[2].u.imm, sn));
+            } else if (ins->aux_id == 7u) {
+                uint32_t imm = (uint32_t)ins->ops[2].u.imm;
+                emit32(ctx, arm_ssat(dn, imm & 0xFFu, sn, (imm >> 8u) & 0xFFu));
             } else {
                 static const MPReg CANDS[4] = { T2_R12, T2_R11, T2_R10, T2_R0 };
                 MPReg t0 = MREG_NONE, t1 = MREG_NONE;
@@ -1346,21 +1355,66 @@ static bool encode_inst(Arm32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_T2_CMP_SELECT: {
             MPReg dr = ins->ops[0].u.preg, lhs = ins->ops[1].u.preg;
-            MPReg tr = ins->ops[3].u.preg, fr = ins->ops[4].u.preg;
+            const MOperand *top = &ins->ops[3], *fop = &ins->ops[4];
             MCond cc = (MCond)ins->aux_id;
             MCond inv = pir_asm_invert_cond(cc);
-            if (tr == fr) {
-                if (dr != tr) emit32(ctx, arm_mov_reg(ARM_CC_AL, 0u, gp_num(dr), gp_num(tr)));
+            bool same_arms = (top->kind == fop->kind) &&
+                             (top->kind == MOP_IMM ? (top->u.imm == fop->u.imm)
+                                                   : (top->u.preg == fop->u.preg));
+            if (same_arms) {
+                if (top->kind == MOP_IMM) {
+                    emit_li32(ctx, dr, (uint32_t)top->u.imm);
+                } else if (dr != top->u.preg) {
+                    emit32(ctx, arm_mov_reg(ARM_CC_AL, 0u, gp_num(dr), gp_num(top->u.preg)));
+                }
                 return true;
             }
-            if (ins->ops[2].kind == MOP_IMM) {
+            if (ins->aux_id2 == 1u) {
+                if (ins->ops[2].kind == MOP_IMM) {
+                    uint32_t imm = (uint32_t)ins->ops[2].u.imm;
+                    uint32_t imm12 = 0u;
+                    if (arm32_encode_imm12(imm, &imm12)) {
+                        emit32(ctx, arm_dp_imm(ARM_CC_AL, ARM_DP_TST, 1u, gp_num(lhs), 0u, imm12));
+                    } else {
+                        MPReg tmp = pick_tmp(lhs, lhs);
+                        emit_li32(ctx, tmp, imm);
+                        emit32(ctx, arm_dp_reg(ARM_CC_AL, ARM_DP_TST, 1u,
+                                               gp_num(lhs), 0u, gp_num(tmp), 0u, 0u));
+                    }
+                } else {
+                    emit32(ctx, arm_dp_reg(ARM_CC_AL, ARM_DP_TST, 1u,
+                                           gp_num(lhs), 0u, gp_num(ins->ops[2].u.preg), 0u, 0u));
+                }
+            } else if (ins->ops[2].kind == MOP_IMM) {
                 emit_cmp_imm32(ctx, lhs, (uint32_t)ins->ops[2].u.imm);
             } else {
                 emit32(ctx, arm_dp_reg(ARM_CC_AL, ARM_DP_CMP, 1u,
                                        gp_num(lhs), 0u, gp_num(ins->ops[2].u.preg), 0u, 0u));
             }
-            if (dr != tr) emit32(ctx, arm_mov_reg(arm_cond(cc), 0u, gp_num(dr), gp_num(tr)));
-            if (dr != fr) emit32(ctx, arm_mov_reg(arm_cond(inv), 0u, gp_num(dr), gp_num(fr)));
+            if (top->kind == MOP_IMM) {
+                uint32_t imm = (uint32_t)top->u.imm, imm12 = 0u;
+                if (arm32_encode_imm12(imm, &imm12)) {
+                    emit32(ctx, arm_dp_imm(arm_cond(cc), ARM_DP_MOV, 0u, 0u, gp_num(dr), imm12));
+                } else if (arm32_encode_imm12(~imm, &imm12)) {
+                    emit32(ctx, arm_dp_imm(arm_cond(cc), ARM_DP_MVN, 0u, 0u, gp_num(dr), imm12));
+                } else {
+                    return false;
+                }
+            } else if (dr != top->u.preg) {
+                emit32(ctx, arm_mov_reg(arm_cond(cc), 0u, gp_num(dr), gp_num(top->u.preg)));
+            }
+            if (fop->kind == MOP_IMM) {
+                uint32_t imm = (uint32_t)fop->u.imm, imm12 = 0u;
+                if (arm32_encode_imm12(imm, &imm12)) {
+                    emit32(ctx, arm_dp_imm(arm_cond(inv), ARM_DP_MOV, 0u, 0u, gp_num(dr), imm12));
+                } else if (arm32_encode_imm12(~imm, &imm12)) {
+                    emit32(ctx, arm_dp_imm(arm_cond(inv), ARM_DP_MVN, 0u, 0u, gp_num(dr), imm12));
+                } else {
+                    return false;
+                }
+            } else if (dr != fop->u.preg) {
+                emit32(ctx, arm_mov_reg(arm_cond(inv), 0u, gp_num(dr), gp_num(fop->u.preg)));
+            }
             return true;
         }
 
@@ -1880,6 +1934,7 @@ static bool encode_inst(Arm32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
 static bool arm32_try_emit_pred_alu_select(Arm32EncCtx *ctx, const MInst *alu, const MInst *sel,
                                            uint64_t live_after_sel) {
     if (sel->op != MI_T2_CMP_SELECT || sel->op_count < 5u) return false;
+    if (sel->ops[3].kind != MOP_PREG || sel->ops[4].kind != MOP_PREG) return false;
     MPReg dr  = sel->ops[0].u.preg;
     MPReg lhs = sel->ops[1].u.preg;
     MPReg tr  = sel->ops[3].u.preg;
@@ -1893,7 +1948,11 @@ static bool arm32_try_emit_pred_alu_select(Arm32EncCtx *ctx, const MInst *alu, c
         if (tmp == sel->ops[2].u.preg) return false;
     } else if (sel->ops[2].kind == MOP_IMM) {
         uint32_t cv = (uint32_t)sel->ops[2].u.imm;
-        if (!arm32_is_imm12(cv) && !(cv != 0u && arm32_is_imm12(0u - cv))) return false;
+        if (sel->aux_id2 == 1u) {
+            if (!arm32_is_imm12(cv)) return false;
+        } else if (!arm32_is_imm12(cv) && !(cv != 0u && arm32_is_imm12(0u - cv))) {
+            return false;
+        }
     } else {
         return false;
     }
@@ -1972,7 +2031,16 @@ static bool arm32_try_emit_pred_alu_select(Arm32EncCtx *ctx, const MInst *alu, c
             return false;
     }
 
-    if (sel->ops[2].kind == MOP_IMM) {
+    if (sel->aux_id2 == 1u) {
+        if (sel->ops[2].kind == MOP_IMM) {
+            uint32_t imm12 = 0u;
+            if (!arm32_encode_imm12((uint32_t)sel->ops[2].u.imm, &imm12)) return false;
+            emit32(ctx, arm_dp_imm(ARM_CC_AL, ARM_DP_TST, 1u, gp_num(lhs), 0u, imm12));
+        } else {
+            emit32(ctx, arm_dp_reg(ARM_CC_AL, ARM_DP_TST, 1u,
+                                   gp_num(lhs), 0u, gp_num(sel->ops[2].u.preg), 0u, 0u));
+        }
+    } else if (sel->ops[2].kind == MOP_IMM) {
         emit_cmp_imm32(ctx, lhs, (uint32_t)sel->ops[2].u.imm);
     } else {
         emit32(ctx, arm_dp_reg(ARM_CC_AL, ARM_DP_CMP, 1u,
@@ -2387,7 +2455,9 @@ static bool arm32_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, co
                     MPReg tv = MREG_NONE, fv = MREG_NONE;
                     if (i3->op == MI_T2_SELECT && i3->ops[0].u.preg == d && i3->ops[1].u.preg == d) {
                         ok_sel = true; tv = i3->ops[2].u.preg; fv = i3->ops[3].u.preg;
-                    } else if (i3->op == MI_T2_CMP_SELECT && i3->ops[0].u.preg == d &&
+                    } else if (i3->op == MI_T2_CMP_SELECT && i3->aux_id2 == 0u &&
+                               i3->ops[3].kind == MOP_PREG && i3->ops[4].kind == MOP_PREG &&
+                               i3->ops[0].u.preg == d &&
                                i3->ops[1].u.preg == d && i3->ops[2].kind == MOP_IMM &&
                                i3->ops[2].u.imm == 0 &&
                                ((MCond)i3->aux_id == MCOND_NE || (MCond)i3->aux_id == MCOND_EQ)) {
@@ -2474,9 +2544,29 @@ static bool arm32_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, co
 
             /* 7. Coalesce consecutive MI_T2_CMP_SELECT sharing identical compare. */
             if (ins->op == MI_T2_CMP_SELECT && j + 1u < ninst && !skip[j + 1u] &&
+                ins->aux_id2 == insts[j + 1u].aux_id2 &&
+                ins->ops[3].kind == MOP_PREG && ins->ops[4].kind == MOP_PREG &&
+                insts[j + 1u].ops[3].kind == MOP_PREG && insts[j + 1u].ops[4].kind == MOP_PREG &&
                 arm32_cmp_select_same_cmp(ins, &insts[j + 1u])) {
                 const MInst *sel2 = &insts[j + 1u];
-                if (ins->ops[2].kind == MOP_IMM) {
+                if (ins->aux_id2 == 1u) {
+                    if (ins->ops[2].kind == MOP_IMM) {
+                        uint32_t imm = (uint32_t)ins->ops[2].u.imm, imm12 = 0u;
+                        if (arm32_encode_imm12(imm, &imm12)) {
+                            emit32(ctx, arm_dp_imm(ARM_CC_AL, ARM_DP_TST, 1u,
+                                                   gp_num(ins->ops[1].u.preg), 0u, imm12));
+                        } else {
+                            MPReg tmp = pick_tmp(ins->ops[1].u.preg, ins->ops[1].u.preg);
+                            emit_li32(ctx, tmp, imm);
+                            emit32(ctx, arm_dp_reg(ARM_CC_AL, ARM_DP_TST, 1u,
+                                                   gp_num(ins->ops[1].u.preg), 0u, gp_num(tmp), 0u, 0u));
+                        }
+                    } else {
+                        emit32(ctx, arm_dp_reg(ARM_CC_AL, ARM_DP_TST, 1u,
+                                               gp_num(ins->ops[1].u.preg), 0u,
+                                               gp_num(ins->ops[2].u.preg), 0u, 0u));
+                    }
+                } else if (ins->ops[2].kind == MOP_IMM) {
                     emit_cmp_imm32(ctx, ins->ops[1].u.preg, (uint32_t)ins->ops[2].u.imm);
                 } else {
                     emit32(ctx, arm_dp_reg(ARM_CC_AL, ARM_DP_CMP, 1u,

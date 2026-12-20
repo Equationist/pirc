@@ -402,11 +402,25 @@ static bool encode_inst(Ppc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_PPC_DIVWU:  emit32(ctx, ppc_x(31u, gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg), gp_num(ins->ops[2].u.preg), ins->width == 8u ? 457u : 459u, 0u)); return true;
 
         /* Logical & shift X-form: (RS@21, RA@16, RB@11) */
-        case MI_PPC_AND:  emit32(ctx, ppc_x(31u, gp_num(ins->ops[1].u.preg), gp_num(ins->ops[0].u.preg), gp_num(ins->ops[2].u.preg), 28u, 0u)); return true;
+        case MI_PPC_AND:  emit32(ctx, ppc_x(31u, gp_num(ins->ops[1].u.preg), gp_num(ins->ops[0].u.preg), gp_num(ins->ops[2].u.preg), ins->aux_id == 1u ? 60u : 28u, 0u)); return true;
         case MI_PPC_OR:   emit32(ctx, ppc_x(31u, gp_num(ins->ops[1].u.preg), gp_num(ins->ops[0].u.preg), gp_num(ins->ops[2].u.preg), 444u, 0u)); return true;
         case MI_PPC_XOR:  emit32(ctx, ppc_x(31u, gp_num(ins->ops[1].u.preg), gp_num(ins->ops[0].u.preg), gp_num(ins->ops[2].u.preg), 316u, 0u)); return true;
         case MI_PPC_NOR:  emit32(ctx, ppc_x(31u, gp_num(ins->ops[1].u.preg), gp_num(ins->ops[0].u.preg), gp_num(ins->ops[2].u.preg), 124u, 0u)); return true;
-        case MI_PPC_SLW:  emit32(ctx, ppc_x(31u, gp_num(ins->ops[1].u.preg), gp_num(ins->ops[0].u.preg), gp_num(ins->ops[2].u.preg), ins->width == 8u ? 27u : 24u, 0u)); return true;
+        case MI_PPC_SLW: {
+            uint32_t ra = gp_num(ins->ops[0].u.preg), rs = gp_num(ins->ops[1].u.preg), rb = gp_num(ins->ops[2].u.preg);
+            if (ins->aux_id == 1u) {
+                if (ins->width == 8u) {
+                    /* rldcl ra, rs, rb, 0 (MDS-form: op=30, RS@21, RA@16, RB@11, mb=0@5, xo=8@1) */
+                    emit32(ctx, (30u << 26u) | (rs << 21u) | (ra << 16u) | (rb << 11u) | (8u << 1u));
+                } else {
+                    /* rlwnm ra, rs, rb, 0, 31 (M-form: op=23) */
+                    emit32(ctx, ppc_m(23u, rs, ra, rb, 0u, 31u));
+                }
+            } else {
+                emit32(ctx, ppc_x(31u, rs, ra, rb, ins->width == 8u ? 27u : 24u, 0u));
+            }
+            return true;
+        }
         case MI_PPC_SRW:  emit32(ctx, ppc_x(31u, gp_num(ins->ops[1].u.preg), gp_num(ins->ops[0].u.preg), gp_num(ins->ops[2].u.preg), ins->width == 8u ? 539u : 536u, 0u)); return true;
         case MI_PPC_SRAW: emit32(ctx, ppc_x(31u, gp_num(ins->ops[1].u.preg), gp_num(ins->ops[0].u.preg), gp_num(ins->ops[2].u.preg), ins->width == 8u ? 794u : 792u, 0u)); return true;
 
@@ -652,6 +666,26 @@ static bool encode_inst(Ppc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_PPC_FSUB: emit32(ctx, ppc_a(ins->width == 4u ? 59u : 63u, fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg), fp_num(ins->ops[2].u.preg), 0u, 20u)); return true;
         case MI_PPC_FMUL: emit32(ctx, ppc_a(ins->width == 4u ? 59u : 63u, fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg), 0u, fp_num(ins->ops[2].u.preg), 25u)); return true;
         case MI_PPC_FDIV: emit32(ctx, ppc_a(ins->width == 4u ? 59u : 63u, fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg), fp_num(ins->ops[2].u.preg), 0u, 18u)); return true;
+        case MI_T2_FMADD: {
+            uint32_t op  = (ins->width == 4u) ? 59u : 63u;
+            uint32_t frt = fp_num(ins->ops[0].u.preg);
+            uint32_t fra = fp_num(ins->ops[1].u.preg);
+            uint32_t frc = fp_num(ins->ops[2].u.preg);
+            uint32_t frb = fp_num(ins->ops[3].u.preg);
+            uint32_t xo  = (ins->aux_id == 1u) ? 28u
+                         : (ins->aux_id == 2u) ? 31u
+                         : (ins->aux_id == 3u) ? 30u : 29u;
+            emit32(ctx, ppc_a(op, frt, fra, frb, frc, xo));
+            return true;
+        }
+        case MI_T2_BITOP: {
+            uint32_t ra = gp_num(ins->ops[0].u.preg), rs = gp_num(ins->ops[1].u.preg);
+            uint32_t xo = (ins->aux_id == 4u)
+                        ? (ins->width == 8u ? 506u : 378u)  /* popcntd / popcntw */
+                        : (ins->width == 8u ? 58u  : 26u);  /* cntlzd  / cntlzw  */
+            emit32(ctx, ppc_x(31u, rs, ra, 0u, xo, 0u));
+            return true;
+        }
         case MI_PPC_FNEG:  emit32(ctx, ppc_x(63u, fp_num(ins->ops[0].u.preg), 0u, fp_num(ins->ops[1].u.preg), 40u, 0u)); return true;
         case MI_PPC_FABS:  emit32(ctx, ppc_x(63u, fp_num(ins->ops[0].u.preg), 0u, fp_num(ins->ops[1].u.preg), 264u, 0u)); return true;
         case MI_PPC_FSQRT: emit32(ctx, ppc_a(ins->width == 4u ? 59u : 63u, fp_num(ins->ops[0].u.preg), 0u, fp_num(ins->ops[1].u.preg), 0u, 22u)); return true;
@@ -1109,6 +1143,15 @@ static bool encode_inst(Ppc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             emit32(ctx, ppc_xx3(32u + fp_num(ins->ops[0].u.preg),
                                 32u + fp_num(ins->ops[1].u.preg),
                                 32u + fp_num(ins->ops[2].u.preg), xo));
+            return true;
+        }
+
+        case MI_VEC_FMA: {
+            bool dp = (ins->arr == MARR_2D);
+            emit32(ctx, ppc_xx3(32u + fp_num(ins->ops[0].u.preg),
+                                32u + fp_num(ins->ops[1].u.preg),
+                                32u + fp_num(ins->ops[2].u.preg),
+                                dp ? 97u : 65u)); /* xvmaddadp / xvmaddasp */
             return true;
         }
 

@@ -712,6 +712,165 @@ static bool rv64_can_reduce_mul_const(uint64_t k, uint8_t w) {
     return false;
 }
 
+/* True if `op` is a vector splat of integer 0 (so add(splat 0, wmul) lowers directly to vwmul.vv). */
+static bool rv64_is_vec_zero_splat(const Rv64ISelCtx *c, const PirValueId *alias,
+                                   const PirOperand *op) {
+    if (!op || op->kind != PIR_OPER_VAL || op->u.val >= c->fn->values.len) return false;
+    PirValueId v = alias ? rv64_canon_val(alias, op->u.val) : op->u.val;
+    PirInstId iid = c->val_def_inst[v];
+    if (iid == PIR_INVALID_ID) return false;
+    const PirInst *sp = &c->fn->insts.data[iid];
+    if (sp->op != PIR_OP_SPLAT || sp->operand_count != 1u) return false;
+    uint64_t val = 0u;
+    if (rv64_eval_const_u64(c, &sp->operands[0], &val) && val == 0u) return true;
+    return false;
+}
+
+/* Match RV64 RVV widening multiply:
+ *   mul.<vN x i(2W)>(sext(a), sext(b)) -> vwmul.vv
+ *   mul.<vN x i(2W)>(zext(a), zext(b)) -> vwmulu.vv */
+static bool rv64_match_vec_wmul(const Rv64ISelCtx *c, const PirValueId *alias,
+                                const PirInst *ml, PirOperand *out_a, PirOperand *out_b,
+                                bool *out_is_signed, PirInstId *out_ea_iid,
+                                PirInstId *out_eb_iid) {
+    if (!c->target || c->target->arch != PIR_ARCH_RV64 || c->target->caps.max_simd_bits < 128u) {
+        return false;
+    }
+    if (ml->op != PIR_OP_MUL || ml->operand_count != 2u ||
+        ml->ty.kind != PIR_TYPE_VECTOR ||
+        (ml->flags & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) != 0u ||
+        !pir_scalar_is_int(pir_vec_elem_scalar(ml->ty.u.vec))) {
+        return false;
+    }
+    MVecArr darr = pir_isel_vec_to_arr(ml->ty.u.vec);
+    uint8_t d_eb = pir_isel_vec_arr_elem_bytes(darr);
+    uint8_t d_ln = pir_isel_vec_arr_lanes(darr);
+    uint8_t d_mb = pir_isel_vec_arr_mem_bytes(darr);
+    if (d_eb != 2u && d_eb != 4u && d_eb != 8u) return false;
+    if ((uint32_t)d_mb * 8u > c->target->caps.max_simd_bits) return false;
+
+    uint32_t nv = c->fn->values.len;
+    if (ml->operands[0].kind != PIR_OPER_VAL || ml->operands[1].kind != PIR_OPER_VAL ||
+        ml->operands[0].u.val >= nv || ml->operands[1].u.val >= nv) {
+        return false;
+    }
+    PirValueId ev0 = alias ? rv64_canon_val(alias, ml->operands[0].u.val) : ml->operands[0].u.val;
+    PirValueId ev1 = alias ? rv64_canon_val(alias, ml->operands[1].u.val) : ml->operands[1].u.val;
+    PirInstId ei0 = c->val_def_inst[ev0];
+    PirInstId ei1 = c->val_def_inst[ev1];
+    if (ei0 == PIR_INVALID_ID || ei1 == PIR_INVALID_ID) return false;
+    const PirInst *e0 = &c->fn->insts.data[ei0];
+    const PirInst *e1 = &c->fn->insts.data[ei1];
+    bool both_s = (e0->op == PIR_OP_SEXT && e1->op == PIR_OP_SEXT);
+    bool both_u = (e0->op == PIR_OP_ZEXT && e1->op == PIR_OP_ZEXT);
+    if (!both_s && !both_u) return false;
+    if (e0->operand_count != 1u || e1->operand_count != 1u ||
+        e0->operands[0].type.kind != PIR_TYPE_VECTOR ||
+        e1->operands[0].type.kind != PIR_TYPE_VECTOR ||
+        !pir_type_eq(e0->operands[0].type, e1->operands[0].type)) {
+        return false;
+    }
+    MVecArr sarr = pir_isel_vec_to_arr(e0->operands[0].type.u.vec);
+    if (pir_isel_vec_arr_lanes(sarr) != d_ln ||
+        pir_isel_vec_arr_elem_bytes(sarr) * 2u != d_eb ||
+        (uint32_t)pir_isel_vec_arr_mem_bytes(sarr) * 16u > c->target->caps.max_simd_bits) {
+        return false;
+    }
+    if (out_a)         *out_a         = e0->operands[0];
+    if (out_b)         *out_b         = e1->operands[0];
+    if (out_is_signed) *out_is_signed = both_s;
+    if (out_ea_iid)    *out_ea_iid    = ei0;
+    if (out_eb_iid)    *out_eb_iid    = ei1;
+    return true;
+}
+
+/* Match register-only 128b->64b vector half-split:
+ *   bitcast.<v64>(extract.v2f64/v2i64([bitcast.v2f64/v2i64](src_v128), 0|1))
+ * Avoids vector->FP->vector bounces in Wave 3A's v8i16 -> 2x v4i16 splits. */
+static bool rv64_match_vec_half_extract(const Rv64ISelCtx *c, const PirValueId *alias,
+                                        const PirInst *inst, PirOperand *out_src,
+                                        uint32_t *out_lane) {
+    if (!c->target || c->target->arch != PIR_ARCH_RV64 || c->target->caps.max_simd_bits < 128u) {
+        return false;
+    }
+    if (inst->op != PIR_OP_BITCAST || inst->operand_count != 1u ||
+        inst->ty.kind != PIR_TYPE_VECTOR || pir_vec_bits(inst->ty.u.vec) != 64u) {
+        return false;
+    }
+    uint32_t nv = c->fn->values.len;
+    if (inst->operands[0].kind != PIR_OPER_VAL || inst->operands[0].u.val >= nv) return false;
+    PirValueId exv = alias ? rv64_canon_val(alias, inst->operands[0].u.val)
+                           : inst->operands[0].u.val;
+    PirInstId exiid = c->val_def_inst[exv];
+    if (exiid == PIR_INVALID_ID) return false;
+    const PirInst *ex = &c->fn->insts.data[exiid];
+    if (ex->op != PIR_OP_EXTRACT || ex->operand_count != 1u ||
+        ex->ty.kind != PIR_TYPE_VECTOR ||
+        (ex->ty.u.vec != PIR_VEC_V2F64 && ex->ty.u.vec != PIR_VEC_V2I64) ||
+        ex->imm_u64 > 1u ||
+        ex->operands[0].kind != PIR_OPER_VAL || ex->operands[0].u.val >= nv) {
+        return false;
+    }
+    PirOperand src_op = ex->operands[0];
+    PirValueId bcv = alias ? rv64_canon_val(alias, src_op.u.val) : src_op.u.val;
+    PirInstId bciid = c->val_def_inst[bcv];
+    if (bciid != PIR_INVALID_ID) {
+        const PirInst *bc = &c->fn->insts.data[bciid];
+        if (bc->op == PIR_OP_BITCAST && bc->operand_count == 1u &&
+            bc->operands[0].kind == PIR_OPER_VAL && bc->operands[0].u.val < nv &&
+            bc->operands[0].type.kind == PIR_TYPE_VECTOR &&
+            pir_vec_bits(bc->operands[0].type.u.vec) == 128u) {
+            src_op = bc->operands[0];
+        }
+    }
+    if (out_src)  *out_src  = src_op;
+    if (out_lane) *out_lane = (uint32_t)ex->imm_u64;
+    return true;
+}
+
+/* Match RV64 RVV widening multiply-accumulate:
+ *   add.<vN x i(2W)>(acc, mul.<vN x i(2W)>(sext(a), sext(b))) -> vwmacc.vv
+ *   add.<vN x i(2W)>(acc, mul.<vN x i(2W)>(zext(a), zext(b))) -> vwmaccu.vv
+ * Supports v4i32<-v4i16, v8i16<-v8i8, v2i64<-v2i32 (and 256/512-bit equivalents). */
+static bool rv64_match_vec_wmacc(const Rv64ISelCtx *c, uint32_t cur_blk, const PirValueId *alias,
+                                 const PirInst *inst, bool allow_fused,
+                                 PirOperand *out_acc, PirOperand *out_a, PirOperand *out_b,
+                                 bool *out_is_signed, PirInstId *out_mul_iid,
+                                 PirInstId *out_ea_iid, PirInstId *out_eb_iid) {
+    if (!c->target || c->target->arch != PIR_ARCH_RV64 || c->target->caps.max_simd_bits < 128u) {
+        return false;
+    }
+    if (inst->op != PIR_OP_ADD || inst->operand_count != 2u ||
+        inst->ty.kind != PIR_TYPE_VECTOR ||
+        (inst->flags & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) != 0u ||
+        !pir_scalar_is_int(pir_vec_elem_scalar(inst->ty.u.vec))) {
+        return false;
+    }
+
+    uint32_t nv = c->fn->values.len;
+    for (uint32_t side = 0u; side < 2u; ++side) {
+        if (inst->operands[side].kind != PIR_OPER_VAL || inst->operands[side].u.val >= nv) continue;
+        PirValueId mv = alias ? rv64_canon_val(alias, inst->operands[side].u.val)
+                              : inst->operands[side].u.val;
+        PirInstId miid = c->val_def_inst[mv];
+        if (miid == PIR_INVALID_ID || c->val_def_blk[mv] != cur_blk ||
+            c->is_fusion_root[miid] ||
+            (allow_fused ? !c->inst_fused[miid] : (c->inst_fused[miid] || c->val_uses[mv] != 1u))) {
+            continue;
+        }
+        const PirInst *ml = &c->fn->insts.data[miid];
+        if (!pir_type_eq(ml->ty, inst->ty)) continue;
+        if (!rv64_match_vec_wmul(c, alias, ml, out_a, out_b, out_is_signed,
+                                 out_ea_iid, out_eb_iid)) {
+            continue;
+        }
+        if (out_acc)     *out_acc     = inst->operands[1u - side];
+        if (out_mul_iid) *out_mul_iid = miid;
+        return true;
+    }
+    return false;
+}
+
 static void rv64_recompute_uses(Rv64ISelCtx *c, const PirValueId *alias) {
     const PirFunction *fn = c->fn;
     uint32_t nv = fn->values.len;
@@ -781,6 +940,39 @@ static void rv64_recompute_uses(Rv64ISelCtx *c, const PirValueId *alias) {
                 if (rv64_match_shl_shl(c, inst, &xop, NULL, NULL) && xop &&
                     xop->kind == PIR_OPER_VAL && xop->u.val < nv) {
                     c->val_uses[alias ? rv64_canon_val(alias, xop->u.val) : xop->u.val]++;
+                }
+            } else if (inst->op == PIR_OP_ADD && c->is_fusion_root[iid] == 5u) {
+                PirOperand acc_op, a_op, b_op;
+                if (rv64_match_vec_wmacc(c, b, alias, inst, true,
+                                         &acc_op, &a_op, &b_op, NULL, NULL, NULL, NULL)) {
+                    bool zero_acc = rv64_is_vec_zero_splat(c, alias, &acc_op);
+                    const PirOperand *wops[3] = { &acc_op, &a_op, &b_op };
+                    for (uint32_t k = zero_acc ? 1u : 0u; k < 3u; ++k) {
+                        if (wops[k]->kind == PIR_OPER_VAL && wops[k]->u.val < nv) {
+                            PirValueId v = alias ? rv64_canon_val(alias, wops[k]->u.val)
+                                                 : wops[k]->u.val;
+                            c->val_uses[v]++;
+                        }
+                    }
+                }
+            } else if (inst->op == PIR_OP_BITCAST && c->is_fusion_root[iid] == 6u) {
+                PirOperand src_op;
+                if (rv64_match_vec_half_extract(c, alias, inst, &src_op, NULL) &&
+                    src_op.kind == PIR_OPER_VAL && src_op.u.val < nv) {
+                    PirValueId v = alias ? rv64_canon_val(alias, src_op.u.val) : src_op.u.val;
+                    c->val_uses[v]++;
+                }
+            } else if (inst->op == PIR_OP_MUL && c->is_fusion_root[iid] == 7u) {
+                PirOperand a_op, b_op;
+                if (rv64_match_vec_wmul(c, alias, inst, &a_op, &b_op, NULL, NULL, NULL)) {
+                    const PirOperand *wops[2] = { &a_op, &b_op };
+                    for (uint32_t k = 0u; k < 2u; ++k) {
+                        if (wops[k]->kind == PIR_OPER_VAL && wops[k]->u.val < nv) {
+                            PirValueId v = alias ? rv64_canon_val(alias, wops[k]->u.val)
+                                                 : wops[k]->u.val;
+                            c->val_uses[v]++;
+                        }
+                    }
                 }
             } else if (inst->op == PIR_OP_SELECT && c->is_fusion_root[iid]) {
                 /* Count operands of fused bit-test cmp/and and xor. */
@@ -1460,6 +1652,8 @@ static void rv64_analyze_fusion(Rv64ISelCtx *c) {
                 if (lw != 1u && lw != 2u) continue;
                 if (inst->op == PIR_OP_SEXT && k == 0u) {
                     load_has_sext[liid] = 1u;
+                } else if (inst->op == PIR_OP_SITOFP && k == 0u) {
+                    load_has_sext[liid] = 1u;
                 } else if (inst->op == PIR_OP_STORE && k == 0u && rv64_val_width(inst->ty) <= lw) {
                     /* Store only reads low lw bytes. */
                 } else if (inst->op == PIR_OP_TRUNC && k == 0u && rv64_val_width(inst->ty) <= lw) {
@@ -1634,18 +1828,69 @@ static void rv64_analyze_fusion(Rv64ISelCtx *c) {
                         case PIR_OP_FCMP_ULT: case PIR_OP_FCMP_ULE: case PIR_OP_FCMP_UGT: case PIR_OP_FCMP_UGE:
                             m = RV64_EXT_ALL;
                             break;
+                        case PIR_OP_COPY:
+                            m = rv64_op_ext_mask(c, &inst->operands[0]);
+                            break;
                         case PIR_OP_ADD: case PIR_OP_SUB: case PIR_OP_MUL:
                         case PIR_OP_ADD_OVF_S: case PIR_OP_ADD_OVF_U:
                         case PIR_OP_SUB_OVF_S: case PIR_OP_SUB_OVF_U:
                         case PIR_OP_MUL_OVF_S: case PIR_OP_MUL_OVF_U:
-                        case PIR_OP_DIV_S: case PIR_OP_DIV_U: case PIR_OP_REM_S: case PIR_OP_REM_U:
-                        case PIR_OP_SHL:
+                        case PIR_OP_DIV_S: case PIR_OP_REM_S:
                             if (dw == 4u) m = RV64_EXT_SEXT32;
                             break;
+                        case PIR_OP_DIV_U:
+                            if (dw == 1u)      m = RV64_EXT_ZEXT8 | RV64_EXT_ZEXT16 | RV64_EXT_SEXT16 | RV64_EXT_ZEXT32 | RV64_EXT_SEXT32;
+                            else if (dw == 2u) m = RV64_EXT_ZEXT16 | RV64_EXT_ZEXT32 | RV64_EXT_SEXT32;
+                            else if (dw == 4u) m = RV64_EXT_SEXT32;
+                            break;
+                        case PIR_OP_REM_U: {
+                            if (dw == 1u)      m = RV64_EXT_ZEXT8 | RV64_EXT_ZEXT16 | RV64_EXT_SEXT16 | RV64_EXT_ZEXT32 | RV64_EXT_SEXT32;
+                            else if (dw == 2u) m = RV64_EXT_ZEXT16 | RV64_EXT_ZEXT32 | RV64_EXT_SEXT32;
+                            else if (dw == 4u) m = RV64_EXT_SEXT32;
+                            uint64_t rk = 0u;
+                            if (rv64_eval_const_u64(c, &inst->operands[1], &rk) && rk >= 1u) {
+                                if (rk - 1u <= 0xFFu) {
+                                    m |= RV64_EXT_ZEXT8 | RV64_EXT_ZEXT16 | RV64_EXT_SEXT16 | RV64_EXT_ZEXT32 | RV64_EXT_SEXT32;
+                                } else if (rk - 1u <= 0xFFFFu) {
+                                    m |= RV64_EXT_ZEXT16 | RV64_EXT_ZEXT32 | RV64_EXT_SEXT32;
+                                }
+                            }
+                            break;
+                        }
+                        case PIR_OP_SHL: {
+                            uint64_t sh = 0u;
+                            bool has_sh = rv64_eval_const_u64(c, &inst->operands[1], &sh);
+                            if (dw == 4u) m = RV64_EXT_SEXT32;
+                            if (has_sh && (dw == 2u || dw == 4u || dw == 8u)) {
+                                uint32_t s = (uint32_t)(sh & ((uint64_t)dw * 8u - 1u));
+                                uint8_t m0 = rv64_op_ext_mask(c, &inst->operands[0]);
+                                if ((m0 & RV64_EXT_ZEXT8) != 0u && s <= 8u) {
+                                    m |= RV64_EXT_ZEXT16 | RV64_EXT_ZEXT32 | RV64_EXT_SEXT32;
+                                }
+                            }
+                            break;
+                        }
                         case PIR_OP_SHR: {
                             uint64_t sh = 0u;
                             bool has_sh = rv64_eval_const_u64(c, &inst->operands[1], &sh);
-                            if (dw == 4u) {
+                            uint8_t m0 = rv64_op_ext_mask(c, &inst->operands[0]);
+                            if (dw == 1u) {
+                                m = RV64_EXT_ZEXT8 | RV64_EXT_ZEXT16 | RV64_EXT_SEXT16 | RV64_EXT_ZEXT32 | RV64_EXT_SEXT32;
+                                if (has_sh) {
+                                    uint32_t s = (uint32_t)(sh & 7u);
+                                    if (s >= 1u) m |= RV64_EXT_SEXT8;
+                                    if (s >= 7u) m |= RV64_EXT_BOOL;
+                                }
+                            } else if (dw == 2u) {
+                                m = RV64_EXT_ZEXT16 | RV64_EXT_ZEXT32 | RV64_EXT_SEXT32;
+                                if (has_sh) {
+                                    uint32_t s = (uint32_t)(sh & 15u);
+                                    if (s >= 1u)  m |= RV64_EXT_SEXT16;
+                                    if (s >= 8u)  m |= RV64_EXT_ZEXT8;
+                                    if (s >= 9u)  m |= RV64_EXT_SEXT8;
+                                    if (s >= 15u) m |= RV64_EXT_BOOL;
+                                }
+                            } else if (dw == 4u) {
                                 m = RV64_EXT_SEXT32;
                                 if (has_sh && (sh & 31u) >= 1u) {
                                     uint32_t s = (uint32_t)(sh & 31u);
@@ -1656,27 +1901,54 @@ static void rv64_analyze_fusion(Rv64ISelCtx *c) {
                                     if (s >= 25u) m |= RV64_EXT_SEXT8;
                                     if (s >= 31u) m |= RV64_EXT_BOOL;
                                 }
-                                /* If operand 0 is known ZEXT8/ZEXT16, srliw shifts in zeros. */
-                                uint8_t m0 = rv64_op_ext_mask(c, &inst->operands[0]);
-                                if (has_sh && (m0 & RV64_EXT_ZEXT8) != 0u && (sh & 31u) >= 7u) {
-                                    m |= RV64_EXT_ALL;
-                                } else if (has_sh && (m0 & RV64_EXT_ZEXT16) != 0u && (sh & 31u) >= 15u) {
-                                    m |= RV64_EXT_ALL;
+                                /* srliw/srlw shifts in zeros, preserving ZEXT8/ZEXT16 upper zero bits. */
+                                if ((m0 & RV64_EXT_ZEXT8) != 0u) {
+                                    m |= RV64_EXT_ZEXT8 | RV64_EXT_ZEXT16 | RV64_EXT_SEXT16 | RV64_EXT_ZEXT32;
+                                    if (has_sh && (sh & 31u) >= 1u) m |= RV64_EXT_SEXT8;
+                                    if (has_sh && (sh & 31u) >= 7u) m |= RV64_EXT_ALL;
+                                } else if ((m0 & RV64_EXT_ZEXT16) != 0u) {
+                                    m |= RV64_EXT_ZEXT16 | RV64_EXT_ZEXT32;
+                                    if (has_sh && (sh & 31u) >= 1u)  m |= RV64_EXT_SEXT16;
+                                    if (has_sh && (sh & 31u) >= 8u)  m |= RV64_EXT_ZEXT8;
+                                    if (has_sh && (sh & 31u) >= 9u)  m |= RV64_EXT_SEXT8;
+                                    if (has_sh && (sh & 31u) >= 15u) m |= RV64_EXT_ALL;
                                 }
-                            } else if (dw == 8u && has_sh) {
-                                uint32_t s = (uint32_t)(sh & 63u);
-                                if (s >= 32u) m |= RV64_EXT_ZEXT32;
-                                if (s >= 33u) m |= RV64_EXT_SEXT32;
-                                if (s >= 48u) m |= RV64_EXT_ZEXT16;
-                                if (s >= 56u) m |= RV64_EXT_ZEXT8;
-                                if (s >= 63u) m |= RV64_EXT_BOOL;
+                            } else if (dw == 8u) {
+                                if ((m0 & RV64_EXT_ZEXT8) != 0u) {
+                                    m |= RV64_EXT_ZEXT8 | RV64_EXT_ZEXT16 | RV64_EXT_SEXT16 | RV64_EXT_ZEXT32 | RV64_EXT_SEXT32;
+                                } else if ((m0 & RV64_EXT_ZEXT16) != 0u) {
+                                    m |= RV64_EXT_ZEXT16 | RV64_EXT_ZEXT32 | RV64_EXT_SEXT32;
+                                } else if ((m0 & RV64_EXT_ZEXT32) != 0u) {
+                                    m |= RV64_EXT_ZEXT32;
+                                }
+                                if (has_sh) {
+                                    uint32_t s = (uint32_t)(sh & 63u);
+                                    if (s >= 32u) m |= RV64_EXT_ZEXT32;
+                                    if (s >= 33u) m |= RV64_EXT_SEXT32;
+                                    if (s >= 48u) m |= RV64_EXT_ZEXT16;
+                                    if (s >= 49u) m |= RV64_EXT_SEXT16;
+                                    if (s >= 56u) m |= RV64_EXT_ZEXT8;
+                                    if (s >= 57u) m |= RV64_EXT_SEXT8;
+                                    if (s >= 63u) m |= RV64_EXT_BOOL;
+                                    if ((m0 & RV64_EXT_ZEXT16) != 0u) {
+                                        if (s >= 1u)  m |= RV64_EXT_SEXT16;
+                                        if (s >= 8u)  m |= RV64_EXT_ZEXT8;
+                                        if (s >= 9u)  m |= RV64_EXT_SEXT8;
+                                        if (s >= 15u) m |= RV64_EXT_ALL;
+                                    }
+                                }
                             }
                             break;
                         }
                         case PIR_OP_SAR: {
                             uint64_t sh = 0u;
                             bool has_sh = rv64_eval_const_u64(c, &inst->operands[1], &sh);
-                            if (dw == 4u) {
+                            if (dw == 1u) {
+                                m = RV64_EXT_SEXT8 | RV64_EXT_SEXT16 | RV64_EXT_SEXT32;
+                            } else if (dw == 2u) {
+                                m = RV64_EXT_SEXT16 | RV64_EXT_SEXT32;
+                                if (has_sh && (sh & 15u) >= 8u) m |= RV64_EXT_SEXT8;
+                            } else if (dw == 4u) {
                                 m = RV64_EXT_SEXT32;
                                 if (has_sh) {
                                     uint32_t s = (uint32_t)(sh & 31u);
@@ -2160,6 +2432,44 @@ static void rv64_analyze_fusion(Rv64ISelCtx *c) {
                 }
             }
 
+            /* RV64 RVV register-only 128b->64b half-extract:
+             * bitcast.<v64>(extract.v2f64/v2i64([bitcast](src), 0|1)) -> copy / vslidedown.vi 1. */
+            if (inst->op == PIR_OP_BITCAST && inst->ty.kind == PIR_TYPE_VECTOR &&
+                !c->inst_fused[iid] && !c->is_fusion_root[iid]) {
+                if (rv64_match_vec_half_extract(c, alias, inst, NULL, NULL)) {
+                    c->is_fusion_root[iid] = 6u;
+                }
+            }
+
+            /* RV64 RVV widening multiply-accumulate: add(acc, mul(sext/zext(a), sext/zext(b))) -> vwmacc/vwmaccu. */
+            if (inst->op == PIR_OP_ADD && inst->ty.kind == PIR_TYPE_VECTOR &&
+                !c->inst_fused[iid] && !c->is_fusion_root[iid]) {
+                PirInstId wm_mul = PIR_INVALID_ID, wm_ea = PIR_INVALID_ID, wm_eb = PIR_INVALID_ID;
+                if (rv64_match_vec_wmacc(c, b, alias, inst, false,
+                                         NULL, NULL, NULL, NULL, &wm_mul, &wm_ea, &wm_eb)) {
+                    c->is_fusion_root[iid] = 5u;
+                    c->inst_fused[wm_mul]  = 1u;
+                    if (wm_ea == wm_eb) {
+                        PirValueId ev = fn->insts.data[wm_ea].results[0];
+                        if (ev != PIR_INVALID_ID && c->val_def_blk[ev] == b &&
+                            c->val_uses[ev] == 2u && !c->is_fusion_root[wm_ea]) {
+                            c->inst_fused[wm_ea] = 1u;
+                        }
+                    } else {
+                        PirValueId eva = fn->insts.data[wm_ea].results[0];
+                        if (eva != PIR_INVALID_ID && c->val_def_blk[eva] == b &&
+                            c->val_uses[eva] == 1u && !c->is_fusion_root[wm_ea]) {
+                            c->inst_fused[wm_ea] = 1u;
+                        }
+                        PirValueId evb = fn->insts.data[wm_eb].results[0];
+                        if (evb != PIR_INVALID_ID && c->val_def_blk[evb] == b &&
+                            c->val_uses[evb] == 1u && !c->is_fusion_root[wm_eb]) {
+                            c->inst_fused[wm_eb] = 1u;
+                        }
+                    }
+                }
+            }
+
             /* RV64 FMA + FNEG fusion: single-use same-block FNEG feeding PIR_OP_FMA -> fmsub/fnmsub/fnmadd. */
             if (c->target && c->target->arch == PIR_ARCH_RV64 &&
                 inst->op == PIR_OP_FMA && inst->operand_count == 3u &&
@@ -2232,7 +2542,19 @@ static void rv64_analyze_fusion(Rv64ISelCtx *c) {
         }
     }
 
-    /* Pass 2c: suppress dead SHL/SEXT/ZEXT/ADD/CONST left behind by address/fusion folding, and fuse CMP immediates. */
+    /* Pass 2b2: standalone RV64 RVV widening multiply (after add+mul -> vwmacc had priority). */
+    if (c->target && c->target->arch == PIR_ARCH_RV64 && c->target->caps.max_simd_bits >= 128u) {
+        for (uint32_t iid = 0u; iid < ni; ++iid) {
+            if (c->inst_fused[iid] || c->is_fusion_root[iid]) continue;
+            const PirInst *inst = &fn->insts.data[iid];
+            if (inst->op == PIR_OP_MUL && inst->ty.kind == PIR_TYPE_VECTOR &&
+                rv64_match_vec_wmul(c, alias, inst, NULL, NULL, NULL, NULL, NULL)) {
+                c->is_fusion_root[iid] = 7u;
+            }
+        }
+    }
+
+    /* Pass 2c: suppress dead SHL/SEXT/ZEXT/ADD/EXTRACT/BITCAST/SPLAT/CONST left behind by fusion, and fuse CMP immediates. */
     for (uint32_t pass = 0u; pass < 3u; ++pass) {
         rv64_recompute_uses(c, alias);
         for (uint32_t iid = 0u; iid < ni; ++iid) {
@@ -2240,7 +2562,8 @@ static void rv64_analyze_fusion(Rv64ISelCtx *c) {
             const PirInst *inst = &fn->insts.data[iid];
             if (!pir_isel_inst_can_trap(inst) &&
                 (inst->op == PIR_OP_SHL || inst->op == PIR_OP_SEXT || inst->op == PIR_OP_ZEXT ||
-                 inst->op == PIR_OP_ADD) &&
+                 inst->op == PIR_OP_ADD || inst->op == PIR_OP_EXTRACT || inst->op == PIR_OP_BITCAST ||
+                 inst->op == PIR_OP_SPLAT) &&
                 inst->results[0] != PIR_INVALID_ID && c->val_uses[inst->results[0]] == 0u) {
                 c->inst_fused[iid] = 1u;
             }
@@ -3267,6 +3590,78 @@ static void isel_inst(Rv64ISelCtx *c, PirInstId iid, const PirInst *inst) {
          inst->op == PIR_OP_SPLAT || inst->op == PIR_OP_EXTRACT ||
          inst->op == PIR_OP_INSERT || inst->op == PIR_OP_SHUFFLE)) {
         MVReg dst0 = (inst->results[0] != PIR_INVALID_ID) ? c->val_vreg[inst->results[0]] : MVREG_NONE;
+
+        if (inst->op == PIR_OP_ADD && inst->ty.kind == PIR_TYPE_VECTOR &&
+            c->is_fusion_root && c->is_fusion_root[iid] == 5u &&
+            inst->results[0] != PIR_INVALID_ID) {
+            PirOperand acc_op, a_op, b_op;
+            bool is_signed = false;
+            uint32_t cur_pb = c->val_def_blk[inst->results[0]];
+            if (rv64_match_vec_wmacc(c, cur_pb, NULL, inst, true,
+                                     &acc_op, &a_op, &b_op, &is_signed, NULL, NULL, NULL)) {
+                MVecArr darr = pir_isel_vec_to_arr(inst->ty.u.vec);
+                uint8_t vb   = pir_isel_vec_arr_mem_bytes(darr);
+                MVReg va   = mat_op(c, &a_op, loc);
+                MVReg vb_r = mat_op(c, &b_op, loc);
+                if (rv64_is_vec_zero_splat(c, NULL, &acc_op)) {
+                    MInst wm = minst_make_3(MI_VEC_WMACC, vb, loc,
+                        mop_vreg_def(dst0), mop_vreg_use(va), mop_vreg_use(vb_r));
+                    wm.arr       = darr;
+                    wm.is_signed = is_signed;
+                    wm.aux_id    = 1u; /* vwmul.vv / vwmulu.vv (zero accumulator) */
+                    emit(c, wm);
+                } else {
+                    MVReg vacc = mat_op(c, &acc_op, loc);
+                    emit_copy(c, dst0, vacc, vb, loc);
+                    MInst wm = minst_make_3(MI_VEC_WMACC, vb, loc,
+                        mop_vreg_defuse(dst0), mop_vreg_use(va), mop_vreg_use(vb_r));
+                    wm.arr       = darr;
+                    wm.is_signed = is_signed;
+                    emit(c, wm);
+                }
+                return;
+            }
+        }
+
+        if (inst->op == PIR_OP_BITCAST && inst->ty.kind == PIR_TYPE_VECTOR &&
+            c->is_fusion_root && c->is_fusion_root[iid] == 6u &&
+            inst->results[0] != PIR_INVALID_ID) {
+            PirOperand src_op;
+            uint32_t lane = 0u;
+            if (rv64_match_vec_half_extract(c, NULL, inst, &src_op, &lane)) {
+                MVReg vsrc = mat_op(c, &src_op, loc);
+                if (lane == 0u) {
+                    emit_copy(c, dst0, vsrc, 16u, loc);
+                } else {
+                    MInst sh = minst_make_3(MI_VEC_SHUFFLE, 16u, loc,
+                        mop_vreg_def(dst0), mop_vreg_use(vsrc), mop_vreg_use(vsrc));
+                    sh.arr       = MARR_2D;
+                    sh.aux_width = (uint8_t)lane; /* pure vslidedown.vi by lane */
+                    emit(c, sh);
+                }
+                return;
+            }
+        }
+
+        if (inst->op == PIR_OP_MUL && inst->ty.kind == PIR_TYPE_VECTOR &&
+            c->is_fusion_root && c->is_fusion_root[iid] == 7u &&
+            inst->results[0] != PIR_INVALID_ID) {
+            PirOperand a_op, b_op;
+            bool is_signed = false;
+            if (rv64_match_vec_wmul(c, NULL, inst, &a_op, &b_op, &is_signed, NULL, NULL)) {
+                MVecArr darr = pir_isel_vec_to_arr(inst->ty.u.vec);
+                uint8_t vb   = pir_isel_vec_arr_mem_bytes(darr);
+                MVReg va   = mat_op(c, &a_op, loc);
+                MVReg vb_r = mat_op(c, &b_op, loc);
+                MInst wm = minst_make_3(MI_VEC_WMACC, vb, loc,
+                    mop_vreg_def(dst0), mop_vreg_use(va), mop_vreg_use(vb_r));
+                wm.arr       = darr;
+                wm.is_signed = is_signed;
+                wm.aux_id    = 1u; /* vwmul.vv / vwmulu.vv */
+                emit(c, wm);
+                return;
+            }
+        }
 
         PirVecIselHooks vh;
         vh.mf                  = c->mf;

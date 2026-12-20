@@ -111,7 +111,7 @@ MODE PREC = STRUCT(INT tag, a, b, c, d, e, ID nm, REF VECTOR[]CHAR s),
      PIDINFO = STRUCT(BOOL def, INT decno, mode, iddtp, ownr, ffld, alid,
                       BOOL isglob, isimp, isalien, INT impidx, rdenidx,
                       ID name, REF VECTOR[]CHAR asym,
-                      BOOL hasconst, INT cval, vecbuf, veclen),
+                      BOOL hasconst, INT cval, vecbuf, veclen, stdmath),
      PLABINFO = STRUCT(BOOL def, INT labno, ownr, alias, BOOL nonloc, emitted),
      PROUT = STRUCT(INT ridx, rdenno, mode, props, maxname, parentr, depth,
                     BOOL hasch, heapfr, hasnl,
@@ -997,7 +997,7 @@ BEGIN
     p_nids +:= 1;
     ID emptyid;
     p_ids[p_nids] := (FALSE, 0, 0, 0, 0, -1, -1, FALSE, FALSE, FALSE, -1, 0,
-                      emptyid, NIL, FALSE, 0, -1, 0);
+                      emptyid, NIL, FALSE, 0, -1, 0, 0);
     p_nids
 END;
 
@@ -1147,6 +1147,40 @@ BEGIN
     FI
 END;
 
+PROC p_id_eq = (REF ID id, VECTOR[]CHAR s) BOOL:
+BEGIN
+    INT b1 = b_new, b2 = b_new;
+    b_putid(b1, id);
+    b_puts(b2, s);
+    BOOL eq = b_eq(b1, b2);
+    b_free(b1); b_free(b2);
+    eq
+END;
+
+PROC p_reg_libm_f64 = (VECTOR[]CHAR sym) VOID:
+BEGIN
+    INT found := 0;
+    FOR i TO p_nexts WHILE found = 0 DO
+        IF NOT issig OF p_exts[i] ANDTH p_vec_eq(sym OF p_exts[i], sym) THEN
+            found := i
+        FI
+    OD;
+    IF found = 0 THEN
+        IF p_nexts = 0 THEN p_exts := HEAP VECTOR[32]PEXTC
+        ELIF p_nexts >= UPB p_exts THEN
+            REF VECTOR[]PEXTC ne = HEAP VECTOR[UPB p_exts * 2]PEXTC;
+            ne[:p_nexts] := p_exts[:p_nexts];
+            p_exts := ne
+        FI;
+        INT sb = b_new;
+        b_puts(sb, ".proc extern @"); b_puts(sb, sym);
+        b_puts(sb, " (%x: f64) : f64, cc "); b_putc(sb, REPR 34); b_puts(sb, "c"); b_putc(sb, REPR 34);
+        b_puts(sb, ", readonly, nounwind");
+        p_nexts +:= 1;
+        p_exts[p_nexts] := (FALSE, 0, p_copy_vec(sym), sb)
+    FI
+END;
+
 PROC p_intern_sig = (INT sigbuf) INT:
 BEGIN
     INT found := 0;
@@ -1247,6 +1281,27 @@ BEGIN
         isimp OF id := TRUE;
         impidx OF id := i;
         name OF id := name OF p_impdecs[i];
+        { Recognize standard-prelude REAL->REAL math procs for direct lowering }
+        INT mi = modidx OF p_impdecs[i];
+        IF mi > 0 ANDTH mi <= p_nimpmods ANDTH p_id_eq(name OF p_impmods[mi], "standard") THEN
+            INT cm = p_mcanon(mode OF id);
+            INT cb = p_mbase(cm);
+            IF p_mrefs(cm) = 0 ANDTH cb > 0 ANDTH cb <= p_nmodes ANDTH
+               kind OF p_modes[cb] = mk_procp ANDTH cnt OF p_modes[cb] = 1 ANDTH
+               p_mcanon((list OF p_modes[cb])[1]) = pm_real ANDTH
+               p_mcanon(deproc OF p_modes[cb]) = pm_real THEN
+                IF p_id_eq(name OF id, "sqrt") THEN stdmath OF id := 1
+                ELIF p_id_eq(name OF id, "sin") THEN stdmath OF id := 2
+                ELIF p_id_eq(name OF id, "cos") THEN stdmath OF id := 3
+                ELIF p_id_eq(name OF id, "tan") THEN stdmath OF id := 4
+                ELIF p_id_eq(name OF id, "exp") THEN stdmath OF id := 5
+                ELIF p_id_eq(name OF id, "ln") THEN stdmath OF id := 6
+                ELIF p_id_eq(name OF id, "arcsin") THEN stdmath OF id := 7
+                ELIF p_id_eq(name OF id, "arccos") THEN stdmath OF id := 8
+                ELIF p_id_eq(name OF id, "arctan") THEN stdmath OF id := 9
+                FI
+            FI
+        FI;
         bind_live(dn, uid)
     OD;
 
@@ -1644,6 +1699,28 @@ BEGIN
     v
 END;
 
+PROC p_mflat_struct = (INT m) BOOL:
+BEGIN
+    INT cm = p_mcanon(m);
+    IF p_mrefs(cm) > 0 THEN FALSE
+    ELSE
+        INT b = p_mbase(cm);
+        IF b <= 0 OREL b > p_nmodes THEN FALSE
+        ELIF kind OF p_modes[b] /= mk_strct THEN FALSE
+        ELSE
+            INT nf = cnt OF p_modes[b];
+            IF nf < 1 OREL nf > 4 THEN FALSE
+            ELSE
+                BOOL ok := TRUE;
+                FOR i TO nf WHILE ok DO
+                    IF NOT p_mscalar((list OF p_modes[b])[i]) THEN ok := FALSE FI
+                OD;
+                ok
+            FI
+        FI
+    FI
+END;
+
 PROC p_storem = (INT m, val, ptrv) VOID:
 IF NOT p_term ANDTH NOT p_mvoid(m) THEN
     INT sz = p_msize(m), al = p_malign(m);
@@ -1671,6 +1748,37 @@ IF NOT p_term ANDTH NOT p_mvoid(m) THEN
         b_puts(b_body, ", %v"); b_puti(b_body, df0); b_alptr(b_body);
         b_puts(b_body, "    store."); b_intty(b_body); b_puts(b_body, " %v");
         b_puti(b_body, vl); b_puts(b_body, ", %v"); b_puti(b_body, df1); b_alint(b_body)
+    ELIF p_mflat_struct(m) THEN
+        INT b = p_mbase(p_mcanon(m));
+        INT nf = cnt OF p_modes[b];
+        VECTOR[4]INT vals;
+        FOR i TO nf DO
+            INT fm = (list OF p_modes[b])[i];
+            INT fal := p_malign(fm); IF fal <= 0 THEN fal := 1 FI;
+            INT sf = p_newv, lv = p_newv;
+            b_puts(b_body, "    %v"); b_puti(b_body, sf);
+            b_puts(b_body, " = field_ptr @a68_m"); b_puti(b_body, b);
+            b_puts(b_body, ", %v"); b_puti(b_body, val);
+            b_puts(b_body, ", "); b_puti(b_body, i - 1); b_nl(b_body);
+            b_puts(b_body, "    %v"); b_puti(b_body, lv);
+            b_puts(b_body, " = load."); p_put_mty(b_body, fm);
+            b_puts(b_body, " %v"); b_puti(b_body, sf);
+            b_puts(b_body, ", align "); b_puti(b_body, fal); b_nl(b_body);
+            vals[i] := lv
+        OD;
+        FOR i TO nf DO
+            INT fm = (list OF p_modes[b])[i];
+            INT fal := p_malign(fm); IF fal <= 0 THEN fal := 1 FI;
+            INT df = p_newv;
+            b_puts(b_body, "    %v"); b_puti(b_body, df);
+            b_puts(b_body, " = field_ptr @a68_m"); b_puti(b_body, b);
+            b_puts(b_body, ", %v"); b_puti(b_body, ptrv);
+            b_puts(b_body, ", "); b_puti(b_body, i - 1); b_nl(b_body);
+            b_puts(b_body, "    store."); p_put_mty(b_body, fm);
+            b_puts(b_body, " %v"); b_puti(b_body, vals[i]);
+            b_puts(b_body, ", %v"); b_puti(b_body, df);
+            b_puts(b_body, ", align "); b_puti(b_body, fal); b_nl(b_body)
+        OD
     ELIF sz > 0 THEN
         b_puts(b_body, "    memcpy %v"); b_puti(b_body, ptrv);
         b_puts(b_body, ", %v"); b_puti(b_body, val);
@@ -1695,10 +1803,7 @@ ELSE
     ELSE
         INT dst = p_alloca_m(m);
         IF sz > 0 ANDTH NOT p_term THEN
-            b_puts(b_body, "    memcpy %v"); b_puti(b_body, dst);
-            b_puts(b_body, ", %v"); b_puti(b_body, ptrv);
-            b_puts(b_body, ", "); b_puti(b_body, sz);
-            b_puts(b_body, ", align "); b_puti(b_body, IF al > 0 THEN al ELSE 1 FI); b_nl(b_body)
+            p_storem(m, ptrv, dst)
         FI;
         dst
     FI
@@ -2275,7 +2380,11 @@ ELSE
         p_mkconst(mode OF id, vr, cv)
     ELSE
         INT slot = p_id_slot(uid);
-        IF (iddtp OF id = idd_var OREL iddtp OF id = idd_ivar) ANDTH
+        IF stdmath OF id > 0 THEN
+            PVAL res := p_mkssa(mode OF id, slot);
+            extra OF res := stdmath OF id;
+            res
+        ELIF (iddtp OF id = idd_var OREL iddtp OF id = idd_ivar) ANDTH
            NOT p_mfirmarr(mode OF id) ANDTH p_mrefs(mode OF id) >= 1 THEN
             p_mkssa(mode OF id, slot)
         ELIF NOT p_mscalar(mode OF id) ANDTH
@@ -3829,6 +3938,15 @@ FI;
 
 { ---- Call & General XOPER Dispatcher ---- }
 
+PROC p_call_libm_f64 = (VECTOR[]CHAR sym, INT resm, argv) PVAL:
+BEGIN
+    p_reg_libm_f64(sym);
+    VECTOR[1]INT ca;
+    ca[1] := argv;
+    INT rv = p_call_dir_sym(sym, resm, ca, 1, FALSE, FALSE);
+    p_mkssa(resm, rv)
+END;
+
 PROC p_call_oper = (INT resm_in, PVAL callee, REF VECTOR[]PVAL args, INT nargs) PVAL:
 IF p_term THEN p_mkssa(resm_in, p_zerom(resm_in))
 ELSE
@@ -3836,7 +3954,24 @@ ELSE
     BOOL isvoid = p_mvoid(resm);
     BOOL ragg = NOT isvoid ANDTH NOT p_mscalar(resm);
 
-    IF kind OF callee = vk_alien ANDTH kalien OF callee /= 0 THEN
+    IF kind OF callee = vk_ssa ANDTH extra OF callee > 0 ANDTH extra OF callee <= 9 ANDTH
+       nargs = 1 ANDTH p_mcanon(resm) = pm_real ANDTH p_mcanon(mode OF args[1]) = pm_real THEN
+        INT sm = extra OF callee;
+        IF sm = 1 THEN
+            INT rv = p_newv;
+            b_puts(b_body, "    %v"); b_puti(b_body, rv);
+            b_puts(b_body, " = fsqrt.f64 %v"); b_puti(b_body, vreg OF args[1]); b_nl(b_body);
+            p_mkssa(resm, rv)
+        ELIF sm = 2 THEN p_call_libm_f64("sin", resm, vreg OF args[1])
+        ELIF sm = 3 THEN p_call_libm_f64("cos", resm, vreg OF args[1])
+        ELIF sm = 4 THEN p_call_libm_f64("tan", resm, vreg OF args[1])
+        ELIF sm = 5 THEN p_call_libm_f64("exp", resm, vreg OF args[1])
+        ELIF sm = 6 THEN p_call_libm_f64("log", resm, vreg OF args[1])
+        ELIF sm = 7 THEN p_call_libm_f64("asin", resm, vreg OF args[1])
+        ELIF sm = 8 THEN p_call_libm_f64("acos", resm, vreg OF args[1])
+        ELSE p_call_libm_f64("atan", resm, vreg OF args[1])
+        FI
+    ELIF kind OF callee = vk_alien ANDTH kalien OF callee /= 0 THEN
         REF VECTOR[]CHAR asym = IF kalien OF callee > 0 THEN asym OF p_ids[kalien OF callee] ELSE sym OF p_exts[-kalien OF callee] FI;
         VECTOR[64]INT ca;
         INT na := 0, rslot := -1;

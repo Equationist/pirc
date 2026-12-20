@@ -1646,7 +1646,10 @@ package body Cg_Expr_Checks is
       Val_Pir_Ty  : String;
       Sub_Type    : TREE;
       Tag         : String := "";
-      Force_Check : Boolean := False)
+      Force_Check : Boolean := False;
+      Has_Known   : Boolean := False;
+      Known_Lo    : Integer_64 := 0;
+      Known_Hi    : Integer_64 := 0)
    is
       R  : constant TREE := Subst_Resolve_Type (Ctx, Sub_Type);
       St : Boolean;
@@ -1877,10 +1880,18 @@ package body Cg_Expr_Checks is
             return;
          end if;
          declare
-            Need_Lo : constant Boolean := Lo > Full_Lo;
-            Need_Hi : constant Boolean := Hi < Full_Hi;
+            Need_Lo : Boolean := Lo > Full_Lo;
+            Need_Hi : Boolean := Hi < Full_Hi;
             C1, C2, Bad : Unbounded_String;
          begin
+            if Has_Known and then not Force_Check then
+               if Known_Lo >= Lo then
+                  Need_Lo := False;
+               end if;
+               if Known_Hi <= Hi then
+                  Need_Hi := False;
+               end if;
+            end if;
             if Need_Lo and then Need_Hi then
                C1  := To_Unbounded_String (Next_Reg (Ctx.E, "rlo"));
                C2  := To_Unbounded_String (Next_Reg (Ctx.E, "rhi"));

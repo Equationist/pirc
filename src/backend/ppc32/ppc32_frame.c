@@ -67,6 +67,52 @@ static void emit_mem_at_off(MInstVec *out, bool is_load, MPReg reg,
     PIR_VEC_PUSH(out, m);
 }
 
+static bool ppc32_post_ra_is_pure(const MInst *ins) {
+    switch ((unsigned)ins->op) {
+        case MI_PPC_LI:
+        case MI_PPC_MR:
+        case MI_PPC_SYM_ADDR:
+        case MI_PPC_TLS_ADDR:
+        case MI_PPC_ADD:
+        case MI_PPC_ADDI:
+        case MI_PPC_SUB:
+        case MI_PPC_NEG:
+        case MI_PPC_MULLW:
+        case MI_PPC_MULLI:
+        case MI_PPC_MULHW:
+        case MI_PPC_MULHWU:
+        case MI_PPC_DIVW:
+        case MI_PPC_DIVWU:
+        case MI_PPC_AND:
+        case MI_PPC_OR:
+        case MI_PPC_ORI:
+        case MI_PPC_XOR:
+        case MI_PPC_XORI:
+        case MI_PPC_NOR:
+        case MI_PPC_SLW:
+        case MI_PPC_SLWI:
+        case MI_PPC_SRW:
+        case MI_PPC_SRWI:
+        case MI_PPC_SRAW:
+        case MI_PPC_SRAWI:
+        case MI_PPC_EXTSB:
+        case MI_PPC_EXTSH:
+        case MI_T2_BITOP:
+        case MI_PPC_FMR:
+        case MI_PPC_FADD:
+        case MI_PPC_FSUB:
+        case MI_PPC_FMUL:
+        case MI_PPC_FDIV:
+        case MI_PPC_FNEG:
+        case MI_PPC_FRSP:
+        case MI_PPC_FCTIWZ:
+        case MI_T2_FMADD:
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool pir_ppc32_frame_lower(MFunc *mf, PirDiag *diag) {
     (void)diag;
     if (mf->blocks.len == 0u) return true;
@@ -83,10 +129,12 @@ bool pir_ppc32_frame_lower(MFunc *mf, PirDiag *diag) {
         mf->used_callee_gp_mask |= (1u << 30u);
     }
 
-    /* Collect callee-saved GP (r14..r30) and FP (f14..f31) registers used. */
+    /* Collect callee-saved GP (r14..r31 when !use_fp, else r14..r30) and FP (f14..f31) registers used. */
+    bool allow_r31_gp = !mf->has_alloca_dyn && !mf->is_variadic;
+    uint32_t max_cs_gp = allow_r31_gp ? 31u : 30u;
     MPReg cs_gp[20];
     uint32_t n_cs_gp = 0u;
-    for (uint32_t r = 14u; r <= 30u; ++r) {
+    for (uint32_t r = 14u; r <= max_cs_gp; ++r) {
         if ((mf->used_callee_gp_mask & (1u << r)) != 0u) {
             cs_gp[n_cs_gp++] = PPC_GP(r);
         }
@@ -139,7 +187,8 @@ bool pir_ppc32_frame_lower(MFunc *mf, PirDiag *diag) {
     uint64_t static_out = mf->has_alloca_dyn ? 0u : mf->max_out_args_bytes;
     /* Reserve at least 8 bytes at sp+0 (backchain) and sp+4 (callee LR save). */
     uint64_t total_frame = need_frame ? pir_frame_align_up_u64(cur_neg + 8u + static_out, 16u) : 0u;
-    bool omit_fp = try_omit_fp && (total_frame <= 32700u);
+    bool r31_used_as_gp = allow_r31_gp && ((mf->used_callee_gp_mask & (1u << 31u)) != 0u);
+    bool omit_fp = try_omit_fp && (total_frame <= 32700u || r31_used_as_gp);
     if (try_omit_fp && !omit_fp) {
         /* Fallback to FP frame if total_frame exceeds simm16. */
         cur_neg = 0u;
@@ -169,7 +218,15 @@ bool pir_ppc32_frame_lower(MFunc *mf, PirDiag *diag) {
             }
 
             if (omit_fp) {
-                PIR_VEC_PUSH(&out, minst_make_1(MI_PPC_STWU, 4u, 0u, mop_imm(-(int64_t)total_frame)));
+                if (total_frame <= 32768u) {
+                    PIR_VEC_PUSH(&out, minst_make_1(MI_PPC_STWU, 4u, 0u, mop_imm(-(int64_t)total_frame)));
+                } else {
+                    PIR_VEC_PUSH(&out, minst_make_2(MI_PPC_MR, 4u, 0u,
+                        mop_preg_def(PPC_SCRATCH_GP0), mop_preg_use(PPC_SP)));
+                    emit_add_off(&out, PPC_SP, PPC_SP, -(int64_t)total_frame, PPC_SCRATCH_GP1, 0u);
+                    PIR_VEC_PUSH(&out, minst_make_3(MI_PPC_ST, 4u, 0u,
+                        mop_preg_use(PPC_SCRATCH_GP0), mop_preg_use(PPC_SP), mop_imm(0)));
+                }
             } else {
                 PIR_VEC_PUSH(&out, minst_make_2(MI_PPC_MR, 4u, 0u,
                     mop_preg_def(PPC_SCRATCH_GP0), mop_preg_use(PPC_SP)));
@@ -342,5 +399,22 @@ bool pir_ppc32_frame_lower(MFunc *mf, PirDiag *diag) {
         PIR_VEC_FREE(&blk->insts);
         blk->insts = out;
     }
+
+    static const PirPostRaOps PPC32_POST_RA_OPS = {
+        .op_j        = MI_PPC_B,
+        .op_bcc      = MI_NOP, /* ppc32_asm/encode handle bdnz-safe branch inversion */
+        .bcc_cond_op = 0u,
+        .bcc_tgt_op  = 1u,
+        .op_bci      = MI_NOP,
+        .bci_cond_op = 0u,
+        .bci_tgt_op  = 0u,
+        .op_br_z     = MI_NOP,
+        .op_br_nz    = MI_NOP,
+        .op_mov      = MI_PPC_MR,
+        .op_addi     = MI_PPC_ADDI,
+        .ptr_width   = 4u,
+        .is_pure     = ppc32_post_ra_is_pure
+    };
+    pir_mir_post_ra_opt(mf, &PPC32_POST_RA_OPS);
     return true;
 }

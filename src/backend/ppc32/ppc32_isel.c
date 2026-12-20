@@ -62,6 +62,7 @@ typedef struct {
     uint32_t  cur_mblk;
 
     /* O(N) fusion metadata. */
+    PirIselIntAnalysis ia;
     uint32_t *val_def_inst;
     uint32_t *val_def_blk;
     uint32_t *val_uses;
@@ -586,9 +587,18 @@ static bool ppc32_is_fp_cmp(PirOpcode op) {
     return op >= PIR_OP_FCMP_OEQ && op <= PIR_OP_FCMP_UGE;
 }
 
+static PirValueId ppc32_canon_val(const PpcISelCtx *c, PirValueId v) {
+    if (c->ia.val_alias && v < c->ia.nv) return c->ia.val_alias[v];
+    return v;
+}
+
 static bool ppc32_is_known_zext(const PpcISelCtx *c, const PirOperand *op, uint8_t w) {
     if (op->kind != PIR_OPER_VAL || !c->val_def_inst) return false;
-    uint32_t di = c->val_def_inst[op->u.val];
+    PirValueId av = ppc32_canon_val(c, op->u.val);
+    if (c->ia.props && av < c->ia.nv && pir_vprop_has_zext(c->ia.props[av], w)) {
+        return true;
+    }
+    uint32_t di = c->val_def_inst[av];
     if (di == PIR_INVALID_ID) return false;
     const PirInst *d = &c->fn->insts.data[di];
     if (d->op >= PIR_OP_CMP_EQ && d->op <= PIR_OP_FCMP_UGE) return true;
@@ -977,7 +987,7 @@ static void isel_inst(PpcISelCtx *c, uint32_t cur_blk, uint32_t inst_idx, const 
             if (inst->op == PIR_OP_OR && c->rot_or_amt && c->rot_or_amt[inst_idx] != 0u) {
                 uint32_t s0 = c->val_def_inst[inst->operands[0].u.val];
                 MVReg x = mat_op(c, &c->fn->insts.data[s0].operands[0], loc);
-                MInst rot = minst_make_3(MI_PPC_SLWI, 4u, loc,
+                MInst rot = minst_make_3(MI_PPC_SRWI, 4u, loc,
                     mop_vreg_def(dst), mop_vreg_use(x), mop_imm((int64_t)c->rot_or_amt[inst_idx]));
                 rot.aux_id    = 1u; /* rlwinm dst, x, rot, 0, 31 */
                 rot.aux_width = 0u;
@@ -1059,14 +1069,147 @@ static void isel_inst(PpcISelCtx *c, uint32_t cur_blk, uint32_t inst_idx, const 
                 emit_cmp_ri(c, true, rhs, (int32_t)bits, loc);
                 emit_bc_trap(c, MCOND_GE, loc); /* unsigned >= bits */
             }
-            /* PPC slw/srw/sraw examine 6 bits (0..63), so ALWAYS mask to (bits - 1)! */
-            MVReg sh_m = new_gp(c);
-            emit(c, minst_make_3(MI_PPC_ANDI, 4u, loc,
-                mop_vreg_def(sh_m), mop_vreg_use(rhs), mop_imm((int64_t)(bits - 1u))));
+            /* PPC slw/srw/sraw examine 6 bits (0..63), so mask to (bits - 1) unless [unsafe]! */
+            MVReg sh_m = rhs;
+            if ((inst->flags & PIR_FLAG_UNSAFE) == 0u) {
+                sh_m = new_gp(c);
+                emit(c, minst_make_3(MI_PPC_ANDI, 4u, loc,
+                    mop_vreg_def(sh_m), mop_vreg_use(rhs), mop_imm((int64_t)(bits - 1u))));
+            }
 
             MOpcode sop = (inst->op == PIR_OP_SHL) ? MI_PPC_SLW
                         : (inst->op == PIR_OP_SHR) ? MI_PPC_SRW : MI_PPC_SRAW;
             emit(c, minst_make_3(sop, 4u, loc, mop_vreg_def(dst), mop_vreg_use(lhs), mop_vreg_use(sh_m)));
+            return;
+        }
+
+        case PIR_OP_ROTL:
+        case PIR_OP_ROTR: {
+            MVReg dst = c->val_vreg[inst->results[0]];
+            MVReg lhs = mat_op(c, &inst->operands[0], loc);
+            bool is_rotl = (inst->op == PIR_OP_ROTL);
+            if (inst->operands[1].kind == PIR_OPER_IMM_INT) {
+                uint32_t sh = pir_isel_eval_imm_u32(&inst->operands[1]) & 31u;
+                uint32_t lsh = is_rotl ? sh : ((32u - sh) & 31u);
+                if (lsh == 0u) {
+                    emit(c, minst_make_2(MI_COPY, 4u, loc, mop_vreg_def(dst), mop_vreg_use(lhs)));
+                } else {
+                    MInst rot = minst_make_3(MI_PPC_SRWI, 4u, loc,
+                        mop_vreg_def(dst), mop_vreg_use(lhs), mop_imm((int64_t)lsh));
+                    rot.aux_id    = 1u; /* rlwinm dst, lhs, lsh, 0, 31 */
+                    rot.aux_width = 0u;
+                    rot.aux_lane2 = 31u;
+                    emit(c, rot);
+                }
+                return;
+            }
+            MVReg rhs = mat_op(c, &inst->operands[1], loc);
+            MVReg cnt = rhs;
+            if (!is_rotl) {
+                cnt = new_gp(c);
+                emit(c, minst_make_2(MI_PPC_NEG, 4u, loc, mop_vreg_def(cnt), mop_vreg_use(rhs)));
+            }
+            MInst rot = minst_make_3(MI_PPC_SLW, 4u, loc,
+                mop_vreg_def(dst), mop_vreg_use(lhs), mop_vreg_use(cnt));
+            rot.aux_id = 1u; /* rlwnm dst, lhs, cnt, 0, 31 */
+            emit(c, rot);
+            return;
+        }
+
+        case PIR_OP_CLZ: {
+            MVReg dst = c->val_vreg[inst->results[0]];
+            uint8_t w = ppc_mem_bytes(inst->ty);
+            MVReg src = normalize_int(c, mat_op(c, &inst->operands[0], loc), inst->ty, false, loc);
+            if (w == 4u) {
+                emit(c, minst_make_2(MI_T2_BITOP, 4u, loc, mop_vreg_def(dst), mop_vreg_use(src)));
+            } else {
+                MVReg t = new_gp(c);
+                emit(c, minst_make_2(MI_T2_BITOP, 4u, loc, mop_vreg_def(t), mop_vreg_use(src)));
+                emit(c, minst_make_3(MI_PPC_ADDI, 4u, loc,
+                    mop_vreg_def(dst), mop_vreg_use(t), mop_imm(w == 1u ? -24 : -16)));
+            }
+            return;
+        }
+
+        case PIR_OP_CTZ: {
+            /* Branchless ctz: 32 - cntlzw((v - 1) & ~v), with guard bit set for i8/i16. */
+            MVReg dst = c->val_vreg[inst->results[0]];
+            uint8_t w = ppc_mem_bytes(inst->ty);
+            MVReg v = normalize_int(c, mat_op(c, &inst->operands[0], loc), inst->ty, false, loc);
+            if (w == 1u) {
+                MVReg vg = new_gp(c);
+                emit(c, minst_make_3(MI_PPC_ORI, 4u, loc, mop_vreg_def(vg), mop_vreg_use(v), mop_imm(0x100)));
+                v = vg;
+            } else if (w == 2u) {
+                MVReg vg = new_gp(c), hi = new_gp(c);
+                emit_li(c, hi, 0x10000, loc);
+                emit(c, minst_make_3(MI_PPC_OR, 4u, loc, mop_vreg_def(vg), mop_vreg_use(v), mop_vreg_use(hi)));
+                v = vg;
+            }
+            MVReg vm1 = new_gp(c), msk = new_gp(c), lz = new_gp(c), c32 = new_gp(c);
+            emit(c, minst_make_3(MI_PPC_ADDI, 4u, loc, mop_vreg_def(vm1), mop_vreg_use(v), mop_imm(-1)));
+            MInst ac = minst_make_3(MI_PPC_AND, 4u, loc, mop_vreg_def(msk), mop_vreg_use(vm1), mop_vreg_use(v));
+            ac.aux_id = 1u; /* andc msk, vm1, v */
+            emit(c, ac);
+            emit(c, minst_make_2(MI_T2_BITOP, 4u, loc, mop_vreg_def(lz), mop_vreg_use(msk)));
+            emit_li(c, c32, 32, loc);
+            emit(c, minst_make_3(MI_PPC_SUB, 4u, loc, mop_vreg_def(dst), mop_vreg_use(c32), mop_vreg_use(lz)));
+            return;
+        }
+
+        case PIR_OP_BSWAP: {
+            MVReg dst = c->val_vreg[inst->results[0]];
+            uint8_t w = ppc_mem_bytes(inst->ty);
+            MVReg s = mat_op(c, &inst->operands[0], loc);
+            if (w == 2u) {
+                MVReg lo = new_gp(c), hi = new_gp(c), lo8 = new_gp(c);
+                emit(c, minst_make_3(MI_PPC_ANDI, 4u, loc, mop_vreg_def(lo), mop_vreg_use(s), mop_imm(0xFF)));
+                emit(c, minst_make_3(MI_PPC_SLWI, 4u, loc, mop_vreg_def(lo8), mop_vreg_use(lo), mop_imm(8)));
+                emit(c, minst_make_3(MI_PPC_SRWI, 4u, loc, mop_vreg_def(hi), mop_vreg_use(s), mop_imm(8)));
+                MVReg hi8 = new_gp(c);
+                emit(c, minst_make_3(MI_PPC_ANDI, 4u, loc, mop_vreg_def(hi8), mop_vreg_use(hi), mop_imm(0xFF)));
+                emit(c, minst_make_3(MI_PPC_OR, 4u, loc, mop_vreg_def(dst), mop_vreg_use(lo8), mop_vreg_use(hi8)));
+            } else {
+                MVReg b0 = new_gp(c), b1 = new_gp(c), b1s = new_gp(c);
+                MVReg b2s = new_gp(c), b2 = new_gp(c), b3 = new_gp(c);
+                MVReg p0 = new_gp(c), p1 = new_gp(c);
+                emit(c, minst_make_3(MI_PPC_SLWI, 4u, loc, mop_vreg_def(b0), mop_vreg_use(s), mop_imm(24)));
+                emit(c, minst_make_3(MI_PPC_ANDI, 4u, loc, mop_vreg_def(b1), mop_vreg_use(s), mop_imm(0xFF00)));
+                emit(c, minst_make_3(MI_PPC_SLWI, 4u, loc, mop_vreg_def(b1s), mop_vreg_use(b1), mop_imm(8)));
+                emit(c, minst_make_3(MI_PPC_SRWI, 4u, loc, mop_vreg_def(b2s), mop_vreg_use(s), mop_imm(8)));
+                emit(c, minst_make_3(MI_PPC_ANDI, 4u, loc, mop_vreg_def(b2), mop_vreg_use(b2s), mop_imm(0xFF00)));
+                emit(c, minst_make_3(MI_PPC_SRWI, 4u, loc, mop_vreg_def(b3), mop_vreg_use(s), mop_imm(24)));
+                emit(c, minst_make_3(MI_PPC_OR, 4u, loc, mop_vreg_def(p0), mop_vreg_use(b0), mop_vreg_use(b1s)));
+                emit(c, minst_make_3(MI_PPC_OR, 4u, loc, mop_vreg_def(p1), mop_vreg_use(b2), mop_vreg_use(b3)));
+                emit(c, minst_make_3(MI_PPC_OR, 4u, loc, mop_vreg_def(dst), mop_vreg_use(p0), mop_vreg_use(p1)));
+            }
+            return;
+        }
+
+        case PIR_OP_POPCNT: {
+            /* Branchless 32-bit SWAR popcount (baseline PPC32 has no popcntw). */
+            MVReg dst = c->val_vreg[inst->results[0]];
+            MVReg x = normalize_int(c, mat_op(c, &inst->operands[0], loc), inst->ty, false, loc);
+            MVReg m5 = new_gp(c), m3 = new_gp(c), mf = new_gp(c), m1 = new_gp(c);
+            MVReg t1 = new_gp(c), t2 = new_gp(c), x1 = new_gp(c);
+            MVReg t3 = new_gp(c), t4 = new_gp(c), t5 = new_gp(c), x2 = new_gp(c);
+            MVReg t6 = new_gp(c), t7 = new_gp(c), x3 = new_gp(c), prod = new_gp(c);
+            emit_li(c, m5, (int32_t)0x55555555u, loc);
+            emit(c, minst_make_3(MI_PPC_SRWI, 4u, loc, mop_vreg_def(t1), mop_vreg_use(x), mop_imm(1)));
+            emit(c, minst_make_3(MI_PPC_AND, 4u, loc, mop_vreg_def(t2), mop_vreg_use(t1), mop_vreg_use(m5)));
+            emit(c, minst_make_3(MI_PPC_SUB, 4u, loc, mop_vreg_def(x1), mop_vreg_use(x), mop_vreg_use(t2)));
+            emit_li(c, m3, (int32_t)0x33333333u, loc);
+            emit(c, minst_make_3(MI_PPC_AND, 4u, loc, mop_vreg_def(t3), mop_vreg_use(x1), mop_vreg_use(m3)));
+            emit(c, minst_make_3(MI_PPC_SRWI, 4u, loc, mop_vreg_def(t4), mop_vreg_use(x1), mop_imm(2)));
+            emit(c, minst_make_3(MI_PPC_AND, 4u, loc, mop_vreg_def(t5), mop_vreg_use(t4), mop_vreg_use(m3)));
+            emit(c, minst_make_3(MI_PPC_ADD, 4u, loc, mop_vreg_def(x2), mop_vreg_use(t3), mop_vreg_use(t5)));
+            emit_li(c, mf, (int32_t)0x0F0F0F0Fu, loc);
+            emit(c, minst_make_3(MI_PPC_SRWI, 4u, loc, mop_vreg_def(t6), mop_vreg_use(x2), mop_imm(4)));
+            emit(c, minst_make_3(MI_PPC_ADD, 4u, loc, mop_vreg_def(t7), mop_vreg_use(x2), mop_vreg_use(t6)));
+            emit(c, minst_make_3(MI_PPC_AND, 4u, loc, mop_vreg_def(x3), mop_vreg_use(t7), mop_vreg_use(mf)));
+            emit_li(c, m1, (int32_t)0x01010101u, loc);
+            emit(c, minst_make_3(MI_PPC_MULLW, 4u, loc, mop_vreg_def(prod), mop_vreg_use(x3), mop_vreg_use(m1)));
+            emit(c, minst_make_3(MI_PPC_SRWI, 4u, loc, mop_vreg_def(dst), mop_vreg_use(prod), mop_imm(24)));
             return;
         }
 
@@ -1120,7 +1263,7 @@ static void isel_inst(PpcISelCtx *c, uint32_t cur_blk, uint32_t inst_idx, const 
                             if (fits_uimm16(cval)) {
                                 MVReg x = mat_op(c, &c->fn->insts.data[and_di].operands[0], loc);
                                 MVReg b0 = new_gp(c), m0 = new_gp(c);
-                                MInst ext = minst_make_3(MI_PPC_SLWI, 4u, loc,
+                                MInst ext = minst_make_3(MI_PPC_SRWI, 4u, loc,
                                     mop_vreg_def(b0), mop_vreg_use(x), mop_imm((int64_t)((32u - bit) & 31u)));
                                 ext.aux_id = 1u; ext.aux_width = 31u; ext.aux_lane2 = 31u;
                                 emit(c, ext);
@@ -1142,7 +1285,7 @@ static void isel_inst(PpcISelCtx *c, uint32_t cur_blk, uint32_t inst_idx, const 
                                     MVReg x = mat_op(c, &c->fn->insts.data[and_di].operands[0], loc);
                                     MVReg y = mat_op(c, f_op, loc);
                                     MVReg b0 = new_gp(c), m0 = new_gp(c), k0 = new_gp(c);
-                                    MInst ext = minst_make_3(MI_PPC_SLWI, 4u, loc,
+                                    MInst ext = minst_make_3(MI_PPC_SRWI, 4u, loc,
                                         mop_vreg_def(b0), mop_vreg_use(x), mop_imm((int64_t)((32u - bit) & 31u)));
                                     ext.aux_id = 1u; ext.aux_width = 31u; ext.aux_lane2 = 31u;
                                     emit(c, ext);
@@ -1299,6 +1442,17 @@ static void isel_inst(PpcISelCtx *c, uint32_t cur_blk, uint32_t inst_idx, const 
                         : (inst->op == PIR_OP_FSUB) ? MI_PPC_FSUB
                         : (inst->op == PIR_OP_FMUL) ? MI_PPC_FMUL : MI_PPC_FDIV;
             emit(c, minst_make_3(fop, w, loc, mop_vreg_def(dst), mop_vreg_use(lhs), mop_vreg_use(rhs)));
+            return;
+        }
+
+        case PIR_OP_FMA: {
+            MVReg dst = c->val_vreg[inst->results[0]];
+            MVReg fa  = mat_op(c, &inst->operands[0], loc);
+            MVReg fb  = mat_op(c, &inst->operands[1], loc);
+            MVReg fc  = mat_op(c, &inst->operands[2], loc);
+            uint8_t w = ppc_vreg_bytes(inst->ty);
+            emit(c, minst_make_4(MI_T2_FMADD, w, loc,
+                mop_vreg_def(dst), mop_vreg_use(fa), mop_vreg_use(fb), mop_vreg_use(fc)));
             return;
         }
 
@@ -2053,7 +2207,6 @@ static void isel_inst(PpcISelCtx *c, uint32_t cur_blk, uint32_t inst_idx, const 
         case PIR_OP_SUB_OVF_S: case PIR_OP_SUB_OVF_U:
         case PIR_OP_MUL_OVF_S: case PIR_OP_MUL_OVF_U:
         case PIR_OP_ADD_CARRY: case PIR_OP_SUB_BORROW:
-        case PIR_OP_CLZ: case PIR_OP_CTZ: case PIR_OP_POPCNT: case PIR_OP_BSWAP:
         case PIR_OP_SPLAT: case PIR_OP_EXTRACT: case PIR_OP_INSERT: case PIR_OP_SHUFFLE:
         case PIR_OP_ICVT_S: case PIR_OP_ICVT_U:
         case PIR_OP_ALLOCA: case PIR_OP_FIELD_PTR: case PIR_OP_ELEM_PTR:
@@ -2061,8 +2214,8 @@ static void isel_inst(PpcISelCtx *c, uint32_t cur_blk, uint32_t inst_idx, const 
         case PIR_OP_NEG: case PIR_OP_NOT: case PIR_OP_ABS:
         case PIR_OP_MIN_S: case PIR_OP_MIN_U: case PIR_OP_MAX_S: case PIR_OP_MAX_U:
         case PIR_OP_ADD_SAT_S: case PIR_OP_ADD_SAT_U: case PIR_OP_SUB_SAT_S: case PIR_OP_SUB_SAT_U:
-        case PIR_OP_ROTL: case PIR_OP_ROTR: case PIR_OP_BITREV:
-        case PIR_OP_FABS: case PIR_OP_FMIN: case PIR_OP_FMAX: case PIR_OP_FSQRT: case PIR_OP_FMA:
+        case PIR_OP_BITREV:
+        case PIR_OP_FABS: case PIR_OP_FMIN: case PIR_OP_FMAX: case PIR_OP_FSQRT:
         case PIR_OP_FLOOR: case PIR_OP_CEIL: case PIR_OP_FTRUNC: case PIR_OP_ROUND:
         case PIR_OP_RESUME:
         case PIR_OP_VA_ARG: case PIR_OP_VA_ARG_BUF: case PIR_OP_VA_COPY: case PIR_OP_VA_END:
@@ -2558,6 +2711,31 @@ static void ppc32_analyze_lsr_loops(PpcISelCtx *c) {
  * Entry Point: Function-Level Instruction Selection
  * ========================================================================= */
 
+static const PirMirLsr32Ops PPC32_LSR_OPS = {
+    .op_j          = MI_PPC_B,
+    .op_bcc        = MI_PPC_BC,
+    .op_bci        = MI_NOP,
+    .op_br_z       = MI_NOP,
+    .op_br_nz      = MI_NOP,
+    .op_switch_tbl = MI_PPC_SWITCH_TBL,
+    .op_li         = MI_PPC_LI,
+    .op_add        = MI_PPC_ADD,
+    .op_addi       = MI_PPC_ADDI,
+    .op_slli       = MI_PPC_SLWI,
+    .op_mul        = MI_PPC_MULLW,
+    .op_seqz       = MI_NOP,
+    .op_cmpi_set   = MI_NOP,
+    .zero_preg     = MREG_NONE,
+    .bcc_cond_op   = 0u,
+    .bcc_lhs_op    = 0u,
+    .bcc_rhs_op    = 1u,
+    .ptr_width     = 4u,
+    .op_cmp        = MI_PPC_CMPW,
+    .op_cmpi       = MI_PPC_CMPWI,
+    .op_cmpl       = MI_PPC_CMPLW,
+    .op_cmpli      = MI_PPC_CMPLWI
+};
+
 bool pir_ppc32_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
                          const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag) {
     mfunc_init(out_mf, fn, fn_index, target);
@@ -2577,9 +2755,16 @@ bool pir_ppc32_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
     ctx.val_vreg    = maps.val_vreg;
     ctx.alloca_slot = maps.alloca_slot;
     ctx.blk_map     = maps.blk_map;
+    uint32_t init_vregs = out_mf->vregs.len;
 
     uint32_t nvals = fn->values.len;
     uint32_t ninsts = fn->insts.len;
+    pir_isel_int_analysis_run(fn, false, &ctx.ia);
+    for (uint32_t v = 0u; v < nvals; ++v) {
+        PirValueId av = ppc32_canon_val(&ctx, v);
+        if (av != v) ctx.val_vreg[v] = ctx.val_vreg[av];
+    }
+
     ctx.val_def_inst    = (uint32_t *)malloc(((size_t)nvals + 1u) * sizeof(uint32_t));
     ctx.val_def_blk     = (uint32_t *)malloc(((size_t)nvals + 1u) * sizeof(uint32_t));
     ctx.val_uses        = (uint32_t *)calloc((size_t)nvals + 1u, sizeof(uint32_t));
@@ -2595,6 +2780,10 @@ bool pir_ppc32_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
         ctx.val_def_inst[v] = PIR_INVALID_ID;
         ctx.val_def_blk[v]  = PIR_INVALID_ID;
     }
+    for (uint32_t ii = 0u; ii < ninsts; ++ii) {
+        ctx.inst_fused[ii]      = ctx.ia.inst_fused[ii];
+        ctx.load_signed_ext[ii] = ctx.ia.load_signed_ext[ii];
+    }
     for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
         const PirBlock *pb = &fn->blocks.data[b];
         for (uint32_t p = 0u; p < pb->params.len; ++p) {
@@ -2602,6 +2791,7 @@ bool pir_ppc32_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
         }
         for (uint32_t j = 0u; j < pb->insts.len; ++j) {
             uint32_t ii = pb->insts.data[j];
+            if (ctx.inst_fused[ii]) continue;
             const PirInst *in = &fn->insts.data[ii];
             uint32_t nr = pir_inst_result_count(in);
             for (uint32_t r = 0u; r < nr; ++r) {
@@ -2612,14 +2802,14 @@ bool pir_ppc32_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
                 }
             }
             for (uint32_t k = 0u; k < in->operand_count; ++k) {
-                if (in->operands[k].kind == PIR_OPER_VAL) ctx.val_uses[in->operands[k].u.val]++;
+                if (in->operands[k].kind == PIR_OPER_VAL) ctx.val_uses[ppc32_canon_val(&ctx, in->operands[k].u.val)]++;
             }
             uint32_t nt = (in->op == PIR_OP_BR) ? 2u
                         : (in->op == PIR_OP_JMP || in->op == PIR_OP_SWITCH) ? 1u : 0u;
             for (uint32_t t = 0u; t < nt; ++t) {
                 for (uint32_t a = 0u; a < in->targets[t].arg_count; ++a) {
                     if (in->targets[t].args[a].kind == PIR_OPER_VAL) {
-                        ctx.val_uses[in->targets[t].args[a].u.val]++;
+                        ctx.val_uses[ppc32_canon_val(&ctx, in->targets[t].args[a].u.val)]++;
                     }
                 }
             }
@@ -2627,7 +2817,7 @@ bool pir_ppc32_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
                 for (uint32_t k = 0u; k < in->switch_case_count; ++k) {
                     for (uint32_t a = 0u; a < in->switch_cases[k].target.arg_count; ++a) {
                         if (in->switch_cases[k].target.args[a].kind == PIR_OPER_VAL) {
-                            ctx.val_uses[in->switch_cases[k].target.args[a].u.val]++;
+                            ctx.val_uses[ppc32_canon_val(&ctx, in->switch_cases[k].target.args[a].u.val)]++;
                         }
                     }
                 }
@@ -2753,9 +2943,7 @@ bool pir_ppc32_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
     }
     free(ptr_folded);
 
-    ctx.val_demanded = (uint32_t *)calloc((size_t)fn->values.len + 1u, sizeof(uint32_t));
-    if (!ctx.val_demanded) abort();
-    pir_isel_compute_demanded_bits32(fn, NULL, NULL, ctx.val_demanded);
+    ctx.val_demanded = ctx.ia.demanded;
 
     /* Lower incoming parameters in block 0 (SysV PPC32 SVR4 ABI). */
     ctx.cur_mblk = ctx.blk_map[0];
@@ -2794,6 +2982,22 @@ bool pir_ppc32_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
         }
     }
 
+    if (ctx.ok) {
+        uint8_t *vreg_u16 = (uint8_t *)calloc((size_t)init_vregs + 1u, sizeof(uint8_t));
+        if (vreg_u16 && ctx.ia.props) {
+            for (uint32_t v = 0u; v < nvals; ++v) {
+                MVReg vr = ctx.val_vreg[v];
+                if (vr != MVREG_NONE && vr < init_vregs &&
+                    (ctx.ia.props[ppc32_canon_val(&ctx, v)] & PIR_VPROP_U16_BOUNDED) != 0u) {
+                    vreg_u16[vr] = 1u;
+                }
+            }
+        }
+        pir_mir_opt_lsr32(out_mf, &PPC32_LSR_OPS, vreg_u16, init_vregs);
+        free(vreg_u16);
+    }
+
+    pir_isel_int_analysis_free(&ctx.ia);
     free(ctx.val_def_inst);
     free(ctx.val_def_blk);
     free(ctx.val_uses);
@@ -2801,7 +3005,6 @@ bool pir_ppc32_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
     free(ctx.load_signed_ext);
     free(ctx.rot_or_amt);
     free(ctx.andc_side);
-    free(ctx.val_demanded);
     pir_isel_free_func_maps(&maps);
     return ctx.ok;
 }

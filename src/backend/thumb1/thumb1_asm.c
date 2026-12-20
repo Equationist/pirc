@@ -1450,6 +1450,103 @@ static void emit_inst(T1AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_T2_ADD:
         case MI_T2_SUB: {
             bool is_add = (ins->op == MI_T2_ADD);
+            if (ins->aux_id == 8u && ins->op_count == 4u) {
+                inv_cache(ctx);
+                inv_flags(ctx);
+                MPReg d   = ins->ops[0].u.preg;
+                MPReg dov = ins->ops[1].u.preg;
+                MPReg a   = ins->ops[2].u.preg;
+                bool b_is_reg = (ins->ops[3].kind == MOP_PREG);
+                MPReg b   = b_is_reg ? ins->ops[3].u.preg : MREG_NONE;
+                uint32_t imm = b_is_reg ? 0u : (uint32_t)ins->ops[3].u.imm;
+                uint32_t avoid = reg_bit(d) | reg_bit(dov) | reg_bit(a) | (b_is_reg ? reg_bit(b) : 0u);
+                uint32_t save = 0u;
+                MPReg ld = d, la = a, lb = b;
+                if (!is_lo(d)) {
+                    bool np = false;
+                    ld = pick_scratch_lo(ctx, avoid, &np);
+                    avoid |= reg_bit(ld);
+                    if (np) save |= reg_bit(ld);
+                }
+                if (!is_lo(a)) {
+                    bool np = false;
+                    la = pick_scratch_lo(ctx, avoid, &np);
+                    avoid |= reg_bit(la);
+                    if (np) save |= reg_bit(la);
+                }
+                if (b_is_reg && !is_lo(b)) {
+                    if (b == a) {
+                        lb = la;
+                    } else {
+                        bool np = false;
+                        lb = pick_scratch_lo(ctx, avoid, &np);
+                        avoid |= reg_bit(lb);
+                        if (np) save |= reg_bit(lb);
+                    }
+                }
+                if (save != 0u) emit_push_mask(ctx, save);
+                if (!is_lo(a)) {
+                    fprintf(out, "\tmov %s, %s\n", gp_name(la), gp_name(a));
+                    note_bytes(ctx, 2u);
+                }
+                if (b_is_reg && !is_lo(b) && b != a) {
+                    fprintf(out, "\tmov %s, %s\n", gp_name(lb), gp_name(b));
+                    note_bytes(ctx, 2u);
+                }
+                if (!b_is_reg) {
+                    if (imm <= 7u) {
+                        fprintf(out, "\t%s %s, %s, #%u\n", is_add ? "adds" : "subs",
+                                gp_name(ld), gp_name(la), (unsigned)imm);
+                        note_bytes(ctx, 2u);
+                    } else {
+                        if (ld != la) {
+                            fprintf(out, "\tmov %s, %s\n", gp_name(ld), gp_name(la));
+                            note_bytes(ctx, 2u);
+                        }
+                        fprintf(out, "\t%s %s, #%u\n", is_add ? "adds" : "subs",
+                                gp_name(ld), (unsigned)imm);
+                        note_bytes(ctx, 2u);
+                    }
+                } else {
+                    fprintf(out, "\t%s %s, %s, %s\n", is_add ? "adds" : "subs",
+                            gp_name(ld), gp_name(la), gp_name(lb));
+                    note_bytes(ctx, 2u);
+                }
+                if (!is_lo(d)) {
+                    fprintf(out, "\tmov %s, %s\n", gp_name(d), gp_name(ld));
+                    note_bytes(ctx, 2u);
+                }
+                if (save != 0u) emit_pop_mask(ctx, save);
+
+                bool np_ov = false;
+                MPReg ldov = is_lo(dov) ? dov : pick_scratch_lo(ctx, reg_bit(d) | reg_bit(dov), &np_ov);
+                if (!is_lo(dov) && np_ov) emit_push_mask(ctx, reg_bit(ldov));
+                if (!ins->is_signed) {
+                    fprintf(out, "\tsbcs %s, %s\n", gp_name(ldov), gp_name(ldov));
+                    if (is_add) {
+                        fprintf(out, "\tadds %s, #1\n", gp_name(ldov));
+                    } else {
+                        fprintf(out, "\trsbs %s, %s, #0\n", gp_name(ldov), gp_name(ldov));
+                    }
+                    note_bytes(ctx, 4u);
+                } else {
+                    uint32_t seq = ctx->local_lbl_seq++;
+                    fprintf(out, "\tbvs %sovt_%u\n", lp, seq);
+                    fprintf(out, "\tmovs %s, #0\n", gp_name(ldov));
+                    fprintf(out, "\tb %sove_%u\n", lp, seq);
+                    fprintf(out, "%sovt_%u:\n", lp, seq);
+                    fprintf(out, "\tmovs %s, #1\n", gp_name(ldov));
+                    fprintf(out, "%sove_%u:\n", lp, seq);
+                    note_bytes(ctx, 10u);
+                }
+                if (!is_lo(dov)) {
+                    fprintf(out, "\tmov %s, %s\n", gp_name(dov), gp_name(ldov));
+                    note_bytes(ctx, 2u);
+                    if (np_ov) emit_pop_mask(ctx, reg_bit(ldov));
+                }
+                inv_flags(ctx);
+                return;
+            }
             if (ins->aux_id == 6u && ins->op_count == 6u) {
                 inv_cache(ctx);
                 /* 64-bit ADDC64 / SUBC64: adds+adcs / subs+sbcs */
@@ -2567,7 +2664,9 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
         const MBlock *blk = &mf->blocks.data[b];
         uint32_t bsz = 0u;
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            bsz += t1_max_inst_bytes(ctx->has_fixed_fp, mf, &blk->insts.data[j]);
+            const MInst *mi = &blk->insts.data[j];
+            bsz += ((mi->op == MI_T2_ADD || mi->op == MI_T2_SUB) && mi->aux_id == 8u)
+                   ? 32u : t1_max_inst_bytes(ctx->has_fixed_fp, mf, mi);
         }
         bsz += 8u; /* safety slack for possible .ltorg alignment */
         blk_size[b] = bsz;
@@ -2659,7 +2758,8 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
 
             /* 1. Dead pure instruction elimination (when dst is not live after j). */
             if (t1_is_pure_def_op(ins->op) &&
-                !((ins->op == MI_T2_ADD || ins->op == MI_T2_SUB) && ins->aux_id == 6u) &&
+                !((ins->op == MI_T2_ADD || ins->op == MI_T2_SUB) &&
+                  (ins->aux_id == 6u || ins->aux_id == 8u)) &&
                 ins->op_count >= 1u &&
                 ins->ops[0].kind == MOP_PREG && ins->ops[0].is_def) {
                 MPReg dr = ins->ops[0].u.preg;
@@ -2672,6 +2772,116 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
             /* 2. Fallthrough elimination for final unconditional branch. */
             if (ins->op == MI_T2_B && j + 1u == ninst) {
                 if (redir_blk(ctx, ins->ops[0].u.block_id) == next_live) continue;
+            }
+
+            /* 2b. Native Thumb-1 overflow ALU (aux_id==8) + BR_Z/BR_NZ -> adds/subs + bvs/bvc/bcs/bcc! */
+            if ((ins->op == MI_T2_ADD || ins->op == MI_T2_SUB) &&
+                ins->aux_id == 8u && ins->op_count == 4u) {
+                uint32_t scan = j + 1u;
+                while (scan < ninst && skip[scan]) scan++;
+                if (scan < ninst) {
+                    const MInst *br = &blk->insts.data[scan];
+                    MPReg dov = ins->ops[1].u.preg;
+                    if ((br->op == MI_T2_BR_Z || br->op == MI_T2_BR_NZ) &&
+                        br->ops[0].u.preg == dov && br->ops[1].kind == MOP_BLOCK &&
+                        ((live_after[scan] & reg_bit(dov)) == 0u || br->aux_id == 1u)) {
+                        bool is_add = (ins->op == MI_T2_ADD);
+                        MPReg d = ins->ops[0].u.preg;
+                        MPReg a = ins->ops[2].u.preg;
+                        bool b_is_reg = (ins->ops[3].kind == MOP_PREG);
+                        MPReg b_reg = b_is_reg ? ins->ops[3].u.preg : MREG_NONE;
+                        uint32_t imm = b_is_reg ? 0u : (uint32_t)ins->ops[3].u.imm;
+                        ctx->cur_live_after = live_after[j] & ~reg_bit(dov);
+                        pir_asm_emit_dwarf_loc(out, mod, mf->pir_fn, &loc_st, ins->loc_idx);
+                        inv_cache(ctx);
+                        inv_flags(ctx);
+                        uint32_t avoid = reg_bit(d) | reg_bit(a) | (b_is_reg ? reg_bit(b_reg) : 0u);
+                        uint32_t save = 0u;
+                        MPReg ld = d, la = a, lb = b_reg;
+                        if (!is_lo(d)) {
+                            bool np = false;
+                            ld = pick_scratch_lo(ctx, avoid, &np);
+                            avoid |= reg_bit(ld);
+                            if (np) save |= reg_bit(ld);
+                        }
+                        if (!is_lo(a)) {
+                            bool np = false;
+                            la = pick_scratch_lo(ctx, avoid, &np);
+                            avoid |= reg_bit(la);
+                            if (np) save |= reg_bit(la);
+                        }
+                        if (b_is_reg && !is_lo(b_reg)) {
+                            if (b_reg == a) {
+                                lb = la;
+                            } else {
+                                bool np = false;
+                                lb = pick_scratch_lo(ctx, avoid, &np);
+                                avoid |= reg_bit(lb);
+                                if (np) save |= reg_bit(lb);
+                            }
+                        }
+                        if (save != 0u) emit_push_mask(ctx, save);
+                        if (!is_lo(a)) {
+                            fprintf(out, "\tmov %s, %s\n", gp_name(la), gp_name(a));
+                            note_bytes(ctx, 2u);
+                        }
+                        if (b_is_reg && !is_lo(b_reg) && b_reg != a) {
+                            fprintf(out, "\tmov %s, %s\n", gp_name(lb), gp_name(b_reg));
+                            note_bytes(ctx, 2u);
+                        }
+                        if (!b_is_reg) {
+                            if (imm <= 7u) {
+                                fprintf(out, "\t%s %s, %s, #%u\n", is_add ? "adds" : "subs",
+                                        gp_name(ld), gp_name(la), (unsigned)imm);
+                                note_bytes(ctx, 2u);
+                            } else {
+                                if (ld != la) {
+                                    fprintf(out, "\tmov %s, %s\n", gp_name(ld), gp_name(la));
+                                    note_bytes(ctx, 2u);
+                                }
+                                fprintf(out, "\t%s %s, #%u\n", is_add ? "adds" : "subs",
+                                        gp_name(ld), (unsigned)imm);
+                                note_bytes(ctx, 2u);
+                            }
+                        } else {
+                            fprintf(out, "\t%s %s, %s, %s\n", is_add ? "adds" : "subs",
+                                    gp_name(ld), gp_name(la), gp_name(lb));
+                            note_bytes(ctx, 2u);
+                        }
+                        if (!is_lo(d)) {
+                            fprintf(out, "\tmov %s, %s\n", gp_name(d), gp_name(ld));
+                            note_bytes(ctx, 2u);
+                        }
+                        if (save != 0u) emit_pop_mask(ctx, save);
+
+                        MCond ovf_cc = ins->is_signed ? MCOND_VS : (is_add ? MCOND_CS : MCOND_CC);
+                        MCond br_cc  = (br->op == MI_T2_BR_NZ) ? ovf_cc : pir_asm_invert_cond(ovf_cc);
+                        uint32_t t_true = redir_blk(ctx, br->ops[1].u.block_id);
+                        uint32_t nxt_b = scan + 1u;
+                        while (nxt_b < ninst && skip[nxt_b]) nxt_b++;
+                        if (nxt_b < ninst && blk->insts.data[nxt_b].op == MI_T2_B) {
+                            uint32_t after_b = nxt_b + 1u;
+                            while (after_b < ninst && skip[after_b]) after_b++;
+                            if (after_b == ninst) {
+                                uint32_t t_false = redir_blk(ctx, blk->insts.data[nxt_b].ops[0].u.block_id);
+                                if (t_true == next_live || (t_false <= b && t_true > b)) {
+                                    emit_cond_branch_blk(ctx, mf, pir_asm_invert_cond(br_cc), t_false);
+                                    if (t_true != next_live) {
+                                        emit_branch_blk(ctx, mf, t_true);
+                                    }
+                                    skip[scan]  = 1u;
+                                    skip[nxt_b] = 1u;
+                                    maybe_flush_ltorg(ctx, t_true != next_live);
+                                    continue;
+                                }
+                            }
+                        }
+                        emit_cond_branch_blk(ctx, mf, br_cc, t_true);
+                        skip[scan] = 1u;
+                        maybe_flush_ltorg(ctx, false);
+                        continue;
+                    }
+                }
             }
 
             /* 3. Post-increment peephole (e.g. rle_decode: out[o++] = in[i++]):
@@ -3070,6 +3280,7 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
                     nxt->op == MI_T2_ST && nxt->ops[0].u.preg == ins->ops[0].u.preg &&
                     nxt->ops[1].u.preg != ins->ops[0].u.preg &&
                     (live_after[j + 1u] & reg_bit(ins->ops[0].u.preg)) == 0u &&
+                    !((ins->op == MI_T2_ADD || ins->op == MI_T2_SUB) && ins->aux_id == 8u) &&
                     t1_can_subst_hi_def(ins, ins->ops[0].u.preg)) {
                     MPReg hi = ins->ops[0].u.preg;
                     uint32_t avoid = t1_inst_all_regs(ins) | t1_inst_all_regs(nxt);
@@ -3139,6 +3350,7 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
                 if ((ins->op == MI_T2_LD || ins->op == MI_T2_LI || ins->op == MI_T2_SYM_ADDR) &&
                     !is_lo(ins->ops[0].u.preg) &&
                     (live_after[j + 1u] & reg_bit(ins->ops[0].u.preg)) == 0u &&
+                    !((nxt->op == MI_T2_ADD || nxt->op == MI_T2_SUB) && nxt->aux_id == 8u) &&
                     t1_can_subst_hi_use(nxt, ins->ops[0].u.preg)) {
                     MPReg hi = ins->ops[0].u.preg;
                     /* Special case: `LI hi, imm` + `TST_BR lhs, hi, cc, tgt` -> fold imm into TST_BR! */

@@ -57,28 +57,6 @@ static void emit_sp_adj(MInstVec *out, int64_t delta, uint32_t loc) {
     emit_add_off(out, MIPS_SP, MIPS_SP, delta, MIPS_SCRATCH_GP1, loc);
 }
 
-static bool mips32_is_movable_alu(const MInst *ins) {
-    switch ((unsigned)ins->op) {
-        case MI_RV32_ADD:   case MI_RV32_SUB:   case MI_RV32_ADDI:
-        case MI_RV32_AND:   case MI_RV32_OR:    case MI_RV32_XOR:
-        case MI_RV32_ANDI:  case MI_RV32_ORI:   case MI_RV32_XORI:
-        case MI_RV32_SLL:   case MI_RV32_SRL:   case MI_RV32_SRA:
-        case MI_RV32_SLLI:  case MI_RV32_SRLI:  case MI_RV32_SRAI:
-        case MI_RV32_SLT:   case MI_RV32_SLTU:
-        case MI_RV32_SLTI:  case MI_RV32_SLTIU:
-        case MI_RV32_SEQZ:  case MI_RV32_SNEZ:
-        case MI_RV32_MV:    case MI_RV32_LI:    case MI_T2_EXT:
-            break;
-        default:
-            return false;
-    }
-    uint64_t rd = 0u, wr = 0u;
-    mips32_inst_rw_masks(ins, &rd, &wr);
-    if ((wr & (UINT64_C(1) << 29u)) != 0u) return false; /* Never reorder $sp adjustments */
-    if ((wr & (UINT64_C(1) << 1u)) != 0u)  return false; /* Never reorder $1 */
-    return true;
-}
-
 static void mips32_post_ra_opt(MFunc *mf) {
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
         MBlock *blk = &mf->blocks.data[b];
@@ -181,70 +159,15 @@ static void mips32_post_ra_opt(MFunc *mf) {
             if (overwritten) ins->op = MI_NOP;
         }
 
-        /* Compact MI_NOPs out of block. */
+        /* Compact MI_NOPs out of block (post-RA DAG scheduling runs in pir_sched_run). */
         uint32_t wpos = 0u;
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             if (blk->insts.data[j].op != MI_NOP) blk->insts.data[wpos++] = blk->insts.data[j];
         }
         blk->insts.len = wpos;
-
-        /* 3. Load-use pipeline scheduler: avoid 1-cycle MIPS32 M4K load-use interlock! */
-        for (uint32_t i = 0u; i + 1u < blk->insts.len; ++i) {
-            const MInst *ld = &blk->insts.data[i];
-            if (ld->op != MI_RV32_LD && ld->op != MI_RV32_FLD) continue;
-            if (ld->op_count < 2u || ld->ops[0].kind != MOP_PREG) continue;
-            uint64_t ld_dst = mips32_preg_bits(ld->ops[0].u.preg, ld->width);
-            if (ld_dst == 0u) continue;
-            uint64_t next_rd = 0u, next_wr = 0u;
-            mips32_inst_rw_masks(&blk->insts.data[i + 1u], &next_rd, &next_wr);
-            if ((next_rd & ld_dst) == 0u) continue; /* Already no load-use stall! */
-
-            /* Try bubbling an independent movable ALU instruction from i+2..i+6 up to i+1. */
-            bool fixed = false;
-            uint32_t limit = (i + 7u < blk->insts.len) ? (i + 7u) : blk->insts.len;
-            for (uint32_t k = i + 2u; k < limit; ++k) {
-                if (mips32_is_barrier(&blk->insts.data[k - 1u])) break;
-                const MInst *cand = &blk->insts.data[k];
-                if (!mips32_is_movable_alu(cand)) continue;
-                uint64_t crd = 0u, cwr = 0u;
-                mips32_inst_rw_masks(cand, &crd, &cwr);
-                if ((crd & ld_dst) != 0u || (cwr & ld_dst) != 0u) continue;
-                bool indep = true;
-                for (uint32_t m = i + 1u; m < k; ++m) {
-                    if (mips32_is_barrier(&blk->insts.data[m])) { indep = false; break; }
-                    uint64_t mrd = 0u, mwr = 0u;
-                    mips32_inst_rw_masks(&blk->insts.data[m], &mrd, &mwr);
-                    if ((cwr & mrd) != 0u || (crd & mwr) != 0u || (cwr & mwr) != 0u) {
-                        indep = false; break;
-                    }
-                }
-                if (indep) {
-                    MInst saved = blk->insts.data[k];
-                    for (uint32_t m = k; m > i + 1u; --m) blk->insts.data[m] = blk->insts.data[m - 1u];
-                    blk->insts.data[i + 1u] = saved;
-                    fixed = true;
-                    break;
-                }
-            }
-            /* Fallback: hoist load earlier by 1 slot past an independent movable ALU op at i-1. */
-            if (!fixed && i > 0u && mips32_is_movable_alu(&blk->insts.data[i - 1u])) {
-                bool prev_protects_load = (i >= 2u && (blk->insts.data[i - 2u].op == MI_RV32_LD ||
-                                                       blk->insts.data[i - 2u].op == MI_RV32_FLD));
-                if (!prev_protects_load) {
-                    uint64_t prd = 0u, pwr = 0u, lrd = 0u, lwr = 0u;
-                    mips32_inst_rw_masks(&blk->insts.data[i - 1u], &prd, &pwr);
-                    mips32_inst_rw_masks(ld, &lrd, &lwr);
-                    if ((pwr & lrd) == 0u && (prd & lwr) == 0u && (pwr & lwr) == 0u) {
-                        MInst tmp = blk->insts.data[i - 1u];
-                        blk->insts.data[i - 1u] = blk->insts.data[i];
-                        blk->insts.data[i] = tmp;
-                    }
-                }
-            }
-        }
     }
 
-    /* 4. Branch inversion for fallthrough elision and hot loop backedges. */
+    /* 3. Branch inversion for fallthrough elision and hot loop backedges. */
     uint32_t *blk_redir = NULL;
     bool     *blk_skip  = NULL;
     pir_asm_build_blk_redir(mf, MI_RV32_J, &blk_redir, &blk_skip);

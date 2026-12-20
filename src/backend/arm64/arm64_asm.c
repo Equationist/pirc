@@ -248,9 +248,27 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             }
             return;
 
+        case MI_A64_ADCS: case MI_A64_SBCS:
+        case MI_A64_ADC:  case MI_A64_SBC: {
+            const char *m = (ins->op == MI_A64_ADCS) ? "adcs"
+                          : (ins->op == MI_A64_SBCS) ? "sbcs"
+                          : (ins->op == MI_A64_ADC)  ? "adc" : "sbc";
+            fmt_gp_zr(r0, sizeof(r0), ins->ops[0].u.preg, ins->width);
+            fmt_gp_zr(r1, sizeof(r1), ins->ops[1].u.preg, ins->width);
+            fmt_gp_zr(r2, sizeof(r2), ins->ops[2].u.preg, ins->width);
+            fprintf(out, "\t%s %s, %s, %s\n", m, r0, r1, r2);
+            return;
+        }
+
+        case MI_A64_EXTR:
+            fmt_gp_zr(r0, sizeof(r0), ins->ops[0].u.preg, ins->width);
+            fmt_gp_zr(r1, sizeof(r1), ins->ops[1].u.preg, ins->width);
+            fmt_gp_zr(r2, sizeof(r2), ins->ops[2].u.preg, ins->width);
+            fprintf(out, "\textr %s, %s, %s, #%" PRId64 "\n", r0, r1, r2, ins->ops[3].u.imm);
+            return;
+
         case MI_A64_ADD_RR: case MI_A64_ADDS_RR:
         case MI_A64_SUB_RR: case MI_A64_SUBS_RR:
-        case MI_A64_ADCS:   case MI_A64_SBCS:
         case MI_A64_MUL:    case MI_A64_SDIV:   case MI_A64_UDIV:
         case MI_A64_AND_RR: case MI_A64_ORR_RR: case MI_A64_EOR_RR:
         case MI_A64_LSL_RR: case MI_A64_LSR_RR: case MI_A64_ASR_RR:
@@ -259,8 +277,6 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                           : (ins->op == MI_A64_ADDS_RR) ? "adds"
                           : (ins->op == MI_A64_SUB_RR)  ? "sub"
                           : (ins->op == MI_A64_SUBS_RR) ? "subs"
-                          : (ins->op == MI_A64_ADCS)    ? "adcs"
-                          : (ins->op == MI_A64_SBCS)    ? "sbcs"
                           : (ins->op == MI_A64_MUL)     ? "mul"
                           : (ins->op == MI_A64_SDIV)    ? "sdiv"
                           : (ins->op == MI_A64_UDIV)    ? "udiv"
@@ -270,10 +286,11 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                           : (ins->op == MI_A64_LSL_RR)  ? "lslv"
                           : (ins->op == MI_A64_LSR_RR)  ? "lsrv"
                           : (ins->op == MI_A64_ASR_RR)  ? "asrv" : "rorv";
-            if (ins->op == MI_A64_SUB_RR && ins->aux_id == 1u) {
+            if ((ins->op == MI_A64_SUB_RR || ins->op == MI_A64_SUBS_RR) && ins->aux_id == 1u) {
                 fmt_gp(r0, sizeof(r0), ins->ops[0].u.preg, ins->width);
                 fmt_gp(r2, sizeof(r2), ins->ops[2].u.preg, ins->width);
-                fprintf(out, "\tneg %s, %s\n", r0, r2);
+                fprintf(out, "\t%s %s, %s\n",
+                        ins->op == MI_A64_SUBS_RR ? "negs" : "neg", r0, r2);
                 return;
             }
             fmt_gp(r0, sizeof(r0), ins->ops[0].u.preg, ins->width);

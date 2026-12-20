@@ -133,6 +133,7 @@ static bool ppc64_post_ra_is_pure(const MInst *ins) {
         case MI_PPC_SRAWI:
         case MI_PPC_EXTSB:
         case MI_PPC_EXTSH:
+        case MI_T2_BITOP:
         case MI_PPC_ISEL:
         case MI_PPC_SETCC:
         case MI_PPC_LOAD_IMM_FP:
@@ -140,6 +141,7 @@ static bool ppc64_post_ra_is_pure(const MInst *ins) {
         case MI_PPC_FSUB:
         case MI_PPC_FMUL:
         case MI_PPC_FDIV:
+        case MI_T2_FMADD:
         case MI_PPC_FNEG:
         case MI_PPC_FABS:
         case MI_PPC_FSQRT:
@@ -269,7 +271,7 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
                     }
                 } else {
                     uint32_t n = ppc_reg_num(p);
-                    if (n >= 14u && n <= 30u) mf->used_callee_gp_mask |= (1u << n);
+                    if (n >= 14u && n <= 31u) mf->used_callee_gp_mask |= (1u << n);
                 }
             }
         }
@@ -283,9 +285,11 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
         mf->used_callee_gp_mask |= (1u << 30u);
     }
 
+    bool allow_r31_gp = !mf->has_alloca_dyn && !mf->is_variadic;
+    uint32_t max_cs_gp = allow_r31_gp ? 31u : 30u;
     MPReg cs_gp[20];
     uint32_t n_cs_gp = 0u;
-    for (uint32_t r = 14u; r <= 30u; ++r) {
+    for (uint32_t r = 14u; r <= max_cs_gp; ++r) {
         if ((mf->used_callee_gp_mask & (1u << r)) != 0u) {
             cs_gp[n_cs_gp++] = PPC_GP(r);
         }
@@ -329,13 +333,21 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
                                            &fp_save_off);
     }
 
+    /* ELFv2 288-byte red zone for pure leaf functions with no callee-saved regs:
+     * omit stdu/addi completely and address local slots directly at negative offsets from r1. */
+    bool use_red_zone = need_frame && !mf->has_calls && !mf->has_alloca_dyn && !mf->is_variadic &&
+                        n_cs_gp == 0u && n_cs_fp == 0u && n_cs_vr == 0u &&
+                        mf->max_out_args_bytes == 0u && cur_neg <= 288u;
+
     uint64_t out_area = 0u;
     if (mf->has_calls && !mf->has_alloca_dyn) {
         out_area = mf->max_out_args_bytes < 64u ? 64u : mf->max_out_args_bytes;
     }
     /* ELFv2 minimum frame header is 32 bytes (0:backchain, 8:CR, 16:LR, 24:TOC). */
-    uint64_t total_frame = need_frame ? pir_frame_align_up_u64(cur_neg + 32u + out_area, 16u) : 0u;
-    bool omit_fp = try_omit_fp && (total_frame <= 32700u);
+    uint64_t total_frame = (need_frame && !use_red_zone)
+                         ? pir_frame_align_up_u64(cur_neg + 32u + out_area, 16u) : 0u;
+    bool r31_used_as_gp = allow_r31_gp && ((mf->used_callee_gp_mask & (1u << 31u)) != 0u);
+    bool omit_fp = use_red_zone || (try_omit_fp && (total_frame <= 32700u || r31_used_as_gp));
     if (try_omit_fp && !omit_fp) {
         cur_neg = ppc64_layout_frame_slots(mf, true,
                                            n_cs_gp, cs_gp_off,
@@ -346,13 +358,13 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
     }
     mf->local_frame_size = total_frame;
     MPReg base_reg = omit_fp ? PPC_SP : PPC_FP_REG;
-    int64_t sp_bias = omit_fp ? (int64_t)total_frame : 0;
+    int64_t sp_bias = (omit_fp && !use_red_zone) ? (int64_t)total_frame : 0;
 
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
         MBlock *blk = &mf->blocks.data[b];
         MInstVec out = {0};
 
-        if (b == 0u && need_frame) {
+        if (b == 0u && need_frame && !use_red_zone) {
             if (!omit_lr) {
                 PIR_VEC_PUSH(&out, minst_make_1(MI_PPC_MFLR, 8u, 0u, mop_preg_def(PPC_R0)));
                 PIR_VEC_PUSH(&out, minst_make_3(MI_PPC_ST, 8u, 0u,
@@ -360,7 +372,15 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
             }
 
             if (omit_fp) {
-                PIR_VEC_PUSH(&out, minst_make_1(MI_PPC_STWU, 8u, 0u, mop_imm(-(int64_t)total_frame)));
+                if (total_frame <= 32768u && (total_frame & 3u) == 0u) {
+                    PIR_VEC_PUSH(&out, minst_make_1(MI_PPC_STWU, 8u, 0u, mop_imm(-(int64_t)total_frame)));
+                } else {
+                    PIR_VEC_PUSH(&out, minst_make_2(MI_PPC_MR, 8u, 0u,
+                        mop_preg_def(PPC_SCRATCH_GP0), mop_preg_use(PPC_SP)));
+                    emit_add_off(&out, PPC_SP, PPC_SP, -(int64_t)total_frame, PPC_SCRATCH_GP1, 0u);
+                    PIR_VEC_PUSH(&out, minst_make_3(MI_PPC_ST, 8u, 0u,
+                        mop_preg_use(PPC_SCRATCH_GP0), mop_preg_use(PPC_SP), mop_imm(0)));
+                }
             } else {
                 PIR_VEC_PUSH(&out, minst_make_2(MI_PPC_MR, 8u, 0u,
                     mop_preg_def(PPC_SCRATCH_GP0), mop_preg_use(PPC_SP)));
@@ -512,7 +532,7 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
                 continue;
             }
             if (ins.op == MI_PPC_RET) {
-                if (need_frame) {
+                if (need_frame && !use_red_zone) {
                     for (uint32_t i = n_cs_vr; i > 0u; --i) {
                         emit_vec_mem_at_off(&out, true, cs_vr[i - 1u], base_reg, cs_vr_off[i - 1u] + sp_bias,
                                             PPC_SCRATCH_GP1, loc);

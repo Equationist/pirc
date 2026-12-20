@@ -767,6 +767,15 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             } else if (ins->aux_id == 6u) {
                 fprintf(out, "\tusat %s, #%u, %s\n",
                         gp_name(d), (unsigned)(uint32_t)ins->ops[2].u.imm, gp_name(s));
+            } else if (ins->aux_id == 7u) {
+                uint32_t imm = (uint32_t)ins->ops[2].u.imm;
+                uint32_t sat = imm & 0xFFu;
+                uint32_t sh  = (imm >> 8u) & 0xFFu;
+                if (sh > 0u) {
+                    fprintf(out, "\tssat %s, #%u, %s, asr #%u\n", gp_name(d), sat, gp_name(s), sh);
+                } else {
+                    fprintf(out, "\tssat %s, #%u, %s\n", gp_name(d), sat, gp_name(s));
+                }
             } else {
                 static const MPReg CANDS[4] = { T2_R12, T2_R11, T2_R10, T2_R0 };
                 MPReg t0 = MREG_NONE, t1 = MREG_NONE;
@@ -842,20 +851,54 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
 
         case MI_T2_CMP_SELECT: {
             MPReg dr = ins->ops[0].u.preg, lhs = ins->ops[1].u.preg;
-            MPReg tr = ins->ops[3].u.preg, fr = ins->ops[4].u.preg;
+            const MOperand *top = &ins->ops[3], *fop = &ins->ops[4];
             MCond cc = (MCond)ins->aux_id;
             MCond inv = pir_asm_invert_cond(cc);
-            if (tr == fr) {
-                if (dr != tr) fprintf(out, "\tmov %s, %s\n", gp_name(dr), gp_name(tr));
+            bool same_arms = (top->kind == fop->kind) &&
+                             (top->kind == MOP_IMM ? (top->u.imm == fop->u.imm)
+                                                   : (top->u.preg == fop->u.preg));
+            if (same_arms) {
+                if (top->kind == MOP_IMM) {
+                    emit_li32(ctx, dr, (uint32_t)top->u.imm);
+                } else if (dr != top->u.preg) {
+                    fprintf(out, "\tmov %s, %s\n", gp_name(dr), gp_name(top->u.preg));
+                }
                 return;
             }
-            if (ins->ops[2].kind == MOP_IMM) {
+            if (ins->aux_id2 == 1u) {
+                if (ins->ops[2].kind == MOP_IMM) {
+                    uint32_t imm = (uint32_t)ins->ops[2].u.imm;
+                    if (arm32_is_imm12(imm)) {
+                        fprintf(out, "\ttst %s, #%u\n", gp_name(lhs), (unsigned)imm);
+                    } else {
+                        MPReg tmp = pick_tmp(lhs, lhs);
+                        emit_li32(ctx, tmp, imm);
+                        fprintf(out, "\ttst %s, %s\n", gp_name(lhs), gp_name(tmp));
+                    }
+                } else {
+                    fprintf(out, "\ttst %s, %s\n", gp_name(lhs), gp_name(ins->ops[2].u.preg));
+                }
+            } else if (ins->ops[2].kind == MOP_IMM) {
                 emit_cmp_imm32(ctx, lhs, (uint32_t)ins->ops[2].u.imm);
             } else {
                 fprintf(out, "\tcmp %s, %s\n", gp_name(lhs), gp_name(ins->ops[2].u.preg));
             }
-            if (dr != tr) fprintf(out, "\tmov%s %s, %s\n", pir_asm_arm32_cond_str(cc), gp_name(dr), gp_name(tr));
-            if (dr != fr) fprintf(out, "\tmov%s %s, %s\n", pir_asm_arm32_cond_str(inv), gp_name(dr), gp_name(fr));
+            const char *cs = pir_asm_arm32_cond_str(cc);
+            const char *is = pir_asm_arm32_cond_str(inv);
+            if (top->kind == MOP_IMM) {
+                uint32_t imm = (uint32_t)top->u.imm;
+                if (arm32_is_imm12(imm)) fprintf(out, "\tmov%s %s, #%u\n", cs, gp_name(dr), (unsigned)imm);
+                else                     fprintf(out, "\tmvn%s %s, #%u\n", cs, gp_name(dr), (unsigned)(~imm));
+            } else if (dr != top->u.preg) {
+                fprintf(out, "\tmov%s %s, %s\n", cs, gp_name(dr), gp_name(top->u.preg));
+            }
+            if (fop->kind == MOP_IMM) {
+                uint32_t imm = (uint32_t)fop->u.imm;
+                if (arm32_is_imm12(imm)) fprintf(out, "\tmov%s %s, #%u\n", is, gp_name(dr), (unsigned)imm);
+                else                     fprintf(out, "\tmvn%s %s, #%u\n", is, gp_name(dr), (unsigned)(~imm));
+            } else if (dr != fop->u.preg) {
+                fprintf(out, "\tmov%s %s, %s\n", is, gp_name(dr), gp_name(fop->u.preg));
+            }
             return;
         }
 
@@ -1336,6 +1379,7 @@ static bool arm32_try_emit_pred_alu_select(Arm32AsmCtx *ctx, const MInst *alu, c
                                            uint64_t live_after_sel) {
     FILE *out = ctx->base.out;
     if (sel->op != MI_T2_CMP_SELECT || sel->op_count < 5u) return false;
+    if (sel->ops[3].kind != MOP_PREG || sel->ops[4].kind != MOP_PREG) return false;
     MPReg dr  = sel->ops[0].u.preg;
     MPReg lhs = sel->ops[1].u.preg;
     MPReg tr  = sel->ops[3].u.preg;
@@ -1349,7 +1393,11 @@ static bool arm32_try_emit_pred_alu_select(Arm32AsmCtx *ctx, const MInst *alu, c
         if (tmp == sel->ops[2].u.preg) return false;
     } else if (sel->ops[2].kind == MOP_IMM) {
         uint32_t cv = (uint32_t)sel->ops[2].u.imm;
-        if (!arm32_is_imm12(cv) && !(cv != 0u && arm32_is_imm12(0u - cv))) return false;
+        if (sel->aux_id2 == 1u) {
+            if (!arm32_is_imm12(cv)) return false;
+        } else if (!arm32_is_imm12(cv) && !(cv != 0u && arm32_is_imm12(0u - cv))) {
+            return false;
+        }
     } else {
         return false;
     }
@@ -1425,7 +1473,13 @@ static bool arm32_try_emit_pred_alu_select(Arm32AsmCtx *ctx, const MInst *alu, c
             return false;
     }
 
-    if (sel->ops[2].kind == MOP_IMM) {
+    if (sel->aux_id2 == 1u) {
+        if (sel->ops[2].kind == MOP_IMM) {
+            fprintf(out, "\ttst %s, #%u\n", gp_name(lhs), (unsigned)(uint32_t)sel->ops[2].u.imm);
+        } else {
+            fprintf(out, "\ttst %s, %s\n", gp_name(lhs), gp_name(sel->ops[2].u.preg));
+        }
+    } else if (sel->ops[2].kind == MOP_IMM) {
         emit_cmp_imm32(ctx, lhs, (uint32_t)sel->ops[2].u.imm);
     } else {
         fprintf(out, "\tcmp %s, %s\n", gp_name(lhs), gp_name(sel->ops[2].u.preg));
@@ -1819,7 +1873,9 @@ static bool arm32_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
                     MPReg tv = MREG_NONE, fv = MREG_NONE;
                     if (i3->op == MI_T2_SELECT && i3->ops[0].u.preg == d && i3->ops[1].u.preg == d) {
                         ok_sel = true; tv = i3->ops[2].u.preg; fv = i3->ops[3].u.preg;
-                    } else if (i3->op == MI_T2_CMP_SELECT && i3->ops[0].u.preg == d &&
+                    } else if (i3->op == MI_T2_CMP_SELECT && i3->aux_id2 == 0u &&
+                               i3->ops[3].kind == MOP_PREG && i3->ops[4].kind == MOP_PREG &&
+                               i3->ops[0].u.preg == d &&
                                i3->ops[1].u.preg == d && i3->ops[2].kind == MOP_IMM &&
                                i3->ops[2].u.imm == 0 &&
                                ((MCond)i3->aux_id == MCOND_NE || (MCond)i3->aux_id == MCOND_EQ)) {
@@ -1911,10 +1967,26 @@ static bool arm32_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
 
             /* 7. Coalesce consecutive MI_T2_CMP_SELECT sharing identical compare (`bsearch_i16`!). */
             if (ins->op == MI_T2_CMP_SELECT && j + 1u < ninst && !skip[j + 1u] &&
+                ins->aux_id2 == insts[j + 1u].aux_id2 &&
+                ins->ops[3].kind == MOP_PREG && ins->ops[4].kind == MOP_PREG &&
+                insts[j + 1u].ops[3].kind == MOP_PREG && insts[j + 1u].ops[4].kind == MOP_PREG &&
                 arm32_cmp_select_same_cmp(ins, &insts[j + 1u])) {
                 const MInst *sel2 = &insts[j + 1u];
                 pir_asm_emit_dwarf_loc(out, mod, mf->pir_fn, &loc_st, ins->loc_idx);
-                if (ins->ops[2].kind == MOP_IMM) {
+                if (ins->aux_id2 == 1u) {
+                    if (ins->ops[2].kind == MOP_IMM) {
+                        uint32_t imm = (uint32_t)ins->ops[2].u.imm;
+                        if (arm32_is_imm12(imm)) {
+                            fprintf(out, "\ttst %s, #%u\n", gp_name(ins->ops[1].u.preg), (unsigned)imm);
+                        } else {
+                            MPReg tmp = pick_tmp(ins->ops[1].u.preg, ins->ops[1].u.preg);
+                            emit_li32(ctx, tmp, imm);
+                            fprintf(out, "\ttst %s, %s\n", gp_name(ins->ops[1].u.preg), gp_name(tmp));
+                        }
+                    } else {
+                        fprintf(out, "\ttst %s, %s\n", gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
+                    }
+                } else if (ins->ops[2].kind == MOP_IMM) {
                     emit_cmp_imm32(ctx, ins->ops[1].u.preg, (uint32_t)ins->ops[2].u.imm);
                 } else {
                     fprintf(out, "\tcmp %s, %s\n", gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));

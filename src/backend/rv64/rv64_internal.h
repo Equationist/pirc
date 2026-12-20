@@ -168,6 +168,116 @@ static inline bool rv64_match_interleave_shuffle(const MFunc *mf, const MInst *i
     return true;
 }
 
+/* Match register-only RVV slide/rotate/broadcast/identity shuffles:
+ *   kind 1 = identity copy (sa = va or vb)
+ *   kind 2 = single-lane broadcast/splat [c, c, ..., c] (sa, k = lane index)
+ *   kind 3 = cyclic rotate or 2-source concat-slide [a[k..N-1], b[0..k-1]]
+ *            (sa, sb, k in 1..N-1; e.g. [2,3,0,1], [1,2,3,0], [1,0], [4,5,6,7,0,1,2,3]).
+ * Handles both full-width vectors (vbytes == nb) and 64-bit sub-vectors (vbytes == 8, nb == 16). */
+static inline bool rv64_match_slide_shuffle(const MFunc *mf, const MInst *ins,
+                                            uint32_t *out_kind, uint32_t *out_eb,
+                                            uint32_t *out_lanes, uint32_t *out_k,
+                                            bool *out_a_is_vb, bool *out_b_is_vb) {
+    uint32_t nb     = (ins->width > 16u) ? (uint32_t)ins->width : 16u;
+    uint32_t vbytes = pir_isel_vec_arr_mem_bytes(ins->arr);
+    uint32_t lanes  = pir_isel_vec_arr_lanes(ins->arr);
+    uint32_t eb     = pir_isel_vec_arr_elem_bytes(ins->arr);
+    if (!(vbytes == nb || (vbytes == 8u && nb == 16u))) return false;
+    if (lanes < 2u || lanes > 64u) return false;
+    if (eb != 1u && eb != 2u && eb != 4u && eb != 8u) return false;
+
+    uint8_t bmask[64];
+    if (nb <= 16u) {
+        uint64_t lo = (uint64_t)ins->ops[3].u.imm;
+        uint64_t hi = (uint64_t)ins->ops[4].u.imm;
+        for (uint32_t b = 0u; b < 8u; ++b) {
+            bmask[b]      = (uint8_t)((lo >> (b * 8u)) & 0xFFu);
+            bmask[8u + b] = (uint8_t)((hi >> (b * 8u)) & 0xFFu);
+        }
+    } else {
+        const MVecShufMask *sm = &mf->vec_shuf_masks.data[ins->aux_id];
+        for (uint32_t b = 0u; b < nb; ++b) bmask[b] = sm->bytes[b];
+    }
+
+    uint8_t lmask[64];
+    for (uint32_t l = 0u; l < lanes; ++l) {
+        uint8_t b0 = bmask[l * eb];
+        uint32_t src_l = 0u;
+        if (b0 < vbytes) {
+            if ((b0 % eb) != 0u) return false;
+            src_l = b0 / eb;
+        } else if (b0 >= nb && b0 < nb + vbytes) {
+            if (((b0 - nb) % eb) != 0u) return false;
+            src_l = lanes + (b0 - nb) / eb;
+        } else {
+            return false;
+        }
+        for (uint32_t j = 1u; j < eb; ++j) {
+            if (bmask[l * eb + j] != (uint8_t)(b0 + j)) return false;
+        }
+        lmask[l] = (uint8_t)src_l;
+    }
+
+    /* Kind 1: identity copy of va or vb */
+    bool id_a = true, id_b = true;
+    for (uint32_t l = 0u; l < lanes; ++l) {
+        if (lmask[l] != l) id_a = false;
+        if (lmask[l] != lanes + l) id_b = false;
+    }
+    if (id_a || id_b) {
+        *out_kind    = 1u;
+        *out_eb      = eb;
+        *out_lanes   = lanes;
+        *out_k       = 0u;
+        *out_a_is_vb = id_b;
+        *out_b_is_vb = id_b;
+        return true;
+    }
+
+    /* Kind 2: single-lane broadcast/splat [c, c, ..., c] */
+    bool all_eq = true;
+    for (uint32_t l = 1u; l < lanes; ++l) {
+        if (lmask[l] != lmask[0]) { all_eq = false; break; }
+    }
+    if (all_eq) {
+        bool is_vb = (lmask[0] >= lanes);
+        *out_kind    = 2u;
+        *out_eb      = eb;
+        *out_lanes   = lanes;
+        *out_k       = is_vb ? ((uint32_t)lmask[0] - lanes) : (uint32_t)lmask[0];
+        *out_a_is_vb = is_vb;
+        *out_b_is_vb = is_vb;
+        return true;
+    }
+
+    /* Kind 3: cyclic rotation or 2-source concat-slide [sa[k..N-1], sb[0..k-1]] */
+    uint32_t k = (uint32_t)lmask[0] % lanes;
+    if (k > 0u && k < lanes) {
+        bool a_is_vb = (lmask[0] >= lanes);
+        uint32_t base_a = a_is_vb ? lanes : 0u;
+        bool b_is_vb = (lmask[lanes - k] >= lanes);
+        uint32_t base_b = b_is_vb ? lanes : 0u;
+        bool ok = true;
+        for (uint32_t l = 0u; l < lanes - k; ++l) {
+            if (lmask[l] != base_a + k + l) { ok = false; break; }
+        }
+        for (uint32_t l = lanes - k; ok && l < lanes; ++l) {
+            if (lmask[l] != base_b + (l - (lanes - k))) { ok = false; break; }
+        }
+        if (ok) {
+            *out_kind    = 3u;
+            *out_eb      = eb;
+            *out_lanes   = lanes;
+            *out_k       = k;
+            *out_a_is_vb = a_is_vb;
+            *out_b_is_vb = b_is_vb;
+            return true;
+        }
+    }
+
+    return false;
+}
+
 /* Conservative upper bound on 32-bit instruction words emitted for `ins`. */
 static inline uint32_t rv64_max_inst_words(const MInst *ins) {
     switch ((unsigned)ins->op) {
@@ -214,6 +324,7 @@ static inline uint32_t rv64_max_inst_words(const MInst *ins) {
         case MI_VEC_SELECT:
             return 5u;
         case MI_VEC_CVT:
+        case MI_VEC_WMACC:
         case MI_VEC_FROM_GP:
         case MI_VEC_TO_GP:
             return 4u;

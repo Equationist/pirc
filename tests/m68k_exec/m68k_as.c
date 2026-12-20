@@ -864,12 +864,13 @@ static void assemble_insn(AsmCtx *a, const char *mnem, char *ops_str) {
         }
     }
 
-    /* Shifts: lsl.l / lsr.l / asr.l */
-    if ((strcmp(mnem, "lsl.l") == 0 || strcmp(mnem, "lsr.l") == 0 || strcmp(mnem, "asr.l") == 0) && nops == 2) {
+    /* Shifts & rotates: lsl.l / lsr.l / asr.l / rol.l / ror.l */
+    if ((strcmp(mnem, "lsl.l") == 0 || strcmp(mnem, "lsr.l") == 0 || strcmp(mnem, "asr.l") == 0 ||
+         strcmp(mnem, "rol.l") == 0 || strcmp(mnem, "ror.l") == 0) && nops == 2) {
         Ea cnt, dst;
         if (parse_ea(a, ops[0], &cnt) && parse_ea(a, ops[1], &dst) && dst.kind == EA_DN) {
             uint16_t dr = (mnem[2] == 'l') ? (1u << 8u) : 0u;
-            uint16_t tp = (mnem[0] == 'l') ? (1u << 3u) : 0u;
+            uint16_t tp = (mnem[0] == 'r') ? (3u << 3u) : (mnem[0] == 'l') ? (1u << 3u) : 0u;
             if (cnt.kind == EA_IMM) {
                 uint16_t c3 = (uint16_t)(cnt.val & 7u);
                 sec_emit16(s, (uint16_t)(0xE080u | (c3 << 9u) | dr | tp | dst.reg), bss);

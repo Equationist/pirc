@@ -478,7 +478,7 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 enc_addsub_ext(ctx, sf, is_sub, false, gp_num(d), gp_num(n), gp_num(m),
                                opt, ins->aux_width);
             } else if ((d == A64_SP || n == A64_SP) &&
-                       !(ins->op == MI_A64_SUB_RR && ins->aux_id == 1u)) {
+                       !((ins->op == MI_A64_SUB_RR || ins->op == MI_A64_SUBS_RR) && ins->aux_id == 1u)) {
                 /* SP operand requires extended-register encoding (UXTX=3 / UXTW=2). */
                 enc_addsub_ext(ctx, sf, is_sub, set_f, gp_num(d), gp_num(n), gp_num(m),
                                sf ? 3u : 2u, ins->aux_width);
@@ -489,11 +489,24 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
         }
 
-        case MI_A64_ADCS: case MI_A64_SBCS: {
-            uint32_t op = (ins->op == MI_A64_SBCS) ? 1u : 0u;
-            emit32(ctx, (sf << 31u) | (op << 30u) | (1u << 29u) | 0x1A000000u
+        case MI_A64_ADCS: case MI_A64_SBCS:
+        case MI_A64_ADC:  case MI_A64_SBC: {
+            uint32_t op    = (ins->op == MI_A64_SBCS || ins->op == MI_A64_SBC) ? 1u : 0u;
+            uint32_t set_f = (ins->op == MI_A64_ADCS || ins->op == MI_A64_SBCS) ? 1u : 0u;
+            emit32(ctx, (sf << 31u) | (op << 30u) | (set_f << 29u) | 0x1A000000u
                       | (gp_num(ins->ops[2].u.preg) << 16u)
                       | (gp_num(ins->ops[1].u.preg) << 5u) | gp_num(ins->ops[0].u.preg));
+            return true;
+        }
+
+        case MI_A64_EXTR: {
+            uint32_t rd   = gp_num(ins->ops[0].u.preg);
+            uint32_t rn   = gp_num(ins->ops[1].u.preg);
+            uint32_t rm   = gp_num(ins->ops[2].u.preg);
+            uint32_t W    = sf ? 64u : 32u;
+            uint32_t imms = (uint32_t)ins->ops[3].u.imm & (W - 1u);
+            emit32(ctx, (sf << 31u) | 0x13800000u | (sf << 22u)
+                      | (rm << 16u) | (imms << 10u) | (rn << 5u) | rd);
             return true;
         }
 

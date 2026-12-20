@@ -89,9 +89,9 @@ package body Cg_Expr is
    end Emit_Load_Scalar_Target;
 
    procedure Emit_Store_Scalar_Target (Ctx : Context; Tgt : Scalar_Target; Val_Reg : String;
-      Val_Pir : String; Val_T : TREE) is
+      Val_Pir : String; Val_T : TREE; Val_Exp : TREE := CONST_VOID) is
    begin
-      Cg_Expr_Scalar.Emit_Store_Scalar_Target (Ctx, Tgt, Val_Reg, Val_Pir, Val_T);
+      Cg_Expr_Scalar.Emit_Store_Scalar_Target (Ctx, Tgt, Val_Reg, Val_Pir, Val_T, Val_Exp);
    end Emit_Store_Scalar_Target;
 
    function Emit_Mem_Encode_Scalar (Ctx : Context; Val_Reg : String; Val_Pir : String; Ada_T : TREE) return String is
@@ -105,9 +105,11 @@ package body Cg_Expr is
    end Emit_Mem_Decode_Scalar;
 
    function Emit_Typed_Scalar_Convert (Ctx : Context; Val_Reg : String; Src_Type : TREE; Src_Pir : String;
-      Dst_Type : TREE; Dst_Pir : String; Check_Range : Boolean := False) return String is
+      Dst_Type : TREE; Dst_Pir : String; Check_Range : Boolean := False;
+      Src_Exp : TREE := CONST_VOID) return String is
    begin
-      return Cg_Expr_Scalar.Emit_Typed_Scalar_Convert (Ctx, Val_Reg, Src_Type, Src_Pir, Dst_Type, Dst_Pir, Check_Range);
+      return Cg_Expr_Scalar.Emit_Typed_Scalar_Convert
+        (Ctx, Val_Reg, Src_Type, Src_Pir, Dst_Type, Dst_Pir, Check_Range, Src_Exp);
    end Emit_Typed_Scalar_Convert;
 
    function Is_Named_No_Others_Agg (AN : TREE; Rem_D : Natural) return Boolean is
@@ -267,9 +269,11 @@ package body Cg_Expr is
    end Emit_Subtypes_Match_Check;
 
    procedure Emit_Range_Check (Ctx : Context; Val_Reg : String; Val_Pir_Ty : String; Sub_Type : TREE;
-      Tag : String := ""; Force_Check : Boolean := False) is
+      Tag : String := ""; Force_Check : Boolean := False;
+      Has_Known : Boolean := False; Known_Lo : Integer_64 := 0; Known_Hi : Integer_64 := 0) is
    begin
-      Cg_Expr_Checks.Emit_Range_Check (Ctx, Val_Reg, Val_Pir_Ty, Sub_Type, Tag, Force_Check);
+      Cg_Expr_Checks.Emit_Range_Check
+        (Ctx, Val_Reg, Val_Pir_Ty, Sub_Type, Tag, Force_Check, Has_Known, Known_Lo, Known_Hi);
    end Emit_Range_Check;
 
    procedure Emit_Type_Elab_Checks (Ctx : Context; T : TREE; Depth : Natural := 0; Save_Allowed : Boolean := True;
@@ -2245,7 +2249,7 @@ package body Cg_Expr is
       Res.Reg := To_Unbounded_String
         (Emit_Typed_Scalar_Convert
            (Ctx, To_String (Src.Reg), ST, To_String (Src.Pir_Type),
-            ET, To_String (ETI.Pir_Type), Check_Range => True));
+            ET, To_String (ETI.Pir_Type), Check_Range => True, Src_Exp => Inner_E));
       return Res;
       end;
    end Emit_Conversion_Expr;
@@ -2962,7 +2966,7 @@ package body Cg_Expr is
                   if not Is_Access_Type (ET) then
                      E.Reg := To_Unbounded_String
                        (Emit_Typed_Scalar_Convert (Ctx, To_String (E.Reg), E.Ada_Type, To_String (E.Pir_Type),
-                          ET, To_String (ETI.Pir_Type), Check_Range => True));
+                          ET, To_String (ETI.Pir_Type), Check_Range => True, Src_Exp => Exp_N));
                      E.Pir_Type := ETI.Pir_Type;
                      E.Ada_Type := ET;
                      E.Align    := ETI.Align;

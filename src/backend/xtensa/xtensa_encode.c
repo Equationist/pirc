@@ -200,6 +200,14 @@ static void emit_mov(XtEncCtx *ctx, MPReg d, MPReg s) {
     emit_u24(ctx, xt_rrr(2u, 0u, rnum(d), rs, rs));
 }
 
+static void emit_moveqz(XtEncCtx *ctx, MPReg d, MPReg s, MPReg t) {
+    emit_u24(ctx, xt_rrr(8u, 3u, rnum(d), rnum(s), rnum(t)));
+}
+
+static void emit_movnez(XtEncCtx *ctx, MPReg d, MPReg s, MPReg t) {
+    emit_u24(ctx, xt_rrr(9u, 3u, rnum(d), rnum(s), rnum(t)));
+}
+
 static void emit_add(XtEncCtx *ctx, MPReg d, MPReg s, MPReg t) {
     emit_u24(ctx, xt_rrr(8u, 0u, rnum(d), rnum(s), rnum(t)));
 }
@@ -733,6 +741,33 @@ static bool encode_inst(XtEncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 emit_movi(ctx, XT_ASM_TMP, 1);
                 emit_bccz_imm(ctx, br_m, s, 2); /* skip 3B movi: (pc+6)-(pc+4)=2 */
                 emit_movi(ctx, XT_ASM_TMP, 0);
+                emit_mov(ctx, d, XT_ASM_TMP);
+            }
+            return true;
+        }
+
+        case MI_T2_SELECT: {
+            MPReg d = ins->ops[0].u.preg;
+            MPReg c = ins->ops[1].u.preg;
+            MPReg t = ins->ops[2].u.preg;
+            MPReg f = ins->ops[3].u.preg;
+            bool inv = (ins->aux_id != 0u);
+            if (t == f) {
+                if (d != t) emit_mov(ctx, d, t);
+            } else if (d == f && d != c) {
+                if (inv) emit_moveqz(ctx, d, t, c);
+                else     emit_movnez(ctx, d, t, c);
+            } else if (d == t && d != c) {
+                if (inv) emit_movnez(ctx, d, f, c);
+                else     emit_moveqz(ctx, d, f, c);
+            } else if (d != t && d != c) {
+                emit_mov(ctx, d, f);
+                if (inv) emit_moveqz(ctx, d, t, c);
+                else     emit_movnez(ctx, d, t, c);
+            } else {
+                emit_mov(ctx, XT_ASM_TMP, f);
+                if (inv) emit_moveqz(ctx, XT_ASM_TMP, t, c);
+                else     emit_movnez(ctx, XT_ASM_TMP, t, c);
                 emit_mov(ctx, d, XT_ASM_TMP);
             }
             return true;

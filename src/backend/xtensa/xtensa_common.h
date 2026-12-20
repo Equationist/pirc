@@ -44,6 +44,7 @@ static inline uint64_t xt_max_inst_bytes(const MFunc *mf, const MInst *ins, bool
             return 6u;
         case MI_RV32_ST:
         case MI_RV32_BCC:
+        case MI_T2_SELECT:
             return 9u;
         case MI_RV32_SLT:
         case MI_RV32_SLTU:

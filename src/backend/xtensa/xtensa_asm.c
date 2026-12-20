@@ -438,6 +438,30 @@ static void emit_inst(XtAsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             return;
         }
 
+        case MI_T2_SELECT: {
+            MPReg d = ins->ops[0].u.preg;
+            MPReg c = ins->ops[1].u.preg;
+            MPReg t = ins->ops[2].u.preg;
+            MPReg f = ins->ops[3].u.preg;
+            bool inv = (ins->aux_id != 0u);
+            const char *mn_pos = inv ? "moveqz" : "movnez";
+            const char *mn_neg = inv ? "movnez" : "moveqz";
+            if (t == f) {
+                if (d != t) sb_printf(&ctx->body, "\tmov %s, %s\n", gp_name(d), gp_name(t));
+            } else if (d == f && d != c) {
+                sb_printf(&ctx->body, "\t%s %s, %s, %s\n", mn_pos, gp_name(d), gp_name(t), gp_name(c));
+            } else if (d == t && d != c) {
+                sb_printf(&ctx->body, "\t%s %s, %s, %s\n", mn_neg, gp_name(d), gp_name(f), gp_name(c));
+            } else if (d != t && d != c) {
+                sb_printf(&ctx->body, "\tmov %s, %s\n\t%s %s, %s, %s\n",
+                          gp_name(d), gp_name(f), mn_pos, gp_name(d), gp_name(t), gp_name(c));
+            } else {
+                sb_printf(&ctx->body, "\tmov a8, %s\n\t%s a8, %s, %s\n\tmov %s, a8\n",
+                          gp_name(f), mn_pos, gp_name(t), gp_name(c), gp_name(d));
+            }
+            return;
+        }
+
         case MI_RV32_FENCE:
             sb_puts(&ctx->body, "\tmemw\n");
             return;

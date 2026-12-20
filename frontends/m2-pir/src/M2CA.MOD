@@ -715,12 +715,118 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
         al: INTEGER;
         vt: StrPtr;
         vc, nxtItem: Item;
+        needRngChk, isSmall, isSignedSmall, useNativeStep1, useNativeConst: BOOLEAN;
   BEGIN
     vt := v.typ;
     WHILE vt^.form = Range DO vt := vt^.RBaseTyp END;
     step := LongVal(e3);
     IF step = 0D THEN step := 1D END;
     EnsureOpenBlock;
+
+    needRngChk := rngchk & (v.typ^.form = Range);
+    IF needRngChk THEN
+      IF step > 0D THEN
+        IF (isConstLim & (limConst <= LONG(v.typ^.max))) OR
+           ((vt^.form = Int) & (v.typ^.max = 32767)) OR
+           (((vt^.form = Char) OR (vt^.form = Bool) OR (vt^.form = Enum)) & (v.typ^.max = 255)) THEN
+          needRngChk := FALSE
+        END;
+      ELSE
+        IF (isConstLim & (limConst >= LONG(v.typ^.min))) OR
+           ((vt^.form = Int) & (v.typ^.min = -32767 - 1)) OR
+           (((vt^.form = Char) OR (vt^.form = Bool) OR (vt^.form = Enum)) & (v.typ^.min = 0)) THEN
+          needRngChk := FALSE
+        END;
+      END;
+    END;
+
+    isSmall := (vt^.form = Bool) OR (vt^.form = Char) OR (vt^.form = Enum) OR (vt^.form = Int);
+    isSignedSmall := (vt^.form = Int);
+    useNativeStep1 := isSmall & (NOT needRngChk) & ((step = 1D) OR (step = -1D));
+    useNativeConst := FALSE;
+    IF isSmall & (NOT needRngChk) & (NOT useNativeStep1) & isConstLim THEN
+      IF isSignedSmall THEN
+        IF (step > 0D) & (step <= 32767D) & (limConst >= -32768D) & (limConst <= 32767D - step) THEN
+          useNativeConst := TRUE
+        ELSIF (step < 0D) & (step >= -32767D) & (limConst <= 32767D) & (limConst >= -32768D - step) THEN
+          useNativeConst := TRUE
+        END;
+      ELSE
+        IF (step > 0D) & (step <= 255D) & (limConst >= 0D) & (limConst <= 255D - step) THEN
+          useNativeConst := TRUE
+        ELSIF (step < 0D) & (step >= -255D) & (limConst <= 255D) & (limConst >= -step) THEN
+          useNativeConst := TRUE
+        END;
+      END;
+    END;
+
+    IF useNativeStep1 OR useNativeConst THEN
+      (* Native i8/i16 single-block latch: no sext.i32, no incLbl, no trunc. *)
+      al := TypeAlign(vt);
+      dp := EmitAddr(v);
+      curR := NewReg();
+      EStr("    "); EReg(curR);
+      IF isSignedSmall THEN EStr(" = load.i16 ") ELSE EStr(" = load.i8 ") END;
+      EReg(dp); EStr(", align "); EInt(al); ELn;
+      IF useNativeStep1 THEN
+        IF NOT isConstLim THEN
+          limR := LoadForLimit(limSlot, limConst, FALSE);
+          castR := NewReg();
+          EStr("    "); EReg(castR);
+          IF isSignedSmall THEN EStr(" = trunc.i16 ") ELSE EStr(" = trunc.i8 ") END;
+          EReg(limR); ELn;
+          limR := castR;
+        END;
+        (* Compare cur against lim before incrementing so MAX/MIN extrema never wrap *)
+        contR := NewReg();
+        EStr("    "); EReg(contR);
+        IF step > 0D THEN
+          IF isSignedSmall THEN EStr(" = cmp_lt_s.i16 ") ELSE EStr(" = cmp_lt_u.i8 ") END;
+        ELSE
+          IF isSignedSmall THEN EStr(" = cmp_gt_s.i16 ") ELSE EStr(" = cmp_gt_u.i8 ") END;
+        END;
+        EReg(curR); EStr(", ");
+        IF isConstLim THEN ELong(limConst) ELSE EReg(limR) END;
+        ELn;
+        nxtR := NewReg();
+        EStr("    "); EReg(nxtR);
+        IF step > 0D THEN
+          IF isSignedSmall THEN EStr(" = add.i16 ") ELSE EStr(" = add.i8 ") END;
+          EReg(curR); EStr(", 1"); ELn;
+        ELSE
+          IF isSignedSmall THEN EStr(" = sub.i16 ") ELSE EStr(" = sub.i8 ") END;
+          EReg(curR); EStr(", 1"); ELn;
+        END;
+        IF isSignedSmall THEN EStr("    store.i16 ") ELSE EStr("    store.i8 ") END;
+        EReg(nxtR); EStr(", "); EReg(dp); EStr(", align "); EInt(al); ELn;
+      ELSE
+        (* Constant limit with guaranteed non-wrapping cur + step in native width *)
+        nxtR := NewReg();
+        EStr("    "); EReg(nxtR);
+        IF step > 0D THEN
+          IF isSignedSmall THEN EStr(" = add.i16 ") ELSE EStr(" = add.i8 ") END;
+          EReg(curR); EStr(", "); ELong(step); ELn;
+        ELSE
+          IF isSignedSmall THEN EStr(" = sub.i16 ") ELSE EStr(" = sub.i8 ") END;
+          EReg(curR); EStr(", "); ELong(-step); ELn;
+        END;
+        IF isSignedSmall THEN EStr("    store.i16 ") ELSE EStr("    store.i8 ") END;
+        EReg(nxtR); EStr(", "); EReg(dp); EStr(", align "); EInt(al); ELn;
+        contR := NewReg();
+        EStr("    "); EReg(contR);
+        IF step > 0D THEN
+          IF isSignedSmall THEN EStr(" = cmp_le_s.i16 ") ELSE EStr(" = cmp_le_u.i8 ") END;
+        ELSE
+          IF isSignedSmall THEN EStr(" = cmp_ge_s.i16 ") ELSE EStr(" = cmp_ge_u.i8 ") END;
+        END;
+        EReg(nxtR); EStr(", "); ELong(limConst); ELn;
+      END;
+      EStr("    br "); EReg(contR); EStr(", "); ELbl(loopLbl); EStr(", "); ELbl(exitLbl); ELn;
+      blockTerm := TRUE;
+      EmitLabelDef(exitLbl);
+      RETURN
+    END;
+
     vc := v;
     curR := LoadI32(vc);
     limR := LoadForLimit(limSlot, limConst, isConstLim);
@@ -773,7 +879,7 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
       EStr("    "); EReg(nxtR); EStr(" = add.i32 "); EReg(curR);
       EStr(", "); ELong(step); ELn;
     END;
-    IF rngchk & (v.typ^.form = Range) THEN
+    IF needRngChk THEN
       SetConInt(nxtItem, 0D, dbltyp);
       nxtItem.mode := regMd;
       nxtItem.reg := nxtR;

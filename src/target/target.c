@@ -61,19 +61,19 @@ static const PirArchDesc ARCH_TABLE[] = {
       8u, 8u, 8u, 0u, 64u, 23u, 29u, false, false, true, false, true, false, true, true, true,
       "riscv64", "runtime/pir_rt_rv64.c" },
     { PIR_ARCH_PPC64,  OS_LIN | OS_FBSD | OS_OBSD | OS_BARE,
-      8u, 8u, 8u, 128u, 64u, 24u, 28u, false, true, true, false, false, false, true, true, true,
+      8u, 8u, 8u, 128u, 64u, 24u, 28u, false, true, true, false, false, true, true, true, true,
       "powerpc64le", "runtime/pir_rt_ppc64.c" },
     { PIR_ARCH_SPARC64, OS_LIN | OS_BSDS | OS_BARE,
       8u, 8u, 8u, 0u, 64u, 17u, 13u, true, true, false, false, false, false, true, true, true,
       "sparc64", "runtime/pir_rt_sparc64.c" },
     { PIR_ARCH_MIPS64, OS_LIN | OS_BSDS | OS_BARE,
-      8u, 8u, 8u, 0u, 64u, 19u, 28u, true, true, true, false, false, false, true, true, true,
+      8u, 8u, 8u, 0u, 64u, 19u, 28u, true, true, true, false, false, true, true, true, true,
       "mips64", "runtime/pir_rt_mips64.c" },
     { PIR_ARCH_LOONGARCH64, OS_LIN | OS_OBSD | OS_BARE,
       8u, 8u, 8u, 128u, 64u, 21u, 25u, false, true, true, false, true, false, true, true, true,
       "loongarch64", "runtime/pir_rt_loongarch64.c" },
     { PIR_ARCH_S390X,  OS_LIN | OS_BARE,
-      8u, 32u, 8u, 128u, 64u, 10u, 13u, true, true, true, false, false, false, true, true, true,
+      8u, 32u, 8u, 128u, 64u, 10u, 13u, true, true, true, false, false, true, true, true, true,
       "s390x", "runtime/pir_rt_s390x.c" },
 
     /* Unix / Embedded 32-bit */
@@ -90,10 +90,10 @@ static const PirArchDesc ARCH_TABLE[] = {
       4u, 4u, 4u, 0u, 32u, 23u, 29u, false, false, true, false, true, false, true, true, true,
       "riscv32", "runtime/pir_rt_rv32.c" },
     { PIR_ARCH_PPC32,  OS_LIN | OS_BSDS | OS_BARE,
-      4u, 12u, 4u, 0u, 32u, 24u, 28u, true, false, true, false, false, false, true, true, true,
+      4u, 12u, 4u, 0u, 32u, 24u, 28u, true, false, true, false, false, true, true, true, true,
       "powerpc", "runtime/pir_rt_ppc32.c" },
     { PIR_ARCH_MIPS32, OS_LIN | OS_FBSD | OS_NBSD | OS_BARE,
-      4u, 4u, 4u, 0u, 32u, 19u, 13u, true, true, true, false, false, false, true, true, true,
+      4u, 4u, 4u, 0u, 32u, 19u, 13u, true, true, true, false, false, true, true, true, true,
       "mips", "runtime/pir_rt_mips32.c" },
     { PIR_ARCH_SPARC32, OS_LIN | OS_NBSD | OS_BARE,
       4u, 4u, 4u, 0u, 32u, 17u, 13u, true, true, true, false, false, false, true, true, true,
@@ -110,7 +110,7 @@ static const PirArchDesc ARCH_TABLE[] = {
       4u, 4u, 4u, 0u, 32u, 7u, 0u, false, true, false, false, false, false, true, false, false,
       "riscv32ec", "runtime/pir_rt_rv32ec.c" },
     { PIR_ARCH_THUMB1, OS_BARE,
-      4u, 4u, 4u, 0u, 32u, 7u, 0u, false, true, false, false, false, false, true, false, false,
+      4u, 4u, 4u, 0u, 32u, 7u, 0u, false, true, false, false, true, false, true, false, false,
       "thumbv6m", "runtime/pir_rt_thumb1.c" },
     { PIR_ARCH_AVR,    OS_BARE,
       2u, 2u, 1u, 0u, 16u, 11u, 0u, false, true, true, false, false, false, true, false, false,
@@ -345,6 +345,11 @@ static bool is_valid_env_for_os(PirOs os, const char *env) {
 }
 
 static void populate_target_abi_flags(PirTargetSpec *out) {
+    /* Multi-value return register count for native LIR cc "internal" returns.
+     * Note: other backends remain at 1u until their isel handles arbitrary mixed
+     * GP/FP/vec multi-returns cleanly (e.g. i386 only lowers GP pairs, mips64 lacks
+     * vector multi-ret in isel_call, sparc64 packs C struct layout offsets, ppc64
+     * overlaps FP/VSX return regs and omits MI_PPC_RET uses). */
     if (out->arch == PIR_ARCH_ARM64) {
         out->caps.max_ret_regs = 4u;
     } else if (out->arch == PIR_ARCH_X86_64 ||
@@ -352,6 +357,7 @@ static void populate_target_abi_flags(PirTargetSpec *out) {
                out->arch == PIR_ARCH_LOONGARCH64 ||
                out->arch == PIR_ARCH_RV32 ||
                out->arch == PIR_ARCH_RV32EC ||
+               out->arch == PIR_ARCH_ARM32 ||
                out->arch == PIR_ARCH_THUMB1 ||
                out->arch == PIR_ARCH_THUMB2 ||
                out->arch == PIR_ARCH_I8086) {
@@ -369,17 +375,24 @@ static void populate_target_abi_flags(PirTargetSpec *out) {
                                    out->arch == PIR_ARCH_RV32  ||
                                    out->arch == PIR_ARCH_MIPS64 || out->arch == PIR_ARCH_MIPS32 ||
                                    out->arch == PIR_ARCH_S390X || out->arch == PIR_ARCH_SPARC64 ||
-                                   out->arch == PIR_ARCH_M68K  ||
+                                   out->arch == PIR_ARCH_SPARC32 || out->arch == PIR_ARCH_M68K ||
                                    out->arch == PIR_ARCH_THUMB2 || out->arch == PIR_ARCH_ARM32);
     out->caps.has_hw_fma        = (out->arch == PIR_ARCH_ARM64 || out->arch == PIR_ARCH_RV64 ||
-                                   (out->arch == PIR_ARCH_RV32 && out->caps.has_hw_fp));
-    out->caps.has_hw_vec_fma    = (out->arch == PIR_ARCH_ARM64 && out->caps.max_simd_bits > 0u);
+                                   out->arch == PIR_ARCH_PPC64 || out->arch == PIR_ARCH_PPC32 ||
+                                   out->arch == PIR_ARCH_S390X ||
+                                   (out->arch == PIR_ARCH_RV32 && out->caps.has_hw_fp) ||
+                                   (out->arch == PIR_ARCH_THUMB2 && out->caps.has_hw_fp));
+    out->caps.has_hw_vec_fma    = ((out->arch == PIR_ARCH_ARM64 || out->arch == PIR_ARCH_PPC64 ||
+                                    out->arch == PIR_ARCH_S390X) && out->caps.max_simd_bits > 0u);
     out->caps.has_hw_round_fp   = (out->arch == PIR_ARCH_ARM64);
     out->caps.has_hw_fmin_fmax  = (out->arch == PIR_ARCH_ARM64);
     out->caps.has_hw_rot        = (out->arch == PIR_ARCH_ARM64 || out->arch == PIR_ARCH_X86_64 ||
                                    out->arch == PIR_ARCH_LOONGARCH64 || out->arch == PIR_ARCH_S390X ||
+                                   out->arch == PIR_ARCH_PPC64 || out->arch == PIR_ARCH_PPC32 ||
+                                   out->arch == PIR_ARCH_MIPS64 || out->arch == PIR_ARCH_MIPS32 ||
                                    out->arch == PIR_ARCH_I386  || out->arch == PIR_ARCH_ARM32  ||
                                    out->arch == PIR_ARCH_THUMB2 || out->arch == PIR_ARCH_THUMB1 ||
+                                   out->arch == PIR_ARCH_M68K  ||
                                    out->arch == PIR_ARCH_I8086 || out->arch == PIR_ARCH_PIC24);
     out->caps.has_hw_bitrev     = (out->arch == PIR_ARCH_ARM64);
     out->abi_supports_byval_size =
@@ -436,6 +449,60 @@ static void populate_target_abi_flags(PirTargetSpec *out) {
     }
     out->readonly_addrspace              = (out->arch == PIR_ARCH_AVR) ? 1u : 0u;
     out->forbids_func_reloc_offset       = (out->arch == PIR_ARCH_AVR);
+}
+
+static bool target_has_hw_vec_fabs(PirArch arch, uint16_t max_simd_bits) {
+    if (max_simd_bits < 128u) return false;
+    return arch == PIR_ARCH_ARM64 || arch == PIR_ARCH_X86_64 ||
+           arch == PIR_ARCH_PPC64 || arch == PIR_ARCH_S390X ||
+           arch == PIR_ARCH_MIPS64 || arch == PIR_ARCH_RV64 ||
+           arch == PIR_ARCH_LOONGARCH64;
+}
+
+static uint8_t target_addr_hoist_limit(PirArch arch, uint8_t alloc_gpr) {
+    /* RISC targets with multi-instruction symbol materialization (auipc+addi,
+     * pcalau12i+addi, lis+ori/addis+addi, sethi+or, lui+addiu, movw+movt, literal pool)
+     * benefit from hoisting PIR_OP_ADDR across calls when loop GP pressure leaves headroom. */
+    switch (arch) {
+        case PIR_ARCH_RV32:
+        case PIR_ARCH_RV64:
+        case PIR_ARCH_LOONGARCH64:
+        case PIR_ARCH_PPC32:
+        case PIR_ARCH_PPC64:
+        case PIR_ARCH_SPARC32:
+        case PIR_ARCH_SPARC64:
+        case PIR_ARCH_MIPS32:
+        case PIR_ARCH_MIPS64:
+        case PIR_ARCH_ARM32:
+        case PIR_ARCH_THUMB2:
+        case PIR_ARCH_THUMB1: {
+            if (alloc_gpr <= 3u) return 0u;
+            uint8_t lim = (uint8_t)(alloc_gpr - 3u);
+            return (lim > 10u) ? 10u : lim;
+        }
+        case PIR_ARCH_X86_64:
+        case PIR_ARCH_ARM64:
+        case PIR_ARCH_S390X:
+        case PIR_ARCH_I386:
+        case PIR_ARCH_M68K:
+        case PIR_ARCH_XTENSA:
+        case PIR_ARCH_RV32EC:
+        case PIR_ARCH_AVR:
+        case PIR_ARCH_MSP430:
+        case PIR_ARCH_PIC18:
+        case PIR_ARCH_PIC16:
+        case PIR_ARCH_I8051:
+        case PIR_ARCH_Z80:
+        case PIR_ARCH_STM8:
+        case PIR_ARCH_MOS6502:
+        case PIR_ARCH_MOS65C02:
+        case PIR_ARCH_MOS65816:
+        case PIR_ARCH_I8086:
+        case PIR_ARCH_PIC24:
+        case PIR_ARCH_UNKNOWN:
+            return 0u;
+    }
+    return 0u;
 }
 
 static bool target_has_hw_vec_i64_mul(PirArch arch, uint16_t max_simd_bits) {
@@ -633,19 +700,22 @@ static bool pir_target_from_triple_inner(const char *triple, PirTargetSpec *out)
     out->caps.alloc_gpr = desc->alloc_gpr;
     out->caps.alloc_fpr = !out->caps.has_hw_fp ? 0u
                         : (arch == PIR_ARCH_THUMB2 ? 28u : desc->alloc_fpr);
-    out->caps.has_fast_unaligned = (arch == PIR_ARCH_ARM64 || arch == PIR_ARCH_X86_64);
-    out->caps.has_hw_popcnt64    = (arch == PIR_ARCH_ARM64 && out->caps.has_bitops);
+    out->caps.has_fast_unaligned = (arch == PIR_ARCH_ARM64 || arch == PIR_ARCH_X86_64 ||
+                                    (arch == PIR_ARCH_PPC64 && !out->is_big_endian) ||
+                                    arch == PIR_ARCH_S390X || arch == PIR_ARCH_I386 ||
+                                    ((arch == PIR_ARCH_ARM32 || arch == PIR_ARCH_THUMB2) &&
+                                     pir_arm_has_unaligned(out)));
+    out->caps.has_hw_popcnt64    = ((arch == PIR_ARCH_ARM64 || arch == PIR_ARCH_PPC64 ||
+                                     arch == PIR_ARCH_S390X) && out->caps.has_bitops);
     out->caps.prefer_sext_i32    = (arch == PIR_ARCH_RV64 || arch == PIR_ARCH_LOONGARCH64 ||
                                     arch == PIR_ARCH_MIPS64);
     out->caps.prefer_signed_i32_cmp = (arch == PIR_ARCH_RV64 || arch == PIR_ARCH_LOONGARCH64 ||
                                        arch == PIR_ARCH_MIPS64 || arch == PIR_ARCH_SPARC64 ||
                                        arch == PIR_ARCH_PPC64 || arch == PIR_ARCH_S390X);
-    out->caps.has_hw_vec_fabs       = (arch == PIR_ARCH_ARM64 || arch == PIR_ARCH_X86_64);
+    out->caps.has_hw_vec_fabs       = target_has_hw_vec_fabs(arch, out->caps.max_simd_bits);
     out->caps.has_hw_vec_f32        = (out->caps.max_simd_bits >= 128u && arch != PIR_ARCH_S390X);
     out->caps.has_hw_vec_i64_mul    = target_has_hw_vec_i64_mul(arch, out->caps.max_simd_bits);
-    out->caps.addr_hoist_limit   = (arch == PIR_ARCH_RV32)   ? 10u
-                                 : (arch == PIR_ARCH_THUMB2) ? 7u
-                                 : (arch == PIR_ARCH_THUMB1) ? 4u : 0u;
+    out->caps.addr_hoist_limit      = target_addr_hoist_limit(arch, out->caps.alloc_gpr);
 
     return true;
 }
@@ -963,11 +1033,17 @@ static bool pir_target_apply_single_cap(PirTargetSpec *spec, const char *tok, si
         return true;
     }
     if (CAP_EQ("vsx")) {
-        if (spec->arch == PIR_ARCH_PPC64) spec->caps.max_simd_bits = 128u;
+        if (spec->arch == PIR_ARCH_PPC64) {
+            spec->caps.max_simd_bits = 128u;
+            spec->caps.has_hw_vec_fma = true;
+        }
         return true;
     }
     if (CAP_EQ("vx")) {
-        if (spec->arch == PIR_ARCH_S390X) spec->caps.max_simd_bits = 128u;
+        if (spec->arch == PIR_ARCH_S390X) {
+            spec->caps.max_simd_bits = 128u;
+            spec->caps.has_hw_vec_fma = true;
+        }
         return true;
     }
     if (CAP_EQ("lsx")) {
@@ -1015,9 +1091,9 @@ bool pir_target_apply_caps(PirTargetSpec *spec, const char *profile) {
     } else if (spec->arch == PIR_ARCH_X86_64 && spec->caps.has_hw_fma) {
         spec->caps.has_hw_vec_fma = true;
     }
-    spec->caps.has_hw_popcnt64    = (spec->arch == PIR_ARCH_ARM64 && spec->caps.has_bitops);
-    spec->caps.has_hw_vec_fabs    = (spec->caps.max_simd_bits >= 128u &&
-                                     (spec->arch == PIR_ARCH_ARM64 || spec->arch == PIR_ARCH_X86_64));
+    spec->caps.has_hw_popcnt64    = ((spec->arch == PIR_ARCH_ARM64 || spec->arch == PIR_ARCH_PPC64 ||
+                                      spec->arch == PIR_ARCH_S390X) && spec->caps.has_bitops);
+    spec->caps.has_hw_vec_fabs    = target_has_hw_vec_fabs(spec->arch, spec->caps.max_simd_bits);
     spec->caps.has_hw_vec_f32     = (spec->caps.max_simd_bits >= 128u && spec->arch != PIR_ARCH_S390X);
     spec->caps.has_hw_vec_i64_mul = target_has_hw_vec_i64_mul(spec->arch, spec->caps.max_simd_bits);
     return true;
@@ -1515,22 +1591,22 @@ bool pir_target_has_hw_cmov(const PirTargetSpec *target) {
         case PIR_ARCH_RV64:
         case PIR_ARCH_LOONGARCH64:
         case PIR_ARCH_PPC32:
-        case PIR_ARCH_PPC64:
-        case PIR_ARCH_S390X:
-        case PIR_ARCH_I386:
         case PIR_ARCH_I8086:
         case PIR_ARCH_SPARC32:
         case PIR_ARCH_M68K:
-        case PIR_ARCH_XTENSA:
         case PIR_ARCH_THUMB1:
             return false;
         case PIR_ARCH_X86_64:
         case PIR_ARCH_ARM64:
+        case PIR_ARCH_PPC64:
+        case PIR_ARCH_S390X:
+        case PIR_ARCH_I386:
         case PIR_ARCH_SPARC64:
         case PIR_ARCH_MIPS32:
         case PIR_ARCH_MIPS64:
         case PIR_ARCH_ARM32:
         case PIR_ARCH_THUMB2:
+        case PIR_ARCH_XTENSA:
         case PIR_ARCH_AVR:
         case PIR_ARCH_MSP430:
         case PIR_ARCH_PIC18:
@@ -1546,6 +1622,86 @@ bool pir_target_has_hw_cmov(const PirTargetSpec *target) {
             return true;
     }
     return true;
+}
+
+bool pir_target_has_scaled_indexed_mem(const PirTargetSpec *target) {
+    if (!target) return true;
+    switch (target->arch) {
+        case PIR_ARCH_ARM64:
+        case PIR_ARCH_X86_64:
+        case PIR_ARCH_I386:
+        case PIR_ARCH_ARM32:
+        case PIR_ARCH_THUMB2:
+        case PIR_ARCH_M68K:
+            return true;
+        case PIR_ARCH_RV32:
+        case PIR_ARCH_RV32EC:
+        case PIR_ARCH_RV64:
+        case PIR_ARCH_LOONGARCH64:
+        case PIR_ARCH_PPC32:
+        case PIR_ARCH_PPC64:
+        case PIR_ARCH_SPARC32:
+        case PIR_ARCH_SPARC64:
+        case PIR_ARCH_MIPS32:
+        case PIR_ARCH_MIPS64:
+        case PIR_ARCH_S390X:
+        case PIR_ARCH_XTENSA:
+        case PIR_ARCH_THUMB1:
+        case PIR_ARCH_AVR:
+        case PIR_ARCH_MSP430:
+        case PIR_ARCH_PIC18:
+        case PIR_ARCH_PIC16:
+        case PIR_ARCH_I8051:
+        case PIR_ARCH_Z80:
+        case PIR_ARCH_STM8:
+        case PIR_ARCH_MOS6502:
+        case PIR_ARCH_MOS65C02:
+        case PIR_ARCH_MOS65816:
+        case PIR_ARCH_I8086:
+        case PIR_ARCH_PIC24:
+        case PIR_ARCH_UNKNOWN:
+            return false;
+    }
+    return false;
+}
+
+bool pir_target_prefer_ptr_iv_sr(const PirTargetSpec *target) {
+    if (!target || target->ptr_bytes < 4u || target->caps.alloc_gpr < 9u) {
+        return false;
+    }
+    return !pir_target_has_scaled_indexed_mem(target) || target->arch == PIR_ARCH_THUMB2;
+}
+
+bool pir_target_is_wide_regs(const PirTargetSpec *target) {
+    if (!target || target->caps.alloc_gpr == 0u) return true;
+    return (target->ptr_bytes == 8u && target->caps.alloc_gpr >= 12u) ||
+           target->caps.alloc_gpr >= 16u;
+}
+
+bool pir_target_is_tight_regs(const PirTargetSpec *target) {
+    return target != NULL && target->caps.alloc_gpr > 0u && target->caps.alloc_gpr < 10u;
+}
+
+uint32_t pir_target_unswitch_inst_limit(const PirTargetSpec *target) {
+    if (pir_target_is_wide_regs(target)) return 48u;
+    if (pir_target_is_tight_regs(target)) return 16u;
+    return 28u;
+}
+
+uint32_t pir_target_unroll_body_limit(const PirTargetSpec *target) {
+    if (pir_target_is_wide_regs(target)) return 32u;
+    if (pir_target_is_tight_regs(target)) return 12u;
+    return 20u;
+}
+
+uint32_t pir_target_licm_gp_budget(const PirTargetSpec *target) {
+    if (!target || target->caps.alloc_gpr == 0u) return 16u;
+    return (target->caps.alloc_gpr > 4u) ? (uint32_t)(target->caps.alloc_gpr - 4u) : 1u;
+}
+
+uint32_t pir_target_licm_fp_budget(const PirTargetSpec *target) {
+    if (!target || target->caps.alloc_fpr == 0u) return pir_target_licm_gp_budget(target);
+    return (target->caps.alloc_fpr > 4u) ? (uint32_t)(target->caps.alloc_fpr - 4u) : 1u;
 }
 
 uint32_t pir_i128_align(const PirTargetSpec *target) {

@@ -705,6 +705,78 @@ static bool sroa_choose_memcpy_chunk_types(const PirModule *mod,
     return true;
 }
 
+static uint32_t sroa_lowbit_align(uint64_t x) {
+    if (x == 0u) return 64u;
+    uint64_t lb = x & (UINT64_C(0) - x);
+    return (lb > 64u) ? 64u : (uint32_t)lb;
+}
+
+static uint32_t sroa_off_proven_align(const PirFunction *fn, PirOperand op, int depth) {
+    if (depth > 6) return 1u;
+    uint64_t c = 0u;
+    if (pir_op_const_int(fn, op, &c)) return sroa_lowbit_align(c);
+    if (op.kind != PIR_OPER_VAL || op.u.val >= fn->values.len) return 1u;
+    PirInstId did = fn->values.data[op.u.val].def_inst;
+    if (did == PIR_INVALID_ID || did >= fn->insts.len) return 1u;
+    const PirInst *d = &fn->insts.data[did];
+    if ((d->op == PIR_OP_COPY || d->op == PIR_OP_ZEXT || d->op == PIR_OP_SEXT) &&
+        d->operand_count == 1u) {
+        return sroa_off_proven_align(fn, d->operands[0], depth + 1);
+    }
+    if (d->op == PIR_OP_SHL && d->operand_count == 2u) {
+        uint64_t sh = 0u;
+        if (pir_op_const_int(fn, d->operands[1], &sh)) {
+            if (sh >= 6u) return 64u;
+            uint32_t ba = sroa_off_proven_align(fn, d->operands[0], depth + 1);
+            uint32_t sa = ba << (uint32_t)sh;
+            return (sa > 64u) ? 64u : sa;
+        }
+        return 1u;
+    }
+    if (d->op == PIR_OP_MUL && d->operand_count == 2u) {
+        uint32_t a0 = sroa_off_proven_align(fn, d->operands[0], depth + 1);
+        uint32_t a1 = sroa_off_proven_align(fn, d->operands[1], depth + 1);
+        uint32_t p  = a0 * a1;
+        return (p > 64u) ? 64u : p;
+    }
+    if ((d->op == PIR_OP_ADD || d->op == PIR_OP_SUB) && d->operand_count == 2u) {
+        uint32_t a0 = sroa_off_proven_align(fn, d->operands[0], depth + 1);
+        uint32_t a1 = sroa_off_proven_align(fn, d->operands[1], depth + 1);
+        return (a0 < a1) ? a0 : a1;
+    }
+    return 1u;
+}
+
+static uint32_t sroa_ptr_proven_align(const PirModule *mod, const PirFunction *fn,
+                                      PirOperand op, int depth) {
+    if (depth > 8 || op.kind != PIR_OPER_VAL || op.u.val >= fn->values.len) return 1u;
+    PirInstId did = fn->values.data[op.u.val].def_inst;
+    if (did == PIR_INVALID_ID || did >= fn->insts.len) return 1u;
+    const PirInst *d = &fn->insts.data[did];
+    if (d->op == PIR_OP_ALLOCA_PTR) {
+        return d->align > 0u ? d->align : 1u;
+    }
+    if (d->op == PIR_OP_ADDR && d->operand_count >= 1u && d->operands[0].kind == PIR_OPER_SYM) {
+        const char *nm = d->operands[0].u.sym.name;
+        for (uint32_t gi = 0u; gi < mod->globals.len; ++gi) {
+            const PirGlobal *g = &mod->globals.data[gi];
+            if (g->name && nm && strcmp(g->name, nm) == 0) {
+                return g->align > 0u ? g->align : 1u;
+            }
+        }
+        return 1u;
+    }
+    if (d->op == PIR_OP_COPY && d->operand_count == 1u) {
+        return sroa_ptr_proven_align(mod, fn, d->operands[0], depth + 1);
+    }
+    if (d->op == PIR_OP_PTR_ADD && d->operand_count == 2u) {
+        uint32_t ba = sroa_ptr_proven_align(mod, fn, d->operands[0], depth + 1);
+        uint32_t oa = sroa_off_proven_align(fn, d->operands[1], depth + 1);
+        return (ba < oa) ? ba : oa;
+    }
+    return 1u;
+}
+
 /* Expand small constant-size memcpy/memmove involving local allocas into scalar
  * load/store sequences (all loads before all stores so memmove overlap is exact),
  * ONLY when every copied byte is provably initialized in-block (either written to
@@ -713,7 +785,11 @@ static bool sroa_choose_memcpy_chunk_types(const PirModule *mod,
 static bool sroa_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
                                          uint8_t ptr_bytes,
                                          const PirTargetSpec *target) {
-    if (!target || !target->caps.has_fast_unaligned) {
+    if (!target) {
+        return false;
+    }
+    uint32_t max_int_bits_chk = (target->caps.max_int_bits > 0u) ? target->caps.max_int_bits : 64u;
+    if (max_int_bits_chk < 32u) {
         return false;
     }
     uint32_t nvals = fn->values.len;
@@ -880,7 +956,21 @@ static bool sroa_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
                         }
                     }
                     if (safe_no_pad) {
+                        uint32_t dal = sroa_ptr_proven_align(mod, fn, copy.operands[1], 0);
+                        uint32_t sal = sroa_ptr_proven_align(mod, fn, copy.operands[2], 0);
+                        uint32_t min_al = (dal < sal) ? dal : sal;
                         uint32_t step = (max_int_bits >= 64u && (nbytes % 8u) == 0u) ? 8u : 4u;
+                        if (!target->caps.has_fast_unaligned) {
+                            if (step == 8u && min_al < 8u && min_al >= 4u) step = 4u;
+                            if (min_al < step) {
+                                PIR_VEC_PUSH(&out, iid);
+                                continue;
+                            }
+                        }
+                        uint32_t ld_al = (sal < step) ? sal : step;
+                        uint32_t st_al = (dal < step) ? dal : step;
+                        if (ld_al == 0u) ld_al = 1u;
+                        if (st_al == 0u) st_al = 1u;
                         PirType chunk_tys[16];
                         int64_t dst_off = (da >= 0) ? val_off[copy.operands[1].u.val] : 0;
                         int64_t src_off = (sa >= 0) ? val_off[copy.operands[2].u.val] : 0;
@@ -916,7 +1006,7 @@ static bool sroa_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
                             }
                             PirValueId lv = pir_fn_new_val(mod, fn, "mcp_v", cty, b, PIR_INVALID_ID, 0u);
                             PirInst ld = pir_make_inst(PIR_OP_LOAD, cty, sline, sloc);
-                            ld.align         = 1u;
+                            ld.align         = ld_al;
                             ld.operand_count = 1u;
                             ld.operands      = pir_alloc_ops(mod, 1u);
                             ld.operands[0]   = sp;
@@ -939,7 +1029,7 @@ static bool sroa_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
                                 dp = pir_op_val(pv, ptr_ty);
                             }
                             PirInst st = pir_make_inst(PIR_OP_STORE, cty, sline, sloc);
-                            st.align         = 1u;
+                            st.align         = st_al;
                             st.operand_count = 2u;
                             st.operands      = pir_alloc_ops(mod, 2u);
                             st.operands[0]   = pir_op_val(vals[k], cty);

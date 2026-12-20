@@ -265,7 +265,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                            : (ins->op == MI_RV32_OR)   ? "or"
                            : (ins->op == MI_RV32_XOR)  ? "xor"
                            : (ins->op == MI_RV32_SLL)  ? "sllv"
-                           : (ins->op == MI_RV32_SRL)  ? "srlv"
+                           : (ins->op == MI_RV32_SRL)  ? (ins->aux_id == 1u ? "rotrv" : "srlv")
                            : (ins->op == MI_RV32_SRA)  ? "srav"
                            : (ins->op == MI_RV32_SLT)  ? "slt" : "sltu";
             fprintf(out, "\t%s %s, %s, %s\n", mn,
@@ -281,11 +281,25 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                            : (ins->op == MI_RV32_ORI)   ? "ori"
                            : (ins->op == MI_RV32_XORI)  ? "xori"
                            : (ins->op == MI_RV32_SLLI)  ? "sll"
-                           : (ins->op == MI_RV32_SRLI)  ? "srl"
+                           : (ins->op == MI_RV32_SRLI)  ? (ins->aux_id == 1u ? "rotr" : "srl")
                            : (ins->op == MI_RV32_SRAI)  ? "sra"
                            : (ins->op == MI_RV32_SLTI)  ? "slti" : "sltiu";
             fprintf(out, "\t%s %s, %s, %" PRId64 "\n", mn,
                     gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), ins->ops[2].u.imm);
+            return;
+        }
+
+        case MI_T2_BITOP: {
+            const char *rd = gp_name(ins->ops[0].u.preg);
+            const char *rs = gp_name(ins->ops[1].u.preg);
+            if (ins->aux_id == 0u) {
+                fprintf(out, "\tclz %s, %s\n", rd, rs);
+            } else if (ins->aux_id == 2u) {
+                fprintf(out, "\twsbh %s, %s\n", rd, rs);
+                if (ins->width == 4u) {
+                    fprintf(out, "\trotr %s, %s, 16\n", rd, rd);
+                }
+            }
             return;
         }
 

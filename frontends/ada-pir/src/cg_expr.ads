@@ -147,7 +147,10 @@ package Cg_Expr is
       Val_Pir_Ty  : String;
       Sub_Type    : TREE;
       Tag         : String := "";
-      Force_Check : Boolean := False);
+      Force_Check : Boolean := False;
+      Has_Known   : Boolean := False;
+      Known_Lo    : Integer_64 := 0;
+      Known_Hi    : Integer_64 := 0);
 
    -- Emit initialization of a composite aggregate or expression into Dst_Ptr
    procedure Emit_Init_Composite
@@ -177,7 +180,8 @@ package Cg_Expr is
       Src_Pir     : String;
       Dst_Type    : TREE;
       Dst_Pir     : String;
-      Check_Range : Boolean := False) return String;
+      Check_Range : Boolean := False;
+      Src_Exp     : TREE := CONST_VOID) return String;
 
    -- Compute runtime 'CONSTRAINED i8 value (0 or 1) for an actual record expression
    function Emit_Actual_Constrained (Ctx : Context; Act : TREE) return String;
@@ -384,7 +388,8 @@ package Cg_Expr is
       Tgt     : Scalar_Target;
       Val_Reg : String;
       Val_Pir : String;
-      Val_T   : TREE);
+      Val_T   : TREE;
+      Val_Exp : TREE := CONST_VOID);
 
    -- LRM 13.3: Encode/decode custom enumeration SM_REP codes at memory load/store boundaries
    function Emit_Mem_Encode_Scalar

@@ -506,6 +506,46 @@ static bool encode_inst(Sparc32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
         }
 
+        case MI_T2_LD_IDX: {
+            MPReg    dr   = ins->ops[0].u.preg;
+            uint32_t base = gp_num(ins->ops[1].u.preg);
+            uint32_t idx  = gp_num(ins->ops[2].u.preg);
+            bool     is_fp = (ins->aux_id == 1u || dr >= 32u);
+            if (is_fp && ins->width == 8u) {
+                emit32(ctx, sp_f3_r(2u, SP_G1, 0x00u /* add */, base, idx));
+                emit32(ctx, sp_f3_i(3u, fp_num(dr), 0x20u /* ld fp */, SP_G1, 0));
+                emit32(ctx, sp_f3_i(3u, fp_lo_num(dr), 0x20u /* ld fp */, SP_G1, 4));
+            } else if (is_fp) {
+                emit32(ctx, sp_f3_r(3u, fp_num(dr), 0x20u /* ld fp */, base, idx));
+            } else {
+                uint32_t op3 = (ins->width == 1u) ? (ins->is_signed ? 0x09u : 0x01u)
+                             : (ins->width == 2u) ? (ins->is_signed ? 0x0Au : 0x02u)
+                                                  : 0x00u; /* ld */
+                emit32(ctx, sp_f3_r(3u, gp_num(dr), op3, base, idx));
+            }
+            return true;
+        }
+
+        case MI_T2_ST_IDX: {
+            MPReg    sr   = ins->ops[0].u.preg;
+            uint32_t base = gp_num(ins->ops[1].u.preg);
+            uint32_t idx  = gp_num(ins->ops[2].u.preg);
+            bool     is_fp = (ins->aux_id == 1u || sr >= 32u);
+            if (is_fp && ins->width == 8u) {
+                emit32(ctx, sp_f3_r(2u, SP_G1, 0x00u /* add */, base, idx));
+                emit32(ctx, sp_f3_i(3u, fp_num(sr), 0x24u /* st fp */, SP_G1, 0));
+                emit32(ctx, sp_f3_i(3u, fp_lo_num(sr), 0x24u /* st fp */, SP_G1, 4));
+            } else if (is_fp) {
+                emit32(ctx, sp_f3_r(3u, fp_num(sr), 0x24u /* st fp */, base, idx));
+            } else {
+                uint32_t op3 = (ins->width == 1u) ? 0x05u /* stb */
+                             : (ins->width == 2u) ? 0x06u /* sth */
+                                                  : 0x04u; /* st */
+                emit32(ctx, sp_f3_r(3u, gp_num(sr), op3, base, idx));
+            }
+            return true;
+        }
+
         case MI_T2_VLD: {
             MPReg    dr   = ins->ops[0].u.preg;
             uint32_t d    = fp_num(dr);
@@ -1078,6 +1118,23 @@ static bool encode_inst(Sparc32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
         }
 
+        case MI_T2_FABS: {
+            /* SPARCv8 only has fabss; for f64 clear sign in high word and copy low word. */
+            MPReg dr = ins->ops[0].u.preg;
+            MPReg sr = ins->ops[1].u.preg;
+            emit32(ctx, sp_fpop1(fp_num(dr), 0u, 0x009u /* fabss */, fp_num(sr)));
+            if (ins->width == 8u && dr != sr) {
+                emit32(ctx, sp_fpop1(fp_lo_num(dr), 0u, 0x001u /* fmovs */, fp_lo_num(sr)));
+            }
+            return true;
+        }
+
+        case MI_T2_FSQRT: {
+            uint32_t opf = (ins->width == 8u) ? 0x02Au /* fsqrtd */ : 0x029u /* fsqrts */;
+            emit32(ctx, sp_fpop1(fp_num(ins->ops[0].u.preg), 0u, opf, fp_num(ins->ops[1].u.preg)));
+            return true;
+        }
+
         case MI_T2_FCVT_F2F: {
             uint32_t opf = (ins->width == 8u) ? 0x0C9u /* fstod */ : 0x0C6u /* fdtos */;
             emit32(ctx, sp_fpop1(fp_num(ins->ops[0].u.preg), 0u, opf, fp_num(ins->ops[1].u.preg)));
@@ -1533,7 +1590,12 @@ static bool encode_blocks_opt(Sparc32EncCtx *ctx, const MFunc *mf,
                 const MInst *cand = &mb->insts.data[ci];
                 if (cand->op == MI_NOP) continue;
                 if (sparc32_is_barrier(cand)) break;
-                if (!sparc32_is_single_ds_insn(cand)) continue;
+                bool cand_is_single = sparc32_is_single_ds_insn(cand) ||
+                    ((cand->op == MI_T2_LD_IDX || cand->op == MI_T2_ST_IDX) &&
+                     !(cand->width == 8u && (cand->aux_id == 1u || cand->ops[0].u.preg >= 32u))) ||
+                    (cand->op == MI_T2_FABS && (cand->width == 4u || cand->ops[0].u.preg == cand->ops[1].u.preg)) ||
+                    cand->op == MI_T2_FSQRT;
+                if (!cand_is_single) continue;
                 uint64_t crd = 0u, cwr = 0u;
                 sparc32_inst_rw_masks(cand, &crd, &cwr);
                 if ((cwr & (UINT64_C(1) << SPARC_SP)) != 0u) continue;
@@ -1544,15 +1606,21 @@ static bool encode_blocks_opt(Sparc32EncCtx *ctx, const MFunc *mf,
                               (cwr & (UINT64_C(1) << SPARC_O7)) != 0u)) continue;
 
                 bool dep_ok = true;
-                bool cand_mem = sparc32_is_mem_op(cand);
+                bool cand_mem = sparc32_is_mem_op(cand) || cand->op == MI_T2_LD_IDX || cand->op == MI_T2_ST_IDX;
                 for (uint32_t m = ci + 1u; m < j; ++m) {
                     if (ds_consumed[m]) continue;
                     const MInst *mid = &mb->insts.data[m];
                     if (mid->op == MI_NOP) continue;
                     if (sparc32_is_barrier(mid)) { dep_ok = false; break; }
-                    if (cand_mem && sparc32_is_mem_op(mid)) { dep_ok = false; break; }
+                    if (cand_mem && (sparc32_is_mem_op(mid) || mid->op == MI_T2_LD_IDX || mid->op == MI_T2_ST_IDX)) {
+                        dep_ok = false; break;
+                    }
                     uint64_t mrd = 0u, mwr = 0u;
                     sparc32_inst_rw_masks(mid, &mrd, &mwr);
+                    if ((mid->op == MI_T2_LD_IDX || mid->op == MI_T2_ST_IDX) &&
+                        mid->width == 8u && (mid->aux_id == 1u || mid->ops[0].u.preg >= 32u)) {
+                        mwr |= (UINT64_C(0xF) << 1u);
+                    }
                     if ((cwr & mrd) != 0u || (crd & mwr) != 0u || (cwr & mwr) != 0u) {
                         dep_ok = false;
                         break;

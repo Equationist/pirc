@@ -173,6 +173,7 @@ static inline void ppc32_inst_use_def(const MInst *ins, const MFunc *mf,
         case MI_PPC_NEG:
         case MI_PPC_EXTSB:
         case MI_PPC_EXTSH:
+        case MI_T2_BITOP:
             dgp |= (1u << ppc32_gp_num(ins->ops[0].u.preg));
             ugp |= (1u << ppc32_gp_num(ins->ops[1].u.preg));
             break;
@@ -255,6 +256,13 @@ static inline void ppc32_inst_use_def(const MInst *ins, const MFunc *mf,
             ufp |= (1u << ppc32_fp_num(ins->ops[2].u.preg));
             break;
 
+        case MI_T2_FMADD:
+            dfp |= (1u << ppc32_fp_num(ins->ops[0].u.preg));
+            ufp |= (1u << ppc32_fp_num(ins->ops[1].u.preg));
+            ufp |= (1u << ppc32_fp_num(ins->ops[2].u.preg));
+            ufp |= (1u << ppc32_fp_num(ins->ops[3].u.preg));
+            break;
+
         case MI_PPC_FCMPU:
             ufp |= (1u << ppc32_fp_num(ins->ops[0].u.preg));
             ufp |= (1u << ppc32_fp_num(ins->ops[1].u.preg));
@@ -331,11 +339,13 @@ static inline bool ppc32_inst_is_pure(const MInst *ins) {
         case MI_PPC_SRAWI:
         case MI_PPC_EXTSB:
         case MI_PPC_EXTSH:
+        case MI_T2_BITOP:
         case MI_PPC_FMR:
         case MI_PPC_FNEG:
         case MI_PPC_FADD:
         case MI_PPC_FSUB:
         case MI_PPC_FMUL:
+        case MI_T2_FMADD:
         case MI_PPC_FRSP:
             return true;
         default:

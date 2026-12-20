@@ -318,6 +318,19 @@ static void emit_inst_s390x(void *vctx, const MFunc *mf, const MInst *ins) {
             break;
         }
 
+        case MI_T2_ST_IDX: {
+            const char *sn = s390_reg_name(ins->ops[0].u.preg);
+            const char *bn = s390_reg_name(ins->ops[1].u.preg);
+            const char *xn = s390_reg_name(ins->ops[2].u.preg);
+            int64_t disp   = ins->ops[3].u.imm;
+            bool rx = (disp >= 0 && disp <= 4095);
+            const char *mn = (ins->width == 1u) ? (rx ? "stc" : "stcy")
+                           : (ins->width == 2u) ? (rx ? "sth" : "sthy")
+                           : (ins->width == 4u) ? (rx ? "st"  : "sty") : "stg";
+            fprintf(out, "\t%s %s, %" PRId64 "(%s, %s)\n", mn, sn, disp, xn, bn);
+            break;
+        }
+
         case MI_T2_VLD: {
             const char *dn = s390_reg_name(ins->ops[0].u.preg);
             MPReg base = ins->ops[1].u.preg;
@@ -791,6 +804,81 @@ static void emit_inst_s390x(void *vctx, const MFunc *mf, const MInst *ins) {
             } else {
                 fprintf(out, "\tldr %s, %s\n", s390_reg_name(d), s390_reg_name(a));
                 fprintf(out, "\t%s %s, %s\n", mn, s390_reg_name(d), s390_reg_name(b));
+            }
+            break;
+        }
+
+        case MI_T2_FMADD: {
+            /* SystemZ RRF: madbr/maebr/msdbr/msebr acc_r1, a_r3, b_r2 -> acc = a * b (+|-) acc */
+            bool is_d = (ins->width == 8u);
+            const char *mn = (ins->aux_id == 1u) ? (is_d ? "msdbr" : "msebr")
+                                                 : (is_d ? "madbr" : "maebr");
+            fprintf(out, "\t%s %s, %s, %s\n", mn,
+                    s390_reg_name(ins->ops[0].u.preg),
+                    s390_reg_name(ins->ops[1].u.preg),
+                    s390_reg_name(ins->ops[2].u.preg));
+            break;
+        }
+
+        case MI_T2_BITOP: {
+            const char *dn = s390_reg_name(ins->ops[0].u.preg);
+            const char *sn = s390_reg_name(ins->ops[1].u.preg);
+            if (ins->aux_id == 0u) {
+                /* CLZ via flogr %r0, rs (clobbers %r0:%r1 pair). */
+                if (ins->width == 8u) {
+                    fprintf(out, "\tflogr %%r0, %s\n", sn);
+                } else {
+                    const char *zop = (ins->width == 1u) ? "llgcr"
+                                    : (ins->width == 2u) ? "llghr" : "llgfr";
+                    int adj = (ins->width == 1u) ? -56 : (ins->width == 2u) ? -48 : -32;
+                    fprintf(out, "\t%s %%r0, %s\n", zop, sn);
+                    fprintf(out, "\tflogr %%r0, %%r0\n");
+                    fprintf(out, "\taghi %%r0, %d\n", adj);
+                }
+                fprintf(out, "\tlgr %s, %%r0\n", dn);
+            } else if (ins->aux_id == 4u) {
+                /* POPCNT via z13 per-byte popcnt + horizontal byte sum (no z15 M3=8). */
+                if (ins->width == 1u) {
+                    fprintf(out, "\tllgcr %%r0, %s\n", sn);
+                    fprintf(out, "\tpopcnt %%r0, %%r0\n");
+                    fprintf(out, "\tlgr %s, %%r0\n", dn);
+                } else if (ins->width == 2u) {
+                    fprintf(out, "\tllghr %%r0, %s\n", sn);
+                    fprintf(out, "\tpopcnt %%r0, %%r0\n");
+                    fprintf(out, "\tsrlg %%r1, %%r0, 8\n");
+                    fprintf(out, "\talgr %%r0, %%r1\n");
+                    fprintf(out, "\tllgcr %%r0, %%r0\n");
+                    fprintf(out, "\tlgr %s, %%r0\n", dn);
+                } else if (ins->width == 4u) {
+                    fprintf(out, "\tllgfr %%r0, %s\n", sn);
+                    fprintf(out, "\tpopcnt %%r0, %%r0\n");
+                    fprintf(out, "\tsrlg %%r1, %%r0, 16\n");
+                    fprintf(out, "\talgr %%r0, %%r1\n");
+                    fprintf(out, "\tsrlg %%r1, %%r0, 8\n");
+                    fprintf(out, "\talgr %%r0, %%r1\n");
+                    fprintf(out, "\tllgcr %%r0, %%r0\n");
+                    fprintf(out, "\tlgr %s, %%r0\n", dn);
+                } else {
+                    fprintf(out, "\tpopcnt %%r0, %s\n", sn);
+                    fprintf(out, "\tsrlg %%r1, %%r0, 32\n");
+                    fprintf(out, "\talgr %%r0, %%r1\n");
+                    fprintf(out, "\tsrlg %%r1, %%r0, 16\n");
+                    fprintf(out, "\talgr %%r0, %%r1\n");
+                    fprintf(out, "\tsrlg %%r1, %%r0, 8\n");
+                    fprintf(out, "\talgr %%r0, %%r1\n");
+                    fprintf(out, "\tllgcr %%r0, %%r0\n");
+                    fprintf(out, "\tlgr %s, %%r0\n", dn);
+                }
+            } else {
+                /* BSWAP via lrvgr / lrvr (+ srl 16 for i16). */
+                if (ins->width == 8u) {
+                    fprintf(out, "\tlrvgr %s, %s\n", dn, sn);
+                } else if (ins->width == 4u) {
+                    fprintf(out, "\tlrvr %s, %s\n", dn, sn);
+                } else {
+                    fprintf(out, "\tlrvr %s, %s\n", dn, sn);
+                    fprintf(out, "\tsrl %s, 16\n", dn);
+                }
             }
             break;
         }
@@ -1342,6 +1430,35 @@ static void emit_inst_s390x(void *vctx, const MFunc *mf, const MInst *ins) {
                 }
                 if (vd != 0u) fprintf(out, "\tvlr %%v0, %%v18\n");
                 if (vd != 1u) fprintf(out, "\tvlr %%v1, %%v19\n");
+                fprintf(out, "\tvlr %%v%u, %%v20\n", vd);
+            }
+            break;
+        }
+
+        case MI_VEC_FMA: {
+            uint32_t vd = s390_reg_num(ins->ops[0].u.preg);
+            uint32_t va = s390_reg_num(ins->ops[1].u.preg);
+            uint32_t vb = s390_reg_num(ins->ops[2].u.preg);
+            if (ins->arr == MARR_2D) {
+                fprintf(out, "\tvfmadb %%v%u, %%v%u, %%v%u, %%v%u\n", vd, va, vb, vd);
+            } else {
+                /* Strict z13 (no z14 vfmasb): lane-wise scalar maebr via vrepf + vmrhf/vmrhg. */
+                fprintf(out, "\tvlr %%v16, %%v%u\n", va);
+                fprintf(out, "\tvlr %%v17, %%v%u\n", vb);
+                fprintf(out, "\tvlr %%v23, %%v%u\n", vd);
+                if (vd != 0u) fprintf(out, "\tvlr %%v18, %%v0\n");
+                if (vd != 1u) fprintf(out, "\tvlr %%v19, %%v1\n");
+                if (vd != 2u) fprintf(out, "\tvlr %%v22, %%v2\n");
+                fprintf(out, "\tvrepf %%v0, %%v23, 0\n\tvrepf %%v1, %%v16, 0\n\tvrepf %%v2, %%v17, 0\n\tmaebr %%f0, %%f1, %%f2\n\tvlr %%v20, %%v0\n");
+                fprintf(out, "\tvrepf %%v0, %%v23, 1\n\tvrepf %%v1, %%v16, 1\n\tvrepf %%v2, %%v17, 1\n\tmaebr %%f0, %%f1, %%f2\n\tvmrhf %%v20, %%v20, %%v0\n");
+                if (ins->arr == MARR_4S) {
+                    fprintf(out, "\tvrepf %%v0, %%v23, 2\n\tvrepf %%v1, %%v16, 2\n\tvrepf %%v2, %%v17, 2\n\tmaebr %%f0, %%f1, %%f2\n\tvlr %%v21, %%v0\n");
+                    fprintf(out, "\tvrepf %%v0, %%v23, 3\n\tvrepf %%v1, %%v16, 3\n\tvrepf %%v2, %%v17, 3\n\tmaebr %%f0, %%f1, %%f2\n\tvmrhf %%v21, %%v21, %%v0\n");
+                    fprintf(out, "\tvmrhg %%v20, %%v20, %%v21\n");
+                }
+                if (vd != 0u) fprintf(out, "\tvlr %%v0, %%v18\n");
+                if (vd != 1u) fprintf(out, "\tvlr %%v1, %%v19\n");
+                if (vd != 2u) fprintf(out, "\tvlr %%v2, %%v22\n");
                 fprintf(out, "\tvlr %%v%u, %%v20\n", vd);
             }
             break;

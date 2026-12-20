@@ -430,6 +430,9 @@ static void sp64_analyze_fusion(Sparc64ISelCtx *c) {
                                 if (sp64_fits_simm13(imm)) {
                                     ptr_folded[piid]++;
                                 }
+                            } else if (pi->op == PIR_OP_PTR_ADD && pi->operands[0].kind == PIR_OPER_VAL &&
+                                       pi->operands[1].kind == PIR_OPER_VAL) {
+                                ptr_folded[piid]++;
                             }
                         }
                     }
@@ -1149,6 +1152,20 @@ static void isel_inst(Sparc64ISelCtx *c, PirInstId iid, const PirInst *inst) {
                             break;
                         }
                     }
+                    if (pi->op == PIR_OP_PTR_ADD && pi->operands[0].kind == PIR_OPER_VAL &&
+                        pi->operands[1].kind == PIR_OPER_VAL &&
+                        c->inst_fused && c->inst_fused[piid]) {
+                        MVReg base = mat_op(c, &pi->operands[0], loc);
+                        uint8_t ow = (pi->ty.kind == PIR_TYPE_SCALAR && pi->ty.u.scalar == PIR_SCALAR_I32)
+                                     ? 4u : sp64_val_width(pi->operands[1].type);
+                        MVReg idx  = mat_ext(c, &pi->operands[1], ow, true, loc);
+                        MInst ld = minst_make_4(MI_T2_LD_IDX, w, loc,
+                            mop_vreg_def(dst), mop_vreg_use(base), mop_vreg_use(idx), mop_imm(0));
+                        ld.is_signed = is_s;
+                        ld.aux_id    = is_fp ? 1u : 0u;
+                        emit(c, ld);
+                        break;
+                    }
                 }
             }
             MVReg ptr = mat_op(c, &inst->operands[0], loc);
@@ -1209,6 +1226,19 @@ static void isel_inst(Sparc64ISelCtx *c, PirInstId iid, const PirInst *inst) {
                             emit(c, st);
                             break;
                         }
+                    }
+                    if (pi->op == PIR_OP_PTR_ADD && pi->operands[0].kind == PIR_OPER_VAL &&
+                        pi->operands[1].kind == PIR_OPER_VAL &&
+                        c->inst_fused && c->inst_fused[piid]) {
+                        MVReg base = mat_op(c, &pi->operands[0], loc);
+                        uint8_t ow = (pi->ty.kind == PIR_TYPE_SCALAR && pi->ty.u.scalar == PIR_SCALAR_I32)
+                                     ? 4u : sp64_val_width(pi->operands[1].type);
+                        MVReg idx  = mat_ext(c, &pi->operands[1], ow, true, loc);
+                        MInst st = minst_make_4(MI_T2_ST_IDX, sw, loc,
+                            val_op, mop_vreg_use(base), mop_vreg_use(idx), mop_imm(0));
+                        st.aux_id = emit_fp_st ? 1u : 0u;
+                        emit(c, st);
+                        break;
                     }
                 }
             }

@@ -218,6 +218,12 @@ static void emit_inst_rec(PpcAsmCtx *ctx, const MFunc *mf, const MInst *ins, boo
         case MI_PPC_DIVW:  case MI_PPC_DIVWU:
         case MI_PPC_AND:   case MI_PPC_OR:    case MI_PPC_XOR:   case MI_PPC_NOR:
         case MI_PPC_SLW:   case MI_PPC_SRW:   case MI_PPC_SRAW: {
+            if (ins->op == MI_PPC_SLW && ins->aux_id == 1u) {
+                fprintf(out, "\trlwnm%s %u, %u, %u, 0, 31\n", dot,
+                        gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg),
+                        gp_num(ins->ops[2].u.preg));
+                return;
+            }
             const char *mn = (ins->op == MI_PPC_ADD)    ? "add"
                            : (ins->op == MI_PPC_MULLW)  ? "mullw"
                            : (ins->op == MI_PPC_MULHW)  ? "mulhw"
@@ -258,6 +264,12 @@ static void emit_inst_rec(PpcAsmCtx *ctx, const MFunc *mf, const MInst *ins, boo
 
         case MI_PPC_ANDI: case MI_PPC_ORI: case MI_PPC_XORI:
         case MI_PPC_SRWI: case MI_PPC_SRAWI: {
+            if (ins->op == MI_PPC_SRWI && ins->aux_id == 1u) {
+                fprintf(out, "\trlwinm%s %u, %u, %" PRId64 ", %u, %u\n", dot,
+                        gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg),
+                        ins->ops[2].u.imm, (unsigned)ins->aux_width, (unsigned)ins->aux_lane2);
+                return;
+            }
             const char *mn = (ins->op == MI_PPC_ANDI)  ? "andi."
                            : (ins->op == MI_PPC_ORI)   ? "ori"
                            : (ins->op == MI_PPC_XORI)  ? "xori"
@@ -275,6 +287,11 @@ static void emit_inst_rec(PpcAsmCtx *ctx, const MFunc *mf, const MInst *ins, boo
 
         case MI_PPC_EXTSH:
             fprintf(out, "\textsh%s %u, %u\n", dot,
+                    gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg));
+            return;
+
+        case MI_T2_BITOP:
+            fprintf(out, "\tcntlzw %u, %u\n",
                     gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg));
             return;
 
@@ -479,6 +496,18 @@ static void emit_inst_rec(PpcAsmCtx *ctx, const MFunc *mf, const MInst *ins, boo
                                                       : (ins->width == 4u ? "fdivs" : "fdiv");
             fprintf(out, "\t%s %u, %u, %u\n", mn,
                     fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg), fp_num(ins->ops[2].u.preg));
+            return;
+        }
+
+        case MI_T2_FMADD: {
+            bool sp = (ins->width == 4u);
+            const char *mn = (ins->aux_id == 1u) ? (sp ? "fmsubs"  : "fmsub")
+                           : (ins->aux_id == 2u) ? (sp ? "fnmadds" : "fnmadd")
+                           : (ins->aux_id == 3u) ? (sp ? "fnmsubs" : "fnmsub")
+                                                 : (sp ? "fmadds"  : "fmadd");
+            fprintf(out, "\t%s %u, %u, %u, %u\n", mn,
+                    fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg),
+                    fp_num(ins->ops[2].u.preg), fp_num(ins->ops[3].u.preg));
             return;
         }
 

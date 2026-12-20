@@ -38,6 +38,7 @@ void pir_opt_gvn(PirModule *mod, PirFunction *fn, const PirTargetSpec *target, b
 bool pir_opt_gvn_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *target,
                     bool aggressive, bool o3, bool lower_divrem);
 bool pir_opt_licm(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
+bool pir_opt_loop_unswitch(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 bool pir_opt_iv_sr_late(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 bool pir_opt_dse(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 void pir_opt_dce(PirModule *mod, PirFunction *fn);

@@ -1275,6 +1275,253 @@ static void sw_rewrite_inst(const PirShrinkWrapSpec *spec, MInst *ins,
     }
 }
 
+#define PIR_SW_MAX_REGION     12u
+#define PIR_SW_MAX_EARLY_BLKS 16u
+
+enum {
+    SW_EDGE_FRONTIER = 0u,
+    SW_EDGE_GUARD    = 1u,
+    SW_EDGE_EARLY    = 2u
+};
+
+typedef struct {
+    uint32_t orig_blk;
+    uint32_t brc_tgt_idx;
+    MPReg    li_retarget;
+    uint32_t t_orig;
+    uint32_t f_orig;
+    uint8_t  t_kind;
+    uint8_t  f_kind;
+    uint32_t t_idx;
+    uint32_t f_idx;
+    bool     is_def_copy[PIR_SW_MAX_B0];
+} SwGuardNode;
+
+typedef struct {
+    uint32_t orig_blk;
+    uint32_t hop2_blk;
+} SwEarlyNode;
+
+typedef struct {
+    SwGuardNode guards[PIR_SW_MAX_REGION];
+    SwEarlyNode earlies[PIR_SW_MAX_EARLY_BLKS];
+    MInst       def_copies[PIR_SW_MAX_COPIES];
+    MPReg       cs_map[32];
+    uint8_t     cs_map_w[32];
+    uint32_t    n_guards;
+    uint32_t    n_early;
+    uint32_t    n_def_copies;
+    uint32_t    written_gp;
+    uint32_t    src_gp;
+    uint32_t    slow_orig;
+} SwState;
+
+static bool sw_is_in_guards(const SwState *st, uint32_t blk_id) {
+    for (uint32_t p = 0u; p < st->n_guards; ++p) {
+        if (st->guards[p].orig_blk == blk_id) return true;
+    }
+    return false;
+}
+
+static bool sw_add_or_find_early(SwState *st, uint32_t orig_blk, uint32_t hop2_blk,
+                                 uint32_t *out_idx) {
+    for (uint32_t e = 0u; e < st->n_early; ++e) {
+        if (st->earlies[e].orig_blk == orig_blk && st->earlies[e].hop2_blk == hop2_blk) {
+            *out_idx = e;
+            return true;
+        }
+    }
+    if (st->n_early >= PIR_SW_MAX_EARLY_BLKS) return false;
+    uint32_t idx = st->n_early++;
+    st->earlies[idx].orig_blk = orig_blk;
+    st->earlies[idx].hop2_blk = hop2_blk;
+    *out_idx = idx;
+    return true;
+}
+
+static void sw_classify_edges(const PirShrinkWrapSpec *spec, const MFunc *mf, SwState *st) {
+    for (uint32_t g = 0u; g < st->n_guards; ++g) {
+        SwGuardNode *gn = &st->guards[g];
+        if (gn->t_kind == SW_EDGE_FRONTIER && !sw_is_in_guards(st, gn->t_orig)) {
+            uint32_t hop2 = UINT32_MAX;
+            if (sw_check_early_blk(spec, mf, gn->t_orig, st->cs_map, st->cs_map_w, &hop2) &&
+                (hop2 == UINT32_MAX || !sw_is_in_guards(st, hop2))) {
+                uint32_t eidx = 0u;
+                if (sw_add_or_find_early(st, gn->t_orig, hop2, &eidx)) {
+                    gn->t_kind = SW_EDGE_EARLY;
+                    gn->t_idx  = eidx;
+                }
+            }
+        }
+        if (gn->f_kind == SW_EDGE_FRONTIER && !sw_is_in_guards(st, gn->f_orig)) {
+            uint32_t hop2 = UINT32_MAX;
+            if (sw_check_early_blk(spec, mf, gn->f_orig, st->cs_map, st->cs_map_w, &hop2) &&
+                (hop2 == UINT32_MAX || !sw_is_in_guards(st, hop2))) {
+                uint32_t eidx = 0u;
+                if (sw_add_or_find_early(st, gn->f_orig, hop2, &eidx)) {
+                    gn->f_kind = SW_EDGE_EARLY;
+                    gn->f_idx  = eidx;
+                }
+            }
+        }
+    }
+}
+
+static bool sw_validate_guard_blk(const PirShrinkWrapSpec *spec, const MFunc *mf, uint32_t old_n,
+                                  uint32_t cur_blk, uint32_t max_b0, uint32_t max_copies,
+                                  uint32_t max_gp, bool allow_new_def_copies,
+                                  bool allow_li_retarget, const SwState *st,
+                                  SwGuardNode *out_node, SwState *out_next_st) {
+    if (cur_blk >= old_n) return false;
+    const MBlock *gb = &mf->blocks.data[cur_blk];
+    uint32_t len = gb->insts.len;
+    if (len < 2u || len > max_b0) return false;
+
+    const MInst *br_c = &gb->insts.data[len - 2u];
+    const MInst *br_u = &gb->insts.data[len - 1u];
+    uint32_t brc_tgt_idx = 0u;
+    if (!spec->match_cond_br(br_c, &brc_tgt_idx) ||
+        br_u->op != spec->uncond_br_op || br_u->op_count != 1u ||
+        br_u->ops[0].kind != MOP_BLOCK) {
+        return false;
+    }
+    uint32_t t_blk = br_c->ops[brc_tgt_idx].u.block_id;
+    uint32_t f_blk = br_u->ops[0].u.block_id;
+    if (t_blk == 0u || f_blk == 0u || t_blk == f_blk ||
+        t_blk == cur_blk || f_blk == cur_blk ||
+        t_blk >= old_n || f_blk >= old_n) {
+        return false;
+    }
+    if (sw_is_in_guards(st, t_blk) || sw_is_in_guards(st, f_blk)) {
+        return false;
+    }
+
+    MPReg    t_cs_map[32];
+    uint8_t  t_cs_map_w[32];
+    MInst    t_def_copies[PIR_SW_MAX_COPIES];
+    bool     t_is_def_copy[PIR_SW_MAX_B0];
+    memcpy(t_cs_map, st->cs_map, sizeof(t_cs_map));
+    memcpy(t_cs_map_w, st->cs_map_w, sizeof(t_cs_map_w));
+    memcpy(t_def_copies, st->def_copies, sizeof(t_def_copies));
+    memset(t_is_def_copy, 0, sizeof(t_is_def_copy));
+    uint32_t t_n_def_copies = st->n_def_copies;
+    uint32_t t_written_gp   = st->written_gp;
+    uint32_t t_src_gp       = st->src_gp;
+    MPReg    t_li_retarget  = PIR_SW_MPREG_NONE;
+
+    for (uint32_t j = 0u; j + 1u < len; ++j) {
+        const MInst *ins = &gb->insts.data[j];
+        bool is_last_br = (j + 2u == len);
+        if (!spec->inst_allowed(ins, is_last_br)) return false;
+
+        if (allow_new_def_copies && !is_last_br &&
+            (ins->op == MI_COPY || ins->op == spec->mov_rr_op) &&
+            (!spec->check_copy_width || ins->width == 4u || ins->width == 8u) &&
+            ins->op_count == 2u &&
+            ins->ops[0].kind == MOP_PREG && ins->ops[1].kind == MOP_PREG &&
+            spec->is_cs_gp(ins->ops[0].u.preg, spec->ctx)) {
+            MPReg d = ins->ops[0].u.preg;
+            MPReg s = ins->ops[1].u.preg;
+            uint32_t dn = spec->reg_num(d);
+            uint32_t sn = spec->reg_num(s);
+            if (!spec->is_safe_arg_gp(s, spec->ctx) || dn >= max_gp || sn >= max_gp ||
+                t_cs_map[dn] != PIR_SW_MPREG_NONE ||
+                (t_written_gp & (1u << sn)) != 0u || t_n_def_copies >= max_copies) {
+                return false;
+            }
+            t_cs_map[dn]     = s;
+            t_cs_map_w[dn]   = ins->width;
+            t_is_def_copy[j] = true;
+            t_src_gp        |= (1u << sn);
+            t_def_copies[t_n_def_copies++] = *ins;
+            continue;
+        }
+
+        if (allow_li_retarget && spec->li_retarget_op != MI_NOP && len >= 3u && j + 3u == len &&
+            ins->op == spec->li_retarget_op && ins->op_count == 2u &&
+            ins->ops[0].kind == MOP_PREG &&
+            spec->is_safe_arg_gp(ins->ops[0].u.preg, spec->ctx)) {
+            MPReg lr = ins->ops[0].u.preg;
+            uint32_t rn = spec->reg_num(lr);
+            if (rn < max_gp && (t_src_gp & (1u << rn)) != 0u &&
+                (t_written_gp & (1u << rn)) == 0u &&
+                t_li_retarget == PIR_SW_MPREG_NONE && spec->reg_dead_on_entry &&
+                spec->reg_dead_on_entry(mf, t_blk, lr) &&
+                spec->reg_dead_on_entry(mf, f_blk, lr)) {
+                t_li_retarget = lr;
+                continue;
+            }
+        }
+
+        for (uint32_t k = 0u; k < ins->op_count; ++k) {
+            const MOperand *op = &ins->ops[k];
+            if (op->kind != MOP_PREG) continue;
+            MPReg p = op->u.preg;
+            if (spec->is_fp_preg(p)) {
+                if (spec->is_cs_fp(p, spec->ctx)) return false;
+                continue;
+            }
+            if (!spec->check_gp_reg(p, op->is_def, ins->op, spec->ctx)) {
+                return false;
+            }
+            uint32_t r = spec->reg_num(p);
+            if (op->is_def) {
+                if (spec->is_cs_gp(p, spec->ctx)) return false;
+                if (r < max_gp && (t_src_gp & (1u << r)) != 0u) return false;
+                if (r < max_gp) t_written_gp |= (1u << r);
+            }
+            if (op->is_use && spec->is_cs_gp(p, spec->ctx)) {
+                if (r >= max_gp || t_cs_map[r] == PIR_SW_MPREG_NONE) return false;
+                if (spec->op_needs_64 && t_cs_map_w[r] == 4u && spec->op_needs_64(ins, k)) {
+                    return false;
+                }
+            }
+        }
+    }
+    if ((t_written_gp & t_src_gp) != 0u) return false;
+
+    memset(out_node, 0, sizeof(*out_node));
+    out_node->orig_blk    = cur_blk;
+    out_node->brc_tgt_idx = brc_tgt_idx;
+    out_node->li_retarget = t_li_retarget;
+    out_node->t_orig      = t_blk;
+    out_node->f_orig      = f_blk;
+    out_node->t_kind      = SW_EDGE_FRONTIER;
+    out_node->f_kind      = SW_EDGE_FRONTIER;
+    memcpy(out_node->is_def_copy, t_is_def_copy, sizeof(t_is_def_copy));
+
+    if (out_next_st) {
+        memcpy(out_next_st->cs_map, t_cs_map, sizeof(t_cs_map));
+        memcpy(out_next_st->cs_map_w, t_cs_map_w, sizeof(t_cs_map_w));
+        memcpy(out_next_st->def_copies, t_def_copies, sizeof(t_def_copies));
+        out_next_st->n_def_copies = t_n_def_copies;
+        out_next_st->written_gp   = t_written_gp;
+        out_next_st->src_gp       = t_src_gp;
+    }
+    return true;
+}
+
+static void sw_rewire_frontier_to_guard(SwState *st, uint32_t orig_blk, uint32_t new_gidx) {
+    for (uint32_t g = 0u; g < st->n_guards; ++g) {
+        SwGuardNode *gn = &st->guards[g];
+        if (gn->t_kind == SW_EDGE_FRONTIER && gn->t_orig == orig_blk) {
+            gn->t_kind = SW_EDGE_GUARD;
+            gn->t_idx  = new_gidx;
+        }
+        if (gn->f_kind == SW_EDGE_FRONTIER && gn->f_orig == orig_blk) {
+            gn->f_kind = SW_EDGE_GUARD;
+            gn->f_idx  = new_gidx;
+        }
+    }
+}
+
+static bool sw_u32_in_list(const uint32_t *arr, uint32_t n, uint32_t v) {
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (arr[i] == v) return true;
+    }
+    return false;
+}
+
 bool pir_frame_try_shrink_wrap(MFunc *mf, const PirShrinkWrapSpec *spec,
                                uint32_t *out_prologue_blk, uint32_t *out_first_early_blk) {
     if (out_prologue_blk)    *out_prologue_blk    = 0u;
@@ -1283,7 +1530,9 @@ bool pir_frame_try_shrink_wrap(MFunc *mf, const PirShrinkWrapSpec *spec,
 
     uint32_t max_b0     = (spec->max_b0 <= PIR_SW_MAX_B0) ? spec->max_b0 : PIR_SW_MAX_B0;
     uint32_t max_copies = (spec->max_copies <= PIR_SW_MAX_COPIES) ? spec->max_copies : PIR_SW_MAX_COPIES;
-    uint32_t max_chain  = (spec->max_chain <= PIR_SW_MAX_CHAIN) ? spec->max_chain : PIR_SW_MAX_CHAIN;
+    uint32_t max_nodes  = (spec->max_chain <= PIR_SW_MAX_REGION) ? spec->max_chain : PIR_SW_MAX_REGION;
+    if (!out_prologue_blk || !out_first_early_blk) max_nodes = 1u;
+    if (max_nodes == 0u) return false;
     uint32_t max_gp     = (spec->max_gp_regs <= 32u) ? spec->max_gp_regs : 32u;
 
     uint32_t old_n = mf->blocks.len;
@@ -1306,7 +1555,7 @@ bool pir_frame_try_shrink_wrap(MFunc *mf, const PirShrinkWrapSpec *spec,
                 }
             }
         }
-        if (max_chain > 1u && b + 1u < old_n) {
+        if (max_nodes > 1u && b + 1u < old_n) {
             bool has_uncond_term = false;
             if (blk->insts.len > 0u && spec->is_uncond_term) {
                 has_uncond_term = spec->is_uncond_term(blk->insts.data[blk->insts.len - 1u].op);
@@ -1326,257 +1575,195 @@ bool pir_frame_try_shrink_wrap(MFunc *mf, const PirShrinkWrapSpec *spec,
         return false;
     }
 
-    MPReg   cs_map[32];
-    uint8_t cs_map_w[32];
-    for (uint32_t r = 0u; r < 32u; ++r) {
-        cs_map[r]   = PIR_SW_MPREG_NONE;
-        cs_map_w[r] = 0u;
+    SwState *cur  = (SwState *)calloc(1u, sizeof(SwState));
+    SwState *best = (SwState *)calloc(1u, sizeof(SwState));
+    if (!cur || !best) {
+        free(cur);
+        free(best);
+        free(pred_cnt);
+        return false;
     }
-    MInst    def_copies[PIR_SW_MAX_COPIES];
-    uint32_t n_def_copies = 0u;
-    uint32_t written_gp   = 0u;
-    uint32_t src_gp       = 0u;
+    for (uint32_t r = 0u; r < 32u; ++r) {
+        cur->cs_map[r] = PIR_SW_MPREG_NONE;
+    }
 
-    uint32_t g_orig[PIR_SW_MAX_CHAIN];
-    uint32_t g_brc_tgt_idx[PIR_SW_MAX_CHAIN];
-    MPReg    g_li_retarget[PIR_SW_MAX_CHAIN];
-    uint32_t e_orig[PIR_SW_MAX_CHAIN];
-    uint32_t e_hop2[PIR_SW_MAX_CHAIN];
-    bool     e_is_true[PIR_SW_MAX_CHAIN];
-    bool     g_is_def_copy[PIR_SW_MAX_CHAIN][PIR_SW_MAX_B0];
-    uint32_t n_chain   = 0u;
-    uint32_t slow_orig = 0u;
-    uint32_t cur_blk   = 0u;
+    SwGuardNode root_node;
+    if (!sw_validate_guard_blk(spec, mf, old_n, 0u, max_b0, max_copies, max_gp,
+                               true, max_nodes == 1u, cur, &root_node, cur)) {
+        free(cur);
+        free(best);
+        free(pred_cnt);
+        return false;
+    }
+    cur->guards[cur->n_guards++] = root_node;
 
-    while (n_chain < max_chain) {
-        const MBlock *gb = &mf->blocks.data[cur_blk];
-        uint32_t len = gb->insts.len;
-        if (len < 2u || len > max_b0) break;
+    bool has_best     = false;
+    bool spine_intact = true;
 
-        const MInst *br_c = &gb->insts.data[len - 2u];
-        const MInst *br_u = &gb->insts.data[len - 1u];
-        uint32_t brc_tgt_idx = 0u;
-        if (!spec->match_cond_br(br_c, &brc_tgt_idx) ||
-            br_u->op != spec->uncond_br_op || br_u->op_count != 1u ||
-            br_u->ops[0].kind != MOP_BLOCK) {
-            break;
-        }
-        uint32_t t_blk = br_c->ops[brc_tgt_idx].u.block_id;
-        uint32_t f_blk = br_u->ops[0].u.block_id;
-        if (t_blk == 0u || f_blk == 0u || t_blk == f_blk ||
-            t_blk == cur_blk || f_blk == cur_blk ||
-            t_blk >= old_n || f_blk >= old_n) {
-            break;
-        }
-        bool clash = false;
-        for (uint32_t p = 0u; p < n_chain; ++p) {
-            if (t_blk == g_orig[p] || f_blk == g_orig[p]) { clash = true; break; }
-        }
-        if (clash) break;
+    for (;;) {
+        sw_classify_edges(spec, mf, cur);
 
-        /* Speculatively validate this guard block so we can stop cleanly if step >= 1 fails. */
-        MPReg    t_cs_map[32];
-        uint8_t  t_cs_map_w[32];
-        MInst    t_def_copies[PIR_SW_MAX_COPIES];
-        bool     t_is_def_copy[PIR_SW_MAX_B0];
-        memcpy(t_cs_map, cs_map, sizeof(t_cs_map));
-        memcpy(t_cs_map_w, cs_map_w, sizeof(t_cs_map_w));
-        memcpy(t_def_copies, def_copies, sizeof(t_def_copies));
-        memset(t_is_def_copy, 0, sizeof(t_is_def_copy));
-        uint32_t t_n_def_copies = n_def_copies;
-        uint32_t t_written_gp   = written_gp;
-        uint32_t t_src_gp       = src_gp;
-        MPReg    t_li_retarget  = PIR_SW_MPREG_NONE;
-
-        bool blk_ok = true;
-        for (uint32_t j = 0u; j + 1u < len && blk_ok; ++j) {
-            const MInst *ins = &gb->insts.data[j];
-            bool is_last_br = (j + 2u == len);
-            if (!spec->inst_allowed(ins, is_last_br)) { blk_ok = false; break; }
-
-            if (!is_last_br && (ins->op == MI_COPY || ins->op == spec->mov_rr_op) &&
-                (!spec->check_copy_width || ins->width == 4u || ins->width == 8u) &&
-                ins->op_count == 2u &&
-                ins->ops[0].kind == MOP_PREG && ins->ops[1].kind == MOP_PREG &&
-                spec->is_cs_gp(ins->ops[0].u.preg, spec->ctx)) {
-                MPReg d = ins->ops[0].u.preg;
-                MPReg s = ins->ops[1].u.preg;
-                uint32_t dn = spec->reg_num(d);
-                uint32_t sn = spec->reg_num(s);
-                if (!spec->is_safe_arg_gp(s, spec->ctx) || dn >= max_gp || sn >= max_gp ||
-                    t_cs_map[dn] != PIR_SW_MPREG_NONE ||
-                    (t_written_gp & (1u << sn)) != 0u || t_n_def_copies >= max_copies) {
-                    blk_ok = false;
-                    break;
-                }
-                t_cs_map[dn]     = s;
-                t_cs_map_w[dn]   = ins->width;
-                t_is_def_copy[j] = true;
-                t_src_gp        |= (1u << sn);
-                t_def_copies[t_n_def_copies++] = *ins;
-                continue;
+        uint32_t front[2u * PIR_SW_MAX_REGION];
+        uint32_t n_front = 0u;
+        bool cycle_hit = false;
+        for (uint32_t g = 0u; g < cur->n_guards; ++g) {
+            const SwGuardNode *gn = &cur->guards[g];
+            if (gn->t_kind == SW_EDGE_FRONTIER) {
+                if (sw_is_in_guards(cur, gn->t_orig)) { cycle_hit = true; break; }
+                if (!sw_u32_in_list(front, n_front, gn->t_orig)) front[n_front++] = gn->t_orig;
             }
-
-            if (spec->li_retarget_op != MI_NOP && len >= 3u && j + 3u == len &&
-                ins->op == spec->li_retarget_op && ins->op_count == 2u &&
-                ins->ops[0].kind == MOP_PREG &&
-                spec->is_safe_arg_gp(ins->ops[0].u.preg, spec->ctx)) {
-                MPReg lr = ins->ops[0].u.preg;
-                uint32_t rn = spec->reg_num(lr);
-                if (rn < max_gp && (t_src_gp & (1u << rn)) != 0u &&
-                    (t_written_gp & (1u << rn)) == 0u &&
-                    t_li_retarget == PIR_SW_MPREG_NONE && spec->reg_dead_on_entry &&
-                    spec->reg_dead_on_entry(mf, t_blk, lr) &&
-                    spec->reg_dead_on_entry(mf, f_blk, lr)) {
-                    t_li_retarget = lr;
-                    continue;
-                }
-            }
-
-            for (uint32_t k = 0u; k < ins->op_count; ++k) {
-                const MOperand *op = &ins->ops[k];
-                if (op->kind != MOP_PREG) continue;
-                MPReg p = op->u.preg;
-                if (spec->is_fp_preg(p)) {
-                    if (spec->is_cs_fp(p, spec->ctx)) { blk_ok = false; break; }
-                    continue;
-                }
-                if (!spec->check_gp_reg(p, op->is_def, ins->op, spec->ctx)) {
-                    blk_ok = false;
-                    break;
-                }
-                uint32_t r = spec->reg_num(p);
-                if (op->is_def) {
-                    if (spec->is_cs_gp(p, spec->ctx)) { blk_ok = false; break; }
-                    if (r < max_gp && (t_src_gp & (1u << r)) != 0u) { blk_ok = false; break; }
-                    if (r < max_gp) t_written_gp |= (1u << r);
-                }
-                if (op->is_use && spec->is_cs_gp(p, spec->ctx)) {
-                    if (r >= max_gp || t_cs_map[r] == PIR_SW_MPREG_NONE) { blk_ok = false; break; }
-                    if (spec->op_needs_64 && t_cs_map_w[r] == 4u && spec->op_needs_64(ins, k)) {
-                        blk_ok = false;
-                        break;
-                    }
-                }
+            if (gn->f_kind == SW_EDGE_FRONTIER) {
+                if (sw_is_in_guards(cur, gn->f_orig)) { cycle_hit = true; break; }
+                if (!sw_u32_in_list(front, n_front, gn->f_orig)) front[n_front++] = gn->f_orig;
             }
         }
-        if (!blk_ok || (t_written_gp & t_src_gp) != 0u) break;
+        if (cycle_hit || n_front == 0u) break;
 
-        uint32_t step_early = 0u, step_next = 0u, step_hop2 = UINT32_MAX;
-        bool step_early_true = false;
-        if (sw_check_early_blk(spec, mf, t_blk, t_cs_map, t_cs_map_w, &step_hop2)) {
-            step_early      = t_blk;
-            step_next       = f_blk;
-            step_early_true = true;
-        } else if (sw_check_early_blk(spec, mf, f_blk, t_cs_map, t_cs_map_w, &step_hop2)) {
-            step_early      = f_blk;
-            step_next       = t_blk;
-            step_early_true = false;
-        } else {
-            break;
+        if (n_front == 1u && cur->n_early >= 1u) {
+            cur->slow_orig = front[0];
+            *best = *cur;
+            has_best = true;
         }
 
-        /* Commit this guard block into the shrink-wrap chain. */
-        memcpy(cs_map, t_cs_map, sizeof(cs_map));
-        memcpy(cs_map_w, t_cs_map_w, sizeof(cs_map_w));
-        memcpy(def_copies, t_def_copies, sizeof(def_copies));
-        n_def_copies = t_n_def_copies;
-        written_gp   = t_written_gp;
-        src_gp       = t_src_gp;
+        if (cur->n_guards >= max_nodes) break;
 
-        g_orig[n_chain]        = cur_blk;
-        g_brc_tgt_idx[n_chain] = brc_tgt_idx;
-        g_li_retarget[n_chain] = t_li_retarget;
-        e_orig[n_chain]        = step_early;
-        e_hop2[n_chain]        = step_hop2;
-        e_is_true[n_chain]     = step_early_true;
-        memcpy(g_is_def_copy[n_chain], t_is_def_copy, sizeof(t_is_def_copy));
-        n_chain++;
-        slow_orig = step_next;
-
-        /* Only continue chaining if step_next has a single predecessor (cur_blk). */
-        if (pred_cnt[step_next] != 1u) break;
-        bool seen = false;
-        for (uint32_t p = 0u; p < n_chain; ++p) {
-            if (step_next == g_orig[p] || step_next == e_orig[p] || step_next == e_hop2[p]) {
-                seen = true;
+        if (n_front == 1u) {
+            uint32_t cand = front[0];
+            if (pred_cnt[cand] != 1u) break;
+            SwGuardNode gnode;
+            if (!sw_validate_guard_blk(spec, mf, old_n, cand, max_b0, max_copies, max_gp,
+                                       spine_intact, false, cur, &gnode, cur)) {
                 break;
             }
+            uint32_t gidx = cur->n_guards;
+            sw_rewire_frontier_to_guard(cur, cand, gidx);
+            cur->guards[cur->n_guards++] = gnode;
+        } else {
+            /* Multi-way decision tree / switch branch: freeze deferred copies so
+             * sw_prologue only emits copies unconditionally executed on entry. */
+            spine_intact = false;
+            uint32_t best_cand = UINT32_MAX;
+            int      best_score = -1;
+            SwGuardNode best_node;
+            memset(&best_node, 0, sizeof(best_node));
+
+            for (uint32_t fi = 0u; fi < n_front; ++fi) {
+                uint32_t cand = front[fi];
+                if (pred_cnt[cand] != 1u) continue;
+                SwGuardNode gnode;
+                if (!sw_validate_guard_blk(spec, mf, old_n, cand, max_b0, max_copies, max_gp,
+                                           false, false, cur, &gnode, NULL)) {
+                    continue;
+                }
+                uint32_t h1 = UINT32_MAX, h2 = UINT32_MAX;
+                bool t_early = sw_check_early_blk(spec, mf, gnode.t_orig, cur->cs_map, cur->cs_map_w, &h1) &&
+                               (h1 == UINT32_MAX || !sw_is_in_guards(cur, h1));
+                bool f_early = sw_check_early_blk(spec, mf, gnode.f_orig, cur->cs_map, cur->cs_map_w, &h2) &&
+                               (h2 == UINT32_MAX || !sw_is_in_guards(cur, h2));
+                bool t_known = t_early || sw_u32_in_list(front, n_front, gnode.t_orig);
+                bool f_known = f_early || sw_u32_in_list(front, n_front, gnode.f_orig);
+                int score = (t_known && f_known) ? 2 : ((t_early || f_early) ? 1 : 0);
+                if (score > best_score) {
+                    best_score = score;
+                    best_cand  = cand;
+                    best_node  = gnode;
+                    if (score == 2) break;
+                }
+            }
+            if (best_cand == UINT32_MAX) break;
+            if (!sw_validate_guard_blk(spec, mf, old_n, best_cand, max_b0, max_copies, max_gp,
+                                       false, false, cur, &best_node, cur)) {
+                break;
+            }
+            uint32_t gidx = cur->n_guards;
+            sw_rewire_frontier_to_guard(cur, best_cand, gidx);
+            cur->guards[cur->n_guards++] = best_node;
         }
-        if (seen) break;
-        cur_blk = step_next;
     }
 
     free(pred_cnt);
-    if (n_chain == 0u) return false;
+    free(cur);
+    if (!has_best) {
+        free(best);
+        return false;
+    }
 
-    /* Layout after transformation (shift = 2 * n_chain):
-     *   blocks 0 .. n_chain-1:                   rewritten guard chain G[0..n_chain-1]
-     *   blocks n_chain .. 2*n_chain-1:           cloned early-return blocks (NO epilogue)
-     *   block  2*n_chain:                        sw_prologue (prologue + def_copies + br slow_orig)
-     *   blocks 2*n_chain+1 .. old_n+2*n_chain-1: original blocks 1..old_n-1
+    /* Layout after transformation (shift = n_guards + n_early):
+     *   blocks 0 .. n_guards-1:                     rewritten lightweight guard tree
+     *   blocks n_guards .. n_guards+n_early-1:      cloned early-return leaf blocks (NO epilogue)
+     *   block  n_guards+n_early:                    sw_prologue (prologue + def_copies + br slow_orig)
+     *   blocks shift+1 .. old_n+shift-1:            original blocks 1..old_n-1 (full epilogues)
      */
-    uint32_t shift        = 2u * n_chain;
-    uint32_t first_early  = n_chain;
-    uint32_t prologue_blk = 2u * n_chain;
+    uint32_t n_guards     = best->n_guards;
+    uint32_t n_early      = best->n_early;
+    uint32_t first_early  = n_guards;
+    uint32_t prologue_blk = n_guards + n_early;
+    uint32_t shift        = n_guards + n_early;
 
-    MInstVec g_new[PIR_SW_MAX_CHAIN];
-    MInstVec e_new[PIR_SW_MAX_CHAIN];
+    MInstVec g_new[PIR_SW_MAX_REGION];
+    MInstVec e_new[PIR_SW_MAX_EARLY_BLKS];
     memset(g_new, 0, sizeof(g_new));
     memset(e_new, 0, sizeof(e_new));
 
-    for (uint32_t i = 0u; i < n_chain; ++i) {
-        const MBlock *gb = &mf->blocks.data[g_orig[i]];
+    for (uint32_t i = 0u; i < n_guards; ++i) {
+        const SwGuardNode *gn = &best->guards[i];
+        const MBlock *gb = &mf->blocks.data[gn->orig_blk];
         uint32_t len = gb->insts.len;
         for (uint32_t j = 0u; j + 2u < len; ++j) {
-            if (g_is_def_copy[i][j]) continue;
+            if (gn->is_def_copy[j]) continue;
             MInst mi = gb->insts.data[j];
-            if (g_li_retarget[i] != PIR_SW_MPREG_NONE && j + 3u == len &&
+            if (gn->li_retarget != PIR_SW_MPREG_NONE && j + 3u == len &&
                 mi.op == spec->li_retarget_op) {
                 mi.ops[0].u.preg = spec->li_retarget_scratch;
             } else {
-                sw_rewrite_inst(spec, &mi, cs_map, PIR_SW_MPREG_NONE);
+                sw_rewrite_inst(spec, &mi, best->cs_map, PIR_SW_MPREG_NONE);
             }
             PIR_VEC_PUSH(&g_new[i], mi);
         }
-        uint32_t early_id = first_early + i;
-        uint32_t cont_id  = (i + 1u < n_chain) ? (i + 1u) : prologue_blk;
+        uint32_t t_new = (gn->t_kind == SW_EDGE_GUARD) ? gn->t_idx
+                       : (gn->t_kind == SW_EDGE_EARLY) ? (first_early + gn->t_idx)
+                                                       : prologue_blk;
+        uint32_t f_new = (gn->f_kind == SW_EDGE_GUARD) ? gn->f_idx
+                       : (gn->f_kind == SW_EDGE_EARLY) ? (first_early + gn->f_idx)
+                                                       : prologue_blk;
         MInst new_brc = gb->insts.data[len - 2u];
-        sw_rewrite_inst(spec, &new_brc, cs_map, g_li_retarget[i]);
-        new_brc.ops[g_brc_tgt_idx[i]].u.block_id = e_is_true[i] ? early_id : cont_id;
+        sw_rewrite_inst(spec, &new_brc, best->cs_map, gn->li_retarget);
+        new_brc.ops[gn->brc_tgt_idx].u.block_id = t_new;
         PIR_VEC_PUSH(&g_new[i], new_brc);
         MInst new_bru = gb->insts.data[len - 1u];
-        new_bru.ops[0].u.block_id = e_is_true[i] ? cont_id : early_id;
+        new_bru.ops[0].u.block_id = f_new;
         PIR_VEC_PUSH(&g_new[i], new_bru);
+    }
 
-        const MBlock *eb = &mf->blocks.data[e_orig[i]];
-        if (e_hop2[i] == UINT32_MAX) {
+    for (uint32_t i = 0u; i < n_early; ++i) {
+        const MBlock *eb = &mf->blocks.data[best->earlies[i].orig_blk];
+        if (best->earlies[i].hop2_blk == UINT32_MAX) {
             for (uint32_t j = 0u; j < eb->insts.len; ++j) {
                 MInst mi = eb->insts.data[j];
-                sw_rewrite_inst(spec, &mi, cs_map, PIR_SW_MPREG_NONE);
+                sw_rewrite_inst(spec, &mi, best->cs_map, PIR_SW_MPREG_NONE);
                 PIR_VEC_PUSH(&e_new[i], mi);
             }
         } else {
             for (uint32_t j = 0u; j + 1u < eb->insts.len; ++j) {
                 MInst mi = eb->insts.data[j];
-                sw_rewrite_inst(spec, &mi, cs_map, PIR_SW_MPREG_NONE);
+                sw_rewrite_inst(spec, &mi, best->cs_map, PIR_SW_MPREG_NONE);
                 PIR_VEC_PUSH(&e_new[i], mi);
             }
-            const MBlock *eb2 = &mf->blocks.data[e_hop2[i]];
+            const MBlock *eb2 = &mf->blocks.data[best->earlies[i].hop2_blk];
             for (uint32_t j = 0u; j < eb2->insts.len; ++j) {
                 MInst mi = eb2->insts.data[j];
-                sw_rewrite_inst(spec, &mi, cs_map, PIR_SW_MPREG_NONE);
+                sw_rewrite_inst(spec, &mi, best->cs_map, PIR_SW_MPREG_NONE);
                 PIR_VEC_PUSH(&e_new[i], mi);
             }
         }
     }
 
     MInstVec prol_insts = {0};
-    for (uint32_t c = 0u; c < n_def_copies; ++c) {
-        PIR_VEC_PUSH(&prol_insts, def_copies[c]);
+    for (uint32_t c = 0u; c < best->n_def_copies; ++c) {
+        PIR_VEC_PUSH(&prol_insts, best->def_copies[c]);
     }
     PIR_VEC_PUSH(&prol_insts, minst_make_1(spec->uncond_br_op, spec->uncond_br_width, 0u,
-                                           mop_block(slow_orig + shift)));
+                                           mop_block(best->slow_orig + shift)));
 
     MBlock zblk;
     memset(&zblk, 0, sizeof(zblk));
@@ -1589,13 +1776,13 @@ bool pir_frame_try_shrink_wrap(MFunc *mf, const PirShrinkWrapSpec *spec,
     PIR_VEC_FREE(&mf->blocks.data[0].insts);
     mf->blocks.data[0].insts = g_new[0];
 
-    for (uint32_t i = 1u; i < n_chain; ++i) {
+    for (uint32_t i = 1u; i < n_guards; ++i) {
         memset(&mf->blocks.data[i], 0, sizeof(MBlock));
         mf->blocks.data[i].id    = i;
         mf->blocks.data[i].label = "sw_guard";
         mf->blocks.data[i].insts = g_new[i];
     }
-    for (uint32_t i = 0u; i < n_chain; ++i) {
+    for (uint32_t i = 0u; i < n_early; ++i) {
         uint32_t bid = first_early + i;
         memset(&mf->blocks.data[bid], 0, sizeof(MBlock));
         mf->blocks.data[bid].id    = bid;
@@ -1607,9 +1794,9 @@ bool pir_frame_try_shrink_wrap(MFunc *mf, const PirShrinkWrapSpec *spec,
     mf->blocks.data[prologue_blk].label = "sw_prologue";
     mf->blocks.data[prologue_blk].insts = prol_insts;
 
-    /* Clear dead moved guard blocks (g_orig[1..n_chain-1] had pred_cnt == 1). */
-    for (uint32_t i = 1u; i < n_chain; ++i) {
-        mf->blocks.data[g_orig[i] + shift].insts.len = 0u;
+    /* Clear dead moved guard blocks (best->guards[1..n_guards-1] had pred_cnt == 1). */
+    for (uint32_t i = 1u; i < n_guards; ++i) {
+        mf->blocks.data[best->guards[i].orig_blk + shift].insts.len = 0u;
     }
 
     for (uint32_t b = shift + 1u; b < mf->blocks.len; ++b) {
@@ -1632,6 +1819,7 @@ bool pir_frame_try_shrink_wrap(MFunc *mf, const PirShrinkWrapSpec *spec,
         if (tbl->default_blk >= 1u) tbl->default_blk += shift;
     }
 
+    free(best);
     if (out_prologue_blk)    *out_prologue_blk    = prologue_blk;
     if (out_first_early_blk) *out_first_early_blk = first_early;
     return true;

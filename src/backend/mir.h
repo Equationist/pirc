@@ -804,6 +804,9 @@ typedef enum {
     MI_A64_SUBS_RI,     /* subs dst, rn, #imm12 */
     MI_A64_ADCS,        /* adcs dst, rn, rm */
     MI_A64_SBCS,        /* sbcs dst, rn, rm */
+    MI_A64_ADC,         /* adc dst, rn, rm (rm may be A64_ZR for zero) */
+    MI_A64_SBC,         /* sbc dst, rn, rm (rm may be A64_ZR for zero) */
+    MI_A64_EXTR,        /* extr dst, rn(hi), rm(lo), #imm */
     MI_A64_MUL,         /* mul dst, rn, rm */
     MI_A64_MADD,        /* madd dst, rn, rm, ra  (ra + rn * rm) */
     MI_A64_MSUB,        /* msub dst, rn, rm, ra  (ra - rn * rm) */
@@ -972,6 +975,9 @@ typedef enum {
     MI_X64_ADC_RR,
     MI_X64_ADC_RI,
     MI_X64_SBB_RR,
+    MI_X64_SBB_RI,
+    MI_X64_SHRD_RI,     /* shrd dst(defuse lo), src(hi), #imm8 */
+    MI_X64_SHLD_RI,     /* shld dst(defuse hi), src(lo), #imm8 */
     MI_X64_IMUL_RR,     /* imul dst, src (2-address) */
     MI_X64_IMUL_RRI,    /* imul dst, src, imm32 (3-address) */
     MI_X64_MUL_1,       /* mul src (rdx:rax = rax * src, unsigned) */
@@ -1402,6 +1408,7 @@ typedef enum {
     MI_T2_FADD,
     MI_T2_FSUB,
     MI_T2_FMUL,
+    MI_T2_FMADD,            /* dst(defuse acc), a, b (aux_id: 0=fma a*b+acc, 1=fms -a*b+acc, 2=fnma -a*b-acc, 3=fnms a*b-acc) */
     MI_T2_FDIV,
     MI_T2_FNEG,
     MI_T2_FABS,
@@ -1460,6 +1467,7 @@ typedef enum {
     MI_VEC_FSUB,            /* dst_v, lhs_v, rhs_v (arr = 2S|4S|2D) */
     MI_VEC_FMUL,            /* dst_v, lhs_v, rhs_v (arr = 2S|4S|2D|8S|4D|16S|8D) */
     MI_VEC_FMA,             /* dst_v (defuse acc), a_v, b_v (dst = a * b + dst) */
+    MI_VEC_WMACC,           /* dst_v (defuse acc wide), a_v (narrow), b_v (narrow), is_signed (vwmacc/vwmaccu) */
     MI_VEC_FDIV,            /* dst_v, lhs_v, rhs_v (arr = 2S|4S|2D|8S|4D|16S|8D) */
     MI_VEC_FNEG,            /* dst_v, src_v (arr = 2S|4S|2D) */
     MI_VEC_FABS,            /* dst_v, src_v (arr = 2S|4S|2D) */

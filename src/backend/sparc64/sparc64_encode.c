@@ -587,6 +587,44 @@ static bool encode_inst(Sparc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
         }
 
+        case MI_T2_LD_IDX: {
+            MPReg    dr    = ins->ops[0].u.preg;
+            uint32_t base  = gp_num(ins->ops[1].u.preg);
+            uint32_t idx   = gp_num(ins->ops[2].u.preg);
+            bool     is_fp = (ins->aux_id == 1u || dr >= 32u);
+            if (is_fp) {
+                bool     is_d = (ins->width == 8u);
+                uint32_t fop3 = is_d ? 0x23u /* ldd */ : 0x20u /* ld */;
+                emit32(ctx, sp_f3_r(3u, fp_enc(dr, is_d), fop3, base, idx));
+            } else {
+                uint32_t op3 = (ins->width == 1u) ? (ins->is_signed ? 0x09u : 0x01u)
+                             : (ins->width == 2u) ? (ins->is_signed ? 0x0Au : 0x02u)
+                             : (ins->width == 4u) ? (ins->is_signed ? 0x08u : 0x00u)
+                                                  : 0x0Bu; /* ldx */
+                emit32(ctx, sp_f3_r(3u, gp_num(dr), op3, base, idx));
+            }
+            return true;
+        }
+
+        case MI_T2_ST_IDX: {
+            MPReg    sr    = ins->ops[0].u.preg;
+            uint32_t base  = gp_num(ins->ops[1].u.preg);
+            uint32_t idx   = gp_num(ins->ops[2].u.preg);
+            bool     is_fp = (ins->aux_id == 1u || sr >= 32u);
+            if (is_fp) {
+                bool     is_d = (ins->width == 8u);
+                uint32_t fop3 = is_d ? 0x27u /* std */ : 0x24u /* st */;
+                emit32(ctx, sp_f3_r(3u, fp_enc(sr, is_d), fop3, base, idx));
+            } else {
+                uint32_t op3 = (ins->width == 1u) ? 0x05u /* stb */
+                             : (ins->width == 2u) ? 0x06u /* sth */
+                             : (ins->width == 4u) ? 0x04u /* stw */
+                                                  : 0x0Eu; /* stx */
+                emit32(ctx, sp_f3_r(3u, gp_num(sr), op3, base, idx));
+            }
+            return true;
+        }
+
         case MI_T2_VLD: {
             bool     is_d = (ins->width == 8u);
             uint32_t d    = fp_enc(ins->ops[0].u.preg, is_d);

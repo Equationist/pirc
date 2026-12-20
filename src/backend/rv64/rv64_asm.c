@@ -796,6 +796,90 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             uint32_t nb  = (ins->width > 16u) ? (uint32_t)ins->width : 16u;
             const char *gp_t = gp_name(RV32_SCRATCH_GP2);
 
+            /* Direct pure slide-down (e.g. 128-bit upper-half extract to 64-bit vector). */
+            if (ins->aux_width > 0u) {
+                uint32_t vl  = pir_isel_vec_arr_lanes(ins->arr);
+                uint32_t sew = (uint32_t)pir_isel_vec_arr_elem_bytes(ins->arr) * 8u;
+                uint32_t k   = ins->aux_width;
+                emit_vsetvl(out, vl, sew, false, false, RV32_SCRATCH_GP2);
+                if (k <= 31u) {
+                    fprintf(out, "\tvslidedown.vi %s, %s, %u\n",
+                            vec_name_raw(dst), vec_name_raw(va), k);
+                } else {
+                    fprintf(out, "\tli %s, %u\n", gp_t, k);
+                    fprintf(out, "\tvslidedown.vx %s, %s, %s\n",
+                            vec_name_raw(dst), vec_name_raw(va), gp_t);
+                }
+                return;
+            }
+
+            /* Fast path: register-only RVV identity, broadcast, and cyclic rotate / concat-slide. */
+            uint32_t skind = 0u, seb = 0u, slanes = 0u, sk = 0u;
+            bool sa_vb = false, sb_vb = false;
+            if (rv64_match_slide_shuffle(mf, ins, &skind, &seb, &slanes, &sk, &sa_vb, &sb_vb)) {
+                uint32_t sa  = sa_vb ? vb : va;
+                uint32_t sb  = sb_vb ? vb : va;
+                uint32_t sew = seb * 8u;
+                if (skind == 1u) {
+                    if (dst != sa) {
+                        fprintf(out, "\tvmv1r.v %s, %s\n", vec_name_raw(dst), vec_name_raw(sa));
+                    }
+                    return;
+                }
+                if (skind == 2u) {
+                    /* vrgather cannot overlap vd with vs2 */
+                    uint32_t d = dst;
+                    if (d == sa) {
+                        if (0u != sa) d = 0u;
+                        else if (30u != sa) d = 30u;
+                        else d = 31u;
+                    }
+                    emit_vsetvl(out, slanes, sew, false, false, RV32_SCRATCH_GP2);
+                    if (sk <= 31u) {
+                        fprintf(out, "\tvrgather.vi %s, %s, %u\n",
+                                vec_name_raw(d), vec_name_raw(sa), sk);
+                    } else {
+                        fprintf(out, "\tli %s, %u\n", gp_t, sk);
+                        fprintf(out, "\tvrgather.vx %s, %s, %s\n",
+                                vec_name_raw(d), vec_name_raw(sa), gp_t);
+                    }
+                    if (d != dst) {
+                        fprintf(out, "\tvmv1r.v %s, %s\n", vec_name_raw(dst), vec_name_raw(d));
+                    }
+                    return;
+                }
+                /* skind == 3u: [sa[k..N-1], sb[0..k-1]] via vslidedown + vslideup.
+                 * vslideup requires d != sb (vslidedown permits d == sa). */
+                uint32_t up = slanes - sk;
+                uint32_t d  = dst;
+                if (d == sb) {
+                    if (0u != va && 0u != vb) d = 0u;
+                    else if (30u != va && 30u != vb) d = 30u;
+                    else d = 31u;
+                }
+                emit_vsetvl(out, slanes, sew, false, false, RV32_SCRATCH_GP2);
+                if (sk <= 31u) {
+                    fprintf(out, "\tvslidedown.vi %s, %s, %u\n",
+                            vec_name_raw(d), vec_name_raw(sa), sk);
+                } else {
+                    fprintf(out, "\tli %s, %u\n", gp_t, sk);
+                    fprintf(out, "\tvslidedown.vx %s, %s, %s\n",
+                            vec_name_raw(d), vec_name_raw(sa), gp_t);
+                }
+                if (up <= 31u) {
+                    fprintf(out, "\tvslideup.vi %s, %s, %u\n",
+                            vec_name_raw(d), vec_name_raw(sb), up);
+                } else {
+                    fprintf(out, "\tli %s, %u\n", gp_t, up);
+                    fprintf(out, "\tvslideup.vx %s, %s, %s\n",
+                            vec_name_raw(d), vec_name_raw(sb), gp_t);
+                }
+                if (d != dst) {
+                    fprintf(out, "\tvmv1r.v %s, %s\n", vec_name_raw(dst), vec_name_raw(d));
+                }
+                return;
+            }
+
             /* Fast path: register-only RVV interleave/deinterleave (zero .rodata / vrgather). */
             uint32_t ikind = 0u, ieb = 0u, ilanes = 0u;
             bool iswap = false;
@@ -950,6 +1034,33 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             emit_vsetvl(out, vl, sew, false, false, MREG_NONE);
             fprintf(out, "\tvfmacc.vv %s, %s, %s\n",
                     vec_name_raw(vd), vec_name_raw(vs1), vec_name_raw(vs2));
+            return;
+        }
+
+        case MI_VEC_WMACC: {
+            uint32_t vd  = rv64_vnum(ins->ops[0].u.preg);
+            uint32_t vs1 = rv64_vnum(ins->ops[1].u.preg);
+            uint32_t vs2 = rv64_vnum(ins->ops[2].u.preg);
+            uint32_t vl  = pir_isel_vec_arr_lanes(ins->arr);
+            uint32_t sew = (uint32_t)pir_isel_vec_arr_elem_bytes(ins->arr) * 4u; /* narrow SEW = wide/2 */
+            if (vd == vs1 || vd == vs2) {
+                uint32_t dup = (vd == vs1) ? vs1 : vs2;
+                uint32_t tmp = (0u != vd && 0u != vs1 && 0u != vs2) ? 0u
+                             : (30u != vd && 30u != vs1 && 30u != vs2) ? 30u : 31u;
+                fprintf(out, "\tvmv1r.v %s, %s\n", vec_name_raw(tmp), vec_name_raw(dup));
+                if (vs1 == dup) vs1 = tmp;
+                if (vs2 == dup) vs2 = tmp;
+            }
+            emit_vsetvl(out, vl, sew, true, false, MREG_NONE);
+            if (ins->aux_id == 1u) {
+                fprintf(out, "\t%s %s, %s, %s\n",
+                        ins->is_signed ? "vwmul.vv" : "vwmulu.vv",
+                        vec_name_raw(vd), vec_name_raw(vs2), vec_name_raw(vs1));
+            } else {
+                fprintf(out, "\t%s %s, %s, %s\n",
+                        ins->is_signed ? "vwmacc.vv" : "vwmaccu.vv",
+                        vec_name_raw(vd), vec_name_raw(vs1), vec_name_raw(vs2));
+            }
             return;
         }
 

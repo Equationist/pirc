@@ -748,7 +748,9 @@ package body Cg_Expr_Call is
                            SP    : constant String := To_String (AV.Pir_Type);
                            DP    : constant String := To_String (FTI.Pir_Type);
                            Reg_S : constant String :=
-                             Emit_Typed_Scalar_Convert (Ctx, To_String (AV.Reg), AV.Ada_Type, SP, FT, DP, Check_Range => True);
+                             Emit_Typed_Scalar_Convert
+                               (Ctx, To_String (AV.Reg), AV.Ada_Type, SP, FT, DP,
+                                Check_Range => True, Src_Exp => Act);
                         begin
                            Emit_Discriminant_Check (Ctx, Reg_S, FT, Is_Access => True);
                            if Is_Entry then

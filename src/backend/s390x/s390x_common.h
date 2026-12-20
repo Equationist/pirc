@@ -131,6 +131,10 @@ static inline uint32_t s390_est_inst_bytes(const MInst *ins) {
         case MI_VEC_FDIV:
         case MI_VEC_FSQRT:
             return (ins->arr == MARR_4S || ins->arr == MARR_2S) ? 192u : 24u;
+        case MI_VEC_FMA:
+            return (ins->arr == MARR_4S || ins->arr == MARR_2S) ? 256u : 24u;
+        case MI_T2_BITOP:
+            return 64u;
         case MI_T2_FCVT_F2I:
             return 192u;
         case MI_T2_ADJ_SP:

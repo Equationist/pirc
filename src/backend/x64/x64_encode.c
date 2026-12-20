@@ -771,6 +771,7 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_X64_ADD_RI: enc_alu_ri(ctx, 0u, w, rnum(ins->ops[0].u.preg), ins->ops[1].u.imm); return true;
         case MI_X64_OR_RI:  enc_alu_ri(ctx, 1u, w, rnum(ins->ops[0].u.preg), ins->ops[1].u.imm); return true;
         case MI_X64_ADC_RI: enc_alu_ri(ctx, 2u, w, rnum(ins->ops[0].u.preg), ins->ops[1].u.imm); return true;
+        case MI_X64_SBB_RI: enc_alu_ri(ctx, 3u, w, rnum(ins->ops[0].u.preg), ins->ops[1].u.imm); return true;
         case MI_X64_AND_RI: enc_alu_ri(ctx, 4u, w, rnum(ins->ops[0].u.preg), ins->ops[1].u.imm); return true;
         case MI_X64_SUB_RI: enc_alu_ri(ctx, 5u, w, rnum(ins->ops[0].u.preg), ins->ops[1].u.imm); return true;
         case MI_X64_XOR_RI: enc_alu_ri(ctx, 6u, w, rnum(ins->ops[0].u.preg), ins->ops[1].u.imm); return true;
@@ -794,6 +795,19 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_X64_SHL_RI: enc_shift_ri(ctx, 4u, w, rnum(ins->ops[0].u.preg), (uint8_t)ins->ops[1].u.imm); return true;
         case MI_X64_SHR_RI: enc_shift_ri(ctx, 5u, w, rnum(ins->ops[0].u.preg), (uint8_t)ins->ops[1].u.imm); return true;
         case MI_X64_SAR_RI: enc_shift_ri(ctx, 7u, w, rnum(ins->ops[0].u.preg), (uint8_t)ins->ops[1].u.imm); return true;
+
+        case MI_X64_SHRD_RI:
+        case MI_X64_SHLD_RI: {
+            uint32_t dst = rnum(ins->ops[0].u.preg);
+            uint32_t src = rnum(ins->ops[1].u.preg);
+            if (w == 2u) b1(ctx, 0x66u);
+            emit_rex(ctx, w == 8u, src, 0u, dst, false);
+            b1(ctx, 0x0Fu);
+            b1(ctx, ins->op == MI_X64_SHRD_RI ? 0xACu : 0xA4u);
+            emit_modrm_reg(ctx, src, dst);
+            b1(ctx, (uint8_t)ins->ops[2].u.imm);
+            return true;
+        }
 
         case MI_X64_ALU_RM:
         case MI_X64_ALU_RM_IDX: {

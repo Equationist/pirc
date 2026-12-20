@@ -2848,9 +2848,6 @@ static void isel_inst(Rv32ISelCtx *c, PirInstId iid, const PirInst *inst) {
         case PIR_OP_SAR: {
             MVReg dst = c->val_vreg[inst->results[0]];
             uint32_t bits = pir_scalar_bits(inst->ty.u.scalar, 4u);
-            MVReg lhs = (inst->op == PIR_OP_SHR) ? normalize_op(c, &inst->operands[0], inst->ty, false, loc)
-                      : (inst->op == PIR_OP_SAR) ? normalize_op(c, &inst->operands[0], inst->ty, true, loc)
-                                                 : mat_op(c, &inst->operands[0], loc);
             if (inst->operands[1].kind == PIR_OPER_IMM_INT) {
                 uint32_t sh = pir_isel_eval_imm_u32(&inst->operands[1]);
                 if (inst->ty.u.scalar == PIR_SCALAR_I8)  sh &= 0xFFu;
@@ -2862,12 +2859,39 @@ static void isel_inst(Rv32ISelCtx *c, PirInstId iid, const PirInst *inst) {
                     return;
                 }
                 sh &= (bits - 1u);
+                /* Merge sub-word normalization + constant right shift:
+                 *   sar.i16(x, k): slli 16; srai 16; srai k  -> slli 16; srai (16 + k)
+                 *   sar.i8(x, k):  slli 24; srai 24; srai k  -> slli 24; srai (24 + k)
+                 *   shr.i16(x, k): slli 16; srli 16; srli k  -> slli 16; srli (16 + k) */
+                if (bits < 32u && inst->operands[0].kind != PIR_OPER_IMM_INT &&
+                    (inst->op == PIR_OP_SAR || (inst->op == PIR_OP_SHR && bits == 16u))) {
+                    bool is_sar = (inst->op == PIR_OP_SAR);
+                    uint8_t w = (bits == 8u) ? 1u : 2u;
+                    bool already_ext = is_sar ? rv32_is_already_sext_subword(c, &inst->operands[0], w)
+                                              : rv32_is_already_zext_subword(c, &inst->operands[0], w);
+                    if (!already_ext) {
+                        uint32_t pad = 32u - bits;
+                        MVReg raw = mat_op(c, &inst->operands[0], loc);
+                        MVReg t = new_gp(c);
+                        emit(c, minst_make_3(MI_RV32_SLLI, 4u, loc,
+                            mop_vreg_def(t), mop_vreg_use(raw), mop_imm((int64_t)pad)));
+                        emit(c, minst_make_3(is_sar ? MI_RV32_SRAI : MI_RV32_SRLI, 4u, loc,
+                            mop_vreg_def(dst), mop_vreg_use(t), mop_imm((int64_t)(pad + sh))));
+                        return;
+                    }
+                }
+                MVReg lhs = (inst->op == PIR_OP_SHR) ? normalize_op(c, &inst->operands[0], inst->ty, false, loc)
+                          : (inst->op == PIR_OP_SAR) ? normalize_op(c, &inst->operands[0], inst->ty, true, loc)
+                                                     : mat_op(c, &inst->operands[0], loc);
                 MOpcode sop = (inst->op == PIR_OP_SHL) ? MI_RV32_SLLI
                             : (inst->op == PIR_OP_SHR) ? MI_RV32_SRLI : MI_RV32_SRAI;
                 emit(c, minst_make_3(sop, 4u, loc,
                     mop_vreg_def(dst), mop_vreg_use(lhs), mop_imm((int64_t)sh)));
                 return;
             }
+            MVReg lhs = (inst->op == PIR_OP_SHR) ? normalize_op(c, &inst->operands[0], inst->ty, false, loc)
+                      : (inst->op == PIR_OP_SAR) ? normalize_op(c, &inst->operands[0], inst->ty, true, loc)
+                                                 : mat_op(c, &inst->operands[0], loc);
             MVReg rhs = (inst->flags & PIR_FLAG_TRAP)
                         ? normalize_op(c, &inst->operands[1], inst->ty, false, loc)
                         : mat_op(c, &inst->operands[1], loc);

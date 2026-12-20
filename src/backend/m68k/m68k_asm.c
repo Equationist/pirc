@@ -611,11 +611,13 @@ static void emit_inst_m68k(M68kAsmCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_T2_SHLI:
-            emit_shift_imm(out, "lsl", ins->ops[0].u.preg, ins->ops[1].u.preg, (uint32_t)ins->ops[2].u.imm);
+            emit_shift_imm(out, (ins->aux_id == 1u) ? "rol" : "lsl",
+                           ins->ops[0].u.preg, ins->ops[1].u.preg, (uint32_t)ins->ops[2].u.imm);
             break;
 
         case MI_T2_LSRI:
-            emit_shift_imm(out, "lsr", ins->ops[0].u.preg, ins->ops[1].u.preg, (uint32_t)ins->ops[2].u.imm);
+            emit_shift_imm(out, (ins->aux_id == 1u) ? "ror" : "lsr",
+                           ins->ops[0].u.preg, ins->ops[1].u.preg, (uint32_t)ins->ops[2].u.imm);
             break;
 
         case MI_T2_ASRI:
@@ -623,11 +625,13 @@ static void emit_inst_m68k(M68kAsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             break;
 
         case MI_T2_SHL:
-            emit_shift_reg(out, "lsl", ins->ops[0].u.preg, ins->ops[1].u.preg, ins->ops[2].u.preg);
+            emit_shift_reg(out, (ins->aux_id == 1u) ? "rol" : "lsl",
+                           ins->ops[0].u.preg, ins->ops[1].u.preg, ins->ops[2].u.preg);
             break;
 
         case MI_T2_LSR:
-            emit_shift_reg(out, "lsr", ins->ops[0].u.preg, ins->ops[1].u.preg, ins->ops[2].u.preg);
+            emit_shift_reg(out, (ins->aux_id == 1u) ? "ror" : "lsr",
+                           ins->ops[0].u.preg, ins->ops[1].u.preg, ins->ops[2].u.preg);
             break;
 
         case MI_T2_ASR:

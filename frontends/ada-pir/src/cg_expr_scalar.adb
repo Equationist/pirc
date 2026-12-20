@@ -1132,7 +1132,8 @@ package body Cg_Expr_Scalar is
       Tgt     : Scalar_Target;
       Val_Reg : String;
       Val_Pir : String;
-      Val_T   : TREE)
+      Val_T   : TREE;
+      Val_Exp : TREE := CONST_VOID)
    is
       Cur_R : Unbounded_String := To_Unbounded_String (Val_Reg);
       Cur_P : Unbounded_String := To_Unbounded_String (Val_Pir);
@@ -1153,16 +1154,24 @@ package body Cg_Expr_Scalar is
          end;
       end loop;
       declare
-         Ov    : Var_Saved_Overlay;
-         DScp  : Temp_Var_Scope;
-         Fin_R : Unbounded_String;
+         Ov      : Var_Saved_Overlay;
+         DScp    : Temp_Var_Scope;
+         Fin_R   : Unbounded_String;
+         Eff_Exp : TREE := CONST_VOID;
       begin
+         if Tgt.N_Convs = 0 then
+            Eff_Exp := Val_Exp;
+         end if;
          Push_Var_Saved_Overlay (Ctx, Tgt.Obj_Node, Tgt.Inner_T, Ov);
          if Length (Tgt.Rec_Ptr) > 0 and then not Is_Void_Tree (Tgt.Rec_Type) then
             Bind_Record_Discs_For_Component (Ctx, To_String (Tgt.Rec_Ptr), Tgt.Rec_Type, DScp);
          end if;
          Fin_R := To_Unbounded_String
-           (Emit_Typed_Scalar_Convert (Ctx, To_String (Cur_R), Cur_T, To_String (Cur_P), Tgt.Inner_T, To_String (Tgt.Inner_Pir), Check_Range => True));
+           (Emit_Typed_Scalar_Convert
+              (Ctx, To_String (Cur_R), Cur_T, To_String (Cur_P),
+               Tgt.Inner_T, To_String (Tgt.Inner_Pir),
+               Check_Range => True,
+               Src_Exp     => Eff_Exp));
          Emit_Discriminant_Check (Ctx, To_String (Fin_R), Tgt.Inner_T, Is_Access => True);
          Restore_Temp_Vars (Ctx, DScp);
          Pop_Var_Saved_Overlay (Ctx, Ov);
@@ -1252,7 +1261,8 @@ package body Cg_Expr_Scalar is
       Src_Pir     : String;
       Dst_Type    : TREE;
       Dst_Pir     : String;
-      Check_Range : Boolean := False) return String
+      Check_Range : Boolean := False;
+      Src_Exp     : TREE := CONST_VOID) return String
    is
       ST : constant TREE := Subst_Resolve_Type (Ctx, Src_Type);
       DT : constant TREE := Subst_Resolve_Type (Ctx, Dst_Type);
@@ -1462,7 +1472,18 @@ package body Cg_Expr_Scalar is
          Src_U : constant Boolean := Is_Unsigned_Scalar (ST, Src_Pir);
          Dst_U : constant Boolean := Is_Unsigned_Scalar (DT, Dst_Pir);
          Checked_Pre : Boolean := False;
+         Has_K : Boolean := False;
+         K_Lo  : Integer_64 := 0;
+         K_Hi  : Integer_64 := 0;
       begin
+         if Ctx.Enable_Checks and then not Is_Void_Tree (Src_Exp)
+           and then not Is_Void_Tree (DT) and then Is_Discrete_Type (DT)
+           and then (Is_Void_Tree (ST) or else Is_Discrete_Type (ST)
+                     or else KIND (ST) = DN_UNIVERSAL_INTEGER
+                     or else KIND (ST) = DN_ANY_INTEGER)
+         then
+            Infer_Static_Int_Range (Ctx, Src_Exp, Has_K, K_Lo, K_Hi);
+         end if;
          if Ctx.Enable_Checks and then not Is_Void_Tree (DT) then
             if (Src_U /= Dst_U or else (Src_U and then SBits > DBits))
               and then SBits > 0 and then SBits < 64 and then DBits > 0
@@ -1471,13 +1492,15 @@ package body Cg_Expr_Scalar is
                declare
                   W64 : constant String := Emit_Int_Convert (Ctx, Val_Reg, Src_Pir, "i64", Is_Unsigned => Src_U);
                begin
-                  Emit_Range_Check (Ctx, W64, "i64", DT);
+                  Emit_Range_Check (Ctx, W64, "i64", DT,
+                    Has_Known => Has_K, Known_Lo => K_Lo, Known_Hi => K_Hi);
                   return Emit_Int_Convert (Ctx, W64, "i64", Dst_Pir);
                end;
             elsif Src_Pir /= "ptr" and then SBits > DBits and then DBits > 0
               and then (Is_Discrete_Type (DT) or else Is_Fixed_Type (DT))
             then
-               Emit_Range_Check (Ctx, Val_Reg, Src_Pir, DT);
+               Emit_Range_Check (Ctx, Val_Reg, Src_Pir, DT,
+                 Has_Known => Has_K, Known_Lo => K_Lo, Known_Hi => K_Hi);
                Checked_Pre := True;
             end if;
          end if;
@@ -1485,7 +1508,8 @@ package body Cg_Expr_Scalar is
             Res_R : constant String := Emit_Scalar_Coerce (Ctx, Val_Reg, Src_Pir, Dst_Pir, Is_Unsigned => Src_U);
          begin
             if Check_Range and then not Checked_Pre and then not Is_Void_Tree (DT) then
-               Emit_Range_Check (Ctx, Res_R, Dst_Pir, DT);
+               Emit_Range_Check (Ctx, Res_R, Dst_Pir, DT,
+                 Has_Known => Has_K, Known_Lo => K_Lo, Known_Hi => K_Hi);
             end if;
             return Res_R;
          end;

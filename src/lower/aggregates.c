@@ -383,6 +383,26 @@ static void lower_volatile_mem_intrinsic(PirModule *mod, const PirTargetSpec *ta
     pir_lower_emit_jmp(mod, fn, bb, hdr_b, &inc_op, ln, lc);
 }
 
+static bool op_is_local_alloca_derived(const PirFunction *fn, PirOperand op) {
+    for (uint32_t depth = 0u; depth < 8u && op.kind == PIR_OPER_VAL; ++depth) {
+        if (!fn || op.u.val >= fn->values.len) return false;
+        PirInstId did = fn->values.data[op.u.val].def_inst;
+        if (did == PIR_INVALID_ID || did >= fn->insts.len) return false;
+        const PirInst *d = &fn->insts.data[did];
+        if (d->op == PIR_OP_ALLOCA || d->op == PIR_OP_ALLOCA_PTR) {
+            return true;
+        }
+        if ((d->op == PIR_OP_FIELD_PTR || d->op == PIR_OP_ELEM_PTR ||
+             d->op == PIR_OP_PTR_ADD || d->op == PIR_OP_COPY) &&
+            d->operand_count >= 1u) {
+            op = d->operands[0];
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+
 static bool lower_mem_intrinsic(PirModule *mod, const PirTargetSpec *target,
                                 PirFuncId fi, PirBlockId blk_id, PirInstIdVec *out,
                                 const PirInst *inst, PirDiag *diag) {
@@ -391,7 +411,7 @@ static bool lower_mem_intrinsic(PirModule *mod, const PirTargetSpec *target,
     PirOperand dst = inst->operands[0];
     PirOperand src = inst->operands[1];
     PirOperand len = inst->operands[2];
-    uint32_t al = inst->align;
+    uint32_t al = inst->align > 0u ? inst->align : 1u;
     uint32_t ln = inst->src_line, lc = inst->loc_idx;
 
     bool const_small = (len.kind == PIR_OPER_IMM_INT &&
@@ -420,6 +440,78 @@ static bool lower_mem_intrinsic(PirModule *mod, const PirTargetSpec *target,
             off += csz;
         }
         return true;
+    }
+
+    /* Inline small non-volatile constant-length PIR_OP_MEMCPY directly when neither
+     * operand is a local alloca (preserving call @memcpy on allocas for mem2reg SROA).
+     * Expanding here retains inst->align for dynamic/heap pointers on strict-align targets,
+     * and uses ptr-typed chunks at ptr-aligned slots to preserve pointer/stacksave provenance. */
+    if (const_small && inst->op == PIR_OP_MEMCPY &&
+        !op_is_local_alloca_derived(fn, dst) && !op_is_local_alloca_derived(fn, src)) {
+        PirType dst_pty = pir_lower_resolve_ptr_type(mod, fn, dst);
+        PirType src_pty = pir_lower_resolve_ptr_type(mod, fn, src);
+        uint64_t total = len.u.imm_int.lo;
+        uint32_t max_int_bytes = (target->caps.max_int_bits > 0u)
+                                 ? ((uint32_t)target->caps.max_int_bits / 8u) : 8u;
+        uint32_t max_word = (max_int_bytes < (uint32_t)target->ptr_bytes)
+                            ? max_int_bytes : (uint32_t)target->ptr_bytes;
+        if (max_word > 8u) max_word = 8u;
+        if (max_word == 0u) max_word = 1u;
+        uint64_t max_bytes = (max_word >= 4u) ? 32u : 8u;
+        uint32_t eff_al = target->caps.has_fast_unaligned ? max_word : al;
+        if (eff_al > max_word) eff_al = max_word;
+        if (eff_al == 0u) eff_al = 1u;
+        bool align_safe = (al >= (uint32_t)target->ptr_bytes) ||
+                          (al >= 4u) ||
+                          (total < (uint64_t)target->ptr_bytes);
+        if (dst_pty.addrspace == 0u && src_pty.addrspace == 0u &&
+            total <= max_bytes && align_safe &&
+            ((eff_al >= 4u && max_word >= 4u) || total <= 8u)) {
+            uint64_t offs[8];
+            uint32_t cszs[8];
+            uint32_t nchunks = 0u;
+            uint64_t off = 0u;
+            bool ok = true;
+            while (off < total) {
+                if (nchunks >= 8u) { ok = false; break; }
+                uint32_t csz = 1u;
+                (void)pick_chunk_type(total - off, eff_al, &csz);
+                offs[nchunks] = off;
+                cszs[nchunks] = csz;
+                nchunks++;
+                off += csz;
+            }
+            if (ok && nchunks > 0u) {
+                PirValueId dst_v = pir_lower_ptr_op_to_val(mod, fn, blk_id, out, dst, ln, lc);
+                PirValueId src_v = pir_lower_ptr_op_to_val(mod, fn, blk_id, out, src, ln, lc);
+                for (uint32_t k = 0u; k < nchunks; ++k) {
+                    uint32_t csz = cszs[k];
+                    PirScalarType ct;
+                    if (csz == (uint32_t)target->ptr_bytes && al >= (uint32_t)target->ptr_bytes) {
+                        ct = PIR_SCALAR_PTR;
+                    } else if (csz == 8u) {
+                        ct = PIR_SCALAR_I64;
+                    } else if (csz == 4u) {
+                        ct = PIR_SCALAR_I32;
+                    } else if (csz == 2u) {
+                        ct = PIR_SCALAR_I16;
+                    } else {
+                        ct = PIR_SCALAR_I8;
+                    }
+                    PirType cty = pir_type_scalar(ct);
+                    uint32_t chunk_al = (al < csz) ? al : csz;
+                    PirValueId sp = pir_emit_ptr_add_const(mod, fn, blk_id, out, src_v,
+                                                           offs[k], target, ln, lc);
+                    PirValueId lv = pir_lower_emit_load(mod, fn, blk_id, out, cty, sp,
+                                                        chunk_al, 0u, ln, lc, PIR_INVALID_ID);
+                    PirValueId dp = pir_emit_ptr_add_const(mod, fn, blk_id, out, dst_v,
+                                                           offs[k], target, ln, lc);
+                    pir_lower_emit_store(mod, fn, out, cty, pir_op_val(lv, cty), dp,
+                                         chunk_al, 0u, ln, lc);
+                }
+                return true;
+            }
+        }
     }
 
     /* Large or dynamic length -> extern C call (@memcpy / @memmove / @memset). */

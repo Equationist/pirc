@@ -2219,11 +2219,43 @@ static void isel_inst(M68kISelCtx *c, PirInstId iid, const PirInst *inst) {
                 if ((inst->flags & PIR_FLAG_TRAP) != 0u) {
                     emit_trap_if_cmpi(c, MCOND_CS, rhs, bits, loc);
                 }
-                MVReg cnt = new_gp(c);
-                emit(c, minst_make_3(MI_T2_ANDI, 4u, loc,
-                    mop_vreg_def(cnt), mop_vreg_use(rhs), mop_imm((int64_t)(bits - 1u))));
+                MVReg cnt = rhs;
+                if ((inst->flags & PIR_FLAG_UNSAFE) == 0u) {
+                    cnt = new_gp(c);
+                    emit(c, minst_make_3(MI_T2_ANDI, 4u, loc,
+                        mop_vreg_def(cnt), mop_vreg_use(rhs), mop_imm((int64_t)(bits - 1u))));
+                }
                 MOpcode sop = is_shl ? MI_T2_SHL : is_sar ? MI_T2_ASR : MI_T2_LSR;
                 emit(c, minst_make_3(sop, 4u, loc, mop_vreg_def(dst), mop_vreg_use(lhs), mop_vreg_use(cnt)));
+            }
+            break;
+        }
+
+        case PIR_OP_ROTL:
+        case PIR_OP_ROTR: {
+            bool is_left = (inst->op == PIR_OP_ROTL);
+            MVReg lhs = mat_op(c, &inst->operands[0], loc);
+            uint32_t c_amt = 0u;
+            if (m68k_op_is_imm_val(c, &inst->operands[1], &c_amt)) {
+                uint32_t sh = c_amt & 31u;
+                if (sh == 0u) {
+                    emit_copy(c, dst, lhs, 4u, loc);
+                } else {
+                    if (sh > 16u) {
+                        is_left = !is_left;
+                        sh = 32u - sh;
+                    }
+                    MInst ro = minst_make_3(is_left ? MI_T2_SHLI : MI_T2_LSRI, 4u, loc,
+                        mop_vreg_def(dst), mop_vreg_use(lhs), mop_imm((int64_t)sh));
+                    ro.aux_id = 1u; /* rol.l / ror.l */
+                    emit(c, ro);
+                }
+            } else {
+                MVReg cnt = mat_op(c, &inst->operands[1], loc);
+                MInst ro = minst_make_3(is_left ? MI_T2_SHL : MI_T2_LSR, 4u, loc,
+                    mop_vreg_def(dst), mop_vreg_use(lhs), mop_vreg_use(cnt));
+                ro.aux_id = 1u; /* rol.l / ror.l (mod 64 == mod 32 for 32-bit rotate) */
+                emit(c, ro);
             }
             break;
         }
@@ -2735,7 +2767,7 @@ static void isel_inst(M68kISelCtx *c, PirInstId iid, const PirInst *inst) {
         case PIR_OP_NEG: case PIR_OP_NOT: case PIR_OP_ABS:
         case PIR_OP_MIN_S: case PIR_OP_MIN_U: case PIR_OP_MAX_S: case PIR_OP_MAX_U:
         case PIR_OP_ADD_SAT_S: case PIR_OP_ADD_SAT_U: case PIR_OP_SUB_SAT_S: case PIR_OP_SUB_SAT_U:
-        case PIR_OP_ROTL: case PIR_OP_ROTR: case PIR_OP_BITREV:
+        case PIR_OP_BITREV:
         case PIR_OP_FMIN: case PIR_OP_FMAX: case PIR_OP_FMA:
         case PIR_OP_FLOOR: case PIR_OP_CEIL: case PIR_OP_FTRUNC: case PIR_OP_ROUND:
         case PIR_OP_RESUME:

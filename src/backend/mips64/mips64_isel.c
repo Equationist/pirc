@@ -115,6 +115,29 @@ static bool mips64_is_bool_val(const Mips64ISelCtx *c, const PirOperand *op) {
     return d && (mips64_is_icmp(d->op) || mips64_is_fcmp(d->op));
 }
 
+static bool mips64_eval_const_u64(const Mips64ISelCtx *c, const PirOperand *op, uint64_t *out_val) {
+    if (op->kind == PIR_OPER_IMM_INT) {
+        *out_val = pir_isel_eval_imm_u64(op);
+        return true;
+    }
+    if (op->kind == PIR_OPER_VAL && c->val_def && op->u.val < c->fn->values.len) {
+        const PirInst *d = c->val_def[mips64_canon_val(c, op->u.val)];
+        if (d && d->op == PIR_OP_CONST && d->operands[0].kind == PIR_OPER_IMM_INT) {
+            *out_val = pir_isel_eval_imm_u64(&d->operands[0]);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool mips64_is_pow2_bit64(uint64_t v, uint32_t *out_bit) {
+    if (v == 0u || (v & (v - 1u)) != 0u) return false;
+    uint32_t k = 0u;
+    while ((v >> k) > 1u) k++;
+    *out_bit = k;
+    return true;
+}
+
 static int64_t mips64_norm_imm64(uint64_t raw, PirType ty, bool is_signed) {
     if (ty.kind == PIR_TYPE_SCALAR) {
         if (ty.u.scalar == PIR_SCALAR_I8) {
@@ -1540,14 +1563,83 @@ static void isel_inst(Mips64ISelCtx *c, const PirInst *inst) {
 
         case PIR_OP_SELECT: {
             MVReg dst = c->val_vreg[inst->results[0]];
+            bool is_fp = (mips64_rclass(inst->ty) == MREG_CLASS_FP);
+            uint8_t w = mips64_vreg_bytes(inst->ty);
+
+            /* Fast bit-test select & cmp_ne/eq(x, 0) fusion directly into movn/movz! */
+            if (!is_fp && inst->operands[0].kind == PIR_OPER_VAL && c->val_def && c->skip_inst) {
+                PirValueId cv = mips64_canon_val(c, inst->operands[0].u.val);
+                const PirInst *cdef = (cv < c->fn->values.len) ? c->val_def[cv] : NULL;
+                if (cdef && c->skip_inst[(uint32_t)(cdef - c->fn->insts.data)] &&
+                    (cdef->op == PIR_OP_CMP_NE || cdef->op == PIR_OP_CMP_EQ)) {
+                    const PirOperand *nz_op = NULL;
+                    if (cdef->operands[1].kind == PIR_OPER_IMM_INT &&
+                        pir_isel_eval_imm_u64(&cdef->operands[1]) == 0u) {
+                        nz_op = &cdef->operands[0];
+                    } else if (cdef->operands[0].kind == PIR_OPER_IMM_INT &&
+                               pir_isel_eval_imm_u64(&cdef->operands[0]) == 0u) {
+                        nz_op = &cdef->operands[1];
+                    }
+                    if (nz_op) {
+                        uint64_t tv_imm = 0u, fv_imm = 0u;
+                        bool tv_const = mips64_eval_const_u64(c, &inst->operands[1], &tv_imm);
+                        bool fv_const = mips64_eval_const_u64(c, &inst->operands[2], &fv_imm);
+                        uint8_t cw = mips64_mem_bytes(cdef->ty);
+                        if (cdef->op == PIR_OP_CMP_NE && fv_const && fv_imm == 0u &&
+                            tv_const && fits_uimm16(tv_imm) &&
+                            nz_op->kind == PIR_OPER_VAL && nz_op->u.val < c->fn->values.len) {
+                            const PirInst *adef = c->val_def[mips64_canon_val(c, nz_op->u.val)];
+                            if (adef && adef->op == PIR_OP_AND &&
+                                c->skip_inst[(uint32_t)(adef - c->fn->insts.data)]) {
+                                uint64_t mask = 0u;
+                                uint32_t bit = 0u;
+                                PirOperand src_op = {0};
+                                bool got = false;
+                                if (mips64_eval_const_u64(c, &adef->operands[1], &mask) &&
+                                    mips64_is_pow2_bit64(mask, &bit)) {
+                                    src_op = adef->operands[0]; got = true;
+                                } else if (mips64_eval_const_u64(c, &adef->operands[0], &mask) &&
+                                           mips64_is_pow2_bit64(mask, &bit)) {
+                                    src_op = adef->operands[1]; got = true;
+                                }
+                                if (got && ((cw <= 4u && bit < 32u) || (cw == 8u && bit < 64u))) {
+                                    uint8_t sw = (cw <= 4u) ? 4u : 8u;
+                                    uint32_t top = (sw == 4u) ? 31u : 63u;
+                                    MVReg sv = mat_op(c, &src_op, loc);
+                                    MVReg mreg = new_gp(c);
+                                    if (bit == top) {
+                                        emit(c, minst_make_3(MI_RV32_SRAI, sw, loc,
+                                            mop_vreg_def(mreg), mop_vreg_use(sv), mop_imm((int64_t)top)));
+                                    } else {
+                                        MVReg sh = new_gp(c);
+                                        emit(c, minst_make_3(MI_RV32_SLLI, sw, loc,
+                                            mop_vreg_def(sh), mop_vreg_use(sv), mop_imm((int64_t)(top - bit))));
+                                        emit(c, minst_make_3(MI_RV32_SRAI, sw, loc,
+                                            mop_vreg_def(mreg), mop_vreg_use(sh), mop_imm((int64_t)top)));
+                                    }
+                                    emit(c, minst_make_3(MI_RV32_ANDI, 8u, loc,
+                                        mop_vreg_def(dst), mop_vreg_use(mreg), mop_imm((int64_t)tv_imm)));
+                                    return;
+                                }
+                            }
+                        }
+                        bool norm_s = (cdef->ty.kind == PIR_TYPE_SCALAR && cdef->ty.u.scalar == PIR_SCALAR_I32);
+                        MVReg cond = mat_norm_int(c, nz_op, cdef->ty, norm_s, loc);
+                        MVReg tv = mat_op(c, &inst->operands[cdef->op == PIR_OP_CMP_NE ? 1u : 2u], loc);
+                        MVReg fv = mat_op(c, &inst->operands[cdef->op == PIR_OP_CMP_NE ? 2u : 1u], loc);
+                        emit(c, minst_make_4(MI_T2_SELECT, w, loc,
+                            mop_vreg_def(dst), mop_vreg_use(cond), mop_vreg_use(tv), mop_vreg_use(fv)));
+                        return;
+                    }
+                }
+            }
+
             MVReg cond = mat_op(c, &inst->operands[0], loc);
             if (!mips64_is_bool_val(c, &inst->operands[0])) {
                 cond = normalize_val_int(c, cond, &inst->operands[0], pir_type_scalar(PIR_SCALAR_I8), false, loc);
             }
             MVReg tv = mat_op(c, &inst->operands[1], loc);
             MVReg fv = mat_op(c, &inst->operands[2], loc);
-            bool is_fp = (mips64_rclass(inst->ty) == MREG_CLASS_FP);
-            uint8_t w = mips64_vreg_bytes(inst->ty);
             emit(c, minst_make_4(is_fp ? MI_T2_FSELECT : MI_T2_SELECT, w, loc,
                 mop_vreg_def(dst), mop_vreg_use(cond), mop_vreg_use(tv), mop_vreg_use(fv)));
             return;
@@ -2169,11 +2261,163 @@ static void isel_inst(Mips64ISelCtx *c, const PirInst *inst) {
         case PIR_OP_UNREACHABLE:
             return;
 
+        case PIR_OP_ROTL:
+        case PIR_OP_ROTR: {
+            MVReg dst = c->val_vreg[inst->results[0]];
+            MVReg lhs = mat_op(c, &inst->operands[0], loc);
+            bool is_i64 = (inst->ty.kind == PIR_TYPE_SCALAR && inst->ty.u.scalar == PIR_SCALAR_I64);
+            uint8_t rw  = is_i64 ? 8u : 4u;
+            uint32_t bits = is_i64 ? 64u : 32u;
+            bool is_rotl = (inst->op == PIR_OP_ROTL);
+            uint64_t c_amt = 0u;
+            if (mips64_eval_const_u64(c, &inst->operands[1], &c_amt)) {
+                uint32_t sh = (uint32_t)(c_amt & (bits - 1u));
+                if (is_rotl) sh = (bits - sh) & (bits - 1u);
+                if (sh == 0u) {
+                    MVReg out_v = is_i64 ? lhs : mat_norm_int(c, &inst->operands[0], inst->ty, true, loc);
+                    emit_copy(c, dst, out_v, 8u, loc);
+                } else {
+                    MInst ro = minst_make_3(MI_RV32_SRLI, rw, loc,
+                        mop_vreg_def(dst), mop_vreg_use(lhs), mop_imm((int64_t)sh));
+                    ro.aux_id = 1u; /* rotr / drotr / drotr32 */
+                    emit(c, ro);
+                }
+            } else {
+                MVReg cnt = mat_op(c, &inst->operands[1], loc);
+                if (is_rotl) {
+                    MVReg neg = new_gp(c);
+                    emit(c, minst_make_3(MI_RV32_SUB, rw, loc,
+                        mop_vreg_def(neg), mop_preg_use(MIPS_ZERO), mop_vreg_use(cnt)));
+                    cnt = neg;
+                }
+                MInst ro = minst_make_3(MI_RV32_SRL, rw, loc,
+                    mop_vreg_def(dst), mop_vreg_use(lhs), mop_vreg_use(cnt));
+                ro.aux_id = 1u; /* rotrv / drotrv */
+                emit(c, ro);
+            }
+            return;
+        }
+
+        case PIR_OP_CLZ: {
+            MVReg dst = c->val_vreg[inst->results[0]];
+            uint8_t w = mips64_mem_bytes(inst->ty);
+            if (w == 8u) {
+                MVReg src = mat_op(c, &inst->operands[0], loc);
+                MInst cl = minst_make_2(MI_T2_BITOP, 8u, loc, mop_vreg_def(dst), mop_vreg_use(src));
+                cl.aux_id = 0u; /* dclz */
+                emit(c, cl);
+            } else {
+                /* MIPS64r2 clz requires canonical sign-extended 32-bit input. */
+                MVReg src = mat_norm_int(c, &inst->operands[0], inst->ty, (w == 4u), loc);
+                MVReg res = (w < 4u) ? new_gp(c) : dst;
+                MInst cl = minst_make_2(MI_T2_BITOP, 4u, loc, mop_vreg_def(res), mop_vreg_use(src));
+                cl.aux_id = 0u; /* clz */
+                emit(c, cl);
+                if (w < 4u) {
+                    int64_t adj = (w == 1u) ? -24 : -16;
+                    emit(c, minst_make_3(MI_RV32_ADDI, 4u, loc,
+                        mop_vreg_def(dst), mop_vreg_use(res), mop_imm(adj)));
+                }
+            }
+            return;
+        }
+
+        case PIR_OP_CTZ: {
+            /* Branchless CTZ via clz/dclz: W - (d)clz((x - 1) & ~x [& mask]). */
+            MVReg dst = c->val_vreg[inst->results[0]];
+            uint8_t w = mips64_mem_bytes(inst->ty);
+            bool is64 = (w == 8u);
+            uint8_t opw = is64 ? 8u : 4u;
+            MVReg src = is64 ? mat_op(c, &inst->operands[0], loc)
+                             : mat_norm_int(c, &inst->operands[0], inst->ty, (w == 4u), loc);
+            MVReg xm1 = new_gp(c);
+            emit(c, minst_make_3(MI_RV32_ADDI, opw, loc, mop_vreg_def(xm1), mop_vreg_use(src), mop_imm(-1)));
+            MVReg m1 = new_gp(c);
+            emit_li(c, m1, -1, loc);
+            MVReg nx = new_gp(c);
+            emit(c, minst_make_3(MI_RV32_XOR, 8u, loc, mop_vreg_def(nx), mop_vreg_use(src), mop_vreg_use(m1)));
+            MVReg t = new_gp(c);
+            emit(c, minst_make_3(MI_RV32_AND, 8u, loc, mop_vreg_def(t), mop_vreg_use(xm1), mop_vreg_use(nx)));
+            if (w < 4u) {
+                MVReg tm = new_gp(c);
+                emit(c, minst_make_3(MI_RV32_ANDI, 8u, loc,
+                    mop_vreg_def(tm), mop_vreg_use(t), mop_imm(w == 1u ? 0xFF : 0xFFFF)));
+                t = tm;
+            }
+            MVReg cl = new_gp(c);
+            MInst ci = minst_make_2(MI_T2_BITOP, opw, loc, mop_vreg_def(cl), mop_vreg_use(t));
+            ci.aux_id = 0u; /* clz / dclz */
+            emit(c, ci);
+            MVReg kw = new_gp(c);
+            emit_li(c, kw, is64 ? 64 : 32, loc);
+            emit(c, minst_make_3(MI_RV32_SUB, opw, loc, mop_vreg_def(dst), mop_vreg_use(kw), mop_vreg_use(cl)));
+            return;
+        }
+
+        case PIR_OP_BSWAP: {
+            MVReg dst = c->val_vreg[inst->results[0]];
+            uint8_t w = mips64_mem_bytes(inst->ty);
+            MVReg src = mat_op(c, &inst->operands[0], loc);
+            uint8_t bw = (w == 8u) ? 8u : (w == 2u) ? 2u : 4u;
+            MInst bs = minst_make_2(MI_T2_BITOP, bw, loc, mop_vreg_def(dst), mop_vreg_use(src));
+            bs.aux_id = 2u; /* wsbh [; rotr 16] / dsbh; dshd */
+            emit(c, bs);
+            return;
+        }
+
+        case PIR_OP_POPCNT: {
+            MVReg dst = c->val_vreg[inst->results[0]];
+            uint8_t w = mips64_mem_bytes(inst->ty);
+            if (w == 8u) {
+                MVReg x = mat_op(c, &inst->operands[0], loc);
+                MVReg c55 = new_gp(c); emit_li(c, c55, (int64_t)UINT64_C(0x5555555555555555), loc);
+                MVReg s1  = new_gp(c); emit(c, minst_make_3(MI_RV32_SRLI, 8u, loc, mop_vreg_def(s1), mop_vreg_use(x), mop_imm(1)));
+                MVReg a1  = new_gp(c); emit(c, minst_make_3(MI_RV32_AND, 8u, loc, mop_vreg_def(a1), mop_vreg_use(s1), mop_vreg_use(c55)));
+                MVReg x1  = new_gp(c); emit(c, minst_make_3(MI_RV32_SUB, 8u, loc, mop_vreg_def(x1), mop_vreg_use(x), mop_vreg_use(a1)));
+
+                MVReg c33 = new_gp(c); emit_li(c, c33, (int64_t)UINT64_C(0x3333333333333333), loc);
+                MVReg l2  = new_gp(c); emit(c, minst_make_3(MI_RV32_AND, 8u, loc, mop_vreg_def(l2), mop_vreg_use(x1), mop_vreg_use(c33)));
+                MVReg s2  = new_gp(c); emit(c, minst_make_3(MI_RV32_SRLI, 8u, loc, mop_vreg_def(s2), mop_vreg_use(x1), mop_imm(2)));
+                MVReg r2  = new_gp(c); emit(c, minst_make_3(MI_RV32_AND, 8u, loc, mop_vreg_def(r2), mop_vreg_use(s2), mop_vreg_use(c33)));
+                MVReg x2  = new_gp(c); emit(c, minst_make_3(MI_RV32_ADD, 8u, loc, mop_vreg_def(x2), mop_vreg_use(l2), mop_vreg_use(r2)));
+
+                MVReg c0f = new_gp(c); emit_li(c, c0f, (int64_t)UINT64_C(0x0F0F0F0F0F0F0F0F), loc);
+                MVReg s4  = new_gp(c); emit(c, minst_make_3(MI_RV32_SRLI, 8u, loc, mop_vreg_def(s4), mop_vreg_use(x2), mop_imm(4)));
+                MVReg t4  = new_gp(c); emit(c, minst_make_3(MI_RV32_ADD, 8u, loc, mop_vreg_def(t4), mop_vreg_use(x2), mop_vreg_use(s4)));
+                MVReg x3  = new_gp(c); emit(c, minst_make_3(MI_RV32_AND, 8u, loc, mop_vreg_def(x3), mop_vreg_use(t4), mop_vreg_use(c0f)));
+
+                MVReg c01 = new_gp(c); emit_li(c, c01, (int64_t)UINT64_C(0x0101010101010101), loc);
+                MVReg prod = new_gp(c); emit(c, minst_make_3(MI_RV32_MUL, 8u, loc, mop_vreg_def(prod), mop_vreg_use(x3), mop_vreg_use(c01)));
+                emit(c, minst_make_3(MI_RV32_SRLI, 8u, loc, mop_vreg_def(dst), mop_vreg_use(prod), mop_imm(56)));
+            } else {
+                MVReg x = mat_norm_int(c, &inst->operands[0], inst->ty, false, loc);
+                MVReg c55 = new_gp(c); emit_li(c, c55, (int64_t)0x55555555, loc);
+                MVReg s1  = new_gp(c); emit(c, minst_make_3(MI_RV32_SRLI, 4u, loc, mop_vreg_def(s1), mop_vreg_use(x), mop_imm(1)));
+                MVReg a1  = new_gp(c); emit(c, minst_make_3(MI_RV32_AND, 8u, loc, mop_vreg_def(a1), mop_vreg_use(s1), mop_vreg_use(c55)));
+                MVReg x1  = new_gp(c); emit(c, minst_make_3(MI_RV32_SUB, 4u, loc, mop_vreg_def(x1), mop_vreg_use(x), mop_vreg_use(a1)));
+
+                MVReg c33 = new_gp(c); emit_li(c, c33, (int64_t)0x33333333, loc);
+                MVReg l2  = new_gp(c); emit(c, minst_make_3(MI_RV32_AND, 8u, loc, mop_vreg_def(l2), mop_vreg_use(x1), mop_vreg_use(c33)));
+                MVReg s2  = new_gp(c); emit(c, minst_make_3(MI_RV32_SRLI, 4u, loc, mop_vreg_def(s2), mop_vreg_use(x1), mop_imm(2)));
+                MVReg r2  = new_gp(c); emit(c, minst_make_3(MI_RV32_AND, 8u, loc, mop_vreg_def(r2), mop_vreg_use(s2), mop_vreg_use(c33)));
+                MVReg x2  = new_gp(c); emit(c, minst_make_3(MI_RV32_ADD, 4u, loc, mop_vreg_def(x2), mop_vreg_use(l2), mop_vreg_use(r2)));
+
+                MVReg c0f = new_gp(c); emit_li(c, c0f, (int64_t)0x0F0F0F0F, loc);
+                MVReg s4  = new_gp(c); emit(c, minst_make_3(MI_RV32_SRLI, 4u, loc, mop_vreg_def(s4), mop_vreg_use(x2), mop_imm(4)));
+                MVReg t4  = new_gp(c); emit(c, minst_make_3(MI_RV32_ADD, 4u, loc, mop_vreg_def(t4), mop_vreg_use(x2), mop_vreg_use(s4)));
+                MVReg x3  = new_gp(c); emit(c, minst_make_3(MI_RV32_AND, 8u, loc, mop_vreg_def(x3), mop_vreg_use(t4), mop_vreg_use(c0f)));
+
+                MVReg c01 = new_gp(c); emit_li(c, c01, (int64_t)0x01010101, loc);
+                MVReg prod = new_gp(c); emit(c, minst_make_3(MI_RV32_MUL, 4u, loc, mop_vreg_def(prod), mop_vreg_use(x3), mop_vreg_use(c01)));
+                emit(c, minst_make_3(MI_RV32_SRLI, 4u, loc, mop_vreg_def(dst), mop_vreg_use(prod), mop_imm(24)));
+            }
+            return;
+        }
+
         case PIR_OP_ADD_OVF_S: case PIR_OP_ADD_OVF_U:
         case PIR_OP_SUB_OVF_S: case PIR_OP_SUB_OVF_U:
         case PIR_OP_MUL_OVF_S: case PIR_OP_MUL_OVF_U:
         case PIR_OP_ADD_CARRY: case PIR_OP_SUB_BORROW:
-        case PIR_OP_CLZ: case PIR_OP_CTZ: case PIR_OP_POPCNT: case PIR_OP_BSWAP:
         case PIR_OP_SPLAT: case PIR_OP_EXTRACT: case PIR_OP_INSERT: case PIR_OP_SHUFFLE:
         case PIR_OP_ICVT_S: case PIR_OP_ICVT_U:
         case PIR_OP_ALLOCA: case PIR_OP_FIELD_PTR: case PIR_OP_ELEM_PTR:
@@ -2183,7 +2427,7 @@ static void isel_inst(Mips64ISelCtx *c, const PirInst *inst) {
         case PIR_OP_NEG: case PIR_OP_NOT: case PIR_OP_ABS:
         case PIR_OP_MIN_S: case PIR_OP_MIN_U: case PIR_OP_MAX_S: case PIR_OP_MAX_U:
         case PIR_OP_ADD_SAT_S: case PIR_OP_ADD_SAT_U: case PIR_OP_SUB_SAT_S: case PIR_OP_SUB_SAT_U:
-        case PIR_OP_ROTL: case PIR_OP_ROTR: case PIR_OP_BITREV:
+        case PIR_OP_BITREV:
         case PIR_OP_FMIN: case PIR_OP_FMAX: case PIR_OP_FMA:
         case PIR_OP_FLOOR: case PIR_OP_CEIL: case PIR_OP_FTRUNC: case PIR_OP_ROUND:
         case PIR_OP_RESUME:
@@ -2309,6 +2553,44 @@ static void mips64_prescan_fusion(Mips64ISelCtx *c) {
                 if (cdef && c->val_def_blk[cv] == b && c->use_count[cv] == 1u &&
                     (mips64_is_icmp(cdef->op) || mips64_is_fcmp(cdef->op))) {
                     c->skip_inst[(uint32_t)(cdef - fn->insts.data)] = true;
+                }
+            }
+            /* Fuse single-use cmp_ne(x, 0) / cmp_eq(x, 0) (and bit-test and) into GP SELECT! */
+            if (ins->op == PIR_OP_SELECT && mips64_rclass(ins->ty) == MREG_CLASS_GP &&
+                ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < nv) {
+                PirValueId cv = mips64_canon_val(c, ins->operands[0].u.val);
+                const PirInst *cdef = c->val_def[cv];
+                if (cdef && c->val_def_blk[cv] == b && c->use_count[cv] == 1u &&
+                    (cdef->op == PIR_OP_CMP_NE || cdef->op == PIR_OP_CMP_EQ)) {
+                    const PirOperand *nz_op = NULL;
+                    if (cdef->operands[1].kind == PIR_OPER_IMM_INT &&
+                        pir_isel_eval_imm_u64(&cdef->operands[1]) == 0u) {
+                        nz_op = &cdef->operands[0];
+                    } else if (cdef->operands[0].kind == PIR_OPER_IMM_INT &&
+                               pir_isel_eval_imm_u64(&cdef->operands[0]) == 0u) {
+                        nz_op = &cdef->operands[1];
+                    }
+                    if (nz_op) {
+                        c->skip_inst[(uint32_t)(cdef - fn->insts.data)] = true;
+                        uint64_t tv_imm = 0u, fv_imm = 0u;
+                        uint8_t cw = mips64_mem_bytes(cdef->ty);
+                        if (cdef->op == PIR_OP_CMP_NE &&
+                            mips64_eval_const_u64(c, &ins->operands[2], &fv_imm) && fv_imm == 0u &&
+                            mips64_eval_const_u64(c, &ins->operands[1], &tv_imm) && fits_uimm16(tv_imm) &&
+                            nz_op->kind == PIR_OPER_VAL && nz_op->u.val < nv) {
+                            PirValueId av = mips64_canon_val(c, nz_op->u.val);
+                            const PirInst *adef = c->val_def[av];
+                            uint64_t mask = 0u;
+                            uint32_t bit = 0u;
+                            if (adef && adef->op == PIR_OP_AND && c->val_def_blk[av] == b &&
+                                c->use_count[av] == 1u &&
+                                ((mips64_eval_const_u64(c, &adef->operands[1], &mask) && mips64_is_pow2_bit64(mask, &bit)) ||
+                                 (mips64_eval_const_u64(c, &adef->operands[0], &mask) && mips64_is_pow2_bit64(mask, &bit))) &&
+                                ((cw <= 4u && bit < 32u) || (cw == 8u && bit < 64u))) {
+                                c->skip_inst[(uint32_t)(adef - fn->insts.data)] = true;
+                            }
+                        }
+                    }
                 }
             }
         }

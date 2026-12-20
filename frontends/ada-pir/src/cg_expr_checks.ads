@@ -133,7 +133,10 @@ package Cg_Expr_Checks is
       Val_Pir_Ty  : String;
       Sub_Type    : TREE;
       Tag         : String := "";
-      Force_Check : Boolean := False);
+      Force_Check : Boolean := False;
+      Has_Known   : Boolean := False;
+      Known_Lo    : Integer_64 := 0;
+      Known_Hi    : Integer_64 := 0);
 
    procedure Emit_Exact_Bounds_Check
      (Ctx    : Context;

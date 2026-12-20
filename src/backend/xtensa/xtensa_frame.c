@@ -157,6 +157,12 @@ static uint32_t xt_inst_write_mask(const MInst *ins) {
         case MI_RV32_SRLI:
             if (ins->aux_id == 1u) m |= (1u << 8u);
             break;
+        case MI_T2_SELECT:
+            if (ins->op_count >= 2u && ins->ops[0].kind == MOP_PREG &&
+                ins->ops[1].kind == MOP_PREG && ins->ops[0].u.preg == ins->ops[1].u.preg) {
+                m |= (1u << 8u);
+            }
+            break;
         default:
             break;
     }
@@ -188,6 +194,7 @@ static bool xt_is_pure_def(const MInst *ins, MPReg *out_dst) {
         case MI_RV32_SLL: case MI_RV32_SRL: case MI_RV32_SRA:
         case MI_RV32_SLLI: case MI_RV32_SRLI: case MI_RV32_SRAI:
         case MI_RV32_SLT: case MI_RV32_SLTU: case MI_RV32_SEQZ: case MI_RV32_SNEZ:
+        case MI_T2_SELECT:
             if (ins->op_count >= 1u && ins->ops[0].kind == MOP_PREG && ins->ops[0].is_def) {
                 *out_dst = ins->ops[0].u.preg;
                 return true;
@@ -683,7 +690,7 @@ bool pir_xtensa_frame_lower(MFunc *mf, PirDiag *diag) {
         free(blk_w); free(elig); free(s_w); free(promo);
     }
 
-    /* 1. Collect used callee-saved GP registers (a12..a14, plus a15 if promoted). */
+    /* 1. Collect used callee-saved GP registers (a12..a14, plus a15 when !use_fp). */
     MPReg cs_gp[5];
     uint32_t n_cs_gp = 0u;
     for (uint32_t r = 12u; r <= 14u; ++r) {
@@ -691,7 +698,7 @@ bool pir_xtensa_frame_lower(MFunc *mf, PirDiag *diag) {
             cs_gp[n_cs_gp++] = XT_A(r);
         }
     }
-    if (promoted_a15) {
+    if (promoted_a15 || (!use_fp && (mf->used_callee_gp_mask & (1u << 15u)) != 0u)) {
         cs_gp[n_cs_gp++] = XT_FP;
     }
 

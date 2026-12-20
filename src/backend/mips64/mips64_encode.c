@@ -438,7 +438,7 @@ static bool encode_inst(Mips64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         /* MIPS variable shifts: fn(rs=amount, rt=value, rd=dst) */
         case MI_RV32_SLL: emit32(ctx, m_r(0u, rnum(ins->ops[2].u.preg), rnum(ins->ops[1].u.preg), rnum(ins->ops[0].u.preg), 0u, ins->width == 4u ? 0x04u : 0x14u)); return true;
-        case MI_RV32_SRL: emit32(ctx, m_r(0u, rnum(ins->ops[2].u.preg), rnum(ins->ops[1].u.preg), rnum(ins->ops[0].u.preg), 0u, ins->width == 4u ? 0x06u : 0x16u)); return true;
+        case MI_RV32_SRL: emit32(ctx, m_r(0u, rnum(ins->ops[2].u.preg), rnum(ins->ops[1].u.preg), rnum(ins->ops[0].u.preg), ins->aux_id == 1u ? 1u : 0u, ins->width == 4u ? 0x06u : 0x16u)); return true;
         case MI_RV32_SRA: emit32(ctx, m_r(0u, rnum(ins->ops[2].u.preg), rnum(ins->ops[1].u.preg), rnum(ins->ops[0].u.preg), 0u, ins->width == 4u ? 0x07u : 0x17u)); return true;
 
         case MI_RV32_SLLI:
@@ -457,6 +457,25 @@ static bool encode_inst(Mips64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                             : (ins->op == MI_RV32_SRLI) ? (hi ? 0x3Eu : 0x3Au)
                                                         : (hi ? 0x3Fu : 0x3Bu);
                 emit32(ctx, m_r(0u, rs, rt, rd, sh & 31u, fn));
+            }
+            return true;
+        }
+
+        case MI_T2_BITOP: {
+            uint32_t rd = rnum(ins->ops[0].u.preg);
+            uint32_t rs = rnum(ins->ops[1].u.preg);
+            if (ins->aux_id == 0u) {
+                emit32(ctx, m_r(0x1Cu, rs, rd, rd, 0u, ins->width == 4u ? 0x20u : 0x24u)); /* clz / dclz */
+            } else if (ins->aux_id == 2u) {
+                if (ins->width == 8u) {
+                    emit32(ctx, m_r(0x1Fu, 0u, rs, rd, 0x02u, 0x24u)); /* dsbh rd, rs */
+                    emit32(ctx, m_r(0x1Fu, 0u, rd, rd, 0x05u, 0x24u)); /* dshd rd, rd */
+                } else {
+                    emit32(ctx, m_r(0x1Fu, 0u, rs, rd, 0x02u, 0x20u)); /* wsbh rd, rs */
+                    if (ins->width == 4u) {
+                        emit32(ctx, m_r(0u, 1u, rd, rd, 16u, 0x02u)); /* rotr rd, rd, 16 */
+                    }
+                }
             }
             return true;
         }

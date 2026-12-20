@@ -138,7 +138,8 @@ package Cg_Expr_Scalar is
       Tgt     : Scalar_Target;
       Val_Reg : String;
       Val_Pir : String;
-      Val_T   : TREE);
+      Val_T   : TREE;
+      Val_Exp : TREE := CONST_VOID);
 
    function Emit_Mem_Encode_Scalar
      (Ctx     : Context;
@@ -185,6 +186,7 @@ package Cg_Expr_Scalar is
       Src_Pir     : String;
       Dst_Type    : TREE;
       Dst_Pir     : String;
-      Check_Range : Boolean := False) return String;
+      Check_Range : Boolean := False;
+      Src_Exp     : TREE := CONST_VOID) return String;
 
 end Cg_Expr_Scalar;

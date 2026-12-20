@@ -147,7 +147,8 @@ static bool x64_is_barrier(const MInst *ins) {
 static bool x64_inst_reads_flags(const MInst *ins) {
     switch ((unsigned)ins->op) {
         case MI_X64_JCC: case MI_X64_SETCC: case MI_X64_CMOVCC:
-        case MI_X64_ADC_RR: case MI_X64_ADC_RI: case MI_X64_SBB_RR:
+        case MI_X64_ADC_RR: case MI_X64_ADC_RI:
+        case MI_X64_SBB_RR: case MI_X64_SBB_RI:
             return true;
         default:
             return false;
@@ -731,11 +732,27 @@ static bool x64_sw_match_cond_br(const MInst *ins, uint32_t *out_tgt_op_idx) {
 }
 
 static bool x64_sw_is_early_term(const MInst *ins) {
-    return ins->op == MI_X64_RET;
+    return ins->op == MI_X64_RET && !ins->is_volatile;
+}
+
+static bool x64_sw_is_uncond_term(MOpcode lop) {
+    return lop == MI_X64_JMP || lop == MI_X64_RET ||
+           lop == MI_X64_TAIL_JMP || lop == MI_X64_TAIL_JMP_IND ||
+           lop == MI_X64_SWITCH_TBL || lop == MI_X64_UD2;
+}
+
+static bool x64_sw_reject_func_inst(const MInst *ins) {
+    return ((ins->op == MI_X64_CALL || ins->op == MI_X64_CALL_IND) && ins->aux_id != 0u) ||
+           (ins->op == MI_X64_SYM_ADDR && ins->op_count >= 2u &&
+            ins->ops[1].kind == MOP_SYM && ins->ops[1].u.sym.name &&
+            strncmp(ins->ops[1].u.sym.name, "__pir_lsda_", 11) == 0);
 }
 
 static bool x64_try_shrink_wrap(MFunc *mf, bool omit_fp, bool has_dbg, bool is_win64,
-                                bool need_stack_realign, int probe_mode) {
+                                bool need_stack_realign, int probe_mode,
+                                uint32_t *out_prologue_blk, uint32_t *out_first_early_blk) {
+    *out_prologue_blk    = 0u;
+    *out_first_early_blk = UINT32_MAX;
     if (omit_fp || has_dbg || mf->dbg_vars.len > 0u || need_stack_realign ||
         probe_mode != 0 || mf->is_variadic || mf->has_alloca_dyn ||
         mf->has_returns_twice_call || mf->x64_uses_wide_vec || mf->x64_ret_wide_vec ||
@@ -747,7 +764,7 @@ static bool x64_try_shrink_wrap(MFunc *mf, bool omit_fp, bool has_dbg, bool is_w
         .max_b0              = 24u,
         .max_early           = 8u,
         .max_copies          = 8u,
-        .max_chain           = 1u,
+        .max_chain           = 12u,
         .max_gp_regs         = 16u,
         .mov_rr_op           = MI_X64_MOV_RR,
         .check_copy_width    = true,
@@ -765,11 +782,11 @@ static bool x64_try_shrink_wrap(MFunc *mf, bool omit_fp, bool has_dbg, bool is_w
         .inst_allowed        = x64_sw_inst_allowed,
         .match_cond_br       = x64_sw_match_cond_br,
         .is_early_term       = x64_sw_is_early_term,
-        .is_uncond_term      = NULL,
-        .reject_func_inst    = NULL,
+        .is_uncond_term      = x64_sw_is_uncond_term,
+        .reject_func_inst    = x64_sw_reject_func_inst,
         .reg_dead_on_entry   = NULL,
     };
-    return pir_frame_try_shrink_wrap(mf, &spec, NULL, NULL);
+    return pir_frame_try_shrink_wrap(mf, &spec, out_prologue_blk, out_first_early_blk);
 }
 
 bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
@@ -1002,13 +1019,13 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
     bool slot_base_via_spill = (need_stack_realign && mf->has_alloca_dyn);
     int64_t inarg_base_off = omit_fp ? (8 + (int64_t)push_bytes) : 16;
 
-    bool shrink_wrapped = x64_try_shrink_wrap(mf, omit_fp, has_dbg, is_win64,
-                                              need_stack_realign, probe_mode);
-    uint32_t prologue_blk  = shrink_wrapped ? 2u : 0u;
-    uint32_t early_ret_blk = shrink_wrapped ? 1u : UINT32_MAX;
+    uint32_t prologue_blk = 0u, first_early_blk = UINT32_MAX;
+    (void)x64_try_shrink_wrap(mf, omit_fp, has_dbg, is_win64,
+                              need_stack_realign, probe_mode,
+                              &prologue_blk, &first_early_blk);
 
     /* 3. Rewrite every block: prepend prologue in prologue_blk, expand pseudo-ops,
-     *    expand epilogue before RET (except in early_ret_blk). */
+     *    expand epilogue before RET (except in early_ret blocks). */
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
         MBlock *blk = &mf->blocks.data[b];
         MInstVec out = {0};
@@ -1395,7 +1412,7 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                 PIR_VEC_PUSH(&out, minst_make(MI_X64_VZEROUPPER, 0u, loc));
             }
             if (ins.op == MI_X64_RET || ins.op == MI_X64_TAIL_JMP || ins.op == MI_X64_TAIL_JMP_IND) {
-                if (b == early_ret_blk && ins.op == MI_X64_RET) {
+                if (b >= first_early_blk && b < prologue_blk && ins.op == MI_X64_RET) {
                     PIR_VEC_PUSH(&out, ins);
                     continue;
                 }

@@ -92,6 +92,7 @@ static bool s390x_is_pure_def(const MInst *ins) {
         case MI_T2_ASR:
         case MI_T2_ASRI:
         case MI_T2_NEG:
+        case MI_T2_BITOP:
             return true;
         default:
             return false;

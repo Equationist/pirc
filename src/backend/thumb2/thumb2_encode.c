@@ -784,7 +784,7 @@ static uint64_t t2_inst_max_bytes(const MFunc *mf, const MInst *mi) {
         case MI_T2_PUSH: case MI_T2_POP: case MI_T2_VPUSH: case MI_T2_VPOP:
         case MI_T2_VMOV_F: case MI_T2_VMOV_G2S: case MI_T2_VMOV_S2G:
         case MI_T2_VMOV_G2D: case MI_T2_VMOV_D2G: case MI_T2_UNPACK_S:
-        case MI_T2_FADD: case MI_T2_FSUB: case MI_T2_FMUL: case MI_T2_FDIV:
+        case MI_T2_FADD: case MI_T2_FSUB: case MI_T2_FMUL: case MI_T2_FDIV: case MI_T2_FMADD:
         case MI_T2_FNEG: case MI_T2_FABS: case MI_T2_FSQRT: case MI_T2_FCVT_F2F:
         case MI_T2_DMB: case MI_T2_B: case MI_T2_CALL:
         case MI_T2_RET: case MI_T2_TRAP:
@@ -1732,6 +1732,29 @@ static bool encode_inst(T2EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 uint32_t sm = snum(ins->ops[2].u.preg);
                 emit32_t2(ctx, (uint16_t)(op1 | ((sd & 1u) << 6u) | (sn >> 1u)),
                                (uint16_t)(((sd >> 1u) << 12u) | 0x0A00u | sub_bit
+                                          | ((sn & 1u) << 7u) | ((sm & 1u) << 5u) | (sm >> 1u)));
+            }
+            return true;
+        }
+
+        case MI_T2_FMADD: {
+            /* aux_id: 0=vfma (+a*b+acc, 0xEEA0 op3=0), 1=vfms (-a*b+acc, 0xEEA0 op3=1),
+             *         2=vfnma (-a*b-acc, 0xEE90 op3=1), 3=vfnms (+a*b-acc, 0xEE90 op3=0) */
+            uint32_t kind = ins->aux_id & 3u;
+            uint16_t op1 = (kind < 2u) ? 0xEEA0u : 0xEE90u;
+            uint16_t op3 = (kind == 1u || kind == 2u) ? 0x0040u : 0x0000u;
+            if (ins->width == 8u) {
+                uint32_t dd = dnum(ins->ops[0].u.preg);
+                uint32_t dn = dnum(ins->ops[1].u.preg);
+                uint32_t dm = dnum(ins->ops[2].u.preg);
+                emit32_t2(ctx, (uint16_t)(op1 | dn),
+                               (uint16_t)((dd << 12u) | 0x0B00u | op3 | dm));
+            } else {
+                uint32_t sd = snum(ins->ops[0].u.preg);
+                uint32_t sn = snum(ins->ops[1].u.preg);
+                uint32_t sm = snum(ins->ops[2].u.preg);
+                emit32_t2(ctx, (uint16_t)(op1 | ((sd & 1u) << 6u) | (sn >> 1u)),
+                               (uint16_t)(((sd >> 1u) << 12u) | 0x0A00u | op3
                                           | ((sn & 1u) << 7u) | ((sm & 1u) << 5u) | (sm >> 1u)));
             }
             return true;

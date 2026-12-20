@@ -606,6 +606,27 @@ static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
         }
 
+        case MI_T2_ST_IDX: {
+            uint32_t s   = gp_num(ins->ops[0].u.preg);
+            uint32_t br  = gp_num(ins->ops[1].u.preg);
+            uint32_t xr  = gp_num(ins->ops[2].u.preg);
+            int64_t disp = ins->ops[3].u.imm;
+            bool rx      = (disp >= 0 && disp <= 4095);
+            if (ins->width == 1u) {
+                if (rx) enc_rx_rs(ctx, 0x42u, s, xr, br, (uint32_t)disp);        /* stc  */
+                else    enc_rxy_rsy(ctx, 0xE3u, s, xr, br, disp, 0x72u);         /* stcy */
+            } else if (ins->width == 2u) {
+                if (rx) enc_rx_rs(ctx, 0x40u, s, xr, br, (uint32_t)disp);        /* sth  */
+                else    enc_rxy_rsy(ctx, 0xE3u, s, xr, br, disp, 0x70u);         /* sthy */
+            } else if (ins->width == 4u) {
+                if (rx) enc_rx_rs(ctx, 0x50u, s, xr, br, (uint32_t)disp);        /* st   */
+                else    enc_rxy_rsy(ctx, 0xE3u, s, xr, br, disp, 0x50u);         /* sty  */
+            } else {
+                enc_rxy_rsy(ctx, 0xE3u, s, xr, br, disp, 0x24u);                 /* stg  */
+            }
+            return true;
+        }
+
         case MI_T2_VLD: {
             uint32_t d   = fp_num(ins->ops[0].u.preg);
             int64_t imm  = 0;
@@ -1067,6 +1088,78 @@ static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             } else {
                 enc_rr(ctx, 0x28u, d, a);                               /* ldr d, a */
                 enc_rre(ctx, op2, d, b);
+            }
+            return true;
+        }
+
+        case MI_T2_FMADD: {
+            bool is_d = (ins->width == 8u);
+            uint16_t op16 = (ins->aux_id == 1u) ? (is_d ? 0xB31Fu /* msdbr */ : 0xB30Fu /* msebr */)
+                                                : (is_d ? 0xB31Eu /* madbr */ : 0xB30Eu /* maebr */);
+            enc_rrf(ctx, op16, fp_num(ins->ops[0].u.preg), 0u,
+                    fp_num(ins->ops[1].u.preg), fp_num(ins->ops[2].u.preg));
+            return true;
+        }
+
+        case MI_T2_BITOP: {
+            uint32_t d = gp_num(ins->ops[0].u.preg);
+            uint32_t s = gp_num(ins->ops[1].u.preg);
+            if (ins->aux_id == 0u) {
+                /* CLZ via flogr %r0, rs (clobbers %r0:%r1) */
+                if (ins->width == 8u) {
+                    enc_rre(ctx, 0xB983u, Z_R0, s);                              /* flogr %r0, s */
+                } else {
+                    uint16_t zop = (ins->width == 1u) ? 0xB984u /* llgcr */
+                                 : (ins->width == 2u) ? 0xB985u /* llghr */ : 0xB916u /* llgfr */;
+                    int16_t adj  = (ins->width == 1u) ? -56 : (ins->width == 2u) ? -48 : -32;
+                    enc_rre(ctx, zop, Z_R0, s);
+                    enc_rre(ctx, 0xB983u, Z_R0, Z_R0);                           /* flogr %r0, %r0 */
+                    enc_ri(ctx, 0xA7u, Z_R0, 0xBu, (uint16_t)adj);               /* aghi %r0, adj */
+                }
+                enc_rre(ctx, 0xB904u, d, Z_R0);                                  /* lgr d, %r0 */
+            } else if (ins->aux_id == 4u) {
+                /* POPCNT via z13 per-byte popcnt + horizontal byte sum */
+                if (ins->width == 1u) {
+                    enc_rre(ctx, 0xB984u, Z_R0, s);                              /* llgcr %r0, s */
+                    enc_rre(ctx, 0xB9E1u, Z_R0, Z_R0);                           /* popcnt %r0, %r0 */
+                    enc_rre(ctx, 0xB904u, d, Z_R0);                              /* lgr d, %r0 */
+                } else if (ins->width == 2u) {
+                    enc_rre(ctx, 0xB985u, Z_R0, s);                              /* llghr %r0, s */
+                    enc_rre(ctx, 0xB9E1u, Z_R0, Z_R0);                           /* popcnt %r0, %r0 */
+                    enc_rxy_rsy(ctx, 0xEBu, Z_R1, Z_R0, 0u, 8, 0x0Cu);           /* srlg %r1, %r0, 8 */
+                    enc_rre(ctx, 0xB90Au, Z_R0, Z_R1);                           /* algr %r0, %r1 */
+                    enc_rre(ctx, 0xB984u, Z_R0, Z_R0);                           /* llgcr %r0, %r0 */
+                    enc_rre(ctx, 0xB904u, d, Z_R0);                              /* lgr d, %r0 */
+                } else if (ins->width == 4u) {
+                    enc_rre(ctx, 0xB916u, Z_R0, s);                              /* llgfr %r0, s */
+                    enc_rre(ctx, 0xB9E1u, Z_R0, Z_R0);                           /* popcnt %r0, %r0 */
+                    enc_rxy_rsy(ctx, 0xEBu, Z_R1, Z_R0, 0u, 16, 0x0Cu);          /* srlg %r1, %r0, 16 */
+                    enc_rre(ctx, 0xB90Au, Z_R0, Z_R1);                           /* algr %r0, %r1 */
+                    enc_rxy_rsy(ctx, 0xEBu, Z_R1, Z_R0, 0u, 8, 0x0Cu);           /* srlg %r1, %r0, 8 */
+                    enc_rre(ctx, 0xB90Au, Z_R0, Z_R1);                           /* algr %r0, %r1 */
+                    enc_rre(ctx, 0xB984u, Z_R0, Z_R0);                           /* llgcr %r0, %r0 */
+                    enc_rre(ctx, 0xB904u, d, Z_R0);                              /* lgr d, %r0 */
+                } else {
+                    enc_rre(ctx, 0xB9E1u, Z_R0, s);                              /* popcnt %r0, s */
+                    enc_rxy_rsy(ctx, 0xEBu, Z_R1, Z_R0, 0u, 32, 0x0Cu);          /* srlg %r1, %r0, 32 */
+                    enc_rre(ctx, 0xB90Au, Z_R0, Z_R1);                           /* algr %r0, %r1 */
+                    enc_rxy_rsy(ctx, 0xEBu, Z_R1, Z_R0, 0u, 16, 0x0Cu);          /* srlg %r1, %r0, 16 */
+                    enc_rre(ctx, 0xB90Au, Z_R0, Z_R1);                           /* algr %r0, %r1 */
+                    enc_rxy_rsy(ctx, 0xEBu, Z_R1, Z_R0, 0u, 8, 0x0Cu);           /* srlg %r1, %r0, 8 */
+                    enc_rre(ctx, 0xB90Au, Z_R0, Z_R1);                           /* algr %r0, %r1 */
+                    enc_rre(ctx, 0xB984u, Z_R0, Z_R0);                           /* llgcr %r0, %r0 */
+                    enc_rre(ctx, 0xB904u, d, Z_R0);                              /* lgr d, %r0 */
+                }
+            } else {
+                /* BSWAP via lrvgr / lrvr (+ srl 16 for i16) */
+                if (ins->width == 8u) {
+                    enc_rre(ctx, 0xB90Fu, d, s);                                 /* lrvgr d, s */
+                } else if (ins->width == 4u) {
+                    enc_rre(ctx, 0xB91Fu, d, s);                                 /* lrvr d, s */
+                } else {
+                    enc_rre(ctx, 0xB91Fu, d, s);                                 /* lrvr d, s */
+                    enc_rx_rs(ctx, 0x88u, d, 0u, 0u, 16u);                       /* srl d, 16 */
+                }
             }
             return true;
         }
@@ -1604,6 +1697,47 @@ static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 }
                 if (vd != 0u) enc_vrr_a(ctx, 0u, 18u, 0u, 0u, 0u, 0x56u);
                 if (vd != 1u) enc_vrr_a(ctx, 1u, 19u, 0u, 0u, 0u, 0x56u);
+                enc_vrr_a(ctx, vd, 20u, 0u, 0u, 0u, 0x56u);
+            }
+            return true;
+        }
+
+        case MI_VEC_FMA: {
+            uint32_t vd = fp_num(ins->ops[0].u.preg);
+            uint32_t va = fp_num(ins->ops[1].u.preg);
+            uint32_t vb = fp_num(ins->ops[2].u.preg);
+            if (ins->arr == MARR_2D) {
+                /* vfmadb vd, va, vb, vd (VRR-e with m6=3: 0xE7 | V1:4 | V2:4 | V3:4 | M6:4 | 0:8 | V4:4 | RXB:4 | 0x8F) */
+                uint16_t hi = (uint16_t)((0xE7u << 8u) | ((vd & 15u) << 4u) | (va & 15u));
+                uint32_t lo = ((vb & 15u) << 28u) | (3u << 24u) | ((vd & 15u) << 12u)
+                            | (v_rxb(vd, va, vb, vd) << 8u) | 0x8Fu;
+                emit48(ctx, hi, lo);
+            } else {
+                /* Strict z13 (no z14 vfmasb): lane-wise scalar maebr via vrepf + vmrhf/vmrhg. */
+                enc_vrr_a(ctx, 16u, va, 0u, 0u, 0u, 0x56u);
+                enc_vrr_a(ctx, 17u, vb, 0u, 0u, 0u, 0x56u);
+                enc_vrr_a(ctx, 23u, vd, 0u, 0u, 0u, 0x56u);
+                if (vd != 0u) enc_vrr_a(ctx, 18u, 0u, 0u, 0u, 0u, 0x56u);
+                if (vd != 1u) enc_vrr_a(ctx, 19u, 1u, 0u, 0u, 0u, 0x56u);
+                if (vd != 2u) enc_vrr_a(ctx, 22u, 2u, 0u, 0u, 0u, 0x56u);
+                enc_vrep(ctx, 0u, 23u, 0u, 2u); enc_vrep(ctx, 1u, 16u, 0u, 2u); enc_vrep(ctx, 2u, 17u, 0u, 2u);
+                enc_rrf(ctx, 0xB30Eu, 0u, 0u, 1u, 2u); /* maebr %f0, %f1, %f2 */
+                enc_vrr_a(ctx, 20u, 0u, 0u, 0u, 0u, 0x56u);
+                enc_vrep(ctx, 0u, 23u, 1u, 2u); enc_vrep(ctx, 1u, 16u, 1u, 2u); enc_vrep(ctx, 2u, 17u, 1u, 2u);
+                enc_rrf(ctx, 0xB30Eu, 0u, 0u, 1u, 2u);
+                enc_vrr_c(ctx, 20u, 20u, 0u, 2u, 0u, 0u, 0x61u); /* vmrhf */
+                if (ins->arr == MARR_4S) {
+                    enc_vrep(ctx, 0u, 23u, 2u, 2u); enc_vrep(ctx, 1u, 16u, 2u, 2u); enc_vrep(ctx, 2u, 17u, 2u, 2u);
+                    enc_rrf(ctx, 0xB30Eu, 0u, 0u, 1u, 2u);
+                    enc_vrr_a(ctx, 21u, 0u, 0u, 0u, 0u, 0x56u);
+                    enc_vrep(ctx, 0u, 23u, 3u, 2u); enc_vrep(ctx, 1u, 16u, 3u, 2u); enc_vrep(ctx, 2u, 17u, 3u, 2u);
+                    enc_rrf(ctx, 0xB30Eu, 0u, 0u, 1u, 2u);
+                    enc_vrr_c(ctx, 21u, 21u, 0u, 2u, 0u, 0u, 0x61u); /* vmrhf */
+                    enc_vrr_c(ctx, 20u, 20u, 21u, 3u, 0u, 0u, 0x61u); /* vmrhg */
+                }
+                if (vd != 0u) enc_vrr_a(ctx, 0u, 18u, 0u, 0u, 0u, 0x56u);
+                if (vd != 1u) enc_vrr_a(ctx, 1u, 19u, 0u, 0u, 0u, 0x56u);
+                if (vd != 2u) enc_vrr_a(ctx, 2u, 22u, 0u, 0u, 0u, 0x56u);
                 enc_vrr_a(ctx, vd, 20u, 0u, 0u, 0u, 0x56u);
             }
             return true;

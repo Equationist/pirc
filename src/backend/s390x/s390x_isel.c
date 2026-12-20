@@ -256,6 +256,49 @@ static int64_t s390_ptr_add_imm(const PirInst *pa) {
     return (int64_t)s390_ext_imm(raw, s390_val_width(pa->ty), true);
 }
 
+/* Match GP indexed addressing `ptr_add(base, idx)` or `ptr_add(ptr_add(base, idx), simm20)`
+ * for single-use same-block RX/RXY `disp(idx, base)` loads/stores (MI_T2_LD_IDX / MI_T2_ST_IDX). */
+static bool s390_match_idx_addr(const S390xISelCtx *c, const PirOperand *op, uint32_t cur_blk,
+                                PirOperand *out_base, PirOperand *out_idx, uint8_t *out_idx_w,
+                                int64_t *out_disp, uint32_t *out_pdef_iid, uint32_t *out_p2_iid) {
+    uint32_t nv = c->fn->values.len;
+    if (!op || op->kind != PIR_OPER_VAL || op->u.val >= nv || !c->val_def) return false;
+    PirValueId pv = s390_canon(c, op->u.val);
+    const PirInst *pdef = c->val_def[pv];
+    if (!pdef || pdef->op != PIR_OP_PTR_ADD || c->val_def_blk[pv] != cur_blk || c->use_count[pv] != 1u) {
+        return false;
+    }
+    uint32_t pdef_iid = (uint32_t)(pdef - c->fn->insts.data);
+    if (pdef->operands[1].kind == PIR_OPER_VAL) {
+        if (out_base)     *out_base     = pdef->operands[0];
+        if (out_idx)      *out_idx      = pdef->operands[1];
+        if (out_idx_w)    *out_idx_w    = s390_val_width(pdef->ty);
+        if (out_disp)     *out_disp     = 0;
+        if (out_pdef_iid) *out_pdef_iid = pdef_iid;
+        if (out_p2_iid)   *out_p2_iid   = PIR_INVALID_ID;
+        return true;
+    }
+    if (pdef->operands[1].kind == PIR_OPER_IMM_INT &&
+        pdef->operands[0].kind == PIR_OPER_VAL && pdef->operands[0].u.val < nv) {
+        int64_t disp = s390_ptr_add_imm(pdef);
+        if (s390_fits_s20(disp)) {
+            PirValueId p2v = s390_canon(c, pdef->operands[0].u.val);
+            const PirInst *p2 = c->val_def[p2v];
+            if (p2 && p2->op == PIR_OP_PTR_ADD && p2->operands[1].kind == PIR_OPER_VAL &&
+                c->val_def_blk[p2v] == cur_blk && c->use_count[p2v] == 1u) {
+                if (out_base)     *out_base     = p2->operands[0];
+                if (out_idx)      *out_idx      = p2->operands[1];
+                if (out_idx_w)    *out_idx_w    = s390_val_width(p2->ty);
+                if (out_disp)     *out_disp     = disp;
+                if (out_pdef_iid) *out_pdef_iid = pdef_iid;
+                if (out_p2_iid)   *out_p2_iid   = (uint32_t)(p2 - c->fn->insts.data);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /* Resolve a pointer operand to (alloca_slot + off) or (base_reg + simm20). */
 static bool s390_resolve_addr(S390xISelCtx *c, const PirOperand *op,
                               uint32_t *out_slot, MVReg *out_base, int64_t *out_off, uint32_t loc) {
@@ -675,6 +718,20 @@ static void emit_arith_trap(S390xISelCtx *c, PirOpcode op, MVReg dst,
 
 static void emit_s390_load(S390xISelCtx *c, MVReg dst, const PirOperand *ptr_op,
                            uint8_t w, bool is_fp, bool is_signed, uint32_t loc) {
+    if (!is_fp) {
+        PirOperand b_op, x_op;
+        uint8_t xw = 8u;
+        int64_t disp = 0;
+        if (s390_match_idx_addr(c, ptr_op, c->cur_pblk, &b_op, &x_op, &xw, &disp, NULL, NULL)) {
+            MVReg br = mat_op(c, &b_op, loc);
+            MVReg xr = (xw < 8u) ? mat_ext(c, &x_op, xw, true, loc) : mat_op(c, &x_op, loc);
+            MInst ld = minst_make_4(MI_T2_LD_IDX, w, loc,
+                mop_vreg_def(dst), mop_vreg_use(br), mop_vreg_use(xr), mop_imm(disp));
+            ld.is_signed = is_signed;
+            emit(c, ld);
+            return;
+        }
+    }
     uint32_t slot = UINT32_MAX;
     MVReg base = MVREG_NONE;
     int64_t off = 0;
@@ -906,6 +963,18 @@ static void isel_inst(S390xISelCtx *c, PirInstId iid, const PirInst *inst) {
             uint8_t sw = s390_val_width(inst->operands[0].type);
             MVReg val = mat_op(c, &inst->operands[0], loc);
             bool is_fp = pir_isel_is_fp_type(inst->operands[0].type);
+            if (!is_fp) {
+                PirOperand b_op, x_op;
+                uint8_t xw = 8u;
+                int64_t disp = 0;
+                if (s390_match_idx_addr(c, &inst->operands[1], c->cur_pblk, &b_op, &x_op, &xw, &disp, NULL, NULL)) {
+                    MVReg br = mat_op(c, &b_op, loc);
+                    MVReg xr = (xw < 8u) ? mat_ext(c, &x_op, xw, true, loc) : mat_op(c, &x_op, loc);
+                    emit(c, minst_make_4(MI_T2_ST_IDX, sw, loc,
+                        mop_vreg_use(val), mop_vreg_use(br), mop_vreg_use(xr), mop_imm(disp)));
+                    break;
+                }
+            }
             uint32_t slot = UINT32_MAX;
             MVReg base = MVREG_NONE;
             int64_t off = 0;
@@ -1061,7 +1130,7 @@ static void isel_inst(S390xISelCtx *c, PirInstId iid, const PirInst *inst) {
                 emit_bci_trap(c, b, (int64_t)bits, MCOND_CS, loc);
             }
             MVReg cnt = b;
-            if (w < 8u) {
+            if (w < 8u && (inst->flags & PIR_FLAG_UNSAFE) == 0u) {
                 cnt = new_gp(c);
                 emit(c, minst_make_3(MI_T2_ANDI, 8u, loc, mop_vreg_def(cnt), mop_vreg_use(b), mop_imm((int64_t)mask)));
             }
@@ -1332,6 +1401,69 @@ static void isel_inst(S390xISelCtx *c, PirInstId iid, const PirInst *inst) {
             MVReg dst = c->val_vreg[inst->results[0]];
             MVReg a = mat_op(c, &inst->operands[0], loc);
             emit(c, minst_make_2(MI_T2_FNEG, w, loc, mop_vreg_def(dst), mop_vreg_use(a)));
+            break;
+        }
+
+        case PIR_OP_FMA: {
+            MVReg dst = c->val_vreg[inst->results[0]];
+            MVReg a   = mat_op(c, &inst->operands[0], loc);
+            MVReg b   = mat_op(c, &inst->operands[1], loc);
+            MVReg cv  = mat_op(c, &inst->operands[2], loc);
+            emit(c, minst_make_2(MI_COPY, w, loc, mop_vreg_def(dst), mop_vreg_use(cv)));
+            emit(c, minst_make_3(MI_T2_FMADD, w, loc,
+                mop_vreg_defuse(dst), mop_vreg_use(a), mop_vreg_use(b)));
+            break;
+        }
+
+        case PIR_OP_CLZ: {
+            MVReg dst = c->val_vreg[inst->results[0]];
+            MVReg a   = mat_op(c, &inst->operands[0], loc);
+            MInst m   = minst_make_2(MI_T2_BITOP, w, loc, mop_vreg_def(dst), mop_vreg_use(a));
+            m.aux_id  = 0u; /* flogr */
+            emit(c, m);
+            break;
+        }
+
+        case PIR_OP_CTZ: {
+            /* Branchless ctz via flogr: 64 - clz64((v - 1) & ~v), with guard bit at (1ULL << bits) for w < 8. */
+            MVReg dst = c->val_vreg[inst->results[0]];
+            MVReg v   = (w < 8u) ? mat_ext(c, &inst->operands[0], w, false, loc)
+                                 : mat_op(c, &inst->operands[0], loc);
+            if (w < 8u) {
+                MVReg gb = new_gp(c), vg = new_gp(c);
+                emit_li(c, gb, UINT64_C(1) << ((uint32_t)w * 8u), loc);
+                emit_bin_rr(c, MI_T2_OR, vg, v, gb, loc);
+                v = vg;
+            }
+            MVReg vm1 = new_gp(c), inv = new_gp(c), m1 = new_gp(c), msk = new_gp(c);
+            MVReg lz  = new_gp(c), c64 = new_gp(c);
+            emit(c, minst_make_3(MI_T2_ADDI, 8u, loc, mop_vreg_def(vm1), mop_vreg_use(v), mop_imm(-1)));
+            emit_li(c, m1, UINT64_MAX, loc);
+            emit_bin_rr(c, MI_T2_XOR, inv, v, m1, loc);
+            emit_bin_rr(c, MI_T2_AND, msk, vm1, inv, loc);
+            MInst clz = minst_make_2(MI_T2_BITOP, 8u, loc, mop_vreg_def(lz), mop_vreg_use(msk));
+            clz.aux_id = 0u;
+            emit(c, clz);
+            emit_li(c, c64, 64u, loc);
+            emit_bin_rr(c, MI_T2_SUB, dst, c64, lz, loc);
+            break;
+        }
+
+        case PIR_OP_POPCNT: {
+            MVReg dst = c->val_vreg[inst->results[0]];
+            MVReg a   = mat_op(c, &inst->operands[0], loc);
+            MInst m   = minst_make_2(MI_T2_BITOP, w, loc, mop_vreg_def(dst), mop_vreg_use(a));
+            m.aux_id  = 4u; /* z13 popcnt + horizontal byte sum */
+            emit(c, m);
+            break;
+        }
+
+        case PIR_OP_BSWAP: {
+            MVReg dst = c->val_vreg[inst->results[0]];
+            MVReg a   = mat_op(c, &inst->operands[0], loc);
+            MInst m   = minst_make_2(MI_T2_BITOP, w, loc, mop_vreg_def(dst), mop_vreg_use(a));
+            m.aux_id  = 2u; /* lrvgr / lrvr */
+            emit(c, m);
             break;
         }
 
@@ -1685,7 +1817,7 @@ static void isel_inst(S390xISelCtx *c, PirInstId iid, const PirInst *inst) {
         case PIR_OP_MIN_S: case PIR_OP_MIN_U: case PIR_OP_MAX_S: case PIR_OP_MAX_U:
         case PIR_OP_ADD_SAT_S: case PIR_OP_ADD_SAT_U: case PIR_OP_SUB_SAT_S: case PIR_OP_SUB_SAT_U:
         case PIR_OP_BITREV:
-        case PIR_OP_FMIN: case PIR_OP_FMAX: case PIR_OP_FMA:
+        case PIR_OP_FMIN: case PIR_OP_FMAX:
         case PIR_OP_FLOOR: case PIR_OP_CEIL: case PIR_OP_FTRUNC: case PIR_OP_ROUND:
         default:
             pir_diag_error(c->diag, inst->src_line, 0u,
@@ -1811,7 +1943,14 @@ static void s390_prescan_fusion(S390xISelCtx *c) {
             }
             if ((ins->op == PIR_OP_LOAD || ins->op == PIR_OP_STORE)) {
                 const PirOperand *pop = (ins->op == PIR_OP_LOAD) ? &ins->operands[0] : &ins->operands[1];
-                if (pop->kind == PIR_OPER_VAL && pop->u.val < nv) {
+                bool is_gp_mem = (ins->op == PIR_OP_LOAD)
+                    ? (ins->ty.kind == PIR_TYPE_SCALAR && !pir_isel_is_fp_type(ins->ty))
+                    : (ins->operands[0].type.kind == PIR_TYPE_SCALAR && !pir_isel_is_fp_type(ins->operands[0].type));
+                uint32_t idx_p1 = PIR_INVALID_ID, idx_p2 = PIR_INVALID_ID;
+                if (is_gp_mem && s390_match_idx_addr(c, pop, b, NULL, NULL, NULL, NULL, &idx_p1, &idx_p2)) {
+                    c->skip_inst[idx_p1] = true;
+                    if (idx_p2 != PIR_INVALID_ID) c->skip_inst[idx_p2] = true;
+                } else if (pop->kind == PIR_OPER_VAL && pop->u.val < nv) {
                     PirValueId pv = s390_canon(c, pop->u.val);
                     const PirInst *pdef = c->val_def[pv];
                     if (pdef && pdef->op == PIR_OP_PTR_ADD && pdef->operands[1].kind == PIR_OPER_IMM_INT &&

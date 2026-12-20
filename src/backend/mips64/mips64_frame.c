@@ -175,7 +175,7 @@ bool pir_mips64_frame_lower(MFunc *mf, PirDiag *diag) {
     (void)diag;
     if (mf->blocks.len == 0u) return true;
 
-    MPReg cs_gp[8];
+    MPReg cs_gp[9];
     uint32_t n_cs_gp = 0u;
     for (uint32_t r = 16u; r <= 23u; ++r) {
         if ((mf->used_callee_gp_mask & (1u << r)) != 0u) {
@@ -212,16 +212,19 @@ bool pir_mips64_frame_lower(MFunc *mf, PirDiag *diag) {
     uint64_t va_save_bytes = (min_home_reg < 8u) ? (uint64_t)(8u - min_home_reg) * 8u : 0u;
 
     bool use_fp  = mf->has_alloca_dyn || mf->is_variadic || has_reg_byval_home;
+    if (!use_fp && !has_reg_byval_home && (mf->used_callee_gp_mask & (1u << 30u)) != 0u) {
+        cs_gp[n_cs_gp++] = MIPS_FP_REG;
+    }
     bool save_ra = mf->has_calls;
     bool need_frame = mf->has_calls || use_fp || mf->slots.len > 0u ||
                       n_cs_gp > 0u || n_cs_fp > 0u || mf->max_out_args_bytes > 0u;
 
     uint64_t cur_neg = va_save_bytes;
     int64_t ra_off = 0, fp_off = 0;
-    int64_t cs_gp_off[8];
+    int64_t cs_gp_off[9];
     int64_t cs_fp_off[8];
 
-    bool save_cs_fp_16 = mf->has_vec || (mf->target && mf->target->caps.max_simd_bits >= 128u);
+    bool save_cs_fp_16 = mf->has_vec;
     uint8_t cs_fp_w = save_cs_fp_16 ? 16u : 8u;
 
     if (need_frame) {

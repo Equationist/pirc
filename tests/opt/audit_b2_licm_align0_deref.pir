@@ -22,7 +22,9 @@ loop (%i: i32, %acc: i32):
     %done = cmp_ge_s.i32 %i, %n
     br %done, exit(%acc), body
 body:
-    br %do_load, load_blk, skip_blk
+    %c32 = zext.i32 %do_load
+    %do_it = cmp_lt_s.i32 %i, %c32
+    br %do_it, load_blk, skip_blk
 load_blk:
     %v = load.i32 @g_align1, align 4
     %a1 = add.i32 %acc, %v
@@ -44,7 +46,9 @@ loop (%i: i32, %acc: i32):
     %done = cmp_ge_s.i32 %i, %n
     br %done, exit(%acc), body
 body:
-    br %do_load, load_blk, skip_blk
+    %c32 = zext.i32 %do_load
+    %do_it = cmp_lt_s.i32 %i, %c32
+    br %do_it, load_blk, skip_blk
 load_blk:
     %v = load.i32 %p, align 4
     %a1 = add.i32 %acc, %v

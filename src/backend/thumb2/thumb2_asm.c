@@ -324,7 +324,7 @@ static uint64_t t2_inst_max_bytes(const MFunc *mf, const MInst *mi) {
         case MI_T2_PUSH: case MI_T2_POP: case MI_T2_VPUSH: case MI_T2_VPOP:
         case MI_T2_VMOV_F: case MI_T2_VMOV_G2S: case MI_T2_VMOV_S2G:
         case MI_T2_VMOV_G2D: case MI_T2_VMOV_D2G: case MI_T2_UNPACK_S:
-        case MI_T2_FADD: case MI_T2_FSUB: case MI_T2_FMUL: case MI_T2_FDIV:
+        case MI_T2_FADD: case MI_T2_FSUB: case MI_T2_FMUL: case MI_T2_FDIV: case MI_T2_FMADD:
         case MI_T2_FNEG: case MI_T2_FABS: case MI_T2_FSQRT: case MI_T2_FCVT_F2F:
         case MI_T2_DMB: case MI_T2_B: case MI_T2_CALL:
         case MI_T2_RET: case MI_T2_TRAP:
@@ -1286,6 +1286,23 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             } else {
                 fprintf(out, "\t%s.f32 s%u, s%u, s%u\n", mn,
                         t2_s_reg(ins->ops[0].u.preg), t2_s_reg(ins->ops[1].u.preg), t2_s_reg(ins->ops[2].u.preg));
+            }
+            return;
+        }
+
+        case MI_T2_FMADD: {
+            static const char *const FMA_MN[4] = { "vfma", "vfms", "vfnma", "vfnms" };
+            const char *mn = FMA_MN[ins->aux_id & 3u];
+            if (ins->width == 8u) {
+                fprintf(out, "\t%s.f64 d%u, d%u, d%u\n", mn,
+                        t2_reg_num(ins->ops[0].u.preg),
+                        t2_reg_num(ins->ops[1].u.preg),
+                        t2_reg_num(ins->ops[2].u.preg));
+            } else {
+                fprintf(out, "\t%s.f32 s%u, s%u, s%u\n", mn,
+                        t2_s_reg(ins->ops[0].u.preg),
+                        t2_s_reg(ins->ops[1].u.preg),
+                        t2_s_reg(ins->ops[2].u.preg));
             }
             return;
         }

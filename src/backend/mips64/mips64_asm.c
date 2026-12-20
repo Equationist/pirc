@@ -383,7 +383,9 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         case MI_RV32_SLL: case MI_RV32_SRL: case MI_RV32_SRA: {
             bool w32 = (ins->width == 4u);
             const char *mn = (ins->op == MI_RV32_SLL) ? (w32 ? "sllv" : "dsllv")
-                           : (ins->op == MI_RV32_SRL) ? (w32 ? "srlv" : "dsrlv")
+                           : (ins->op == MI_RV32_SRL) ? (ins->aux_id == 1u
+                                                         ? (w32 ? "rotrv" : "drotrv")
+                                                         : (w32 ? "srlv"  : "dsrlv"))
                                                       : (w32 ? "srav" : "dsrav");
             fprintf(out, "\t%s %s, %s, %s\n", mn,
                     gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
@@ -426,6 +428,24 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                            : (ins->op == MI_RV32_SLTI)  ? "slti" : "sltiu";
             fprintf(out, "\t%s %s, %s, %" PRId64 "\n", mn,
                     gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), ins->ops[2].u.imm);
+            return;
+        }
+
+        case MI_T2_BITOP: {
+            const char *rd = gp_name(ins->ops[0].u.preg);
+            const char *rs = gp_name(ins->ops[1].u.preg);
+            if (ins->aux_id == 0u) {
+                fprintf(out, "\t%s %s, %s\n", (ins->width == 4u) ? "clz" : "dclz", rd, rs);
+            } else if (ins->aux_id == 2u) {
+                if (ins->width == 8u) {
+                    fprintf(out, "\tdsbh %s, %s\n\tdshd %s, %s\n", rd, rs, rd, rd);
+                } else {
+                    fprintf(out, "\twsbh %s, %s\n", rd, rs);
+                    if (ins->width == 4u) {
+                        fprintf(out, "\trotr %s, %s, 16\n", rd, rd);
+                    }
+                }
+            }
             return;
         }
 

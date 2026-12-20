@@ -454,7 +454,7 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             return;
         }
 
-        case MI_X64_ADD_RI: case MI_X64_SUB_RI: case MI_X64_ADC_RI:
+        case MI_X64_ADD_RI: case MI_X64_SUB_RI: case MI_X64_ADC_RI: case MI_X64_SBB_RI:
         case MI_X64_AND_RI: case MI_X64_OR_RI: case MI_X64_XOR_RI:
         case MI_X64_CMP_RI: case MI_X64_TEST_RI:
         case MI_X64_SHL_RI: case MI_X64_SHR_RI: case MI_X64_SAR_RI:
@@ -462,6 +462,7 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             const char *m = (ins->op == MI_X64_ADD_RI)  ? "add"
                           : (ins->op == MI_X64_SUB_RI)  ? "sub"
                           : (ins->op == MI_X64_ADC_RI)  ? "adc"
+                          : (ins->op == MI_X64_SBB_RI)  ? "sbb"
                           : (ins->op == MI_X64_AND_RI)  ? "and"
                           : (ins->op == MI_X64_OR_RI)   ? "or"
                           : (ins->op == MI_X64_XOR_RI)  ? "xor"
@@ -476,6 +477,15 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                     ins->ops[1].u.imm);
             return;
         }
+
+        case MI_X64_SHRD_RI:
+        case MI_X64_SHLD_RI:
+            fprintf(out, "\t%s %s, %s, %" PRId64 "\n",
+                    ins->op == MI_X64_SHRD_RI ? "shrd" : "shld",
+                    gp_name(ins->ops[0].u.preg, ins->width),
+                    gp_name(ins->ops[1].u.preg, ins->width),
+                    ins->ops[2].u.imm);
+            return;
 
         case MI_X64_ALU_RM:
         case MI_X64_ALU_RM_IDX: {

@@ -781,7 +781,18 @@ int main(int argc, char **argv) {
         for (uint32_t gi = 0u; gi < mod.globals.len; ++gi) {
             mod.globals.data[gi].has_extern_type = false;
         }
-        if (!pir_lower_module_ex(&mod, target_ptr, opt_level, &diag)) {
+        bool defer_ovf = (opt_level > 0) &&
+                         (!target_ptr->caps.has_ovf_ops || !target_ptr->caps.has_mul_wide);
+        PirTargetSpec lower_tspec = *target_ptr;
+        if (defer_ovf) {
+            lower_tspec.caps.has_ovf_ops = true;
+            pir_legalize_set_defer_ovf(true);
+        }
+        bool lowered_ok = pir_lower_module_ex(&mod, &lower_tspec, opt_level, &diag);
+        if (defer_ovf) {
+            pir_legalize_set_defer_ovf(false);
+        }
+        if (!lowered_ok) {
             rc = 1;
             goto cleanup;
         }

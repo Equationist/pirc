@@ -301,10 +301,28 @@ static bool t2_is_already_zext_subword_rec(const T2ISelCtx *c, const PirOperand 
     }
     const PirInst *d = &c->fn->insts.data[diid];
     switch ((unsigned)d->op) {
+        case PIR_OP_COPY:
+            return t2_is_already_zext_subword_rec(c, &d->operands[0], w, depth + 1u, vis, next_nvis);
         case PIR_OP_LOAD:
             return !pir_isel_is_fp_type(d->ty) && t2_val_width(d->ty) <= w && !c->load_signed_ext[diid];
         case PIR_OP_ATOMIC_LOAD:
             return t2_val_width(d->ty) <= w;
+        case PIR_OP_CLZ:
+        case PIR_OP_CTZ:
+        case PIR_OP_POPCNT:
+            return true;
+        case PIR_OP_BSWAP:
+            return t2_val_width(d->ty) == 2u && w == 2u;
+        case PIR_OP_DIV_U:
+            return t2_val_width(d->ty) <= w;
+        case PIR_OP_REM_U: {
+            if (t2_val_width(d->ty) <= w) return true;
+            uint32_t rk = 0u;
+            if (t2_try_eval_const_u32(c, &d->operands[1], &rk) && rk >= 1u && (rk - 1u) <= mask) {
+                return true;
+            }
+            return false;
+        }
         case PIR_OP_CMP_EQ:   case PIR_OP_CMP_NE:
         case PIR_OP_CMP_LT_S: case PIR_OP_CMP_LE_S: case PIR_OP_CMP_GT_S: case PIR_OP_CMP_GE_S:
         case PIR_OP_CMP_LT_U: case PIR_OP_CMP_LE_U: case PIR_OP_CMP_GT_U: case PIR_OP_CMP_GE_U:
@@ -323,13 +341,12 @@ static bool t2_is_already_zext_subword_rec(const T2ISelCtx *c, const PirOperand 
             }
             return true;
         }
-        case PIR_OP_AND:
-            if (d->operands[1].kind == PIR_OPER_IMM_INT &&
-                pir_isel_eval_imm_u32(&d->operands[1]) <= mask) {
+        case PIR_OP_AND: {
+            uint32_t ak = 0u;
+            if (t2_try_eval_const_u32(c, &d->operands[1], &ak) && ak <= mask) {
                 return true;
             }
-            if (d->operands[0].kind == PIR_OPER_IMM_INT &&
-                pir_isel_eval_imm_u32(&d->operands[0]) <= mask) {
+            if (t2_try_eval_const_u32(c, &d->operands[0], &ak) && ak <= mask) {
                 return true;
             }
             if (c->target->arch == PIR_ARCH_THUMB2) {
@@ -337,14 +354,31 @@ static bool t2_is_already_zext_subword_rec(const T2ISelCtx *c, const PirOperand 
                        t2_is_already_zext_subword_rec(c, &d->operands[1], w, depth + 1u, vis, next_nvis);
             }
             return false;
-        case PIR_OP_SHR:
+        }
+        case PIR_OP_SHL: {
+            if (c->target->arch == PIR_ARCH_THUMB2 && w == 2u) {
+                uint32_t sh = 0u;
+                if (t2_try_eval_const_u32(c, &d->operands[1], &sh) && sh <= 8u &&
+                    t2_is_already_zext_subword_rec(c, &d->operands[0], 1u, depth + 1u, vis, next_nvis)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        case PIR_OP_SHR: {
             if (c->target->arch != PIR_ARCH_THUMB2) return false;
-            if (t2_val_width(d->ty) <= w) return true;
-            if (d->operands[1].kind == PIR_OPER_IMM_INT && t2_val_width(d->ty) == 4u) {
-                uint32_t sh = pir_isel_eval_imm_u32(&d->operands[1]) & 31u;
-                if ((w == 1u && sh >= 24u) || (w == 2u && sh >= 16u)) return true;
+            uint8_t sw = t2_val_width(d->ty);
+            if (sw <= w) return true;
+            uint32_t sh = 0u;
+            if (t2_try_eval_const_u32(c, &d->operands[1], &sh)) {
+                if (sw == 2u && w == 1u && (sh & 15u) >= 8u) return true;
+                if (sw == 4u) {
+                    sh &= 31u;
+                    if ((w == 1u && sh >= 24u) || (w == 2u && sh >= 16u)) return true;
+                }
             }
             return t2_is_already_zext_subword_rec(c, &d->operands[0], w, depth + 1u, vis, next_nvis);
+        }
         case PIR_OP_OR:
         case PIR_OP_XOR:
             if (c->target->arch != PIR_ARCH_THUMB2) return false;
@@ -434,16 +468,21 @@ static bool t2_eval_const_u32(const T2ISelCtx *c, const PirOperand *op, uint32_t
 }
 
 static bool t2_try_mod_imm_select_arm(const T2ISelCtx *c, const PirOperand *op, uint32_t *out_imm) {
-    if (c->target->arch != PIR_ARCH_THUMB2) return false;
+    if (c->target->arch != PIR_ARCH_THUMB2 && c->target->arch != PIR_ARCH_ARM32) return false;
     uint32_t imm = 0u;
-    if (!t2_eval_const_u32(c, op, &imm) || !t2_isel_is_mod_imm(imm)) return false;
+    if (!t2_eval_const_u32(c, op, &imm)) return false;
+    if (c->target->arch == PIR_ARCH_ARM32) {
+        if (!arm32_isel_is_imm12(imm) && !arm32_isel_is_imm12(~imm)) return false;
+    } else {
+        if (!t2_isel_is_mod_imm(imm)) return false;
+    }
     if (out_imm) *out_imm = imm;
     return true;
 }
 
 static bool t2_match_and_shr_bit1(const T2ISelCtx *c, const PirInst *an,
                                   PirOperand *out_x, uint32_t *out_bit, PirInstId *out_sh_iid) {
-    if (c->target->arch != PIR_ARCH_THUMB2 || !c->val_def_inst ||
+    if ((c->target->arch != PIR_ARCH_THUMB2 && c->target->arch != PIR_ARCH_ARM32) || !c->val_def_inst ||
         an->op != PIR_OP_AND || t2_val_width(an->ty) != 4u || an->operand_count != 2u) {
         return false;
     }
@@ -463,7 +502,9 @@ static bool t2_match_and_shr_bit1(const T2ISelCtx *c, const PirInst *an,
     if ((sh->op == PIR_OP_SHR || sh->op == PIR_OP_SAR) &&
         !(sh->flags & PIR_FLAG_TRAP) && t2_val_width(sh->ty) == 4u &&
         sh->operand_count == 2u && t2_eval_const_u32(c, &sh->operands[1], &lsb) &&
-        lsb >= 1u && lsb <= 31u && t2_isel_is_mod_imm(1u << lsb)) {
+        lsb >= 1u && lsb <= 31u &&
+        (c->target->arch == PIR_ARCH_ARM32 ? arm32_isel_is_imm12(1u << lsb)
+                                           : t2_isel_is_mod_imm(1u << lsb))) {
         if (out_x)      *out_x      = sh->operands[0];
         if (out_bit)    *out_bit    = lsb;
         if (out_sh_iid) *out_sh_iid = siid;
@@ -472,15 +513,55 @@ static bool t2_match_and_shr_bit1(const T2ISelCtx *c, const PirInst *an,
     return false;
 }
 
-/* Match ARMv7-M ubfx rd, rn, #lsb, #width:
+/* Match ARMv7-M / ARM32 ubfx rd, rn, #lsb, #width:
  *   1) and.i32(shr.i32(x, lsb), (1<<w)-1)
- *   2) zext.i32(trunc.i8/i16(shr.i32(x, lsb))) */
+ *   2) zext.i32(trunc.i8/i16(shr.i32(x, lsb)))
+ *   3) shr.i8/i16(x, k) when x is not already zero-extended -> ubfx dst, x, #k, #(bits - k)
+ *   4) shr.i32(zext.i8/i16(x), k) when zext is single-use and x not already zext -> ubfx dst, x, #k, #(sw*8 - k) */
 static bool t2_match_ubfx(const T2ISelCtx *c, const PirInst *inst,
                           PirOperand *src_out, uint32_t *lsb_out, uint32_t *w_out,
                           PirInstId *shr_iid_out, PirInstId *trunc_iid_out) {
     if (!pir_arm_has_ubfx(c->target) || !c->val_def_inst) return false;
     *shr_iid_out   = PIR_INVALID_ID;
     *trunc_iid_out = PIR_INVALID_ID;
+    if (inst->op == PIR_OP_SHR && !(inst->flags & PIR_FLAG_TRAP) && inst->operand_count == 2u) {
+        uint8_t dw = t2_val_width(inst->ty);
+        uint32_t lsb = 0u;
+        if (!t2_eval_const_u32(c, &inst->operands[1], &lsb)) return false;
+        if (dw == 1u || dw == 2u) {
+            uint32_t bits = (uint32_t)dw * 8u;
+            lsb &= (bits - 1u);
+            if (lsb >= 1u && lsb < bits && !t2_is_already_zext_subword(c, &inst->operands[0], dw)) {
+                *src_out = inst->operands[0];
+                *lsb_out = lsb;
+                *w_out   = bits - lsb;
+                return true;
+            }
+            return false;
+        }
+        if (dw == 4u && inst->operands[0].kind == PIR_OPER_VAL) {
+            lsb &= 31u;
+            PirValueId zv = inst->operands[0].u.val;
+            PirInstId ziid = c->val_def_inst[zv];
+            if (ziid != PIR_INVALID_ID && c->val_uses && c->val_uses[zv] == 1u &&
+                !c->is_fusion_root[ziid]) {
+                const PirInst *ze = &c->fn->insts.data[ziid];
+                if (ze->op == PIR_OP_ZEXT && ze->operand_count == 1u) {
+                    uint8_t sw = t2_val_width(ze->operands[0].type);
+                    uint32_t bits = (uint32_t)sw * 8u;
+                    if ((sw == 1u || sw == 2u) && lsb >= 1u && lsb < bits &&
+                        !t2_is_already_zext_subword(c, &ze->operands[0], sw)) {
+                        *src_out       = ze->operands[0];
+                        *lsb_out       = lsb;
+                        *w_out         = bits - lsb;
+                        *trunc_iid_out = ziid;
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
     if (inst->op == PIR_OP_AND && t2_val_width(inst->ty) == 4u && inst->operand_count == 2u) {
         uint32_t mask = 0u;
         PirOperand sh_op;
@@ -737,7 +818,8 @@ static bool t2_match_ssat(const T2ISelCtx *c, uint32_t cur_blk, const PirInst *i
                           PirOperand *src_out, uint32_t *sat_out, uint32_t *asr_sh_out,
                           PirInstId *c1_out, PirInstId *s2_out,
                           PirInstId *c2_out, PirInstId *tr_out, PirInstId *asr_out) {
-    if (c->target->arch != PIR_ARCH_THUMB2 || !pir_arm_has_usat(c->target) || !c->val_def_inst) {
+    if ((c->target->arch != PIR_ARCH_THUMB2 && c->target->arch != PIR_ARCH_ARM32) ||
+        !pir_arm_has_usat(c->target) || !c->val_def_inst) {
         return false;
     }
     PirValueId x1 = PIR_INVALID_ID, x2 = PIR_INVALID_ID;
@@ -851,7 +933,8 @@ static bool t2_match_tst_cmp_select(const T2ISelCtx *c, uint32_t cur_blk,
                                     bool *out_rhs_is_imm,
                                     uint32_t *out_mask_imm,
                                     PirOperand *out_rhs_op) {
-    if (c->target->arch != PIR_ARCH_THUMB2 && c->target->arch != PIR_ARCH_THUMB1) return false;
+    if (c->target->arch != PIR_ARCH_THUMB2 && c->target->arch != PIR_ARCH_ARM32 &&
+        c->target->arch != PIR_ARCH_THUMB1) return false;
     if ((cmp->op != PIR_OP_CMP_EQ && cmp->op != PIR_OP_CMP_NE) ||
         !t2_op_is_zero_int(&cmp->operands[1]) ||
         cmp->operands[0].kind != PIR_OPER_VAL || !c->val_def_inst) {
@@ -933,7 +1016,9 @@ static bool t2_match_tst_cmp_select(const T2ISelCtx *c, uint32_t cur_blk,
                     uint32_t nm = m_imm << sh_k;
                     bool nm_ok = (c->target->arch == PIR_ARCH_THUMB2)
                                  ? t2_isel_is_mod_imm(nm)
-                                 : ((nm & (nm - 1u)) == 0u || nm <= 255u);
+                                 : (c->target->arch == PIR_ARCH_ARM32)
+                                   ? arm32_isel_is_imm12(nm)
+                                   : ((nm & (nm - 1u)) == 0u || nm <= 255u);
                     if (nm_ok) {
                         lhs_op    = *arm_op;
                         final_imm = nm;
@@ -947,6 +1032,8 @@ static bool t2_match_tst_cmp_select(const T2ISelCtx *c, uint32_t cur_blk,
 
     if (c->target->arch == PIR_ARCH_THUMB2) {
         if (!use_imm || !t2_isel_is_mod_imm(final_imm)) return false;
+    } else if (c->target->arch == PIR_ARCH_ARM32) {
+        if (use_imm && !arm32_isel_is_imm12(final_imm)) return false;
     } else {
         /* Thumb-1: inline immediate only if single-bit power-of-2 (1-insn lsls->N) or <= 255. */
         if (use_imm && final_imm > 255u && !(final_imm != 0u && (final_imm & (final_imm - 1u)) == 0u)) {
@@ -1470,8 +1557,8 @@ static bool t2_can_fuse_cmp_select(const T2ISelCtx *c, const PirInst *sel, const
     uint32_t n = 0u;
     ops[n++] = cmp->operands[0];
     if (!rhs_imm) ops[n++] = cmp->operands[1];
-    ops[n++] = sel->operands[1];
-    ops[n++] = sel->operands[2];
+    if (!t2_try_mod_imm_select_arm(c, &sel->operands[1], NULL)) ops[n++] = sel->operands[1];
+    if (!t2_try_mod_imm_select_arm(c, &sel->operands[2], NULL)) ops[n++] = sel->operands[2];
     /* If sub-word cmp needs extension into a fresh vreg, conservatively add 1. */
     if (cw < 4u) {
         if (is_s || !t2_is_already_zext_subword(c, &cmp->operands[0], cw)) return false;
@@ -1500,15 +1587,17 @@ static bool t2_try_eval_const_u32(const T2ISelCtx *c, const PirOperand *op, uint
 static bool t2_is_not_inst(const PirInst *inst) {
     if (inst->op == PIR_OP_NOT && inst->operands[0].kind == PIR_OPER_VAL) return true;
     if (inst->op == PIR_OP_XOR && inst->operand_count == 2u) {
+        uint8_t w = t2_val_width(inst->ty);
+        uint32_t full = (w == 1u) ? 0xFFu : (w == 2u) ? 0xFFFFu : 0xFFFFFFFFu;
         if (inst->operands[0].kind == PIR_OPER_VAL &&
-            inst->operands[1].kind == PIR_OPER_IMM_INT &&
-            pir_isel_eval_imm_u32(&inst->operands[1]) == 0xFFFFFFFFu) {
-            return true;
+            inst->operands[1].kind == PIR_OPER_IMM_INT) {
+            uint32_t v = pir_isel_eval_imm_u32(&inst->operands[1]);
+            if (v == 0xFFFFFFFFu || (v & full) == full) return true;
         }
         if (inst->operands[1].kind == PIR_OPER_VAL &&
-            inst->operands[0].kind == PIR_OPER_IMM_INT &&
-            pir_isel_eval_imm_u32(&inst->operands[0]) == 0xFFFFFFFFu) {
-            return true;
+            inst->operands[0].kind == PIR_OPER_IMM_INT) {
+            uint32_t v = pir_isel_eval_imm_u32(&inst->operands[0]);
+            if (v == 0xFFFFFFFFu || (v & full) == full) return true;
         }
     }
     return false;
@@ -1517,11 +1606,252 @@ static bool t2_is_not_inst(const PirInst *inst) {
 static const PirOperand *t2_not_src_op(const T2ISelCtx *c, PirInstId xiid) {
     const PirInst *xi = &c->fn->insts.data[xiid];
     if (xi->op == PIR_OP_NOT) return &xi->operands[0];
-    if (xi->operands[1].kind == PIR_OPER_IMM_INT &&
-        pir_isel_eval_imm_u32(&xi->operands[1]) == 0xFFFFFFFFu) {
-        return &xi->operands[0];
+    uint8_t w = t2_val_width(xi->ty);
+    uint32_t full = (w == 1u) ? 0xFFu : (w == 2u) ? 0xFFFFu : 0xFFFFFFFFu;
+    if (xi->operands[1].kind == PIR_OPER_IMM_INT) {
+        uint32_t v = pir_isel_eval_imm_u32(&xi->operands[1]);
+        if (v == 0xFFFFFFFFu || (v & full) == full) return &xi->operands[0];
     }
     return &xi->operands[1];
+}
+
+typedef struct {
+    PirInstId  fused_iids[16];
+    uint32_t   nfused;
+    PirInstId  ptr_add_iids[8];
+    uint32_t   nptr_add;
+    PirOperand base_op;
+    int64_t    base_disp;
+    bool       is_be;
+} T2LoadB32Match;
+
+static bool t2_peel_byte_ptr(const T2ISelCtx *c, const PirOperand *ptr_op,
+                             PirValueId *out_base_v, PirValueId *out_idx_v,
+                             int64_t *out_off, PirInstId *out_pa1, PirInstId *out_pa2) {
+    *out_base_v = PIR_INVALID_ID;
+    *out_idx_v  = PIR_INVALID_ID;
+    *out_off    = 0;
+    *out_pa1    = PIR_INVALID_ID;
+    *out_pa2    = PIR_INVALID_ID;
+    if (ptr_op->kind != PIR_OPER_VAL || !c->val_def_inst) return false;
+    PirValueId cur = ptr_op->u.val;
+    int64_t off = 0;
+    for (uint32_t step = 0u; step < 2u; ++step) {
+        PirInstId pi = c->val_def_inst[cur];
+        if (pi == PIR_INVALID_ID) break;
+        const PirInst *pa = &c->fn->insts.data[pi];
+        if (pa->op != PIR_OP_PTR_ADD || pa->operand_count != 2u ||
+            pa->operands[0].kind != PIR_OPER_VAL) break;
+        uint32_t k = 0u;
+        if (t2_eval_const_u32(c, &pa->operands[1], &k)) {
+            off += (int64_t)(int32_t)k;
+            if (step == 0u) *out_pa1 = pi;
+            else            *out_pa2 = pi;
+            cur = pa->operands[0].u.val;
+            continue;
+        }
+        if (step == 0u && pa->operands[1].kind == PIR_OPER_VAL) {
+            PirValueId iv = pa->operands[1].u.val;
+            PirInstId ii = c->val_def_inst[iv];
+            if (ii != PIR_INVALID_ID) {
+                const PirInst *ai = &c->fn->insts.data[ii];
+                if ((ai->op == PIR_OP_ADD || ai->op == PIR_OP_SUB) &&
+                    ai->operand_count == 2u && ai->operands[0].kind == PIR_OPER_VAL &&
+                    t2_eval_const_u32(c, &ai->operands[1], &k)) {
+                    int64_t dk = (ai->op == PIR_OP_ADD) ? (int64_t)(int32_t)k : -(int64_t)(int32_t)k;
+                    *out_base_v = pa->operands[0].u.val;
+                    *out_idx_v  = ai->operands[0].u.val;
+                    *out_off    = off + dk;
+                    return true;
+                }
+                if (ai->op == PIR_OP_ADD && ai->operand_count == 2u &&
+                    ai->operands[1].kind == PIR_OPER_VAL &&
+                    t2_eval_const_u32(c, &ai->operands[0], &k)) {
+                    *out_base_v = pa->operands[0].u.val;
+                    *out_idx_v  = ai->operands[1].u.val;
+                    *out_off    = off + (int64_t)(int32_t)k;
+                    return true;
+                }
+            }
+            *out_base_v = pa->operands[0].u.val;
+            *out_idx_v  = iv;
+            *out_off    = off;
+            return true;
+        }
+        break;
+    }
+    *out_base_v = cur;
+    *out_off    = off;
+    return true;
+}
+
+static bool t2_collect_or_leaves(const T2ISelCtx *c, uint32_t cur_blk, PirInstId root_iid,
+                                 bool allow_fused, PirOperand *leaves, uint32_t *nleaves,
+                                 PirInstId *inner_ors, uint32_t *nors) {
+    const PirInst *ins = &c->fn->insts.data[root_iid];
+    for (uint32_t k = 0u; k < 2u; ++k) {
+        const PirOperand *op = &ins->operands[k];
+        if (op->kind == PIR_OPER_VAL && c->val_def_inst) {
+            PirValueId v = op->u.val;
+            PirInstId di = c->val_def_inst[v];
+            if (di != PIR_INVALID_ID && c->val_def_blk[v] == cur_blk &&
+                c->val_uses[v] == 1u && !c->is_fusion_root[di] &&
+                (allow_fused ? (c->inst_fused[di] != 0u) : (c->inst_fused[di] == 0u)) &&
+                c->fn->insts.data[di].op == PIR_OP_OR &&
+                t2_val_width(c->fn->insts.data[di].ty) == 4u && *nors < 2u) {
+                inner_ors[(*nors)++] = di;
+                if (!t2_collect_or_leaves(c, cur_blk, di, allow_fused, leaves, nleaves, inner_ors, nors)) {
+                    return false;
+                }
+                continue;
+            }
+        }
+        if (*nleaves >= 4u) return false;
+        leaves[(*nleaves)++] = *op;
+    }
+    return true;
+}
+
+/* Recognize 4-byte contiguous big-endian (`ldr + rev`) or little-endian (`ldr`) load from
+ * an OR tree of 4 shifted `zext.i32(load.i8(...))` byte loads in the same basic block. */
+static bool t2_match_load_b32(const T2ISelCtx *c, uint32_t cur_blk, uint32_t root_blk_pos,
+                              PirInstId root_iid, bool allow_fused, T2LoadB32Match *out) {
+    if (!pir_arm_has_unaligned(c->target) || !c->val_def_inst || !c->val_uses) return false;
+    const PirInst *root = &c->fn->insts.data[root_iid];
+    if (root->op != PIR_OP_OR || t2_val_width(root->ty) != 4u) return false;
+
+    PirOperand leaves[4];
+    uint32_t nleaves = 0u;
+    PirInstId inner_ors[2];
+    uint32_t nors = 0u;
+    if (!t2_collect_or_leaves(c, cur_blk, root_iid, allow_fused, leaves, &nleaves, inner_ors, &nors)) {
+        return false;
+    }
+    if (nleaves != 4u || nors != 2u) return false;
+
+    memset(out, 0, sizeof(*out));
+    out->fused_iids[out->nfused++] = inner_ors[0];
+    out->fused_iids[out->nfused++] = inner_ors[1];
+
+    bool seen_sh[4] = { false, false, false, false };
+    PirValueId base_v = PIR_INVALID_ID, idx_v = PIR_INVALID_ID;
+    int64_t offs[4] = { 0, 0, 0, 0 };
+    PirInstId ld_iids[4] = { PIR_INVALID_ID, PIR_INVALID_ID, PIR_INVALID_ID, PIR_INVALID_ID };
+    PirOperand raw_ptrs[4];
+    PirInstId pa1s[4] = { PIR_INVALID_ID, PIR_INVALID_ID, PIR_INVALID_ID, PIR_INVALID_ID };
+    PirInstId pa2s[4] = { PIR_INVALID_ID, PIR_INVALID_ID, PIR_INVALID_ID, PIR_INVALID_ID };
+
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        if (leaves[i].kind != PIR_OPER_VAL) return false;
+        PirValueId lv = leaves[i].u.val;
+        PirInstId li = c->val_def_inst[lv];
+        if (li == PIR_INVALID_ID || c->val_def_blk[lv] != cur_blk ||
+            c->val_uses[lv] != 1u || c->is_fusion_root[li] ||
+            (allow_fused ? !c->inst_fused[li] : c->inst_fused[li])) {
+            return false;
+        }
+        const PirInst *cur = &c->fn->insts.data[li];
+        uint32_t sh_idx = 0u;
+        if (cur->op == PIR_OP_SHL && !(cur->flags & PIR_FLAG_TRAP) &&
+            t2_val_width(cur->ty) == 4u && cur->operands[0].kind == PIR_OPER_VAL) {
+            uint32_t sh = 0u;
+            if (!t2_eval_const_u32(c, &cur->operands[1], &sh)) return false;
+            sh &= 31u;
+            if (sh != 8u && sh != 16u && sh != 24u) return false;
+            sh_idx = sh / 8u;
+            out->fused_iids[out->nfused++] = li;
+            lv = cur->operands[0].u.val;
+            li = c->val_def_inst[lv];
+            if (li == PIR_INVALID_ID || c->val_def_blk[lv] != cur_blk ||
+                c->val_uses[lv] != 1u || c->is_fusion_root[li] ||
+                (allow_fused ? !c->inst_fused[li] : c->inst_fused[li])) {
+                return false;
+            }
+            cur = &c->fn->insts.data[li];
+        }
+        if (seen_sh[sh_idx]) return false;
+        seen_sh[sh_idx] = true;
+
+        if (cur->op != PIR_OP_ZEXT || cur->operand_count != 1u ||
+            t2_val_width(cur->operands[0].type) != 1u || cur->operands[0].kind != PIR_OPER_VAL) {
+            return false;
+        }
+        out->fused_iids[out->nfused++] = li;
+        PirValueId bv = cur->operands[0].u.val;
+        PirInstId ldi = c->val_def_inst[bv];
+        if (ldi == PIR_INVALID_ID || c->val_def_blk[bv] != cur_blk ||
+            c->val_uses[bv] != 1u || c->is_fusion_root[ldi] ||
+            (allow_fused ? !c->inst_fused[ldi] : c->inst_fused[ldi])) {
+            return false;
+        }
+        const PirInst *ld = &c->fn->insts.data[ldi];
+        if (ld->op != PIR_OP_LOAD || (ld->flags & PIR_FLAG_VOLATILE) != 0u ||
+            pir_isel_is_fp_type(ld->ty) || t2_val_width(ld->ty) != 1u ||
+            (c->load_signed_ext && c->load_signed_ext[ldi] != 0u)) {
+            return false;
+        }
+        out->fused_iids[out->nfused++] = ldi;
+        ld_iids[sh_idx] = ldi;
+        raw_ptrs[sh_idx] = ld->operands[0];
+
+        PirValueId bv2 = PIR_INVALID_ID, iv2 = PIR_INVALID_ID;
+        int64_t off2 = 0;
+        PirInstId p1 = PIR_INVALID_ID, p2 = PIR_INVALID_ID;
+        if (!t2_peel_byte_ptr(c, &ld->operands[0], &bv2, &iv2, &off2, &p1, &p2)) return false;
+        if (i == 0u) {
+            base_v = bv2;
+            idx_v  = iv2;
+        } else if (bv2 != base_v || iv2 != idx_v) {
+            return false;
+        }
+        offs[sh_idx] = off2;
+        pa1s[sh_idx] = p1;
+        pa2s[sh_idx] = p2;
+    }
+    if (!seen_sh[0] || !seen_sh[1] || !seen_sh[2] || !seen_sh[3]) return false;
+
+    bool is_be = (offs[3] + 1 == offs[2] && offs[2] + 1 == offs[1] && offs[1] + 1 == offs[0]);
+    bool is_le = (offs[0] + 1 == offs[1] && offs[1] + 1 == offs[2] && offs[2] + 1 == offs[3]);
+    if (!is_be && !is_le) return false;
+    if (is_be && !pir_arm_has_rev(c->target)) return false;
+
+    /* Memory ordering safety: reject if any store/call/atomic/fence lies between earliest load and root OR. */
+    if (!allow_fused) {
+        const PirBlock *blk = &c->fn->blocks.data[cur_blk];
+        uint32_t min_pos = root_blk_pos;
+        for (uint32_t j = 0u; j < root_blk_pos; ++j) {
+            PirInstId bi = blk->insts.data[j];
+            if (bi == ld_iids[0] || bi == ld_iids[1] || bi == ld_iids[2] || bi == ld_iids[3]) {
+                min_pos = j;
+                break;
+            }
+        }
+        for (uint32_t j = min_pos + 1u; j < root_blk_pos; ++j) {
+            PirOpcode op = c->fn->insts.data[blk->insts.data[j]].op;
+            if (op == PIR_OP_STORE || op == PIR_OP_CALL || op == PIR_OP_CALL_INDIRECT ||
+                op == PIR_OP_FENCE || op == PIR_OP_ATOMIC_LOAD || op == PIR_OP_ATOMIC_STORE ||
+                op == PIR_OP_ATOMIC_RMW || op == PIR_OP_ATOMIC_CMPXCHG ||
+                op == PIR_OP_MEMCPY || op == PIR_OP_MEMMOVE || op == PIR_OP_MEMSET) {
+                return false;
+            }
+        }
+    }
+
+    uint32_t min_sh = is_be ? 3u : 0u;
+    int64_t min_off = offs[min_sh];
+    out->is_be = is_be;
+    if (idx_v == PIR_INVALID_ID) {
+        out->base_op   = pir_op_val(base_v, pir_type_scalar(PIR_SCALAR_PTR));
+        out->base_disp = min_off;
+        for (uint32_t s = 0u; s < 4u; ++s) {
+            if (pa1s[s] != PIR_INVALID_ID && out->nptr_add < 8u) out->ptr_add_iids[out->nptr_add++] = pa1s[s];
+            if (pa2s[s] != PIR_INVALID_ID && out->nptr_add < 8u) out->ptr_add_iids[out->nptr_add++] = pa2s[s];
+        }
+    } else {
+        out->base_op   = raw_ptrs[min_sh];
+        out->base_disp = 0;
+    }
+    return true;
 }
 
 static const PirOperand *t2_shifted_src_op(const T2ISelCtx *c, PirInstId siid) {
@@ -2772,8 +3102,8 @@ static void t2_analyze_fusion(T2ISelCtx *c) {
                 }
             }
 
-            /* Thumb-2 SSAT fusion (nested signed -2^(sat-1)..2^(sat-1)-1 clamp -> single `ssat` inst). */
-            if (is_t2 && inst->op == PIR_OP_SELECT && !c->inst_fused[iid] && !c->is_fusion_root[iid]) {
+            /* Thumb-2 & ARM32 SSAT fusion (nested signed -2^(sat-1)..2^(sat-1)-1 clamp -> single `ssat` inst). */
+            if (is_t2_or_arm32 && inst->op == PIR_OP_SELECT && !c->inst_fused[iid] && !c->is_fusion_root[iid]) {
                 PirOperand ss_src;
                 uint32_t ss_sat = 0u, ss_asr_sh = 0u;
                 PirInstId ss_c1 = PIR_INVALID_ID, ss_s2 = PIR_INVALID_ID;
@@ -2859,16 +3189,18 @@ static void t2_analyze_fusion(T2ISelCtx *c) {
                 }
             }
 
-            /* Thumb-2 & ARM32 UBFX fusion: suppress single-use inner shift/trunc consumed by ubfx.
+            /* Thumb-2 & ARM32 UBFX fusion: suppress single-use inner shift/trunc/zext consumed by ubfx.
              * Skip 1-bit `and(shr(x, k), 1)` when only consumed by cmp_eq/ne 0 -> br/select so
              * Thumb-2 emits 2-insn `tst.w x, #(1<<k); beq/bne` instead of 3-insn `ubfx+cmp+beq`. */
-            if (is_t2_or_arm32 && (inst->op == PIR_OP_AND || inst->op == PIR_OP_ZEXT) &&
+            if (is_t2_or_arm32 && (inst->op == PIR_OP_AND || inst->op == PIR_OP_ZEXT || inst->op == PIR_OP_SHR) &&
                 !c->inst_fused[iid] && !c->is_fusion_root[iid]) {
                 PirOperand ub_src;
                 uint32_t ub_lsb = 0u, ub_w = 0u;
                 PirInstId ub_shr = PIR_INVALID_ID, ub_tr = PIR_INVALID_ID;
                 if (t2_match_ubfx(c, inst, &ub_src, &ub_lsb, &ub_w, &ub_shr, &ub_tr) &&
-                    !(inst->op == PIR_OP_AND && ub_w == 1u && t2_isel_is_mod_imm(1u << ub_lsb) &&
+                    !(inst->op == PIR_OP_AND && ub_w == 1u &&
+                      (c->target->arch == PIR_ARCH_ARM32 ? arm32_isel_is_imm12(1u << ub_lsb)
+                                                         : t2_isel_is_mod_imm(1u << ub_lsb)) &&
                       t2_and_bit1_prefers_tst(c, b, j, inst->results[0]))) {
                     c->is_fusion_root[iid] = 3u;
                     bool tr_ok = true;
@@ -2885,6 +3217,43 @@ static void t2_analyze_fusion(T2ISelCtx *c) {
                         if (shv != PIR_INVALID_ID && c->val_uses[shv] == 1u && !c->is_fusion_root[ub_shr]) {
                             c->inst_fused[ub_shr] = 1u;
                         }
+                    }
+                }
+            }
+
+            /* Thumb-2 & ARM32 4-byte contiguous big-endian (`ldr + rev`) / little-endian (`ldr`) load. */
+            if (is_t2_or_arm32 && inst->op == PIR_OP_OR &&
+                !c->inst_fused[iid] && !c->is_fusion_root[iid]) {
+                T2LoadB32Match bm;
+                if (t2_match_load_b32(c, b, j, iid, false, &bm)) {
+                    c->is_fusion_root[iid] = bm.is_be ? 7u : 8u;
+                    for (uint32_t fi = 0u; fi < bm.nfused; ++fi) {
+                        c->inst_fused[bm.fused_iids[fi]] = 1u;
+                    }
+                    if (bm.base_disp == 0 && bm.base_op.kind == PIR_OPER_VAL) {
+                        PirInstId mp = c->val_def_inst[bm.base_op.u.val];
+                        if (mp != PIR_INVALID_ID && fn->insts.data[mp].op == PIR_OP_PTR_ADD &&
+                            ptr_folded[mp] > 0u) {
+                            ptr_folded[mp]--;
+                        }
+                    }
+                }
+            }
+
+            /* Thumb-2 FMA + FNEG fusion: single-use same-block FNEG feeding PIR_OP_FMA -> vfms/vfnma/vfnms. */
+            if (is_t2 && c->target->caps.has_hw_fp && inst->op == PIR_OP_FMA &&
+                inst->operand_count == 3u && pir_isel_is_fp_type(inst->ty) &&
+                !c->inst_fused[iid] && !c->is_fusion_root[iid]) {
+                for (uint32_t fk = 0u; fk < 3u; ++fk) {
+                    if (inst->operands[fk].kind != PIR_OPER_VAL) continue;
+                    PirValueId fv = inst->operands[fk].u.val;
+                    PirInstId niid = c->val_def_inst[fv];
+                    if (niid == PIR_INVALID_ID || c->val_def_blk[fv] != b) continue;
+                    if (c->val_uses[fv] != 1u || c->inst_fused[niid] || c->is_fusion_root[niid]) continue;
+                    const PirInst *fn_inst = &fn->insts.data[niid];
+                    if (fn_inst->op == PIR_OP_FNEG && pir_type_eq(fn_inst->ty, inst->ty)) {
+                        c->inst_fused[niid]    = 1u;
+                        c->is_fusion_root[iid] = 1u;
                     }
                 }
             }
@@ -3002,7 +3371,7 @@ static void t2_analyze_fusion(T2ISelCtx *c) {
                     cmp_sel_cnt[ciid] > 0u && cmp_sel_cnt[ciid] == c->val_uses[cv]) {
                     c->inst_fused[ciid]    = 1u;
                     c->is_fusion_root[iid] = 1u;
-                    if (is_t2) {
+                    if (is_t2_or_arm32) {
                         for (uint32_t arm = 1u; arm <= 2u; ++arm) {
                             if (inst->operands[arm].kind == PIR_OPER_VAL &&
                                 t2_try_mod_imm_select_arm(c, &inst->operands[arm], NULL)) {
@@ -3016,7 +3385,7 @@ static void t2_analyze_fusion(T2ISelCtx *c) {
                             }
                         }
                     }
-                    if (is_t2 && c->val_uses[cv] == 1u) {
+                    if (is_t2_or_arm32 && c->val_uses[cv] == 1u) {
                         PirInstId tst_and = PIR_INVALID_ID, tst_shr = PIR_INVALID_ID;
                         if (t2_match_tst_cmp_select(c, b, inst, &fn->insts.data[ciid], true,
                                                     &tst_and, &tst_shr, NULL, NULL, NULL, NULL)) {
@@ -3230,10 +3599,11 @@ static void t2_analyze_fusion(T2ISelCtx *c) {
                 bool is_alu = (inst->op == PIR_OP_ADD || inst->op == PIR_OP_SUB ||
                                inst->op == PIR_OP_AND || inst->op == PIR_OP_OR ||
                                inst->op == PIR_OP_XOR);
+                uint8_t aw = t2_val_width(inst->ty);
                 if (!is_alu || c->inst_fused[iid] || c->is_fusion_root[iid] ||
                     c->rot_or_amt[iid] != 0u ||
                     (inst->flags & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) ||
-                    t2_val_width(inst->ty) != 4u ||
+                    (aw != 1u && aw != 2u && aw != 4u) ||
                     inst->operands[0].kind != PIR_OPER_VAL ||
                     inst->operands[1].kind != PIR_OPER_VAL) {
                     continue;
@@ -3278,11 +3648,11 @@ static void t2_analyze_fusion(T2ISelCtx *c) {
                     uint8_t sh_kind = 0u;
                     uint32_t sh_amt = 0u;
                     bool is_rot = false;
-                    if (c->rot_or_amt[siid] != 0u) {
+                    if (aw == 4u && c->rot_or_amt[siid] != 0u) {
                         sh_kind = 4u; /* ror */
                         sh_amt  = c->rot_or_amt[siid];
                         is_rot  = true;
-                    } else if ((sh->op == PIR_OP_ROTL || sh->op == PIR_OP_ROTR) &&
+                    } else if (aw == 4u && (sh->op == PIR_OP_ROTL || sh->op == PIR_OP_ROTR) &&
                                t2_val_width(sh->ty) == 4u &&
                                sh->operands[0].kind == PIR_OPER_VAL &&
                                sh->operands[1].kind == PIR_OPER_IMM_INT) {
@@ -3294,13 +3664,22 @@ static void t2_analyze_fusion(T2ISelCtx *c) {
                         }
                     } else if (c->val_uses[sv] == 1u &&
                                (sh->op == PIR_OP_SHL || sh->op == PIR_OP_SHR || sh->op == PIR_OP_SAR) &&
-                               t2_val_width(sh->ty) == 4u && !(sh->flags & PIR_FLAG_TRAP) &&
+                               t2_val_width(sh->ty) == aw && !(sh->flags & PIR_FLAG_TRAP) &&
                                sh->operands[0].kind == PIR_OPER_VAL &&
                                sh->operands[1].kind == PIR_OPER_IMM_INT) {
-                        sh_amt = pir_isel_eval_imm_u32(&sh->operands[1]) & 31u;
-                        if (sh_amt >= 1u && sh_amt <= 31u) {
-                            sh_kind = (sh->op == PIR_OP_SHL) ? 1u
-                                    : (sh->op == PIR_OP_SHR) ? 2u : 3u;
+                        uint32_t bits = (uint32_t)aw * 8u;
+                        sh_amt = pir_isel_eval_imm_u32(&sh->operands[1]) & (bits - 1u);
+                        if (sh_amt >= 1u && sh_amt < bits) {
+                            if (aw == 4u) {
+                                sh_kind = (sh->op == PIR_OP_SHL) ? 1u
+                                        : (sh->op == PIR_OP_SHR) ? 2u : 3u;
+                            } else if (sh->op == PIR_OP_SHL) {
+                                /* LSL on i8/i16 is 100% exact on low bits regardless of upper bits. */
+                                sh_kind = 1u;
+                            } else if (sh->op == PIR_OP_SHR &&
+                                       t2_is_already_zext_subword(c, &sh->operands[0], aw)) {
+                                sh_kind = 2u;
+                            }
                         }
                     }
                     if (sh_kind != 0u) {
@@ -5145,6 +5524,37 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
         case PIR_OP_OR:
         case PIR_OP_XOR: {
             MVReg dst = c->val_vreg[inst->results[0]];
+            if (inst->op == PIR_OP_OR && c->is_fusion_root &&
+                (c->is_fusion_root[iid] == 7u || c->is_fusion_root[iid] == 8u)) {
+                T2LoadB32Match bm;
+                if (t2_match_load_b32(c, c->cur_pir_blk, 0u, iid, true, &bm)) {
+                    MVReg ld_dst = bm.is_be ? new_gp(c) : dst;
+                    bool emitted_slot = false;
+                    if (bm.base_op.kind == PIR_OPER_VAL && c->val_def_inst) {
+                        PirInstId biid = c->val_def_inst[bm.base_op.u.val];
+                        if (biid != PIR_INVALID_ID &&
+                            c->fn->insts.data[biid].op == PIR_OP_ALLOCA_PTR &&
+                            c->alloca_slot && c->alloca_slot[biid] != UINT32_MAX) {
+                            emit(c, minst_make_3(MI_T2_LD, 4u, loc,
+                                mop_vreg_def(ld_dst), mop_slot(c->alloca_slot[biid]),
+                                mop_imm(bm.base_disp)));
+                            emitted_slot = true;
+                        }
+                    }
+                    if (!emitted_slot) {
+                        MVReg base = mat_op(c, &bm.base_op, loc);
+                        emit(c, minst_make_3(MI_T2_LD, 4u, loc,
+                            mop_vreg_def(ld_dst), mop_vreg_use(base), mop_imm(bm.base_disp)));
+                    }
+                    if (bm.is_be) {
+                        MInst rev = minst_make_2(MI_T2_BITOP, 4u, loc,
+                            mop_vreg_def(dst), mop_vreg_use(ld_dst));
+                        rev.aux_id = 2u; /* rev */
+                        emit(c, rev);
+                    }
+                    return;
+                }
+            }
             if (inst->op == PIR_OP_AND && (c->target->arch == PIR_ARCH_THUMB2 || c->target->arch == PIR_ARCH_ARM32)) {
                 PirOperand ub_src;
                 uint32_t ub_lsb = 0u, ub_w = 0u;
@@ -5327,6 +5737,22 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
         case PIR_OP_SHR:
         case PIR_OP_SAR: {
             MVReg dst = c->val_vreg[inst->results[0]];
+            if (inst->op == PIR_OP_SHR &&
+                (c->target->arch == PIR_ARCH_THUMB2 || c->target->arch == PIR_ARCH_ARM32) &&
+                c->is_fusion_root && c->is_fusion_root[iid] == 3u) {
+                PirOperand ub_src;
+                uint32_t ub_lsb = 0u, ub_w = 0u;
+                PirInstId ub_shr = PIR_INVALID_ID, ub_tr = PIR_INVALID_ID;
+                if (t2_match_ubfx(c, inst, &ub_src, &ub_lsb, &ub_w, &ub_shr, &ub_tr)) {
+                    MVReg s = mat_op(c, &ub_src, loc);
+                    MInst bf = minst_make_3(MI_T2_BITOP, 4u, loc,
+                        mop_vreg_def(dst), mop_vreg_use(s),
+                        mop_imm((int64_t)((ub_w << 8u) | ub_lsb)));
+                    bf.aux_id = 5u; /* ubfx */
+                    emit(c, bf);
+                    return;
+                }
+            }
             uint8_t w = t2_val_width(inst->ty);
             uint32_t bits = (uint32_t)w * 8u;
             bool is_sar = (inst->op == PIR_OP_SAR);
@@ -5502,6 +5928,58 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
             return;
         }
 
+        case PIR_OP_FMA: {
+            if (c->target->arch != PIR_ARCH_THUMB2 || !c->target->caps.has_hw_fp) {
+                pir_diag_error(c->diag, inst->src_line, 0u,
+                               "Thumb-2 ISel: unsupported LIR opcode %u", (unsigned)inst->op);
+                c->ok = false;
+                return;
+            }
+            MVReg dst = c->val_vreg[inst->results[0]];
+            uint8_t w = t2_val_width(inst->ty);
+            PirOperand op_a = inst->operands[0];
+            PirOperand op_b = inst->operands[1];
+            PirOperand op_c = inst->operands[2];
+            bool neg_prod = false;
+            bool neg_acc  = false;
+            if (op_a.kind == PIR_OPER_VAL && c->val_def_inst) {
+                PirInstId ni = c->val_def_inst[op_a.u.val];
+                if (ni != PIR_INVALID_ID && c->inst_fused && c->inst_fused[ni] &&
+                    c->fn->insts.data[ni].op == PIR_OP_FNEG) {
+                    op_a = c->fn->insts.data[ni].operands[0];
+                    neg_prod = !neg_prod;
+                }
+            }
+            if (op_b.kind == PIR_OPER_VAL && c->val_def_inst) {
+                PirInstId ni = c->val_def_inst[op_b.u.val];
+                if (ni != PIR_INVALID_ID && c->inst_fused && c->inst_fused[ni] &&
+                    c->fn->insts.data[ni].op == PIR_OP_FNEG) {
+                    op_b = c->fn->insts.data[ni].operands[0];
+                    neg_prod = !neg_prod;
+                }
+            }
+            if (op_c.kind == PIR_OPER_VAL && c->val_def_inst) {
+                PirInstId ni = c->val_def_inst[op_c.u.val];
+                if (ni != PIR_INVALID_ID && c->inst_fused && c->inst_fused[ni] &&
+                    c->fn->insts.data[ni].op == PIR_OP_FNEG) {
+                    op_c = c->fn->insts.data[ni].operands[0];
+                    neg_acc = !neg_acc;
+                }
+            }
+            MVReg va = mat_op(c, &op_a, loc);
+            MVReg vb = mat_op(c, &op_b, loc);
+            MVReg vc = mat_op(c, &op_c, loc);
+            emit_copy(c, dst, vc, w, loc);
+            MInst fm = minst_make_3(MI_T2_FMADD, w, loc,
+                mop_vreg_defuse(dst), mop_vreg_use(va), mop_vreg_use(vb));
+            /* aux_id: 0=vfma (+a*b+acc), 1=vfms (-a*b+acc), 2=vfnma (-a*b-acc), 3=vfnms (+a*b-acc) */
+            fm.aux_id = (!neg_prod && !neg_acc) ? 0u
+                      : ( neg_prod && !neg_acc) ? 1u
+                      : ( neg_prod &&  neg_acc) ? 2u : 3u;
+            emit(c, fm);
+            return;
+        }
+
         case PIR_OP_FNEG:
         case PIR_OP_FABS:
         case PIR_OP_FSQRT: {
@@ -5661,7 +6139,7 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
 
         case PIR_OP_SELECT: {
             MVReg dst  = c->val_vreg[inst->results[0]];
-            if (c->target->arch == PIR_ARCH_THUMB2 &&
+            if ((c->target->arch == PIR_ARCH_THUMB2 || c->target->arch == PIR_ARCH_ARM32) &&
                 c->is_fusion_root && c->is_fusion_root[iid] == 6u) {
                 PirOperand ss_src;
                 uint32_t ss_sat = 0u, ss_asr_sh = 0u;
@@ -6102,6 +6580,11 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
                                 mop_vreg_use(lhs), mop_imm((int64_t)(int32_t)imm),
                                 mop_cond(cc), mop_block(t_mb)));
                         }
+                    } else if (t2_op_is_zero_int(&cmp->operands[0]) &&
+                               (cmp->op == PIR_OP_CMP_EQ || cmp->op == PIR_OP_CMP_NE)) {
+                        MVReg rhs = mat_ext(c, &cmp->operands[1], cw, is_s, loc);
+                        emit(c, minst_make_2(cmp->op == PIR_OP_CMP_EQ ? MI_T2_BR_Z : MI_T2_BR_NZ,
+                            4u, loc, mop_vreg_use(rhs), mop_block(t_mb)));
                     } else {
                         MVReg rhs = mat_ext(c, &cmp->operands[1], cw, is_s, loc);
                         emit(c, minst_make_4(MI_T2_BC, 4u, loc,
@@ -6133,6 +6616,37 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
                     mfunc_add_edge(c->mf, c->cur_mblk, t_mb);
                     mfunc_add_edge(c->mf, c->cur_mblk, f_mb);
                     return;
+                }
+            }
+
+            /* Even when cmp_eq/ne(x, 0) has multiple uses (not fused), branch directly on x via
+             * cbz/cbnz (MI_T2_BR_Z/MI_T2_BR_NZ) instead of waiting on the materialized 0/1 boolean! */
+            if (inst->operands[0].kind == PIR_OPER_VAL && c->val_def_inst && c->val_def_blk) {
+                PirValueId cv = inst->operands[0].u.val;
+                PirInstId ciid = c->val_def_inst[cv];
+                if (ciid != PIR_INVALID_ID && c->val_def_blk[cv] == c->cur_pir_blk &&
+                    !c->inst_fused[ciid]) {
+                    const PirInst *cmp = &c->fn->insts.data[ciid];
+                    if (cmp->op == PIR_OP_CMP_EQ || cmp->op == PIR_OP_CMP_NE) {
+                        uint8_t cw = t2_val_width(cmp->ty);
+                        const PirOperand *xop = NULL;
+                        uint32_t zval = 1u;
+                        if (t2_eval_const_u32(c, &cmp->operands[1], &zval) && zval == 0u) {
+                            xop = &cmp->operands[0];
+                        } else if (t2_eval_const_u32(c, &cmp->operands[0], &zval) && zval == 0u) {
+                            xop = &cmp->operands[1];
+                        }
+                        if (xop != NULL &&
+                            (cw == 4u || (cw < 4u && t2_is_already_zext_subword(c, xop, cw)))) {
+                            MVReg xv = mat_op(c, xop, loc);
+                            emit(c, minst_make_2(cmp->op == PIR_OP_CMP_EQ ? MI_T2_BR_Z : MI_T2_BR_NZ,
+                                4u, loc, mop_vreg_use(xv), mop_block(t_mb)));
+                            emit(c, minst_make_1(MI_T2_B, 4u, loc, mop_block(f_mb)));
+                            mfunc_add_edge(c->mf, c->cur_mblk, t_mb);
+                            mfunc_add_edge(c->mf, c->cur_mblk, f_mb);
+                            return;
+                        }
+                    }
                 }
             }
 
@@ -6320,7 +6834,7 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
         case PIR_OP_ADD_OVF_S: case PIR_OP_ADD_OVF_U:
         case PIR_OP_SUB_OVF_S: case PIR_OP_SUB_OVF_U:
         case PIR_OP_MUL_OVF_S: case PIR_OP_MUL_OVF_U: {
-            if (c->target->arch != PIR_ARCH_THUMB2) {
+            if (c->target->arch != PIR_ARCH_THUMB2 && c->target->arch != PIR_ARCH_THUMB1) {
                 pir_diag_error(c->diag, inst->src_line, 0u,
                                "Thumb-2 ISel: unsupported LIR opcode %u", (unsigned)inst->op);
                 c->ok = false;
@@ -6367,9 +6881,12 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
                 const PirOperand *op_rhs = &inst->operands[1];
                 uint32_t imm = 0u;
                 bool use_imm = false;
-                if (t2_eval_const_u32(c, op_rhs, &imm) && t2_isel_is_mod_imm(imm)) {
+                bool is_t1 = (c->target->arch == PIR_ARCH_THUMB1);
+                if (t2_eval_const_u32(c, op_rhs, &imm) &&
+                    (is_t1 ? (imm <= 255u) : t2_isel_is_mod_imm(imm))) {
                     use_imm = true;
-                } else if (is_add && t2_eval_const_u32(c, op_lhs, &imm) && t2_isel_is_mod_imm(imm)) {
+                } else if (is_add && t2_eval_const_u32(c, op_lhs, &imm) &&
+                           (is_t1 ? (imm <= 255u) : t2_isel_is_mod_imm(imm))) {
                     op_lhs  = &inst->operands[1];
                     use_imm = true;
                 }
@@ -6392,10 +6909,52 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
                 return;
             }
             MVReg hi = new_gp(c);
-            MInst mw = minst_make_4(MI_T2_MUL_WIDE, 4u, loc,
-                mop_vreg_def(dst_val), mop_vreg_def(hi), mop_vreg_use(a), mop_vreg_use(b));
-            mw.is_signed = is_signed;
-            emit(c, mw);
+            if (c->target->caps.has_mul_wide) {
+                MInst mw = minst_make_4(MI_T2_MUL_WIDE, 4u, loc,
+                    mop_vreg_def(dst_val), mop_vreg_def(hi), mop_vreg_use(a), mop_vreg_use(b));
+                mw.is_signed = is_signed;
+                emit(c, mw);
+            } else {
+                /* Thumb-1 (no umull/smull): exact 16x16->32 split for high 32 bits. */
+                emit(c, minst_make_3(MI_T2_MUL, 4u, loc,
+                    mop_vreg_def(dst_val), mop_vreg_use(a), mop_vreg_use(b)));
+                MVReg a0 = new_gp(c), a1 = new_gp(c), b0 = new_gp(c), b1 = new_gp(c);
+                emit_ext(c, a0, a, 2u, false, loc);
+                emit(c, minst_make_3(MI_T2_LSRI, 4u, loc, mop_vreg_def(a1), mop_vreg_use(a), mop_imm(16)));
+                emit_ext(c, b0, b, 2u, false, loc);
+                emit(c, minst_make_3(MI_T2_LSRI, 4u, loc, mop_vreg_def(b1), mop_vreg_use(b), mop_imm(16)));
+                MVReg p00 = new_gp(c), p01 = new_gp(c), p10 = new_gp(c), p11 = new_gp(c);
+                emit(c, minst_make_3(MI_T2_MUL, 4u, loc, mop_vreg_def(p00), mop_vreg_use(a0), mop_vreg_use(b0)));
+                emit(c, minst_make_3(MI_T2_MUL, 4u, loc, mop_vreg_def(p01), mop_vreg_use(a0), mop_vreg_use(b1)));
+                emit(c, minst_make_3(MI_T2_MUL, 4u, loc, mop_vreg_def(p10), mop_vreg_use(a1), mop_vreg_use(b0)));
+                emit(c, minst_make_3(MI_T2_MUL, 4u, loc, mop_vreg_def(p11), mop_vreg_use(a1), mop_vreg_use(b1)));
+                MVReg p00h = new_gp(c), p01l = new_gp(c), p10l = new_gp(c);
+                emit(c, minst_make_3(MI_T2_LSRI, 4u, loc, mop_vreg_def(p00h), mop_vreg_use(p00), mop_imm(16)));
+                emit_ext(c, p01l, p01, 2u, false, loc);
+                emit_ext(c, p10l, p10, 2u, false, loc);
+                MVReg m1 = new_gp(c), mid = new_gp(c), midh = new_gp(c);
+                emit(c, minst_make_3(MI_T2_ADD, 4u, loc, mop_vreg_def(m1), mop_vreg_use(p00h), mop_vreg_use(p01l)));
+                emit(c, minst_make_3(MI_T2_ADD, 4u, loc, mop_vreg_def(mid), mop_vreg_use(m1), mop_vreg_use(p10l)));
+                emit(c, minst_make_3(MI_T2_LSRI, 4u, loc, mop_vreg_def(midh), mop_vreg_use(mid), mop_imm(16)));
+                MVReg p01h = new_gp(c), p10h = new_gp(c), h1 = new_gp(c), h2 = new_gp(c);
+                emit(c, minst_make_3(MI_T2_LSRI, 4u, loc, mop_vreg_def(p01h), mop_vreg_use(p01), mop_imm(16)));
+                emit(c, minst_make_3(MI_T2_LSRI, 4u, loc, mop_vreg_def(p10h), mop_vreg_use(p10), mop_imm(16)));
+                emit(c, minst_make_3(MI_T2_ADD, 4u, loc, mop_vreg_def(h1), mop_vreg_use(p11), mop_vreg_use(p01h)));
+                emit(c, minst_make_3(MI_T2_ADD, 4u, loc, mop_vreg_def(h2), mop_vreg_use(h1), mop_vreg_use(p10h)));
+                if (is_signed) {
+                    MVReg hiu = new_gp(c), sa = new_gp(c), sb = new_gp(c);
+                    MVReg ca = new_gp(c), cb = new_gp(c), hs1 = new_gp(c);
+                    emit(c, minst_make_3(MI_T2_ADD, 4u, loc, mop_vreg_def(hiu), mop_vreg_use(h2), mop_vreg_use(midh)));
+                    emit(c, minst_make_3(MI_T2_ASRI, 4u, loc, mop_vreg_def(sa), mop_vreg_use(a), mop_imm(31)));
+                    emit(c, minst_make_3(MI_T2_ASRI, 4u, loc, mop_vreg_def(sb), mop_vreg_use(b), mop_imm(31)));
+                    emit(c, minst_make_3(MI_T2_AND, 4u, loc, mop_vreg_def(ca), mop_vreg_use(sa), mop_vreg_use(b)));
+                    emit(c, minst_make_3(MI_T2_AND, 4u, loc, mop_vreg_def(cb), mop_vreg_use(sb), mop_vreg_use(a)));
+                    emit(c, minst_make_3(MI_T2_SUB, 4u, loc, mop_vreg_def(hs1), mop_vreg_use(hiu), mop_vreg_use(ca)));
+                    emit(c, minst_make_3(MI_T2_SUB, 4u, loc, mop_vreg_def(hi), mop_vreg_use(hs1), mop_vreg_use(cb)));
+                } else {
+                    emit(c, minst_make_3(MI_T2_ADD, 4u, loc, mop_vreg_def(hi), mop_vreg_use(h2), mop_vreg_use(midh)));
+                }
+            }
             if (is_signed) {
                 MVReg sgn = new_gp(c);
                 emit(c, minst_make_3(MI_T2_ASRI, 4u, loc,
@@ -6417,7 +6976,7 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
         case PIR_OP_NEG: case PIR_OP_NOT: case PIR_OP_ABS:
         case PIR_OP_MIN_S: case PIR_OP_MIN_U: case PIR_OP_MAX_S: case PIR_OP_MAX_U:
         case PIR_OP_ADD_SAT_S: case PIR_OP_ADD_SAT_U: case PIR_OP_SUB_SAT_S: case PIR_OP_SUB_SAT_U:
-        case PIR_OP_FMIN: case PIR_OP_FMAX: case PIR_OP_FMA:
+        case PIR_OP_FMIN: case PIR_OP_FMAX:
         case PIR_OP_FLOOR: case PIR_OP_CEIL: case PIR_OP_FTRUNC: case PIR_OP_ROUND:
         case PIR_OP_ICVT_S: case PIR_OP_ICVT_U:
         case PIR_OP_ALLOCA: case PIR_OP_FIELD_PTR: case PIR_OP_ELEM_PTR:

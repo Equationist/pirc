@@ -263,13 +263,23 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         case MI_PPC_AND:   case MI_PPC_OR:    case MI_PPC_XOR:   case MI_PPC_NOR:
         case MI_PPC_SLW:   case MI_PPC_SRW:   case MI_PPC_SRAW: {
             bool w64 = (ins->width == 8u);
+            if (ins->op == MI_PPC_SLW && ins->aux_id == 1u) {
+                if (w64) {
+                    fprintf(out, "\trldcl %u, %u, %u, 0\n",
+                            gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg), gp_num(ins->ops[2].u.preg));
+                } else {
+                    fprintf(out, "\trlwnm %u, %u, %u, 0, 31\n",
+                            gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg), gp_num(ins->ops[2].u.preg));
+                }
+                return;
+            }
             const char *mn = (ins->op == MI_PPC_ADD)    ? "add"
                            : (ins->op == MI_PPC_MULLW)  ? (w64 ? "mulld"  : "mullw")
                            : (ins->op == MI_PPC_MULHW)  ? (w64 ? "mulhd"  : "mulhw")
                            : (ins->op == MI_PPC_MULHWU) ? (w64 ? "mulhdu" : "mulhwu")
                            : (ins->op == MI_PPC_DIVW)   ? (w64 ? "divd"   : "divw")
                            : (ins->op == MI_PPC_DIVWU)  ? (w64 ? "divdu"  : "divwu")
-                           : (ins->op == MI_PPC_AND)    ? "and"
+                           : (ins->op == MI_PPC_AND)    ? (ins->aux_id == 1u ? "andc" : "and")
                            : (ins->op == MI_PPC_OR)     ? "or"
                            : (ins->op == MI_PPC_XOR)    ? "xor"
                            : (ins->op == MI_PPC_NOR)    ? "nor"
@@ -551,6 +561,27 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                                                       : (ins->width == 4u ? "fdivs" : "fdiv");
             fprintf(out, "\t%s %u, %u, %u\n", mn,
                     fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg), fp_num(ins->ops[2].u.preg));
+            return;
+        }
+
+        case MI_T2_FMADD: {
+            bool sp = (ins->width == 4u);
+            const char *mn = (ins->aux_id == 1u) ? (sp ? "fmsubs"  : "fmsub")
+                           : (ins->aux_id == 2u) ? (sp ? "fnmadds" : "fnmadd")
+                           : (ins->aux_id == 3u) ? (sp ? "fnmsubs" : "fnmsub")
+                                                 : (sp ? "fmadds"  : "fmadd");
+            fprintf(out, "\t%s %u, %u, %u, %u\n", mn,
+                    fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg),
+                    fp_num(ins->ops[2].u.preg), fp_num(ins->ops[3].u.preg));
+            return;
+        }
+
+        case MI_T2_BITOP: {
+            bool w64 = (ins->width == 8u);
+            const char *mn = (ins->aux_id == 4u) ? (w64 ? "popcntd" : "popcntw")
+                                                 : (w64 ? "cntlzd"  : "cntlzw");
+            fprintf(out, "\t%s %u, %u\n", mn,
+                    gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg));
             return;
         }
 
@@ -1039,6 +1070,15 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                            : (ins->op == MI_VEC_FMUL) ? (dp ? "xvmuldp" : "xvmulsp")
                                                       : (dp ? "xvdivdp" : "xvdivsp");
             fprintf(out, "\t%s %u, %u, %u\n", mn,
+                    32u + fp_num(ins->ops[0].u.preg),
+                    32u + fp_num(ins->ops[1].u.preg),
+                    32u + fp_num(ins->ops[2].u.preg));
+            return;
+        }
+
+        case MI_VEC_FMA: {
+            bool dp = (ins->arr == MARR_2D);
+            fprintf(out, "\t%s %u, %u, %u\n", dp ? "xvmaddadp" : "xvmaddasp",
                     32u + fp_num(ins->ops[0].u.preg),
                     32u + fp_num(ins->ops[1].u.preg),
                     32u + fp_num(ins->ops[2].u.preg));

@@ -799,6 +799,73 @@ static bool encode_inst(Rv64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t nb  = (ins->width > 16u) ? (uint32_t)ins->width : 16u;
             uint32_t gp_t = rnum(RV32_SCRATCH_GP2);
 
+            /* Direct pure slide-down (mirrors rv64_asm.c). */
+            if (ins->aux_width > 0u) {
+                uint32_t vl  = pir_isel_vec_arr_lanes(ins->arr);
+                uint32_t sew = (uint32_t)pir_isel_vec_arr_elem_bytes(ins->arr) * 8u;
+                uint32_t k   = ins->aux_width;
+                enc_vsetvl(ctx, vl, sew, false, false, RV32_SCRATCH_GP2);
+                if (k <= 31u) {
+                    emit32(ctx, rv_v(0x0Fu, 1u, va, k, 3u, dst));    /* vslidedown.vi dst, va, k */
+                } else {
+                    emit32(ctx, rv_i((int32_t)k, 0u, 0u, gp_t, 0x13u));
+                    emit32(ctx, rv_v(0x0Fu, 1u, va, gp_t, 4u, dst)); /* vslidedown.vx dst, va, gp_t */
+                }
+                return true;
+            }
+
+            /* Fast path: register-only RVV identity, broadcast, and cyclic rotate / concat-slide. */
+            uint32_t skind = 0u, seb = 0u, slanes = 0u, sk = 0u;
+            bool sa_vb = false, sb_vb = false;
+            if (rv64_match_slide_shuffle(mf, ins, &skind, &seb, &slanes, &sk, &sa_vb, &sb_vb)) {
+                uint32_t sa  = sa_vb ? vb : va;
+                uint32_t sb  = sb_vb ? vb : va;
+                uint32_t sew = seb * 8u;
+                if (skind == 1u) {
+                    if (dst != sa) emit32(ctx, rv_vmv1r(dst, sa));
+                    return true;
+                }
+                if (skind == 2u) {
+                    uint32_t d = dst;
+                    if (d == sa) {
+                        if (0u != sa) d = 0u;
+                        else if (30u != sa) d = 30u;
+                        else d = 31u;
+                    }
+                    enc_vsetvl(ctx, slanes, sew, false, false, RV32_SCRATCH_GP2);
+                    if (sk <= 31u) {
+                        emit32(ctx, rv_v(0x0Cu, 1u, sa, sk, 3u, d));    /* vrgather.vi d, sa, sk */
+                    } else {
+                        emit32(ctx, rv_i((int32_t)sk, 0u, 0u, gp_t, 0x13u));
+                        emit32(ctx, rv_v(0x0Cu, 1u, sa, gp_t, 4u, d));  /* vrgather.vx d, sa, gp_t */
+                    }
+                    if (d != dst) emit32(ctx, rv_vmv1r(dst, d));
+                    return true;
+                }
+                uint32_t up = slanes - sk;
+                uint32_t d  = dst;
+                if (d == sb) {
+                    if (0u != va && 0u != vb) d = 0u;
+                    else if (30u != va && 30u != vb) d = 30u;
+                    else d = 31u;
+                }
+                enc_vsetvl(ctx, slanes, sew, false, false, RV32_SCRATCH_GP2);
+                if (sk <= 31u) {
+                    emit32(ctx, rv_v(0x0Fu, 1u, sa, sk, 3u, d));    /* vslidedown.vi d, sa, sk */
+                } else {
+                    emit32(ctx, rv_i((int32_t)sk, 0u, 0u, gp_t, 0x13u));
+                    emit32(ctx, rv_v(0x0Fu, 1u, sa, gp_t, 4u, d));  /* vslidedown.vx d, sa, gp_t */
+                }
+                if (up <= 31u) {
+                    emit32(ctx, rv_v(0x0Eu, 1u, sb, up, 3u, d));    /* vslideup.vi d, sb, up */
+                } else {
+                    emit32(ctx, rv_i((int32_t)up, 0u, 0u, gp_t, 0x13u));
+                    emit32(ctx, rv_v(0x0Eu, 1u, sb, gp_t, 4u, d));  /* vslideup.vx d, sb, gp_t */
+                }
+                if (d != dst) emit32(ctx, rv_vmv1r(dst, d));
+                return true;
+            }
+
             /* Fast path: register-only RVV interleave/deinterleave (mirrors rv64_asm.c). */
             uint32_t ikind = 0u, ieb = 0u, ilanes = 0u;
             bool iswap = false;
@@ -952,6 +1019,30 @@ static bool encode_inst(Rv64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t sew = (uint32_t)pir_isel_vec_arr_elem_bytes(ins->arr) * 8u;
             enc_vsetvl(ctx, vl, sew, false, false, MREG_NONE);
             emit32(ctx, rv_v(0x2Cu, 1u, vs2, vs1, 1u, vd)); /* vfmacc.vv vd, vs1, vs2 */
+            return true;
+        }
+
+        case MI_VEC_WMACC: {
+            uint32_t vd  = rv64_vnum(ins->ops[0].u.preg);
+            uint32_t vs1 = rv64_vnum(ins->ops[1].u.preg);
+            uint32_t vs2 = rv64_vnum(ins->ops[2].u.preg);
+            uint32_t vl  = pir_isel_vec_arr_lanes(ins->arr);
+            uint32_t sew = (uint32_t)pir_isel_vec_arr_elem_bytes(ins->arr) * 4u; /* narrow SEW = wide/2 */
+            if (vd == vs1 || vd == vs2) {
+                uint32_t dup = (vd == vs1) ? vs1 : vs2;
+                uint32_t tmp = (0u != vd && 0u != vs1 && 0u != vs2) ? 0u
+                             : (30u != vd && 30u != vs1 && 30u != vs2) ? 30u : 31u;
+                emit32(ctx, rv_vmv1r(tmp, dup));
+                if (vs1 == dup) vs1 = tmp;
+                if (vs2 == dup) vs2 = tmp;
+            }
+            enc_vsetvl(ctx, vl, sew, true, false, MREG_NONE);
+            /* RVV 1.0 OPMVV (funct3=010, vm=1):
+             *   vwmacc.vv=0x3D, vwmaccu.vv=0x3C, vwmul.vv=0x3B, vwmulu.vv=0x38 */
+            uint32_t f6 = (ins->aux_id == 1u)
+                        ? (ins->is_signed ? 0x3Bu : 0x38u)
+                        : (ins->is_signed ? 0x3Du : 0x3Cu);
+            emit32(ctx, rv_v(f6, 1u, vs2, vs1, 2u, vd));
             return true;
         }
 

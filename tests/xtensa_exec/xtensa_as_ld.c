@@ -599,6 +599,10 @@ static bool assemble_file(AsmState *st, const char *path, int file_id) {
         } else if (strcmp(mn, "mov") == 0 && nops == 2) {
             int r = parse_reg(ops[0]), s = parse_reg(ops[1]);
             sec_u24(sb, enc_rrr(2u, 0u, (uint32_t)r, (uint32_t)s, (uint32_t)s));
+        } else if (strcmp(mn, "moveqz") == 0 && nops == 3) {
+            sec_u24(sb, enc_rrr(8u, 3u, (uint32_t)parse_reg(ops[0]), (uint32_t)parse_reg(ops[1]), (uint32_t)parse_reg(ops[2])));
+        } else if (strcmp(mn, "movnez") == 0 && nops == 3) {
+            sec_u24(sb, enc_rrr(9u, 3u, (uint32_t)parse_reg(ops[0]), (uint32_t)parse_reg(ops[1]), (uint32_t)parse_reg(ops[2])));
         } else if (strcmp(mn, "add") == 0 && nops == 3) {
             sec_u24(sb, enc_rrr(8u, 0u, (uint32_t)parse_reg(ops[0]), (uint32_t)parse_reg(ops[1]), (uint32_t)parse_reg(ops[2])));
         } else if (strcmp(mn, "sub") == 0 && nops == 3) {

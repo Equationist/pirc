@@ -769,6 +769,36 @@ static int is_libm_double_arg_fn(const char *name) {
     return 0;
 }
 
+/* Map C libm double function name to single-precision float (f32) libm name */
+static const char *libm_f32_name(const char *name) {
+    static const struct { const char *d; const char *f; } tbl[] = {
+        { "exp",   "expf"   }, { "log",   "logf"   }, { "log10", "log10f" },
+        { "sin",   "sinf"   }, { "cos",   "cosf"   }, { "tan",   "tanf"   },
+        { "asin",  "asinf"  }, { "acos",  "acosf"  }, { "atan",  "atanf"  },
+        { "atan2", "atan2f" }, { "sinh",  "sinhf"  }, { "cosh",  "coshf"  },
+        { "tanh",  "tanhf"  },
+        { NULL,    NULL     }
+    };
+    int i;
+    for (i = 0; tbl[i].d; i++) {
+        if (strcmp(name, tbl[i].d) == 0) return tbl[i].f;
+    }
+    return NULL;
+}
+
+static int is_libm_float_arg_fn(const char *name) {
+    static const char *const libm_fns[] = {
+        "sqrtf", "expf", "logf", "log10f", "sinf", "cosf", "tanf",
+        "asinf", "acosf", "atanf", "atan2f", "sinhf", "coshf", "tanhf",
+        NULL
+    };
+    int i;
+    for (i = 0; libm_fns[i]; i++) {
+        if (strcmp(name, libm_fns[i]) == 0) return 1;
+    }
+    return 0;
+}
+
 /* Strictly pure runtime helpers that never touch errno or observable memory */
 static int is_strictly_readonly_rt(const char *name) {
     static const char *const pure_fns[] = {
@@ -815,7 +845,7 @@ static int is_known_runtime_fn(const char *name) {
         NULL
     };
     int i;
-    if (is_libm_double_arg_fn(name) || is_strictly_readonly_rt(name))
+    if (is_libm_double_arg_fn(name) || is_libm_float_arg_fn(name) || is_strictly_readonly_rt(name))
         return 1;
     for (i = 0; rt_fns[i]; i++) {
         if (strcmp(name, rt_fns[i]) == 0) return 1;
@@ -2244,6 +2274,9 @@ static PirVal emit_call_expr(Exprp e) {
     const char *direct_name = NULL;
     PirVal fn_ptr = make_val("null", "ptr");
     int builtin = byvalue || is_callee_builtin(name);
+    int use_f32_sqrt = 0;
+    const char *f32_libm_name = NULL;
+    int promote_libm_f64 = 0;
 
     /* Unwrap OPWHATSIN on callee */
     expptr callee = name;
@@ -2265,6 +2298,15 @@ static PirVal emit_call_expr(Exprp e) {
         /* Indirect call via dummy procedure parameter */
         is_direct = 0;
         fn_ptr = emit_lvalue(callee, NULL);
+    }
+
+    if (is_direct && byvalue) {
+        if (ftype == TYREAL && strcmp(direct_name, "sqrt") == 0)
+            use_f32_sqrt = 1;
+        else if (ftype == TYREAL)
+            f32_libm_name = libm_f32_name(direct_name);
+        promote_libm_f64 = (!use_f32_sqrt && !f32_libm_name &&
+                            is_libm_double_arg_fn(direct_name));
     }
 
     /* Hidden return-value buffer for CHARACTER and COMPLEX functions */
@@ -2307,7 +2349,7 @@ static PirVal emit_call_expr(Exprp e) {
                     callarg_push(&args, emit_lvalue(q, NULL), "ptr", q);
                 } else {
                     PirVal av = emit_rvalue(q);
-                    if (q->headblock.vtype == TYREAL && is_direct && is_libm_double_arg_fn(direct_name))
+                    if (q->headblock.vtype == TYREAL && promote_libm_f64)
                         av = emit_cast(av, "f64");
                     callarg_push(&args, av, NULL, q);
                 }
@@ -2331,7 +2373,7 @@ static PirVal emit_call_expr(Exprp e) {
                 callarg_push(&args, cv, NULL, q);
             } else {
                 PirVal cv = emit_const(&q->constblock);
-                if (byvalue && q->constblock.vtype == TYREAL && is_direct && is_libm_double_arg_fn(direct_name))
+                if (byvalue && q->constblock.vtype == TYREAL && promote_libm_f64)
                     cv = emit_cast(cv, "f64");
                 callarg_push(&args, cv, NULL, q);
             }
@@ -2341,14 +2383,22 @@ static PirVal emit_call_expr(Exprp e) {
             PirVal ev = emit_rvalue(q);
             if (!byvalue && pir_is_int_ty(ev.ty) && strcmp(ev.ty, pir_ftnlen_ty()) != 0)
                 ev = emit_cast(ev, pir_ftnlen_ty());
-            else if (byvalue && q->headblock.vtype == TYREAL && is_direct && is_libm_double_arg_fn(direct_name))
+            else if (byvalue && q->headblock.vtype == TYREAL && promote_libm_f64)
                 ev = emit_cast(ev, "f64");
             callarg_push(&args, ev, NULL, q);
         }
     }
 
-    /* Fast path: emit PIR native fsqrt.f64 directly for sqrt(x)! */
+    /* Fast path: emit PIR native fsqrt.f32 / fsqrt.f64 directly for sqrt(x)! */
     if (is_direct && byvalue && args.len == 1 && strcmp(direct_name, "sqrt") == 0) {
+        if (use_f32_sqrt) {
+            PirVal x = emit_cast(args.vals[0], "f32");
+            PirVal r = new_tmp_val("f32");
+            callarg_free(&args);
+            ensure_block_open();
+            fprintf(P.out, "    %s = fsqrt.f32 %s\n", r.text, x.text);
+            return r;
+        }
         PirVal x = emit_cast(args.vals[0], "f64");
         PirVal r = new_tmp_val("f64");
         callarg_free(&args);
@@ -2407,6 +2457,13 @@ static PirVal emit_call_expr(Exprp e) {
         const char **arg_tys = NULL;
         int i;
         PirVal res = make_val("", ret_ty);
+
+        if (f32_libm_name) {
+            direct_name = f32_libm_name;
+            ret_ty = "f32";
+            for (i = 0; i < args.len; i++)
+                args.vals[i] = emit_cast(args.vals[i], "f32");
+        }
 
         if (args.len > 0) {
             arg_tys = (const char **)malloc((size_t)args.len * sizeof(const char *));

@@ -2558,7 +2558,8 @@ package body Cg_Stmt is
             Tgt : constant Scalar_Target := Resolve_Scalar_Target (Ctx, LHS_Node);
             RHS : constant Expr_Val := Emit_Expr (Ctx, RHS_Node, Tgt.Inner_T);
          begin
-            Emit_Store_Scalar_Target (Ctx, Tgt, To_String (RHS.Reg), To_String (RHS.Pir_Type), RHS.Ada_Type);
+            Emit_Store_Scalar_Target
+              (Ctx, Tgt, To_String (RHS.Reg), To_String (RHS.Pir_Type), RHS.Ada_Type, Val_Exp => RHS_Node);
          end;
          return;
       end if;
@@ -2852,7 +2853,7 @@ package body Cg_Stmt is
             VR  : constant String :=
               Emit_Typed_Scalar_Convert
                 (Ctx, To_String (V.Reg), V.Ada_Type, To_String (V.Pir_Type),
-                 Ctx.Cur_Ret_Type, DP, Check_Range => True);
+                 Ctx.Cur_Ret_Type, DP, Check_Range => True, Src_Exp => Exp);
          begin
             Emit_Discriminant_Check (Ctx, VR, Ctx.Cur_Ret_Type, Is_Access => True);
             declare

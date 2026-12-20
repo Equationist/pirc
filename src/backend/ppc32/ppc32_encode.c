@@ -430,6 +430,15 @@ static bool encode_inst_rec(Ppc32EncCtx *ctx, const MFunc *mf, const MInst *ins,
         /* X-form logical & shift (rS in bits 6..10, rA [dest] in bits 11..15, rB in bits 16..20) */
         case MI_PPC_AND: case MI_PPC_OR:  case MI_PPC_XOR: case MI_PPC_NOR:
         case MI_PPC_SLW: case MI_PPC_SRW: case MI_PPC_SRAW: {
+            if (ins->op == MI_PPC_SLW && ins->aux_id == 1u) {
+                /* rlwnm ra, rs, rb, 0, 31 (op=23) */
+                uint32_t ra = gp_num(ins->ops[0].u.preg);
+                uint32_t rs = gp_num(ins->ops[1].u.preg);
+                uint32_t rb = gp_num(ins->ops[2].u.preg);
+                emit32(ctx, (23u << 26u) | (rs << 21u) | (ra << 16u) | (rb << 11u)
+                          | (0u << 6u) | (31u << 1u) | (rc & 1u));
+                return true;
+            }
             uint32_t xo = (ins->op == MI_PPC_AND)  ? (ins->aux_id == 1u ? 60u : 28u)
                         : (ins->op == MI_PPC_OR)   ? 444u
                         : (ins->op == MI_PPC_XOR)  ? 316u
@@ -468,7 +477,13 @@ static bool encode_inst_rec(Ppc32EncCtx *ctx, const MFunc *mf, const MInst *ins,
             uint32_t ra = gp_num(ins->ops[0].u.preg);
             uint32_t rs = gp_num(ins->ops[1].u.preg);
             uint32_t n  = (uint32_t)ins->ops[2].u.imm & 31u;
-            emit32(ctx, ppc_m(rs, ra, (32u - n) & 31u, n, 31u, rc));
+            if (ins->aux_id == 1u) {
+                emit32(ctx, ppc_m(rs, ra, n,
+                                  (uint32_t)ins->aux_width & 31u,
+                                  (uint32_t)ins->aux_lane2 & 31u, rc));
+            } else {
+                emit32(ctx, ppc_m(rs, ra, (32u - n) & 31u, n, 31u, rc));
+            }
             return true;
         }
 
@@ -504,6 +519,12 @@ static bool encode_inst_rec(Ppc32EncCtx *ctx, const MFunc *mf, const MInst *ins,
         case MI_PPC_EXTSH:
             emit32(ctx, ppc_x(31u, gp_num(ins->ops[1].u.preg),
                               gp_num(ins->ops[0].u.preg), 0u, 922u, rc));
+            return true;
+
+        case MI_T2_BITOP:
+            /* cntlzw ra, rs (op=31, xo=26, RS@21, RA@16) */
+            emit32(ctx, ppc_x(31u, gp_num(ins->ops[1].u.preg),
+                              gp_num(ins->ops[0].u.preg), 0u, 26u, 0u));
             return true;
 
         case MI_PPC_CMPW:
@@ -737,6 +758,19 @@ static bool encode_inst_rec(Ppc32EncCtx *ctx, const MFunc *mf, const MInst *ins,
                                                        : 18u;
                 emit32(ctx, ppc_a(op, frd, fra, fr2, 0u, xo, 0u));
             }
+            return true;
+        }
+
+        case MI_T2_FMADD: {
+            uint32_t op  = (ins->width == 4u) ? 59u : 63u;
+            uint32_t frt = fp_num(ins->ops[0].u.preg);
+            uint32_t fra = fp_num(ins->ops[1].u.preg);
+            uint32_t frc = fp_num(ins->ops[2].u.preg);
+            uint32_t frb = fp_num(ins->ops[3].u.preg);
+            uint32_t xo  = (ins->aux_id == 1u) ? 28u
+                         : (ins->aux_id == 2u) ? 31u
+                         : (ins->aux_id == 3u) ? 30u : 29u;
+            emit32(ctx, ppc_a(op, frt, fra, frb, frc, xo, 0u));
             return true;
         }
 

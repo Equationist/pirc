@@ -46,6 +46,7 @@ typedef struct {
     MVReg     sret_ptr_vreg;
 
     /* O(N) fusion & value-use metadata */
+    PirIselIntAnalysis ia;
     PirInstId *val_def_inst;
     uint32_t  *val_def_blk;
     uint32_t  *val_uses;
@@ -222,6 +223,11 @@ static bool sparc32_is_pow2_bit(uint32_t v, uint32_t *out_bit) {
     return true;
 }
 
+static PirValueId sparc32_ia_canon(const Sparc32ISelCtx *c, PirValueId v) {
+    if (c->ia.val_alias && v < c->ia.nv) return c->ia.val_alias[v];
+    return v;
+}
+
 static bool sparc32_is_already_zext_subword(const Sparc32ISelCtx *c, const PirOperand *op, uint8_t w) {
     if (w != 1u && w != 2u) return false;
     uint32_t mask = (w == 1u) ? 0xFFu : 0xFFFFu;
@@ -229,7 +235,9 @@ static bool sparc32_is_already_zext_subword(const Sparc32ISelCtx *c, const PirOp
         return pir_isel_eval_imm_u32(op) <= mask;
     }
     if (op->kind != PIR_OPER_VAL || !c->val_def_inst) return false;
-    PirInstId diid = c->val_def_inst[op->u.val];
+    PirValueId cv = sparc32_ia_canon(c, op->u.val);
+    if (c->ia.props && cv < c->ia.nv && pir_vprop_has_zext(c->ia.props[cv], w)) return true;
+    PirInstId diid = c->val_def_inst[cv];
     if (diid == PIR_INVALID_ID) return false;
     const PirInst *d = &c->fn->insts.data[diid];
     switch ((unsigned)d->op) {
@@ -273,7 +281,9 @@ static bool sparc32_is_already_sext_subword(const Sparc32ISelCtx *c, const PirOp
         return v >= smin && v <= smax;
     }
     if (op->kind != PIR_OPER_VAL || !c->val_def_inst) return false;
-    PirInstId diid = c->val_def_inst[op->u.val];
+    PirValueId cv = sparc32_ia_canon(c, op->u.val);
+    if (c->ia.props && cv < c->ia.nv && pir_vprop_has_sext(c->ia.props[cv], w)) return true;
+    PirInstId diid = c->val_def_inst[cv];
     if (diid == PIR_INVALID_ID) return false;
     const PirInst *d = &c->fn->insts.data[diid];
     if (d->op == PIR_OP_LOAD && !pir_isel_is_fp_type(d->ty) &&
@@ -455,10 +465,15 @@ static void sparc32_recompute_uses(Sparc32ISelCtx *c, const PirValueId *alias) {
                 if (pop->kind == PIR_OPER_VAL && pop->u.val < nv) {
                     PirInstId piid = c->val_def_inst[sparc32_canon_val(alias, pop->u.val)];
                     if (piid != PIR_INVALID_ID && c->inst_fused[piid] &&
-                        fn->insts.data[piid].op == PIR_OP_PTR_ADD &&
-                        fn->insts.data[piid].operands[0].kind == PIR_OPER_VAL &&
-                        fn->insts.data[piid].operands[0].u.val < nv) {
-                        c->val_uses[sparc32_canon_val(alias, fn->insts.data[piid].operands[0].u.val)]++;
+                        fn->insts.data[piid].op == PIR_OP_PTR_ADD) {
+                        if (fn->insts.data[piid].operands[0].kind == PIR_OPER_VAL &&
+                            fn->insts.data[piid].operands[0].u.val < nv) {
+                            c->val_uses[sparc32_canon_val(alias, fn->insts.data[piid].operands[0].u.val)]++;
+                        }
+                        if (fn->insts.data[piid].operands[1].kind == PIR_OPER_VAL &&
+                            fn->insts.data[piid].operands[1].u.val < nv) {
+                            c->val_uses[sparc32_canon_val(alias, fn->insts.data[piid].operands[1].u.val)]++;
+                        }
                     }
                 }
             }
@@ -546,7 +561,17 @@ static void sparc32_analyze_fusion(Sparc32ISelCtx *c) {
     for (uint32_t v = 0u; v <= nv; ++v) {
         c->val_def_inst[v] = PIR_INVALID_ID;
         c->val_def_blk[v]  = UINT32_MAX;
-        alias[v]           = v;
+        alias[v]           = (c->ia.val_alias && v < c->ia.nv) ? c->ia.val_alias[v] : v;
+    }
+    if (c->ia.inst_fused) {
+        for (uint32_t i = 0u; i < ni && i < c->ia.ni; ++i) {
+            if (c->ia.inst_fused[i]) c->inst_fused[i] = 1u;
+        }
+    }
+    if (c->ia.load_signed_ext) {
+        for (uint32_t i = 0u; i < ni && i < c->ia.ni; ++i) {
+            if (c->ia.load_signed_ext[i]) c->load_signed_ext[i] = 1u;
+        }
     }
     for (uint32_t i = 0u; i <= ni; ++i) c->div_for_rem[i] = PIR_INVALID_ID;
 
@@ -905,10 +930,14 @@ static void sparc32_analyze_fusion(Sparc32ISelCtx *c) {
 
     /* Compute val_u16_bounded AFTER ext_elided & load_signed_ext are finalized. */
     for (uint32_t v = 0u; v < nv; ++v) {
+        PirValueId cv = sparc32_canon_val(alias, v);
         PirOperand tmp = {0};
         tmp.kind = PIR_OPER_VAL;
-        tmp.u.val = sparc32_canon_val(alias, v);
-        if (sparc32_is_already_zext_subword(c, &tmp, 2u)) c->val_u16_bounded[v] = 1u;
+        tmp.u.val = cv;
+        if (sparc32_is_already_zext_subword(c, &tmp, 2u) ||
+            (c->ia.props && cv < c->ia.nv && (c->ia.props[cv] & PIR_VPROP_U16_BOUNDED) != 0u)) {
+            c->val_u16_bounded[v] = 1u;
+        }
     }
 
     /* Pass 2b: mem address folding, cmp/fcmp+br, bittest/cmp+select, div+rem CSE */
@@ -939,6 +968,9 @@ static void sparc32_analyze_fusion(Sparc32ISelCtx *c) {
                                 if (sparc32_disp_fits(is_fp, mw, imm)) {
                                     ptr_folded[piid]++;
                                 }
+                            } else if (pi->op == PIR_OP_PTR_ADD && pi->operands[0].kind == PIR_OPER_VAL &&
+                                       pi->operands[1].kind == PIR_OPER_VAL) {
+                                ptr_folded[piid]++;
                             }
                         }
                     }
@@ -1064,6 +1096,7 @@ static void sparc32_analyze_fusion(Sparc32ISelCtx *c) {
 }
 
 static void sparc32_free_fusion(Sparc32ISelCtx *c) {
+    pir_isel_int_analysis_free(&c->ia);
     free(c->val_def_inst);
     free(c->val_def_blk);
     free(c->val_uses);
@@ -1430,6 +1463,18 @@ static void isel_inst(Sparc32ISelCtx *c, PirInstId iid, const PirInst *inst) {
                             break;
                         }
                     }
+                    if (pi->op == PIR_OP_PTR_ADD && pi->operands[0].kind == PIR_OPER_VAL &&
+                        pi->operands[1].kind == PIR_OPER_VAL &&
+                        c->inst_fused && c->inst_fused[piid]) {
+                        MVReg base = mat_op(c, &pi->operands[0], loc);
+                        MVReg idx  = mat_op(c, &pi->operands[1], loc);
+                        MInst ld = minst_make_4(MI_T2_LD_IDX, w, loc,
+                            mop_vreg_def(dst), mop_vreg_use(base), mop_vreg_use(idx), mop_imm(0));
+                        ld.is_signed = is_s;
+                        ld.aux_id    = is_fp ? 1u : 0u;
+                        emit(c, ld);
+                        break;
+                    }
                 }
             }
             MVReg ptr = mat_op(c, &inst->operands[0], loc);
@@ -1489,6 +1534,17 @@ static void isel_inst(Sparc32ISelCtx *c, PirInstId iid, const PirInst *inst) {
                             emit(c, st);
                             break;
                         }
+                    }
+                    if (pi->op == PIR_OP_PTR_ADD && pi->operands[0].kind == PIR_OPER_VAL &&
+                        pi->operands[1].kind == PIR_OPER_VAL &&
+                        c->inst_fused && c->inst_fused[piid]) {
+                        MVReg base = mat_op(c, &pi->operands[0], loc);
+                        MVReg idx  = mat_op(c, &pi->operands[1], loc);
+                        MInst st = minst_make_4(MI_T2_ST_IDX, sw, loc,
+                            val_op, mop_vreg_use(base), mop_vreg_use(idx), mop_imm(0));
+                        st.aux_id = emit_fp_st ? 1u : 0u;
+                        emit(c, st);
+                        break;
                     }
                 }
             }
@@ -1898,6 +1954,18 @@ static void isel_inst(Sparc32ISelCtx *c, PirInstId iid, const PirInst *inst) {
         case PIR_OP_FNEG: {
             MVReg a = mat_op(c, &inst->operands[0], loc);
             emit(c, minst_make_2(MI_T2_FNEG, w, loc, mop_vreg_def(dst), mop_vreg_use(a)));
+            break;
+        }
+
+        case PIR_OP_FABS: {
+            MVReg a = mat_op(c, &inst->operands[0], loc);
+            emit(c, minst_make_2(MI_T2_FABS, w, loc, mop_vreg_def(dst), mop_vreg_use(a)));
+            break;
+        }
+
+        case PIR_OP_FSQRT: {
+            MVReg a = mat_op(c, &inst->operands[0], loc);
+            emit(c, minst_make_2(MI_T2_FSQRT, w, loc, mop_vreg_def(dst), mop_vreg_use(a)));
             break;
         }
 
@@ -2369,7 +2437,7 @@ static void isel_inst(Sparc32ISelCtx *c, PirInstId iid, const PirInst *inst) {
         case PIR_OP_MIN_S: case PIR_OP_MIN_U: case PIR_OP_MAX_S: case PIR_OP_MAX_U:
         case PIR_OP_ADD_SAT_S: case PIR_OP_ADD_SAT_U: case PIR_OP_SUB_SAT_S: case PIR_OP_SUB_SAT_U:
         case PIR_OP_ROTL: case PIR_OP_ROTR: case PIR_OP_BITREV:
-        case PIR_OP_FABS: case PIR_OP_FMIN: case PIR_OP_FMAX: case PIR_OP_FSQRT: case PIR_OP_FMA:
+        case PIR_OP_FMIN: case PIR_OP_FMAX: case PIR_OP_FMA:
         case PIR_OP_FLOOR: case PIR_OP_CEIL: case PIR_OP_FTRUNC: case PIR_OP_ROUND:
         case PIR_OP_ICVT_S: case PIR_OP_ICVT_U:
         case PIR_OP_ALLOCA:
@@ -2435,11 +2503,18 @@ bool pir_sparc32_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t
     c.ok             = true;
     c.sret_ptr_vreg  = MVREG_NONE;
 
+    pir_isel_int_analysis_run(fn, false, &c.ia);
+
     PirIselFuncMaps maps;
     pir_isel_init_func_maps(mf, fn, sparc32_vreg_spec, true, PIR_ISEL_ALLOCA_BY_VAL, 4u, &maps);
     c.val_vreg    = maps.val_vreg;
     c.alloca_slot = maps.alloca_slot;
     c.blk_map     = maps.blk_map;
+    for (uint32_t v = 0u; v < fn->values.len; ++v) {
+        if (c.ia.val_alias && c.ia.val_alias[v] != v) {
+            c.val_vreg[v] = c.val_vreg[c.ia.val_alias[v]];
+        }
+    }
     sparc32_analyze_fusion(&c);
 
     /* 3. Lower incoming arguments in entry block */

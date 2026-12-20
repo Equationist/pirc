@@ -80,17 +80,16 @@ typedef struct {
     uint8_t   *is_fusion_root;
     uint8_t   *load_signed_ext;
 
-    /* Demand-bits, range, bool, rotr32, select-bit, and loop-SR metadata */
+    /* Demand-bits, range, bool, rotr32, select-cmp, and loop-SR metadata */
+    PirIselIntAnalysis ia;
     uint32_t   *val_demanded;
     uint8_t    *val_nonneg;
     uint8_t    *val_is_bool;
     uint8_t    *or_rotr_sh;
     PirValueId *or_rotr_src;
-    uint8_t    *sel_bit_k;     /* 1 + bit_idx (0..31) if SELECT(CMP_NE/EQ(AND(x, 1<<k), 0), ...) */
-    uint8_t    *sel_bit_inv;   /* 1 if CMP_EQ (swap tv/fv) */
-    PirValueId *sel_bit_x;
-    uint8_t    *sel_xor_opt;   /* 1 if tv == XOR(fv, C) */
-    PirOperand *sel_xor_c;
+    uint8_t    *sel_cmp_w;     /* non-zero byte width if SELECT fused CMP_NE/EQ(x, 0) */
+    uint8_t    *sel_cmp_inv;   /* 1 if CMP_EQ (emit moveqz), 0 if CMP_NE (emit movnez) */
+    PirOperand *sel_cmp_op;
     XtLoopSR   *blk_sr;        /* [fn->blocks.len] */
     uint8_t    *inst_sr_ptr;   /* 1 + idx in blk_sr[b].ptrs if PTR_ADD is strength-reduced */
 
@@ -196,6 +195,11 @@ static void emit_sym_addr(XtISelCtx *c, MVReg dst, const char *name, int64_t off
     }
 }
 
+static PirValueId xt_canon_val(const XtISelCtx *c, PirValueId v) {
+    if (c->ia.val_alias && v < c->ia.nv) return c->ia.val_alias[v];
+    return v;
+}
+
 static bool xt_is_already_zext_subword(const XtISelCtx *c, const PirOperand *op, uint8_t w) {
     if (w != 1u && w != 2u) return false;
     uint32_t mask = (w == 1u) ? 0xFFu : 0xFFFFu;
@@ -203,7 +207,11 @@ static bool xt_is_already_zext_subword(const XtISelCtx *c, const PirOperand *op,
         return pir_isel_eval_imm_u32(op) <= mask;
     }
     if (op->kind != PIR_OPER_VAL || !c->val_def_inst) return false;
-    PirInstId diid = c->val_def_inst[op->u.val];
+    PirValueId cv = xt_canon_val(c, op->u.val);
+    if (c->ia.props && cv < c->ia.nv && pir_vprop_has_zext(c->ia.props[cv], w)) {
+        return true;
+    }
+    PirInstId diid = c->val_def_inst[cv];
     if (diid == PIR_INVALID_ID) return false;
     const PirInst *d = &c->fn->insts.data[diid];
     switch ((unsigned)d->op) {
@@ -245,7 +253,11 @@ static bool xt_is_already_zext_subword(const XtISelCtx *c, const PirOperand *op,
 static bool xt_is_already_sext_subword(const XtISelCtx *c, const PirOperand *op, uint8_t w) {
     if (w != 1u && w != 2u) return false;
     if (op->kind != PIR_OPER_VAL || !c->val_def_inst) return false;
-    PirInstId diid = c->val_def_inst[op->u.val];
+    PirValueId val_c = xt_canon_val(c, op->u.val);
+    if (c->ia.props && val_c < c->ia.nv && pir_vprop_has_sext(c->ia.props[val_c], w)) {
+        return true;
+    }
+    PirInstId diid = c->val_def_inst[val_c];
     if (diid == PIR_INVALID_ID) return false;
     const PirInst *d = &c->fn->insts.data[diid];
     if (d->op == PIR_OP_LOAD && c->load_signed_ext &&
@@ -779,16 +791,14 @@ static void xt_analyze_fusion(XtISelCtx *c) {
     c->load_signed_ext = (uint8_t *)calloc((size_t)ni + 1u, sizeof(uint8_t));
     c->or_rotr_sh      = (uint8_t *)calloc((size_t)ni + 1u, sizeof(uint8_t));
     c->or_rotr_src     = (PirValueId *)malloc(((size_t)ni + 1u) * sizeof(PirValueId));
-    c->sel_bit_k       = (uint8_t *)calloc((size_t)ni + 1u, sizeof(uint8_t));
-    c->sel_bit_inv     = (uint8_t *)calloc((size_t)ni + 1u, sizeof(uint8_t));
-    c->sel_bit_x       = (PirValueId *)malloc(((size_t)ni + 1u) * sizeof(PirValueId));
-    c->sel_xor_opt     = (uint8_t *)calloc((size_t)ni + 1u, sizeof(uint8_t));
-    c->sel_xor_c       = (PirOperand *)calloc((size_t)ni + 1u, sizeof(PirOperand));
+    c->sel_cmp_w       = (uint8_t *)calloc((size_t)ni + 1u, sizeof(uint8_t));
+    c->sel_cmp_inv     = (uint8_t *)calloc((size_t)ni + 1u, sizeof(uint8_t));
+    c->sel_cmp_op      = (PirOperand *)calloc((size_t)ni + 1u, sizeof(PirOperand));
     uint32_t *ptr_folded = (uint32_t *)calloc((size_t)ni + 1u, sizeof(uint32_t));
     if (!c->val_def_inst || !c->val_def_blk || !c->val_uses ||
         !c->inst_fused || !c->is_fusion_root || !c->load_signed_ext ||
-        !c->or_rotr_sh || !c->or_rotr_src || !c->sel_bit_k || !c->sel_bit_inv ||
-        !c->sel_bit_x || !c->sel_xor_opt || !c->sel_xor_c || !ptr_folded) abort();
+        !c->or_rotr_sh || !c->or_rotr_src || !c->sel_cmp_w || !c->sel_cmp_inv ||
+        !c->sel_cmp_op || !ptr_folded) abort();
 
     for (uint32_t v = 0u; v <= nv; ++v) {
         c->val_def_inst[v] = PIR_INVALID_ID;
@@ -796,7 +806,11 @@ static void xt_analyze_fusion(XtISelCtx *c) {
     }
     for (uint32_t i = 0u; i <= ni; ++i) {
         c->or_rotr_src[i] = PIR_INVALID_ID;
-        c->sel_bit_x[i]   = PIR_INVALID_ID;
+    }
+    if (c->ia.load_signed_ext) {
+        for (uint32_t i = 0u; i < ni && i < c->ia.ni; ++i) {
+            if (c->ia.load_signed_ext[i]) c->load_signed_ext[i] = 1u;
+        }
     }
 
     /* Pass 1: record def inst/block and total use count for every value. */
@@ -922,9 +936,9 @@ static void xt_analyze_fusion(XtISelCtx *c) {
                 }
             }
 
-            /* Recognize single-bit SELECT: SELECT(CMP_NE/EQ(AND(x, 1<<k), 0), tv, fv). */
+            /* Fuse single-use CMP_NE/EQ(x, 0) directly into Xtensa movnez/moveqz SELECT. */
             if (inst->op == PIR_OP_SELECT && inst->operands[0].kind == PIR_OPER_VAL) {
-                PirValueId cv = inst->operands[0].u.val;
+                PirValueId cv = xt_canon_val(c, inst->operands[0].u.val);
                 PirInstId ciid = c->val_def_inst[cv];
                 if (ciid != PIR_INVALID_ID && c->val_def_blk[cv] == b && c->val_uses[cv] == 1u &&
                     !c->inst_fused[ciid]) {
@@ -934,52 +948,11 @@ static void xt_analyze_fusion(XtISelCtx *c) {
                         const PirOperand *nz_op = NULL;
                         if (xt_op_is_zero_for_w(&cmp->operands[1], cw)) nz_op = &cmp->operands[0];
                         else if (xt_op_is_zero_for_w(&cmp->operands[0], cw)) nz_op = &cmp->operands[1];
-                        if (nz_op && nz_op->kind == PIR_OPER_VAL) {
-                            PirValueId av = nz_op->u.val;
-                            PirInstId aiid = c->val_def_inst[av];
-                            if (aiid != PIR_INVALID_ID && c->val_def_blk[av] == b &&
-                                c->val_uses[av] == 1u && !c->inst_fused[aiid]) {
-                                const PirInst *ai = &fn->insts.data[aiid];
-                                if (ai->op == PIR_OP_AND) {
-                                    uint32_t m = 0u;
-                                    const PirOperand *xop = NULL;
-                                    if (xt_eval_const_u32(c, &ai->operands[1], &m)) xop = &ai->operands[0];
-                                    else if (xt_eval_const_u32(c, &ai->operands[0], &m)) xop = &ai->operands[1];
-                                    if (xop && xop->kind == PIR_OPER_VAL && m != 0u && (m & (m - 1u)) == 0u) {
-                                        uint8_t bit = 0u;
-                                        while ((m >> bit) > 1u) bit++;
-                                        if (bit < (uint8_t)(cw * 8u)) {
-                                            c->inst_fused[ciid]  = 1u;
-                                            c->inst_fused[aiid]  = 1u;
-                                            c->sel_bit_k[iid]    = (uint8_t)(bit + 1u);
-                                            c->sel_bit_inv[iid]  = (cmp->op == PIR_OP_CMP_EQ) ? 1u : 0u;
-                                            c->sel_bit_x[iid]    = xop->u.val;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                /* Also check if tv == XOR(fv, C) (or fv == XOR(tv, C) when inverted) to fuse XOR! */
-                const PirOperand *t_op = c->sel_bit_inv[iid] ? &inst->operands[2] : &inst->operands[1];
-                const PirOperand *f_op = c->sel_bit_inv[iid] ? &inst->operands[1] : &inst->operands[2];
-                if (t_op->kind == PIR_OPER_VAL && f_op->kind == PIR_OPER_VAL) {
-                    PirValueId tv = t_op->u.val;
-                    PirValueId fv = f_op->u.val;
-                    PirInstId tiid = c->val_def_inst[tv];
-                    if (tiid != PIR_INVALID_ID && c->val_def_blk[tv] == b && !c->inst_fused[tiid]) {
-                        const PirInst *ti = &fn->insts.data[tiid];
-                        if (ti->op == PIR_OP_XOR) {
-                            if (ti->operands[0].kind == PIR_OPER_VAL && ti->operands[0].u.val == fv) {
-                                c->sel_xor_opt[iid] = 1u;
-                                c->sel_xor_c[iid]   = ti->operands[1];
-                                if (c->val_uses[tv] == 1u) c->inst_fused[tiid] = 1u;
-                            } else if (ti->operands[1].kind == PIR_OPER_VAL && ti->operands[1].u.val == fv) {
-                                c->sel_xor_opt[iid] = 1u;
-                                c->sel_xor_c[iid]   = ti->operands[0];
-                                if (c->val_uses[tv] == 1u) c->inst_fused[tiid] = 1u;
-                            }
+                        if (nz_op) {
+                            c->inst_fused[ciid] = 1u;
+                            c->sel_cmp_w[iid]   = cw;
+                            c->sel_cmp_inv[iid] = (cmp->op == PIR_OP_CMP_EQ) ? 1u : 0u;
+                            c->sel_cmp_op[iid]  = *nz_op;
                         }
                     }
                 }
@@ -1091,19 +1064,12 @@ static MVReg mat_ext(XtISelCtx *c, const PirOperand *op, uint8_t w, bool is_sign
     return ex;
 }
 
-/* Branchless select: dst = (cond != 0) ? tv : fv. If cond_is_bool, cond is already 0 or 1. */
+/* Branchless select: dst = (cond != 0) ? tv : fv via Xtensa movnez/moveqz. */
 static void emit_select_ex(XtISelCtx *c, MVReg dst, MVReg cond, bool cond_is_bool,
                            MVReg tv, MVReg fv, uint32_t loc) {
-    MVReg nz = cond;
-    if (!cond_is_bool) {
-        nz = new_gp(c);
-        emit(c, minst_make_2(MI_RV32_SNEZ, 4u, loc, mop_vreg_def(nz), mop_vreg_use(cond)));
-    }
-    MVReg z = new_gp(c); emit_li(c, z, 0u, loc);
-    MVReg mask = new_gp(c); emit_bin(c, MI_RV32_SUB, mask, z, nz, loc);
-    MVReg diff = new_gp(c); emit_bin(c, MI_RV32_XOR, diff, tv, fv, loc);
-    MVReg part = new_gp(c); emit_bin(c, MI_RV32_AND, part, diff, mask, loc);
-    emit_bin(c, MI_RV32_XOR, dst, fv, part, loc);
+    (void)cond_is_bool;
+    emit(c, minst_make_4(MI_T2_SELECT, 4u, loc,
+        mop_vreg_def(dst), mop_vreg_use(cond), mop_vreg_use(tv), mop_vreg_use(fv)));
 }
 
 static void emit_cmp_set(XtISelCtx *c, PirOpcode op, MVReg dst, MVReg a, MVReg b, uint32_t loc) {
@@ -1184,13 +1150,22 @@ static void emit_branch_pcopy(XtISelCtx *c, const PirBranchTarget *bt, uint32_t 
     MPCopyEntry *ents = (MPCopyEntry *)calloc(n, sizeof(MPCopyEntry));
     if (!ents) abort();
     uint32_t ne = 0u;
+    MVReg iv_vreg = c->val_vreg[tb->params.data[sr->iv_param_idx]];
     for (uint32_t i = 0u; i < n; ++i) {
         if (i == sr->iv_param_idx) continue;
         MVReg dst = c->val_vreg[tb->params.data[i]];
+        if (dst == iv_vreg) continue;
+        bool dup_dst = false;
+        for (uint32_t p = 0u; p < ne; ++p) {
+            if (ents[p].dst == dst) { dup_dst = true; break; }
+        }
+        if (dup_dst) continue;
         const PirOperand *arg = &bt->args[i];
+        MVReg sv = mat_op(c, arg, loc);
+        if (sv == dst) continue;
         ents[ne].dst        = dst;
         ents[ne].src_is_imm = false;
-        ents[ne].src        = mat_op(c, arg, loc);
+        ents[ne].src        = sv;
         ents[ne].rclass     = MREG_CLASS_GP;
         ents[ne].byte_size  = 4u;
         ne++;
@@ -1560,7 +1535,10 @@ static void isel_divrem(XtISelCtx *c, const PirInst *inst, uint32_t loc) {
  * ========================================================================= */
 
 static void isel_inst(XtISelCtx *c, PirInstId iid, const PirInst *inst) {
-    if (c->inst_fused && c->inst_fused[iid]) return;
+    if ((c->inst_fused && c->inst_fused[iid]) ||
+        (c->ia.inst_fused && iid < c->ia.ni && c->ia.inst_fused[iid])) {
+        return;
+    }
     uint32_t loc = inst->loc_idx;
 
     switch (inst->op) {
@@ -1668,6 +1646,7 @@ static void isel_inst(XtISelCtx *c, PirInstId iid, const PirInst *inst) {
             MVReg dst = c->val_vreg[inst->results[0]];
             uint8_t w = xt_val_width(inst->ty);
             bool is_vol = (inst->flags & PIR_FLAG_VOLATILE) != 0u;
+            bool is_s = (c->load_signed_ext && c->load_signed_ext[iid] != 0u);
             if (inst->align > 0u && inst->align < w && w > 1u) {
                 MVReg ptr = mat_op(c, &inst->operands[0], loc);
                 MVReg acc = new_gp(c);
@@ -1686,30 +1665,46 @@ static void isel_inst(XtISelCtx *c, PirInstId iid, const PirInst *inst) {
                     MVReg sh = new_gp(c);
                     emit_shi(c, MI_RV32_SLLI, sh, bk, (int64_t)(k * 8u), loc);
 
-                    MVReg nxt = (k + 1u == w) ? dst : new_gp(c);
+                    MVReg nxt = (k + 1u == w && !(is_s && w == 2u)) ? dst : new_gp(c);
                     emit_bin(c, MI_RV32_OR, nxt, acc, sh, loc);
                     acc = nxt;
                 }
+                if (is_s && w == 2u) {
+                    MVReg t = new_gp(c);
+                    emit_shi(c, MI_RV32_SLLI, t, acc, 16, loc);
+                    emit_shi(c, MI_RV32_SRAI, dst, t, 16, loc);
+                }
             } else {
-                bool is_s = (c->load_signed_ext && c->load_signed_ext[iid] != 0u);
                 uint32_t slot = UINT32_MAX;
                 const PirOperand *base_op = &inst->operands[0];
                 int64_t disp = 0;
                 xt_resolve_mem_addr(c, &inst->operands[0], w, &slot, &base_op, &disp);
                 if (slot != UINT32_MAX) {
+                    MVReg ld_dst = (is_s && w == 1u) ? new_gp(c) : dst;
                     MInst ld = minst_make_3(MI_LOAD_SLOT, w, loc,
-                        mop_vreg_def(dst), mop_slot(slot), mop_imm(disp));
-                    ld.is_signed   = is_s;
+                        mop_vreg_def(ld_dst), mop_slot(slot), mop_imm(disp));
+                    ld.is_signed   = (w == 1u) ? false : is_s;
                     ld.is_volatile = is_vol;
                     emit(c, ld);
+                    if (is_s && w == 1u) {
+                        MVReg t = new_gp(c);
+                        emit_shi(c, MI_RV32_SLLI, t, ld_dst, 24, loc);
+                        emit_shi(c, MI_RV32_SRAI, dst, t, 24, loc);
+                    }
                     return;
                 }
                 MVReg ptr = mat_op(c, base_op, loc);
+                MVReg ld_dst = (is_s && w == 1u) ? new_gp(c) : dst;
                 MInst ld = minst_make_3(MI_RV32_LD, w, loc,
-                    mop_vreg_def(dst), mop_vreg_use(ptr), mop_imm(disp));
-                ld.is_signed   = is_s;
+                    mop_vreg_def(ld_dst), mop_vreg_use(ptr), mop_imm(disp));
+                ld.is_signed   = (w == 1u) ? false : is_s;
                 ld.is_volatile = is_vol;
                 emit(c, ld);
+                if (is_s && w == 1u) {
+                    MVReg t = new_gp(c);
+                    emit_shi(c, MI_RV32_SLLI, t, ld_dst, 24, loc);
+                    emit_shi(c, MI_RV32_SRAI, dst, t, 24, loc);
+                }
             }
             return;
         }
@@ -2060,54 +2055,24 @@ static void isel_inst(XtISelCtx *c, PirInstId iid, const PirInst *inst) {
 
         case PIR_OP_SELECT: {
             MVReg dst = c->val_vreg[inst->results[0]];
-            bool inv = (c->sel_bit_inv && c->sel_bit_inv[iid] != 0u);
-            const PirOperand *t_op = inv ? &inst->operands[2] : &inst->operands[1];
-            const PirOperand *f_op = inv ? &inst->operands[1] : &inst->operands[2];
-            MVReg mask = MVREG_NONE;
-            if (c->sel_bit_k && c->sel_bit_k[iid] != 0u) {
-                uint8_t bit = (uint8_t)(c->sel_bit_k[iid] - 1u);
-                MVReg xv = c->val_vreg[c->sel_bit_x[iid]];
-                mask = new_gp(c);
-                if (bit == 31u) {
-                    emit_shi(c, MI_RV32_SRAI, mask, xv, 31, loc);
-                } else {
-                    MVReg t = new_gp(c);
-                    emit_shi(c, MI_RV32_SLLI, t, xv, (int64_t)(31u - bit), loc);
-                    emit_shi(c, MI_RV32_SRAI, mask, t, 31, loc);
-                }
+            bool inv = false;
+            MVReg cond = MVREG_NONE;
+            if (c->sel_cmp_w && c->sel_cmp_w[iid] != 0u) {
+                cond = mat_ext(c, &c->sel_cmp_op[iid], c->sel_cmp_w[iid], false, loc);
+                inv  = (c->sel_cmp_inv && c->sel_cmp_inv[iid] != 0u);
             } else {
                 bool is_bool = (inst->operands[0].kind == PIR_OPER_VAL && c->val_is_bool &&
                                 inst->operands[0].u.val < c->fn->values.len &&
-                                c->val_is_bool[inst->operands[0].u.val] != 0u);
-                MVReg cond = is_bool ? mat_op(c, &inst->operands[0], loc)
-                                     : mat_ext(c, &inst->operands[0], 1u, false, loc);
-                MVReg nz = cond;
-                if (!is_bool) {
-                    nz = new_gp(c);
-                    emit(c, minst_make_2(MI_RV32_SNEZ, 4u, loc, mop_vreg_def(nz), mop_vreg_use(cond)));
-                }
-                MVReg z = new_gp(c); emit_li(c, z, 0u, loc);
-                mask = new_gp(c); emit_bin(c, MI_RV32_SUB, mask, z, nz, loc);
+                                c->val_is_bool[xt_canon_val(c, inst->operands[0].u.val)] != 0u);
+                cond = is_bool ? mat_op(c, &inst->operands[0], loc)
+                               : mat_ext(c, &inst->operands[0], 1u, false, loc);
             }
-            if (c->sel_xor_opt && c->sel_xor_opt[iid] != 0u) {
-                MVReg fv = mat_op(c, f_op, loc);
-                MVReg cv = mat_op(c, &c->sel_xor_c[iid], loc);
-                MVReg part = new_gp(c);
-                emit_bin(c, MI_RV32_AND, part, cv, mask, loc);
-                emit_bin(c, MI_RV32_XOR, dst, fv, part, loc);
-                return;
-            }
-            uint32_t f_imm = 0u;
-            if (xt_eval_const_u32(c, f_op, &f_imm) && f_imm == 0u) {
-                MVReg tv = mat_op(c, t_op, loc);
-                emit_bin(c, MI_RV32_AND, dst, tv, mask, loc);
-                return;
-            }
-            MVReg tv = mat_op(c, t_op, loc);
-            MVReg fv = mat_op(c, f_op, loc);
-            MVReg diff = new_gp(c); emit_bin(c, MI_RV32_XOR, diff, tv, fv, loc);
-            MVReg part = new_gp(c); emit_bin(c, MI_RV32_AND, part, diff, mask, loc);
-            emit_bin(c, MI_RV32_XOR, dst, fv, part, loc);
+            MVReg tv = mat_op(c, &inst->operands[1], loc);
+            MVReg fv = mat_op(c, &inst->operands[2], loc);
+            MInst sel = minst_make_4(MI_T2_SELECT, 4u, loc,
+                mop_vreg_def(dst), mop_vreg_use(cond), mop_vreg_use(tv), mop_vreg_use(fv));
+            sel.aux_id = inv ? 1u : 0u;
+            emit(c, sel);
             return;
         }
 
@@ -2396,6 +2361,31 @@ static void isel_inst(XtISelCtx *c, PirInstId iid, const PirInst *inst) {
     }
 }
 
+static const PirMirLsr32Ops XTENSA_LSR_OPS = {
+    .op_j          = MI_RV32_J,
+    .op_bcc        = MI_RV32_BCC,
+    .op_bci        = MI_NOP,
+    .op_br_z       = MI_NOP,
+    .op_br_nz      = MI_NOP,
+    .op_switch_tbl = MI_RV32_SWITCH_TBL,
+    .op_li         = MI_RV32_LI,
+    .op_add        = MI_RV32_ADD,
+    .op_addi       = MI_RV32_ADDI,
+    .op_slli       = MI_RV32_SLLI,
+    .op_mul        = MI_RV32_MUL,
+    .op_seqz       = MI_RV32_SEQZ,
+    .op_cmpi_set   = MI_NOP,
+    .zero_preg     = MREG_NONE,
+    .bcc_cond_op   = 0u,
+    .bcc_lhs_op    = 1u,
+    .bcc_rhs_op    = 2u,
+    .ptr_width     = 4u,
+    .op_cmp        = MI_NOP,
+    .op_cmpi       = MI_NOP,
+    .op_cmpl       = MI_NOP,
+    .op_cmpli      = MI_NOP
+};
+
 static void xtensa_vreg_spec(PirType ty, MRegClass *out_rc, uint8_t *out_bytes) {
     (void)ty;
     *out_rc    = MREG_CLASS_GP;
@@ -2421,12 +2411,19 @@ bool pir_xtensa_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t 
     c.last_div_b     = PIR_INVALID_ID;
     c.last_div_q     = MVREG_NONE;
 
+    pir_isel_int_analysis_run(fn, false, &c.ia);
+
     uint32_t nb = fn->blocks.len;
     PirIselFuncMaps maps;
     pir_isel_init_func_maps(out_mf, fn, xtensa_vreg_spec, true, PIR_ISEL_ALLOCA_BY_INST, 4u, &maps);
     c.val_vreg    = maps.val_vreg;
     c.alloca_slot = maps.alloca_slot;
     c.blk_map     = maps.blk_map;
+    for (uint32_t v = 0u; v < fn->values.len; ++v) {
+        if (c.ia.val_alias && c.ia.val_alias[v] != v) {
+            c.val_vreg[v] = c.val_vreg[c.ia.val_alias[v]];
+        }
+    }
     xt_analyze_fusion(&c);
 
     if (nb > 0u) {
@@ -2476,6 +2473,20 @@ bool pir_xtensa_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t 
         }
     }
 
+    if (c.ok && c.ia.props) {
+        uint32_t init_vregs = out_mf->vregs.len;
+        uint8_t *vreg_u16 = (uint8_t *)calloc((size_t)init_vregs + 1u, sizeof(uint8_t));
+        if (!vreg_u16) abort();
+        for (uint32_t v = 0u; v < fn->values.len; ++v) {
+            if ((c.ia.props[xt_canon_val(&c, v)] & PIR_VPROP_U16_BOUNDED) != 0u &&
+                c.val_vreg[v] < init_vregs) {
+                vreg_u16[c.val_vreg[v]] = 1u;
+            }
+        }
+        pir_mir_opt_lsr32(out_mf, &XTENSA_LSR_OPS, vreg_u16, init_vregs);
+        free(vreg_u16);
+    }
+
     free(c.val_def_inst);
     free(c.val_def_blk);
     free(c.val_uses);
@@ -2487,13 +2498,12 @@ bool pir_xtensa_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t 
     free(c.val_is_bool);
     free(c.or_rotr_sh);
     free(c.or_rotr_src);
-    free(c.sel_bit_k);
-    free(c.sel_bit_inv);
-    free(c.sel_bit_x);
-    free(c.sel_xor_opt);
-    free(c.sel_xor_c);
+    free(c.sel_cmp_w);
+    free(c.sel_cmp_inv);
+    free(c.sel_cmp_op);
     free(c.blk_sr);
     free(c.inst_sr_ptr);
+    pir_isel_int_analysis_free(&c.ia);
     pir_isel_free_func_maps(&maps);
     return c.ok;
 }

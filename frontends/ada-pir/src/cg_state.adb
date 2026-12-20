@@ -705,6 +705,53 @@ package body Cg_State is
       if K = DN_PARENTHESIZED then
          Infer_Static_Int_Range (Ctx, D (AS_EXP, E), Has_Rng, Lo, Hi, Depth + 1);
          return;
+      elsif K = DN_CONVERSION then
+         declare
+            ET      : constant TREE := Subst_Resolve_Type (Ctx, D (SM_EXP_TYPE, E));
+            Inner   : constant TREE := D (AS_EXP, E);
+            Inner_T : constant TREE := Subst_Resolve_Type (Ctx, D (SM_EXP_TYPE, Inner));
+            St      : Boolean := False;
+            SLo, SHi : Integer_64 := 0;
+            Ok1     : Boolean := False;
+            L1, H1  : Integer_64 := 0;
+         begin
+            if not Is_Void_Tree (ET)
+              and then (KIND (ET) = DN_INTEGER or else KIND (ET) = DN_ENUMERATION)
+              and then not Has_Saved_Type_Range (Ctx, ET)
+            then
+               Get_Discrete_Bounds_Ctx (Ctx, ET, St, SLo, SHi);
+               if not Is_Void_Tree (Inner_T)
+                 and then (KIND (Inner_T) = DN_INTEGER or else KIND (Inner_T) = DN_ENUMERATION
+                           or else KIND (Inner_T) = DN_UNIVERSAL_INTEGER
+                           or else KIND (Inner_T) = DN_ANY_INTEGER)
+               then
+                  Infer_Static_Int_Range (Ctx, Inner, Ok1, L1, H1, Depth + 1);
+               end if;
+               if St and then SLo <= SHi and then Ctx.Enable_Checks then
+                  if Ok1 then
+                     declare
+                        RLo : constant Integer_64 := Max_I64 (L1, SLo);
+                        RHi : constant Integer_64 := Min_I64 (H1, SHi);
+                     begin
+                        if RLo <= RHi then
+                           Has_Rng := True;
+                           Lo      := RLo;
+                           Hi      := RHi;
+                           return;
+                        end if;
+                     end;
+                  end if;
+                  Has_Rng := True;
+                  Lo      := SLo;
+                  Hi      := SHi;
+               elsif Ok1 then
+                  Has_Rng := True;
+                  Lo      := L1;
+                  Hi      := H1;
+               end if;
+            end if;
+         end;
+         return;
       elsif K = DN_USED_OBJECT_ID then
          declare
             Def : constant TREE := Canonical_Def (Subst_Tree (Ctx, D (SM_DEFN, E)));
