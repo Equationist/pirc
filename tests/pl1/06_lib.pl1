@@ -1,0 +1,17 @@
+/* Copyright (c) 2026 Ummon Karpe — SPDX-License-Identifier: MIT */
+/* Test 06 library unit: external static definition + primary & secondary entries */
+t06_lib:
+     proc (x) returns (fixed bin (31));
+
+dcl	x			fixed bin (31);
+dcl	t06_shared$counter	fixed bin (31) external static;
+
+	return (x + t06_shared$counter);
+
+bump:
+     entry (x);
+
+	t06_shared$counter = t06_shared$counter + x;
+	return;
+
+     end t06_lib;

@@ -1,0 +1,233 @@
+/*
+ * Copyright (c) 2026 Ummon Karpe
+ * SPDX-License-Identifier: MIT
+ *
+ * Pure PL/I external static storage definitions for Multics bound_pl1_
+ * (portable replacement for pl1_stat_.alm and cg_stat.alm).
+ * Compile with --define-globals.
+ */
+pl1_stat_$init:
+     proc;
+
+/* Fixed scalars */
+dcl	pl1_stat_$error_width		fixed bin (31) ext static;
+dcl	pl1_stat_$compiler_created_index	fixed bin (31) ext static;
+dcl	pl1_stat_$index			fixed bin (31) ext static;
+dcl	pl1_stat_$st_start		fixed bin (31) ext static;
+dcl	pl1_stat_$st_length		fixed bin (31) ext static;
+dcl	pl1_stat_$line_count		fixed bin (31) ext static;
+dcl	pl1_stat_$tree_vec_index	fixed bin (31) ext static;
+dcl	pl1_stat_$error_memory		bit (504) aligned ext static;
+dcl	pl1_stat_$char_pos		fixed bin (31) ext static;
+dcl	pl1_stat_$convert_len		fixed bin (31) ext static;
+dcl	pl1_stat_$condition_index	fixed bin (31) ext static;
+dcl	pl1_stat_$last_source		fixed bin (31) ext static;
+dcl	pl1_stat_$cur_level		fixed bin (31) ext static;
+dcl	pl1_stat_$greatest_severity	fixed bin (31) ext static;
+dcl	pl1_stat_$last_severity		fixed bin (31) ext static;
+dcl	pl1_stat_$last_statement_id	bit (27) aligned ext static;
+dcl	pl1_stat_$max_list_size		fixed bin (31) ext static;
+dcl	pl1_stat_$phase			fixed bin (31) ext static;
+dcl	pl1_stat_$profile_length	fixed bin (31) ext static;
+dcl	pl1_stat_$severity_plateau	fixed bin (31) ext static;
+dcl	pl1_stat_$source_seg		fixed bin (31) ext static;
+dcl	1 pl1_stat_$statement_id	ext static,
+	  2 file_number			bit (8),
+	  2 line_number			bit (14),
+	  2 statement_number		bit (5);
+dcl	pl1_stat_$stop_id		bit (27) aligned ext static;
+dcl	pl1_stat_$version		fixed bin (31) ext static;
+dcl	pl1_stat_$expl_continuation_count fixed bin (31) ext static;
+
+/* Bit flags */
+dcl	pl1_stat_$level_0_colon		bit (1) aligned ext static;
+dcl	pl1_stat_$level_0_equal		bit (1) aligned ext static;
+dcl	pl1_stat_$brief_error_mode	bit (1) aligned ext static;
+dcl	pl1_stat_$debug_semant		bit (1) aligned ext static;
+dcl	pl1_stat_$error_flag		bit (1) aligned ext static;
+dcl	pl1_stat_$generate_symtab	bit (1) aligned ext static;
+dcl	pl1_stat_$had_data_io		bit (1) aligned ext static;
+dcl	pl1_stat_$hollerith_mode	bit (1) aligned ext static;
+dcl	pl1_stat_$eis_mode		bit (1) aligned ext static;
+dcl	pl1_stat_$apostrophe_mode	bit (1) aligned ext static;
+dcl	pl1_stat_$card_input		bit (1) aligned ext static;
+dcl	pl1_stat_$convert_switch	bit (1) aligned ext static;
+dcl	pl1_stat_$check_ansi		bit (1) aligned ext static;
+dcl	pl1_stat_$listing_on		bit (1) aligned ext static;
+dcl	pl1_stat_$optimize		bit (1) aligned ext static;
+dcl	pl1_stat_$multi_type		bit (1) aligned ext static;
+dcl	pl1_stat_$no_quick_blocks	bit (1) aligned ext static;
+dcl	pl1_stat_$check_bounds		bit (1) aligned ext static;
+dcl	pl1_stat_$use_old_area		bit (1) aligned ext static;
+dcl	pl1_stat_$compiler_invoked	fixed bin (31) ext static;
+dcl	pl1_stat_$stmnt_unreachable	bit (1) aligned ext static;
+dcl	pl1_stat_$new_fortran_option	bit (1) aligned ext static;
+dcl	pl1_stat_$print_cp_dcl		bit (1) aligned ext static;
+dcl	pl1_stat_$profile		bit (1) aligned ext static;
+dcl	pl1_stat_$single_symbol_list	bit (1) aligned ext static;
+dcl	pl1_stat_$table			bit (1) aligned ext static;
+dcl	pl1_stat_$unaligned_dec		bit (1) aligned ext static;
+dcl	pl1_stat_$options_packed_dec	bit (1) aligned ext static;
+
+/* Pointer scalars */
+dcl	pl1_stat_$constant_list		ptr ext static;
+dcl	pl1_stat_$defined_list		ptr ext static;
+dcl	pl1_stat_$dummy_block		ptr ext static;
+dcl	pl1_stat_$ok_list		ptr ext static;
+dcl	pl1_stat_$error_messages	ptr ext static;
+dcl	pl1_stat_$temporary_list	ptr ext static;
+dcl	pl1_stat_$cur_block		ptr ext static;
+dcl	pl1_stat_$cur_statement		ptr ext static;
+dcl	pl1_stat_$equivalence_base	ptr ext static;
+dcl	pl1_stat_$err_stm		ptr ext static;
+dcl	pl1_stat_$source_list_ptr	ptr ext static;
+dcl	pl1_stat_$token_list_ptr	ptr ext static;
+dcl	pl1_stat_$list_ptr		ptr ext static;
+dcl	pl1_stat_$convert_ptr		ptr ext static;
+dcl	pl1_stat_$list3_node		ptr ext static;
+dcl	pl1_stat_$list5_node		ptr ext static;
+dcl	pl1_stat_$quick_pt		ptr ext static;
+dcl	pl1_stat_$root			ptr ext static;
+dcl	pl1_stat_$validate_proc		ptr ext static;
+dcl	pl1_stat_$one			ptr ext static;
+dcl	pl1_stat_$LHS			ptr ext static;
+dcl	pl1_stat_$LHS_ref		ptr ext static;
+dcl	pl1_stat_$format_list		ptr ext static;
+dcl	pl1_stat_$hash_table_ptr	ptr ext static;
+dcl	pl1_stat_$by_name_free_list	ptr ext static;
+dcl	pl1_stat_$by_name_parts_tree	ptr ext static;
+dcl	pl1_stat_$by_name_parts_free_list ptr ext static;
+dcl	pl1_stat_$by_name_ref_list	ptr ext static;
+dcl	pl1_stat_$source_ptr		ptr ext static;
+
+/* Label & entry scalars */
+dcl	pl1_stat_$unwind		label ext static;
+dcl	pl1_stat_$abort_label		label ext static;
+dcl	pl1_stat_$util_abort		variable entry ext static;
+dcl	pl1_stat_$util_error		variable entry ext static;
+
+/* Aggregates & vectors */
+dcl	pl1_stat_$user_id		char (32) aligned ext static;
+dcl	pl1_stat_$seg_name		char (32) varying ext static;
+dcl	pl1_stat_$options		char (400) varying ext static;
+dcl	pl1_stat_$tree_area_ptr		ptr ext static;
+dcl	pl1_stat_$xeq_tree_area_ptr	ptr ext static;
+dcl	pl1_stat_$free_ptr (18)		ptr ext static;
+dcl	pl1_stat_$locator (128)		ptr ext static;
+dcl	pl1_stat_$compiler_name		char (8) varying ext static;
+dcl	pl1_stat_$pathname		char (168) varying ext static;
+dcl	pl1_stat_$node_uses (20)	fixed bin (31) ext static;
+
+/* Codegen / Multics system externs referenced by frontend */
+dcl	cg_static_$debug		bit (1) aligned ext static;
+dcl	cg_static_$separate_static	bit (1) aligned ext static;
+dcl	cg_static_$support		bit (1) aligned ext static;
+dcl	sys_info$max_seg_size		fixed bin (35) ext static;
+dcl	error_table_$noentry		fixed bin (35) ext static;
+
+dcl	i				fixed bin (15);
+dcl	(null, string)			builtin;
+
+	pl1_stat_$error_width = 70;
+	pl1_stat_$compiler_created_index = 0;
+	pl1_stat_$index = 0;
+	pl1_stat_$st_start = 0;
+	pl1_stat_$st_length = 0;
+	pl1_stat_$line_count = 0;
+	pl1_stat_$tree_vec_index = -1;
+	pl1_stat_$error_memory = ""b;
+	pl1_stat_$condition_index = 0;
+	pl1_stat_$last_source = -1;
+	pl1_stat_$cur_level = 0;
+	pl1_stat_$greatest_severity = 0;
+	pl1_stat_$last_severity = 0;
+	pl1_stat_$last_statement_id = ""b;
+	pl1_stat_$phase = 1;
+	pl1_stat_$profile_length = 0;
+	pl1_stat_$severity_plateau = 0;
+	pl1_stat_$source_seg = 0;
+	string (pl1_stat_$statement_id) = ""b;
+	pl1_stat_$stop_id = ""b;
+	pl1_stat_$version = 2;
+
+	pl1_stat_$level_0_colon = "0"b;
+	pl1_stat_$level_0_equal = "0"b;
+	pl1_stat_$brief_error_mode = "0"b;
+	pl1_stat_$debug_semant = "0"b;
+	pl1_stat_$error_flag = "0"b;
+	pl1_stat_$generate_symtab = "0"b;
+	pl1_stat_$had_data_io = "0"b;
+	pl1_stat_$hollerith_mode = "0"b;
+	pl1_stat_$eis_mode = "1"b;
+	pl1_stat_$apostrophe_mode = "0"b;
+	pl1_stat_$card_input = "0"b;
+	pl1_stat_$convert_switch = "0"b;
+	pl1_stat_$check_ansi = "0"b;
+	pl1_stat_$listing_on = "0"b;
+	pl1_stat_$optimize = "0"b;
+	pl1_stat_$multi_type = "0"b;
+	pl1_stat_$no_quick_blocks = "0"b;
+	pl1_stat_$check_bounds = "0"b;
+	pl1_stat_$use_old_area = "0"b;
+	pl1_stat_$stmnt_unreachable = "0"b;
+	pl1_stat_$print_cp_dcl = "0"b;
+	pl1_stat_$profile = "0"b;
+	pl1_stat_$single_symbol_list = "0"b;
+	pl1_stat_$table = "0"b;
+	pl1_stat_$unaligned_dec = "0"b;
+	pl1_stat_$options_packed_dec = "0"b;
+
+	pl1_stat_$constant_list = null;
+	pl1_stat_$defined_list = null;
+	pl1_stat_$dummy_block = null;
+	pl1_stat_$ok_list = null;
+	pl1_stat_$error_messages = null;
+	pl1_stat_$temporary_list = null;
+	pl1_stat_$cur_block = null;
+	pl1_stat_$cur_statement = null;
+	pl1_stat_$equivalence_base = null;
+	pl1_stat_$err_stm = null;
+	pl1_stat_$source_list_ptr = null;
+	pl1_stat_$token_list_ptr = null;
+	pl1_stat_$list_ptr = null;
+	pl1_stat_$convert_ptr = null;
+	pl1_stat_$list3_node = null;
+	pl1_stat_$list5_node = null;
+	pl1_stat_$quick_pt = null;
+	pl1_stat_$root = null;
+	pl1_stat_$validate_proc = null;
+	pl1_stat_$one = null;
+	pl1_stat_$LHS = null;
+	pl1_stat_$LHS_ref = null;
+	pl1_stat_$format_list = null;
+	pl1_stat_$hash_table_ptr = null;
+	pl1_stat_$by_name_free_list = null;
+	pl1_stat_$by_name_parts_tree = null;
+	pl1_stat_$by_name_parts_free_list = null;
+	pl1_stat_$by_name_ref_list = null;
+	pl1_stat_$source_ptr = null;
+	pl1_stat_$tree_area_ptr = null;
+	pl1_stat_$xeq_tree_area_ptr = null;
+
+	do i = 1 to 18;
+	     pl1_stat_$free_ptr (i) = null;
+	end;
+	do i = 1 to 128;
+	     pl1_stat_$locator (i) = null;
+	end;
+	do i = 1 to 20;
+	     pl1_stat_$node_uses (i) = 0;
+	end;
+
+	pl1_stat_$compiler_name = "pl1";
+	pl1_stat_$seg_name = "";
+	pl1_stat_$options = "";
+	pl1_stat_$pathname = "";
+
+	cg_static_$debug = "0"b;
+	cg_static_$separate_static = "0"b;
+	cg_static_$support = "0"b;
+	sys_info$max_seg_size = 262144;
+	error_table_$noentry = 1;
+
+     end pl1_stat_$init;

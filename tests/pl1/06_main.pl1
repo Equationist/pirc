@@ -1,0 +1,17 @@
+/* Copyright (c) 2026 Ummon Karpe — SPDX-License-Identifier: MIT */
+/* Test 06 main unit: %include + external static + primary & secondary entry calls */
+t06_main:
+     proc options (main);
+
+%include t06_hdr;
+
+dcl	(r1, r2)		fixed bin (31);
+
+	t06_shared$counter = 100;
+	r1 = t06_lib (23);
+	call t06_lib$bump (50);
+	r2 = t06_lib (7);
+	put list ("sep", r1, t06_shared$counter, r2);
+	put skip;
+
+     end t06_main;

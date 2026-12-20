@@ -1,0 +1,13 @@
+/* Portable PL/I replacement for Multics token_to_binary.alm */
+token_to_binary:
+     proc (pt) returns (fixed bin (31));
+
+dcl	pt		ptr;
+dcl	pl1rt_char_to_i64 entry (ptr, fixed bin (63)) returns (fixed bin (63));
+dcl	(addr, fixed)	builtin;
+
+%include token;
+
+	return (fixed (pl1rt_char_to_i64 (addr (pt -> token.string), pt -> token.size), 31));
+
+     end token_to_binary;

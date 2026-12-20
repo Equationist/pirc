@@ -1,0 +1,7 @@
+/* Portable PL/I shim for Multics debug */
+debug:
+     proc;
+
+	return;
+
+     end debug;

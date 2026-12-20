@@ -1,0 +1,10 @@
+/* Portable PL/I shim for Multics date_time_ */
+date_time_:
+     proc (t, s);
+
+dcl	t		fixed bin (71);
+dcl	s		char (*);
+
+	s = "2026-01-01 00:00:00";
+
+     end date_time_;

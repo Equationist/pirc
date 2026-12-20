@@ -1,0 +1,14 @@
+/* Portable PL/I shim for Multics release_area_ */
+release_area_:
+     proc (areap);
+
+dcl	areap		ptr;
+dcl	pl1rt_area_release	entry (ptr);
+dcl	null		builtin;
+
+	if areap ^= null then do;
+	     call pl1rt_area_release (areap);
+	     areap = null;
+	end;
+
+     end release_area_;

@@ -1,0 +1,12 @@
+/* Portable PL/I shim for Multics com_err_ */
+com_err_:
+     proc options (variable);
+
+dcl	msg		char (22) int static options (constant) init ("pl1: compiler notice
+");
+dcl	pl1rt_host_stderr	entry (ptr, fixed bin (31));
+dcl	(addr, length)	builtin;
+
+	call pl1rt_host_stderr (addr (msg), length (msg));
+
+     end com_err_;

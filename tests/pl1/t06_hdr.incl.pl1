@@ -1,0 +1,4 @@
+/* Shared include file for Test 06 (multi-unit separate compilation) */
+dcl	t06_shared$counter	fixed bin (31) external static;
+dcl	t06_lib			entry (fixed bin (31)) returns (fixed bin (31));
+dcl	t06_lib$bump		entry (fixed bin (31));

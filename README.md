@@ -1,6 +1,6 @@
 # PIRC — Portable Intermediate Representation (PIR) Compiler
 
-PIRC is a permissively licensed optimizing compiler backend and linker built around the PIR intermediate representation ([`docs/PIR.md`](./docs/PIR.md)), supporting 31 target architectures (117 canonical target triples) and bundled with frontends for C, Ada 83, Fortran 77, Pascal (ISO 7185), Oberon-07, Modula-2, and Algol 68RS (with separate source-only bridges for additional upstream compilers).
+PIRC is a permissively licensed optimizing compiler backend and linker built around the PIR intermediate representation ([`docs/PIR.md`](./docs/PIR.md)), supporting 31 target architectures (117 canonical target triples) and bundled with frontends for C, Ada 83, Fortran 77, Pascal (ISO 7185), Oberon-07, Modula-2, Algol 68RS, and Multics PL/I (with separate source-only bridges for additional upstream compilers).
 
 ## Motivation
 
@@ -40,6 +40,7 @@ All vendored frontends in this repository are permissively licensed under MIT/BS
 - **Oberon-07** ([`frontends/o7-pir/`](./frontends/o7-pir/)) — Refactored from Niklaus Wirth's Project Oberon 2013 compiler, with a pure-PML self-hosting bootstrap.
 - **Pascal (ISO 7185)** ([`frontends/p5-pir/`](./frontends/p5-pir/)) — Adapted from [`Pascal-P5`](https://github.com/samiam95124/Pascal-P5) (ETH Zurich Pascal-P4 / ISO 7185), with a pure-PML self-hosting bootstrap.
 - **Algol 68RS** ([`frontends/a68-pir/`](./frontends/a68-pir/)) — Adapted from DRA/RSRE [`ctrans`](https://github.com/NevilleDNZ/ella2000-mirror/tree/trunk/ctrans) (`rscompiler.a68`), 100% self-hosted in Algol 68RS with a pure-PML bootstrap.
+- **PL/I (Multics)** ([`frontends/pl1-pir/`](./frontends/pl1-pir/)) — Adapted from the MIT Multics [`bound_pl1_`](https://www.multicians.org/source-index.html) compiler frontend, 100% self-hosted in PL/I with a lean C99 Stage-0 bootstrap and 32/64-bit integer semantics.
 
 ### Bridges to Standard Upstream Frontends
 
@@ -152,6 +153,7 @@ make m2-pir     && make test-m2
 make o7-pir     && make test-o7
 make p5-pir     && make test-p5
 make a68-pir    && make test-a68
+make pl1-pir    && make test-pl1
 make zig-pir    && make test-zig
 make dmd-pir    && make test-dmd
 make nim-pir    && make test-nim
@@ -184,7 +186,7 @@ Because PIR is defined by an independent specification ([`docs/PIR.md`](./docs/P
 
 ## Licensing
 
-This repository is licensed under the MIT License (see [`LICENSE`](./LICENSE)). All bundled/vendored frontends (C, Fortran 77, Ada 83, Pascal-P5, Modula-2, Oberon-07, and Algol 68RS) are permissively licensed under MIT/BSD-like terms (or public domain), with original upstream copyright notices preserved:
+This repository is licensed under the MIT License (see [`LICENSE`](./LICENSE)). All bundled/vendored frontends (C, Fortran 77, Ada 83, Pascal-P5, Modula-2, Oberon-07, Algol 68RS, and Multics PL/I) are permissively licensed under MIT/BSD-like terms (or public domain), with original upstream copyright notices preserved:
 
 - PIRC compiler, `pirboot`, `pirld`, runtime, frontend adaptations/bridges, documentation, and test suites: Copyright (c) 2026 Ummon Karpe ([`LICENSE`](./LICENSE)).
 - `frontends/cc-pir/`: Adapted from upstream [`slimcc`](https://github.com/fuhsnn/slimcc), licensed under the MIT License (see [`frontends/cc-pir/LICENSE`](./frontends/cc-pir/LICENSE) and [`frontends/cc-pir/README_PIR.md`](./frontends/cc-pir/README_PIR.md)).
@@ -194,5 +196,6 @@ This repository is licensed under the MIT License (see [`LICENSE`](./LICENSE)). 
 - `frontends/o7-pir/`: Refactored from the Project Oberon 2013 compiler (`or.zip`; Copyright (C)2013 Niklaus Wirth, Juerg Gutknecht, Paul Reed; see [`frontends/o7-pir/LICENSE.ProjectOberon`](./frontends/o7-pir/LICENSE.ProjectOberon)).
 - `frontends/p5-pir/`: Adapted from [`Pascal-P5`](https://github.com/samiam95124/Pascal-P5) (ETH Zurich Pascal-P4 public domain + Copyright (c) 2020 Scott A. Franco, BSD 2-Clause License; see [`frontends/p5-pir/LICENSE.Pascal-P5`](./frontends/p5-pir/LICENSE.Pascal-P5)).
 - `frontends/a68-pir/`: Adapted from the DRA/RSRE Algol 68RS `ctrans` frontend (Crown Copyright 1993, Defence Research Agency; see [`frontends/a68-pir/LICENSE.DRA`](./frontends/a68-pir/LICENSE.DRA) and [`frontends/a68-pir/README.md`](./frontends/a68-pir/README.md)).
+- `frontends/pl1-pir/`: Adapted from the MIT Multics `bound_pl1_` PL/I compiler frontend, licensed under the Multics License (see [`frontends/pl1-pir/LICENSE.Multics`](./frontends/pl1-pir/LICENSE.Multics) and [`frontends/pl1-pir/README.md`](./frontends/pl1-pir/README.md)).
 
 **Upstream frontend bridges:** The bridge glue code in `frontends/{zig,dmd,nim,c2,c3,hare,v,blaise,fpc,fbc}-pir/` is MIT-licensed and contains no vendored upstream compiler sources. When built from source, each bridge downloads and links against the corresponding upstream compiler, which remains governed by its own upstream license (for example, GPL-3.0 for `harec`, GPL-2.0+ for `fpc` and `fbc` compiler sources / LGPL-2.1+ with static-linking exception for `libfb`, LGPL-3.0 for `c3c` compiler sources, Apache-2.0 for `c2compiler` and `blaise`, Boost Software License 1.0 for `dmd`, and MIT for `zig`, `Nim`, and `v`). Consult each upstream project's license before redistributing binaries built with these bridges.

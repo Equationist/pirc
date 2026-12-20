@@ -1,0 +1,65 @@
+/* Copyright (c) 2026 Ummon Karpe — SPDX-License-Identifier: MIT */
+/* Test 02: Fixed/varying char strings, MSB-first bit strings, string/unspec/substr */
+t02:
+     proc options (main);
+
+dcl	s1			char (10);
+dcl	sv			char (64) varying;
+dcl	buf			char (12);
+dcl	b1			bit (8) aligned;
+dcl	b2			bit (8) aligned;
+dcl	b3			bit (8) aligned;
+dcl	1 flags			aligned,
+	  2 f1			bit (1) unal,
+	  2 f2			bit (3) unal,
+	  2 f3			bit (4) unal;
+dcl	n			fixed bin (31);
+dcl	(binary, bit, bool, byte, index, length, ltrim, rank, reverse, rtrim, search, string, substr, translate, unspec, verify) builtin;
+
+	/* Fixed & varying char operations */
+	s1 = "hello";
+	sv = rtrim (s1) || ", " || "PL/I!";
+	put list ("cat", sv, length (sv));
+	put skip;
+
+	/* substr read + pseudovariable write */
+	buf = "abcdefghijkl";
+	substr (buf, 4, 3) = "XYZ";
+	put list ("substr", buf, substr (buf, 3, 5));
+	put skip;
+
+	/* index, verify, search, ltrim, rtrim, reverse, translate */
+	put list ("idx", index ("banana", "na"), verify ("aaabac", "a"), search ("hello world", "ow"));
+	put skip;
+	put list ("trim", ltrim ("   hi"), rtrim ("hi   "), reverse ("abcde"));
+	put skip;
+	put list ("xlat", translate ("abc-123", "XYZ", "abc"));
+	put skip;
+	put list ("rankbyte", rank ("A"), byte (66));
+	put skip;
+
+	/* MSB-first bit operations */
+	b1 = "11001010"b;
+	b2 = "10100110"b;
+	b3 = (b1 & b2);
+	put list ("bitand", b3, (b1 | b2), (^b1));
+	put skip;
+
+	/* bool builtin (XOR = "0110"b) */
+	b3 = bool (b1, b2, "0110"b);
+	put list ("bitxor", b3, binary (b3, 8));
+	put skip;
+
+	/* Packed bit structure + string() */
+	flags.f1 = "1"b;
+	flags.f2 = "010"b;
+	flags.f3 = "1101"b;
+	put list ("flags", string (flags), binary (string (flags), 8));
+	put skip;
+
+	/* unspec round-trip on char(1) */
+	n = binary (unspec (substr (s1, 1, 1)), 8);
+	put list ("unspec_h", n);
+	put skip;
+
+     end t02;

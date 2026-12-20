@@ -1,0 +1,13 @@
+/* Portable PL/I shim for Multics hcs_$terminate_noname */
+hcs_:
+     proc;
+
+terminate_noname:
+     entry (p, code);
+
+dcl	p		ptr;
+dcl	code		fixed bin (35);
+
+	code = 0;
+
+     end hcs_;

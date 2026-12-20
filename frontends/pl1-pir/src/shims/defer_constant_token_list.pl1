@@ -1,0 +1,12 @@
+/* Forwarder for Multics bound_pl1_ entry defer_constant_token_list -> constant_token$defer_constant_token_list */
+defer_constant_token_list:
+     proc (blk_ptr, idx, stop_type);
+
+dcl	blk_ptr		ptr;
+dcl	idx		fixed bin (15);
+dcl	stop_type		bit (9) aligned;
+dcl	constant_token$defer_constant_token_list entry (ptr, fixed bin (15), bit (9) aligned);
+
+	call constant_token$defer_constant_token_list (blk_ptr, idx, stop_type);
+
+     end defer_constant_token_list;

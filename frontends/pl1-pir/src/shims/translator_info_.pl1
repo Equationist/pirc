@@ -1,0 +1,23 @@
+/* Portable PL/I shim for Multics translator_info_$component_get_source_info */
+translator_info_:
+     proc;
+
+component_get_source_info:
+     entry (seg_ptr, dname, ename, cname, dtm, uid, code);
+
+dcl	seg_ptr		ptr;
+dcl	dname		char (*);
+dcl	ename		char (*);
+dcl	cname		char (*);
+dcl	dtm		fixed bin (71);
+dcl	uid		bit (36) aligned;
+dcl	code		fixed bin (35);
+
+	dname = ".";
+	ename = "source.pl1";
+	cname = "";
+	dtm = 0;
+	uid = "0"b;
+	code = 0;
+
+     end translator_info_;

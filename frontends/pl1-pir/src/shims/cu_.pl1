@@ -1,0 +1,10 @@
+/* Portable PL/I shim for Multics cu_$cl */
+cu_:
+     proc;
+
+cl:
+     entry;
+
+	return;
+
+     end cu_;

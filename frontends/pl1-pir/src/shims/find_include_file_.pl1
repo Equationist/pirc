@@ -1,0 +1,33 @@
+/* Portable PL/I shim for Multics find_include_file_$initiate_count */
+find_include_file_:
+     proc;
+
+initiate_count:
+     entry (caller, ref_ptr, inc_name, bitcount, out_ptr, code);
+
+dcl	caller		char (*);
+dcl	ref_ptr		ptr;
+dcl	inc_name		char (*);
+dcl	bitcount		fixed bin (24);
+dcl	out_ptr		ptr;
+dcl	code		fixed bin (35);
+dcl	path_buf		char (256);
+dcl	path_len		fixed bin (31);
+dcl	data_len		fixed bin (31);
+dcl	pl1rt_host_find_include entry (ptr, fixed bin (31), ptr, fixed bin (31), ptr, ptr) returns (ptr);
+dcl	(addr, length, null) builtin;
+
+	path_len = 0;
+	data_len = 0;
+	out_ptr = pl1rt_host_find_include (addr (inc_name), length (inc_name),
+		addr (path_buf), 256, addr (path_len), addr (data_len));
+	if out_ptr = null then do;
+	     bitcount = 0;
+	     code = 1;
+	end;
+	else do;
+	     bitcount = data_len * 9;
+	     code = 0;
+	end;
+
+     end find_include_file_;

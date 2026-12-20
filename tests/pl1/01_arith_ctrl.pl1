@@ -1,0 +1,84 @@
+/* Copyright (c) 2026 Ummon Karpe — SPDX-License-Identifier: MIT */
+/* Test 01: Arithmetic, binary/scaled constants, control flow, label arrays, begin blocks */
+t01:
+     proc options (main);
+
+dcl	(i, s, a, b, k)		fixed bin (31);
+dcl	big			fixed bin (63);
+dcl	scaled			fixed bin (31);
+dcl	done_lbl		label;
+dcl	sw (3)			label;
+dcl	(abs, max, min, mod, sign) builtin;
+
+	/* Basic loops and arithmetic */
+	s = 0;
+	do i = 1 to 10;
+	     s = s + i;
+	end;
+	put list ("sum10", s);
+	put skip;
+
+	/* Step by +2 and negative step */
+	s = 0;
+	do i = 10 to 2 by -2;
+	     s = s + i;
+	end;
+	put list ("even10", s);
+	put skip;
+
+	/* Multi-spec DO list */
+	s = 0;
+	do i = 3, 7, 11 to 15 by 2;
+	     s = s + i;
+	end;
+	put list ("multi", s);
+	put skip;
+
+	/* DO WHILE & DO REPEAT */
+	a = 1;
+	s = 0;
+	do i = 1 repeat i * 2 while (i <= 32);
+	     s = s + i;
+	end;
+	put list ("pow2", s);
+	put skip;
+
+	/* 64-bit integer & binary/scaled constants */
+	big = 1000000;
+	big = big * 1000000 + 42;
+	scaled = 1f5b + 1010b;
+	put list ("big", big, "scaled", scaled);
+	put skip;
+
+	/* Builtins: abs, sign, min, max, mod */
+	put list ("builtins", abs (-17), sign (-5), sign (0), sign (9), min (8, 3, 12), max (8, 3, 12), mod (23, 5));
+	put skip;
+
+	/* Computed goto via label array */
+	s = 0;
+	do k = 1 to 3;
+	     go to sw (k);
+sw (1):
+	     s = s + 10;
+	     go to next_k;
+sw (2):
+	     s = s + 200;
+	     go to next_k;
+sw (3):
+	     s = s + 3000;
+next_k:
+	end;
+	put list ("switch", s);
+	put skip;
+
+	/* Begin block with local scope shadowing */
+	a = 77;
+	begin;
+	     dcl a fixed bin (31);
+	     a = 999;
+	     b = a + 1;
+	end;
+	put list ("begin", a, b);
+	put skip;
+
+     end t01;

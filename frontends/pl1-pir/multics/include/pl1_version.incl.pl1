@@ -1,0 +1,2 @@
+dcl	pl1_version	fixed bin int static init(5);
+

@@ -1,0 +1,61 @@
+/* Copyright (c) 2026 Ummon Karpe — SPDX-License-Identifier: MIT */
+/* Test 03: Multi-dim arrays with non-1 bounds, structs, like, based, refer, area */
+t03:
+     proc options (main);
+
+dcl	grid (-2:2, 0:3)	fixed bin (31);
+dcl	(i, j, sum)		fixed bin (31);
+
+dcl	1 point_t		aligned,
+	  2 x			fixed bin (31),
+	  2 y			fixed bin (31);
+dcl	1 p1			like point_t;
+dcl	1 p2			like point_t;
+
+dcl	work_area		area (4096);
+dcl	1 dyn_rec		aligned based (rp),
+	  2 len			fixed bin (31),
+	  2 tag			fixed bin (31),
+	  2 payload		char (n refer (dyn_rec.len));
+dcl	rp			ptr;
+dcl	n			fixed bin (31);
+
+dcl	arr (4)			fixed bin (31) init (10, 20, 30, 40);
+dcl	alias (4)		fixed bin (31) defined (arr);
+dcl	(addr, empty, null)	builtin;
+
+	/* Non-1 lower-bound 2D array */
+	sum = 0;
+	do i = -2 to 2;
+	     do j = 0 to 3;
+		grid (i, j) = (i + 3) * 10 + j;
+		sum = sum + grid (i, j);
+	     end;
+	end;
+	put list ("grid", grid (-2, 0), grid (0, 2), grid (2, 3), sum);
+	put skip;
+
+	/* Structures & LIKE */
+	p1.x = 12;
+	p1.y = 34;
+	p2 = p1;
+	p2.x = p2.x + 100;
+	put list ("struct", p1.x, p1.y, p2.x, p2.y);
+	put skip;
+
+	/* DEFINED overlay */
+	alias (2) = 250;
+	put list ("defined", arr (1), arr (2), arr (3), arr (4));
+	put skip;
+
+	/* AREA + ALLOCATE with REFER self-defining extent */
+	work_area = empty ();
+	n = 11;
+	allocate dyn_rec in (work_area) set (rp);
+	rp -> dyn_rec.tag = 777;
+	rp -> dyn_rec.payload = "Multics PL1";
+	put list ("refer", rp -> dyn_rec.len, rp -> dyn_rec.tag, rp -> dyn_rec.payload);
+	put skip;
+	free rp -> dyn_rec in (work_area);
+
+     end t03;

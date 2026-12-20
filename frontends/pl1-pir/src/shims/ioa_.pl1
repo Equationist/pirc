@@ -1,0 +1,7 @@
+/* Portable PL/I shim for Multics ioa_ */
+ioa_:
+     proc options (variable);
+
+	return;
+
+     end ioa_;

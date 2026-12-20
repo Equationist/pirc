@@ -1,0 +1,135 @@
+/*
+ * Adapted from Multics pl1_nodes_template_.cds (see ../LICENSE.Multics).
+ * Defines and initializes the 8 node template external statics at startup.
+ * Compile with --define-globals.
+ */
+pl1_nodes_template_$init:
+     proc;
+
+dcl	1 pl1_nodes_template_$array_template	aligned ext static like array;
+dcl	1 pl1_nodes_template_$block_template	aligned ext static like block;
+dcl	1 pl1_nodes_template_$bound_template	aligned ext static like bound;
+dcl	1 pl1_nodes_template_$by_name_agg_template aligned ext static like by_name_agg;
+dcl	1 pl1_nodes_template_$default_template	aligned ext static like default;
+dcl	1 pl1_nodes_template_$label_template	aligned ext static like label;
+dcl	1 pl1_nodes_template_$reference_template aligned ext static like reference;
+dcl	1 pl1_nodes_template_$symbol_template	aligned ext static like symbol;
+
+dcl	(null, string, unspec) builtin;
+
+%include nodes;
+%include array;
+%include block;
+%include by_name_agg;
+%include default;
+%include label;
+%include reference;
+%include symbol;
+
+	unspec (pl1_nodes_template_$array_template) = "0"b;
+	unspec (pl1_nodes_template_$block_template) = "0"b;
+	unspec (pl1_nodes_template_$bound_template) = "0"b;
+	unspec (pl1_nodes_template_$by_name_agg_template) = "0"b;
+	unspec (pl1_nodes_template_$default_template) = "0"b;
+	unspec (pl1_nodes_template_$label_template) = "0"b;
+	unspec (pl1_nodes_template_$reference_template) = "0"b;
+	unspec (pl1_nodes_template_$symbol_template) = "0"b;
+
+	/* ARRAY */
+	pl1_nodes_template_$array_template.node_type = array_node;
+	pl1_nodes_template_$array_template.element_size,
+	     pl1_nodes_template_$array_template.element_size_bits,
+	     pl1_nodes_template_$array_template.virtual_origin,
+	     pl1_nodes_template_$array_template.bounds,
+	     pl1_nodes_template_$array_template.symtab_virtual_origin,
+	     pl1_nodes_template_$array_template.symtab_element_size,
+	     pl1_nodes_template_$array_template.element_descriptor = null;
+
+	/* BLOCK */
+	pl1_nodes_template_$block_template.node_type = block_node;
+	pl1_nodes_template_$block_template.prefix = "111110000000"b;
+	pl1_nodes_template_$block_template.brother,
+	     pl1_nodes_template_$block_template.son,
+	     pl1_nodes_template_$block_template.declaration,
+	     pl1_nodes_template_$block_template.end_declaration,
+	     pl1_nodes_template_$block_template.default,
+	     pl1_nodes_template_$block_template.end_default,
+	     pl1_nodes_template_$block_template.context,
+	     pl1_nodes_template_$block_template.prologue,
+	     pl1_nodes_template_$block_template.end_prologue,
+	     pl1_nodes_template_$block_template.return_values,
+	     pl1_nodes_template_$block_template.return_count,
+	     pl1_nodes_template_$block_template.main,
+	     pl1_nodes_template_$block_template.end_main,
+	     pl1_nodes_template_$block_template.free_temps (1),
+	     pl1_nodes_template_$block_template.free_temps (2),
+	     pl1_nodes_template_$block_template.free_temps (3),
+	     pl1_nodes_template_$block_template.entry_list,
+	     pl1_nodes_template_$block_template.temp_list,
+	     pl1_nodes_template_$block_template.o_and_s,
+	     pl1_nodes_template_$block_template.plio_ps,
+	     pl1_nodes_template_$block_template.plio_fa,
+	     pl1_nodes_template_$block_template.plio_ffsb,
+	     pl1_nodes_template_$block_template.plio_ssl,
+	     pl1_nodes_template_$block_template.plio_fab2 = null;
+
+	/* BOUND */
+	pl1_nodes_template_$bound_template.node_type = bound_node;
+	pl1_nodes_template_$bound_template.next,
+	     pl1_nodes_template_$bound_template.lower,
+	     pl1_nodes_template_$bound_template.upper,
+	     pl1_nodes_template_$bound_template.desc_multiplier,
+	     pl1_nodes_template_$bound_template.symtab_lower,
+	     pl1_nodes_template_$bound_template.symtab_upper,
+	     pl1_nodes_template_$bound_template.symtab_multiplier,
+	     pl1_nodes_template_$bound_template.multiplier = null;
+
+	/* BY_NAME_AGG */
+	pl1_nodes_template_$by_name_agg_template.node_type = by_name_agg_node;
+	pl1_nodes_template_$by_name_agg_template.ok_to_free = "1"b;
+	pl1_nodes_template_$by_name_agg_template.token,
+	     pl1_nodes_template_$by_name_agg_template.father,
+	     pl1_nodes_template_$by_name_agg_template.left_brother,
+	     pl1_nodes_template_$by_name_agg_template.right_brother,
+	     pl1_nodes_template_$by_name_agg_template.son,
+	     pl1_nodes_template_$by_name_agg_template.next = null;
+
+	/* DEFAULT */
+	pl1_nodes_template_$default_template.node_type = default_node;
+	pl1_nodes_template_$default_template.next,
+	     pl1_nodes_template_$default_template.predicate,
+	     pl1_nodes_template_$default_template.symbol = null;
+
+	/* LABEL */
+	pl1_nodes_template_$label_template.node_type = label_node;
+	pl1_nodes_template_$label_template.next,
+	     pl1_nodes_template_$label_template.cross_reference,
+	     pl1_nodes_template_$label_template.statement = null;
+
+	/* REFERENCE */
+	pl1_nodes_template_$reference_template.node_type = reference_node;
+	pl1_nodes_template_$reference_template.subscript_list,
+	     pl1_nodes_template_$reference_template.qualifier,
+	     pl1_nodes_template_$reference_template.offset,
+	     pl1_nodes_template_$reference_template.length = null;
+	string (pl1_nodes_template_$reference_template.address) = "0000000000000000000000000001"b;
+	pl1_nodes_template_$reference_template.shared = "1"b;
+
+	/* SYMBOL */
+	pl1_nodes_template_$symbol_template.node_type = symbol_node;
+	pl1_nodes_template_$symbol_template.cross_references,
+	     pl1_nodes_template_$symbol_template.initial,
+	     pl1_nodes_template_$symbol_template.array,
+	     pl1_nodes_template_$symbol_template.descriptor,
+	     pl1_nodes_template_$symbol_template.equivalence,
+	     pl1_nodes_template_$symbol_template.general,
+	     pl1_nodes_template_$symbol_template.father,
+	     pl1_nodes_template_$symbol_template.brother,
+	     pl1_nodes_template_$symbol_template.son,
+	     pl1_nodes_template_$symbol_template.next,
+	     pl1_nodes_template_$symbol_template.word_size,
+	     pl1_nodes_template_$symbol_template.bit_size,
+	     pl1_nodes_template_$symbol_template.symtab_size,
+	     pl1_nodes_template_$symbol_template.dcl_size = null;
+
+     end pl1_nodes_template_$init;

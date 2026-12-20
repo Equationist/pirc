@@ -1,0 +1,27 @@
+/* Portable PL/I listing stub for Multics bound_pl1_ */
+pl1_print:
+     proc;
+
+for_lex:
+     entry (sp, ln, ls, ll, sup, p, q);
+dcl	(sp, p, q)	ptr;
+dcl	(ln, ls, ll)	fixed bin (31);
+dcl	sup		bit (1) aligned;
+	return;
+
+non_varying:
+     entry (s, n);
+dcl	s		char (*);
+dcl	n		fixed bin (31);
+	return;
+
+non_varying_nl:
+     entry (s, n);
+	return;
+
+varying_nl:
+     entry (vs);
+dcl	vs		char (*) varying;
+	return;
+
+     end pl1_print;

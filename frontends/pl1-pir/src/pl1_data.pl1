@@ -1,0 +1,1287 @@
+/*
+ * Adapted from Multics pl1_data.cds (see ../LICENSE.Multics).
+ * Defines and initializes pl1_data$builtin_name (127 builtins) and
+ * pl1_data$long_collating_sequence at startup.
+ * Compile with --define-globals.
+ */
+pl1_data$init:
+     proc;
+
+dcl	pl1_data$long_collating_sequence char (512) aligned ext static;
+
+%include builtin_table;
+%include mask;
+%include op_codes;
+%include system;
+
+dcl	(i, j)			fixed bin (15);
+dcl	(byte, collate, mod, substr, unspec) builtin;
+
+	unspec (pl1_data$builtin_name) = "0"b;
+
+	i = 1;
+	pl1_data$builtin_name.description (i).name = "abs";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = abs_fun;
+	pl1_data$builtin_name.description (i).jump_index = 13;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 4;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "acos";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = acos_fun;
+	pl1_data$builtin_name.description (i).reserve_list_number = 85;
+	pl1_data$builtin_name.description (i).jump_index = 54;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 11;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "add";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = add;
+	pl1_data$builtin_name.description (i).jump_index = 14;
+	pl1_data$builtin_name.description (i).check_indicator = 3;
+	pl1_data$builtin_name.description (i).number1 = 3;
+	pl1_data$builtin_name.description (i).number2 = 4;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 4;
+	pl1_data$builtin_name.description (i).descriptor (3).check_code = 6;
+	pl1_data$builtin_name.description (i).descriptor (4).check_code = 6;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "addr";
+	pl1_data$builtin_name.description (i).opcode = addr_fun;
+	pl1_data$builtin_name.description (i).jump_index = 33;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 9;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "addrel";/* multics function */
+	pl1_data$builtin_name.description (i).opcode = addrel_fun;
+	pl1_data$builtin_name.description (i).nonstandard = "1"b;
+	pl1_data$builtin_name.description (i).jump_index = 41;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 2;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 2;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).type = pointer_type;
+	pl1_data$builtin_name.description (i).descriptor (2).check_code = 8;
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "addwordno";/* multics function */
+	pl1_data$builtin_name.description (i).opcode = addrel_fun;
+	pl1_data$builtin_name.description (i).nonstandard = "1"b;
+	pl1_data$builtin_name.description (i).jump_index = 41;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 2;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 2;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).type = pointer_type;
+	pl1_data$builtin_name.description (i).descriptor (2).check_code = 5;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "allocation";
+	pl1_data$builtin_name.description (i).opcode = allocation_fun;
+	pl1_data$builtin_name.description (i).jump_index = 36;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "allocn";
+	pl1_data$builtin_name.description (i).opcode = allocation_fun;
+	pl1_data$builtin_name.description (i).jump_index = 36;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "after";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = index_after_fun;
+	pl1_data$builtin_name.description (i).jump_index = 55;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 2;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "asin";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = asin_fun;
+	pl1_data$builtin_name.description (i).reserve_list_number = 77;
+	pl1_data$builtin_name.description (i).jump_index = 54;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 11;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "atan";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = atan_fun;
+	pl1_data$builtin_name.description (i).reserve_list_number = 93;
+	pl1_data$builtin_name.description (i).jump_index = 54;
+	pl1_data$builtin_name.description (i).check_indicator = 3;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number2 = 2;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 2;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 11;
+	pl1_data$builtin_name.description (i).descriptor (2).check_code = 11;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "atand";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = atand_fun;
+	pl1_data$builtin_name.description (i).reserve_list_number = 97;
+	pl1_data$builtin_name.description (i).jump_index = 54;
+	pl1_data$builtin_name.description (i).check_indicator = 3;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number2 = 2;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 2;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 11;
+	pl1_data$builtin_name.description (i).descriptor (2).check_code = 11;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "atanh";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).reserve_list_number = 45;
+	pl1_data$builtin_name.description (i).jump_index = 25;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 3;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "baseno";/* multics function */
+	pl1_data$builtin_name.description (i).opcode = baseno_fun;
+	pl1_data$builtin_name.description (i).nonstandard = "1"b;
+	pl1_data$builtin_name.description (i).jump_index = 39;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+						/* Exact # of args */
+	pl1_data$builtin_name.description (i).number1 = 1;	/* One argument */
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "segno"; /* multics function */
+	pl1_data$builtin_name.description (i).opcode = segno_fun;
+	pl1_data$builtin_name.description (i).nonstandard = "1"b;
+	pl1_data$builtin_name.description (i).jump_index = 70;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "baseptr";
+						/* multics function */
+	pl1_data$builtin_name.description (i).opcode = baseptr_fun;
+	pl1_data$builtin_name.description (i).nonstandard = "1"b;
+	pl1_data$builtin_name.description (i).jump_index = 41;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 8;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "before";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = index_before_fun;
+	pl1_data$builtin_name.description (i).jump_index = 56;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 2;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "bin";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).jump_index = 15;
+	pl1_data$builtin_name.description (i).check_indicator = 3;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number2 = 3;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 3;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 10;
+	pl1_data$builtin_name.description (i).descriptor (1).type = binary_mask;
+	pl1_data$builtin_name.description (i).descriptor (2).check_code = 6;
+	pl1_data$builtin_name.description (i).descriptor (3).check_code = 6;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "binary";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).jump_index = 15;
+	pl1_data$builtin_name.description (i).check_indicator = 3;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number2 = 3;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 3;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 10;
+	pl1_data$builtin_name.description (i).descriptor (1).type = binary_mask;
+	pl1_data$builtin_name.description (i).descriptor (2).check_code = 6;
+	pl1_data$builtin_name.description (i).descriptor (3).check_code = 6;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "bit";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).jump_index = 18;
+	pl1_data$builtin_name.description (i).check_indicator = 3;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number2 = 2;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 2;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 10;
+	pl1_data$builtin_name.description (i).descriptor (1).type = bit_mask;
+	pl1_data$builtin_name.description (i).descriptor (2).check_code = 5;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "bool";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = bool_fun;
+	pl1_data$builtin_name.description (i).jump_index = 23;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 3;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 3;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 2;
+	pl1_data$builtin_name.description (i).descriptor (1).type = bit_mask;
+	pl1_data$builtin_name.description (i).descriptor (2).check_code = 2;
+	pl1_data$builtin_name.description (i).descriptor (2).type = bit_mask;
+	pl1_data$builtin_name.description (i).descriptor (3).check_code = 2;
+	pl1_data$builtin_name.description (i).descriptor (3).type = bit_mask;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "byte";	/* multics function */
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).nonstandard = "1"b;
+	pl1_data$builtin_name.description (i).opcode = byte_fun;
+	pl1_data$builtin_name.description (i).jump_index = 68;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 2;
+	pl1_data$builtin_name.description (i).descriptor (1).type = fixed_binary_real_mask;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "ceil";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = ceil_fun;
+	pl1_data$builtin_name.description (i).jump_index = 16;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 4;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "char";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).jump_index = 18;
+	pl1_data$builtin_name.description (i).check_indicator = 3;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number2 = 2;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 2;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 10;
+	pl1_data$builtin_name.description (i).descriptor (1).type = char_mask;
+	pl1_data$builtin_name.description (i).descriptor (2).check_code = 5;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "character";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).jump_index = 18;
+	pl1_data$builtin_name.description (i).check_indicator = 3;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number2 = 2;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 2;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 10;
+	pl1_data$builtin_name.description (i).descriptor (1).type = char_mask;
+	pl1_data$builtin_name.description (i).descriptor (2).check_code = 5;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "clock"; /* multics function */
+	pl1_data$builtin_name.description (i).nonstandard = "1"b;
+	pl1_data$builtin_name.description (i).opcode = clock_fun;
+	pl1_data$builtin_name.description (i).jump_index = 62;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 0;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "codeptr";
+						/* multics function */
+	pl1_data$builtin_name.description (i).nonstandard = "1"b;
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = codeptr_fun;
+	pl1_data$builtin_name.description (i).jump_index = 63;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 12;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "collate";
+	pl1_data$builtin_name.description (i).jump_index = 1;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 0;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "collate9";
+						/* multics function */
+	pl1_data$builtin_name.description (i).nonstandard = "1"b;
+	pl1_data$builtin_name.description (i).jump_index = 59;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 0;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "complex";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = complex_fun;
+	pl1_data$builtin_name.description (i).jump_index = 17;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 2;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "conjg";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = conjg_fun;
+	pl1_data$builtin_name.description (i).jump_index = 50;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).type = complex_mask;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "convert";
+						/* multics function */
+	pl1_data$builtin_name.description (i).nonstandard = "1"b;
+	pl1_data$builtin_name.description (i).jump_index = 46;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 2;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "copy";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = repeat_fun;
+	pl1_data$builtin_name.description (i).jump_index = 9;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 2;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 2;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 7;
+	pl1_data$builtin_name.description (i).descriptor (2).check_code = 5;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "cos";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = cos_fun;
+	pl1_data$builtin_name.description (i).reserve_list_number = 61;
+	pl1_data$builtin_name.description (i).jump_index = 54;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 3;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "cosd";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = cosd_fun;
+	pl1_data$builtin_name.description (i).reserve_list_number = 65;
+	pl1_data$builtin_name.description (i).jump_index = 54;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 11;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "cosh";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).reserve_list_number = 113;
+	pl1_data$builtin_name.description (i).jump_index = 25;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 3;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "cplx";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = complex_fun;
+	pl1_data$builtin_name.description (i).jump_index = 17;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 2;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "currentsize";
+						/* multics function */
+	pl1_data$builtin_name.description (i).nonstandard = "1"b;
+	pl1_data$builtin_name.description (i).jump_index = 64;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "date";
+	pl1_data$builtin_name.description (i).reserve_list_number = 186;
+	pl1_data$builtin_name.description (i).jump_index = 31;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 0;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "dec";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).jump_index = 15;
+	pl1_data$builtin_name.description (i).check_indicator = 3;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number2 = 3;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 3;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 10;
+	pl1_data$builtin_name.description (i).descriptor (1).type = decimal_mask;
+	pl1_data$builtin_name.description (i).descriptor (2).check_code = 6;
+	pl1_data$builtin_name.description (i).descriptor (3).check_code = 6;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "decat";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).reserve_list_number = 190;
+	pl1_data$builtin_name.description (i).jump_index = 24;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 3;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "decimal";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).jump_index = 15;
+	pl1_data$builtin_name.description (i).check_indicator = 3;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number2 = 3;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 3;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 10;
+	pl1_data$builtin_name.description (i).descriptor (1).type = decimal_mask;
+	pl1_data$builtin_name.description (i).descriptor (2).check_code = 6;
+	pl1_data$builtin_name.description (i).descriptor (3).check_code = 6;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "dim";
+	pl1_data$builtin_name.description (i).opcode = sub;
+	pl1_data$builtin_name.description (i).reserve_list_number = 3;
+						/* third argument in call to bounds_ */
+	pl1_data$builtin_name.description (i).jump_index = 26;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 2;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 2;
+	pl1_data$builtin_name.description (i).descriptor (2).check_code = 5;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "dimension";
+	pl1_data$builtin_name.description (i).opcode = sub;
+	pl1_data$builtin_name.description (i).reserve_list_number = 3;
+						/* third argument in call to bounds_ */
+	pl1_data$builtin_name.description (i).jump_index = 26;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 2;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 2;
+	pl1_data$builtin_name.description (i).descriptor (2).check_code = 5;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "divide";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = div;
+	pl1_data$builtin_name.description (i).jump_index = 14;
+	pl1_data$builtin_name.description (i).check_indicator = 3;
+	pl1_data$builtin_name.description (i).number1 = 3;
+	pl1_data$builtin_name.description (i).number2 = 4;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 4;
+	pl1_data$builtin_name.description (i).descriptor (3).check_code = 6;
+	pl1_data$builtin_name.description (i).descriptor (4).check_code = 6;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "dot";
+	pl1_data$builtin_name.description (i).opcode = add;
+	pl1_data$builtin_name.description (i).jump_index = 45;
+	pl1_data$builtin_name.description (i).check_indicator = 3;
+	pl1_data$builtin_name.description (i).number1 = 3;
+	pl1_data$builtin_name.description (i).number2 = 4;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 4;
+	pl1_data$builtin_name.description (i).descriptor (3).check_code = 6;
+	pl1_data$builtin_name.description (i).descriptor (4).check_code = 6;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "empty";
+	pl1_data$builtin_name.description (i).jump_index = 28;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 0;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "environmentptr";
+						/* multics function */
+	pl1_data$builtin_name.description (i).nonstandard = "1"b;
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = environmentptr_fun;
+	pl1_data$builtin_name.description (i).jump_index = 63;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 12;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "erf";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).reserve_list_number = 129;
+	pl1_data$builtin_name.description (i).jump_index = 25;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 11;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "erfc";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).reserve_list_number = 133;
+	pl1_data$builtin_name.description (i).jump_index = 25;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 11;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "exp";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = exp_fun;
+	pl1_data$builtin_name.description (i).reserve_list_number = 29;
+	pl1_data$builtin_name.description (i).jump_index = 54;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 3;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "fixed";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).jump_index = 3;
+	pl1_data$builtin_name.description (i).check_indicator = 3;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number2 = 3;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 3;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 10;
+	pl1_data$builtin_name.description (i).descriptor (2).check_code = 6;
+	pl1_data$builtin_name.description (i).descriptor (3).check_code = 6;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "float";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).jump_index = 2;
+	pl1_data$builtin_name.description (i).check_indicator = 3;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number2 = 2;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 2;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 10;
+	pl1_data$builtin_name.description (i).descriptor (2).check_code = 6;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "floor";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = floor_fun;
+	pl1_data$builtin_name.description (i).jump_index = 16;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 4;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "hbound";
+	pl1_data$builtin_name.description (i).reserve_list_number = 2;
+						/* third argument in call to bounds_ */
+	pl1_data$builtin_name.description (i).jump_index = 26;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 2;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 2;
+	pl1_data$builtin_name.description (i).descriptor (2).check_code = 5;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "high";
+	pl1_data$builtin_name.description (i).opcode = repeat_fun;
+	pl1_data$builtin_name.description (i).jump_index = 5;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 5;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "high9"; /* multics function */
+	pl1_data$builtin_name.description (i).nonstandard = "1"b;
+	pl1_data$builtin_name.description (i).opcode = repeat_fun;
+	pl1_data$builtin_name.description (i).jump_index = 60;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 5;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "imag";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = imag_fun;
+	pl1_data$builtin_name.description (i).jump_index = 19;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).type = complex_mask;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "index";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = index_fun;
+	pl1_data$builtin_name.description (i).jump_index = 6;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 2;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "lbound";
+	pl1_data$builtin_name.description (i).reserve_list_number = 1;
+						/* third argument in call to bounds_ */
+	pl1_data$builtin_name.description (i).jump_index = 26;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 2;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 2;
+	pl1_data$builtin_name.description (i).descriptor (2).check_code = 5;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "length";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = length_fun;
+	pl1_data$builtin_name.description (i).jump_index = 7;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 7;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "lineno";
+	pl1_data$builtin_name.description (i).reserve_list_number = 183;
+	pl1_data$builtin_name.description (i).jump_index = 30;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).type = file_mask;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "log";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = log_fun;
+	pl1_data$builtin_name.description (i).reserve_list_number = 33;
+	pl1_data$builtin_name.description (i).jump_index = 54;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 3;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "log10";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = log10_fun;
+	pl1_data$builtin_name.description (i).reserve_list_number = 41;
+	pl1_data$builtin_name.description (i).jump_index = 54;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 11;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "log2";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = log2_fun;
+	pl1_data$builtin_name.description (i).reserve_list_number = 37;
+	pl1_data$builtin_name.description (i).jump_index = 54;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 11;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "low";
+	pl1_data$builtin_name.description (i).opcode = repeat_fun;
+	pl1_data$builtin_name.description (i).jump_index = 8;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 5;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "ltrim"; /* multics function */
+	pl1_data$builtin_name.description (i).nonstandard = "1"b;
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = verify_ltrim_fun;
+	pl1_data$builtin_name.description (i).jump_index = 57;
+	pl1_data$builtin_name.description (i).check_indicator = 3;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number2 = 2;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 2;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 2;
+	pl1_data$builtin_name.description (i).descriptor (1).type = char_mask;
+	pl1_data$builtin_name.description (i).descriptor (2).check_code = 2;
+	pl1_data$builtin_name.description (i).descriptor (2).type = char_mask;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "max";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = max_fun;
+	pl1_data$builtin_name.description (i).jump_index = 20;
+	pl1_data$builtin_name.description (i).check_indicator = 2;
+	pl1_data$builtin_name.description (i).number1 = 2;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "maxlength";
+						/* multics function */
+	pl1_data$builtin_name.description (i).nonstandard = "1"b;
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).jump_index = 65;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 7;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "min";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = min_fun;
+	pl1_data$builtin_name.description (i).jump_index = 20;
+	pl1_data$builtin_name.description (i).check_indicator = 2;
+	pl1_data$builtin_name.description (i).number1 = 2;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "mod";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = pl1_mod_fun;
+	pl1_data$builtin_name.description (i).jump_index = 21;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 2;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "multiply";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = mult;
+	pl1_data$builtin_name.description (i).jump_index = 14;
+	pl1_data$builtin_name.description (i).check_indicator = 3;
+	pl1_data$builtin_name.description (i).number1 = 3;
+	pl1_data$builtin_name.description (i).number2 = 4;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 4;
+	pl1_data$builtin_name.description (i).descriptor (3).check_code = 6;
+	pl1_data$builtin_name.description (i).descriptor (4).check_code = 6;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "null";
+	pl1_data$builtin_name.description (i).jump_index = 29;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 0;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "nullo"; /* multics function */
+	pl1_data$builtin_name.description (i).nonstandard = "1"b;
+	pl1_data$builtin_name.description (i).jump_index = 44;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 0;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "offset";
+	pl1_data$builtin_name.description (i).opcode = off_fun;
+	pl1_data$builtin_name.description (i).jump_index = 35;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 2;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 2;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).type = pointer_type;
+	pl1_data$builtin_name.description (i).descriptor (2).check_code = 1;
+	pl1_data$builtin_name.description (i).descriptor (2).type = area_mask;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "onchar";
+	pl1_data$builtin_name.description (i).reserve_list_number = 9;
+	pl1_data$builtin_name.description (i).jump_index = 51;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 0;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "oncode";
+	pl1_data$builtin_name.description (i).reserve_list_number = 10;
+	pl1_data$builtin_name.description (i).jump_index = 53;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 0;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "onfield";
+	pl1_data$builtin_name.description (i).reserve_list_number = 8;
+	pl1_data$builtin_name.description (i).jump_index = 42;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 0;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "onfile";
+	pl1_data$builtin_name.description (i).reserve_list_number = 12;
+	pl1_data$builtin_name.description (i).jump_index = 42;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 0;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "onkey";
+	pl1_data$builtin_name.description (i).reserve_list_number = 13;
+	pl1_data$builtin_name.description (i).jump_index = 42;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 0;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "onloc";
+	pl1_data$builtin_name.description (i).reserve_list_number = 7;
+	pl1_data$builtin_name.description (i).jump_index = 42;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 0;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "onsource";
+	pl1_data$builtin_name.description (i).reserve_list_number = 14;
+	pl1_data$builtin_name.description (i).jump_index = 52;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 0;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "pageno";
+	pl1_data$builtin_name.description (i).reserve_list_number = 184;
+	pl1_data$builtin_name.description (i).jump_index = 30;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).type = file_mask;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "pointer";
+	pl1_data$builtin_name.description (i).opcode = ptr_fun;
+	pl1_data$builtin_name.description (i).jump_index = 34;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 2;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "setwordno"; /* multics function */
+	pl1_data$builtin_name.description (i).opcode = ptr_fun;
+	pl1_data$builtin_name.description (i).jump_index = 34;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 2;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 2;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).type = pointer_type;
+	pl1_data$builtin_name.description (i).descriptor (2).check_code = 5;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "prec";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).jump_index = 4;
+	pl1_data$builtin_name.description (i).check_indicator = 3;
+	pl1_data$builtin_name.description (i).number1 = 2;
+	pl1_data$builtin_name.description (i).number2 = 3;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 3;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 10;
+	pl1_data$builtin_name.description (i).descriptor (2).check_code = 6;
+	pl1_data$builtin_name.description (i).descriptor (3).check_code = 6;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "precision";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).jump_index = 4;
+	pl1_data$builtin_name.description (i).check_indicator = 3;
+	pl1_data$builtin_name.description (i).number1 = 2;
+	pl1_data$builtin_name.description (i).number2 = 3;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 3;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 10;
+	pl1_data$builtin_name.description (i).descriptor (2).check_code = 6;
+	pl1_data$builtin_name.description (i).descriptor (3).check_code = 6;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "prod";
+	pl1_data$builtin_name.description (i).opcode = mult;
+	pl1_data$builtin_name.description (i).jump_index = 43;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 10;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "ptr";
+	pl1_data$builtin_name.description (i).opcode = ptr_fun;
+	pl1_data$builtin_name.description (i).jump_index = 34;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 2;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "rank";	/* multics function */
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).nonstandard = "1"b;
+	pl1_data$builtin_name.description (i).opcode = rank_fun;
+	pl1_data$builtin_name.description (i).jump_index = 69;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).type = char_mask;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "real";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = real_fun;
+	pl1_data$builtin_name.description (i).jump_index = 19;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).type = complex_mask;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "rel";	/* multics function */
+	pl1_data$builtin_name.description (i).opcode = rel_fun;
+	pl1_data$builtin_name.description (i).nonstandard = "1"b;
+	pl1_data$builtin_name.description (i).jump_index = 39;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "wordno";/* multics function */
+	pl1_data$builtin_name.description (i).opcode = wordno_fun;
+	pl1_data$builtin_name.description (i).nonstandard = "1"b;
+	pl1_data$builtin_name.description (i).jump_index = 71;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "charno";
+	pl1_data$builtin_name.description (i).opcode = charno_fun;
+	pl1_data$builtin_name.description (i).nonstandard = "1"b;
+	pl1_data$builtin_name.description (i).jump_index = 71;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "bitno";
+	pl1_data$builtin_name.description (i).opcode = bitno_fun;
+	pl1_data$builtin_name.description (i).nonstandard = "1"b;
+	pl1_data$builtin_name.description (i).jump_index = 71;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+
+	begin;
+	     declare NAMES		      (4) char (12) init ("setcharno", "addcharno", "setbitno", "addbitno")
+				      int static options (constant);
+	     declare OP		      (4) bit (9)
+				      init (setcharno_fun, addcharno_fun, setbitno_fun, addbitno_fun);
+
+	     declare nx		      fixed bin;
+
+	     do nx = 1 to 4;
+		i = i + 1;
+		pl1_data$builtin_name.description (i).name = NAMES (nx);
+		pl1_data$builtin_name.description (i).opcode = OP (nx);
+		pl1_data$builtin_name.description (i).jump_index = 74;
+		pl1_data$builtin_name.description (i).check_indicator = 1;
+						/* fixed argument count */
+		pl1_data$builtin_name.description (i).number1 = 2;
+		pl1_data$builtin_name.description (i).number_of_descriptions = 2;
+		pl1_data$builtin_name.description (i).descriptor (1).check_code = 1;
+		pl1_data$builtin_name.description (i).descriptor (1).type = pointer_type;
+		pl1_data$builtin_name.description (i).descriptor (2).check_code = 5;
+	     end;
+	end;
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "reverse";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = reverse_fun;
+	pl1_data$builtin_name.description (i).jump_index = 27;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 7;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "round";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = round_fun;
+	pl1_data$builtin_name.description (i).jump_index = 22;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 2;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 4;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 4;
+	pl1_data$builtin_name.description (i).descriptor (2).check_code = 6;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "rtrim"; /* multics function */
+	pl1_data$builtin_name.description (i).nonstandard = "1"b;
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = verify_rtrim_fun;
+	pl1_data$builtin_name.description (i).jump_index = 58;
+	pl1_data$builtin_name.description (i).check_indicator = 3;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number2 = 2;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 2;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 2;
+	pl1_data$builtin_name.description (i).descriptor (1).type = char_mask;
+	pl1_data$builtin_name.description (i).descriptor (2).check_code = 2;
+	pl1_data$builtin_name.description (i).descriptor (2).type = char_mask;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "search";/* multics function */
+	pl1_data$builtin_name.description (i).nonstandard = "1"b;
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = search_fun;
+	pl1_data$builtin_name.description (i).jump_index = 37;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 2;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 2;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 2;
+	pl1_data$builtin_name.description (i).descriptor (1).type = char_mask;
+	pl1_data$builtin_name.description (i).descriptor (2).check_code = 2;
+	pl1_data$builtin_name.description (i).descriptor (2).type = char_mask;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "sign";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = sign_fun;
+	pl1_data$builtin_name.description (i).jump_index = 38;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 4;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "sin";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = sin_fun;
+	pl1_data$builtin_name.description (i).reserve_list_number = 53;
+	pl1_data$builtin_name.description (i).jump_index = 54;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 3;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "sind";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = sind_fun;
+	pl1_data$builtin_name.description (i).reserve_list_number = 57;
+	pl1_data$builtin_name.description (i).jump_index = 54;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 11;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "sinh";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).reserve_list_number = 109;
+	pl1_data$builtin_name.description (i).jump_index = 25;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 3;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "size";	/* multics function */
+	pl1_data$builtin_name.description (i).nonstandard = "1"b;
+	pl1_data$builtin_name.description (i).jump_index = 47;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "sqrt";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = sqrt_fun;
+	pl1_data$builtin_name.description (i).reserve_list_number = 25;
+	pl1_data$builtin_name.description (i).jump_index = 54;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 3;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "stac";	/* multics function */
+	pl1_data$builtin_name.description (i).nonstandard = "1"b;
+	pl1_data$builtin_name.description (i).opcode = lock_fun;
+	pl1_data$builtin_name.description (i).jump_index = 40;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 2;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 2;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).type = pointer_type;
+	pl1_data$builtin_name.description (i).descriptor (2).check_code = 1;
+	pl1_data$builtin_name.description (i).descriptor (2).type = bit_mask;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "stackbaseptr";
+						/* multics function */
+	pl1_data$builtin_name.description (i).nonstandard = "1"b;
+	pl1_data$builtin_name.description (i).opcode = stackbaseptr_fun;
+	pl1_data$builtin_name.description (i).jump_index = 61;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 0;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "stackframeptr";
+						/* multics function */
+	pl1_data$builtin_name.description (i).nonstandard = "1"b;
+	pl1_data$builtin_name.description (i).opcode = stackframeptr_fun;
+	pl1_data$builtin_name.description (i).jump_index = 61;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 0;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "stacq"; /* multics function */
+	pl1_data$builtin_name.description (i).nonstandard = "1"b;
+	pl1_data$builtin_name.description (i).opcode = stacq_fun;
+	pl1_data$builtin_name.description (i).jump_index = 66;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 3;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 3;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).type = bit_mask;
+	pl1_data$builtin_name.description (i).descriptor (2).check_code = 1;
+	pl1_data$builtin_name.description (i).descriptor (2).type = bit_mask;
+	pl1_data$builtin_name.description (i).descriptor (3).check_code = 1;
+	pl1_data$builtin_name.description (i).descriptor (3).type = bit_mask;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "string";
+	pl1_data$builtin_name.description (i).jump_index = 10;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "substr";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).jump_index = 11;
+	pl1_data$builtin_name.description (i).check_indicator = 3;
+	pl1_data$builtin_name.description (i).number1 = 2;
+	pl1_data$builtin_name.description (i).number2 = 3;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 3;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 7;
+	pl1_data$builtin_name.description (i).descriptor (2).check_code = 5;
+	pl1_data$builtin_name.description (i).descriptor (3).check_code = 5;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "subtract";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = sub;
+	pl1_data$builtin_name.description (i).jump_index = 14;
+	pl1_data$builtin_name.description (i).check_indicator = 3;
+	pl1_data$builtin_name.description (i).number1 = 3;
+	pl1_data$builtin_name.description (i).number2 = 4;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 4;
+	pl1_data$builtin_name.description (i).descriptor (3).check_code = 6;
+	pl1_data$builtin_name.description (i).descriptor (4).check_code = 6;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "sum";
+	pl1_data$builtin_name.description (i).opcode = add;
+	pl1_data$builtin_name.description (i).jump_index = 43;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 10;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "tan";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = tan_fun;
+	pl1_data$builtin_name.description (i).reserve_list_number = 69;
+	pl1_data$builtin_name.description (i).jump_index = 54;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 3;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "tand";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = tand_fun;
+	pl1_data$builtin_name.description (i).reserve_list_number = 73;
+	pl1_data$builtin_name.description (i).jump_index = 54;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 11;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "tanh";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).reserve_list_number = 117;
+	pl1_data$builtin_name.description (i).jump_index = 25;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 3;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "time";
+	pl1_data$builtin_name.description (i).reserve_list_number = 187;
+	pl1_data$builtin_name.description (i).jump_index = 32;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 0;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "translate";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = translate_fun;
+	pl1_data$builtin_name.description (i).jump_index = 49;
+	pl1_data$builtin_name.description (i).check_indicator = 3;
+	pl1_data$builtin_name.description (i).number1 = 2;
+	pl1_data$builtin_name.description (i).number2 = 3;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 3;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 2;
+	pl1_data$builtin_name.description (i).descriptor (1).type = char_mask;
+	pl1_data$builtin_name.description (i).descriptor (2).check_code = 2;
+	pl1_data$builtin_name.description (i).descriptor (2).type = char_mask;
+	pl1_data$builtin_name.description (i).descriptor (3).check_code = 2;
+	pl1_data$builtin_name.description (i).descriptor (3).type = char_mask;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "trunc";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = trunc_fun;
+	pl1_data$builtin_name.description (i).jump_index = 16;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 1;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 4;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "unspec";
+	pl1_data$builtin_name.description (i).jump_index = 12;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "valid";
+	pl1_data$builtin_name.description (i).reserve_list_number = 185;
+	pl1_data$builtin_name.description (i).jump_index = 48;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 1;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "vclock";/* multics function */
+	pl1_data$builtin_name.description (i).nonstandard = "1"b;
+	pl1_data$builtin_name.description (i).opcode = vclock_fun;
+	pl1_data$builtin_name.description (i).jump_index = 62;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 0;
+
+	i = i + 1;
+	pl1_data$builtin_name.description (i).name = "verify";
+	pl1_data$builtin_name.description (i).aggregate_result = "1"b;
+	pl1_data$builtin_name.description (i).opcode = verify_fun;
+	pl1_data$builtin_name.description (i).jump_index = 37;
+	pl1_data$builtin_name.description (i).check_indicator = 1;
+	pl1_data$builtin_name.description (i).number1 = 2;
+	pl1_data$builtin_name.description (i).number_of_descriptions = 2;
+	pl1_data$builtin_name.description (i).descriptor (1).check_code = 2;
+	pl1_data$builtin_name.description (i).descriptor (1).type = char_mask;
+	pl1_data$builtin_name.description (i).descriptor (2).check_code = 2;
+	pl1_data$builtin_name.description (i).descriptor (2).type = char_mask;
+
+	pl1_data$builtin_name.number_of_names = i;
+
+	substr (pl1_data$long_collating_sequence, 1, 128) = collate ();
+	do j = 128 to 511;
+	     substr (pl1_data$long_collating_sequence, j + 1, 1) = byte (mod (j, 256));
+	end;
+
+     end pl1_data$init;

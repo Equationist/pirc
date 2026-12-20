@@ -1,0 +1,101 @@
+/* Copyright (c) 2026 Ummon Karpe — SPDX-License-Identifier: MIT */
+/* Test 04: Recursion, nested procs (static links), entry vars, star extents, non-local goto */
+t04:
+     proc options (main);
+
+dcl	outer_acc		fixed bin (31);
+dcl	fn_var			entry (fixed bin (31)) returns (fixed bin (31)) variable;
+dcl	res			fixed bin (31);
+dcl	(length, substr)	builtin;
+
+	/* 1. Recursive factorial */
+	put list ("fact7", fact (7));
+	put skip;
+
+	/* 2. Multi-level nested internal procs sharing outer frame via static link */
+	outer_acc = 10;
+	call mid (5);
+	put list ("nested", outer_acc);
+	put skip;
+
+	/* 3. Entry variable dispatch */
+	fn_var = double_it;
+	res = fn_var (21);
+	fn_var = triple_it;
+	put list ("entryvar", res, fn_var (14));
+	put skip;
+
+	/* 4. Star-extent char(*) parameter */
+	put list ("star", count_char ("abracadabra", "a"), count_char ("hello", "z"));
+	put skip;
+
+	/* 5. Non-local goto unwinding 2 call frames */
+	res = 0;
+	call unwind_a (escape_here);
+	res = -999;
+escape_here:
+	put list ("nonlocal", res);
+	put skip;
+	return;
+
+fact:
+     proc (n) returns (fixed bin (31)) recursive;
+dcl	n			fixed bin (31);
+	if n <= 1 then return (1);
+	return (n * fact (n - 1));
+     end fact;
+
+mid:
+     proc (delta);
+dcl	delta			fixed bin (31);
+dcl	mid_mul			fixed bin (31);
+	mid_mul = 3;
+	call inner ();
+	return;
+
+inner:
+	proc;
+	     outer_acc = outer_acc + delta * mid_mul;
+	end inner;
+     end mid;
+
+double_it:
+     proc (x) returns (fixed bin (31));
+dcl	x			fixed bin (31);
+	return (x * 2);
+     end double_it;
+
+triple_it:
+     proc (x) returns (fixed bin (31));
+dcl	x			fixed bin (31);
+	return (x * 3);
+     end triple_it;
+
+count_char:
+     proc (s, ch) returns (fixed bin (31));
+dcl	s			char (*);
+dcl	ch			char (1);
+dcl	(i, cnt)		fixed bin (31);
+	cnt = 0;
+	do i = 1 to length (s);
+	     if substr (s, i, 1) = ch then cnt = cnt + 1;
+	end;
+	return (cnt);
+     end count_char;
+
+unwind_a:
+     proc (esc);
+dcl	esc			label;
+	res = 100;
+	call unwind_b (esc);
+	res = 200;
+     end unwind_a;
+
+unwind_b:
+     proc (esc);
+dcl	esc			label;
+	res = res + 23;
+	go to esc;
+     end unwind_b;
+
+     end t04;

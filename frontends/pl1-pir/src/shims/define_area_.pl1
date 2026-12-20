@@ -1,0 +1,14 @@
+/* Portable PL/I shim for Multics define_area_ */
+define_area_:
+     proc (info_ptr, code);
+
+dcl	info_ptr		ptr;
+dcl	code		fixed bin (35);
+dcl	pl1rt_area_create	entry () returns (ptr);
+
+%include area_info;
+
+	info_ptr -> area_info.areap = pl1rt_area_create ();
+	code = 0;
+
+     end define_area_;

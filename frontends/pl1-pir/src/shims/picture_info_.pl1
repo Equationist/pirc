@@ -1,0 +1,39 @@
+/* Portable PL/I shim for Multics picture_info_ */
+picture_info_:
+     proc (pic_str, info_ptr, err_code);
+
+dcl	pic_str		char (*) aligned;
+dcl	info_ptr		ptr;
+dcl	err_code		fixed bin (15);
+dcl	(i, n, digs)	fixed bin (15);
+dcl	c		char (1);
+dcl	is_num		bit (1) aligned;
+dcl	(length, substr, unspec) builtin;
+
+%include picture_image;
+
+	unspec (info_ptr -> picture_image) = "0"b;
+	n = length (pic_str);
+	is_num = "0"b;
+	digs = 0;
+	do i = 1 to n;
+	     c = substr (pic_str, i, 1);
+	     if c = "9" | c = "z" | c = "Z" then do;
+		is_num = "1"b;
+		digs = digs + 1;
+	     end;
+	end;
+	if is_num then do;
+	     info_ptr -> picture_image.type = picture_realfix_type;
+	     info_ptr -> picture_image.prec = digs;
+	end;
+	else do;
+	     info_ptr -> picture_image.type = picture_char_type;
+	     info_ptr -> picture_image.prec = n;
+	end;
+	info_ptr -> picture_image.piclength = n;
+	info_ptr -> picture_image.varlength = n;
+	if n > 0 then info_ptr -> picture_image.chars = pic_str;
+	err_code = 0;
+
+     end picture_info_;

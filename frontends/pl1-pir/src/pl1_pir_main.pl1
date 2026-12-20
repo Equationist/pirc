@@ -1,0 +1,197 @@
+/*
+ * Copyright (c) 2026 Ummon Karpe
+ * SPDX-License-Identifier: MIT
+ *
+ * pl1_pir_main — Pure PL/I CLI driver for pl1-pir.
+ * Invokes the vendored Multics PL/I frontend (parse + semantic_translator)
+ * in-process and dispatches the resulting semantic tree to pl1_pir_cg
+ * to emit verified PIR v1.0.0 HIR.
+ */
+pl1_pir_main:
+     proc options (main);
+
+dcl	argc			fixed bin (31);
+dcl	i			fixed bin (31);
+dcl	arg_buf			char (512);
+dcl	arg_len			fixed bin (31);
+dcl	arg_str			char (512) varying;
+
+dcl	in_path			char (512) varying;
+dcl	out_path		char (512) varying;
+dcl	target_triple		char (128) varying;
+dcl	define_globals		bit (1) aligned;
+dcl	dump_tree		bit (1) aligned;
+
+dcl	src_ptr			ptr;
+dcl	src_len			fixed bin (31);
+dcl	src_str			char (src_len) based (src_ptr);
+dcl	root			ptr;
+
+dcl	1 prefix		aligned,
+	  2 mask		bit (12),
+	  2 conditions		bit (12);
+
+dcl	path_tmp		char (512);
+dcl	out_tmp			char (512);
+dcl	rc			fixed bin (31);
+dcl	err_msg			char (128) varying;
+dcl	err_buf			char (128);
+
+/* External Multics frontend entries */
+dcl	pl1_stat_$init		entry ();
+dcl	pl1_nodes_template_$init entry ();
+dcl	pl1_data$init		entry ();
+dcl	tree_manager$init	entry (label);
+dcl	tree_manager$truncate	entry ();
+dcl	parse			entry (ptr, char (*), 1 aligned, 2 bit (12), 2 bit (12));
+dcl	semantic_translator	entry ();
+dcl	pl1_pir_cg		entry (ptr, char (*) varying, bit (1) aligned, bit (1) aligned);
+
+/* External Multics statics */
+dcl	pl1_stat_$root		ptr ext static;
+dcl	pl1_stat_$abort_label	label ext static;
+dcl	pl1_stat_$unwind	label ext static;
+dcl	pl1_stat_$greatest_severity fixed bin (31) ext static;
+dcl	pl1_stat_$seg_name	char (32) varying ext static;
+dcl	pl1_stat_$pathname	char (168) varying ext static;
+dcl	pl1_stat_$phase		fixed bin (31) ext static;
+
+/* External C PAL-backed host helpers */
+dcl	pl1rt_host_argc		entry () returns (fixed bin (31));
+dcl	pl1rt_host_argv		entry (fixed bin (31), ptr, fixed bin (31)) returns (fixed bin (31));
+dcl	pl1rt_host_read_file	entry (ptr, fixed bin (31), ptr) returns (ptr);
+dcl	pl1rt_host_add_incdir	entry (ptr, fixed bin (31));
+dcl	pl1rt_host_open_out	entry (ptr, fixed bin (31)) returns (fixed bin (31));
+dcl	pl1rt_host_close_out	entry ();
+dcl	pl1rt_host_stderr	entry (ptr, fixed bin (31));
+dcl	pl1rt_host_exit		entry (fixed bin (31));
+
+dcl	(addr, index, length, null, substr) builtin;
+
+	/* Initialize defaults */
+	in_path = "";
+	out_path = "-";
+	target_triple = "aarch64-apple-darwin";
+	define_globals = "0"b;
+	dump_tree = "0"b;
+
+	argc = pl1rt_host_argc ();
+	i = 1;
+	do while (i < argc);
+	     arg_len = pl1rt_host_argv (i, addr (arg_buf), 512);
+	     arg_str = substr (arg_buf, 1, arg_len);
+
+	     if arg_str = "-o" then do;
+		i = i + 1;
+		if i < argc then do;
+		     arg_len = pl1rt_host_argv (i, addr (arg_buf), 512);
+		     out_path = substr (arg_buf, 1, arg_len);
+		end;
+	     end;
+	     else if arg_str = "-I" then do;
+		i = i + 1;
+		if i < argc then do;
+		     arg_len = pl1rt_host_argv (i, addr (arg_buf), 512);
+		     call pl1rt_host_add_incdir (addr (arg_buf), arg_len);
+		end;
+	     end;
+	     else if length (arg_str) > 2 & substr (arg_str, 1, 2) = "-I" then do;
+		path_tmp = substr (arg_str, 3);
+		call pl1rt_host_add_incdir (addr (path_tmp), length (arg_str) - 2);
+	     end;
+	     else if length (arg_str) > 9 & substr (arg_str, 1, 9) = "--target=" then do;
+		target_triple = substr (arg_str, 10);
+	     end;
+	     else if arg_str = "--define-globals" then do;
+		define_globals = "1"b;
+	     end;
+	     else if arg_str = "--dump-tree" then do;
+		dump_tree = "1"b;
+	     end;
+	     else if arg_str = "-h" | arg_str = "--help" then do;
+		err_msg = "Usage: pl1-pir [--target=<triple>] [-I <dir>] [--define-globals] [-o <out.pir>] <src.pl1>
+";
+		err_buf = err_msg;
+		call pl1rt_host_stderr (addr (err_buf), length (err_msg));
+		call pl1rt_host_exit (0);
+	     end;
+	     else do;
+		in_path = arg_str;
+	     end;
+	     i = i + 1;
+	end;
+
+	if length (in_path) = 0 then do;
+	     err_msg = "pl1-pir: no input file specified
+";
+	     err_buf = err_msg;
+	     call pl1rt_host_stderr (addr (err_buf), length (err_msg));
+	     call pl1rt_host_exit (1);
+	end;
+
+	/* Read source file */
+	path_tmp = in_path;
+	src_len = 0;
+	src_ptr = pl1rt_host_read_file (addr (path_tmp), length (in_path), addr (src_len));
+	if src_ptr = null then do;
+	     err_msg = "pl1-pir: cannot read input file
+";
+	     err_buf = err_msg;
+	     call pl1rt_host_stderr (addr (err_buf), length (err_msg));
+	     call pl1rt_host_exit (1);
+	end;
+
+	/* Initialize Multics PL/I frontend state */
+	call pl1_stat_$init ();
+	call pl1_nodes_template_$init ();
+	call pl1_data$init ();
+
+	pl1_stat_$abort_label = abort_compile;
+	pl1_stat_$unwind = abort_compile;
+	pl1_stat_$pathname = in_path;
+	pl1_stat_$seg_name = "pl1_unit";
+
+	call tree_manager$init (abort_compile);
+
+	prefix.mask = "0"b;
+	prefix.conditions = "0"b;
+
+	/* Phase 1: Multics Lexer & Parser */
+	pl1_stat_$phase = 1;
+	root = null;
+	call parse (root, src_str, prefix);
+	pl1_stat_$root = root;
+
+	if pl1_stat_$greatest_severity >= 3 then go to abort_compile;
+
+	/* Phase 2: Multics Semantic Translator */
+	pl1_stat_$phase = 2;
+	call semantic_translator ();
+
+	if pl1_stat_$greatest_severity >= 3 then go to abort_compile;
+
+	/* Phase 3: Open output & emit PIR v1.0.0 HIR */
+	out_tmp = out_path;
+	rc = pl1rt_host_open_out (addr (out_tmp), length (out_path));
+	if rc ^= 0 then do;
+	     err_msg = "pl1-pir: cannot open output file
+";
+	     err_buf = err_msg;
+	     call pl1rt_host_stderr (addr (err_buf), length (err_msg));
+	     call pl1rt_host_exit (1);
+	end;
+
+	pl1_stat_$phase = 3;
+	call pl1_pir_cg (pl1_stat_$root, target_triple, define_globals, dump_tree);
+	call pl1rt_host_close_out ();
+	call tree_manager$truncate ();
+	return;
+
+abort_compile:
+	err_msg = "pl1-pir: compilation failed
+";
+	err_buf = err_msg;
+	call pl1rt_host_stderr (addr (err_buf), length (err_msg));
+	call pl1rt_host_exit (1);
+
+     end pl1_pir_main;

@@ -1,0 +1,23 @@
+/* Portable PL/I replacement for Multics bindec.alm */
+bindec:
+     proc (x) returns (char (12) aligned);
+
+dcl	x		fixed bin (31);
+dcl	res		char (12) aligned;
+dcl	vres		char (12) varying;
+dcl	n		fixed bin (31);
+dcl	pl1rt_i64_to_char_fixed entry (fixed bin (63), ptr, fixed bin (31)) returns (fixed bin (31));
+dcl	pl1rt_i64_to_char entry (fixed bin (63), ptr, fixed bin (31)) returns (fixed bin (31));
+dcl	(addr, substr)	builtin;
+
+	n = pl1rt_i64_to_char_fixed (x, addr (res), 12);
+	return (res);
+
+vs:
+     entry (x) returns (char (12) varying);
+
+	n = pl1rt_i64_to_char (x, addr (res), 12);
+	vres = substr (res, 1, n);
+	return (vres);
+
+     end bindec;

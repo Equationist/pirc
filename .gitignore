@@ -74,6 +74,10 @@ a.out
 /frontends/a68-pir/bin/
 /frontends/a68-pir/build/
 
+# Frontends: pl1-pir build outputs
+/frontends/pl1-pir/bin/
+/frontends/pl1-pir/build/
+
 # Frontends: dmd-pir build outputs & fetched upstream DMD
 /frontends/dmd-pir/bin/
 /frontends/dmd-pir/build/

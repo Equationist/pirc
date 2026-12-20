@@ -1,0 +1,14 @@
+/* Portable PL/I shim for Multics char_to_numeric_ */
+char_to_numeric_:
+     proc (vp, tp, sp, cp, clen);
+
+dcl	(vp, cp)		ptr;
+dcl	tp		fixed bin (17);
+dcl	sp		fixed bin (35);
+dcl	clen		fixed bin (17);
+dcl	pl1rt_char_to_numeric entry (ptr, ptr, ptr, ptr, fixed bin (31));
+dcl	addr		builtin;
+
+	call pl1rt_char_to_numeric (vp, addr (tp), addr (sp), cp, clen);
+
+     end char_to_numeric_;

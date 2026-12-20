@@ -1,0 +1,42 @@
+/* Portable PL/I diagnostic printer for Multics bound_pl1_ */
+pl1_error_print:
+     proc;
+
+write_out:
+     entry (en, sid, p, sg, ss, sl, flags);
+
+dcl	en		fixed bin (15);
+dcl	1 sid		aligned,
+	  2 file_number	bit (8) unal,
+	  2 line_number	bit (14) unal,
+	  2 statement_number bit (5) unal;
+dcl	p		ptr;
+dcl	sg		fixed bin (15);
+dcl	ss		fixed bin (23);
+dcl	sl		fixed bin (15);
+dcl	flags		fixed bin (15);
+
+dcl	line_no		fixed bin (31);
+dcl	msg		char (128) varying;
+dcl	buf		char (128);
+dcl	pl1rt_host_stderr	entry (ptr, fixed bin (31));
+dcl	bindec$vs		entry (fixed bin (31)) returns (char (12) varying);
+dcl	(addr, binary, length) builtin;
+
+	/* Suppress Multics severity-1 informational notices (default precision,
+	   contextual sysprint, implicit conversion, unreachable/unused notes). */
+	if en = 47 | en = 75 | en = 149 | en = 267 then return;
+
+	line_no = binary (sid.line_number, 14);
+	msg = "pl1: diagnostic #" || bindec$vs (en) || " at line " || bindec$vs (line_no) || "
+";
+	buf = msg;
+	call pl1rt_host_stderr (addr (buf), length (msg));
+	return;
+
+listing_segment:
+     entry (en, sid, p, sg, ss, sl);
+
+	return;
+
+     end pl1_error_print;

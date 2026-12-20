@@ -1,0 +1,12 @@
+/* Portable PL/I shim for Multics assign_ */
+assign_:
+     proc (dp, dt, dsp, sp, st, ssp);
+
+dcl	(dp, sp)		ptr;
+dcl	(dt, st)		fixed bin (17);
+dcl	(dsp, ssp)	fixed bin (35);
+dcl	pl1rt_assign_conv	entry (ptr, fixed bin (31), fixed bin (63), ptr, fixed bin (31), fixed bin (63));
+
+	call pl1rt_assign_conv (dp, dt, dsp, sp, st, ssp);
+
+     end assign_;

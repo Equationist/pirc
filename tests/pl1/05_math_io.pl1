@@ -1,0 +1,28 @@
+/* Copyright (c) 2026 Ummon Karpe — SPDX-License-Identifier: MIT */
+/* Test 05: Floating-point math builtins & conversions */
+t05:
+     proc options (main);
+
+dcl	(x, y, z)		float bin (53);
+dcl	(a, b, c, d)		fixed bin (31);
+dcl	(ceil, cos, exp, fixed, floor, log, sin, sqrt, trunc) builtin;
+
+	x = sqrt (144.0e0);
+	y = floor (3.7e0);
+	z = ceil (3.2e0);
+	a = fixed (x, 31);
+	b = fixed (y, 31);
+	c = fixed (z, 31);
+	d = fixed (trunc (-4.9e0), 31);
+	put list ("f1", a, b, c, d);
+	put skip;
+
+	/* sin(0)^2 + cos(0)^2 == 1, log(exp(2)) == 2 */
+	x = sin (0.0e0) * sin (0.0e0) + cos (0.0e0) * cos (0.0e0);
+	y = log (exp (2.0e0));
+	a = fixed (floor (x * 1000.0e0 + 0.5e0), 31);
+	b = fixed (floor (y * 1000.0e0 + 0.5e0), 31);
+	put list ("f2", a, b);
+	put skip;
+
+     end t05;
