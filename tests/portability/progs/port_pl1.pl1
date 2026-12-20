@@ -1,0 +1,206 @@
+/* Copyright (c) 2026 Ummon Karpe - SPDX-License-Identifier: MIT
+ * Cross-platform portability probe for Multics PL/I (pl1-pir).
+ * Returns 42 on full pass, or 1..8 identifying the failing sub-check.
+ */
+port_pl1:
+     proc returns (fixed bin (31));
+
+dcl	1 rec_t			aligned,
+	  2 tag			fixed bin (31),
+	  2 big			fixed bin (63),
+	  2 half		fixed bin (31),
+	  2 flag		fixed bin (31),
+	  2 tail		fixed bin (31);
+
+dcl	1 r			aligned like rec_t;
+
+dcl	1 items (0:3)		aligned,
+	  2 k			fixed bin (31),
+	  2 c			fixed bin (31);
+
+dcl	1 pair_t		aligned,
+	  2 a			fixed bin (31),
+	  2 b			fixed bin (31),
+	  2 tag			fixed bin (31);
+
+dcl	1 p			aligned like pair_t;
+dcl	1 q			aligned like pair_t;
+
+dcl	g_tab (0:3)		fixed bin (31) int static init (11, -22, 33, -44);
+dcl	g_acc			fixed bin (31) int static init (100);
+
+dcl	(i, k, sw, res)		fixed bin (31);
+dcl	(addr, divide)		builtin;
+
+	/* 1. Mixed-width (i32/i64) struct layout, alignment & by-ref mutation */
+	r.tag = -17;
+	r.big = 1193046;
+	r.half = -321;
+	r.flag = 99;
+	r.tail = -77777;
+	call mutate_rec (addr (r));
+	if r.tag ^= 23 | r.big ^= 1194046 | r.half ^= 456
+	     | r.flag ^= 7 | r.tail ^= -78000 then
+	     return (1);
+
+	/* 2. Array of structs (stride & indexing) */
+	do i = 0 to 3;
+	     items (i).k = (i + 1) * 1000;
+	     items (i).c = (i + 1) * 10;
+	end;
+	if sum_items (items, 4) ^= 10100 then
+	     return (2);
+
+	/* 3. 10-arg calling convention (forces stack spill on all ABIs) */
+	if sum10 (1, -2, 3, -4, 5, -6, 7, -8, 9, -10) ^= -55 then
+	     return (3);
+
+	/* 4. Struct copy / value isolation & aggregate assignment */
+	p.a = 100;
+	p.b = -30;
+	p.tag = 5;
+	q = p;
+	call transform_pair (q);
+	if q.a ^= 110 | q.b ^= -35 | q.tag ^= 6
+	     | p.a ^= 100 | p.b ^= -30 | p.tag ^= 5 then
+	     return (4);
+
+	/* 5. Recursion & callee-saved register / frame preservation */
+	if rec_mix (5, 10) ^= 195 then
+	     return (5);
+
+	/* 6. Signed 32-bit & 64-bit arithmetic, negative division & remainder */
+	if check_arith (-17, 5, 1000000) = 0 then
+	     return (6);
+
+	/* 7. Initialized static globals & cross-call mutation */
+	call bump_global (0, 5);
+	call bump_global (1, 10);
+	call bump_global (3, 44);
+	if g_acc ^= 104
+	     | g_tab (0) + g_tab (1) + g_tab (2) + g_tab (3) ^= -19 then
+	     return (7);
+
+	/* 8. Label-array computed goto (switch.i32) dispatch */
+	sw = 0;
+	do k = 0 to 10;
+	     sw = sw + dispatch (k);
+	end;
+	if sw ^= 129 then
+	     return (8);
+
+	res = 42;
+	return (res);
+
+mutate_rec:
+     proc (rp);
+dcl	rp			ptr;
+dcl	1 mr			aligned based (rp),
+	  2 tag			fixed bin (31),
+	  2 big			fixed bin (63),
+	  2 half		fixed bin (31),
+	  2 flag		fixed bin (31),
+	  2 tail		fixed bin (31);
+	if mr.tag ^= -17 | mr.big ^= 1193046 | mr.half ^= -321
+	     | mr.flag ^= 99 | mr.tail ^= -77777 then do;
+	     mr.big = -1;
+	     return;
+	end;
+	mr.tag = 23;
+	mr.big = mr.big + 1000;
+	mr.half = 456;
+	mr.flag = 7;
+	mr.tail = mr.tail - 223;
+     end mutate_rec;
+
+sum_items:
+     proc (arr, n) returns (fixed bin (31));
+dcl	1 arr (0:3)		aligned,
+	  2 k			fixed bin (31),
+	  2 c			fixed bin (31);
+dcl	n			fixed bin (31);
+dcl	(idx, total)		fixed bin (31);
+	total = 0;
+	do idx = 0 to n - 1;
+	     total = total + arr (idx).k + arr (idx).c;
+	end;
+	return (total);
+     end sum_items;
+
+sum10:
+     proc (a0, a1, a2, a3, a4, a5, a6, a7, a8, a9) returns (fixed bin (31));
+dcl	(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9) fixed bin (31);
+	return (a0 * 1 + a1 * 2 + a2 * 3 + a3 * 4 + a4 * 5
+	     + a5 * 6 + a6 * 7 + a7 * 8 + a8 * 9 + a9 * 10);
+     end sum10;
+
+transform_pair:
+     proc (pp);
+dcl	1 pp			aligned,
+	  2 a			fixed bin (31),
+	  2 b			fixed bin (31),
+	  2 tag			fixed bin (31);
+	pp.a = pp.a + 10;
+	pp.b = pp.b - 5;
+	pp.tag = pp.tag + 1;
+     end transform_pair;
+
+rec_mix:
+     proc (n, x) returns (fixed bin (31)) recursive;
+dcl	(n, x)			fixed bin (31);
+dcl	(a, b, c, sub)		fixed bin (31);
+	if n <= 0 then return (x);
+	a = x + n * 3;
+	b = x - n * 2;
+	c = sum10 (1, -2, 3, -4, 5, -6, 7, -8, 9, -10);
+	sub = rec_mix (n - 1, x + 1);
+	return (sub + a * 2 - b + (c + 55));
+     end rec_mix;
+
+check_arith:
+     proc (nv, dv, big_in) returns (fixed bin (31));
+dcl	(nv, dv, big_in)	fixed bin (31);
+dcl	(q, rem)		fixed bin (31);
+dcl	b64			fixed bin (63);
+	q = divide (nv, dv, 31, 0);
+	rem = nv - q * dv;
+	if q ^= -3 | rem ^= -2 then return (0);
+	b64 = big_in;
+	b64 = b64 * big_in + 42;
+	if b64 ^= 1000000000042 then return (0);
+	return (1);
+     end check_arith;
+
+bump_global:
+     proc (idx, delta);
+dcl	(idx, delta)		fixed bin (31);
+	g_acc = g_acc + g_tab (idx) + delta;
+	g_tab (idx) = g_tab (idx) + 1;
+     end bump_global;
+
+dispatch:
+     proc (kv) returns (fixed bin (31));
+dcl	kv			fixed bin (31);
+dcl	sw_tbl (0:10)		label;
+	if kv < 0 | kv > 10 then return (kv * 2);
+	go to sw_tbl (kv);
+sw_tbl (0):
+	return (3);
+sw_tbl (1):
+	return (7);
+sw_tbl (2):
+	return (-5);
+sw_tbl (5):
+	return (19);
+sw_tbl (10):
+	return (31);
+sw_tbl (3):
+sw_tbl (4):
+sw_tbl (6):
+sw_tbl (7):
+sw_tbl (8):
+sw_tbl (9):
+	return (kv * 2);
+     end dispatch;
+
+     end port_pl1;

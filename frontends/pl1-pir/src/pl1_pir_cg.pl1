@@ -35,6 +35,14 @@ dcl	MAP_SYM_DONE		fixed bin (31) int static options (constant) init (6);
 dcl	MAP_ENTRY_IDX		fixed bin (31) int static options (constant) init (7);
 dcl	MAP_BLK_NENTRIES	fixed bin (31) int static options (constant) init (8);
 dcl	MAP_BLK_FSIZE		fixed bin (31) int static options (constant) init (9);
+dcl	MAP_BLK_FLAGS		fixed bin (31) int static options (constant) init (10);
+dcl	MAP_SYM_CAPTURED	fixed bin (31) int static options (constant) init (11);
+
+/* Block analysis flag bits stored in MAP_BLK_FLAGS */
+dcl	BLK_FLAG_HAS_CATCH	fixed bin (31) int static options (constant) init (1);
+dcl	BLK_FLAG_LOCAL_DISP	fixed bin (31) int static options (constant) init (2);
+dcl	BLK_FLAG_CAN_UNWIND	fixed bin (31) int static options (constant) init (4);
+dcl	BLK_FLAG_NEED_FRAME	fixed bin (31) int static options (constant) init (8);
 
 /* String Set IDs */
 dcl	SET_EXT_PROC		fixed bin (31) int static options (constant) init (0);
@@ -83,6 +91,8 @@ dcl	cur_disp_lbl		fixed bin (31);
 dcl	cur_disp_slot		fixed bin (31);
 dcl	cur_exn_slot		fixed bin (31);
 dcl	cur_has_catch		bit (1) aligned;
+dcl	cur_has_local_disp	bit (1) aligned;
+dcl	cur_need_frame		bit (1) aligned;
 dcl	cur_terminated		bit (1) aligned;
 dcl	cur_io_need_sep		bit (1) aligned;
 dcl	cur_nlabels		fixed bin (31);
@@ -90,6 +100,12 @@ dcl	cur_lbl_ids (1024)	fixed bin (31);
 dcl	cur_lbl_pir (1024)	fixed bin (31);
 dcl	cur_stmt_lbls (1024)	ptr;
 dcl	ptr_bytes		fixed bin (31);
+dcl	max_target_align	fixed bin (31);
+dcl	is_big_endian		bit (1) aligned;
+dcl	host_is_be		bit (1) aligned;
+dcl	endian_probe		fixed bin (31);
+dcl	arch_prefix		char (64) varying;
+dcl	dash_pos		fixed bin (31);
 
 /* Evaluated scalar/aggregate value descriptor */
 dcl	VK_NONE			fixed bin (31) int static options (constant) init (0);
@@ -103,6 +119,7 @@ dcl	VK_CHAR			fixed bin (31) int static options (constant) init (7);
 dcl	VK_LABEL		fixed bin (31) int static options (constant) init (8);
 dcl	VK_ENTRY		fixed bin (31) int static options (constant) init (9);
 dcl	VK_AGG			fixed bin (31) int static options (constant) init (10);
+dcl	VK_BOOL			fixed bin (31) int static options (constant) init (11);
 
 dcl	1 addr_info		based aligned,
 	  2 ptr_reg		fixed bin (31),
@@ -111,7 +128,9 @@ dcl	1 addr_info		based aligned,
 	  2 len_reg		fixed bin (31),
 	  2 const_len		fixed bin (31),
 	  2 is_varying		bit (1) aligned,
-	  2 len_ptr_reg		fixed bin (31);
+	  2 len_ptr_reg		fixed bin (31),
+	  2 align_bytes		fixed bin (31),
+	  2 is_whole_byte	bit (1) aligned;
 
 dcl	1 val_info		based aligned,
 	  2 kind		fixed bin (31),
@@ -145,10 +164,49 @@ dcl	1 val_info		based aligned,
 /* Main Entry Point                                                          */
 /* ========================================================================= */
 
+	/* Classify target triple (pointer width, endianness, native alignment cap) */
+	endian_probe = 1;
+	host_is_be = (pl1rt_read_u8 (addr (endian_probe), 0) = 0);
+
+	dash_pos = index (target_triple, "-");
+	if dash_pos > 1 then arch_prefix = substr (target_triple, 1, dash_pos - 1);
+	else arch_prefix = target_triple;
+
 	ptr_bytes = 8;
-	if index (target_triple, "i386") > 0 | index (target_triple, "i686") > 0
-	     | index (target_triple, "armv7") > 0 | index (target_triple, "riscv32") > 0 then
+	max_target_align = 8;
+	is_big_endian = "0"b;
+
+	if arch_prefix = "avr" | arch_prefix = "pic18" | arch_prefix = "pic16"
+	     | arch_prefix = "i8051" | arch_prefix = "z80"
+	     | arch_prefix = "mos6502" | arch_prefix = "mos65c02" | arch_prefix = "mos65816" then do;
+	     ptr_bytes = 2;
+	     max_target_align = 1;
+	end;
+	else if arch_prefix = "stm8" then do;
+	     ptr_bytes = 2;
+	     max_target_align = 1;
+	     is_big_endian = "1"b;
+	end;
+	else if arch_prefix = "msp430" | arch_prefix = "i8086" | arch_prefix = "pic24" then do;
+	     ptr_bytes = 2;
+	     max_target_align = 2;
+	end;
+	else if arch_prefix = "i386" | arch_prefix = "i686"
+	     | arch_prefix = "armv7" | arch_prefix = "armv6" | arch_prefix = "armv5te" | arch_prefix = "armv4t"
+	     | arch_prefix = "thumbv7em" | arch_prefix = "thumbv7m" | arch_prefix = "thumbv6m"
+	     | arch_prefix = "thumbv8m.main" | arch_prefix = "thumbv8m.base"
+	     | arch_prefix = "riscv32" | arch_prefix = "riscv32ec" | arch_prefix = "riscv32imac" | arch_prefix = "riscv32imafc"
+	     | arch_prefix = "mipsel" | arch_prefix = "xtensa" then do;
 	     ptr_bytes = 4;
+	end;
+	else if arch_prefix = "powerpc" | arch_prefix = "mips" | arch_prefix = "sparc" | arch_prefix = "m68k" then do;
+	     ptr_bytes = 4;
+	     is_big_endian = "1"b;
+	end;
+	else if arch_prefix = "powerpc64" | arch_prefix = "sparc64" | arch_prefix = "mips64" | arch_prefix = "s390x" then do;
+	     ptr_bytes = 8;
+	     is_big_endian = "1"b;
+	end;
 
 	call pl1rt_buf_reset (BUF_HDR);
 	call pl1rt_buf_reset (BUF_DATA);
@@ -166,6 +224,8 @@ dcl	1 val_info		based aligned,
 	call pl1rt_map_clear (MAP_ENTRY_IDX);
 	call pl1rt_map_clear (MAP_BLK_NENTRIES);
 	call pl1rt_map_clear (MAP_BLK_FSIZE);
+	call pl1rt_map_clear (MAP_BLK_FLAGS);
+	call pl1rt_map_clear (MAP_SYM_CAPTURED);
 
 	call pl1rt_strset_clear (SET_EXT_PROC);
 	call pl1rt_strset_clear (SET_EXT_DATA);
@@ -191,9 +251,10 @@ dcl	1 val_info		based aligned,
 	     end;
 	end;
 
-	/* Pre-register block depths, entry indices, frame layouts, and label IDs before emitting any procedure */
+	/* Pre-register block depths, entry indices, capture/EH flags, frame layouts, and label IDs */
 	call assign_block_depths (root_blk, 0);
 	call register_block_entries (root_blk);
+	call analyze_module_blocks (root_blk);
 	call layout_all_frames (root_blk);
 	call assign_all_labels (root_blk);
 
@@ -342,7 +403,7 @@ dcl	added			fixed bin (31);
 	added = pl1rt_strset_add (SET_EXT_PROC, addr (buf), n);
 	if added ^= 0 then do;
 	     call emit_ln (BUF_HDR, ".proc extern @" || mangled
-		|| " (%__env: ptr, %__args: ptr, %__descs: ptr, %__nargs: i32) : void, cc ""internal""");
+		|| " (%__env: ptr, %__args: ptr noalias, %__descs: ptr noalias, %__nargs: i32) : void, cc ""internal""");
 	end;
      end decl_extern_proc;
 
@@ -406,6 +467,40 @@ dcl	dl			fixed bin (31);
 	end;
      end ensure_live;
 
+clamp_align:
+     proc (al) returns (fixed bin (31));
+dcl	al			fixed bin (31);
+dcl	a			fixed bin (31);
+	a = al;
+	if a < 1 then a = 1;
+	if a > max_target_align then a = max_target_align;
+	return (a);
+     end clamp_align;
+
+align_min:
+     proc (a, b) returns (fixed bin (31));
+dcl	a			fixed bin (31);
+dcl	b			fixed bin (31);
+	if a < b then return (a);
+	return (b);
+     end align_min;
+
+align_for_offset:
+     proc (base_al, byte_off) returns (fixed bin (31));
+dcl	base_al			fixed bin (31);
+dcl	byte_off		fixed bin (31);
+dcl	o			fixed bin (31);
+dcl	oa			fixed bin (31);
+	if byte_off = 0 then return (clamp_align (base_al));
+	o = byte_off;
+	if o < 0 then o = -o;
+	if mod (o, 8) = 0 then oa = 8;
+	else if mod (o, 4) = 0 then oa = 4;
+	else if mod (o, 2) = 0 then oa = 2;
+	else oa = 1;
+	return (clamp_align (align_min (base_al, oa)));
+     end align_for_offset;
+
 hoist_alloca:
      proc (nbytes, al) returns (fixed bin (31));
 dcl	nbytes			fixed bin (31);
@@ -415,8 +510,7 @@ dcl	sz			fixed bin (31);
 dcl	a			fixed bin (31);
 	sz = nbytes;
 	if sz < 1 then sz = 1;
-	a = al;
-	if a < 1 then a = 1;
+	a = clamp_align (al);
 	r = fresh_reg ();
 	call emit_ln (BUF_ENTRY, "    " || vreg (r) || " = alloca array(" || i2s (sz) || ", i8), align " || i2s (a));
 	return (r);
@@ -428,7 +522,7 @@ dcl	tyname			char (*);
 dcl	al			fixed bin (31);
 dcl	r			fixed bin (31);
 	r = fresh_reg ();
-	call emit_ln (BUF_ENTRY, "    " || vreg (r) || " = alloca " || tyname || ", align " || i2s (al));
+	call emit_ln (BUF_ENTRY, "    " || vreg (r) || " = alloca " || tyname || ", align " || i2s (clamp_align (al)));
 	return (r);
      end hoist_scalar;
 
@@ -466,112 +560,112 @@ emit_pir_header:
      proc ();
 	call emit_ln (BUF_HDR, "; Generated by pl1-pir (Multics PL/I -> PIR v1.0.0 HIR)");
 	call emit_ln (BUF_HDR, ".target """ || target_triple || """");
-	call emit_ln (BUF_HDR, ".sig @__pl1_sig (ptr, ptr, ptr, i32) : void, cc ""internal""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_rt_init_args (%a: i32 signext, %b: ptr) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_rt_fini () : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_host_argc () : i32, cc ""c"", signext");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_host_argv (%a: i32 signext, %b: ptr, %c: i32 signext) : i32, cc ""c"", signext");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_host_read_file (%a: ptr, %b: i32 signext, %c: ptr) : ptr, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_host_add_incdir (%a: ptr, %b: i32 signext) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_host_find_include (%a: ptr, %b: i32 signext, %c: ptr, %d: i32 signext, %e: ptr, %f: ptr) : ptr, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_host_open_out (%a: ptr, %b: i32 signext) : i32, cc ""c"", signext");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_host_write_out (%a: ptr, %b: i32 signext) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_host_close_out () : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_host_stderr (%a: ptr, %b: i32 signext) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_host_stdout (%a: ptr, %b: i32 signext) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_host_exit (%a: i32 signext) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_clock () : i64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_alloc (%a: i64) : ptr, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_free (%a: ptr) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_area_create () : ptr, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_area_alloc (%a: ptr, %b: i64) : ptr, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_area_release (%a: ptr) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_area_empty (%a: ptr, %b: i64) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_bit_get (%a: ptr, %b: i64) : i32, cc ""c"", signext");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_bit_set (%a: ptr, %b: i64, %c: i32 signext) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_bit_copy (%a: ptr, %b: i64, %c: i64, %d: ptr, %e: i64, %f: i64) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_bit_and (%a: ptr, %b: i64, %c: ptr, %d: i64, %e: i64, %f: ptr, %g: i64, %h: i64) : i64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_bit_or (%a: ptr, %b: i64, %c: ptr, %d: i64, %e: i64, %f: ptr, %g: i64, %h: i64) : i64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_bit_xor (%a: ptr, %b: i64, %c: ptr, %d: i64, %e: i64, %f: ptr, %g: i64, %h: i64) : i64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_bit_not (%a: ptr, %b: i64, %c: ptr, %d: i64, %e: i64) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_bit_bool (%a: ptr, %b: i64, %c: ptr, %d: i64, %e: i64, %f: ptr, %g: i64, %h: i64, %i: ptr, %j: i64) : i64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_bit_cmp (%a: ptr, %b: i64, %c: i64, %d: ptr, %e: i64, %f: i64) : i32, cc ""c"", signext");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_bit_any (%a: ptr, %b: i64, %c: i64) : i32, cc ""c"", signext");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_bit_to_u64 (%a: ptr, %b: i64, %c: i64) : i64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_u64_to_bit (%a: ptr, %b: i64, %c: i64, %d: i64) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_bit_index (%a: ptr, %b: i64, %c: i64, %d: ptr, %e: i64, %f: i64) : i32, cc ""c"", signext");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_bit_reverse (%a: ptr, %b: i64, %c: ptr, %d: i64, %e: i64) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_char_copy_pad (%a: ptr, %b: i64, %c: ptr, %d: i64) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_char_cmp (%a: ptr, %b: i64, %c: ptr, %d: i64) : i32, cc ""c"", signext");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_char_index (%a: ptr, %b: i64, %c: ptr, %d: i64) : i32, cc ""c"", signext");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_char_verify (%a: ptr, %b: i64, %c: ptr, %d: i64) : i32, cc ""c"", signext");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_char_search (%a: ptr, %b: i64, %c: ptr, %d: i64) : i32, cc ""c"", signext");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_char_translate (%a: ptr, %b: ptr, %c: i64, %d: ptr, %e: i64, %f: ptr, %g: i64) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_char_reverse (%a: ptr, %b: ptr, %c: i64) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_char_ltrim_off (%a: ptr, %b: i64, %c: ptr, %d: i64) : i32, cc ""c"", signext");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_char_rtrim_len (%a: ptr, %b: i64, %c: ptr, %d: i64) : i32, cc ""c"", signext");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_i64_to_char (%a: i64, %b: ptr, %c: i32 signext) : i32, cc ""c"", signext");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_i64_to_char_fixed (%a: i64, %b: ptr, %c: i32 signext) : i32, cc ""c"", signext");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_f64_to_char (%a: f64, %b: ptr, %c: i32 signext) : i32, cc ""c"", signext");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_char_to_i64 (%a: ptr, %b: i64) : i64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_char_to_f64 (%a: ptr, %b: i64) : f64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_mod_i64 (%a: i64, %b: i64) : i64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_mod_f64 (%a: f64, %b: f64) : f64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_pow_i64 (%a: i64, %b: i64) : i64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_pow_f64 (%a: f64, %b: f64) : f64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_sin (%a: f64) : f64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_cos (%a: f64) : f64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_tan (%a: f64) : f64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_sind (%a: f64) : f64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_cosd (%a: f64) : f64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_tand (%a: f64) : f64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_asin (%a: f64) : f64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_acos (%a: f64) : f64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_atan (%a: f64) : f64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_atan2 (%a: f64, %b: f64) : f64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_sqrt (%a: f64) : f64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_exp (%a: f64) : f64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_log (%a: f64) : f64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_log2 (%a: f64) : f64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_log10 (%a: f64) : f64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_ceil (%a: f64) : f64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_floor (%a: f64) : f64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_round (%a: f64) : f64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_trunc (%a: f64) : f64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_put_str (%a: ptr, %b: i64) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_put_i64 (%a: i64) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_put_f64 (%a: f64) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_put_bit (%a: ptr, %b: i64, %c: i64) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_put_skip (%a: i32 signext) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_put_list_sep () : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_put_flush () : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_get_i64 () : i64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_get_f64 () : f64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_get_str (%a: ptr, %b: i64) : i64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_make_goto_exn (%a: ptr, %b: i32 signext) : ptr, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_match_goto_exn (%a: ptr, %b: ptr) : i32, cc ""c"", signext");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_trap (%a: i32 signext, %b: ptr) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_char_to_numeric (%a: ptr, %b: ptr, %c: ptr, %d: ptr, %e: i32 signext) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_assign_conv (%a: ptr, %b: i32 signext, %c: i64, %d: ptr, %e: i32 signext, %f: i64) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_buf_reset (%a: i32 signext) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_buf_write (%a: i32 signext, %b: ptr, %c: i32 signext) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_buf_append (%a: i32 signext, %b: i32 signext) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_buf_flush_out (%a: i32 signext) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_buf_emit_data_bytes (%a: i32 signext, %b: ptr, %c: i32 signext) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_map_clear (%a: i32 signext) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_map_get (%a: i32 signext, %b: ptr) : i64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_map_set (%a: i32 signext, %b: ptr, %c: i64) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_strset_clear (%a: i32 signext) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_strset_add (%a: i32 signext, %b: ptr, %c: i32 signext) : i32, cc ""c"", signext");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_read_u8 (%a: ptr, %b: i32 signext) : i32, cc ""c"", signext");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_read_i32 (%a: ptr, %b: i32 signext) : i32, cc ""c"", signext");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_read_i64 (%a: ptr, %b: i32 signext) : i64, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_write_u8 (%a: ptr, %b: i32 signext, %c: i32 signext) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_write_i32 (%a: ptr, %b: i32 signext, %c: i32 signext) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_write_i64 (%a: ptr, %b: i32 signext, %c: i64) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_write_f32 (%a: ptr, %b: i32 signext, %c: f64) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_write_f64 (%a: ptr, %b: i32 signext, %c: f64) : void, cc ""c""");
-	call emit_ln (BUF_HDR, ".proc extern @__pl1_f64_to_pir (%a: f64, %b: ptr, %c: i32 signext) : i32, cc ""c"", signext");
+	call emit_ln (BUF_HDR, ".sig @__pl1_sig (ptr, ptr noalias, ptr noalias, i32) : void, cc ""internal""");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_rt_init_args (%a: i32 signext, %b: ptr) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_rt_fini () : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_host_argc () : i32, cc ""c"", signext, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_host_argv (%a: i32 signext, %b: ptr, %c: i32 signext) : i32, cc ""c"", signext, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_host_read_file (%a: ptr, %b: i32 signext, %c: ptr) : ptr, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_host_add_incdir (%a: ptr, %b: i32 signext) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_host_find_include (%a: ptr, %b: i32 signext, %c: ptr, %d: i32 signext, %e: ptr, %f: ptr) : ptr, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_host_open_out (%a: ptr, %b: i32 signext) : i32, cc ""c"", signext, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_host_write_out (%a: ptr, %b: i32 signext) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_host_close_out () : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_host_stderr (%a: ptr, %b: i32 signext) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_host_stdout (%a: ptr, %b: i32 signext) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_host_exit (%a: i32 signext) : void, cc ""c"", noreturn, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_clock () : i64, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_alloc (%a: i64) : ptr, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_free (%a: ptr) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_area_create () : ptr, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_area_alloc (%a: ptr, %b: i64) : ptr, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_area_release (%a: ptr) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_area_empty (%a: ptr, %b: i64) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_bit_get (%a: ptr, %b: i64) : i32, cc ""c"", signext, readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_bit_set (%a: ptr, %b: i64, %c: i32 signext) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_bit_copy (%a: ptr, %b: i64, %c: i64, %d: ptr, %e: i64, %f: i64) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_bit_and (%a: ptr, %b: i64, %c: ptr, %d: i64, %e: i64, %f: ptr, %g: i64, %h: i64) : i64, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_bit_or (%a: ptr, %b: i64, %c: ptr, %d: i64, %e: i64, %f: ptr, %g: i64, %h: i64) : i64, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_bit_xor (%a: ptr, %b: i64, %c: ptr, %d: i64, %e: i64, %f: ptr, %g: i64, %h: i64) : i64, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_bit_not (%a: ptr, %b: i64, %c: ptr, %d: i64, %e: i64) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_bit_bool (%a: ptr, %b: i64, %c: ptr, %d: i64, %e: i64, %f: ptr, %g: i64, %h: i64, %i: ptr, %j: i64) : i64, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_bit_cmp (%a: ptr, %b: i64, %c: i64, %d: ptr, %e: i64, %f: i64) : i32, cc ""c"", signext, readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_bit_any (%a: ptr, %b: i64, %c: i64) : i32, cc ""c"", signext, readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_bit_to_u64 (%a: ptr, %b: i64, %c: i64) : i64, cc ""c"", readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_u64_to_bit (%a: ptr, %b: i64, %c: i64, %d: i64) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_bit_index (%a: ptr, %b: i64, %c: i64, %d: ptr, %e: i64, %f: i64) : i32, cc ""c"", signext, readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_bit_reverse (%a: ptr, %b: i64, %c: ptr, %d: i64, %e: i64) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_char_copy_pad (%a: ptr, %b: i64, %c: ptr, %d: i64) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_char_cmp (%a: ptr, %b: i64, %c: ptr, %d: i64) : i32, cc ""c"", signext, readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_char_index (%a: ptr, %b: i64, %c: ptr, %d: i64) : i32, cc ""c"", signext, readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_char_verify (%a: ptr, %b: i64, %c: ptr, %d: i64) : i32, cc ""c"", signext, readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_char_search (%a: ptr, %b: i64, %c: ptr, %d: i64) : i32, cc ""c"", signext, readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_char_translate (%a: ptr, %b: ptr, %c: i64, %d: ptr, %e: i64, %f: ptr, %g: i64) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_char_reverse (%a: ptr, %b: ptr, %c: i64) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_char_ltrim_off (%a: ptr, %b: i64, %c: ptr, %d: i64) : i32, cc ""c"", signext, readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_char_rtrim_len (%a: ptr, %b: i64, %c: ptr, %d: i64) : i32, cc ""c"", signext, readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_i64_to_char (%a: i64, %b: ptr, %c: i32 signext) : i32, cc ""c"", signext, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_i64_to_char_fixed (%a: i64, %b: ptr, %c: i32 signext) : i32, cc ""c"", signext, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_f64_to_char (%a: f64, %b: ptr, %c: i32 signext) : i32, cc ""c"", signext, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_char_to_i64 (%a: ptr, %b: i64) : i64, cc ""c"", readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_char_to_f64 (%a: ptr, %b: i64) : f64, cc ""c"", readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_mod_i64 (%a: i64, %b: i64) : i64, cc ""c"", readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_mod_f64 (%a: f64, %b: f64) : f64, cc ""c"", readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_pow_i64 (%a: i64, %b: i64) : i64, cc ""c"", readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_pow_f64 (%a: f64, %b: f64) : f64, cc ""c"", readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_sin (%a: f64) : f64, cc ""c"", readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_cos (%a: f64) : f64, cc ""c"", readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_tan (%a: f64) : f64, cc ""c"", readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_sind (%a: f64) : f64, cc ""c"", readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_cosd (%a: f64) : f64, cc ""c"", readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_tand (%a: f64) : f64, cc ""c"", readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_asin (%a: f64) : f64, cc ""c"", readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_acos (%a: f64) : f64, cc ""c"", readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_atan (%a: f64) : f64, cc ""c"", readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_atan2 (%a: f64, %b: f64) : f64, cc ""c"", readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_sqrt (%a: f64) : f64, cc ""c"", readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_exp (%a: f64) : f64, cc ""c"", readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_log (%a: f64) : f64, cc ""c"", readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_log2 (%a: f64) : f64, cc ""c"", readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_log10 (%a: f64) : f64, cc ""c"", readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_ceil (%a: f64) : f64, cc ""c"", readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_floor (%a: f64) : f64, cc ""c"", readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_round (%a: f64) : f64, cc ""c"", readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_trunc (%a: f64) : f64, cc ""c"", readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_put_str (%a: ptr, %b: i64) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_put_i64 (%a: i64) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_put_f64 (%a: f64) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_put_bit (%a: ptr, %b: i64, %c: i64) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_put_skip (%a: i32 signext) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_put_list_sep () : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_put_flush () : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_get_i64 () : i64, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_get_f64 () : f64, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_get_str (%a: ptr, %b: i64) : i64, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_make_goto_exn (%a: ptr, %b: i32 signext) : ptr, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_match_goto_exn (%a: ptr, %b: ptr) : i32, cc ""c"", signext, readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_trap (%a: i32 signext, %b: ptr) : void, cc ""c"", noreturn, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_char_to_numeric (%a: ptr, %b: ptr, %c: ptr, %d: ptr, %e: i32 signext) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_assign_conv (%a: ptr, %b: i32 signext, %c: i64, %d: ptr, %e: i32 signext, %f: i64) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_buf_reset (%a: i32 signext) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_buf_write (%a: i32 signext, %b: ptr, %c: i32 signext) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_buf_append (%a: i32 signext, %b: i32 signext) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_buf_flush_out (%a: i32 signext) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_buf_emit_data_bytes (%a: i32 signext, %b: ptr, %c: i32 signext) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_map_clear (%a: i32 signext) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_map_get (%a: i32 signext, %b: ptr) : i64, cc ""c"", readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_map_set (%a: i32 signext, %b: ptr, %c: i64) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_strset_clear (%a: i32 signext) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_strset_add (%a: i32 signext, %b: ptr, %c: i32 signext) : i32, cc ""c"", signext, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_read_u8 (%a: ptr, %b: i32 signext) : i32, cc ""c"", signext, readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_read_i32 (%a: ptr, %b: i32 signext) : i32, cc ""c"", signext, readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_read_i64 (%a: ptr, %b: i32 signext) : i64, cc ""c"", readonly, nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_write_u8 (%a: ptr, %b: i32 signext, %c: i32 signext) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_write_i32 (%a: ptr, %b: i32 signext, %c: i32 signext) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_write_i64 (%a: ptr, %b: i32 signext, %c: i64) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_write_f32 (%a: ptr, %b: i32 signext, %c: f64) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_write_f64 (%a: ptr, %b: i32 signext, %c: f64) : void, cc ""c"", nounwind");
+	call emit_ln (BUF_HDR, ".proc extern @__pl1_f64_to_pir (%a: f64, %b: ptr, %c: i32 signext) : i32, cc ""c"", signext, nounwind");
      end emit_pir_header;
 
 /* ========================================================================= */
@@ -795,6 +889,9 @@ emit_const_symbol:
 dcl	s			ptr;
 dcl	cid			fixed bin (31);
 dcl	nb			fixed bin (31);
+dcl	vk			fixed bin (31);
+dcl	iv32			fixed bin (31);
+dcl	iv64			fixed bin (63);
 dcl	cname			char (64) varying;
 	cid = fixed (pl1rt_map_get (MAP_SYM_ID, s), 31);
 	if cid >= 0 then return ("__pl1_c_" || i2s (cid));
@@ -803,11 +900,94 @@ dcl	cname			char (64) varying;
 	call pl1rt_map_set (MAP_SYM_ID, s, fixed (cid, 63));
 	cname = "__pl1_c_" || i2s (cid);
 	nb = sym_byte_size (s);
-	call emit_ln (BUF_DATA, ".rodata @" || cname || ", align 8");
-	call pl1rt_buf_emit_data_bytes (BUF_DATA, (s -> symbol.initial), nb);
+	vk = sym_val_kind (s);
+	call emit_ln (BUF_DATA, ".rodata @" || cname || ", align " || i2s (clamp_align (8)));
+	if s -> symbol.initial ^= null & s -> symbol.array = null & ^s -> symbol.structure
+	     & (vk = VK_I32 | vk = VK_F32) & nb >= 4 then do;
+	     iv32 = pl1rt_read_i32 ((s -> symbol.initial), 0);
+	     call emit_ln (BUF_DATA, "    .i32 " || i2s (iv32));
+	     if nb > 4 then call emit_ln (BUF_DATA, "    .zero " || i2s (nb - 4));
+	end;
+	else if s -> symbol.initial ^= null & s -> symbol.array = null & ^s -> symbol.structure
+	     & (vk = VK_I64 | vk = VK_F64) & nb >= 8 then do;
+	     iv64 = pl1rt_read_i64 ((s -> symbol.initial), 0);
+	     call emit_ln (BUF_DATA, "    .i64 " || i64s (iv64));
+	     if nb > 8 then call emit_ln (BUF_DATA, "    .zero " || i2s (nb - 8));
+	end;
+	else do;
+	     call pl1rt_buf_emit_data_bytes (BUF_DATA, (s -> symbol.initial), nb);
+	end;
 	call emit_ln (BUF_DATA, ".enddata");
 	return (cname);
      end emit_const_symbol;
+
+write_target_i32:
+     proc (buf, bo, val);
+dcl	buf			ptr;
+dcl	bo			fixed bin (31);
+dcl	val			fixed bin (31);
+dcl	tmp			fixed bin (31);
+dcl	k			fixed bin (31);
+	if host_is_be = is_big_endian then do;
+	     call pl1rt_write_i32 (buf, bo, val);
+	     return;
+	end;
+	tmp = val;
+	do k = 0 to 3;
+	     call pl1rt_write_u8 (buf, bo + k, pl1rt_read_u8 (addr (tmp), 3 - k));
+	end;
+     end write_target_i32;
+
+write_target_i64:
+     proc (buf, bo, val);
+dcl	buf			ptr;
+dcl	bo			fixed bin (31);
+dcl	val			fixed bin (63);
+dcl	tmp			fixed bin (63);
+dcl	k			fixed bin (31);
+	if host_is_be = is_big_endian then do;
+	     call pl1rt_write_i64 (buf, bo, val);
+	     return;
+	end;
+	tmp = val;
+	do k = 0 to 7;
+	     call pl1rt_write_u8 (buf, bo + k, pl1rt_read_u8 (addr (tmp), 7 - k));
+	end;
+     end write_target_i64;
+
+write_target_f32:
+     proc (buf, bo, val);
+dcl	buf			ptr;
+dcl	bo			fixed bin (31);
+dcl	val			float bin (53);
+dcl	tmp			fixed bin (31);
+dcl	k			fixed bin (31);
+	if host_is_be = is_big_endian then do;
+	     call pl1rt_write_f32 (buf, bo, val);
+	     return;
+	end;
+	call pl1rt_write_f32 (addr (tmp), 0, val);
+	do k = 0 to 3;
+	     call pl1rt_write_u8 (buf, bo + k, pl1rt_read_u8 (addr (tmp), 3 - k));
+	end;
+     end write_target_f32;
+
+write_target_f64:
+     proc (buf, bo, val);
+dcl	buf			ptr;
+dcl	bo			fixed bin (31);
+dcl	val			float bin (53);
+dcl	tmp			fixed bin (63);
+dcl	k			fixed bin (31);
+	if host_is_be = is_big_endian then do;
+	     call pl1rt_write_f64 (buf, bo, val);
+	     return;
+	end;
+	call pl1rt_write_f64 (addr (tmp), 0, val);
+	do k = 0 to 7;
+	     call pl1rt_write_u8 (buf, bo + k, pl1rt_read_u8 (addr (tmp), 7 - k));
+	end;
+     end write_target_f64;
 
 fill_static_leaf_val:
      proc (buf, buf_sz, bit_off, s, val_node) recursive;
@@ -860,12 +1040,12 @@ dcl	fv			float bin (53);
 			     if s -> symbol.c_dcl_size > 31 then do;
 				iv = pl1rt_read_i64 ((vn -> reference.symbol -> symbol.initial), 0);
 				if neg then iv = -iv;
-				if bo + 8 <= buf_sz then call pl1rt_write_i64 (buf, bo, iv);
+				if bo + 8 <= buf_sz then call write_target_i64 (buf, bo, iv);
 			     end;
 			     else do;
 				iv = fixed (pl1rt_read_i32 ((vn -> reference.symbol -> symbol.initial), 0), 63);
 				if neg then iv = -iv;
-				if bo + 4 <= buf_sz then call pl1rt_write_i32 (buf, bo, fixed (iv, 31));
+				if bo + 4 <= buf_sz then call write_target_i32 (buf, bo, fixed (iv, 31));
 			     end;
 			     return;
 			end;
@@ -885,10 +1065,10 @@ dcl	fv			float bin (53);
 	     iv = pl1rt_char_to_i64 (addr (tmp_c), fixed (n, 63));
 	     if neg then iv = -iv;
 	     if s -> symbol.c_dcl_size > 31 then do;
-		if bo + 8 <= buf_sz then call pl1rt_write_i64 (buf, bo, iv);
+		if bo + 8 <= buf_sz then call write_target_i64 (buf, bo, iv);
 	     end;
 	     else do;
-		if bo + 4 <= buf_sz then call pl1rt_write_i32 (buf, bo, fixed (iv, 31));
+		if bo + 4 <= buf_sz then call write_target_i32 (buf, bo, fixed (iv, 31));
 	     end;
 	end;
 	else if s -> symbol.float | s -> symbol.decimal | (s -> symbol.fixed & s -> symbol.scale ^= 0) then do;
@@ -896,10 +1076,10 @@ dcl	fv			float bin (53);
 	     fv = pl1rt_char_to_f64 (addr (tmp_c), fixed (n, 63));
 	     if neg then fv = -fv;
 	     if s -> symbol.float & s -> symbol.binary & s -> symbol.c_dcl_size <= 27 then do;
-		if bo + 4 <= buf_sz then call pl1rt_write_f32 (buf, bo, fv);
+		if bo + 4 <= buf_sz then call write_target_f32 (buf, bo, fv);
 	     end;
 	     else do;
-		if bo + 8 <= buf_sz then call pl1rt_write_f64 (buf, bo, fv);
+		if bo + 8 <= buf_sz then call write_target_f64 (buf, bo, fv);
 	     end;
 	end;
 	else if s -> symbol.bit then do;
@@ -928,7 +1108,7 @@ dcl	fv			float bin (53);
 	     cp = n;
 	     if cp > dlen then cp = dlen;
 	     if s -> symbol.varying then do;
-		if bo + 4 <= buf_sz then call pl1rt_write_i32 (buf, bo, cp);
+		if bo + 4 <= buf_sz then call write_target_i32 (buf, bo, cp);
 		do i = 1 to cp;
 		     if bo + 4 + i - 1 < buf_sz then
 			call pl1rt_write_u8 (buf, bo + 4 + i - 1, rank_ch (substr (ts, i, 1)));
@@ -1120,7 +1300,7 @@ dcl	top			ptr;
 		     nb = sym_byte_size (top);
 		     buf = pl1rt_alloc (fixed (nb, 63));
 		     call fill_static_sym (buf, nb, 0, top);
-		     call emit_ln (BUF_DATA, ".data export @" || sname || ", align 8");
+		     call emit_ln (BUF_DATA, ".data export @" || sname || ", align " || i2s (clamp_align (8)));
 		     call pl1rt_buf_emit_data_bytes (BUF_DATA, buf, nb);
 		     call emit_ln (BUF_DATA, ".enddata");
 		     call pl1rt_free (buf);
@@ -1142,12 +1322,349 @@ dcl	top			ptr;
 	nb = sym_byte_size (top);
 	buf = pl1rt_alloc (fixed (nb, 63));
 	call fill_static_sym (buf, nb, 0, top);
-	call emit_ln (BUF_DATA, ".data @" || sname || ", align 8");
+	call emit_ln (BUF_DATA, ".data @" || sname || ", align " || i2s (clamp_align (8)));
 	call pl1rt_buf_emit_data_bytes (BUF_DATA, buf, nb);
 	call emit_ln (BUF_DATA, ".enddata");
 	call pl1rt_free (buf);
 	return (sname);
      end emit_static_symbol;
+
+/* ========================================================================= */
+/* Module-Wide Capture, Non-Local Goto, and Unwind Pre-Analysis              */
+/* ========================================================================= */
+
+has_blk_flag:
+     proc (b, bitval) returns (bit (1) aligned);
+dcl	b			ptr;
+dcl	bitval			fixed bin (31);
+dcl	v			fixed bin (31);
+	if b = null then return ("0"b);
+	v = fixed (pl1rt_map_get (MAP_BLK_FLAGS, b), 31);
+	if v < 0 then return ("0"b);
+	return (mod (divide (v, bitval, 31, 0), 2) ^= 0);
+     end has_blk_flag;
+
+set_blk_flag:
+     proc (b, bitval);
+dcl	b			ptr;
+dcl	bitval			fixed bin (31);
+dcl	v			fixed bin (31);
+	if b = null then return;
+	v = fixed (pl1rt_map_get (MAP_BLK_FLAGS, b), 31);
+	if v < 0 then v = 0;
+	if mod (divide (v, bitval, 31, 0), 2) = 0 then do;
+	     call pl1rt_map_set (MAP_BLK_FLAGS, b, fixed (v + bitval, 63));
+	end;
+     end set_blk_flag;
+
+is_local_label_node:
+     proc (b, e) returns (bit (1) aligned);
+dcl	b			ptr;
+dcl	e			ptr;
+dcl	s			ptr;
+	if e = null then return ("0"b);
+	if e -> node.type = label_node then
+	     return (e -> label.block_node = b & ^e -> label.array);
+	if e -> node.type = reference_node then do;
+	     s = e -> reference.symbol;
+	     if s ^= null then do;
+		if s -> node.type = label_node then
+		     return (s -> label.block_node = b & ^s -> label.array);
+	     end;
+	end;
+	return ("0"b);
+     end is_local_label_node;
+
+is_local_label_array:
+     proc (b, e) returns (bit (1) aligned);
+dcl	b			ptr;
+dcl	e			ptr;
+dcl	s			ptr;
+	if e = null then return ("0"b);
+	if e -> node.type = reference_node then do;
+	     s = e -> reference.symbol;
+	     if s ^= null then do;
+		if s -> node.type = label_node then
+		     return (s -> label.block_node = b & s -> label.array);
+	     end;
+	end;
+	return ("0"b);
+     end is_local_label_array;
+
+scan_expr_for_analysis:
+     proc (b, e, is_jump_tgt) recursive;
+dcl	b			ptr;
+dcl	e			ptr;
+dcl	is_jump_tgt		bit (1) aligned;
+dcl	s			ptr;
+dcl	top			ptr;
+dcl	opc			bit (9) aligned;
+dcl	n			fixed bin (31);
+dcl	i			fixed bin (31);
+dcl	op1			ptr;
+dcl	op2			ptr;
+dcl	csym			ptr;
+dcl	raw			char (128) varying;
+
+	if e = null then return;
+
+	if e -> node.type = label_node then do;
+	     if e -> label.block_node ^= b then do;
+		call set_blk_flag ((e -> label.block_node), BLK_FLAG_HAS_CATCH);
+		call set_blk_flag ((e -> label.block_node), BLK_FLAG_LOCAL_DISP);
+		call set_blk_flag ((e -> label.block_node), BLK_FLAG_NEED_FRAME);
+		if is_jump_tgt then call set_blk_flag (b, BLK_FLAG_CAN_UNWIND);
+	     end;
+	     else if ^is_jump_tgt then do;
+		call set_blk_flag (b, BLK_FLAG_HAS_CATCH);
+		call set_blk_flag (b, BLK_FLAG_LOCAL_DISP);
+		call set_blk_flag (b, BLK_FLAG_NEED_FRAME);
+	     end;
+	     return;
+	end;
+
+	if e -> node.type = reference_node then do;
+	     call scan_expr_for_analysis (b, (e -> reference.qualifier), "0"b);
+	     call scan_expr_for_analysis (b, (e -> reference.offset), "0"b);
+	     call scan_expr_for_analysis (b, (e -> reference.length), "0"b);
+	     s = e -> reference.symbol;
+	     if s = null then return;
+	     if s -> node.type = label_node then do;
+		if s -> label.block_node ^= b then do;
+		     call set_blk_flag ((s -> label.block_node), BLK_FLAG_HAS_CATCH);
+		     call set_blk_flag ((s -> label.block_node), BLK_FLAG_LOCAL_DISP);
+		     call set_blk_flag ((s -> label.block_node), BLK_FLAG_NEED_FRAME);
+		     if is_jump_tgt then call set_blk_flag (b, BLK_FLAG_CAN_UNWIND);
+		end;
+		else if ^is_jump_tgt & ^s -> label.array then do;
+		     call set_blk_flag (b, BLK_FLAG_HAS_CATCH);
+		     call set_blk_flag (b, BLK_FLAG_LOCAL_DISP);
+		     call set_blk_flag (b, BLK_FLAG_NEED_FRAME);
+		end;
+		return;
+	     end;
+	     if s -> node.type = symbol_node then do;
+		top = s;
+		do while (top -> symbol.father ^= null);
+		     top = top -> symbol.father;
+		end;
+		if top -> symbol.block_node ^= null & top -> symbol.block_node ^= b then do;
+		     if (top -> symbol.auto | top -> symbol.temporary)
+			& ^top -> symbol.static & ^top -> symbol.constant
+			& ^top -> symbol.parameter & ^top -> symbol.based & ^top -> symbol.defined then do;
+			call pl1rt_map_set (MAP_SYM_CAPTURED, top, 1);
+			call set_blk_flag ((top -> symbol.block_node), BLK_FLAG_NEED_FRAME);
+		     end;
+		end;
+	     end;
+	     return;
+	end;
+
+	if e -> node.type = list_node then do;
+	     n = fixed (e -> list.number, 31);
+	     do i = 1 to n;
+		call scan_expr_for_analysis (b, (e -> list.element (i)), "0"b);
+	     end;
+	     return;
+	end;
+
+	if e -> node.type ^= operator_node then return;
+
+	opc = e -> operator.op_code;
+	n = fixed (e -> operator.number, 31);
+	op1 = null;
+	op2 = null;
+	if n >= 1 then op1 = e -> operator.operand (1);
+	if n >= 2 then op2 = e -> operator.operand (2);
+
+	/* Multi-spec DO stores a local label ID into a local ptr var (no unwind needed) */
+	if (opc = assign | opc = assign_size_ck | opc = assign_round) & op1 ^= null & op2 ^= null then do;
+	     if ref_val_kind (op1) = VK_PTR & is_local_label_node (b, op2) then do;
+		call set_blk_flag (b, BLK_FLAG_LOCAL_DISP);
+		call scan_expr_for_analysis (b, op1, "0"b);
+		return;
+	     end;
+	end;
+
+	if opc = jump | opc = jump_true | opc = jump_false
+	     | opc = jump_if_lt | opc = jump_if_gt | opc = jump_if_eq
+	     | opc = jump_if_ne | opc = jump_if_le | opc = jump_if_ge then do;
+	     call scan_expr_for_analysis (b, op1, "1"b);
+	     do i = 2 to n;
+		call scan_expr_for_analysis (b, (e -> operator.operand (i)), "0"b);
+	     end;
+	     if ^is_local_label_node (b, op1) & ^is_local_label_array (b, op1) then do;
+		if ref_val_kind (op1) = VK_PTR then
+		     call set_blk_flag (b, BLK_FLAG_LOCAL_DISP);
+		else do;
+		     call set_blk_flag (b, BLK_FLAG_CAN_UNWIND);
+		     if ref_val_kind (op1) = VK_LABEL then
+			call set_blk_flag (b, BLK_FLAG_LOCAL_DISP);
+		end;
+	     end;
+	     return;
+	end;
+
+	if opc = stackframeptr_fun | opc = stackbaseptr_fun | opc = stack_ptr then do;
+	     call set_blk_flag (b, BLK_FLAG_NEED_FRAME);
+	end;
+
+	if (opc = param_ptr | opc = param_desc_ptr) & n >= 3 then do;
+	     if e -> operator.operand (3) ^= null & e -> operator.operand (3) ^= b then
+		call set_blk_flag ((e -> operator.operand (3)), BLK_FLAG_NEED_FRAME);
+	end;
+
+	if opc = std_call then do;
+	     if op2 ^= null then do;
+		if op2 -> node.type = reference_node then do;
+		     csym = op2 -> reference.symbol;
+		     if csym ^= null then do;
+			if csym -> node.type = symbol_node then do;
+			     raw = "";
+			     if csym -> symbol.token ^= null then raw = csym -> symbol.token -> token.string;
+			     if ^is_c_runtime_name (raw) then do;
+				if csym -> symbol.entry & csym -> symbol.constant then do;
+				     if csym -> symbol.equivalence = null then
+					call set_blk_flag (b, BLK_FLAG_CAN_UNWIND);
+				end;
+				else call set_blk_flag (b, BLK_FLAG_CAN_UNWIND);
+			     end;
+			end;
+		     end;
+		end;
+		else call set_blk_flag (b, BLK_FLAG_CAN_UNWIND);
+	     end;
+	end;
+
+	do i = 1 to n;
+	     call scan_expr_for_analysis (b, (e -> operator.operand (i)), "0"b);
+	end;
+     end scan_expr_for_analysis;
+
+analyze_block_pass:
+     proc (b) recursive;
+dcl	b			ptr;
+dcl	st			ptr;
+dcl	son			ptr;
+	if b = null then return;
+	if b -> block.son ^= null then call set_blk_flag (b, BLK_FLAG_NEED_FRAME);
+	do st = b -> block.prologue repeat st -> statement.next while (st ^= null);
+	     if st -> statement.root ^= null then do;
+		if st -> statement.root -> node.type ^= block_node then
+		     call scan_expr_for_analysis (b, (st -> statement.root), "0"b);
+	     end;
+	end;
+	do st = b -> block.main repeat st -> statement.next while (st ^= null);
+	     if st -> statement.root ^= null then do;
+		if st -> statement.root -> node.type ^= block_node then
+		     call scan_expr_for_analysis (b, (st -> statement.root), "0"b);
+	     end;
+	end;
+	do son = b -> block.son repeat son -> block.brother while (son ^= null);
+	     call analyze_block_pass (son);
+	end;
+     end analyze_block_pass;
+
+scan_expr_propagate_unwind:
+     proc (b, e, changed) recursive;
+dcl	b			ptr;
+dcl	e			ptr;
+dcl	changed			bit (1) aligned;
+dcl	n			fixed bin (31);
+dcl	i			fixed bin (31);
+dcl	op2			ptr;
+dcl	csym			ptr;
+	if e = null then return;
+	if e -> node.type = reference_node then do;
+	     call scan_expr_propagate_unwind (b, (e -> reference.qualifier), changed);
+	     call scan_expr_propagate_unwind (b, (e -> reference.offset), changed);
+	     call scan_expr_propagate_unwind (b, (e -> reference.length), changed);
+	     return;
+	end;
+	if e -> node.type = list_node then do;
+	     n = fixed (e -> list.number, 31);
+	     do i = 1 to n;
+		call scan_expr_propagate_unwind (b, (e -> list.element (i)), changed);
+	     end;
+	     return;
+	end;
+	if e -> node.type ^= operator_node then return;
+	n = fixed (e -> operator.number, 31);
+	if e -> operator.op_code = std_call & n >= 2 then do;
+	     op2 = e -> operator.operand (2);
+	     if op2 ^= null then do;
+		if op2 -> node.type = reference_node then do;
+		     csym = op2 -> reference.symbol;
+		     if csym ^= null then do;
+			if csym -> node.type = symbol_node then do;
+			     if csym -> symbol.entry & csym -> symbol.constant & csym -> symbol.equivalence ^= null then do;
+				if has_blk_flag ((csym -> symbol.equivalence), BLK_FLAG_CAN_UNWIND)
+				     & ^has_blk_flag (b, BLK_FLAG_CAN_UNWIND) then do;
+				     call set_blk_flag (b, BLK_FLAG_CAN_UNWIND);
+				     changed = "1"b;
+				end;
+			     end;
+			end;
+		     end;
+		end;
+	     end;
+	end;
+	do i = 1 to n;
+	     call scan_expr_propagate_unwind (b, (e -> operator.operand (i)), changed);
+	end;
+     end scan_expr_propagate_unwind;
+
+propagate_unwind_pass:
+     proc (b, changed) recursive;
+dcl	b			ptr;
+dcl	changed			bit (1) aligned;
+dcl	st			ptr;
+dcl	son			ptr;
+	if b = null then return;
+	if ^has_blk_flag (b, BLK_FLAG_CAN_UNWIND) then do;
+	     do st = b -> block.prologue repeat st -> statement.next while (st ^= null);
+		if st -> statement.root ^= null then do;
+		     if st -> statement.root -> node.type = block_node then do;
+			if has_blk_flag ((st -> statement.root), BLK_FLAG_CAN_UNWIND) then do;
+			     call set_blk_flag (b, BLK_FLAG_CAN_UNWIND);
+			     changed = "1"b;
+			end;
+		     end;
+		     else call scan_expr_propagate_unwind (b, (st -> statement.root), changed);
+		end;
+	     end;
+	     do st = b -> block.main repeat st -> statement.next while (st ^= null);
+		if st -> statement.root ^= null then do;
+		     if st -> statement.root -> node.type = block_node then do;
+			if has_blk_flag ((st -> statement.root), BLK_FLAG_CAN_UNWIND) then do;
+			     call set_blk_flag (b, BLK_FLAG_CAN_UNWIND);
+			     changed = "1"b;
+			end;
+		     end;
+		     else call scan_expr_propagate_unwind (b, (st -> statement.root), changed);
+		end;
+	     end;
+	end;
+	do son = b -> block.son repeat son -> block.brother while (son ^= null);
+	     call propagate_unwind_pass (son, changed);
+	end;
+     end propagate_unwind_pass;
+
+analyze_module_blocks:
+     proc (root);
+dcl	root			ptr;
+dcl	changed			bit (1) aligned;
+dcl	iter			fixed bin (31);
+	if root = null then return;
+	call analyze_block_pass (root);
+	changed = "1"b;
+	iter = 0;
+	do while (changed & iter < 32);
+	     changed = "0"b;
+	     call propagate_unwind_pass (root, changed);
+	     iter = iter + 1;
+	end;
+     end analyze_module_blocks;
 
 /* ========================================================================= */
 /* Block & Procedure Code Generation                                         */
@@ -1174,6 +1691,8 @@ dcl	nb			fixed bin (31);
 	if ^(s -> symbol.auto | s -> symbol.temporary) then return;
 	if s -> symbol.based | s -> symbol.defined | s -> symbol.parameter
 	     | s -> symbol.static | s -> symbol.constant then return;
+	/* Only place symbols captured by nested blocks in the shared static-link frame! */
+	if pl1rt_map_get (MAP_SYM_CAPTURED, s) <= 0 then return;
 	if pl1rt_map_get (MAP_SYM_OFF, s) >= 0 then return;
 	nb = sym_byte_size (s);
 	/* Align to 8 bytes */
@@ -1188,7 +1707,7 @@ dcl	b			ptr;
 dcl	s			ptr;
 dcl	son			ptr;
 	if b = null then return;
-	cur_frame_size = ptr_bytes * 3; /* +0: env, +8: args, +16: descs */
+	cur_frame_size = ptr_bytes * 3; /* +0: env, +ptr_bytes: args, +2*ptr_bytes: descs */
 	do s = b -> block.declaration repeat s -> symbol.next while (s ^= null);
 	     if s -> node.type = symbol_node then call alloc_sym_in_frame (s);
 	end;
@@ -1248,16 +1767,47 @@ dcl	nl			fixed bin (31);
 	end;
      end assign_all_labels;
 
+is_promotable_scalar_sym:
+     proc (s) returns (bit (1) aligned);
+dcl	s			ptr;
+dcl	vk			fixed bin (31);
+	if s = null then return ("0"b);
+	if s -> node.type ^= symbol_node then return ("0"b);
+	if s -> symbol.father ^= null then return ("0"b);
+	if s -> symbol.structure | s -> symbol.array ^= null | s -> symbol.area
+	     | s -> symbol.storage_block | s -> symbol.file then return ("0"b);
+	vk = sym_val_kind (s);
+	return (vk = VK_I32 | vk = VK_I64 | vk = VK_F32 | vk = VK_F64 | vk = VK_PTR);
+     end is_promotable_scalar_sym;
+
 get_or_alloc_local_slot:
      proc (s) returns (fixed bin (31));
 dcl	s			ptr;
 dcl	slot			fixed bin (31);
 dcl	nb			fixed bin (31);
+dcl	vk			fixed bin (31);
 	slot = fixed (pl1rt_map_get (MAP_TEMP_SLOT, s), 31);
 	if slot >= 0 then return (slot);
-	nb = sym_byte_size (s);
-	if nb < 8 then nb = 8;
-	slot = hoist_alloca (nb, 8);
+	if is_dyn_temp (s) then do;
+	     slot = hoist_scalar ("ptr", ptr_bytes);
+	end;
+	else if is_promotable_scalar_sym (s) then do;
+	     vk = sym_val_kind (s);
+	     if vk = VK_I32 then slot = hoist_scalar ("i32", 4);
+	     else if vk = VK_I64 then slot = hoist_scalar ("i64", 8);
+	     else if vk = VK_F32 then slot = hoist_scalar ("f32", 4);
+	     else if vk = VK_F64 then slot = hoist_scalar ("f64", 8);
+	     else slot = hoist_scalar ("ptr", ptr_bytes);
+	end;
+	else if s -> symbol.temporary & s -> symbol.bit & s -> symbol.c_dcl_size = 1
+	     & s -> symbol.array = null & ^s -> symbol.structure & ^s -> symbol.varying then do;
+	     slot = hoist_scalar ("i8", 1);
+	end;
+	else do;
+	     nb = sym_byte_size (s);
+	     if nb < 4 then nb = 4;
+	     slot = hoist_alloca (nb, 8);
+	end;
 	call pl1rt_map_set (MAP_TEMP_SLOT, s, fixed (slot, 63));
 	return (slot);
      end get_or_alloc_local_slot;
@@ -1270,15 +1820,28 @@ dcl	diff			fixed bin (31);
 dcl	cur_r			fixed bin (31);
 dcl	nx			fixed bin (31);
 dcl	i			fixed bin (31);
-	if target_blk = null | target_blk = cur_blk then return (cur_frame_reg);
+dcl	pal			fixed bin (31);
+	if target_blk = null | target_blk = cur_blk then do;
+	     if cur_frame_reg >= 0 then return (cur_frame_reg);
+	     return (emit_const_null ());
+	end;
 	td = fixed (pl1rt_map_get (MAP_BLK_DEPTH, target_blk), 31);
-	if td < 0 then return (cur_frame_reg);
+	if td < 0 then do;
+	     if cur_frame_reg >= 0 then return (cur_frame_reg);
+	     return (emit_const_null ());
+	end;
 	diff = cur_blk_depth - td;
-	if diff <= 0 then return (cur_frame_reg);
-	cur_r = cur_frame_reg;
-	do i = 1 to diff;
+	if diff <= 0 then do;
+	     if cur_frame_reg >= 0 then return (cur_frame_reg);
+	     return (emit_const_null ());
+	end;
+	/* %__env is directly our parent block's frame (diff == 1)! */
+	pal = clamp_align (ptr_bytes);
+	cur_r = fresh_reg ();
+	call emit_ln (BUF_BODY, "    " || vreg (cur_r) || " = copy.ptr %__env");
+	do i = 2 to diff;
 	     nx = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (nx) || " = load.ptr " || vreg (cur_r) || ", align " || i2s (ptr_bytes));
+	     call emit_ln (BUF_BODY, "    " || vreg (nx) || " = load.ptr " || vreg (cur_r) || ", align " || i2s (pal));
 	     cur_r = nx;
 	end;
 	return (cur_r);
@@ -1472,44 +2035,88 @@ dcl	r_eidx			fixed bin (31);
 
 	call pl1rt_map_set (MAP_BLK_NENTRIES, b, fixed (nentries, 63));
 
-	/* Non-local goto catch setup whenever block has labels */
-	cur_has_catch = (cur_nlabels > 0);
+	/* Non-local goto catch / local dispatch / frame necessity from module analysis */
+	cur_has_catch = (cur_nlabels > 0) & has_blk_flag (b, BLK_FLAG_HAS_CATCH);
+	cur_has_local_disp = (cur_nlabels > 0) & (cur_has_catch | has_blk_flag (b, BLK_FLAG_LOCAL_DISP));
+	cur_need_frame = cur_has_catch | has_blk_flag (b, BLK_FLAG_NEED_FRAME)
+	     | (cur_frame_size > ptr_bytes * 3);
 	cur_catch_lbl = -1;
 	cur_disp_lbl = -1;
 	cur_disp_slot = -1;
 	cur_exn_slot = -1;
 	if cur_has_catch then do;
 	     cur_catch_lbl = fresh_lbl ();
-	     cur_disp_lbl = fresh_lbl ();
-	     cur_disp_slot = hoist_scalar ("i32", 4);
 	     cur_exn_slot = hoist_scalar ("ptr", ptr_bytes);
 	end;
+	if cur_has_local_disp then do;
+	     cur_disp_lbl = fresh_lbl ();
+	     cur_disp_slot = hoist_scalar ("i32", 4);
+	end;
 
-	/* Allocate frame in entry block and initialize header [env, args, descs] */
-	cur_frame_reg = hoist_alloca (cur_frame_size, 8);
+	/* Allocate static-link frame ONLY when needed */
+	if cur_need_frame then cur_frame_reg = hoist_alloca (cur_frame_size, 8);
+	else cur_frame_reg = -1;
 
 	lstart = fresh_lbl ();
 	call emit_ln (BUF_BODY, "L" || i2s (lstart) || ":");
 	cur_terminated = "0"b;
 
-	/* Zero-initialize frame (guarantees deterministic uninitialized locals & zero pointers) */
-	r_zero = emit_const_i32 (0);
-	r_z8 = fresh_reg ();
-	call emit_ln (BUF_BODY, "    " || vreg (r_z8) || " = trunc.i8 " || vreg (r_zero));
-	r_fsz = emit_const_i64 (fixed (cur_frame_size, 63));
-	call emit_ln (BUF_BODY, "    memset " || vreg (cur_frame_reg) || ", " || vreg (r_z8)
-	     || ", " || vreg (r_fsz) || ", align 8");
+	if cur_need_frame then do;
+	     /* Zero-initialize captured frame locals only when frame extends past header */
+	     if cur_frame_size > ptr_bytes * 3 then do;
+		call emit_ln (BUF_BODY, "    memset " || vreg (cur_frame_reg) || ", 0, "
+		     || i2s (cur_frame_size) || ", align " || i2s (clamp_align (8)));
+	     end;
+	     /* Store %__env at frame+0, %__args at frame+ptr_bytes, %__descs at frame+2*ptr_bytes */
+	     call emit_ln (BUF_BODY, "    store.ptr %__env, " || vreg (cur_frame_reg)
+		|| ", align " || i2s (clamp_align (ptr_bytes)));
+	     r_p1 = fresh_reg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_p1) || " = ptr_add.iptr "
+		|| vreg (cur_frame_reg) || ", " || i2s (ptr_bytes) || " [inbounds]");
+	     call emit_ln (BUF_BODY, "    store.ptr %__args, " || vreg (r_p1)
+		|| ", align " || i2s (clamp_align (ptr_bytes)));
+	     r_p2 = fresh_reg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_p2) || " = ptr_add.iptr "
+		|| vreg (cur_frame_reg) || ", " || i2s (ptr_bytes * 2) || " [inbounds]");
+	     call emit_ln (BUF_BODY, "    store.ptr %__descs, " || vreg (r_p2)
+		|| ", align " || i2s (clamp_align (ptr_bytes)));
+	end;
 
-	/* Store %__env at frame+0, %__args at frame+ptr_bytes, %__descs at frame+2*ptr_bytes */
-	call emit_ln (BUF_BODY, "    store.ptr %__env, " || vreg (cur_frame_reg) || ", align " || i2s (ptr_bytes));
-	r_off = emit_const_i64 (fixed (ptr_bytes, 63));
-	r_p1 = fresh_reg ();
-	call emit_ln (BUF_BODY, "    " || vreg (r_p1) || " = ptr_add.i64 " || vreg (cur_frame_reg) || ", " || vreg (r_off));
-	call emit_ln (BUF_BODY, "    store.ptr %__args, " || vreg (r_p1) || ", align " || i2s (ptr_bytes));
-	r_off = emit_const_i64 (fixed (ptr_bytes * 2, 63));
-	r_p2 = fresh_reg ();
-	call emit_ln (BUF_BODY, "    " || vreg (r_p2) || " = ptr_add.i64 " || vreg (cur_frame_reg) || ", " || vreg (r_off));
-	call emit_ln (BUF_BODY, "    store.ptr %__descs, " || vreg (r_p2) || ", align " || i2s (ptr_bytes));
+	/* Pre-allocate & zero-initialize non-captured local automatic variables individually
+	   so mem2reg promotes scalars and SROA splits small structs cleanly! */
+	do s = b -> block.declaration repeat s -> symbol.next while (s ^= null);
+	     if s -> node.type = symbol_node then do;
+		if s -> symbol.father = null & s -> symbol.auto
+		     & ^s -> symbol.based & ^s -> symbol.defined & ^s -> symbol.parameter
+		     & ^s -> symbol.static & ^s -> symbol.constant
+		     & pl1rt_map_get (MAP_SYM_OFF, s) < 0 then do;
+		     r_p1 = get_or_alloc_local_slot (s);
+		     if is_dyn_temp (s) then do;
+			call emit_ln (BUF_BODY, "    store.ptr null, " || vreg (r_p1)
+			     || ", align " || i2s (clamp_align (ptr_bytes)));
+		     end;
+		     else if is_promotable_scalar_sym (s) then do;
+			l_id = sym_val_kind (s);
+			if l_id = VK_I32 then
+			     call emit_ln (BUF_BODY, "    store.i32 0, " || vreg (r_p1) || ", align " || i2s (clamp_align (4)));
+			else if l_id = VK_I64 then
+			     call emit_ln (BUF_BODY, "    store.i64 0, " || vreg (r_p1) || ", align " || i2s (clamp_align (8)));
+			else if l_id = VK_F32 then
+			     call emit_ln (BUF_BODY, "    store.f32 0.0, " || vreg (r_p1) || ", align " || i2s (clamp_align (4)));
+			else if l_id = VK_F64 then
+			     call emit_ln (BUF_BODY, "    store.f64 0.0, " || vreg (r_p1) || ", align " || i2s (clamp_align (8)));
+			else
+			     call emit_ln (BUF_BODY, "    store.ptr null, " || vreg (r_p1) || ", align " || i2s (clamp_align (ptr_bytes)));
+		     end;
+		     else do;
+			l_id = sym_byte_size (s);
+			if l_id < 4 then l_id = 4;
+			call emit_ln (BUF_BODY, "    memset " || vreg (r_p1) || ", 0, "
+			     || i2s (l_id) || ", align " || i2s (clamp_align (8)));
+		     end;
+		end;
+	     end;
+	end;
 
 	/* Multi-entry dispatch */
 	if nentries > 1 then do;
@@ -1531,32 +2138,37 @@ dcl	r_eidx			fixed bin (31);
 	     cur_terminated = "1"b;
 	end;
 
-	/* Emit non-local goto catch & dispatch blocks if needed */
+	/* Emit non-local goto catch pad ONLY if a label in this block escapes */
 	if cur_has_catch then do;
 	     l_rethrow = fresh_lbl ();
-	     l_trap = fresh_lbl ();
 	     r_exn = fresh_reg ();
 	     call emit_ln (BUF_BODY, "L" || i2s (cur_catch_lbl) || "(" || vreg (r_exn) || ": ptr):");
 	     call emit_ln (BUF_BODY, "    store.ptr " || vreg (r_exn) || ", " || vreg (cur_exn_slot)
-		|| ", align " || i2s (ptr_bytes));
+		|| ", align " || i2s (clamp_align (ptr_bytes)));
 	     r_lid = fresh_reg ();
 	     call emit_ln (BUF_BODY, "    " || vreg (r_lid) || " = call @__pl1_match_goto_exn ("
 		|| vreg (r_exn) || ", " || vreg (cur_frame_reg) || ")");
 	     r_matched = fresh_reg ();
 	     call emit_ln (BUF_BODY, "    " || vreg (r_matched) || " = cmp_ne.i32 " || vreg (r_lid) || ", 0");
-	     call emit_ln (BUF_BODY, "    store.i32 " || vreg (r_lid) || ", " || vreg (cur_disp_slot) || ", align 4");
+	     call emit_ln (BUF_BODY, "    store.i32 " || vreg (r_lid) || ", " || vreg (cur_disp_slot)
+		|| ", align " || i2s (clamp_align (4)));
 	     call emit_ln (BUF_BODY, "    br " || vreg (r_matched) || ", L" || i2s (cur_disp_lbl)
 		|| ", L" || i2s (l_rethrow));
 
 	     call emit_ln (BUF_BODY, "L" || i2s (l_rethrow) || ":");
 	     r_exn = fresh_reg ();
 	     call emit_ln (BUF_BODY, "    " || vreg (r_exn) || " = load.ptr " || vreg (cur_exn_slot)
-		|| ", align " || i2s (ptr_bytes));
+		|| ", align " || i2s (clamp_align (ptr_bytes)));
 	     call emit_ln (BUF_BODY, "    resume " || vreg (r_exn));
+	end;
 
+	/* Emit local label dispatch switch ONLY if needed (non-local catch or label-var/multi-spec DO) */
+	if cur_has_local_disp then do;
+	     l_trap = fresh_lbl ();
 	     call emit_ln (BUF_BODY, "L" || i2s (cur_disp_lbl) || ":");
 	     r_disp_v = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (r_disp_v) || " = load.i32 " || vreg (cur_disp_slot) || ", align 4");
+	     call emit_ln (BUF_BODY, "    " || vreg (r_disp_v) || " = load.i32 " || vreg (cur_disp_slot)
+		|| ", align " || i2s (clamp_align (4)));
 	     call emit_ln (BUF_BODY, "    switch.i32 " || vreg (r_disp_v) || ", L" || i2s (l_trap));
 	     do i = 1 to cur_nlabels;
 		if i <= 1024 then do;
@@ -1576,21 +2188,27 @@ dcl	r_eidx			fixed bin (31);
 	else
 	     prim_name = mangle_entry_sym (seg_name) || "__blk" || i2s (fixed (b -> block.number, 31));
 
+	if has_blk_flag (b, BLK_FLAG_CAN_UNWIND) then wname = "";
+	else wname = ", nounwind";
+
 	call emit_ln (BUF_PROCS, "");
 	if nentries <= 1 then do;
 	     call mark_defined_proc (prim_name);
 	     if is_export then
 		call emit_ln (BUF_PROCS, ".proc export @" || prim_name
-		     || " (%__env: ptr, %__args: ptr, %__descs: ptr, %__nargs: i32) : void, cc ""internal""");
+		     || " (%__env: ptr, %__args: ptr noalias, %__descs: ptr noalias, %__nargs: i32) : void, cc ""internal"""
+		     || wname);
 	     else
 		call emit_ln (BUF_PROCS, ".proc @" || prim_name
-		     || " (%__env: ptr, %__args: ptr, %__descs: ptr, %__nargs: i32) : void, cc ""internal""");
+		     || " (%__env: ptr, %__args: ptr noalias, %__descs: ptr noalias, %__nargs: i32) : void, cc ""internal"""
+		     || wname);
 	end;
 	else do;
 	     body_name = prim_name || "__body";
 	     call mark_defined_proc (body_name);
 	     call emit_ln (BUF_PROCS, ".proc @" || body_name
-		|| " (%__entry_idx: i32, %__env: ptr, %__args: ptr, %__descs: ptr, %__nargs: i32) : void, cc ""internal""");
+		|| " (%__entry_idx: i32, %__env: ptr, %__args: ptr noalias, %__descs: ptr noalias, %__nargs: i32) : void, cc ""internal"""
+		|| wname);
 	end;
 	call emit_ln (BUF_PROCS, "entry:");
 	call pl1rt_buf_append (BUF_PROCS, BUF_ENTRY);
@@ -1604,12 +2222,22 @@ dcl	r_eidx			fixed bin (31);
 		wname = get_entry_mangled_name (entry_syms (i), entry_is_prim (i), b);
 		call mark_defined_proc (wname);
 		call emit_ln (BUF_PROCS, "");
-		if is_export then
-		     call emit_ln (BUF_PROCS, ".proc export @" || wname
-			|| " (%__env: ptr, %__args: ptr, %__descs: ptr, %__nargs: i32) : void, cc ""internal""");
-		else
-		     call emit_ln (BUF_PROCS, ".proc @" || wname
-			|| " (%__env: ptr, %__args: ptr, %__descs: ptr, %__nargs: i32) : void, cc ""internal""");
+		if has_blk_flag (b, BLK_FLAG_CAN_UNWIND) then do;
+		     if is_export then
+			call emit_ln (BUF_PROCS, ".proc export @" || wname
+			     || " (%__env: ptr, %__args: ptr noalias, %__descs: ptr noalias, %__nargs: i32) : void, cc ""internal""");
+		     else
+			call emit_ln (BUF_PROCS, ".proc @" || wname
+			     || " (%__env: ptr, %__args: ptr noalias, %__descs: ptr noalias, %__nargs: i32) : void, cc ""internal""");
+		end;
+		else do;
+		     if is_export then
+			call emit_ln (BUF_PROCS, ".proc export @" || wname
+			     || " (%__env: ptr, %__args: ptr noalias, %__descs: ptr noalias, %__nargs: i32) : void, cc ""internal"", nounwind");
+		     else
+			call emit_ln (BUF_PROCS, ".proc @" || wname
+			     || " (%__env: ptr, %__args: ptr noalias, %__descs: ptr noalias, %__nargs: i32) : void, cc ""internal"", nounwind");
+		end;
 		call emit_ln (BUF_PROCS, "entry:");
 		call emit_ln (BUF_PROCS, "    %eidx = const.i32 " || i2s (i - 1));
 		call emit_ln (BUF_PROCS, "    call @" || body_name
@@ -1622,7 +2250,10 @@ dcl	r_eidx			fixed bin (31);
 	/* options(main) C @main wrapper */
 	if b -> block.options_main then do;
 	     call emit_ln (BUF_PROCS, "");
-	     call emit_ln (BUF_PROCS, ".proc export @main (%argc: i32 signext, %argv: ptr) : i32, cc ""c"", signext");
+	     if has_blk_flag (b, BLK_FLAG_CAN_UNWIND) then
+		call emit_ln (BUF_PROCS, ".proc export @main (%argc: i32 signext, %argv: ptr) : i32, cc ""c"", signext");
+	     else
+		call emit_ln (BUF_PROCS, ".proc export @main (%argc: i32 signext, %argv: ptr) : i32, cc ""c"", signext, nounwind");
 	     call emit_ln (BUF_PROCS, "entry:");
 	     call emit_ln (BUF_PROCS, "    call @__pl1_rt_init_args (%argc, %argv)");
 	     call emit_ln (BUF_PROCS, "    %n0 = const.ptr null");
@@ -1638,6 +2269,85 @@ dcl	r_eidx			fixed bin (31);
 /* Statement Emission                                                        */
 /* ========================================================================= */
 
+is_signed_i32_ref:
+     proc (e) returns (bit (1) aligned);
+dcl	e			ptr;
+dcl	s			ptr;
+	if e = null then return ("0"b);
+	if e -> node.type ^= reference_node then return ("0"b);
+	if ref_val_kind (e) ^= VK_I32 then return ("0"b);
+	s = e -> reference.symbol;
+	if s ^= null then do;
+	     if s -> node.type = symbol_node then do;
+		if s -> symbol.unsigned then return ("0"b);
+	     end;
+	end;
+	return ("1"b);
+     end is_signed_i32_ref;
+
+try_emit_narrow_i32_assign:
+     proc (lhs_r, rhs_e, out_vp) returns (bit (1) aligned);
+dcl	lhs_r			ptr;
+dcl	rhs_e			ptr;
+dcl	out_vp			ptr;
+dcl	ropc			bit (9) aligned;
+dcl	rop1			ptr;
+dcl	rop2			ptr;
+dcl	rop3			ptr;
+dcl	rn			fixed bin (31);
+dcl	v2			like val_info;
+dcl	v3			like val_info;
+dcl	res_r			fixed bin (31);
+
+	if ^is_signed_i32_ref (lhs_r) then return ("0"b);
+	if rhs_e = null then return ("0"b);
+	if rhs_e -> node.type ^= operator_node then return ("0"b);
+	ropc = rhs_e -> operator.op_code;
+	if ropc ^= add & ropc ^= sub & ropc ^= mult & ropc ^= negate then return ("0"b);
+	rn = fixed (rhs_e -> operator.number, 31);
+	if rn < 2 then return ("0"b);
+	rop1 = rhs_e -> operator.operand (1);
+	if rop1 ^= null then do;
+	     if rop1 -> node.type ^= reference_node then return ("0"b);
+	     if rop1 -> reference.ref_count > 1 then return ("0"b);
+	end;
+	rop2 = rhs_e -> operator.operand (2);
+	if ^is_signed_i32_ref (rop2) then return ("0"b);
+	if ropc ^= negate then do;
+	     if rn < 3 then return ("0"b);
+	     rop3 = rhs_e -> operator.operand (3);
+	     if ^is_signed_i32_ref (rop3) then return ("0"b);
+	end;
+
+	call load_ref (rop2, addr (v2));
+	if ropc = negate then do;
+	     res_r = fresh_reg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = sub.i32 0, " || vreg (v2.reg) || " [unsafe_s]");
+	end;
+	else do;
+	     call load_ref (rop3, addr (v3));
+	     res_r = fresh_reg ();
+	     if ropc = add then
+		call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = add.i32 " || vreg (v2.reg) || ", " || vreg (v3.reg) || " [unsafe_s]");
+	     else if ropc = sub then
+		call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = sub.i32 " || vreg (v2.reg) || ", " || vreg (v3.reg) || " [unsafe_s]");
+	     else
+		call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = mul.i32 " || vreg (v2.reg) || ", " || vreg (v3.reg) || " [unsafe_s]");
+	end;
+
+	out_vp -> val_info.kind = VK_I32;
+	out_vp -> val_info.reg = res_r;
+	out_vp -> val_info.reg2 = -1;
+	out_vp -> val_info.bit_off_reg = -1;
+	out_vp -> val_info.bit_off = 0;
+	out_vp -> val_info.len_reg = -1;
+	out_vp -> val_info.const_len = 0;
+	out_vp -> val_info.is_unsigned = "0"b;
+	out_vp -> val_info.size_bytes = 4;
+	call store_ref (lhs_r, out_vp);
+	return ("1"b);
+     end try_emit_narrow_i32_assign;
+
 emit_statement:
      proc (st) recursive;
 dcl	st			ptr;
@@ -1647,6 +2357,7 @@ dcl	dummy_val		like val_info;
 dcl	bname			char (160) varying;
 dcl	bn0			fixed bin (31);
 dcl	bz0			fixed bin (31);
+dcl	opc			bit (9) aligned;
 
 	if st = null then return;
 	st_lbl = fixed (pl1rt_map_get (MAP_STMT_LBL, st), 31);
@@ -1661,8 +2372,19 @@ dcl	bz0			fixed bin (31);
 	     bname = mangle_entry_sym (seg_name) || "__blk" || i2s (fixed (root -> block.number, 31));
 	     bn0 = emit_const_null ();
 	     bz0 = emit_const_i32 (0);
-	     call emit_pl1_call (bname, cur_frame_reg, bn0, bn0, bz0);
+	     call emit_pl1_call (bname, cur_frame_reg, bn0, bn0, bz0, has_blk_flag (root, BLK_FLAG_CAN_UNWIND));
 	     return;
+	end;
+	if root -> node.type = operator_node then do;
+	     opc = root -> operator.op_code;
+	     if (opc = assign | opc = assign_size_ck | opc = assign_round)
+		& fixed (root -> operator.number, 31) >= 2 then do;
+		if try_emit_narrow_i32_assign ((root -> operator.operand (1)), (root -> operator.operand (2)), addr (dummy_val)) then
+		     return;
+		call eval_expr ((root -> operator.operand (2)), addr (dummy_val));
+		call store_ref ((root -> operator.operand (1)), addr (dummy_val));
+		return;
+	     end;
 	end;
 	call eval_expr (root, addr (dummy_val));
      end emit_statement;
@@ -1683,10 +2405,13 @@ dcl	qai			like addr_info;
 dcl	oval			like val_info;
 dcl	lval			like val_info;
 dcl	base_p			fixed bin (31);
+dcl	base_al			fixed bin (31);
 dcl	off_r			fixed bin (31);
 dcl	u			fixed bin (31);
 dcl	off_u			fixed bin (31);
 dcl	co			fixed bin (31);
+dcl	co_bytes		fixed bin (31);
+dcl	has_co_bytes		bit (1) aligned;
 dcl	bit_rem			fixed bin (31);
 dcl	byte_off		fixed bin (31);
 dcl	fr			fixed bin (31);
@@ -1695,9 +2420,10 @@ dcl	cname			char (160) varying;
 dcl	tmp_r			fixed bin (31);
 dcl	tmp_r2			fixed bin (31);
 dcl	c_scale			fixed bin (31);
-dcl	c_4			fixed bin (31);
 dcl	len_p			fixed bin (31);
 dcl	is_def_qual		bit (1) aligned;
+dcl	ib_str			char (16) varying;
+dcl	vk_s			fixed bin (31);
 
 	out_ai_p -> addr_info.ptr_reg = -1;
 	out_ai_p -> addr_info.bit_off_reg = -1;
@@ -1706,6 +2432,8 @@ dcl	is_def_qual		bit (1) aligned;
 	out_ai_p -> addr_info.const_len = 0;
 	out_ai_p -> addr_info.is_varying = "0"b;
 	out_ai_p -> addr_info.len_ptr_reg = -1;
+	out_ai_p -> addr_info.align_bytes = 1;
+	out_ai_p -> addr_info.is_whole_byte = "0"b;
 
 	if r = null then do;
 	     out_ai_p -> addr_info.ptr_reg = emit_const_null ();
@@ -1713,8 +2441,9 @@ dcl	is_def_qual		bit (1) aligned;
 	end;
 	s = r -> reference.symbol;
 	qual = r -> reference.qualifier;
+	base_al = 1;
 
-	/* 1. Compute base pointer */
+	/* 1. Compute base pointer and conservative guaranteed alignment */
 	if qual ^= null then do;
 	     is_def_qual = "0"b;
 	     if s ^= null then do;
@@ -1729,6 +2458,7 @@ dcl	is_def_qual		bit (1) aligned;
 	     if is_def_qual & qual -> node.type = reference_node then do;
 		call emit_ref_addr (qual, addr (qai));
 		base_p = qai.ptr_reg;
+		base_al = qai.align_bytes;
 		out_ai_p -> addr_info.bit_off = qai.bit_off;
 		out_ai_p -> addr_info.bit_off_reg = qai.bit_off_reg;
 	     end;
@@ -1736,37 +2466,55 @@ dcl	is_def_qual		bit (1) aligned;
 		call eval_expr (qual, addr (qval));
 		if qval.kind = VK_CHAR | qval.kind = VK_BIT | qval.kind = VK_AGG then do;
 		     base_p = qval.reg;
+		     base_al = 1;
 		     out_ai_p -> addr_info.bit_off = qval.bit_off;
 		     out_ai_p -> addr_info.bit_off_reg = qval.bit_off_reg;
 		end;
+		else if qval.kind = VK_BOOL then do;
+		     base_p = hoist_scalar ("i8", 1);
+		     tmp_r = fresh_reg ();
+		     call emit_ln (BUF_BODY, "    " || vreg (tmp_r) || " = shl.i8 " || vreg (qval.reg) || ", 7");
+		     call emit_ln (BUF_BODY, "    store.i8 " || vreg (tmp_r) || ", " || vreg (base_p) || ", align 1");
+		     base_al = 1;
+		end;
 		else if qval.kind = VK_I32 then do;
 		     base_p = hoist_scalar ("i32", 4);
-		     call emit_ln (BUF_BODY, "    store.i32 " || vreg (qval.reg) || ", " || vreg (base_p) || ", align 4");
+		     base_al = clamp_align (4);
+		     call emit_ln (BUF_BODY, "    store.i32 " || vreg (qval.reg) || ", " || vreg (base_p) || ", align " || i2s (base_al));
 		end;
 		else if qval.kind = VK_I64 then do;
 		     base_p = hoist_scalar ("i64", 8);
-		     call emit_ln (BUF_BODY, "    store.i64 " || vreg (qval.reg) || ", " || vreg (base_p) || ", align 8");
+		     base_al = clamp_align (8);
+		     call emit_ln (BUF_BODY, "    store.i64 " || vreg (qval.reg) || ", " || vreg (base_p) || ", align " || i2s (base_al));
 		end;
 		else if qval.kind = VK_F32 then do;
 		     base_p = hoist_scalar ("f32", 4);
-		     call emit_ln (BUF_BODY, "    store.f32 " || vreg (qval.reg) || ", " || vreg (base_p) || ", align 4");
+		     base_al = clamp_align (4);
+		     call emit_ln (BUF_BODY, "    store.f32 " || vreg (qval.reg) || ", " || vreg (base_p) || ", align " || i2s (base_al));
 		end;
 		else if qval.kind = VK_F64 then do;
 		     base_p = hoist_scalar ("f64", 8);
-		     call emit_ln (BUF_BODY, "    store.f64 " || vreg (qval.reg) || ", " || vreg (base_p) || ", align 8");
+		     base_al = clamp_align (8);
+		     call emit_ln (BUF_BODY, "    store.f64 " || vreg (qval.reg) || ", " || vreg (base_p) || ", align " || i2s (base_al));
 		end;
 		else if qval.kind = VK_PTR then do;
 		     base_p = hoist_scalar ("ptr", ptr_bytes);
-		     call emit_ln (BUF_BODY, "    store.ptr " || vreg (qval.reg) || ", " || vreg (base_p) || ", align " || i2s (ptr_bytes));
+		     base_al = clamp_align (ptr_bytes);
+		     call emit_ln (BUF_BODY, "    store.ptr " || vreg (qval.reg) || ", " || vreg (base_p) || ", align " || i2s (base_al));
 		end;
 		else base_p = emit_const_null ();
 	     end;
 	     else do;
 		call eval_expr (qual, addr (qval));
-		if qval.kind = VK_PTR then base_p = qval.reg;
+		if qval.kind = VK_PTR then do;
+		     base_p = qval.reg;
+		     /* Based/parameter pointers in Multics PL/I are conservative align 1 unless known */
+		     base_al = 1;
+		end;
 		else if qual -> node.type = reference_node then do;
 		     call emit_ref_addr (qual, addr (qai));
 		     base_p = qai.ptr_reg;
+		     base_al = qai.align_bytes;
 		     out_ai_p -> addr_info.bit_off = qai.bit_off;
 		     out_ai_p -> addr_info.bit_off_reg = qai.bit_off_reg;
 		end;
@@ -1790,41 +2538,73 @@ dcl	is_def_qual		bit (1) aligned;
 		cname = emit_const_symbol (top);
 		base_p = fresh_reg ();
 		call emit_ln (BUF_BODY, "    " || vreg (base_p) || " = addr @" || cname);
+		base_al = clamp_align (8);
 	     end;
 	     else if top -> symbol.static | (top -> symbol.constant & top -> symbol.file) then do;
 		cname = emit_static_symbol (top);
 		base_p = fresh_reg ();
 		call emit_ln (BUF_BODY, "    " || vreg (base_p) || " = addr @" || cname);
+		base_al = clamp_align (8);
 	     end;
 	     else do;
 		fo = fixed (pl1rt_map_get (MAP_SYM_OFF, top), 31);
 		if fo >= 0 then do;
 		     fr = emit_frame_for_block ((top -> symbol.block_node));
-		     tmp_r = emit_const_i64 (fixed (fo, 63));
 		     base_p = fresh_reg ();
-		     call emit_ln (BUF_BODY, "    " || vreg (base_p) || " = ptr_add.i64 " || vreg (fr) || ", " || vreg (tmp_r));
+		     call emit_ln (BUF_BODY, "    " || vreg (base_p) || " = ptr_add.iptr "
+			|| vreg (fr) || ", " || i2s (fo) || " [inbounds]");
+		     base_al = align_for_offset (8, fo);
 		end;
 		else do;
 		     base_p = get_or_alloc_local_slot (top);
+		     if is_dyn_temp (top) then base_al = clamp_align (ptr_bytes);
+		     else if is_promotable_scalar_sym (top) then do;
+			vk_s = sym_val_kind (top);
+			if vk_s = VK_I32 | vk_s = VK_F32 then base_al = clamp_align (4);
+			else if vk_s = VK_I64 | vk_s = VK_F64 then base_al = clamp_align (8);
+			else base_al = clamp_align (ptr_bytes);
+		     end;
+		     else if top -> symbol.temporary & top -> symbol.bit & top -> symbol.c_dcl_size = 1
+			& top -> symbol.array = null & ^top -> symbol.structure & ^top -> symbol.varying then do;
+			base_al = 1;
+			out_ai_p -> addr_info.is_whole_byte = "1"b;
+		     end;
+		     else base_al = clamp_align (8);
 		end;
 		if is_dyn_temp (top) then do;
 		     tmp_r = fresh_reg ();
-		     call emit_ln (BUF_BODY, "    " || vreg (tmp_r) || " = load.ptr " || vreg (base_p) || ", align " || i2s (ptr_bytes));
+		     call emit_ln (BUF_BODY, "    " || vreg (tmp_r) || " = load.ptr " || vreg (base_p)
+			|| ", align " || i2s (clamp_align (ptr_bytes)));
 		     base_p = tmp_r;
+		     base_al = clamp_align (4);
 		end;
+	     end;
+	end;
+
+	/* Track whether a standalone non-struct bit(1) owns its entire byte */
+	if s ^= null then do;
+	     if s -> node.type = symbol_node then do;
+		if s -> symbol.father = null & s -> symbol.bit & s -> symbol.c_dcl_size = 1
+		     & s -> symbol.array = null & ^s -> symbol.structure & ^s -> symbol.varying
+		     & ^s -> symbol.based & ^s -> symbol.defined & qual = null then
+		     out_ai_p -> addr_info.is_whole_byte = "1"b;
 	     end;
 	end;
 
 	/* 2. Apply reference offset (c_offset + offset in reference.units) */
 	u = fixed (r -> reference.units, 31);
 	co = fixed (r -> reference.c_offset, 31);
+	co_bytes = 0;
+	has_co_bytes = "0"b;
+	if qual = null then ib_str = " [inbounds]";
+	else ib_str = "";
+
 	if co ^= 0 then do;
 	     if u = bit_ then do;
 		if out_ai_p -> addr_info.bit_off_reg >= 0 then do;
-		     tmp_r = emit_const_i64 (fixed (co, 63));
 		     tmp_r2 = fresh_reg ();
 		     call emit_ln (BUF_BODY, "    " || vreg (tmp_r2) || " = add.i64 "
-			|| vreg (out_ai_p -> addr_info.bit_off_reg) || ", " || vreg (tmp_r));
+			|| vreg (out_ai_p -> addr_info.bit_off_reg) || ", " || i2s (co) || " [unsafe_s]");
 		     out_ai_p -> addr_info.bit_off_reg = tmp_r2;
 		end;
 		else do;
@@ -1832,73 +2612,92 @@ dcl	is_def_qual		bit (1) aligned;
 		     bit_rem = mod (co, 8);
 		     byte_off = divide (co - bit_rem, 8, 31, 0);
 		     if byte_off ^= 0 then do;
-			tmp_r = emit_const_i64 (fixed (byte_off, 63));
 			tmp_r2 = fresh_reg ();
-			call emit_ln (BUF_BODY, "    " || vreg (tmp_r2) || " = ptr_add.i64 " || vreg (base_p) || ", " || vreg (tmp_r));
+			if qual = null & byte_off > 0 then
+			     call emit_ln (BUF_BODY, "    " || vreg (tmp_r2) || " = ptr_add.iptr "
+				|| vreg (base_p) || ", " || i2s (byte_off) || " [inbounds]");
+			else
+			     call emit_ln (BUF_BODY, "    " || vreg (tmp_r2) || " = ptr_add.iptr "
+				|| vreg (base_p) || ", " || i2s (byte_off));
 			base_p = tmp_r2;
+			base_al = align_for_offset (base_al, byte_off);
 		     end;
 		     out_ai_p -> addr_info.bit_off = bit_rem;
 		end;
+		out_ai_p -> addr_info.is_whole_byte = "0"b;
 	     end;
 	     else if u = digit_ then do;
 		if out_ai_p -> addr_info.bit_off_reg >= 0 then do;
-		     tmp_r = emit_const_i64 (fixed (co * 4, 63));
 		     tmp_r2 = fresh_reg ();
 		     call emit_ln (BUF_BODY, "    " || vreg (tmp_r2) || " = add.i64 "
-			|| vreg (out_ai_p -> addr_info.bit_off_reg) || ", " || vreg (tmp_r));
+			|| vreg (out_ai_p -> addr_info.bit_off_reg) || ", " || i2s (co * 4) || " [unsafe_s]");
 		     out_ai_p -> addr_info.bit_off_reg = tmp_r2;
 		end;
 		else out_ai_p -> addr_info.bit_off = out_ai_p -> addr_info.bit_off + co * 4;
+		out_ai_p -> addr_info.is_whole_byte = "0"b;
 	     end;
-	     else if u = character_ then do;
-		tmp_r = emit_const_i64 (fixed (co, 63));
-		tmp_r2 = fresh_reg ();
-		call emit_ln (BUF_BODY, "    " || vreg (tmp_r2) || " = ptr_add.i64 " || vreg (base_p) || ", " || vreg (tmp_r));
-		base_p = tmp_r2;
-	     end;
-	     else if u = half_ then do;
-		tmp_r = emit_const_i64 (fixed (co * 2, 63));
-		tmp_r2 = fresh_reg ();
-		call emit_ln (BUF_BODY, "    " || vreg (tmp_r2) || " = ptr_add.i64 " || vreg (base_p) || ", " || vreg (tmp_r));
-		base_p = tmp_r2;
-	     end;
-	     else do; /* word_ (5) or default */
-		tmp_r = emit_const_i64 (fixed (co * 4, 63));
-		tmp_r2 = fresh_reg ();
-		call emit_ln (BUF_BODY, "    " || vreg (tmp_r2) || " = ptr_add.i64 " || vreg (base_p) || ", " || vreg (tmp_r));
-		base_p = tmp_r2;
+	     else do;
+		if u = character_ then co_bytes = co;
+		else if u = half_ then co_bytes = co * 2;
+		else co_bytes = co * 4; /* word_ (5) or default */
+		has_co_bytes = "1"b;
+		out_ai_p -> addr_info.is_whole_byte = "0"b;
 	     end;
 	end;
 
 	if r -> reference.offset ^= null then do;
+	     out_ai_p -> addr_info.is_whole_byte = "0"b;
 	     call eval_expr ((r -> reference.offset), addr (oval));
 	     off_r = coerce_to_i64 (addr (oval));
 	     if r -> reference.modword_in_offset then off_u = word_;
 	     else off_u = u;
 	     if off_u = bit_ then do;
+		if has_co_bytes then do;
+		     tmp_r2 = fresh_reg ();
+		     if qual = null & co_bytes > 0 then
+			call emit_ln (BUF_BODY, "    " || vreg (tmp_r2) || " = ptr_add.iptr "
+			     || vreg (base_p) || ", " || i2s (co_bytes) || " [inbounds]");
+		     else
+			call emit_ln (BUF_BODY, "    " || vreg (tmp_r2) || " = ptr_add.iptr "
+			     || vreg (base_p) || ", " || i2s (co_bytes));
+		     base_p = tmp_r2;
+		     base_al = align_for_offset (base_al, co_bytes);
+		     has_co_bytes = "0"b;
+		end;
 		if out_ai_p -> addr_info.bit_off_reg >= 0 then do;
 		     tmp_r2 = fresh_reg ();
 		     call emit_ln (BUF_BODY, "    " || vreg (tmp_r2) || " = add.i64 "
-			|| vreg (out_ai_p -> addr_info.bit_off_reg) || ", " || vreg (off_r));
+			|| vreg (out_ai_p -> addr_info.bit_off_reg) || ", " || vreg (off_r) || " [unsafe_s]");
 		     out_ai_p -> addr_info.bit_off_reg = tmp_r2;
 		end;
 		else if out_ai_p -> addr_info.bit_off ^= 0 then do;
-		     tmp_r = emit_const_i64 (fixed (out_ai_p -> addr_info.bit_off, 63));
 		     tmp_r2 = fresh_reg ();
-		     call emit_ln (BUF_BODY, "    " || vreg (tmp_r2) || " = add.i64 " || vreg (off_r) || ", " || vreg (tmp_r));
+		     call emit_ln (BUF_BODY, "    " || vreg (tmp_r2) || " = add.i64 "
+			|| vreg (off_r) || ", " || i2s (out_ai_p -> addr_info.bit_off) || " [unsafe_s]");
 		     out_ai_p -> addr_info.bit_off_reg = tmp_r2;
 		     out_ai_p -> addr_info.bit_off = 0;
 		end;
 		else out_ai_p -> addr_info.bit_off_reg = off_r;
 	     end;
 	     else if off_u = digit_ then do;
-		c_scale = emit_const_i64 (4);
+		if has_co_bytes then do;
+		     tmp_r2 = fresh_reg ();
+		     if qual = null & co_bytes > 0 then
+			call emit_ln (BUF_BODY, "    " || vreg (tmp_r2) || " = ptr_add.iptr "
+			     || vreg (base_p) || ", " || i2s (co_bytes) || " [inbounds]");
+		     else
+			call emit_ln (BUF_BODY, "    " || vreg (tmp_r2) || " = ptr_add.iptr "
+			     || vreg (base_p) || ", " || i2s (co_bytes));
+		     base_p = tmp_r2;
+		     base_al = align_for_offset (base_al, co_bytes);
+		     has_co_bytes = "0"b;
+		end;
 		tmp_r = fresh_reg ();
-		call emit_ln (BUF_BODY, "    " || vreg (tmp_r) || " = mul.i64 " || vreg (off_r) || ", " || vreg (c_scale));
+		call emit_ln (BUF_BODY, "    " || vreg (tmp_r) || " = mul.i64 " || vreg (off_r) || ", 4 [unsafe_s]");
 		if out_ai_p -> addr_info.bit_off ^= 0 then do;
-		     tmp_r2 = emit_const_i64 (fixed (out_ai_p -> addr_info.bit_off, 63));
 		     c_scale = fresh_reg ();
-		     call emit_ln (BUF_BODY, "    " || vreg (c_scale) || " = add.i64 " || vreg (tmp_r) || ", " || vreg (tmp_r2));
+		     call emit_ln (BUF_BODY, "    " || vreg (c_scale) || " = add.i64 "
+			|| vreg (tmp_r) || ", " || i2s (out_ai_p -> addr_info.bit_off) || " [unsafe_s]");
 		     tmp_r = c_scale;
 		     out_ai_p -> addr_info.bit_off = 0;
 		end;
@@ -1909,15 +2708,38 @@ dcl	is_def_qual		bit (1) aligned;
 		else if off_u = half_ then c_scale = 2;
 		else c_scale = 4;
 		if c_scale ^= 1 then do;
-		     tmp_r = emit_const_i64 (fixed (c_scale, 63));
 		     tmp_r2 = fresh_reg ();
-		     call emit_ln (BUF_BODY, "    " || vreg (tmp_r2) || " = mul.i64 " || vreg (off_r) || ", " || vreg (tmp_r));
+		     call emit_ln (BUF_BODY, "    " || vreg (tmp_r2) || " = mul.i64 "
+			|| vreg (off_r) || ", " || i2s (c_scale) || " [unsafe_s]");
 		     off_r = tmp_r2;
 		end;
+		/* Combine negative/positive c_offset into the integer byte offset BEFORE
+		   a single ptr_add so virtual-origin arrays stay strictly [inbounds]! */
+		if has_co_bytes then do;
+		     tmp_r2 = fresh_reg ();
+		     call emit_ln (BUF_BODY, "    " || vreg (tmp_r2) || " = add.i64 "
+			|| vreg (off_r) || ", " || i2s (co_bytes) || " [unsafe_s]");
+		     off_r = tmp_r2;
+		     base_al = align_for_offset (base_al, co_bytes);
+		     has_co_bytes = "0"b;
+		end;
+		base_al = clamp_align (align_min (base_al, c_scale));
 		tmp_r = fresh_reg ();
-		call emit_ln (BUF_BODY, "    " || vreg (tmp_r) || " = ptr_add.i64 " || vreg (base_p) || ", " || vreg (off_r));
+		call emit_ln (BUF_BODY, "    " || vreg (tmp_r) || " = ptr_add.i64 "
+		     || vreg (base_p) || ", " || vreg (off_r) || ib_str);
 		base_p = tmp_r;
 	     end;
+	end;
+	else if has_co_bytes then do;
+	     tmp_r2 = fresh_reg ();
+	     if qual = null & co_bytes > 0 then
+		call emit_ln (BUF_BODY, "    " || vreg (tmp_r2) || " = ptr_add.iptr "
+		     || vreg (base_p) || ", " || i2s (co_bytes) || " [inbounds]");
+	     else
+		call emit_ln (BUF_BODY, "    " || vreg (tmp_r2) || " = ptr_add.iptr "
+		     || vreg (base_p) || ", " || i2s (co_bytes));
+	     base_p = tmp_r2;
+	     base_al = align_for_offset (base_al, co_bytes);
 	end;
 
 	/* 3. Varying string header adjustment:
@@ -1927,10 +2749,11 @@ dcl	is_def_qual		bit (1) aligned;
 	     if s -> node.type = symbol_node then do;
 		if s -> symbol.varying then do;
 		     len_p = base_p;
-		     c_4 = emit_const_i64 (4);
 		     tmp_r = fresh_reg ();
-		     call emit_ln (BUF_BODY, "    " || vreg (tmp_r) || " = ptr_add.i64 " || vreg (base_p) || ", " || vreg (c_4));
+		     call emit_ln (BUF_BODY, "    " || vreg (tmp_r) || " = ptr_add.iptr "
+			|| vreg (base_p) || ", 4 [inbounds]");
 		     base_p = tmp_r;
+		     base_al = align_for_offset (base_al, 4);
 		     out_ai_p -> addr_info.len_ptr_reg = len_p;
 		     if r -> reference.varying_ref then
 			out_ai_p -> addr_info.is_varying = "1"b;
@@ -1939,6 +2762,7 @@ dcl	is_def_qual		bit (1) aligned;
 	end;
 
 	out_ai_p -> addr_info.ptr_reg = base_p;
+	out_ai_p -> addr_info.align_bytes = clamp_align (base_al);
 
 	/* 4. String length */
 	if r -> reference.length ^= null then do;
@@ -1964,13 +2788,18 @@ dcl	vk			fixed bin (31);
 dcl	s			ptr;
 dcl	v			fixed bin (31);
 dcl	v2			fixed bin (31);
-dcl	c_pb			fixed bin (31);
 dcl	p2			fixed bin (31);
 dcl	l32			fixed bin (31);
 dcl	l64			fixed bin (31);
 dcl	ename			char (160) varying;
 dcl	lid			fixed bin (31);
 dcl	fr			fixed bin (31);
+dcl	al			fixed bin (31);
+dcl	iv32			fixed bin (31);
+dcl	iv64			fixed bin (63);
+dcl	sh			fixed bin (31);
+dcl	b8			fixed bin (31);
+dcl	s8			fixed bin (31);
 
 	out_vp -> val_info.kind = VK_NONE;
 	out_vp -> val_info.reg = -1;
@@ -2027,6 +2856,53 @@ dcl	fr			fixed bin (31);
 	     end;
 	     out_vp -> val_info.is_unsigned = s -> symbol.unsigned;
 	     out_vp -> val_info.size_bytes = sym_byte_size (s);
+
+	     /* Inline scalar constant literals directly as PIR const.* (endian-safe & zero rodata loads!) */
+	     if s -> symbol.constant & s -> symbol.father = null & ^s -> symbol.entry & ^s -> symbol.file
+		& s -> symbol.initial ^= null & s -> symbol.array = null & ^s -> symbol.structure
+		& r -> reference.qualifier = null & r -> reference.offset = null & r -> reference.c_offset = 0
+		& r -> reference.length = null then do;
+		vk = ref_val_kind (r);
+		if vk = VK_I32 then do;
+		     iv32 = pl1rt_read_i32 ((s -> symbol.initial), 0);
+		     out_vp -> val_info.kind = VK_I32;
+		     out_vp -> val_info.reg = emit_const_i32 (iv32);
+		     return;
+		end;
+		else if vk = VK_I64 then do;
+		     iv64 = pl1rt_read_i64 ((s -> symbol.initial), 0);
+		     out_vp -> val_info.kind = VK_I64;
+		     out_vp -> val_info.reg = emit_const_i64 (iv64);
+		     return;
+		end;
+		else if vk = VK_F32 then do;
+		     iv32 = pl1rt_read_i32 ((s -> symbol.initial), 0);
+		     v2 = emit_const_i32 (iv32);
+		     v = fresh_reg ();
+		     call emit_ln (BUF_BODY, "    " || vreg (v) || " = bitcast.f32 " || vreg (v2));
+		     out_vp -> val_info.kind = VK_F32;
+		     out_vp -> val_info.reg = v;
+		     return;
+		end;
+		else if vk = VK_F64 then do;
+		     iv64 = pl1rt_read_i64 ((s -> symbol.initial), 0);
+		     v2 = emit_const_i64 (iv64);
+		     v = fresh_reg ();
+		     call emit_ln (BUF_BODY, "    " || vreg (v) || " = bitcast.f64 " || vreg (v2));
+		     out_vp -> val_info.kind = VK_F64;
+		     out_vp -> val_info.reg = v;
+		     return;
+		end;
+		else if vk = VK_BIT & s -> symbol.c_dcl_size = 1 & ^s -> symbol.varying then do;
+		     iv32 = divide (pl1rt_read_u8 ((s -> symbol.initial), 0), 128, 31, 0);
+		     v = fresh_reg ();
+		     call emit_ln (BUF_BODY, "    " || vreg (v) || " = const.i8 " || i2s (iv32));
+		     out_vp -> val_info.kind = VK_BOOL;
+		     out_vp -> val_info.reg = v;
+		     out_vp -> val_info.const_len = 1;
+		     return;
+		end;
+	     end;
 	end;
 
 	call emit_ref_addr (r, addr (ai));
@@ -2034,36 +2910,42 @@ dcl	fr			fixed bin (31);
 	out_vp -> val_info.kind = vk;
 
 	if vk = VK_I32 then do;
+	     al = align_min (ai.align_bytes, clamp_align (4));
 	     v = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (v) || " = load.i32 " || vreg (ai.ptr_reg) || ", align 1");
+	     call emit_ln (BUF_BODY, "    " || vreg (v) || " = load.i32 " || vreg (ai.ptr_reg) || ", align " || i2s (al));
 	     out_vp -> val_info.reg = v;
 	end;
 	else if vk = VK_I64 then do;
+	     al = align_min (ai.align_bytes, clamp_align (8));
 	     v = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (v) || " = load.i64 " || vreg (ai.ptr_reg) || ", align 1");
+	     call emit_ln (BUF_BODY, "    " || vreg (v) || " = load.i64 " || vreg (ai.ptr_reg) || ", align " || i2s (al));
 	     out_vp -> val_info.reg = v;
 	end;
 	else if vk = VK_F32 then do;
+	     al = align_min (ai.align_bytes, clamp_align (4));
 	     v = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (v) || " = load.f32 " || vreg (ai.ptr_reg) || ", align 1");
+	     call emit_ln (BUF_BODY, "    " || vreg (v) || " = load.f32 " || vreg (ai.ptr_reg) || ", align " || i2s (al));
 	     out_vp -> val_info.reg = v;
 	end;
 	else if vk = VK_F64 then do;
+	     al = align_min (ai.align_bytes, clamp_align (8));
 	     v = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (v) || " = load.f64 " || vreg (ai.ptr_reg) || ", align 1");
+	     call emit_ln (BUF_BODY, "    " || vreg (v) || " = load.f64 " || vreg (ai.ptr_reg) || ", align " || i2s (al));
 	     out_vp -> val_info.reg = v;
 	end;
 	else if vk = VK_PTR then do;
+	     al = align_min (ai.align_bytes, clamp_align (ptr_bytes));
 	     v = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (v) || " = load.ptr " || vreg (ai.ptr_reg) || ", align 1");
+	     call emit_ln (BUF_BODY, "    " || vreg (v) || " = load.ptr " || vreg (ai.ptr_reg) || ", align " || i2s (al));
 	     out_vp -> val_info.reg = v;
 	end;
 	else if vk = VK_CHAR then do;
 	     out_vp -> val_info.reg = ai.ptr_reg;
 	     out_vp -> val_info.const_len = ai.const_len;
 	     if ai.is_varying & ai.len_ptr_reg >= 0 then do;
+		al = align_min (ai.align_bytes, clamp_align (4));
 		l32 = fresh_reg ();
-		call emit_ln (BUF_BODY, "    " || vreg (l32) || " = load.i32 " || vreg (ai.len_ptr_reg) || ", align 1");
+		call emit_ln (BUF_BODY, "    " || vreg (l32) || " = load.i32 " || vreg (ai.len_ptr_reg) || ", align " || i2s (al));
 		l64 = fresh_reg ();
 		call emit_ln (BUF_BODY, "    " || vreg (l64) || " = sext.i64 " || vreg (l32));
 		out_vp -> val_info.len_reg = l64;
@@ -2071,13 +2953,35 @@ dcl	fr			fixed bin (31);
 	     else out_vp -> val_info.len_reg = ai.len_reg;
 	end;
 	else if vk = VK_BIT then do;
+	     /* Fast path: constant 1-bit non-varying bit(1) -> SSA i8 VK_BOOL (zero runtime calls!) */
+	     if ^ai.is_varying & ai.len_reg < 0 & ai.const_len = 1
+		& ai.bit_off_reg < 0 & ai.bit_off >= 0 & ai.bit_off < 8 then do;
+		b8 = fresh_reg ();
+		call emit_ln (BUF_BODY, "    " || vreg (b8) || " = load.i8 " || vreg (ai.ptr_reg) || ", align 1");
+		sh = 7 - ai.bit_off;
+		if sh > 0 then do;
+		     s8 = fresh_reg ();
+		     call emit_ln (BUF_BODY, "    " || vreg (s8) || " = shr.i8 " || vreg (b8) || ", " || i2s (sh));
+		     b8 = s8;
+		end;
+		if ai.bit_off > 0 then do;
+		     v = fresh_reg ();
+		     call emit_ln (BUF_BODY, "    " || vreg (v) || " = and.i8 " || vreg (b8) || ", 1");
+		end;
+		else v = b8;
+		out_vp -> val_info.kind = VK_BOOL;
+		out_vp -> val_info.reg = v;
+		out_vp -> val_info.const_len = 1;
+		return;
+	     end;
 	     out_vp -> val_info.reg = ai.ptr_reg;
 	     out_vp -> val_info.bit_off_reg = ai.bit_off_reg;
 	     out_vp -> val_info.bit_off = ai.bit_off;
 	     out_vp -> val_info.const_len = ai.const_len;
 	     if ai.is_varying & ai.len_ptr_reg >= 0 then do;
+		al = align_min (ai.align_bytes, clamp_align (4));
 		l32 = fresh_reg ();
-		call emit_ln (BUF_BODY, "    " || vreg (l32) || " = load.i32 " || vreg (ai.len_ptr_reg) || ", align 1");
+		call emit_ln (BUF_BODY, "    " || vreg (l32) || " = load.i32 " || vreg (ai.len_ptr_reg) || ", align " || i2s (al));
 		l64 = fresh_reg ();
 		call emit_ln (BUF_BODY, "    " || vreg (l64) || " = sext.i64 " || vreg (l32));
 		out_vp -> val_info.len_reg = l64;
@@ -2085,24 +2989,26 @@ dcl	fr			fixed bin (31);
 	     else out_vp -> val_info.len_reg = ai.len_reg;
 	end;
 	else if vk = VK_LABEL then do;
+	     al = align_min (ai.align_bytes, clamp_align (ptr_bytes));
 	     v = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (v) || " = load.ptr " || vreg (ai.ptr_reg) || ", align 1");
-	     c_pb = emit_const_i64 (fixed (ptr_bytes, 63));
+	     call emit_ln (BUF_BODY, "    " || vreg (v) || " = load.ptr " || vreg (ai.ptr_reg) || ", align " || i2s (al));
 	     p2 = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (p2) || " = ptr_add.i64 " || vreg (ai.ptr_reg) || ", " || vreg (c_pb));
+	     call emit_ln (BUF_BODY, "    " || vreg (p2) || " = ptr_add.iptr " || vreg (ai.ptr_reg) || ", " || i2s (ptr_bytes) || " [inbounds]");
+	     al = align_min (align_for_offset (ai.align_bytes, ptr_bytes), clamp_align (4));
 	     v2 = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (v2) || " = load.i32 " || vreg (p2) || ", align 1");
+	     call emit_ln (BUF_BODY, "    " || vreg (v2) || " = load.i32 " || vreg (p2) || ", align " || i2s (al));
 	     out_vp -> val_info.reg = v;
 	     out_vp -> val_info.reg2 = v2;
 	end;
 	else if vk = VK_ENTRY then do;
+	     al = align_min (ai.align_bytes, clamp_align (ptr_bytes));
 	     v = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (v) || " = load.ptr " || vreg (ai.ptr_reg) || ", align 1");
-	     c_pb = emit_const_i64 (fixed (ptr_bytes, 63));
+	     call emit_ln (BUF_BODY, "    " || vreg (v) || " = load.ptr " || vreg (ai.ptr_reg) || ", align " || i2s (al));
 	     p2 = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (p2) || " = ptr_add.i64 " || vreg (ai.ptr_reg) || ", " || vreg (c_pb));
+	     call emit_ln (BUF_BODY, "    " || vreg (p2) || " = ptr_add.iptr " || vreg (ai.ptr_reg) || ", " || i2s (ptr_bytes) || " [inbounds]");
+	     al = align_min (align_for_offset (ai.align_bytes, ptr_bytes), clamp_align (ptr_bytes));
 	     v2 = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (v2) || " = load.ptr " || vreg (p2) || ", align 1");
+	     call emit_ln (BUF_BODY, "    " || vreg (v2) || " = load.ptr " || vreg (p2) || ", align " || i2s (al));
 	     out_vp -> val_info.reg = v;
 	     out_vp -> val_info.reg2 = v2;
 	end;
@@ -2120,7 +3026,6 @@ dcl	vp			ptr;
 dcl	ai			like addr_info;
 dcl	vk			fixed bin (31);
 dcl	vr			fixed bin (31);
-dcl	c_pb			fixed bin (31);
 dcl	p2			fixed bin (31);
 dcl	doff			fixed bin (31);
 dcl	dlen			fixed bin (31);
@@ -2131,7 +3036,6 @@ dcl	cmp			fixed bin (31);
 dcl	c_max			fixed bin (31);
 dcl	l32			fixed bin (31);
 dcl	sz			fixed bin (31);
-dcl	sz_r			fixed bin (31);
 dcl	cv			like val_info;
 dcl	dsym			ptr;
 dcl	dfo			fixed bin (31);
@@ -2139,16 +3043,20 @@ dcl	dfr			fixed bin (31);
 dcl	dslot			fixed bin (31);
 dcl	dbuf			fixed bin (31);
 dcl	dneed			fixed bin (31);
-dcl	dc16			fixed bin (31);
-dcl	dc7			fixed bin (31);
-dcl	dc8			fixed bin (31);
 dcl	dtmp			fixed bin (31);
 dcl	dlv			like val_info;
+dcl	al			fixed bin (31);
+dcl	sh			fixed bin (31);
+dcl	bm			fixed bin (31);
+dcl	b8			fixed bin (31);
+dcl	b_clr			fixed bin (31);
+dcl	b_sh			fixed bin (31);
+dcl	b_new			fixed bin (31);
 
 	if r = null | vp = null then return;
 	if r -> node.type ^= reference_node then return;
 
-	/* Dynamic-length temporary char/bit string: allocate exact-sized heap buffer into 8-byte ptr slot */
+	/* Dynamic-length temporary char/bit string: allocate exact-sized heap buffer into ptr slot */
 	if r -> reference.qualifier = null then do;
 	     dsym = r -> reference.symbol;
 	     if is_dyn_temp (dsym) then do;
@@ -2156,9 +3064,9 @@ dcl	dlv			like val_info;
 		dfo = fixed (pl1rt_map_get (MAP_SYM_OFF, dsym), 31);
 		if dfo >= 0 then do;
 		     dfr = emit_frame_for_block ((dsym -> symbol.block_node));
-		     dtmp = emit_const_i64 (fixed (dfo, 63));
 		     dslot = fresh_reg ();
-		     call emit_ln (BUF_BODY, "    " || vreg (dslot) || " = ptr_add.i64 " || vreg (dfr) || ", " || vreg (dtmp));
+		     call emit_ln (BUF_BODY, "    " || vreg (dslot) || " = ptr_add.iptr "
+			|| vreg (dfr) || ", " || i2s (dfo) || " [inbounds]");
 		end;
 		else dslot = get_or_alloc_local_slot (dsym);
 
@@ -2173,19 +3081,19 @@ dcl	dlv			like val_info;
 		     else if r -> reference.c_length > 0 then
 			dlen = emit_const_i64 (fixed (r -> reference.c_length, 63));
 		     else dlen = slen;
-		     dc16 = emit_const_i64 (16);
 		     dneed = fresh_reg ();
-		     call emit_ln (BUF_BODY, "    " || vreg (dneed) || " = add.i64 " || vreg (dlen) || ", " || vreg (dc16));
+		     call emit_ln (BUF_BODY, "    " || vreg (dneed) || " = add.i64 " || vreg (dlen) || ", 16 [unsafe_s]");
 		     dbuf = fresh_reg ();
 		     call emit_ln (BUF_BODY, "    " || vreg (dbuf) || " = call @__pl1_alloc (" || vreg (dneed) || ")");
-		     call emit_ln (BUF_BODY, "    store.ptr " || vreg (dbuf) || ", " || vreg (dslot) || ", align " || i2s (ptr_bytes));
+		     call emit_ln (BUF_BODY, "    store.ptr " || vreg (dbuf) || ", " || vreg (dslot)
+			|| ", align " || i2s (clamp_align (ptr_bytes)));
 		     if dsym -> symbol.varying then do;
 			l32 = fresh_reg ();
 			call emit_ln (BUF_BODY, "    " || vreg (l32) || " = trunc.i32 " || vreg (slen));
-			call emit_ln (BUF_BODY, "    store.i32 " || vreg (l32) || ", " || vreg (dbuf) || ", align 1");
-			dtmp = emit_const_i64 (4);
+			call emit_ln (BUF_BODY, "    store.i32 " || vreg (l32) || ", " || vreg (dbuf)
+			     || ", align " || i2s (clamp_align (4)));
 			p2 = fresh_reg ();
-			call emit_ln (BUF_BODY, "    " || vreg (p2) || " = ptr_add.i64 " || vreg (dbuf) || ", " || vreg (dtmp));
+			call emit_ln (BUF_BODY, "    " || vreg (p2) || " = ptr_add.iptr " || vreg (dbuf) || ", 4 [inbounds]");
 			call emit_ln (BUF_BODY, "    call @__pl1_char_copy_pad (" || vreg (p2) || ", "
 			     || vreg (slen) || ", " || vreg (cv.reg) || ", " || vreg (slen) || ")");
 		     end;
@@ -2208,26 +3116,24 @@ dcl	dlv			like val_info;
 		     else if r -> reference.c_length > 0 then
 			dlen = emit_const_i64 (fixed (r -> reference.c_length, 63));
 		     else dlen = slen;
-		     dc7 = emit_const_i64 (7);
 		     dtmp = fresh_reg ();
-		     call emit_ln (BUF_BODY, "    " || vreg (dtmp) || " = add.i64 " || vreg (dlen) || ", " || vreg (dc7));
-		     dc8 = emit_const_i64 (8);
+		     call emit_ln (BUF_BODY, "    " || vreg (dtmp) || " = add.i64 " || vreg (dlen) || ", 7 [unsafe_s]");
 		     dneed = fresh_reg ();
-		     call emit_ln (BUF_BODY, "    " || vreg (dneed) || " = div_s.i64 " || vreg (dtmp) || ", " || vreg (dc8));
-		     dc16 = emit_const_i64 (16);
+		     call emit_ln (BUF_BODY, "    " || vreg (dneed) || " = div_s.i64 " || vreg (dtmp) || ", 8 [unsafe]");
 		     dtmp = fresh_reg ();
-		     call emit_ln (BUF_BODY, "    " || vreg (dtmp) || " = add.i64 " || vreg (dneed) || ", " || vreg (dc16));
+		     call emit_ln (BUF_BODY, "    " || vreg (dtmp) || " = add.i64 " || vreg (dneed) || ", 16 [unsafe_s]");
 		     dbuf = fresh_reg ();
 		     call emit_ln (BUF_BODY, "    " || vreg (dbuf) || " = call @__pl1_alloc (" || vreg (dtmp) || ")");
-		     call emit_ln (BUF_BODY, "    store.ptr " || vreg (dbuf) || ", " || vreg (dslot) || ", align " || i2s (ptr_bytes));
+		     call emit_ln (BUF_BODY, "    store.ptr " || vreg (dbuf) || ", " || vreg (dslot)
+			|| ", align " || i2s (clamp_align (ptr_bytes)));
 		     doff = emit_const_i64 (0);
 		     if dsym -> symbol.varying then do;
 			l32 = fresh_reg ();
 			call emit_ln (BUF_BODY, "    " || vreg (l32) || " = trunc.i32 " || vreg (slen));
-			call emit_ln (BUF_BODY, "    store.i32 " || vreg (l32) || ", " || vreg (dbuf) || ", align 1");
-			dtmp = emit_const_i64 (4);
+			call emit_ln (BUF_BODY, "    store.i32 " || vreg (l32) || ", " || vreg (dbuf)
+			     || ", align " || i2s (clamp_align (4)));
 			p2 = fresh_reg ();
-			call emit_ln (BUF_BODY, "    " || vreg (p2) || " = ptr_add.i64 " || vreg (dbuf) || ", " || vreg (dtmp));
+			call emit_ln (BUF_BODY, "    " || vreg (p2) || " = ptr_add.iptr " || vreg (dbuf) || ", 4 [inbounds]");
 			call emit_ln (BUF_BODY, "    call @__pl1_bit_copy (" || vreg (p2) || ", " || vreg (doff)
 			     || ", " || vreg (slen) || ", " || vreg (cv.reg) || ", " || vreg (soff) || ", " || vreg (slen) || ")");
 		     end;
@@ -2245,19 +3151,23 @@ dcl	dlv			like val_info;
 
 	if vk = VK_I32 then do;
 	     vr = coerce_to_i32 (vp);
-	     call emit_ln (BUF_BODY, "    store.i32 " || vreg (vr) || ", " || vreg (ai.ptr_reg) || ", align 1");
+	     al = align_min (ai.align_bytes, clamp_align (4));
+	     call emit_ln (BUF_BODY, "    store.i32 " || vreg (vr) || ", " || vreg (ai.ptr_reg) || ", align " || i2s (al));
 	end;
 	else if vk = VK_I64 then do;
 	     vr = coerce_to_i64 (vp);
-	     call emit_ln (BUF_BODY, "    store.i64 " || vreg (vr) || ", " || vreg (ai.ptr_reg) || ", align 1");
+	     al = align_min (ai.align_bytes, clamp_align (8));
+	     call emit_ln (BUF_BODY, "    store.i64 " || vreg (vr) || ", " || vreg (ai.ptr_reg) || ", align " || i2s (al));
 	end;
 	else if vk = VK_F32 then do;
 	     vr = coerce_to_f32 (vp);
-	     call emit_ln (BUF_BODY, "    store.f32 " || vreg (vr) || ", " || vreg (ai.ptr_reg) || ", align 1");
+	     al = align_min (ai.align_bytes, clamp_align (4));
+	     call emit_ln (BUF_BODY, "    store.f32 " || vreg (vr) || ", " || vreg (ai.ptr_reg) || ", align " || i2s (al));
 	end;
 	else if vk = VK_F64 then do;
 	     vr = coerce_to_f64 (vp);
-	     call emit_ln (BUF_BODY, "    store.f64 " || vreg (vr) || ", " || vreg (ai.ptr_reg) || ", align 1");
+	     al = align_min (ai.align_bytes, clamp_align (8));
+	     call emit_ln (BUF_BODY, "    store.f64 " || vreg (vr) || ", " || vreg (ai.ptr_reg) || ", align " || i2s (al));
 	end;
 	else if vk = VK_PTR then do;
 	     if vp -> val_info.kind = VK_PTR then vr = vp -> val_info.reg;
@@ -2267,7 +3177,8 @@ dcl	dlv			like val_info;
 		call emit_ln (BUF_BODY, "    " || vreg (vr) || " = inttoptr.ptr " || vreg (vp -> val_info.reg2));
 	     end;
 	     else vr = emit_const_null ();
-	     call emit_ln (BUF_BODY, "    store.ptr " || vreg (vr) || ", " || vreg (ai.ptr_reg) || ", align 1");
+	     al = align_min (ai.align_bytes, clamp_align (ptr_bytes));
+	     call emit_ln (BUF_BODY, "    store.ptr " || vreg (vr) || ", " || vreg (ai.ptr_reg) || ", align " || i2s (al));
 	end;
 	else if vk = VK_CHAR then do;
 	     call coerce_to_char (vp, addr (cv));
@@ -2282,7 +3193,8 @@ dcl	dlv			like val_info;
 		call emit_ln (BUF_BODY, "    " || vreg (clamped) || " = select.i64 " || vreg (cmp) || ", " || vreg (c_max) || ", " || vreg (slen));
 		l32 = fresh_reg ();
 		call emit_ln (BUF_BODY, "    " || vreg (l32) || " = trunc.i32 " || vreg (clamped));
-		call emit_ln (BUF_BODY, "    store.i32 " || vreg (l32) || ", " || vreg (ai.len_ptr_reg) || ", align 1");
+		al = align_min (ai.align_bytes, clamp_align (4));
+		call emit_ln (BUF_BODY, "    store.i32 " || vreg (l32) || ", " || vreg (ai.len_ptr_reg) || ", align " || i2s (al));
 		call emit_ln (BUF_BODY, "    call @__pl1_char_copy_pad (" || vreg (ai.ptr_reg) || ", "
 		     || vreg (clamped) || ", " || vreg (cv.reg) || ", " || vreg (clamped) || ")");
 	     end;
@@ -2294,6 +3206,32 @@ dcl	dlv			like val_info;
 	     end;
 	end;
 	else if vk = VK_BIT then do;
+	     /* Fast path: storing VK_BOOL into constant 1-bit non-varying destination (zero runtime calls!) */
+	     if vp -> val_info.kind = VK_BOOL & ^ai.is_varying & ai.len_reg < 0 & ai.const_len = 1
+		& ai.bit_off_reg < 0 & ai.bit_off >= 0 & ai.bit_off < 8 then do;
+		sh = 7 - ai.bit_off;
+		if ai.is_whole_byte & ai.bit_off = 0 then do;
+		     b_sh = fresh_reg ();
+		     call emit_ln (BUF_BODY, "    " || vreg (b_sh) || " = shl.i8 " || vreg (vp -> val_info.reg) || ", 7");
+		     call emit_ln (BUF_BODY, "    store.i8 " || vreg (b_sh) || ", " || vreg (ai.ptr_reg) || ", align 1");
+		end;
+		else do;
+		     bm = 255 - bit_mask_msb (ai.bit_off);
+		     b8 = fresh_reg ();
+		     call emit_ln (BUF_BODY, "    " || vreg (b8) || " = load.i8 " || vreg (ai.ptr_reg) || ", align 1");
+		     b_clr = fresh_reg ();
+		     call emit_ln (BUF_BODY, "    " || vreg (b_clr) || " = and.i8 " || vreg (b8) || ", " || i2s (bm));
+		     if sh > 0 then do;
+			b_sh = fresh_reg ();
+			call emit_ln (BUF_BODY, "    " || vreg (b_sh) || " = shl.i8 " || vreg (vp -> val_info.reg) || ", " || i2s (sh));
+		     end;
+		     else b_sh = vp -> val_info.reg;
+		     b_new = fresh_reg ();
+		     call emit_ln (BUF_BODY, "    " || vreg (b_new) || " = or.i8 " || vreg (b_clr) || ", " || vreg (b_sh));
+		     call emit_ln (BUF_BODY, "    store.i8 " || vreg (b_new) || ", " || vreg (ai.ptr_reg) || ", align 1");
+		end;
+		return;
+	     end;
 	     call coerce_to_bit (vp, max (ai.const_len, 1), addr (cv));
 	     if cv.bit_off_reg >= 0 then soff = cv.bit_off_reg;
 	     else soff = emit_const_i64 (fixed (cv.bit_off, 63));
@@ -2310,7 +3248,8 @@ dcl	dlv			like val_info;
 		call emit_ln (BUF_BODY, "    " || vreg (clamped) || " = select.i64 " || vreg (cmp) || ", " || vreg (c_max) || ", " || vreg (slen));
 		l32 = fresh_reg ();
 		call emit_ln (BUF_BODY, "    " || vreg (l32) || " = trunc.i32 " || vreg (clamped));
-		call emit_ln (BUF_BODY, "    store.i32 " || vreg (l32) || ", " || vreg (ai.len_ptr_reg) || ", align 1");
+		al = align_min (ai.align_bytes, clamp_align (4));
+		call emit_ln (BUF_BODY, "    store.i32 " || vreg (l32) || ", " || vreg (ai.len_ptr_reg) || ", align " || i2s (al));
 		call emit_ln (BUF_BODY, "    call @__pl1_bit_copy (" || vreg (ai.ptr_reg) || ", " || vreg (doff)
 		     || ", " || vreg (clamped) || ", " || vreg (cv.reg) || ", " || vreg (soff) || ", " || vreg (clamped) || ")");
 	     end;
@@ -2322,35 +3261,46 @@ dcl	dlv			like val_info;
 	     end;
 	end;
 	else if vk = VK_LABEL then do;
-	     call emit_ln (BUF_BODY, "    store.ptr " || vreg (vp -> val_info.reg) || ", " || vreg (ai.ptr_reg) || ", align 1");
-	     c_pb = emit_const_i64 (fixed (ptr_bytes, 63));
+	     al = align_min (ai.align_bytes, clamp_align (ptr_bytes));
+	     call emit_ln (BUF_BODY, "    store.ptr " || vreg (vp -> val_info.reg) || ", " || vreg (ai.ptr_reg) || ", align " || i2s (al));
 	     p2 = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (p2) || " = ptr_add.i64 " || vreg (ai.ptr_reg) || ", " || vreg (c_pb));
-	     call emit_ln (BUF_BODY, "    store.i32 " || vreg (vp -> val_info.reg2) || ", " || vreg (p2) || ", align 1");
+	     call emit_ln (BUF_BODY, "    " || vreg (p2) || " = ptr_add.iptr " || vreg (ai.ptr_reg) || ", " || i2s (ptr_bytes) || " [inbounds]");
+	     al = align_min (align_for_offset (ai.align_bytes, ptr_bytes), clamp_align (4));
+	     call emit_ln (BUF_BODY, "    store.i32 " || vreg (vp -> val_info.reg2) || ", " || vreg (p2) || ", align " || i2s (al));
 	end;
 	else if vk = VK_ENTRY then do;
-	     call emit_ln (BUF_BODY, "    store.ptr " || vreg (vp -> val_info.reg) || ", " || vreg (ai.ptr_reg) || ", align 1");
-	     c_pb = emit_const_i64 (fixed (ptr_bytes, 63));
+	     al = align_min (ai.align_bytes, clamp_align (ptr_bytes));
+	     call emit_ln (BUF_BODY, "    store.ptr " || vreg (vp -> val_info.reg) || ", " || vreg (ai.ptr_reg) || ", align " || i2s (al));
 	     p2 = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (p2) || " = ptr_add.i64 " || vreg (ai.ptr_reg) || ", " || vreg (c_pb));
-	     call emit_ln (BUF_BODY, "    store.ptr " || vreg (vp -> val_info.reg2) || ", " || vreg (p2) || ", align 1");
+	     call emit_ln (BUF_BODY, "    " || vreg (p2) || " = ptr_add.iptr " || vreg (ai.ptr_reg) || ", " || i2s (ptr_bytes) || " [inbounds]");
+	     al = align_min (align_for_offset (ai.align_bytes, ptr_bytes), clamp_align (ptr_bytes));
+	     call emit_ln (BUF_BODY, "    store.ptr " || vreg (vp -> val_info.reg2) || ", " || vreg (p2) || ", align " || i2s (al));
 	end;
 	else do; /* VK_AGG */
-	     if vp -> val_info.kind = VK_I32 then
-		call emit_ln (BUF_BODY, "    store.i32 " || vreg (vp -> val_info.reg) || ", " || vreg (ai.ptr_reg) || ", align 1");
-	     else if vp -> val_info.kind = VK_I64 then
-		call emit_ln (BUF_BODY, "    store.i64 " || vreg (vp -> val_info.reg) || ", " || vreg (ai.ptr_reg) || ", align 1");
-	     else if vp -> val_info.kind = VK_F32 then
-		call emit_ln (BUF_BODY, "    store.f32 " || vreg (vp -> val_info.reg) || ", " || vreg (ai.ptr_reg) || ", align 1");
-	     else if vp -> val_info.kind = VK_F64 then
-		call emit_ln (BUF_BODY, "    store.f64 " || vreg (vp -> val_info.reg) || ", " || vreg (ai.ptr_reg) || ", align 1");
-	     else if vp -> val_info.kind = VK_PTR then
-		call emit_ln (BUF_BODY, "    store.ptr " || vreg (vp -> val_info.reg) || ", " || vreg (ai.ptr_reg) || ", align 1");
+	     if vp -> val_info.kind = VK_I32 then do;
+		al = align_min (ai.align_bytes, clamp_align (4));
+		call emit_ln (BUF_BODY, "    store.i32 " || vreg (vp -> val_info.reg) || ", " || vreg (ai.ptr_reg) || ", align " || i2s (al));
+	     end;
+	     else if vp -> val_info.kind = VK_I64 then do;
+		al = align_min (ai.align_bytes, clamp_align (8));
+		call emit_ln (BUF_BODY, "    store.i64 " || vreg (vp -> val_info.reg) || ", " || vreg (ai.ptr_reg) || ", align " || i2s (al));
+	     end;
+	     else if vp -> val_info.kind = VK_F32 then do;
+		al = align_min (ai.align_bytes, clamp_align (4));
+		call emit_ln (BUF_BODY, "    store.f32 " || vreg (vp -> val_info.reg) || ", " || vreg (ai.ptr_reg) || ", align " || i2s (al));
+	     end;
+	     else if vp -> val_info.kind = VK_F64 then do;
+		al = align_min (ai.align_bytes, clamp_align (8));
+		call emit_ln (BUF_BODY, "    store.f64 " || vreg (vp -> val_info.reg) || ", " || vreg (ai.ptr_reg) || ", align " || i2s (al));
+	     end;
+	     else if vp -> val_info.kind = VK_PTR then do;
+		al = align_min (ai.align_bytes, clamp_align (ptr_bytes));
+		call emit_ln (BUF_BODY, "    store.ptr " || vreg (vp -> val_info.reg) || ", " || vreg (ai.ptr_reg) || ", align " || i2s (al));
+	     end;
 	     else if vp -> val_info.reg >= 0 then do;
 		sz = sym_byte_size ((r -> reference.symbol));
-		sz_r = emit_const_i64 (fixed (sz, 63));
 		call emit_ln (BUF_BODY, "    memcpy " || vreg (ai.ptr_reg) || ", " || vreg (vp -> val_info.reg)
-		     || ", " || vreg (sz_r) || ", align 1");
+		     || ", " || i2s (sz) || ", align 1");
 	     end;
 	end;
      end store_ref;
@@ -2368,6 +3318,11 @@ dcl	bo			fixed bin (31);
 dcl	bl			fixed bin (31);
 	k = vp -> val_info.kind;
 	if k = VK_I64 then return (vp -> val_info.reg);
+	if k = VK_BOOL then do;
+	     r = fresh_reg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r) || " = zext.i64 " || vreg (vp -> val_info.reg));
+	     return (r);
+	end;
 	if k = VK_I32 then do;
 	     r = fresh_reg ();
 	     if vp -> val_info.is_unsigned then
@@ -2378,12 +3333,12 @@ dcl	bl			fixed bin (31);
 	end;
 	if k = VK_F32 then do;
 	     r = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (r) || " = fptosi.i64 " || vreg (vp -> val_info.reg));
+	     call emit_ln (BUF_BODY, "    " || vreg (r) || " = fptosi.i64 " || vreg (vp -> val_info.reg) || " [unsafe]");
 	     return (r);
 	end;
 	if k = VK_F64 then do;
 	     r = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (r) || " = fptosi.i64 " || vreg (vp -> val_info.reg));
+	     call emit_ln (BUF_BODY, "    " || vreg (r) || " = fptosi.i64 " || vreg (vp -> val_info.reg) || " [unsafe]");
 	     return (r);
 	end;
 	if k = VK_BIT then do;
@@ -2418,6 +3373,16 @@ dcl	vp			ptr;
 dcl	i64r			fixed bin (31);
 dcl	r			fixed bin (31);
 	if vp -> val_info.kind = VK_I32 then return (vp -> val_info.reg);
+	if vp -> val_info.kind = VK_BOOL then do;
+	     r = fresh_reg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r) || " = zext.i32 " || vreg (vp -> val_info.reg));
+	     return (r);
+	end;
+	if vp -> val_info.kind = VK_F64 | vp -> val_info.kind = VK_F32 then do;
+	     r = fresh_reg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r) || " = fptosi.i32 " || vreg (vp -> val_info.reg) || " [unsafe]");
+	     return (r);
+	end;
 	i64r = coerce_to_i64 (vp);
 	r = fresh_reg ();
 	call emit_ln (BUF_BODY, "    " || vreg (r) || " = trunc.i32 " || vreg (i64r));
@@ -2446,6 +3411,11 @@ dcl	i64r			fixed bin (31);
 		|| vreg (vp -> val_info.reg) || ", " || vreg (bl) || ")");
 	     return (r);
 	end;
+	if k = VK_I32 & ^vp -> val_info.is_unsigned then do;
+	     r = fresh_reg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r) || " = sitofp.f64 " || vreg (vp -> val_info.reg));
+	     return (r);
+	end;
 	i64r = coerce_to_i64 (vp);
 	r = fresh_reg ();
 	call emit_ln (BUF_BODY, "    " || vreg (r) || " = sitofp.f64 " || vreg (i64r));
@@ -2472,8 +3442,8 @@ dcl	bo			fixed bin (31);
 dcl	bl			fixed bin (31);
 dcl	a			fixed bin (31);
 dcl	r			fixed bin (31);
-dcl	z			fixed bin (31);
 	k = vp -> val_info.kind;
+	if k = VK_BOOL then return (vp -> val_info.reg);
 	if k = VK_BIT then do;
 	     if vp -> val_info.bit_off_reg >= 0 then bo = vp -> val_info.bit_off_reg;
 	     else bo = emit_const_i64 (fixed (vp -> val_info.bit_off, 63));
@@ -2487,9 +3457,13 @@ dcl	z			fixed bin (31);
 	     return (r);
 	end;
 	if k = VK_PTR then do;
-	     z = emit_const_null ();
 	     r = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (r) || " = cmp_ne.ptr " || vreg (vp -> val_info.reg) || ", " || vreg (z));
+	     call emit_ln (BUF_BODY, "    " || vreg (r) || " = cmp_ne.ptr " || vreg (vp -> val_info.reg) || ", null");
+	     return (r);
+	end;
+	if k = VK_I32 then do;
+	     r = fresh_reg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r) || " = cmp_ne.i32 " || vreg (vp -> val_info.reg) || ", 0");
 	     return (r);
 	end;
 	a = coerce_to_i64 (vp);
@@ -2502,16 +3476,8 @@ make_bit1_val:
      proc (b_i8_reg, out_vp);
 dcl	b_i8_reg		fixed bin (31);
 dcl	out_vp			ptr;
-dcl	buf			fixed bin (31);
-dcl	z32			fixed bin (31);
-dcl	z0			fixed bin (31);
-	buf = hoist_alloca (4, 4);
-	z32 = fresh_reg ();
-	call emit_ln (BUF_BODY, "    " || vreg (z32) || " = zext.i32 " || vreg (b_i8_reg));
-	z0 = emit_const_i64 (0);
-	call emit_ln (BUF_BODY, "    call @__pl1_bit_set (" || vreg (buf) || ", " || vreg (z0) || ", " || vreg (z32) || ")");
-	out_vp -> val_info.kind = VK_BIT;
-	out_vp -> val_info.reg = buf;
+	out_vp -> val_info.kind = VK_BOOL;
+	out_vp -> val_info.reg = b_i8_reg;
 	out_vp -> val_info.reg2 = -1;
 	out_vp -> val_info.bit_off_reg = -1;
 	out_vp -> val_info.bit_off = 0;
@@ -2534,7 +3500,6 @@ dcl	bo			fixed bin (31);
 dcl	lreg			fixed bin (31);
 dcl	cl			fixed bin (31);
 dcl	iv_slot			fixed bin (31);
-dcl	z0			fixed bin (31);
 dcl	lhdr			fixed bin (31);
 dcl	lbody			fixed bin (31);
 dcl	ldone			fixed bin (31);
@@ -2550,6 +3515,17 @@ dcl	nx			fixed bin (31);
 	out_vp -> val_info = vp -> val_info;
 	k = vp -> val_info.kind;
 	if k = VK_CHAR then return;
+	if k = VK_BOOL then do;
+	     buf = hoist_alloca (4, 4);
+	     c8 = fresh_reg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (c8) || " = add.i8 " || vreg (vp -> val_info.reg) || ", 48");
+	     call emit_ln (BUF_BODY, "    store.i8 " || vreg (c8) || ", " || vreg (buf) || ", align 1");
+	     out_vp -> val_info.kind = VK_CHAR;
+	     out_vp -> val_info.reg = buf;
+	     out_vp -> val_info.len_reg = -1;
+	     out_vp -> val_info.const_len = 1;
+	     return;
+	end;
 	if k = VK_BIT then do;
 	     if vp -> val_info.bit_off_reg >= 0 then bo = vp -> val_info.bit_off_reg;
 	     else bo = emit_const_i64 (fixed (vp -> val_info.bit_off, 63));
@@ -2563,33 +3539,32 @@ dcl	nx			fixed bin (31);
 	     end;
 	     buf = hoist_alloca (cl + 8, 4);
 	     iv_slot = hoist_scalar ("i64", 8);
-	     z0 = emit_const_i64 (0);
-	     call emit_ln (BUF_BODY, "    store.i64 " || vreg (z0) || ", " || vreg (iv_slot) || ", align 8");
+	     call emit_ln (BUF_BODY, "    store.i64 0, " || vreg (iv_slot) || ", align " || i2s (clamp_align (8)));
 	     lhdr = fresh_lbl ();
 	     lbody = fresh_lbl ();
 	     ldone = fresh_lbl ();
 	     call emit_label (lhdr);
 	     ci = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (ci) || " = load.i64 " || vreg (iv_slot) || ", align 8");
+	     call emit_ln (BUF_BODY, "    " || vreg (ci) || " = load.i64 " || vreg (iv_slot) || ", align " || i2s (clamp_align (8)));
 	     cmp = fresh_reg ();
 	     call emit_ln (BUF_BODY, "    " || vreg (cmp) || " = cmp_lt_s.i64 " || vreg (ci) || ", " || vreg (lreg));
 	     call emit_ln (BUF_BODY, "    br " || vreg (cmp) || ", L" || i2s (lbody) || ", L" || i2s (ldone));
 	     cur_terminated = "1"b;
 	     call emit_label (lbody);
 	     bpos = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (bpos) || " = add.i64 " || vreg (bo) || ", " || vreg (ci));
+	     call emit_ln (BUF_BODY, "    " || vreg (bpos) || " = add.i64 " || vreg (bo) || ", " || vreg (ci) || " [unsafe_s]");
 	     bv = fresh_reg ();
 	     call emit_ln (BUF_BODY, "    " || vreg (bv) || " = call @__pl1_bit_get (" || vreg (vp -> val_info.reg) || ", " || vreg (bpos) || ")");
 	     c32 = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (c32) || " = add.i32 " || vreg (bv) || ", 48");
+	     call emit_ln (BUF_BODY, "    " || vreg (c32) || " = add.i32 " || vreg (bv) || ", 48 [unsafe_s]");
 	     c8 = fresh_reg ();
 	     call emit_ln (BUF_BODY, "    " || vreg (c8) || " = trunc.i8 " || vreg (c32));
 	     dp = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (dp) || " = ptr_add.i64 " || vreg (buf) || ", " || vreg (ci));
+	     call emit_ln (BUF_BODY, "    " || vreg (dp) || " = ptr_add.i64 " || vreg (buf) || ", " || vreg (ci) || " [inbounds]");
 	     call emit_ln (BUF_BODY, "    store.i8 " || vreg (c8) || ", " || vreg (dp) || ", align 1");
 	     nx = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (nx) || " = add.i64 " || vreg (ci) || ", 1");
-	     call emit_ln (BUF_BODY, "    store.i64 " || vreg (nx) || ", " || vreg (iv_slot) || ", align 8");
+	     call emit_ln (BUF_BODY, "    " || vreg (nx) || " = add.i64 " || vreg (ci) || ", 1 [unsafe_s]");
+	     call emit_ln (BUF_BODY, "    store.i64 " || vreg (nx) || ", " || vreg (iv_slot) || ", align " || i2s (clamp_align (8)));
 	     call emit_ln (BUF_BODY, "    jmp L" || i2s (lhdr));
 	     cur_terminated = "1"b;
 	     call emit_label (ldone);
@@ -2654,6 +3629,19 @@ dcl	nx			fixed bin (31);
 	out_vp -> val_info = vp -> val_info;
 	k = vp -> val_info.kind;
 	if k = VK_BIT then return;
+	if k = VK_BOOL then do;
+	     buf = hoist_alloca (4, 4);
+	     c8 = fresh_reg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (c8) || " = shl.i8 " || vreg (vp -> val_info.reg) || ", 7");
+	     call emit_ln (BUF_BODY, "    store.i8 " || vreg (c8) || ", " || vreg (buf) || ", align 1");
+	     out_vp -> val_info.kind = VK_BIT;
+	     out_vp -> val_info.reg = buf;
+	     out_vp -> val_info.bit_off_reg = -1;
+	     out_vp -> val_info.bit_off = 0;
+	     out_vp -> val_info.len_reg = -1;
+	     out_vp -> val_info.const_len = 1;
+	     return;
+	end;
 	if k = VK_CHAR then do;
 	     if vp -> val_info.len_reg >= 0 then do;
 		lreg = vp -> val_info.len_reg;
@@ -2666,21 +3654,20 @@ dcl	nx			fixed bin (31);
 	     nb = divide (bl + 7, 8, 31, 0) + 4;
 	     buf = hoist_alloca (nb, 4);
 	     iv_slot = hoist_scalar ("i64", 8);
-	     z0 = emit_const_i64 (0);
-	     call emit_ln (BUF_BODY, "    store.i64 " || vreg (z0) || ", " || vreg (iv_slot) || ", align 8");
+	     call emit_ln (BUF_BODY, "    store.i64 0, " || vreg (iv_slot) || ", align " || i2s (clamp_align (8)));
 	     lhdr = fresh_lbl ();
 	     lbody = fresh_lbl ();
 	     ldone = fresh_lbl ();
 	     call emit_label (lhdr);
 	     ci = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (ci) || " = load.i64 " || vreg (iv_slot) || ", align 8");
+	     call emit_ln (BUF_BODY, "    " || vreg (ci) || " = load.i64 " || vreg (iv_slot) || ", align " || i2s (clamp_align (8)));
 	     cmp = fresh_reg ();
 	     call emit_ln (BUF_BODY, "    " || vreg (cmp) || " = cmp_lt_s.i64 " || vreg (ci) || ", " || vreg (lreg));
 	     call emit_ln (BUF_BODY, "    br " || vreg (cmp) || ", L" || i2s (lbody) || ", L" || i2s (ldone));
 	     cur_terminated = "1"b;
 	     call emit_label (lbody);
 	     sp = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (sp) || " = ptr_add.i64 " || vreg (vp -> val_info.reg) || ", " || vreg (ci));
+	     call emit_ln (BUF_BODY, "    " || vreg (sp) || " = ptr_add.i64 " || vreg (vp -> val_info.reg) || ", " || vreg (ci) || " [inbounds]");
 	     c8 = fresh_reg ();
 	     call emit_ln (BUF_BODY, "    " || vreg (c8) || " = load.i8 " || vreg (sp) || ", align 1");
 	     is1 = fresh_reg ();
@@ -2689,8 +3676,8 @@ dcl	nx			fixed bin (31);
 	     call emit_ln (BUF_BODY, "    " || vreg (b32) || " = zext.i32 " || vreg (is1));
 	     call emit_ln (BUF_BODY, "    call @__pl1_bit_set (" || vreg (buf) || ", " || vreg (ci) || ", " || vreg (b32) || ")");
 	     nx = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (nx) || " = add.i64 " || vreg (ci) || ", 1");
-	     call emit_ln (BUF_BODY, "    store.i64 " || vreg (nx) || ", " || vreg (iv_slot) || ", align 8");
+	     call emit_ln (BUF_BODY, "    " || vreg (nx) || " = add.i64 " || vreg (ci) || ", 1 [unsafe_s]");
+	     call emit_ln (BUF_BODY, "    store.i64 " || vreg (nx) || ", " || vreg (iv_slot) || ", align " || i2s (clamp_align (8)));
 	     call emit_ln (BUF_BODY, "    jmp L" || i2s (lhdr));
 	     cur_terminated = "1"b;
 	     call emit_label (ldone);
@@ -2724,14 +3711,15 @@ dcl	nx			fixed bin (31);
 /* ========================================================================= */
 
 emit_pl1_call:
-     proc (mangled, env_r, args_r, descs_r, nargs_r);
+     proc (mangled, env_r, args_r, descs_r, nargs_r, callee_can_unwind);
 dcl	mangled			char (*);
 dcl	env_r			fixed bin (31);
 dcl	args_r			fixed bin (31);
 dcl	descs_r			fixed bin (31);
 dcl	nargs_r			fixed bin (31);
+dcl	callee_can_unwind	bit (1) aligned;
 dcl	lok			fixed bin (31);
-	if cur_has_catch then do;
+	if cur_has_catch & callee_can_unwind then do;
 	     lok = fresh_lbl ();
 	     call emit_ln (BUF_BODY, "    invoke @" || mangled || " (" || vreg (env_r) || ", "
 		|| vreg (args_r) || ", " || vreg (descs_r) || ", " || vreg (nargs_r)
@@ -2948,14 +3936,16 @@ dcl	is_var_op		bit (1) aligned;
 		     end;
 		end;
 		else if arg_p -> node.type = label_node then do;
-		     /* Pass label constant as 16-byte {frame, label_id} struct */
+		     /* Pass label constant as 2*ptr_bytes {frame, label_id} struct */
 		     call load_ref (arg_p, addr (av));
 		     slot_b = hoist_alloca (ptr_bytes * 2, ptr_bytes);
-		     call emit_ln (BUF_BODY, "    store.ptr " || vreg (av.reg) || ", " || vreg (slot_b) || ", align " || i2s (ptr_bytes));
-		     off_r = emit_const_i64 (fixed (ptr_bytes, 63));
+		     call emit_ln (BUF_BODY, "    store.ptr " || vreg (av.reg) || ", " || vreg (slot_b)
+			|| ", align " || i2s (clamp_align (ptr_bytes)));
 		     slot_p = fresh_reg ();
-		     call emit_ln (BUF_BODY, "    " || vreg (slot_p) || " = ptr_add.i64 " || vreg (slot_b) || ", " || vreg (off_r));
-		     call emit_ln (BUF_BODY, "    store.i32 " || vreg (av.reg2) || ", " || vreg (slot_p) || ", align 4");
+		     call emit_ln (BUF_BODY, "    " || vreg (slot_p) || " = ptr_add.iptr "
+			|| vreg (slot_b) || ", " || i2s (ptr_bytes) || " [inbounds]");
+		     call emit_ln (BUF_BODY, "    store.i32 " || vreg (av.reg2) || ", " || vreg (slot_p)
+			|| ", align " || i2s (align_min (clamp_align (ptr_bytes), clamp_align (4))));
 		     ap = slot_b;
 		end;
 		else do;
@@ -2976,32 +3966,60 @@ dcl	is_var_op		bit (1) aligned;
 		     if av.kind = VK_I32 | av.kind = VK_I64 | av.kind = VK_F32
 			| av.kind = VK_F64 | av.kind = VK_PTR
 			| av.kind = VK_LABEL | av.kind = VK_ENTRY then do;
-			slot_b = hoist_alloca (16, 8);
-			if av.kind = VK_I32 then
-			     call emit_ln (BUF_BODY, "    store.i32 " || vreg (av.reg) || ", " || vreg (slot_b) || ", align 4");
-			else if av.kind = VK_I64 then
-			     call emit_ln (BUF_BODY, "    store.i64 " || vreg (av.reg) || ", " || vreg (slot_b) || ", align 8");
-			else if av.kind = VK_F64 then
-			     call emit_ln (BUF_BODY, "    store.f64 " || vreg (av.reg) || ", " || vreg (slot_b) || ", align 8");
-			else if av.kind = VK_F32 then
-			     call emit_ln (BUF_BODY, "    store.f32 " || vreg (av.reg) || ", " || vreg (slot_b) || ", align 4");
-			else if av.kind = VK_PTR then
-			     call emit_ln (BUF_BODY, "    store.ptr " || vreg (av.reg) || ", " || vreg (slot_b) || ", align " || i2s (ptr_bytes));
+			if av.kind = VK_I32 then do;
+			     slot_b = hoist_scalar ("i32", 4);
+			     call emit_ln (BUF_BODY, "    store.i32 " || vreg (av.reg) || ", " || vreg (slot_b)
+				|| ", align " || i2s (clamp_align (4)));
+			end;
+			else if av.kind = VK_I64 then do;
+			     slot_b = hoist_scalar ("i64", 8);
+			     call emit_ln (BUF_BODY, "    store.i64 " || vreg (av.reg) || ", " || vreg (slot_b)
+				|| ", align " || i2s (clamp_align (8)));
+			end;
+			else if av.kind = VK_F64 then do;
+			     slot_b = hoist_scalar ("f64", 8);
+			     call emit_ln (BUF_BODY, "    store.f64 " || vreg (av.reg) || ", " || vreg (slot_b)
+				|| ", align " || i2s (clamp_align (8)));
+			end;
+			else if av.kind = VK_F32 then do;
+			     slot_b = hoist_scalar ("f32", 4);
+			     call emit_ln (BUF_BODY, "    store.f32 " || vreg (av.reg) || ", " || vreg (slot_b)
+				|| ", align " || i2s (clamp_align (4)));
+			end;
+			else if av.kind = VK_PTR then do;
+			     slot_b = hoist_scalar ("ptr", ptr_bytes);
+			     call emit_ln (BUF_BODY, "    store.ptr " || vreg (av.reg) || ", " || vreg (slot_b)
+				|| ", align " || i2s (clamp_align (ptr_bytes)));
+			end;
 			else if av.kind = VK_LABEL then do;
-			     call emit_ln (BUF_BODY, "    store.ptr " || vreg (av.reg) || ", " || vreg (slot_b) || ", align " || i2s (ptr_bytes));
-			     off_r = emit_const_i64 (fixed (ptr_bytes, 63));
+			     slot_b = hoist_alloca (ptr_bytes * 2, ptr_bytes);
+			     call emit_ln (BUF_BODY, "    store.ptr " || vreg (av.reg) || ", " || vreg (slot_b)
+				|| ", align " || i2s (clamp_align (ptr_bytes)));
 			     slot_p = fresh_reg ();
-			     call emit_ln (BUF_BODY, "    " || vreg (slot_p) || " = ptr_add.i64 " || vreg (slot_b) || ", " || vreg (off_r));
-			     call emit_ln (BUF_BODY, "    store.i32 " || vreg (av.reg2) || ", " || vreg (slot_p) || ", align 4");
+			     call emit_ln (BUF_BODY, "    " || vreg (slot_p) || " = ptr_add.iptr "
+				|| vreg (slot_b) || ", " || i2s (ptr_bytes) || " [inbounds]");
+			     call emit_ln (BUF_BODY, "    store.i32 " || vreg (av.reg2) || ", " || vreg (slot_p)
+				|| ", align " || i2s (align_min (clamp_align (ptr_bytes), clamp_align (4))));
 			end;
 			else do; /* VK_ENTRY */
-			     call emit_ln (BUF_BODY, "    store.ptr " || vreg (av.reg) || ", " || vreg (slot_b) || ", align " || i2s (ptr_bytes));
-			     off_r = emit_const_i64 (fixed (ptr_bytes, 63));
+			     slot_b = hoist_alloca (ptr_bytes * 2, ptr_bytes);
+			     call emit_ln (BUF_BODY, "    store.ptr " || vreg (av.reg) || ", " || vreg (slot_b)
+				|| ", align " || i2s (clamp_align (ptr_bytes)));
 			     slot_p = fresh_reg ();
-			     call emit_ln (BUF_BODY, "    " || vreg (slot_p) || " = ptr_add.i64 " || vreg (slot_b) || ", " || vreg (off_r));
-			     call emit_ln (BUF_BODY, "    store.ptr " || vreg (av.reg2) || ", " || vreg (slot_p) || ", align " || i2s (ptr_bytes));
+			     call emit_ln (BUF_BODY, "    " || vreg (slot_p) || " = ptr_add.iptr "
+				|| vreg (slot_b) || ", " || i2s (ptr_bytes) || " [inbounds]");
+			     call emit_ln (BUF_BODY, "    store.ptr " || vreg (av.reg2) || ", " || vreg (slot_p)
+				|| ", align " || i2s (clamp_align (ptr_bytes)));
 			end;
 			ap = slot_b;
+		     end;
+		     else if av.kind = VK_BOOL & ^is_var_op then do;
+			slot_b = hoist_alloca (4, 4);
+			t1 = fresh_reg ();
+			call emit_ln (BUF_BODY, "    " || vreg (t1) || " = shl.i8 " || vreg (av.reg) || ", 7");
+			call emit_ln (BUF_BODY, "    store.i8 " || vreg (t1) || ", " || vreg (slot_b) || ", align 1");
+			ap = slot_b;
+			desc_r = emit_const_i64 (1);
 		     end;
 		     else if av.kind = VK_BIT & ^is_var_op then do;
 			if av.len_reg >= 0 then slen = av.len_reg;
@@ -3014,15 +4032,12 @@ dcl	is_var_op		bit (1) aligned;
 			     slot_b = hoist_alloca (nb, 8);
 			end;
 			else do;
-			     c_tmp = emit_const_i64 (7);
 			     t1 = fresh_reg ();
-			     call emit_ln (BUF_BODY, "    " || vreg (t1) || " = add.i64 " || vreg (slen) || ", " || vreg (c_tmp));
-			     c_tmp = emit_const_i64 (3);
+			     call emit_ln (BUF_BODY, "    " || vreg (t1) || " = add.i64 " || vreg (slen) || ", 7 [unsafe_s]");
 			     t2 = fresh_reg ();
-			     call emit_ln (BUF_BODY, "    " || vreg (t2) || " = shr.i64 " || vreg (t1) || ", " || vreg (c_tmp));
-			     c_tmp = emit_const_i64 (8);
+			     call emit_ln (BUF_BODY, "    " || vreg (t2) || " = shr.i64 " || vreg (t1) || ", 3");
 			     nb_r = fresh_reg ();
-			     call emit_ln (BUF_BODY, "    " || vreg (nb_r) || " = add.i64 " || vreg (t2) || ", " || vreg (c_tmp));
+			     call emit_ln (BUF_BODY, "    " || vreg (nb_r) || " = add.i64 " || vreg (t2) || ", 8 [unsafe_s]");
 			     slot_b = fresh_reg ();
 			     call emit_ln (BUF_BODY, "    " || vreg (slot_b) || " = call @__pl1_alloc (" || vreg (nb_r) || ")");
 			end;
@@ -3042,9 +4057,8 @@ dcl	is_var_op		bit (1) aligned;
 			     slot_b = hoist_alloca (nb, 8);
 			end;
 			else do;
-			     c_tmp = emit_const_i64 (8);
 			     nb_r = fresh_reg ();
-			     call emit_ln (BUF_BODY, "    " || vreg (nb_r) || " = add.i64 " || vreg (slen) || ", " || vreg (c_tmp));
+			     call emit_ln (BUF_BODY, "    " || vreg (nb_r) || " = add.i64 " || vreg (slen) || ", 8 [unsafe_s]");
 			     slot_b = fresh_reg ();
 			     call emit_ln (BUF_BODY, "    " || vreg (slot_b) || " = call @__pl1_alloc (" || vreg (nb_r) || ")");
 			end;
@@ -3077,15 +4091,23 @@ dcl	is_var_op		bit (1) aligned;
 		     end;
 		end;
 
-		off_r = emit_const_i64 (fixed ((i - 1) * ptr_bytes, 63));
-		slot_p = fresh_reg ();
-		call emit_ln (BUF_BODY, "    " || vreg (slot_p) || " = ptr_add.i64 " || vreg (args_arr) || ", " || vreg (off_r));
-		call emit_ln (BUF_BODY, "    store.ptr " || vreg (ap) || ", " || vreg (slot_p) || ", align " || i2s (ptr_bytes));
+		if i = 1 then slot_p = args_arr;
+		else do;
+		     slot_p = fresh_reg ();
+		     call emit_ln (BUF_BODY, "    " || vreg (slot_p) || " = ptr_add.iptr "
+			|| vreg (args_arr) || ", " || i2s ((i - 1) * ptr_bytes) || " [inbounds]");
+		end;
+		call emit_ln (BUF_BODY, "    store.ptr " || vreg (ap) || ", " || vreg (slot_p)
+		     || ", align " || i2s (clamp_align (ptr_bytes)));
 
-		off_r = emit_const_i64 (fixed ((i - 1) * 8, 63));
-		slot_p = fresh_reg ();
-		call emit_ln (BUF_BODY, "    " || vreg (slot_p) || " = ptr_add.i64 " || vreg (descs_arr) || ", " || vreg (off_r));
-		call emit_ln (BUF_BODY, "    store.i64 " || vreg (desc_r) || ", " || vreg (slot_p) || ", align 8");
+		if i = 1 then slot_p = descs_arr;
+		else do;
+		     slot_p = fresh_reg ();
+		     call emit_ln (BUF_BODY, "    " || vreg (slot_p) || " = ptr_add.iptr "
+			|| vreg (descs_arr) || ", " || i2s ((i - 1) * 8) || " [inbounds]");
+		end;
+		call emit_ln (BUF_BODY, "    store.i64 " || vreg (desc_r) || ", " || vreg (slot_p)
+		     || ", align " || i2s (clamp_align (8)));
 	     end;
 	end;
 	else do;
@@ -3103,12 +4125,18 @@ dcl	is_var_op		bit (1) aligned;
 		     if csym -> symbol.equivalence = null then do;
 			call decl_extern_proc (mangled);
 			env_r = emit_const_null ();
+			call emit_pl1_call (mangled, env_r, args_arr, descs_arr, c_nargs, "1"b);
 		     end;
-		     else if csym -> symbol.equivalence -> block.block_type = external_procedure then
+		     else if csym -> symbol.equivalence -> block.block_type = external_procedure then do;
 			env_r = emit_const_null ();
-		     else
+			call emit_pl1_call (mangled, env_r, args_arr, descs_arr, c_nargs,
+			     has_blk_flag ((csym -> symbol.equivalence), BLK_FLAG_CAN_UNWIND));
+		     end;
+		     else do;
 			env_r = emit_frame_for_block ((csym -> symbol.equivalence -> block.father));
-		     call emit_pl1_call (mangled, env_r, args_arr, descs_arr, c_nargs);
+			call emit_pl1_call (mangled, env_r, args_arr, descs_arr, c_nargs,
+			     has_blk_flag ((csym -> symbol.equivalence), BLK_FLAG_CAN_UNWIND));
+		     end;
 		     goto done_call;
 		end;
 	     end;
@@ -3259,7 +4287,7 @@ dcl	st_kind			fixed bin (31);
 	     call eval_expr (op4, addr (v2));
 	     a = coerce_to_i64 (addr (v2));
 	     r2 = hoist_scalar ("i64", 8);
-	     call emit_ln (BUF_BODY, "    store.i64 " || vreg (a) || ", " || vreg (r2) || ", align 8");
+	     call emit_ln (BUF_BODY, "    store.i64 " || vreg (a) || ", " || vreg (r2) || ", align " || i2s (clamp_align (8)));
 	     l_hdr = fresh_lbl ();
 	     l_body = fresh_lbl ();
 	     l_done = fresh_lbl ();
@@ -3267,7 +4295,7 @@ dcl	st_kind			fixed bin (31);
 	     call load_ref (op2, addr (v1));
 	     a = coerce_to_i64 (addr (v1));
 	     b = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (b) || " = load.i64 " || vreg (r2) || ", align 8");
+	     call emit_ln (BUF_BODY, "    " || vreg (b) || " = load.i64 " || vreg (r2) || ", align " || i2s (clamp_align (8)));
 	     cmp_r = fresh_reg ();
 	     call emit_ln (BUF_BODY, "    " || vreg (cmp_r) || " = cmp_le_s.i64 " || vreg (a) || ", " || vreg (b));
 	     call emit_ln (BUF_BODY, "    br " || vreg (cmp_r) || ", L" || i2s (l_body) || ", L" || i2s (l_done));
@@ -3276,9 +4304,8 @@ dcl	st_kind			fixed bin (31);
 	     call eval_expr (op1, addr (v3));
 	     call load_ref (op2, addr (v1));
 	     a = coerce_to_i64 (addr (v1));
-	     c1 = emit_const_i64 (1);
 	     r = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (r) || " = add.i64 " || vreg (a) || ", " || vreg (c1));
+	     call emit_ln (BUF_BODY, "    " || vreg (r) || " = add.i64 " || vreg (a) || ", 1 [unsafe_s]");
 	     v1.kind = VK_I64;
 	     v1.reg = r;
 	     call store_ref (op2, addr (v1));
@@ -3298,38 +4325,143 @@ dcl	st_kind			fixed bin (31);
 
 	/* --- Parameter & Descriptor Pointers --- */
 	if opc = param_ptr | opc = param_desc_ptr then do;
-	     /* opnd(2) = 1-based param index (const ref), opnd(3) = target block */
-	     call eval_expr (op2, addr (v2));
-	     a = coerce_to_i64 (addr (v2));
-	     c1 = emit_const_i64 (1);
-	     b = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (b) || " = sub.i64 " || vreg (a) || ", " || vreg (c1));
-	     fr = emit_frame_for_block (op3);
-	     if opc = param_ptr then do;
-		off_r = emit_const_i64 (fixed (ptr_bytes, 63));
-		p_r = fresh_reg ();
-		call emit_ln (BUF_BODY, "    " || vreg (p_r) || " = ptr_add.i64 " || vreg (fr) || ", " || vreg (off_r));
-		r = fresh_reg ();
-		call emit_ln (BUF_BODY, "    " || vreg (r) || " = load.ptr " || vreg (p_r) || ", align " || i2s (ptr_bytes));
-		c = emit_const_i64 (fixed (ptr_bytes, 63));
-		r2 = fresh_reg ();
-		call emit_ln (BUF_BODY, "    " || vreg (r2) || " = mul.i64 " || vreg (b) || ", " || vreg (c));
-		p_r = fresh_reg ();
-		call emit_ln (BUF_BODY, "    " || vreg (p_r) || " = ptr_add.i64 " || vreg (r) || ", " || vreg (r2));
-		res_r = fresh_reg ();
-		call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = load.ptr " || vreg (p_r) || ", align " || i2s (ptr_bytes));
+	     /* opnd(2) = 1-based param index (usually const ref), opnd(3) = target block */
+	     idx_v = -1;
+	     if op2 ^= null then do;
+		if op2 -> node.type = reference_node then do;
+		     if op2 -> reference.symbol ^= null then do;
+			if op2 -> reference.symbol -> node.type = symbol_node then do;
+			     if op2 -> reference.symbol -> symbol.constant
+				& op2 -> reference.symbol -> symbol.initial ^= null
+				& op2 -> reference.qualifier = null & op2 -> reference.offset = null
+				& op2 -> reference.c_offset = 0 then do;
+				idx_v = pl1rt_read_i32 ((op2 -> reference.symbol -> symbol.initial), 0) - 1;
+			     end;
+			end;
+		     end;
+		end;
+	     end;
+
+	     if op3 = null | op3 = cur_blk then do;
+		/* Read directly from SSA noalias %__args / %__descs parameters! */
+		if opc = param_ptr then do;
+		     if idx_v >= 0 then do;
+			if idx_v = 0 then do;
+			     res_r = fresh_reg ();
+			     call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = load.ptr %__args, align "
+				|| i2s (clamp_align (ptr_bytes)));
+			end;
+			else do;
+			     p_r = fresh_reg ();
+			     call emit_ln (BUF_BODY, "    " || vreg (p_r) || " = ptr_add.iptr %__args, "
+				|| i2s (idx_v * ptr_bytes) || " [inbounds]");
+			     res_r = fresh_reg ();
+			     call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = load.ptr " || vreg (p_r)
+				|| ", align " || i2s (clamp_align (ptr_bytes)));
+			end;
+		     end;
+		     else do;
+			call eval_expr (op2, addr (v2));
+			a = coerce_to_i64 (addr (v2));
+			b = fresh_reg ();
+			call emit_ln (BUF_BODY, "    " || vreg (b) || " = sub.i64 " || vreg (a) || ", 1 [unsafe_s]");
+			r2 = fresh_reg ();
+			call emit_ln (BUF_BODY, "    " || vreg (r2) || " = mul.i64 " || vreg (b) || ", "
+			     || i2s (ptr_bytes) || " [unsafe_s]");
+			p_r = fresh_reg ();
+			call emit_ln (BUF_BODY, "    " || vreg (p_r) || " = ptr_add.i64 %__args, "
+			     || vreg (r2) || " [inbounds]");
+			res_r = fresh_reg ();
+			call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = load.ptr " || vreg (p_r)
+			     || ", align " || i2s (clamp_align (ptr_bytes)));
+		     end;
+		end;
+		else do;
+		     if idx_v >= 0 then do;
+			if idx_v = 0 then do;
+			     res_r = fresh_reg ();
+			     call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = copy.ptr %__descs");
+			end;
+			else do;
+			     res_r = fresh_reg ();
+			     call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = ptr_add.iptr %__descs, "
+				|| i2s (idx_v * 8) || " [inbounds]");
+			end;
+		     end;
+		     else do;
+			call eval_expr (op2, addr (v2));
+			a = coerce_to_i64 (addr (v2));
+			b = fresh_reg ();
+			call emit_ln (BUF_BODY, "    " || vreg (b) || " = sub.i64 " || vreg (a) || ", 1 [unsafe_s]");
+			r2 = fresh_reg ();
+			call emit_ln (BUF_BODY, "    " || vreg (r2) || " = mul.i64 " || vreg (b) || ", 8 [unsafe_s]");
+			res_r = fresh_reg ();
+			call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = ptr_add.i64 %__descs, "
+			     || vreg (r2) || " [inbounds]");
+		     end;
+		end;
 	     end;
 	     else do;
-		off_r = emit_const_i64 (fixed (ptr_bytes * 2, 63));
-		p_r = fresh_reg ();
-		call emit_ln (BUF_BODY, "    " || vreg (p_r) || " = ptr_add.i64 " || vreg (fr) || ", " || vreg (off_r));
-		r = fresh_reg ();
-		call emit_ln (BUF_BODY, "    " || vreg (r) || " = load.ptr " || vreg (p_r) || ", align " || i2s (ptr_bytes));
-		c = emit_const_i64 (8);
-		r2 = fresh_reg ();
-		call emit_ln (BUF_BODY, "    " || vreg (r2) || " = mul.i64 " || vreg (b) || ", " || vreg (c));
-		res_r = fresh_reg ();
-		call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = ptr_add.i64 " || vreg (r) || ", " || vreg (r2));
+		/* Access enclosing block's parameter via static link */
+		fr = emit_frame_for_block (op3);
+		if opc = param_ptr then do;
+		     p_r = fresh_reg ();
+		     call emit_ln (BUF_BODY, "    " || vreg (p_r) || " = ptr_add.iptr "
+			|| vreg (fr) || ", " || i2s (ptr_bytes) || " [inbounds]");
+		     r = fresh_reg ();
+		     call emit_ln (BUF_BODY, "    " || vreg (r) || " = load.ptr " || vreg (p_r)
+			|| ", align " || i2s (clamp_align (ptr_bytes)));
+		     if idx_v >= 0 then do;
+			if idx_v = 0 then p_r = r;
+			else do;
+			     p_r = fresh_reg ();
+			     call emit_ln (BUF_BODY, "    " || vreg (p_r) || " = ptr_add.iptr "
+				|| vreg (r) || ", " || i2s (idx_v * ptr_bytes) || " [inbounds]");
+			end;
+		     end;
+		     else do;
+			call eval_expr (op2, addr (v2));
+			a = coerce_to_i64 (addr (v2));
+			b = fresh_reg ();
+			call emit_ln (BUF_BODY, "    " || vreg (b) || " = sub.i64 " || vreg (a) || ", 1 [unsafe_s]");
+			r2 = fresh_reg ();
+			call emit_ln (BUF_BODY, "    " || vreg (r2) || " = mul.i64 " || vreg (b) || ", "
+			     || i2s (ptr_bytes) || " [unsafe_s]");
+			p_r = fresh_reg ();
+			call emit_ln (BUF_BODY, "    " || vreg (p_r) || " = ptr_add.i64 "
+			     || vreg (r) || ", " || vreg (r2) || " [inbounds]");
+		     end;
+		     res_r = fresh_reg ();
+		     call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = load.ptr " || vreg (p_r)
+			|| ", align " || i2s (clamp_align (ptr_bytes)));
+		end;
+		else do;
+		     p_r = fresh_reg ();
+		     call emit_ln (BUF_BODY, "    " || vreg (p_r) || " = ptr_add.iptr "
+			|| vreg (fr) || ", " || i2s (ptr_bytes * 2) || " [inbounds]");
+		     r = fresh_reg ();
+		     call emit_ln (BUF_BODY, "    " || vreg (r) || " = load.ptr " || vreg (p_r)
+			|| ", align " || i2s (clamp_align (ptr_bytes)));
+		     if idx_v >= 0 then do;
+			if idx_v = 0 then res_r = r;
+			else do;
+			     res_r = fresh_reg ();
+			     call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = ptr_add.iptr "
+				|| vreg (r) || ", " || i2s (idx_v * 8) || " [inbounds]");
+			end;
+		     end;
+		     else do;
+			call eval_expr (op2, addr (v2));
+			a = coerce_to_i64 (addr (v2));
+			b = fresh_reg ();
+			call emit_ln (BUF_BODY, "    " || vreg (b) || " = sub.i64 " || vreg (a) || ", 1 [unsafe_s]");
+			r2 = fresh_reg ();
+			call emit_ln (BUF_BODY, "    " || vreg (r2) || " = mul.i64 " || vreg (b) || ", 8 [unsafe_s]");
+			res_r = fresh_reg ();
+			call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = ptr_add.i64 "
+			     || vreg (r) || ", " || vreg (r2) || " [inbounds]");
+		     end;
+		end;
 	     end;
 	     out_vp -> val_info.kind = VK_PTR;
 	     out_vp -> val_info.reg = res_r;
@@ -3343,21 +4475,22 @@ dcl	st_kind			fixed bin (31);
 		if op2 -> node.type = reference_node then do;
 		     call emit_ref_addr (op2, addr (ai2));
 		     r = fresh_reg ();
-		     call emit_ln (BUF_BODY, "    " || vreg (r) || " = load.i64 " || vreg (ai2.ptr_reg) || ", align 1");
+		     call emit_ln (BUF_BODY, "    " || vreg (r) || " = load.i64 " || vreg (ai2.ptr_reg)
+			|| ", align " || i2s (align_min (ai2.align_bytes, clamp_align (8))));
 		end;
 		else do;
 		     call eval_expr (op2, addr (v2));
 		     if v2.kind = VK_PTR then do;
 			r = fresh_reg ();
-			call emit_ln (BUF_BODY, "    " || vreg (r) || " = load.i64 " || vreg (v2.reg) || ", align 1");
+			call emit_ln (BUF_BODY, "    " || vreg (r) || " = load.i64 " || vreg (v2.reg)
+			     || ", align " || i2s (clamp_align (8)));
 		     end;
 		     else r = coerce_to_i64 (addr (v2));
 		end;
 	     end;
 	     else r = emit_const_i64 (0);
-	     c = emit_const_i64 (16777215); /* 0xFFFFFF */
 	     r2 = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (r2) || " = and.i64 " || vreg (r) || ", " || vreg (c));
+	     call emit_ln (BUF_BODY, "    " || vreg (r2) || " = and.i64 " || vreg (r) || ", 16777215");
 	     res_r = fresh_reg ();
 	     call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = trunc.i32 " || vreg (r2));
 	     out_vp -> val_info.kind = VK_I32;
@@ -3381,9 +4514,39 @@ dcl	st_kind			fixed bin (31);
 
 	/* --- Assignments & Data Movement --- */
 	if opc = assign | opc = assign_size_ck | opc = assign_round then do;
+	     if try_emit_narrow_i32_assign (op1, op2, out_vp) then return;
 	     call eval_expr (op2, addr (v2));
 	     call store_ref (op1, addr (v2));
-	     call load_ref (op1, out_vp);
+	     rk = ref_val_kind (op1);
+	     if rk = VK_I32 then do;
+		out_vp -> val_info.kind = VK_I32;
+		out_vp -> val_info.reg = coerce_to_i32 (addr (v2));
+		if op1 ^= null then do;
+		     if op1 -> node.type = reference_node & op1 -> reference.symbol ^= null then
+			out_vp -> val_info.is_unsigned = op1 -> reference.symbol -> symbol.unsigned;
+		end;
+	     end;
+	     else if rk = VK_I64 then do;
+		out_vp -> val_info.kind = VK_I64;
+		out_vp -> val_info.reg = coerce_to_i64 (addr (v2));
+		if op1 ^= null then do;
+		     if op1 -> node.type = reference_node & op1 -> reference.symbol ^= null then
+			out_vp -> val_info.is_unsigned = op1 -> reference.symbol -> symbol.unsigned;
+		end;
+	     end;
+	     else if rk = VK_F32 then do;
+		out_vp -> val_info.kind = VK_F32;
+		out_vp -> val_info.reg = coerce_to_f32 (addr (v2));
+	     end;
+	     else if rk = VK_F64 then do;
+		out_vp -> val_info.kind = VK_F64;
+		out_vp -> val_info.reg = coerce_to_f64 (addr (v2));
+	     end;
+	     else if rk = VK_PTR & v2.kind = VK_PTR then do;
+		out_vp -> val_info.kind = VK_PTR;
+		out_vp -> val_info.reg = v2.reg;
+	     end;
+	     else call load_ref (op1, out_vp);
 	     return;
 	end;
 
@@ -3425,16 +4588,42 @@ dcl	st_kind			fixed bin (31);
 	if opc = copy_words | opc = copy_string then do;
 	     call emit_ref_addr (op1, addr (ai1));
 	     call emit_ref_addr (op2, addr (ai2));
-	     call eval_expr (op3, addr (v3));
-	     a = coerce_to_i64 (addr (v3));
 	     if opc = copy_words then do;
-		c = emit_const_i64 (4);
-		b = fresh_reg ();
-		call emit_ln (BUF_BODY, "    " || vreg (b) || " = mul.i64 " || vreg (a) || ", " || vreg (c));
-		call emit_ln (BUF_BODY, "    memcpy " || vreg (ai1.ptr_reg) || ", " || vreg (ai2.ptr_reg)
-		     || ", " || vreg (b) || ", align 1");
+		/* If word count is a compile-time constant, emit inline immediate byte count
+		   so lower_aggregates expands <= 64-byte copies inline and enables SROA! */
+		idx_v = -1;
+		if op3 ^= null then do;
+		     if op3 -> node.type = reference_node then do;
+			if op3 -> reference.symbol ^= null then do;
+			     if op3 -> reference.symbol -> node.type = symbol_node then do;
+				if op3 -> reference.symbol -> symbol.constant
+				     & op3 -> reference.symbol -> symbol.initial ^= null
+				     & op3 -> reference.qualifier = null & op3 -> reference.offset = null
+				     & op3 -> reference.c_offset = 0 then do;
+				     idx_v = pl1rt_read_i32 ((op3 -> reference.symbol -> symbol.initial), 0);
+				end;
+			     end;
+			end;
+		     end;
+		end;
+		if idx_v >= 0 then do;
+		     call emit_ln (BUF_BODY, "    memcpy " || vreg (ai1.ptr_reg) || ", " || vreg (ai2.ptr_reg)
+			|| ", " || i2s (idx_v * 4) || ", align "
+			|| i2s (align_min (ai1.align_bytes, ai2.align_bytes)));
+		end;
+		else do;
+		     call eval_expr (op3, addr (v3));
+		     a = coerce_to_i64 (addr (v3));
+		     b = fresh_reg ();
+		     call emit_ln (BUF_BODY, "    " || vreg (b) || " = mul.i64 " || vreg (a) || ", 4 [unsafe_s]");
+		     call emit_ln (BUF_BODY, "    memcpy " || vreg (ai1.ptr_reg) || ", " || vreg (ai2.ptr_reg)
+			|| ", " || vreg (b) || ", align "
+			|| i2s (align_min (ai1.align_bytes, ai2.align_bytes)));
+		end;
 	     end;
 	     else do;
+		call eval_expr (op3, addr (v3));
+		a = coerce_to_i64 (addr (v3));
 		/* Multics expand_assign always emits copy_string with op3 in bits! */
 		if ai1.bit_off_reg >= 0 then bo1 = ai1.bit_off_reg;
 		else bo1 = emit_const_i64 (fixed (ai1.bit_off, 63));
@@ -3531,14 +4720,29 @@ dcl	st_kind			fixed bin (31);
 		out_vp -> val_info.kind = VK_F64;
 		out_vp -> val_info.reg = res_r;
 	     end;
+	     else if rk = VK_I32 & v2.kind = VK_I32 & v3.kind = VK_I32
+		& ^v2.is_unsigned & ^v3.is_unsigned & opc ^= exp then do;
+		/* Native signed i32 arithmetic (no needless 64-bit widening) with [unsafe_s] / [unsafe] */
+		a = v2.reg;
+		b = v3.reg;
+		res_r = fresh_reg ();
+		if opc = add then call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = add.i32 " || vreg (a) || ", " || vreg (b) || " [unsafe_s]");
+		else if opc = sub then call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = sub.i32 " || vreg (a) || ", " || vreg (b) || " [unsafe_s]");
+		else if opc = mult then call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = mul.i32 " || vreg (a) || ", " || vreg (b) || " [unsafe_s]");
+		else call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = div_s.i32 " || vreg (a) || ", " || vreg (b) || " [unsafe]");
+		out_vp -> val_info.kind = VK_I32;
+		out_vp -> val_info.reg = res_r;
+	     end;
 	     else do;
 		a = coerce_to_i64 (addr (v2));
 		b = coerce_to_i64 (addr (v3));
+		if ^v2.is_unsigned & ^v3.is_unsigned then s_op = " [unsafe_s]";
+		else s_op = "";
 		res_r = fresh_reg ();
-		if opc = add then call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = add.i64 " || vreg (a) || ", " || vreg (b));
-		else if opc = sub then call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = sub.i64 " || vreg (a) || ", " || vreg (b));
-		else if opc = mult then call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = mul.i64 " || vreg (a) || ", " || vreg (b));
-		else if opc = div then call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = div_s.i64 " || vreg (a) || ", " || vreg (b));
+		if opc = add then call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = add.i64 " || vreg (a) || ", " || vreg (b) || s_op);
+		else if opc = sub then call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = sub.i64 " || vreg (a) || ", " || vreg (b) || s_op);
+		else if opc = mult then call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = mul.i64 " || vreg (a) || ", " || vreg (b) || s_op);
+		else if opc = div then call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = div_s.i64 " || vreg (a) || ", " || vreg (b) || " [unsafe]");
 		else call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = call @__pl1_pow_i64 (" || vreg (a) || ", " || vreg (b) || ")");
 		if rk = VK_I32 then do;
 		     r2 = fresh_reg ();
@@ -3566,9 +4770,11 @@ dcl	st_kind			fixed bin (31);
 	     end;
 	     else do;
 		a = coerce_to_i64 (addr (v2));
-		z0 = emit_const_i64 (0);
 		res_r = fresh_reg ();
-		call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = sub.i64 " || vreg (z0) || ", " || vreg (a));
+		if ^v2.is_unsigned then
+		     call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = sub.i64 0, " || vreg (a) || " [unsafe_s]");
+		else
+		     call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = sub.i64 0, " || vreg (a));
 		out_vp -> val_info.kind = VK_I64;
 		out_vp -> val_info.reg = res_r;
 	     end;
@@ -3718,13 +4924,13 @@ dcl	st_kind			fixed bin (31);
 	if opc = mod_bit | opc = mod_byte | opc = mod_half then do;
 	     call eval_expr (op3, addr (v3));
 	     a = coerce_to_i64 (addr (v3));
-	     if opc = mod_bit then c = emit_const_i64 (32);
-	     else if opc = mod_byte then c = emit_const_i64 (4);
-	     else c = emit_const_i64 (2);
+	     if opc = mod_bit then c = 32;
+	     else if opc = mod_byte then c = 4;
+	     else c = 2;
 	     r = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (r) || " = rem_s.i64 " || vreg (a) || ", " || vreg (c));
+	     call emit_ln (BUF_BODY, "    " || vreg (r) || " = rem_s.i64 " || vreg (a) || ", " || i2s (c) || " [unsafe]");
 	     r2 = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (r2) || " = div_s.i64 " || vreg (a) || ", " || vreg (c));
+	     call emit_ln (BUF_BODY, "    " || vreg (r2) || " = div_s.i64 " || vreg (a) || ", " || i2s (c) || " [unsafe]");
 	     v1.kind = VK_I64;
 	     v1.reg = r;
 	     if op1 ^= null then call store_ref (op1, addr (v1));
@@ -3898,18 +5104,19 @@ dcl	ex			fixed bin (31);
 
 	/* Label variable, multi-spec DO local ptr label, or non-local label constant */
 	call eval_expr (tgt, addr (lv));
-	if lv.kind = VK_PTR & cur_has_catch then do;
+	if lv.kind = VK_PTR & cur_has_local_disp then do;
 	     /* Local label ID stored in compiler-created ptr var (do_semantics multi-spec DO) */
 	     sl = fresh_reg ();
 	     call emit_ln (BUF_BODY, "    " || vreg (sl) || " = ptrtoint.i32 " || vreg (lv.reg));
-	     call emit_ln (BUF_BODY, "    store.i32 " || vreg (sl) || ", " || vreg (cur_disp_slot) || ", align 4");
+	     call emit_ln (BUF_BODY, "    store.i32 " || vreg (sl) || ", " || vreg (cur_disp_slot)
+		|| ", align " || i2s (clamp_align (4)));
 	     call emit_ln (BUF_BODY, "    jmp L" || i2s (cur_disp_lbl));
 	     cur_terminated = "1"b;
 	     return;
 	end;
 	if lv.reg < 0 then lv.reg = emit_const_null ();
 	if lv.reg2 < 0 then lv.reg2 = emit_const_i32 (0);
-	if cur_has_catch then do;
+	if cur_has_local_disp & cur_need_frame then do;
 	     is_loc = fresh_reg ();
 	     call emit_ln (BUF_BODY, "    " || vreg (is_loc) || " = cmp_eq.ptr " || vreg (lv.reg) || ", " || vreg (cur_frame_reg));
 	     l_loc = fresh_lbl ();
@@ -3917,7 +5124,8 @@ dcl	ex			fixed bin (31);
 	     call emit_ln (BUF_BODY, "    br " || vreg (is_loc) || ", L" || i2s (l_loc) || ", L" || i2s (l_rem));
 	     cur_terminated = "1"b;
 	     call emit_label (l_loc);
-	     call emit_ln (BUF_BODY, "    store.i32 " || vreg (lv.reg2) || ", " || vreg (cur_disp_slot) || ", align 4");
+	     call emit_ln (BUF_BODY, "    store.i32 " || vreg (lv.reg2) || ", " || vreg (cur_disp_slot)
+		|| ", align " || i2s (clamp_align (4)));
 	     call emit_ln (BUF_BODY, "    jmp L" || i2s (cur_disp_lbl));
 	     cur_terminated = "1"b;
 	     call emit_label (l_rem);
@@ -3983,19 +5191,38 @@ dcl	fop			char (16) varying;
 	     return (r);
 	end;
 
-	if k1 = VK_BIT & k2 = VK_BIT then do;
-	     if vp1 -> val_info.bit_off_reg >= 0 then bo1 = vp1 -> val_info.bit_off_reg;
-	     else bo1 = emit_const_i64 (fixed (vp1 -> val_info.bit_off, 63));
-	     if vp1 -> val_info.len_reg >= 0 then bl1 = vp1 -> val_info.len_reg;
-	     else bl1 = emit_const_i64 (fixed (vp1 -> val_info.const_len, 63));
-	     if vp2 -> val_info.bit_off_reg >= 0 then bo2 = vp2 -> val_info.bit_off_reg;
-	     else bo2 = emit_const_i64 (fixed (vp2 -> val_info.bit_off, 63));
-	     if vp2 -> val_info.len_reg >= 0 then bl2 = vp2 -> val_info.len_reg;
-	     else bl2 = emit_const_i64 (fixed (vp2 -> val_info.const_len, 63));
+	if k1 = VK_BOOL & k2 = VK_BOOL then do;
+	     r = fresh_reg ();
+	     if opc = equal | opc = jump_if_eq then
+		call emit_ln (BUF_BODY, "    " || vreg (r) || " = cmp_eq.i8 " || vreg (vp1 -> val_info.reg) || ", " || vreg (vp2 -> val_info.reg));
+	     else if opc = not_equal | opc = jump_if_ne then
+		call emit_ln (BUF_BODY, "    " || vreg (r) || " = cmp_ne.i8 " || vreg (vp1 -> val_info.reg) || ", " || vreg (vp2 -> val_info.reg));
+	     else if opc = less_than | opc = jump_if_lt then
+		call emit_ln (BUF_BODY, "    " || vreg (r) || " = cmp_lt_u.i8 " || vreg (vp1 -> val_info.reg) || ", " || vreg (vp2 -> val_info.reg));
+	     else if opc = greater_than | opc = jump_if_gt then
+		call emit_ln (BUF_BODY, "    " || vreg (r) || " = cmp_gt_u.i8 " || vreg (vp1 -> val_info.reg) || ", " || vreg (vp2 -> val_info.reg));
+	     else if opc = less_or_equal | opc = jump_if_le then
+		call emit_ln (BUF_BODY, "    " || vreg (r) || " = cmp_le_u.i8 " || vreg (vp1 -> val_info.reg) || ", " || vreg (vp2 -> val_info.reg));
+	     else
+		call emit_ln (BUF_BODY, "    " || vreg (r) || " = cmp_ge_u.i8 " || vreg (vp1 -> val_info.reg) || ", " || vreg (vp2 -> val_info.reg));
+	     return (r);
+	end;
+
+	if (k1 = VK_BIT | k1 = VK_BOOL) & (k2 = VK_BIT | k2 = VK_BOOL) then do;
+	     call coerce_to_bit (vp1, max (vp1 -> val_info.const_len, 1), addr (cv1));
+	     call coerce_to_bit (vp2, max (vp2 -> val_info.const_len, 1), addr (cv2));
+	     if cv1.bit_off_reg >= 0 then bo1 = cv1.bit_off_reg;
+	     else bo1 = emit_const_i64 (fixed (cv1.bit_off, 63));
+	     if cv1.len_reg >= 0 then bl1 = cv1.len_reg;
+	     else bl1 = emit_const_i64 (fixed (cv1.const_len, 63));
+	     if cv2.bit_off_reg >= 0 then bo2 = cv2.bit_off_reg;
+	     else bo2 = emit_const_i64 (fixed (cv2.bit_off, 63));
+	     if cv2.len_reg >= 0 then bl2 = cv2.len_reg;
+	     else bl2 = emit_const_i64 (fixed (cv2.const_len, 63));
 	     c = fresh_reg ();
 	     call emit_ln (BUF_BODY, "    " || vreg (c) || " = call @__pl1_bit_cmp ("
-		|| vreg (vp1 -> val_info.reg) || ", " || vreg (bo1) || ", " || vreg (bl1) || ", "
-		|| vreg (vp2 -> val_info.reg) || ", " || vreg (bo2) || ", " || vreg (bl2) || ")");
+		|| vreg (cv1.reg) || ", " || vreg (bo1) || ", " || vreg (bl1) || ", "
+		|| vreg (cv2.reg) || ", " || vreg (bo2) || ", " || vreg (bl2) || ")");
 	     r = fresh_reg ();
 	     call emit_ln (BUF_BODY, "    " || vreg (r) || " = " || opname || ".i32 " || vreg (c) || ", 0");
 	     return (r);
@@ -4033,6 +5260,13 @@ dcl	fop			char (16) varying;
 	     return (r);
 	end;
 
+	if k1 = VK_I32 & k2 = VK_I32 & ^vp1 -> val_info.is_unsigned & ^vp2 -> val_info.is_unsigned then do;
+	     r = fresh_reg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r) || " = " || opname || ".i32 "
+		|| vreg (vp1 -> val_info.reg) || ", " || vreg (vp2 -> val_info.reg));
+	     return (r);
+	end;
+
 	a = coerce_to_i64 (vp1);
 	b = coerce_to_i64 (vp2);
 	r = fresh_reg ();
@@ -4064,6 +5298,32 @@ dcl	rl			fixed bin (31);
 
 	opc = op -> operator.op_code;
 	call eval_expr ((op -> operator.operand (2)), addr (v2));
+
+	/* Fast path: 1-bit SSA boolean operations (zero allocas, zero runtime calls!) */
+	if opc = not_bits & v2.kind = VK_BOOL then do;
+	     rl = fresh_reg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (rl) || " = xor.i8 " || vreg (v2.reg) || ", 1");
+	     call make_bit1_val (rl, out_vp);
+	     return;
+	end;
+	if (opc = and_bits | opc = or_bits | opc = xor_bits) & v2.kind = VK_BOOL then do;
+	     call eval_expr ((op -> operator.operand (3)), addr (v3));
+	     if v3.kind = VK_BOOL then do;
+		rl = fresh_reg ();
+		if opc = and_bits then
+		     call emit_ln (BUF_BODY, "    " || vreg (rl) || " = and.i8 " || vreg (v2.reg) || ", " || vreg (v3.reg));
+		else if opc = or_bits then
+		     call emit_ln (BUF_BODY, "    " || vreg (rl) || " = or.i8 " || vreg (v2.reg) || ", " || vreg (v3.reg));
+		else
+		     call emit_ln (BUF_BODY, "    " || vreg (rl) || " = xor.i8 " || vreg (v2.reg) || ", " || vreg (v3.reg));
+		call make_bit1_val (rl, out_vp);
+		return;
+	     end;
+	     call coerce_to_bit (addr (v2), 1, addr (b2));
+	     call coerce_to_bit (addr (v3), max (v3.const_len, 1), addr (b3));
+	     goto do_general_bin_bit;
+	end;
+
 	call coerce_to_bit (addr (v2), max (v2.const_len, 1), addr (b2));
 	if b2.bit_off_reg >= 0 then bo2 = b2.bit_off_reg; else bo2 = emit_const_i64 (fixed (b2.bit_off, 63));
 	if b2.len_reg >= 0 then bl2 = b2.len_reg; else bl2 = emit_const_i64 (fixed (max (b2.const_len, 1), 63));
@@ -4087,6 +5347,10 @@ dcl	rl			fixed bin (31);
 
 	call eval_expr ((op -> operator.operand (3)), addr (v3));
 	call coerce_to_bit (addr (v3), max (v3.const_len, 1), addr (b3));
+
+do_general_bin_bit:
+	if b2.bit_off_reg >= 0 then bo2 = b2.bit_off_reg; else bo2 = emit_const_i64 (fixed (b2.bit_off, 63));
+	if b2.len_reg >= 0 then bl2 = b2.len_reg; else bl2 = emit_const_i64 (fixed (max (b2.const_len, 1), 63));
 	if b3.bit_off_reg >= 0 then bo3 = b3.bit_off_reg; else bo3 = emit_const_i64 (fixed (b3.bit_off, 63));
 	if b3.len_reg >= 0 then bl3 = b3.len_reg; else bl3 = emit_const_i64 (fixed (max (b3.const_len, 1), 63));
 
@@ -4149,7 +5413,7 @@ dcl	c4			fixed bin (31);
 	call eval_expr ((op -> operator.operand (3)), addr (v3));
 	rk = ref_val_kind ((op -> operator.operand (1)));
 
-	if rk = VK_BIT | (v2.kind = VK_BIT & v3.kind = VK_BIT) then do;
+	if rk = VK_BIT | ((v2.kind = VK_BIT | v2.kind = VK_BOOL) & (v3.kind = VK_BIT | v3.kind = VK_BOOL)) then do;
 	     call coerce_to_bit (addr (v2), max (v2.const_len, 1), addr (c2));
 	     call coerce_to_bit (addr (v3), max (v3.const_len, 1), addr (c3));
 	     if c2.bit_off_reg >= 0 then bo2 = c2.bit_off_reg; else bo2 = emit_const_i64 (fixed (c2.bit_off, 63));
@@ -4157,13 +5421,11 @@ dcl	c4			fixed bin (31);
 	     if c3.bit_off_reg >= 0 then bo3 = c3.bit_off_reg; else bo3 = emit_const_i64 (fixed (c3.bit_off, 63));
 	     if c3.len_reg >= 0 then bl3 = c3.len_reg; else bl3 = emit_const_i64 (fixed (c3.const_len, 63));
 	     tot = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (tot) || " = add.i64 " || vreg (bl2) || ", " || vreg (bl3));
+	     call emit_ln (BUF_BODY, "    " || vreg (tot) || " = add.i64 " || vreg (bl2) || ", " || vreg (bl3) || " [unsafe_s]");
 	     alloc_sz = fresh_reg ();
-	     c4 = emit_const_i64 (31);
 	     p2 = fresh_reg ();
-	     call emit_ln (BUF_BODY, "    " || vreg (p2) || " = add.i64 " || vreg (tot) || ", " || vreg (c4));
-	     c4 = emit_const_i64 (8);
-	     call emit_ln (BUF_BODY, "    " || vreg (alloc_sz) || " = div_s.i64 " || vreg (p2) || ", " || vreg (c4));
+	     call emit_ln (BUF_BODY, "    " || vreg (p2) || " = add.i64 " || vreg (tot) || ", 31 [unsafe_s]");
+	     call emit_ln (BUF_BODY, "    " || vreg (alloc_sz) || " = div_s.i64 " || vreg (p2) || ", 8 [unsafe]");
 	     buf = fresh_reg ();
 	     call emit_ln (BUF_BODY, "    " || vreg (buf) || " = call @__pl1_alloc (" || vreg (alloc_sz) || ")");
 	     z0 = emit_const_i64 (0);
@@ -4185,16 +5447,15 @@ dcl	c4			fixed bin (31);
 	if c2.len_reg >= 0 then bl2 = c2.len_reg; else bl2 = emit_const_i64 (fixed (c2.const_len, 63));
 	if c3.len_reg >= 0 then bl3 = c3.len_reg; else bl3 = emit_const_i64 (fixed (c3.const_len, 63));
 	tot = fresh_reg ();
-	call emit_ln (BUF_BODY, "    " || vreg (tot) || " = add.i64 " || vreg (bl2) || ", " || vreg (bl3));
-	c4 = emit_const_i64 (8);
+	call emit_ln (BUF_BODY, "    " || vreg (tot) || " = add.i64 " || vreg (bl2) || ", " || vreg (bl3) || " [unsafe_s]");
 	alloc_sz = fresh_reg ();
-	call emit_ln (BUF_BODY, "    " || vreg (alloc_sz) || " = add.i64 " || vreg (tot) || ", " || vreg (c4));
+	call emit_ln (BUF_BODY, "    " || vreg (alloc_sz) || " = add.i64 " || vreg (tot) || ", 8 [unsafe_s]");
 	buf = fresh_reg ();
 	call emit_ln (BUF_BODY, "    " || vreg (buf) || " = call @__pl1_alloc (" || vreg (alloc_sz) || ")");
 	call emit_ln (BUF_BODY, "    call @__pl1_char_copy_pad (" || vreg (buf) || ", " || vreg (bl2)
 	     || ", " || vreg (c2.reg) || ", " || vreg (bl2) || ")");
 	p2 = fresh_reg ();
-	call emit_ln (BUF_BODY, "    " || vreg (p2) || " = ptr_add.i64 " || vreg (buf) || ", " || vreg (bl2));
+	call emit_ln (BUF_BODY, "    " || vreg (p2) || " = ptr_add.i64 " || vreg (buf) || ", " || vreg (bl2) || " [inbounds]");
 	call emit_ln (BUF_BODY, "    call @__pl1_char_copy_pad (" || vreg (p2) || ", " || vreg (bl3)
 	     || ", " || vreg (c3.reg) || ", " || vreg (bl3) || ")");
 	out_vp -> val_info.kind = VK_CHAR;
@@ -4207,16 +5468,12 @@ emit_ceil_div:
      proc (a, d) returns (fixed bin (31));
 dcl	a			fixed bin (31);
 dcl	d			fixed bin (31);
-dcl	cm1			fixed bin (31);
-dcl	cd			fixed bin (31);
 dcl	t1			fixed bin (31);
 dcl	t2			fixed bin (31);
-	cm1 = emit_const_i64 (fixed (d - 1, 63));
 	t1 = fresh_reg ();
-	call emit_ln (BUF_BODY, "    " || vreg (t1) || " = add.i64 " || vreg (a) || ", " || vreg (cm1));
-	cd = emit_const_i64 (fixed (d, 63));
+	call emit_ln (BUF_BODY, "    " || vreg (t1) || " = add.i64 " || vreg (a) || ", " || i2s (d - 1) || " [unsafe_s]");
 	t2 = fresh_reg ();
-	call emit_ln (BUF_BODY, "    " || vreg (t2) || " = div_s.i64 " || vreg (t1) || ", " || vreg (cd));
+	call emit_ln (BUF_BODY, "    " || vreg (t2) || " = div_s.i64 " || vreg (t1) || ", " || i2s (d) || " [unsafe]");
 	return (t2);
      end emit_ceil_div;
 
@@ -4225,12 +5482,10 @@ emit_round_up:
 dcl	a			fixed bin (31);
 dcl	m			fixed bin (31);
 dcl	q			fixed bin (31);
-dcl	cm			fixed bin (31);
 dcl	r			fixed bin (31);
 	q = emit_ceil_div (a, m);
-	cm = emit_const_i64 (fixed (m, 63));
 	r = fresh_reg ();
-	call emit_ln (BUF_BODY, "    " || vreg (r) || " = mul.i64 " || vreg (q) || ", " || vreg (cm));
+	call emit_ln (BUF_BODY, "    " || vreg (r) || " = mul.i64 " || vreg (q) || ", " || i2s (m) || " [unsafe_s]");
 	return (r);
      end emit_round_up;
 
@@ -4306,6 +5561,10 @@ dcl	nx			fixed bin (31);
 	end;
 
 	if opc = reverse_fun then do;
+	     if v2.kind = VK_BOOL then do;
+		out_vp -> val_info = v2;
+		return;
+	     end;
 	     if v2.kind = VK_BIT then do;
 		if v2.bit_off_reg >= 0 then bo2 = v2.bit_off_reg; else bo2 = emit_const_i64 (fixed (v2.bit_off, 63));
 		if v2.len_reg >= 0 then bl2 = v2.len_reg; else bl2 = emit_const_i64 (fixed (max (v2.const_len, 1), 63));
@@ -4421,15 +5680,16 @@ dcl	nx			fixed bin (31);
 	/* index / verify / search / before / after / ltrim / rtrim */
 	call eval_expr ((op -> operator.operand (3)), addr (v3));
 
-	if opc = index_fun & v2.kind = VK_BIT then do;
-	     if v2.bit_off_reg >= 0 then bo2 = v2.bit_off_reg; else bo2 = emit_const_i64 (fixed (v2.bit_off, 63));
-	     if v2.len_reg >= 0 then bl2 = v2.len_reg; else bl2 = emit_const_i64 (fixed (v2.const_len, 63));
+	if opc = index_fun & (v2.kind = VK_BIT | v2.kind = VK_BOOL) then do;
+	     call coerce_to_bit (addr (v2), max (v2.const_len, 1), addr (c2));
+	     if c2.bit_off_reg >= 0 then bo2 = c2.bit_off_reg; else bo2 = emit_const_i64 (fixed (c2.bit_off, 63));
+	     if c2.len_reg >= 0 then bl2 = c2.len_reg; else bl2 = emit_const_i64 (fixed (c2.const_len, 63));
 	     call coerce_to_bit (addr (v3), max (v3.const_len, 1), addr (c3));
 	     if c3.bit_off_reg >= 0 then bo3 = c3.bit_off_reg; else bo3 = emit_const_i64 (fixed (c3.bit_off, 63));
 	     if c3.len_reg >= 0 then bl3 = c3.len_reg; else bl3 = emit_const_i64 (fixed (c3.const_len, 63));
 	     res_r = fresh_reg ();
 	     call emit_ln (BUF_BODY, "    " || vreg (res_r) || " = call @__pl1_bit_index ("
-		|| vreg (v2.reg) || ", " || vreg (bo2) || ", " || vreg (bl2) || ", "
+		|| vreg (c2.reg) || ", " || vreg (bo2) || ", " || vreg (bl2) || ", "
 		|| vreg (c3.reg) || ", " || vreg (bo3) || ", " || vreg (bl3) || ")");
 	     out_vp -> val_info.kind = VK_I32;
 	     out_vp -> val_info.reg = res_r;
@@ -4579,26 +5839,15 @@ dcl	fn			char (32) varying;
 	if opc = abs_fun then do;
 	     if is_fp then do;
 		a = coerce_to_f64 (addr (v2));
-		z0 = fresh_reg ();
-		call emit_ln (BUF_BODY, "    " || vreg (z0) || " = const.f64 0.0");
-		cmp = fresh_reg ();
-		call emit_ln (BUF_BODY, "    " || vreg (cmp) || " = fcmp_olt.f64 " || vreg (a) || ", " || vreg (z0));
-		r2 = fresh_reg ();
-		call emit_ln (BUF_BODY, "    " || vreg (r2) || " = fneg.f64 " || vreg (a));
 		r = fresh_reg ();
-		call emit_ln (BUF_BODY, "    " || vreg (r) || " = select.f64 " || vreg (cmp) || ", " || vreg (r2) || ", " || vreg (a));
+		call emit_ln (BUF_BODY, "    " || vreg (r) || " = fabs.f64 " || vreg (a));
 		out_vp -> val_info.kind = VK_F64;
 		out_vp -> val_info.reg = r;
 	     end;
 	     else do;
 		a = coerce_to_i64 (addr (v2));
-		z0 = emit_const_i64 (0);
-		cmp = fresh_reg ();
-		call emit_ln (BUF_BODY, "    " || vreg (cmp) || " = cmp_lt_s.i64 " || vreg (a) || ", " || vreg (z0));
-		r2 = fresh_reg ();
-		call emit_ln (BUF_BODY, "    " || vreg (r2) || " = sub.i64 " || vreg (z0) || ", " || vreg (a));
 		r = fresh_reg ();
-		call emit_ln (BUF_BODY, "    " || vreg (r) || " = select.i64 " || vreg (cmp) || ", " || vreg (r2) || ", " || vreg (a));
+		call emit_ln (BUF_BODY, "    " || vreg (r) || " = abs.i64 " || vreg (a));
 		out_vp -> val_info.kind = VK_I64;
 		out_vp -> val_info.reg = r;
 	     end;
@@ -4641,24 +5890,20 @@ dcl	fn			char (32) varying;
 		call eval_expr ((op -> operator.operand (i)), addr (v3));
 		if is_fp then do;
 		     b = coerce_to_f64 (addr (v3));
-		     cmp = fresh_reg ();
-		     if opc = min_fun then
-			call emit_ln (BUF_BODY, "    " || vreg (cmp) || " = fcmp_olt.f64 " || vreg (b) || ", " || vreg (a));
-		     else
-			call emit_ln (BUF_BODY, "    " || vreg (cmp) || " = fcmp_ogt.f64 " || vreg (b) || ", " || vreg (a));
 		     r = fresh_reg ();
-		     call emit_ln (BUF_BODY, "    " || vreg (r) || " = select.f64 " || vreg (cmp) || ", " || vreg (b) || ", " || vreg (a));
+		     if opc = min_fun then
+			call emit_ln (BUF_BODY, "    " || vreg (r) || " = fmin.f64 " || vreg (a) || ", " || vreg (b));
+		     else
+			call emit_ln (BUF_BODY, "    " || vreg (r) || " = fmax.f64 " || vreg (a) || ", " || vreg (b));
 		     a = r;
 		end;
 		else do;
 		     b = coerce_to_i64 (addr (v3));
-		     cmp = fresh_reg ();
-		     if opc = min_fun then
-			call emit_ln (BUF_BODY, "    " || vreg (cmp) || " = cmp_lt_s.i64 " || vreg (b) || ", " || vreg (a));
-		     else
-			call emit_ln (BUF_BODY, "    " || vreg (cmp) || " = cmp_gt_s.i64 " || vreg (b) || ", " || vreg (a));
 		     r = fresh_reg ();
-		     call emit_ln (BUF_BODY, "    " || vreg (r) || " = select.i64 " || vreg (cmp) || ", " || vreg (b) || ", " || vreg (a));
+		     if opc = min_fun then
+			call emit_ln (BUF_BODY, "    " || vreg (r) || " = min_s.i64 " || vreg (a) || ", " || vreg (b));
+		     else
+			call emit_ln (BUF_BODY, "    " || vreg (r) || " = max_s.i64 " || vreg (a) || ", " || vreg (b));
 		     a = r;
 		end;
 	     end;
@@ -4701,13 +5946,27 @@ dcl	fn			char (32) varying;
 	     return;
 	end;
 
+	/* Native PIR f64 IEEE 754 primitives (lowered to hardware ops or libm automatically) */
+	if opc = sqrt_fun | opc = ceil_fun | opc = floor_fun | opc = round_fun | opc = trunc_fun then do;
+	     a = coerce_to_f64 (addr (v2));
+	     r = fresh_reg ();
+	     if opc = sqrt_fun then
+		call emit_ln (BUF_BODY, "    " || vreg (r) || " = fsqrt.f64 " || vreg (a));
+	     else if opc = ceil_fun then
+		call emit_ln (BUF_BODY, "    " || vreg (r) || " = ceil.f64 " || vreg (a));
+	     else if opc = floor_fun then
+		call emit_ln (BUF_BODY, "    " || vreg (r) || " = floor.f64 " || vreg (a));
+	     else if opc = round_fun then
+		call emit_ln (BUF_BODY, "    " || vreg (r) || " = round.f64 " || vreg (a));
+	     else
+		call emit_ln (BUF_BODY, "    " || vreg (r) || " = ftrunc.f64 " || vreg (a));
+	     out_vp -> val_info.kind = VK_F64;
+	     out_vp -> val_info.reg = r;
+	     return;
+	end;
+
 	/* Unary f64 math calls */
-	if opc = ceil_fun then fn = "__pl1_ceil";
-	else if opc = floor_fun then fn = "__pl1_floor";
-	else if opc = round_fun then fn = "__pl1_round";
-	else if opc = trunc_fun then fn = "__pl1_trunc";
-	else if opc = sqrt_fun then fn = "__pl1_sqrt";
-	else if opc = sin_fun then fn = "__pl1_sin";
+	if opc = sin_fun then fn = "__pl1_sin";
 	else if opc = sind_fun then fn = "__pl1_sind";
 	else if opc = cos_fun then fn = "__pl1_cos";
 	else if opc = cosd_fun then fn = "__pl1_cosd";
@@ -4785,7 +6044,8 @@ dcl	rk			fixed bin (31);
 		     else bl = emit_const_i64 (fixed (v.const_len, 63));
 		     call emit_ln (BUF_BODY, "    call @__pl1_put_str (" || vreg (v.reg) || ", " || vreg (bl) || ")");
 		end;
-		else if v.kind = VK_BIT then do;
+		else if v.kind = VK_BIT | v.kind = VK_BOOL then do;
+		     if v.kind = VK_BOOL then call coerce_to_bit (addr (v), 1, addr (v));
 		     if v.bit_off_reg >= 0 then bo = v.bit_off_reg;
 		     else bo = emit_const_i64 (fixed (v.bit_off, 63));
 		     if v.len_reg >= 0 then bl = v.len_reg;

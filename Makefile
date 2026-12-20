@@ -438,7 +438,7 @@ test-embedded-frontends: $(BIN) $(LD_BIN) ada-pir f77-pir m2-pir a68-pir
 	PIRC="$${PIRC:-./$(BIN)}" PIRLD="$${PIRLD:-./$(LD_BIN)}" bash tests/embedded_frontends/run_embedded_frontends.sh
 
 # Infrequent full cross-frontend x cross-target live emulator portability suite
-# (17 frontends x all 119 canonical target triples; use test-portability-arch for 1 per ISA/ABI/OS profile)
+# (18 frontends x all 119 canonical target triples; use test-portability-arch for 1 per ISA/ABI/OS profile)
 test-portability: $(BIN) $(LD_BIN)
 	bash tests/portability/run_portability_matrix.sh --pirc=./$(BIN) --pirld=./$(LD_BIN) --all
 
