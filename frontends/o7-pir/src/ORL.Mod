@@ -295,9 +295,11 @@ MODULE ORL; (* PIR v1.0.0 HIR Module & Text Emitter for o7-pir, 2026 *)
           StrEq(arch, "thumbv8m.main") THEN
       sz := 4
     ELSIF StrEq(arch, "riscv32") OR StrEq(arch, "riscv32e") OR
-          StrEq(arch, "riscv32ec") OR StrEq(arch, "rv32") OR
+          StrEq(arch, "riscv32ec") OR StrEq(arch, "riscv32imac") OR
+          StrEq(arch, "riscv32imafc") OR StrEq(arch, "rv32") OR
           StrEq(arch, "rv32i") OR StrEq(arch, "rv32im") OR
-          StrEq(arch, "rv32imc") OR StrEq(arch, "rv32e") OR
+          StrEq(arch, "rv32imc") OR StrEq(arch, "rv32imac") OR
+          StrEq(arch, "rv32imafc") OR StrEq(arch, "rv32e") OR
           StrEq(arch, "rv32ec") THEN
       sz := 4
     ELSIF StrEq(arch, "ppc") OR StrEq(arch, "ppc32") OR

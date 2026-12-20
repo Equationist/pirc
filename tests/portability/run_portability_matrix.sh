@@ -183,6 +183,8 @@ target_to_key() {
         aarch64-*)                    echo "a64_elf" ;;
         riscv64-*)                    echo "rv64" ;;
         riscv32ec-*)                  echo "rv32ec" ;;
+        riscv32imac-*)                echo "rv32imac" ;;
+        riscv32imafc-*)               echo "rv32imafc" ;;
         riscv32-*)                    echo "rv32" ;;
         powerpc64le-*)                echo "ppc64le" ;;
         powerpc64-*)                  echo "ppc64be" ;;
@@ -295,6 +297,8 @@ elif [ "$MODE" = "arch-rep" ]; then
         "thumbv8m.base-none-eabi"
         "thumbv6m-none-eabi"
         "riscv32-unknown-elf"
+        "riscv32imac-unknown-elf"
+        "riscv32imafc-unknown-elf"
         "riscv32ec-unknown-elf"
         "powerpc-unknown-linux-gnu"
         "mips-unknown-linux-gnu"
@@ -358,6 +362,12 @@ build_rt() {
         rv32)
             "$CLANG" --target=riscv32-unknown-elf -march=rv32imafd -mabi=ilp32d -c "$ROOT/runtime/pir_rt_rv32.S" -o "$RT/rv32_s.o" &&
             "$CLANG" --target=riscv32-unknown-elf -march=rv32imafd -mabi=ilp32d -ffreestanding -O2 -c "$ROOT/runtime/pir_rt_rv32.c" -o "$RT/rv32_c.o" ;;
+        rv32imac)
+            "$CLANG" --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32 -mno-relax -c "$ROOT/runtime/pir_rt_rv32.S" -o "$RT/rv32imac_s.o" &&
+            "$CLANG" --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32 -mno-relax -ffreestanding -fno-builtin -O2 -c "$ROOT/runtime/pir_rt_rv32.c" -o "$RT/rv32imac_c.o" ;;
+        rv32imafc)
+            "$CLANG" --target=riscv32-unknown-elf -march=rv32imafc -mabi=ilp32f -mno-relax -c "$ROOT/runtime/pir_rt_rv32.S" -o "$RT/rv32imafc_s.o" &&
+            "$CLANG" --target=riscv32-unknown-elf -march=rv32imafc -mabi=ilp32f -mno-relax -ffreestanding -fno-builtin -O2 -c "$ROOT/runtime/pir_rt_rv32.c" -o "$RT/rv32imafc_c.o" ;;
         rv32ec)
             "$CLANG" --target=riscv32-unknown-elf -march=rv32ec -mabi=ilp32e -mno-relax -c "$ROOT/runtime/pir_rt_rv32ec.S" -o "$RT/rv32ec_s.o" &&
             "$CLANG" --target=riscv32-unknown-elf -march=rv32ec -mabi=ilp32e -mno-relax -ffreestanding -O2 -c "$ROOT/runtime/pir_rt_rv32ec.c" -o "$RT/rv32ec_c.o" ;;
@@ -771,7 +781,44 @@ EOF
             local a68_fn
             a68_fn="$(grep -oE '@__a68_porta68_[A-Za-z0-9_]*porttest' "$raw_pir" | head -n 1)"
             grep -Ev '^\.proc extern @__a68_(alloc_zero|memmove) ' "$raw_pir" > "$out_pir"
-            cat >> "$out_pir" <<EOF
+            if grep -qE '^\.proc extern @__a68_alloc_zero \([^)]*: i32\)' "$raw_pir"; then
+                cat >> "$out_pir" <<EOF
+
+.data @a68_heap, array(512, i8), align 8
+    .zero
+.enddata
+.data @a68_hp, i64, align 8
+    .i64 0
+.enddata
+.proc export @__a68_alloc_zero (%sz: i32) : ptr, cc "c"
+entry:
+    %sz64 = zext.i64 %sz
+    %hp = addr @a68_hp
+    %off = load.i64 %hp, align 8
+    %a7 = add.i64 %sz64, 7
+    %as = and.i64 %a7, -8
+    %noff = add.i64 %off, %as
+    store.i64 %noff, %hp, align 8
+    %base = addr @a68_heap
+    %p = ptr_add.i64 %base, %off
+    ret %p
+.endproc
+.proc export @__a68_memmove (%d: ptr, %s: ptr, %n: i32) : ptr, cc "c"
+entry:
+    %n64 = zext.i64 %n
+    memmove %d, %s, %n64, align 1
+    ret %d
+.endproc
+.proc export @main () : i32, cc "c"
+entry:
+    call @__a68_init_porta68()
+    %np = const.ptr null
+    %r = call ${a68_fn}(%np)
+    ret %r
+.endproc
+EOF
+            else
+                cat >> "$out_pir" <<EOF
 
 .data @a68_heap, array(512, i8), align 8
     .zero
@@ -805,6 +852,7 @@ entry:
     ret %r
 .endproc
 EOF
+            fi
             ;;
         dmd)
             grep -Ev '^\.proc extern @_d_(dynamic_cast|arraybounds) ' "$raw_pir" > "$out_pir"
@@ -1070,6 +1118,20 @@ run_one_cell() {
             elif ! "$LD_BIN" -m elf32lriscv -T "$ROOT/runtime/rv32_virt.ld" "$RT/rv32_s.o" "$RT/rv32_c.o" "$obj" -o "$elf" >"$err_f" 2>&1; then status="LINK_FAIL"
             else
                 rc="$(run_semihost_cmd "$wdir" "$(find_tool qemu-system-riscv32)" -machine virt -nographic -monitor none -bios none -semihosting-config enable=on,target=native -kernel "$elf")"
+                status="EXEC"
+            fi ;;
+        rv32imac)
+            if ! "$PIRC" --target="$tgt" "$OPT" -c "$comb_pir" -o "$obj" >"$err_f" 2>&1; then status="CG_FAIL"
+            elif ! "$LD_BIN" -m elf32lriscv -T "$ROOT/runtime/rv32_virt.ld" "$RT/rv32imac_s.o" "$RT/rv32imac_c.o" "$obj" -o "$elf" >"$err_f" 2>&1; then status="LINK_FAIL"
+            else
+                rc="$(run_semihost_cmd "$wdir" "$(find_tool qemu-system-riscv32)" -machine virt -cpu rv32i,m=true,a=true,c=true,zicsr=true -nographic -monitor none -bios none -semihosting-config enable=on,target=native -kernel "$elf")"
+                status="EXEC"
+            fi ;;
+        rv32imafc)
+            if ! "$PIRC" --target="$tgt" "$OPT" -c "$comb_pir" -o "$obj" >"$err_f" 2>&1; then status="CG_FAIL"
+            elif ! "$LD_BIN" -m elf32lriscv -T "$ROOT/runtime/rv32_virt.ld" "$RT/rv32imafc_s.o" "$RT/rv32imafc_c.o" "$obj" -o "$elf" >"$err_f" 2>&1; then status="LINK_FAIL"
+            else
+                rc="$(run_semihost_cmd "$wdir" "$(find_tool qemu-system-riscv32)" -machine virt -cpu rv32i,m=true,a=true,f=true,c=true,zicsr=true -nographic -monitor none -bios none -semihosting-config enable=on,target=native -kernel "$elf")"
                 status="EXEC"
             fi ;;
         rv32ec)
