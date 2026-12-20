@@ -1,0 +1,111 @@
+/*
+ * Copyright (c) 2026 Ummon Karpe
+ * SPDX-License-Identifier: MIT
+ *
+ * basic_pir_main — Pure-PL/I CLI driver for basic-pir (Multics BASIC -> PIR v1.0.0).
+ * Compiled by pl1-pir (our self-hosted Multics PL/I compiler).
+ */
+basic_pir_main:
+     proc options (main);
+
+dcl	argc			fixed bin (31);
+dcl	i			fixed bin (31);
+dcl	arg_buf			char (512);
+dcl	arg_len			fixed bin (31);
+dcl	arg_str			char (512) varying;
+
+dcl	in_path			char (512) varying;
+dcl	out_path		char (512) varying;
+dcl	target_triple		char (128) varying;
+dcl	fast_math		bit (1) aligned;
+
+dcl	src_ptr			ptr;
+dcl	src_len			fixed bin (31);
+dcl	err_count		fixed bin (31);
+
+dcl	path_tmp		char (512);
+dcl	out_tmp			char (512);
+dcl	rc			fixed bin (31);
+dcl	err_msg			char (160) varying;
+dcl	err_buf			char (160);
+
+/* Adapted Multics BASIC compiler entries */
+dcl	basic_data$init		entry ();
+dcl	basic_			entry (ptr, fixed bin (31), char (*) varying, bit (1) aligned, fixed bin (31));
+
+%include pl1rt_host;
+%include pir_target_info;
+
+dcl	(addr, length, null, substr) builtin;
+
+	in_path = "";
+	out_path = "-";
+	target_triple = "aarch64-apple-darwin";
+	fast_math = "0"b;
+
+	argc = pl1rt_host_argc ();
+	i = 1;
+	do while (i < argc);
+	     arg_len = pl1rt_host_argv (i, addr (arg_buf), 512);
+	     arg_str = substr (arg_buf, 1, arg_len);
+
+	     if arg_str = "-o" then do;
+		i = i + 1;
+		if i < argc then do;
+		     arg_len = pl1rt_host_argv (i, addr (arg_buf), 512);
+		     out_path = substr (arg_buf, 1, arg_len);
+		end;
+	     end;
+	     else if length (arg_str) > 9 & substr (arg_str, 1, 9) = "--target=" then do;
+		target_triple = substr (arg_str, 10);
+	     end;
+	     else if arg_str = "--fast-math" then do;
+		fast_math = "1"b;
+	     end;
+	     else if arg_str = "-h" | arg_str = "--help" then do;
+		call pir_emit_util$emit_stderr ("Usage: basic-pir [--target=<triple>] [--fast-math] [-o <out.pir>] <src.bas>
+");
+		call pl1rt_host_exit (0);
+	     end;
+	     else do;
+		in_path = arg_str;
+	     end;
+	     i = i + 1;
+	end;
+
+	if length (in_path) = 0 then do;
+	     call pir_emit_util$emit_stderr ("basic-pir: no input file specified
+");
+	     call pl1rt_host_exit (1);
+	end;
+
+	path_tmp = in_path;
+	src_len = 0;
+	src_ptr = pl1rt_host_read_file (addr (path_tmp), length (in_path), addr (src_len));
+	if src_ptr = null then do;
+	     call pir_emit_util$emit_stderr ("basic-pir: cannot read input file
+");
+	     call pl1rt_host_exit (1);
+	end;
+
+	out_tmp = out_path;
+	rc = pl1rt_host_open_out (addr (out_tmp), length (out_path));
+	if rc ^= 0 then do;
+	     call pir_emit_util$emit_stderr ("basic-pir: cannot open output file
+");
+	     call pl1rt_host_exit (1);
+	end;
+
+	call basic_data$init ();
+	err_count = 0;
+	call basic_ (src_ptr, src_len, target_triple, fast_math, err_count);
+	call pl1rt_host_close_out ();
+
+	if err_count > 0 then do;
+	     call pir_emit_util$emit_stderr ("basic-pir: compilation failed
+");
+	     call pl1rt_host_exit (1);
+	end;
+	return;
+
+     end basic_pir_main;

@@ -1,0 +1,35 @@
+10 REM 02_strings_data.bas - Strings, DATA/READ/RESET, CHANGE, PRINT USING
+20 A$ = "Hello"
+30 B$ = "World"
+40 C$ = A$ & ", " + B$ & "!"
+50 PRINT C$
+60 PRINT "LEN="; LEN(C$)
+70 PRINT "SEG="; SEG$(C$, 1, 5)
+80 PRINT "SST="; SST$(C$, 8, 5)
+90 PRINT "MID="; MID$(C$, 8, 5)
+100 PRINT "LEFT="; LEFT$(C$, 5); " RIGHT="; RIGHT$(C$, 6)
+110 PRINT "POS="; POS(C$, "World"); POS(C$, "l", 5)
+120 PRINT "CHR="; CHR$(65); " ASC="; ASC(a); ASC(sp)
+130 PRINT "VAL="; VAL("42.5"); " TST="; TST("123"); TST("abc")
+140 S$ = STR$(123)
+150 PRINT "STR="; S$
+160 IF A$ < B$ THEN 180
+170 PRINT "CMP_FAIL" \ GOTO 190
+180 PRINT "CMP_OK"
+190 REM DATA / READ / RESET
+200 DATA 10, 20, -3.5, "alpha", "beta"
+210 READ X1, X2, X3, S1$, S2$
+220 PRINT "DATA="; X1; X2; X3; S1$; " "; S2$
+230 RESET
+240 READ Y1, T1$
+250 PRINT "RESET="; Y1; T1$
+260 REM CHANGE string <-> numeric array
+270 DIM V(20)
+280 CHANGE "ABC" TO V
+290 PRINT "CHG="; V(0); V(1); V(2); V(3)
+300 V(1) = 68 \ V(2) = 69 \ V(3) = 70
+310 CHANGE V TO Q$
+320 PRINT "CHG_S="; Q$
+330 REM PRINT USING
+340 PRINT USING "N=####.## S='LLLL", 12.345, "HI"
+350 END

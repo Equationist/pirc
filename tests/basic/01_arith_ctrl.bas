@@ -1,0 +1,52 @@
+10 REM 01_arith_ctrl.bas - Arithmetic, FOR/NEXT, IF, GOTO, GOSUB, ON, multi-stmt
+20 LET A = 2 + 3 * 4 - 1
+30 B = C = 5
+40 P = 2 ^ 3 + 3 ^ 2 + 9 ^ 0.5 + 5 ^ 0
+50 PRINT "A="; A; "B="; B; "C="; C; "P="; P
+60 REM FOR loops: default step, negative step, dynamic step, nested, 0-iter
+70 S = 0
+80 FOR I = 1 TO 10 \ S = S + I \ NEXT I
+90 PRINT "S1="; S; "I="; I
+100 S2 = 0
+110 FOR J = 10 TO 2 STEP -2
+120 S2 = S2 + J
+130 NEXT J
+140 PRINT "S2="; S2
+150 D = 3 \ S3 = 0
+160 FOR K = 1 TO 10 STEP D
+170 S3 = S3 + K
+180 NEXT K
+190 PRINT "S3="; S3
+200 Z = 0
+210 FOR I = 5 TO 1 \ Z = 99 \ NEXT I
+220 PRINT "Z="; Z
+230 REM Nested GOSUB and ON GOTO / ON GOSUB
+240 R = 0
+250 FOR I = 1 TO 4
+260 ON I GOSUB 500, 520, 540, 560
+270 NEXT I
+280 PRINT "ON_GOSUB="; R
+290 X = 2 \ Y = 0
+300 ON X GOTO 400, 410, 420
+400 Y = 10 \ GOTO 430
+410 Y = 20 \ GOTO 430
+420 Y = 30
+430 PRINT "ON_GOTO="; Y
+440 REM Relational operators
+450 C1 = 0
+460 IF 3 < 4 THEN 465 \ GOTO 470
+465 C1 = C1 + 1
+470 IF 4 <= 4 THEN 475 \ GOTO 480
+475 C1 = C1 + 2
+480 IF 5 <> 4 THEN 485 \ GOTO 490
+485 C1 = C1 + 4
+490 IF 5 >= 5 THEN 495 \ GOTO 498
+495 C1 = C1 + 8
+498 PRINT "REL="; C1
+499 STOP
+500 R = R + 1 \ GOSUB 600 \ RETURN
+520 R = R + 20 \ RETURN
+540 R = R + 300 \ RETURN
+560 R = R + 4000 \ RETURN
+600 R = R + 5 \ RETURN
+700 END

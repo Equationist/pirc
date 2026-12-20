@@ -1,0 +1,2535 @@
+/*
+ * Copyright (c) 2026 Ummon Karpe
+ * SPDX-License-Identifier: MIT
+ *
+ * basic_pir_emit — Portable, optimizable PIR v1.0.0 HIR code emitter
+ * for the adapted Multics BASIC compiler (basic-pir).
+ *
+ * Key optimization & portability features:
+ * - Full 119-target awareness (ptr_bytes 2/4/8, alignment clamping 1/2/8,
+ *   endian-safe .f64/.i32/.ptr data directives).
+ * - Individual non-escaping typed allocas for scalar variables (mem2reg).
+ * - Direct stack allocas + [inbounds] ptr_add.iptr for non-MAT/non-REDIM
+ *   numeric arrays (zero heap alloc, freestanding, SIMD-vectorizable).
+ * - Strength-reduced i32 FOR-loop induction variables for constant-step-1
+ *   non-negative loops (eliminates fptosi/sitofp inside hot array loops
+ *   and unlocks v2f64 SIMD auto-vectorization at -O2).
+ * - Native PIR FP/math ops (fadd/fsub/fmul/fdiv/fneg/fabs/fsqrt/floor/
+ *   ceil/fmin/fmax), switch.i32 for ON GOTO/GOSUB and GOSUB return,
+ *   inline const.f64, zero-copy .rodata string literals, and lazy extern
+ *   emission (freestanding programs emit zero runtime calls).
+ */
+basic_pir_emit:
+     proc;
+
+%include basic_pir_ir;
+%include pl1rt_host;
+%include pir_target_info;
+
+dcl	(addr, abs, divide, index, length, ltrim, max, min, mod, substr) builtin;
+
+/* Buffer IDs (within PL1RT_NBUFS = 8) */
+dcl	(
+	BUF_HDR			init (0),
+	BUF_DATA		init (1),
+	BUF_PROCS		init (2),
+	BUF_ENTRY		init (3),
+	BUF_BODY		init (4),
+	BUF_FN_ENTRY		init (5),
+	BUF_FN_BODY		init (6)
+	)			fixed bin (31) int static;
+
+/* Extern IDs (lazily emitted into BUF_HDR) */
+dcl	(
+	EXT_RT_INIT		init (1),
+	EXT_RT_FINI		init (2),
+	EXT_TRAP		init (3),
+	EXT_POW			init (4),
+	EXT_MOD			init (5),
+	EXT_SIN			init (6),
+	EXT_COS			init (7),
+	EXT_TAN			init (8),
+	EXT_COT			init (9),
+	EXT_ATN			init (10),
+	EXT_EXP			init (11),
+	EXT_LOG			init (12),
+	EXT_RND			init (13),
+	EXT_RANDOMIZE		init (14),
+	EXT_TIM			init (15),
+	EXT_CNT			init (16),
+	EXT_NUM			init (17),
+	EXT_DET			init (18),
+	EXT_STR_ASSIGN		init (19),
+	EXT_STR_CONCAT		init (20),
+	EXT_STR_CMP		init (21),
+	EXT_STR_LEN		init (22),
+	EXT_STR_CHR		init (23),
+	EXT_STR_STR		init (24),
+	EXT_STR_VAL		init (25),
+	EXT_STR_TST		init (26),
+	EXT_STR_SEG		init (27),
+	EXT_STR_SST		init (28),
+	EXT_STR_LEFT		init (29),
+	EXT_STR_RIGHT		init (30),
+	EXT_STR_POS		init (31),
+	EXT_STR_CLK		init (32),
+	EXT_STR_DAT		init (33),
+	EXT_STR_USR		init (34),
+	EXT_STR_ARG		init (35),
+	EXT_USE_TTY		init (36),
+	EXT_USE_FILE		init (37),
+	EXT_FILE_OPEN		init (38),
+	EXT_PRINT_NUM		init (39),
+	EXT_PRINT_STR		init (40),
+	EXT_PRINT_NL		init (41),
+	EXT_PRINT_COMMA		init (42),
+	EXT_PRINT_END		init (43),
+	EXT_PRINT_TAB		init (44),
+	EXT_PRINT_SPC		init (45),
+	EXT_PU_START		init (46),
+	EXT_PU_NUM		init (47),
+	EXT_PU_STR		init (48),
+	EXT_PU_END		init (49),
+	EXT_SETDIGITS		init (50),
+	EXT_MARGIN		init (51),
+	EXT_INPUT_NUM		init (52),
+	EXT_INPUT_STR		init (53),
+	EXT_LINPUT_STR		init (54),
+	EXT_END_INPUT		init (55),
+	EXT_READ_NUM		init (56),
+	EXT_READ_STR		init (57),
+	EXT_WRITE_NUM		init (58),
+	EXT_WRITE_STR		init (59),
+	EXT_DATA_SET		init (60),
+	EXT_DATA_READ_NUM	init (61),
+	EXT_DATA_READ_STR	init (62),
+	EXT_DATA_RESET		init (63),
+	EXT_FILE_RESET		init (64),
+	EXT_FILE_RESET_RAND	init (65),
+	EXT_FILE_SCRATCH	init (66),
+	EXT_CHECK_EOF		init (67),
+	EXT_FILE_FN		init (68),
+	EXT_FILE_STR_FN		init (69),
+	EXT_ARR_ALLOC		init (70),
+	EXT_ARR_REDIM		init (71),
+	EXT_ARR_FREE		init (72),
+	EXT_MAT_CONST		init (73),
+	EXT_MAT_UNARY		init (74),
+	EXT_MAT_BINARY		init (75),
+	EXT_MAT_SCALAR_MUL	init (76),
+	EXT_MAT_DOT		init (77),
+	EXT_MAT_PRINT		init (78),
+	EXT_MAT_PRINT_USING	init (79),
+	EXT_MAT_IO		init (80),
+	EXT_CHANGE_TO_ARR	init (81),
+	EXT_CHANGE_TO_STR	init (82)
+	)			fixed bin (31) int static;
+
+dcl	MAX_EXT			fixed bin (31) int static init (82);
+
+/* Module-wide emitter state */
+dcl	g_target		char (128) varying int static;
+dcl	g_fast_math		bit (1) aligned int static;
+dcl	g_fp_flag		char (8) varying int static;
+dcl	g_ptr_bytes		fixed bin (31) int static;
+dcl	g_max_align		fixed bin (31) int static;
+dcl	g_ptr_align		fixed bin (31) int static;
+dcl	g_f64_align		fixed bin (31) int static;
+dcl	g_i32_align		fixed bin (31) int static;
+dcl	g_desc_size		fixed bin (31) int static;
+dcl	g_iptr_ty		char (4) varying int static;
+
+dcl	g_ext_used		(1:82) bit (1) aligned int static;
+dcl	g_nstrs			fixed bin (31) int static;
+dcl	g_str_pool		(1:1024) char (256) varying int static;
+
+/* Active procedure / DEF FN state */
+dcl	g_in_fn			bit (1) aligned int static;
+dcl	g_entry_buf		fixed bin (31) int static;
+dcl	g_body_buf		fixed bin (31) int static;
+dcl	g_vreg_main		fixed bin (31) int static;
+dcl	g_vreg_fn		fixed bin (31) int static;
+dcl	g_lbl_main		fixed bin (31) int static;
+dcl	g_lbl_fn		fixed bin (31) int static;
+dcl	g_term_main		bit (1) aligned int static;
+dcl	g_term_fn		bit (1) aligned int static;
+
+dcl	g_cur_is_main		bit (1) aligned int static;
+dcl	g_cur_uses_rt_init	bit (1) aligned int static;
+dcl	g_cur_uses_gosub	bit (1) aligned int static;
+dcl	g_cur_gosub_cnt		fixed bin (31) int static;
+dcl	g_cur_gosub_sp_reg	fixed bin (31) int static;
+dcl	g_cur_gosub_stk_reg	fixed bin (31) int static;
+dcl	g_cur_env_reg		fixed bin (31) int static;
+dcl	g_cur_fn_ret_reg	fixed bin (31) int static;
+dcl	g_cur_fn_ret_is_str	bit (1) aligned int static;
+dcl	g_cur_prog_id		fixed bin (31) int static;
+
+/* Per-proc variable & array PIR register maps */
+dcl	g_var_kind		(-286:286) fixed bin (31) int static;
+dcl	g_var_reg		(-286:286) fixed bin (31) int static;
+dcl	g_var_env_off		(-286:286) fixed bin (31) int static;
+
+dcl	g_arr_kind		(-26:26) fixed bin (31) int static;
+dcl	g_arr_reg		(-26:26) fixed bin (31) int static;
+dcl	g_arr_env_off		(-26:26) fixed bin (31) int static;
+dcl	g_arr_ndims		(-26:26) fixed bin (31) int static;
+dcl	g_arr_b1		(-26:26) fixed bin (31) int static;
+dcl	g_arr_b2		(-26:26) fixed bin (31) int static;
+dcl	g_arr_heap_cleanup	(-26:26) bit (1) aligned int static;
+
+/* Saved outer variable state while inside DEF FN */
+dcl	g_fn_save_cnt		fixed bin (31) int static;
+dcl	g_fn_save_num		(1:64) fixed bin (31) int static;
+dcl	g_fn_save_kind		(1:64) fixed bin (31) int static;
+dcl	g_fn_save_reg		(1:64) fixed bin (31) int static;
+
+/* Active fast i32 FOR-loop IV overrides (maps scalar var_num -> i32 alloca reg) */
+dcl	g_iv_i32_reg		(1:286) fixed bin (31) int static;
+
+dcl	NL_CH			char (1) int static init ("
+");
+
+	return;
+
+/* ========================================================================= */
+/* Low-level emission & formatting helpers (delegating to pir_emit_util)     */
+/* ========================================================================= */
+
+emit_ln:
+     proc (buf_id, s);
+dcl	buf_id			fixed bin (31);
+dcl	s			char (*) varying;
+	call pir_emit_util$emit_ln (buf_id, s);
+     end emit_ln;
+
+i2s:
+     proc (v) returns (char (24) varying);
+dcl	v			fixed bin (31);
+	return (pir_emit_util$i2s (v));
+     end i2s;
+
+f2s:
+     proc (fv) returns (char (48) varying);
+dcl	fv			float bin (53);
+	return (pir_emit_util$f2s (fv));
+     end f2s;
+
+vreg:
+     proc (r) returns (char (28) varying);
+dcl	r			fixed bin (31);
+	return (pir_emit_util$vreg (r));
+     end vreg;
+
+next_vreg:
+     proc returns (fixed bin (31));
+dcl	r			fixed bin (31);
+	if g_in_fn then do;
+	     g_vreg_fn = g_vreg_fn + 1;
+	     r = g_vreg_fn;
+	end;
+	else do;
+	     g_vreg_main = g_vreg_main + 1;
+	     r = g_vreg_main;
+	end;
+	return (r);
+     end next_vreg;
+
+next_lbl:
+     proc returns (fixed bin (31));
+dcl	l			fixed bin (31);
+	if g_in_fn then do;
+	     g_lbl_fn = g_lbl_fn + 1;
+	     l = g_lbl_fn;
+	end;
+	else do;
+	     g_lbl_main = g_lbl_main + 1;
+	     l = g_lbl_main;
+	end;
+	return (l);
+     end next_lbl;
+
+is_terminated:
+     proc returns (bit (1) aligned);
+	if g_in_fn then return (g_term_fn);
+	return (g_term_main);
+     end is_terminated;
+
+set_terminated:
+     proc (t);
+dcl	t			bit (1) aligned;
+	if g_in_fn then g_term_fn = t;
+	else g_term_main = t;
+     end set_terminated;
+
+ensure_open_block:
+     proc;
+dcl	dl			fixed bin (31);
+	if is_terminated () then do;
+	     dl = next_lbl ();
+	     call emit_ln (g_body_buf, "D" || i2s (dl) || ":");
+	     call set_terminated ("0"b);
+	end;
+     end ensure_open_block;
+
+mark_ext:
+     proc (eid);
+dcl	eid			fixed bin (31);
+	if eid >= 1 & eid <= MAX_EXT then g_ext_used (eid) = "1"b;
+     end mark_ext;
+
+clamp_align:
+     proc (a) returns (fixed bin (31));
+dcl	a			fixed bin (31);
+	if a > g_max_align then return (g_max_align);
+	if a < 1 then return (1);
+	return (a);
+     end clamp_align;
+
+/* ========================================================================= */
+/* Module lifecycle                                                          */
+/* ========================================================================= */
+
+begin_module:
+     entry (tgt_triple, fast_math_sw);
+dcl	tgt_triple		char (*) varying;
+dcl	fast_math_sw		bit (1) aligned;
+dcl	1 ti			aligned like pir_target_info;
+dcl	i			fixed bin (31);
+
+	g_target = tgt_triple;
+	g_fast_math = fast_math_sw;
+	if g_fast_math then g_fp_flag = " [fast]";
+	else g_fp_flag = "";
+
+	/* Classify target via shared 119-target pir_emit_util$classify_target */
+	call pir_emit_util$classify_target (tgt_triple, addr (ti));
+	g_ptr_bytes = ti.ptr_bytes;
+	g_max_align = ti.max_align;
+	g_ptr_align = ti.ptr_align;
+	g_f64_align = ti.f64_align;
+	g_i32_align = ti.i32_align;
+	g_desc_size = g_ptr_bytes + 16;
+	g_iptr_ty = ti.iptr_ty;
+
+	call pl1rt_buf_reset (BUF_HDR);
+	call pl1rt_buf_reset (BUF_DATA);
+	call pl1rt_buf_reset (BUF_PROCS);
+	call pl1rt_buf_reset (BUF_ENTRY);
+	call pl1rt_buf_reset (BUF_BODY);
+	call pl1rt_buf_reset (BUF_FN_ENTRY);
+	call pl1rt_buf_reset (BUF_FN_BODY);
+
+	do i = 1 to MAX_EXT;
+	     g_ext_used (i) = "0"b;
+	end;
+	g_nstrs = 0;
+	g_in_fn = "0"b;
+	g_entry_buf = BUF_ENTRY;
+	g_body_buf = BUF_BODY;
+	g_vreg_main = 0;
+	g_vreg_fn = 0;
+	g_lbl_main = 0;
+	g_lbl_fn = 0;
+	g_term_main = "0"b;
+	g_term_fn = "0"b;
+	return;
+
+end_module:
+     entry;
+	call emit_ln (BUF_HDR, ".target """ || g_target || """");
+	call emit_ln (BUF_HDR, "");
+
+	/* Emit only referenced runtime extern declarations */
+	if g_ext_used (EXT_RT_INIT) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_rt_init (%a: i32, %b: ptr) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_RT_FINI) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_rt_fini () : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_TRAP) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_trap (%a: i32) : void, cc ""c"", nounwind, noreturn");
+	if g_ext_used (EXT_POW) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_pow (%a: f64, %b: f64) : f64, cc ""c"", readonly, nounwind");
+	if g_ext_used (EXT_MOD) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_mod (%a: f64, %b: f64) : f64, cc ""c"", readonly, nounwind");
+	if g_ext_used (EXT_SIN) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_sin (%a: f64) : f64, cc ""c"", readonly, nounwind");
+	if g_ext_used (EXT_COS) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_cos (%a: f64) : f64, cc ""c"", readonly, nounwind");
+	if g_ext_used (EXT_TAN) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_tan (%a: f64) : f64, cc ""c"", readonly, nounwind");
+	if g_ext_used (EXT_COT) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_cot (%a: f64) : f64, cc ""c"", readonly, nounwind");
+	if g_ext_used (EXT_ATN) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_atn (%a: f64) : f64, cc ""c"", readonly, nounwind");
+	if g_ext_used (EXT_EXP) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_exp (%a: f64) : f64, cc ""c"", readonly, nounwind");
+	if g_ext_used (EXT_LOG) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_log (%a: f64) : f64, cc ""c"", readonly, nounwind");
+	if g_ext_used (EXT_RND) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_rnd () : f64, cc ""c"", nounwind");
+	if g_ext_used (EXT_RANDOMIZE) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_randomize () : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_TIM) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_tim () : f64, cc ""c"", nounwind");
+	if g_ext_used (EXT_CNT) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_cnt () : f64, cc ""c"", readonly, nounwind");
+	if g_ext_used (EXT_NUM) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_num () : f64, cc ""c"", readonly, nounwind");
+	if g_ext_used (EXT_DET) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_det () : f64, cc ""c"", readonly, nounwind");
+	if g_ext_used (EXT_STR_ASSIGN) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_str_assign (%dst: ptr, %src: ptr) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_STR_CONCAT) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_str_concat (%a: ptr, %b: ptr) : ptr, cc ""c"", nounwind");
+	if g_ext_used (EXT_STR_CMP) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_str_cmp (%a: ptr, %b: ptr) : i32, cc ""c"", readonly, nounwind");
+	if g_ext_used (EXT_STR_LEN) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_str_len (%a: ptr) : f64, cc ""c"", readonly, nounwind");
+	if g_ext_used (EXT_STR_CHR) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_str_chr (%a: f64) : ptr, cc ""c"", nounwind");
+	if g_ext_used (EXT_STR_STR) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_str_str (%a: f64) : ptr, cc ""c"", nounwind");
+	if g_ext_used (EXT_STR_VAL) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_str_val (%a: ptr) : f64, cc ""c"", readonly, nounwind");
+	if g_ext_used (EXT_STR_TST) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_str_tst (%a: ptr) : f64, cc ""c"", readonly, nounwind");
+	if g_ext_used (EXT_STR_SEG) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_str_seg (%a: ptr, %b: f64, %c: f64) : ptr, cc ""c"", nounwind");
+	if g_ext_used (EXT_STR_SST) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_str_sst (%a: ptr, %b: f64, %c: f64) : ptr, cc ""c"", nounwind");
+	if g_ext_used (EXT_STR_LEFT) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_str_left (%a: ptr, %b: f64) : ptr, cc ""c"", nounwind");
+	if g_ext_used (EXT_STR_RIGHT) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_str_right (%a: ptr, %b: f64) : ptr, cc ""c"", nounwind");
+	if g_ext_used (EXT_STR_POS) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_str_pos (%a: ptr, %b: ptr, %c: f64) : f64, cc ""c"", readonly, nounwind");
+	if g_ext_used (EXT_STR_CLK) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_str_clk () : ptr, cc ""c"", nounwind");
+	if g_ext_used (EXT_STR_DAT) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_str_dat () : ptr, cc ""c"", nounwind");
+	if g_ext_used (EXT_STR_USR) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_str_usr () : ptr, cc ""c"", nounwind");
+	if g_ext_used (EXT_STR_ARG) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_str_arg (%a: f64) : ptr, cc ""c"", nounwind");
+	if g_ext_used (EXT_USE_TTY) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_use_tty () : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_USE_FILE) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_use_file (%a: f64) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_FILE_OPEN) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_file_open (%a: f64, %b: ptr) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_PRINT_NUM) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_print_num (%a: f64) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_PRINT_STR) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_print_str (%a: ptr) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_PRINT_NL) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_print_nl () : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_PRINT_COMMA) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_print_comma () : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_PRINT_END) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_print_end () : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_PRINT_TAB) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_print_tab (%a: f64) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_PRINT_SPC) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_print_spc (%a: f64) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_PU_START) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_print_using_start (%a: ptr) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_PU_NUM) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_print_using_num (%a: f64) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_PU_STR) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_print_using_str (%a: ptr) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_PU_END) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_print_using_end () : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_SETDIGITS) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_setdigits (%a: f64) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_MARGIN) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_margin (%a: f64) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_INPUT_NUM) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_input_num () : f64, cc ""c"", nounwind");
+	if g_ext_used (EXT_INPUT_STR) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_input_str () : ptr, cc ""c"", nounwind");
+	if g_ext_used (EXT_LINPUT_STR) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_linput_str () : ptr, cc ""c"", nounwind");
+	if g_ext_used (EXT_END_INPUT) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_end_input () : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_READ_NUM) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_read_num () : f64, cc ""c"", nounwind");
+	if g_ext_used (EXT_READ_STR) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_read_str () : ptr, cc ""c"", nounwind");
+	if g_ext_used (EXT_WRITE_NUM) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_write_num (%a: f64) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_WRITE_STR) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_write_str (%a: ptr) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_DATA_SET) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_data_set (%a: ptr, %b: i32, %c: ptr, %d: i32) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_DATA_READ_NUM) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_data_read_num () : f64, cc ""c"", nounwind");
+	if g_ext_used (EXT_DATA_READ_STR) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_data_read_str () : ptr, cc ""c"", nounwind");
+	if g_ext_used (EXT_DATA_RESET) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_data_reset () : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_FILE_RESET) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_file_reset () : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_FILE_RESET_RAND) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_file_reset_rand (%a: f64) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_FILE_SCRATCH) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_file_scratch () : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_CHECK_EOF) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_check_eof (%a: f64) : i32, cc ""c"", nounwind");
+	if g_ext_used (EXT_FILE_FN) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_file_fn (%a: i32, %b: f64) : f64, cc ""c"", nounwind");
+	if g_ext_used (EXT_FILE_STR_FN) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_file_str_fn (%a: i32, %b: f64, %c: ptr) : f64, cc ""c"", nounwind");
+	if g_ext_used (EXT_ARR_ALLOC) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_arr_alloc (%a: ptr, %b: i32, %c: i32, %d: i32, %e: i32) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_ARR_REDIM) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_arr_redim (%a: ptr, %b: i32, %c: f64, %d: f64) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_ARR_FREE) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_arr_free (%a: ptr) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_MAT_CONST) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_mat_const (%a: ptr, %b: i32) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_MAT_UNARY) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_mat_unary (%a: ptr, %b: ptr, %c: i32) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_MAT_BINARY) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_mat_binary (%a: ptr, %b: ptr, %c: ptr, %d: i32) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_MAT_SCALAR_MUL) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_mat_scalar_mul (%a: ptr, %b: ptr, %c: f64) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_MAT_DOT) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_mat_dot (%a: ptr, %b: ptr) : f64, cc ""c"", readonly, nounwind");
+	if g_ext_used (EXT_MAT_PRINT) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_mat_print (%a: ptr, %b: i32) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_MAT_PRINT_USING) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_mat_print_using (%a: ptr) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_MAT_IO) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_mat_io (%a: ptr, %b: i32) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_CHANGE_TO_ARR) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_change_to_arr (%a: ptr, %b: ptr, %c: f64) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_CHANGE_TO_STR) then
+	     call emit_ln (BUF_HDR, ".proc extern @__basic_change_to_str (%a: ptr, %b: ptr, %c: f64) : void, cc ""c"", nounwind");
+
+	call emit_ln (BUF_HDR, "");
+	call pl1rt_buf_flush_out (BUF_HDR);
+	call pl1rt_buf_flush_out (BUF_DATA);
+	call pl1rt_buf_flush_out (BUF_PROCS);
+	return;
+
+/* ========================================================================= */
+/* String constant interning & DATA table emission                           */
+/* ========================================================================= */
+
+intern_str:
+     entry (s_val) returns (fixed bin (31));
+dcl	s_val			char (*) varying;
+dcl	si			fixed bin (31);
+dcl	slen			fixed bin (31);
+dcl	b			fixed bin (31);
+dcl	ch_buf			char (256);
+dcl	line_s			char (512) varying;
+
+	do si = 1 to g_nstrs;
+	     if g_str_pool (si) = s_val then return (si);
+	end;
+	if g_nstrs >= 1024 then return (1);
+	g_nstrs = g_nstrs + 1;
+	si = g_nstrs;
+	g_str_pool (si) = s_val;
+	slen = length (s_val);
+
+	/* Emit basic_str_t in .rodata: { i32 len, i32 cap=0, char data[len+1] } */
+	call emit_ln (BUF_DATA, ".rodata @__bstr_" || i2s (si) || ", align " || i2s (g_i32_align));
+	call emit_ln (BUF_DATA, "    .i32 " || i2s (slen));
+	call emit_ln (BUF_DATA, "    .i32 0");
+	if slen > 0 then ch_buf = s_val;
+	call pir_emit_util$emit_i8_bytes (BUF_DATA, addr (ch_buf), slen, "1"b);
+	call emit_ln (BUF_DATA, ".enddata");
+	call emit_ln (BUF_DATA, "");
+	return (si);
+
+emit_data_tables:
+     entry (prog_id, num_cnt, num_vals, str_cnt, str_ids);
+dcl	prog_id			fixed bin (31);
+dcl	num_cnt			fixed bin (31);
+dcl	num_vals		(1024) float bin (53);
+dcl	str_cnt			fixed bin (31);
+dcl	str_ids			(1024) fixed bin (31);
+
+	if num_cnt > 0 then do;
+	     call emit_ln (BUF_DATA, ".rodata @__bdata_num_" || i2s (prog_id) || ", align " || i2s (g_f64_align));
+	     do i = 1 to num_cnt;
+		call emit_ln (BUF_DATA, "    .f64 " || f2s (num_vals (i)));
+	     end;
+	     call emit_ln (BUF_DATA, ".enddata");
+	     call emit_ln (BUF_DATA, "");
+	end;
+
+	if str_cnt > 0 then do;
+	     call emit_ln (BUF_DATA, ".rodata @__bdata_str_" || i2s (prog_id) || ", align " || i2s (g_ptr_align));
+	     do i = 1 to str_cnt;
+		call emit_ln (BUF_DATA, "    .ptr @__bstr_" || i2s (str_ids (i)));
+	     end;
+	     call emit_ln (BUF_DATA, ".enddata");
+	     call emit_ln (BUF_DATA, "");
+	end;
+	return;
+
+/* ========================================================================= */
+/* Subprogram / main procedure lifecycle                                     */
+/* ========================================================================= */
+
+begin_proc:
+     entry (prog_id, is_main, sub_name, npars, param_vars, param_kinds,
+	    used_vars, cap_vars, arr_dims, arr_b1, arr_b2, arr_desc_req, arr_cap,
+	    uses_rt_init, uses_gosub, uses_data, data_num_cnt, data_str_cnt);
+dcl	is_main			bit (1) aligned;
+dcl	sub_name		char (*) varying;
+dcl	npars			fixed bin (31);
+dcl	param_vars		(32) fixed bin (31);
+dcl	param_kinds		(32) fixed bin (31);
+dcl	used_vars		(-286:286) bit (1) aligned;
+dcl	cap_vars		(-286:286) bit (1) aligned;
+dcl	arr_dims		(-26:26) fixed bin (31);
+dcl	arr_b1			(-26:26) fixed bin (31);
+dcl	arr_b2			(-26:26) fixed bin (31);
+dcl	arr_desc_req		(-26:26) bit (1) aligned;
+dcl	arr_cap			(-26:26) bit (1) aligned;
+dcl	uses_rt_init		bit (1) aligned;
+dcl	uses_gosub		bit (1) aligned;
+dcl	uses_data		bit (1) aligned;
+dcl	data_num_cnt		fixed bin (31);
+dcl	data_str_cnt		fixed bin (31);
+
+dcl	hdr_s			char (512) varying;
+dcl	vi			fixed bin (31);
+dcl	env_sz			fixed bin (31);
+dcl	r			fixed bin (31);
+dcl	r_data			fixed bin (31);
+dcl	r_p			fixed bin (31);
+dcl	r_np			fixed bin (31);
+dcl	r_sp			fixed bin (31);
+dcl	r_nc			fixed bin (31);
+dcl	r_sc			fixed bin (31);
+dcl	r_z			fixed bin (31);
+dcl	total_elems		fixed bin (31);
+dcl	elem_bytes		fixed bin (31);
+dcl	tot_bytes		fixed bin (31);
+dcl	b1			fixed bin (31);
+dcl	b2			fixed bin (31);
+dcl	nd			fixed bin (31);
+dcl	is_s			fixed bin (31);
+
+	g_in_fn = "0"b;
+	g_entry_buf = BUF_ENTRY;
+	g_body_buf = BUF_BODY;
+	call pl1rt_buf_reset (BUF_ENTRY);
+	call pl1rt_buf_reset (BUF_BODY);
+
+	g_vreg_main = 0;
+	g_lbl_main = 0;
+	g_term_main = "0"b;
+	g_cur_is_main = is_main;
+	g_cur_uses_rt_init = uses_rt_init;
+	g_cur_uses_gosub = uses_gosub;
+	g_cur_gosub_cnt = 0;
+	g_cur_prog_id = prog_id;
+	g_cur_env_reg = 0;
+
+	do vi = -286 to 286;
+	     g_var_kind (vi) = BVAR_NONE;
+	     g_var_reg (vi) = 0;
+	     g_var_env_off (vi) = 0;
+	end;
+	do vi = 1 to 286;
+	     g_iv_i32_reg (vi) = 0;
+	end;
+	do vi = -26 to 26;
+	     g_arr_kind (vi) = BARR_NONE;
+	     g_arr_reg (vi) = 0;
+	     g_arr_env_off (vi) = 0;
+	     g_arr_ndims (vi) = 0;
+	     g_arr_b1 (vi) = 0;
+	     g_arr_b2 (vi) = 0;
+	     g_arr_heap_cleanup (vi) = "0"b;
+	end;
+
+	/* Emit .proc signature */
+	if is_main then do;
+	     call emit_ln (BUF_ENTRY, ".proc export @main (%argc: i32, %argv: ptr) : i32, cc ""c"", nounwind");
+	end;
+	else do;
+	     hdr_s = ".proc export @basic_sub_" || sub_name || " (";
+	     do i = 1 to npars;
+		if i > 1 then hdr_s = hdr_s || ", ";
+		hdr_s = hdr_s || "%p" || i2s (i) || ": ptr";
+	     end;
+	     hdr_s = hdr_s || ") : void, cc ""c"", nounwind";
+	     call emit_ln (BUF_ENTRY, hdr_s);
+	end;
+	call emit_ln (BUF_ENTRY, "entry:");
+
+	/* Optional runtime initialization for main */
+	if is_main & uses_rt_init then do;
+	     call mark_ext (EXT_RT_INIT);
+	     call emit_ln (BUF_ENTRY, "    call @__basic_rt_init (%argc, %argv)");
+	end;
+
+	/* Register SUB parameters */
+	do i = 1 to npars;
+	     vi = param_vars (i);
+	     if param_kinds (i) = 2 | param_kinds (i) = 3 then do;
+		/* Scalar numeric (2) or string (3) passed by ref */
+		g_var_kind (vi) = BVAR_PARAM;
+		g_var_reg (vi) = i;
+	     end;
+	     else if param_kinds (i) >= 4 & param_kinds (i) <= 7 then do;
+		/* Array parameter (ptr to basic_arr_t) */
+		g_arr_kind (vi) = BARR_PARAM;
+		g_arr_reg (vi) = i;
+		if param_kinds (i) = 4 | param_kinds (i) = 5 then g_arr_ndims (vi) = 1;
+		else g_arr_ndims (vi) = 2;
+	     end;
+	end;
+
+	/* Compute %__env frame layout for DEF FN-captured variables & arrays */
+	env_sz = 0;
+	do vi = 1 to 286;
+	     if cap_vars (vi) then do;
+		if g_var_kind (vi) = BVAR_PARAM then do;
+		     /* Store param pointer in env */
+		     if mod (env_sz, g_ptr_bytes) ^= 0 then
+			env_sz = env_sz + (g_ptr_bytes - mod (env_sz, g_ptr_bytes));
+		     g_var_env_off (vi) = env_sz;
+		     env_sz = env_sz + g_ptr_bytes;
+		end;
+		else do;
+		     if mod (env_sz, 8) ^= 0 then env_sz = env_sz + (8 - mod (env_sz, 8));
+		     g_var_kind (vi) = BVAR_ENV;
+		     g_var_env_off (vi) = env_sz;
+		     env_sz = env_sz + 8;
+		end;
+	     end;
+	end;
+	do vi = -286 to -1;
+	     if cap_vars (vi) then do;
+		if mod (env_sz, g_ptr_bytes) ^= 0 then
+		     env_sz = env_sz + (g_ptr_bytes - mod (env_sz, g_ptr_bytes));
+		if g_var_kind (vi) ^= BVAR_PARAM then g_var_kind (vi) = BVAR_ENV;
+		g_var_env_off (vi) = env_sz;
+		env_sz = env_sz + g_ptr_bytes;
+	     end;
+	end;
+	do vi = -26 to 26;
+	     if vi ^= 0 & arr_cap (vi) then do;
+		if mod (env_sz, g_ptr_bytes) ^= 0 then
+		     env_sz = env_sz + (g_ptr_bytes - mod (env_sz, g_ptr_bytes));
+		g_arr_env_off (vi) = env_sz;
+		env_sz = env_sz + g_ptr_bytes;
+	     end;
+	end;
+
+	if env_sz > 0 then do;
+	     g_cur_env_reg = next_vreg ();
+	     call emit_ln (BUF_ENTRY, "    " || vreg (g_cur_env_reg) || " = alloca.ptr "
+		|| i2s (env_sz) || ", align " || i2s (g_f64_align));
+	     call emit_ln (BUF_ENTRY, "    memset " || vreg (g_cur_env_reg) || ", 0, " || i2s (env_sz)
+		|| ", align " || i2s (g_f64_align));
+	     /* Store captured param pointers into env */
+	     do i = 1 to npars;
+		vi = param_vars (i);
+		if (param_kinds (i) = 2 | param_kinds (i) = 3) & cap_vars (vi) then do;
+		     r = next_vreg ();
+		     call emit_ln (BUF_ENTRY, "    " || vreg (r) || " = ptr_add.iptr "
+			|| vreg (g_cur_env_reg) || ", " || i2s (g_var_env_off (vi)) || " [inbounds]");
+		     call emit_ln (BUF_ENTRY, "    store.ptr %p" || i2s (i) || ", "
+			|| vreg (r) || ", align " || i2s (g_ptr_align));
+		end;
+	     end;
+	end;
+
+	/* Individual typed allocas for non-captured scalar locals (100% mem2reg!) */
+	r_z = 0;
+	do vi = 1 to 286;
+	     if used_vars (vi) & g_var_kind (vi) = BVAR_NONE then do;
+		r = next_vreg ();
+		g_var_kind (vi) = BVAR_LOCAL;
+		g_var_reg (vi) = r;
+		call emit_ln (BUF_ENTRY, "    " || vreg (r) || " = alloca.ptr 8, align " || i2s (g_f64_align));
+		if r_z = 0 then do;
+		     r_z = next_vreg ();
+		     call emit_ln (BUF_ENTRY, "    " || vreg (r_z) || " = const.f64 0.0");
+		end;
+		call emit_ln (BUF_ENTRY, "    store.f64 " || vreg (r_z) || ", " || vreg (r)
+		     || ", align " || i2s (g_f64_align));
+	     end;
+	end;
+	do vi = -286 to -1;
+	     if used_vars (vi) & g_var_kind (vi) = BVAR_NONE then do;
+		r = next_vreg ();
+		g_var_kind (vi) = BVAR_LOCAL;
+		g_var_reg (vi) = r;
+		call emit_ln (BUF_ENTRY, "    " || vreg (r) || " = alloca.ptr "
+		     || i2s (g_ptr_bytes) || ", align " || i2s (g_ptr_align));
+		call emit_ln (BUF_ENTRY, "    store.ptr null, " || vreg (r)
+		     || ", align " || i2s (g_ptr_align));
+	     end;
+	end;
+
+	/* Allocate arrays */
+	do vi = -26 to 26;
+	     if vi ^= 0 & arr_dims (vi) > 0 & g_arr_kind (vi) = BARR_NONE then do;
+		nd = arr_dims (vi);
+		b1 = arr_b1 (vi);
+		if b1 <= 0 then b1 = 11;
+		b2 = arr_b2 (vi);
+		if nd = 1 then b2 = 1;
+		else if b2 <= 0 then b2 = 11;
+		g_arr_ndims (vi) = nd;
+		g_arr_b1 (vi) = b1;
+		g_arr_b2 (vi) = b2;
+		total_elems = b1 * b2;
+		if vi < 0 then do;
+		     is_s = 1;
+		     elem_bytes = g_ptr_bytes;
+		end;
+		else do;
+		     is_s = 0;
+		     elem_bytes = 8;
+		end;
+		tot_bytes = total_elems * elem_bytes;
+
+		if is_s = 0 & ^arr_desc_req (vi) & ^arr_cap (vi) & tot_bytes <= 4096 then do;
+		     /* FAST PATH: direct stack f64 array (zero descriptor, zero heap, vectorizable!) */
+		     r = next_vreg ();
+		     g_arr_kind (vi) = BARR_DIRECT;
+		     g_arr_reg (vi) = r;
+		     call emit_ln (BUF_ENTRY, "    " || vreg (r) || " = alloca.ptr "
+			|| i2s (tot_bytes) || ", align " || i2s (g_f64_align));
+		     call emit_ln (BUF_ENTRY, "    memset " || vreg (r) || ", 0, " || i2s (tot_bytes)
+			|| ", align " || i2s (g_f64_align));
+		end;
+		else do;
+		     /* Descriptor-backed array (basic_arr_t: ptr data, i32 d1, d2, ndims, flags) */
+		     r = next_vreg ();
+		     g_arr_kind (vi) = BARR_DESC;
+		     g_arr_reg (vi) = r;
+		     call emit_ln (BUF_ENTRY, "    " || vreg (r) || " = alloca.ptr "
+			|| i2s (g_desc_size) || ", align " || i2s (g_ptr_align));
+		     if tot_bytes <= 4096 & is_s = 0 then do;
+			/* Stack-backed descriptor: still 100% freestanding (no malloc)! */
+			r_data = next_vreg ();
+			call emit_ln (BUF_ENTRY, "    " || vreg (r_data) || " = alloca.ptr "
+			     || i2s (tot_bytes) || ", align " || i2s (g_f64_align));
+			call emit_ln (BUF_ENTRY, "    memset " || vreg (r_data) || ", 0, " || i2s (tot_bytes)
+			     || ", align " || i2s (g_f64_align));
+			call emit_ln (BUF_ENTRY, "    store.ptr " || vreg (r_data) || ", "
+			     || vreg (r) || ", align " || i2s (g_ptr_align));
+			call emit_desc_i32 (BUF_ENTRY, r, g_ptr_bytes + 0, b1);
+			call emit_desc_i32 (BUF_ENTRY, r, g_ptr_bytes + 4, b2);
+			call emit_desc_i32 (BUF_ENTRY, r, g_ptr_bytes + 8, nd);
+			call emit_desc_i32 (BUF_ENTRY, r, g_ptr_bytes + 12, 0); /* flags: stack, num */
+		     end;
+		     else do;
+			/* Heap-backed via runtime (large or string arrays) */
+			call mark_ext (EXT_ARR_ALLOC);
+			call mark_ext (EXT_ARR_FREE);
+			g_arr_heap_cleanup (vi) = "1"b;
+			r_p = emit_const_i32_to (BUF_ENTRY, nd);
+			r_np = emit_const_i32_to (BUF_ENTRY, b1);
+			r_sp = emit_const_i32_to (BUF_ENTRY, b2);
+			r_nc = emit_const_i32_to (BUF_ENTRY, is_s);
+			call emit_ln (BUF_ENTRY, "    call @__basic_arr_alloc ("
+			     || vreg (r) || ", " || vreg (r_p) || ", " || vreg (r_np)
+			     || ", " || vreg (r_sp) || ", " || vreg (r_nc) || ")");
+		     end;
+
+		     /* Store descriptor ptr in %__env if captured by DEF FN */
+		     if arr_cap (vi) then do;
+			r_p = next_vreg ();
+			call emit_ln (BUF_ENTRY, "    " || vreg (r_p) || " = ptr_add.iptr "
+			     || vreg (g_cur_env_reg) || ", " || i2s (g_arr_env_off (vi)) || " [inbounds]");
+			call emit_ln (BUF_ENTRY, "    store.ptr " || vreg (r) || ", "
+			     || vreg (r_p) || ", align " || i2s (g_ptr_align));
+		     end;
+		end;
+	     end;
+	     else if vi ^= 0 & g_arr_kind (vi) = BARR_PARAM & arr_cap (vi) then do;
+		r_p = next_vreg ();
+		call emit_ln (BUF_ENTRY, "    " || vreg (r_p) || " = ptr_add.iptr "
+		     || vreg (g_cur_env_reg) || ", " || i2s (g_arr_env_off (vi)) || " [inbounds]");
+		call emit_ln (BUF_ENTRY, "    store.ptr %p" || i2s (g_arr_reg (vi)) || ", "
+		     || vreg (r_p) || ", align " || i2s (g_ptr_align));
+	     end;
+	end;
+
+	/* GOSUB return stack (only if GOSUB is used) */
+	if uses_gosub then do;
+	     g_cur_gosub_stk_reg = next_vreg ();
+	     g_cur_gosub_sp_reg = next_vreg ();
+	     call emit_ln (BUF_ENTRY, "    " || vreg (g_cur_gosub_stk_reg)
+		|| " = alloca.ptr 256, align " || i2s (g_i32_align));
+	     call emit_ln (BUF_ENTRY, "    " || vreg (g_cur_gosub_sp_reg)
+		|| " = alloca.ptr 4, align " || i2s (g_i32_align));
+	     r = emit_const_i32_to (BUF_ENTRY, 0);
+	     call emit_ln (BUF_ENTRY, "    store.i32 " || vreg (r) || ", "
+		|| vreg (g_cur_gosub_sp_reg) || ", align " || i2s (g_i32_align));
+	end;
+
+	/* DATA table binding (only if DATA/READ/RESET is used) */
+	if uses_data then do;
+	     call mark_ext (EXT_DATA_SET);
+	     if data_num_cnt > 0 then do;
+		r_np = next_vreg ();
+		call emit_ln (BUF_ENTRY, "    " || vreg (r_np) || " = addr @__bdata_num_" || i2s (prog_id));
+	     end;
+	     else r_np = 0;
+	     if data_str_cnt > 0 then do;
+		r_sp = next_vreg ();
+		call emit_ln (BUF_ENTRY, "    " || vreg (r_sp) || " = addr @__bdata_str_" || i2s (prog_id));
+	     end;
+	     else r_sp = 0;
+	     r_nc = emit_const_i32_to (BUF_ENTRY, data_num_cnt);
+	     r_sc = emit_const_i32_to (BUF_ENTRY, data_str_cnt);
+	     hdr_s = "    call @__basic_data_set (";
+	     if r_np ^= 0 then hdr_s = hdr_s || vreg (r_np);
+	     else hdr_s = hdr_s || "null";
+	     hdr_s = hdr_s || ", " || vreg (r_nc) || ", ";
+	     if r_sp ^= 0 then hdr_s = hdr_s || vreg (r_sp);
+	     else hdr_s = hdr_s || "null";
+	     hdr_s = hdr_s || ", " || vreg (r_sc) || ")";
+	     call emit_ln (BUF_ENTRY, hdr_s);
+	end;
+
+	return;
+
+emit_desc_i32:
+     proc (bid, base_r, off_b, val);
+dcl	bid			fixed bin (31);
+dcl	base_r			fixed bin (31);
+dcl	off_b			fixed bin (31);
+dcl	val			fixed bin (31);
+dcl	rp			fixed bin (31);
+dcl	rv			fixed bin (31);
+	rp = next_vreg ();
+	rv = next_vreg ();
+	call emit_ln (bid, "    " || vreg (rp) || " = ptr_add.iptr "
+	     || vreg (base_r) || ", " || i2s (off_b) || " [inbounds]");
+	call emit_ln (bid, "    " || vreg (rv) || " = const.i32 " || i2s (val));
+	call emit_ln (bid, "    store.i32 " || vreg (rv) || ", " || vreg (rp)
+	     || ", align " || i2s (g_i32_align));
+     end emit_desc_i32;
+
+emit_const_i32_to:
+     proc (bid, val) returns (fixed bin (31));
+dcl	bid			fixed bin (31);
+dcl	val			fixed bin (31);
+dcl	rv			fixed bin (31);
+	rv = next_vreg ();
+	call emit_ln (bid, "    " || vreg (rv) || " = const.i32 " || i2s (val));
+	return (rv);
+     end emit_const_i32_to;
+
+end_proc:
+     entry;
+dcl	r_ret			fixed bin (31);
+dcl	r_sp2			fixed bin (31);
+dcl	r_off			fixed bin (31);
+dcl	r_ptr			fixed bin (31);
+dcl	r_id			fixed bin (31);
+dcl	r_zero			fixed bin (31);
+dcl	r_neg			fixed bin (31);
+dcl	vn2			fixed bin (31);
+dcl	gi			fixed bin (31);
+
+	if ^is_terminated () then
+	     call emit_ln (BUF_BODY, "    jmp L_exit");
+
+	/* Emit GOSUB return dispatcher if GOSUB was used */
+	if g_cur_uses_gosub then do;
+	     call emit_ln (BUF_BODY, "L_gosub_ret:");
+	     r_sp = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_sp) || " = load.i32 "
+		|| vreg (g_cur_gosub_sp_reg) || ", align " || i2s (g_i32_align));
+	     r_zero = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_zero) || " = const.i32 0");
+	     r_neg = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_neg) || " = cmp_le_s.i32 "
+		|| vreg (r_sp) || ", " || vreg (r_zero));
+	     call emit_ln (BUF_BODY, "    br " || vreg (r_neg) || ", L_exit, L_gosub_pop");
+	     call emit_ln (BUF_BODY, "L_gosub_pop:");
+	     r_sp2 = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_sp2) || " = sub.i32 "
+		|| vreg (r_sp) || ", 1 [unsafe_s]");
+	     call emit_ln (BUF_BODY, "    store.i32 " || vreg (r_sp2) || ", "
+		|| vreg (g_cur_gosub_sp_reg) || ", align " || i2s (g_i32_align));
+	     r_off = emit_i32_to_iptr (BUF_BODY, r_sp2);
+	     r_ptr = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_ptr) || " = shl." || g_iptr_ty || " "
+		|| vreg (r_off) || ", 2");
+	     r_id = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_id) || " = ptr_add." || g_iptr_ty || " "
+		|| vreg (g_cur_gosub_stk_reg) || ", " || vreg (r_ptr) || " [inbounds]");
+	     r_ret = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_ret) || " = load.i32 "
+		|| vreg (r_id) || ", align " || i2s (g_i32_align));
+	     call emit_ln (BUF_BODY, "    switch.i32 " || vreg (r_ret) || ", L_exit");
+	     do gi = 1 to g_cur_gosub_cnt;
+		call emit_ln (BUF_BODY, "        .case " || i2s (gi) || ", Gret_" || i2s (gi));
+	     end;
+	     call emit_ln (BUF_BODY, "    .endswitch");
+	end;
+
+	/* Exit block */
+	call emit_ln (BUF_BODY, "L_exit:");
+	do vn2 = -26 to 26;
+	     if vn2 ^= 0 & g_arr_heap_cleanup (vn2) then do;
+		call emit_ln (BUF_BODY, "    call @__basic_arr_free (" || vreg (g_arr_reg (vn2)) || ")");
+	     end;
+	end;
+	if g_cur_is_main then do;
+	     if g_cur_uses_rt_init then do;
+		call mark_ext (EXT_RT_FINI);
+		call emit_ln (BUF_BODY, "    call @__basic_rt_fini ()");
+	     end;
+	     r_ret = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_ret) || " = const.i32 0");
+	     call emit_ln (BUF_BODY, "    ret " || vreg (r_ret));
+	end;
+	else do;
+	     call emit_ln (BUF_BODY, "    ret");
+	end;
+	call emit_ln (BUF_BODY, ".endproc");
+	call emit_ln (BUF_BODY, "");
+
+	call pl1rt_buf_append (BUF_PROCS, BUF_ENTRY);
+	call pl1rt_buf_append (BUF_PROCS, BUF_BODY);
+	call pl1rt_buf_reset (BUF_ENTRY);
+	call pl1rt_buf_reset (BUF_BODY);
+	return;
+
+/* ========================================================================= */
+/* DEF FN user function procedures                                           */
+/* ========================================================================= */
+
+begin_def_fn:
+     entry (fn_num, n_args, n_locals, al_vars);
+dcl	fn_num			fixed bin (31);
+dcl	n_args			fixed bin (31);
+dcl	n_locals		fixed bin (31);
+dcl	al_vars			(64) fixed bin (31);
+dcl	fn_hdr			char (512) varying;
+dcl	fn_sym			char (48) varying;
+dcl	k			fixed bin (31);
+dcl	av			fixed bin (31);
+dcl	ra			fixed bin (31);
+dcl	rz			fixed bin (31);
+
+	g_in_fn = "1"b;
+	g_entry_buf = BUF_FN_ENTRY;
+	g_body_buf = BUF_FN_BODY;
+	call pl1rt_buf_reset (BUF_FN_ENTRY);
+	call pl1rt_buf_reset (BUF_FN_BODY);
+	g_vreg_fn = 0;
+	g_lbl_fn = 0;
+	g_term_fn = "0"b;
+	g_cur_fn_ret_is_str = (fn_num < 0);
+
+	fn_sym = make_fn_sym (g_cur_prog_id, fn_num);
+	fn_hdr = ".proc @" || fn_sym || " (%__env: ptr noalias";
+	do k = 1 to n_args;
+	     if al_vars (k) < 0 then
+		fn_hdr = fn_hdr || ", %fa" || i2s (k) || ": ptr";
+	     else
+		fn_hdr = fn_hdr || ", %fa" || i2s (k) || ": f64";
+	end;
+	if g_cur_fn_ret_is_str then
+	     fn_hdr = fn_hdr || ") : ptr, nounwind";
+	else
+	     fn_hdr = fn_hdr || ") : f64, nounwind";
+
+	call emit_ln (BUF_FN_ENTRY, fn_hdr);
+	call emit_ln (BUF_FN_ENTRY, "entry:");
+
+	/* Return slot */
+	g_cur_fn_ret_reg = next_vreg ();
+	if g_cur_fn_ret_is_str then do;
+	     call emit_ln (BUF_FN_ENTRY, "    " || vreg (g_cur_fn_ret_reg) || " = alloca.ptr "
+		|| i2s (g_ptr_bytes) || ", align " || i2s (g_ptr_align));
+	     call emit_ln (BUF_FN_ENTRY, "    store.ptr null, " || vreg (g_cur_fn_ret_reg)
+		|| ", align " || i2s (g_ptr_align));
+	end;
+	else do;
+	     call emit_ln (BUF_FN_ENTRY, "    " || vreg (g_cur_fn_ret_reg)
+		|| " = alloca.ptr 8, align " || i2s (g_f64_align));
+	     rz = next_vreg ();
+	     call emit_ln (BUF_FN_ENTRY, "    " || vreg (rz) || " = const.f64 0.0");
+	     call emit_ln (BUF_FN_ENTRY, "    store.f64 " || vreg (rz) || ", "
+		|| vreg (g_cur_fn_ret_reg) || ", align " || i2s (g_f64_align));
+	end;
+
+	/* Save shadowed variables and bind args + locals */
+	g_fn_save_cnt = n_args + n_locals;
+	do k = 1 to g_fn_save_cnt;
+	     av = al_vars (k);
+	     g_fn_save_num (k) = av;
+	     g_fn_save_kind (k) = g_var_kind (av);
+	     g_fn_save_reg (k) = g_var_reg (av);
+
+	     ra = next_vreg ();
+	     g_var_kind (av) = BVAR_FN_LOCAL;
+	     g_var_reg (av) = ra;
+	     if av < 0 then do;
+		call emit_ln (BUF_FN_ENTRY, "    " || vreg (ra) || " = alloca.ptr "
+		     || i2s (g_ptr_bytes) || ", align " || i2s (g_ptr_align));
+		if k <= n_args then
+		     call emit_ln (BUF_FN_ENTRY, "    store.ptr %fa" || i2s (k) || ", "
+			|| vreg (ra) || ", align " || i2s (g_ptr_align));
+		else
+		     call emit_ln (BUF_FN_ENTRY, "    store.ptr null, "
+			|| vreg (ra) || ", align " || i2s (g_ptr_align));
+	     end;
+	     else do;
+		call emit_ln (BUF_FN_ENTRY, "    " || vreg (ra) || " = alloca.ptr 8, align "
+		     || i2s (g_f64_align));
+		if k <= n_args then
+		     call emit_ln (BUF_FN_ENTRY, "    store.f64 %fa" || i2s (k) || ", "
+			|| vreg (ra) || ", align " || i2s (g_f64_align));
+		else do;
+		     rz = next_vreg ();
+		     call emit_ln (BUF_FN_ENTRY, "    " || vreg (rz) || " = const.f64 0.0");
+		     call emit_ln (BUF_FN_ENTRY, "    store.f64 " || vreg (rz) || ", "
+			|| vreg (ra) || ", align " || i2s (g_f64_align));
+		end;
+	     end;
+	end;
+	return;
+
+end_def_fn:
+     entry;
+dcl	rv			fixed bin (31);
+dcl	k2			fixed bin (31);
+dcl	sv			fixed bin (31);
+
+	if ^is_terminated () then
+	     call emit_ln (BUF_FN_BODY, "    jmp L_fn_exit");
+	call emit_ln (BUF_FN_BODY, "L_fn_exit:");
+	rv = next_vreg ();
+	if g_cur_fn_ret_is_str then do;
+	     call emit_ln (BUF_FN_BODY, "    " || vreg (rv) || " = load.ptr "
+		|| vreg (g_cur_fn_ret_reg) || ", align " || i2s (g_ptr_align));
+	end;
+	else do;
+	     call emit_ln (BUF_FN_BODY, "    " || vreg (rv) || " = load.f64 "
+		|| vreg (g_cur_fn_ret_reg) || ", align " || i2s (g_f64_align));
+	end;
+	call emit_ln (BUF_FN_BODY, "    ret " || vreg (rv));
+	call emit_ln (BUF_FN_BODY, ".endproc");
+	call emit_ln (BUF_FN_BODY, "");
+
+	call pl1rt_buf_append (BUF_PROCS, BUF_FN_ENTRY);
+	call pl1rt_buf_append (BUF_PROCS, BUF_FN_BODY);
+	call pl1rt_buf_reset (BUF_FN_ENTRY);
+	call pl1rt_buf_reset (BUF_FN_BODY);
+
+	/* Restore shadowed outer variables */
+	do k2 = 1 to g_fn_save_cnt;
+	     sv = g_fn_save_num (k2);
+	     g_var_kind (sv) = g_fn_save_kind (k2);
+	     g_var_reg (sv) = g_fn_save_reg (k2);
+	end;
+	g_fn_save_cnt = 0;
+
+	g_in_fn = "0"b;
+	g_entry_buf = BUF_ENTRY;
+	g_body_buf = BUF_BODY;
+	return;
+
+make_fn_sym:
+     proc (pid, fnum) returns (char (48) varying);
+dcl	pid			fixed bin (31);
+dcl	fnum			fixed bin (31);
+dcl	an			fixed bin (31);
+dcl	sfx			char (4) varying;
+	if fnum < 0 then do;
+	     an = -fnum;
+	     sfx = "s";
+	end;
+	else do;
+	     an = fnum;
+	     sfx = "n";
+	end;
+	return ("__basic_fn_" || i2s (pid) || "_" || sfx || i2s (an));
+     end make_fn_sym;
+
+/* ========================================================================= */
+/* Variable / array addressing & load/store helpers                          */
+/* ========================================================================= */
+
+emit_i32_to_iptr:
+     proc (bid, r32) returns (fixed bin (31));
+dcl	bid			fixed bin (31);
+dcl	r32			fixed bin (31);
+dcl	ro			fixed bin (31);
+	if g_ptr_bytes = 4 then return (r32);
+	ro = next_vreg ();
+	if g_ptr_bytes = 8 then
+	     call emit_ln (bid, "    " || vreg (ro) || " = sext.i64 " || vreg (r32));
+	else
+	     call emit_ln (bid, "    " || vreg (ro) || " = trunc.i16 " || vreg (r32));
+	return (ro);
+     end emit_i32_to_iptr;
+
+get_var_ptr:
+     proc (vn) returns (char (32) varying);
+dcl	vn			fixed bin (31);
+dcl	rp			fixed bin (31);
+dcl	rp2			fixed bin (31);
+dcl	env_s			char (16) varying;
+
+	if g_var_kind (vn) = BVAR_LOCAL | g_var_kind (vn) = BVAR_FN_LOCAL then
+	     return (vreg (g_var_reg (vn)));
+
+	if g_var_kind (vn) = BVAR_PARAM then do;
+	     if ^g_in_fn then
+		return ("%p" || i2s (g_var_reg (vn)));
+	     /* Inside DEF FN: load param ptr from %__env */
+	     rp = next_vreg ();
+	     rp2 = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (rp) || " = ptr_add.iptr %__env, "
+		|| i2s (g_var_env_off (vn)) || " [inbounds]");
+	     call emit_ln (g_body_buf, "    " || vreg (rp2) || " = load.ptr "
+		|| vreg (rp) || ", align " || i2s (g_ptr_align));
+	     return (vreg (rp2));
+	end;
+
+	/* BVAR_ENV */
+	if g_in_fn then env_s = "%__env";
+	else env_s = vreg (g_cur_env_reg);
+	rp = next_vreg ();
+	call emit_ln (g_body_buf, "    " || vreg (rp) || " = ptr_add.iptr "
+	     || env_s || ", " || i2s (g_var_env_off (vn)) || " [inbounds]");
+	return (vreg (rp));
+     end get_var_ptr;
+
+load_num_op:
+     entry (op_p) returns (fixed bin (31));
+dcl	op_p			ptr;
+	r_ret = load_num_internal (op_p);
+	return (r_ret);
+
+load_num_internal:
+     proc (op_p) returns (fixed bin (31));
+dcl	op_p			ptr;
+dcl	r			fixed bin (31);
+dcl	r2			fixed bin (31);
+dcl	ps			char (32) varying;
+dcl	vn			fixed bin (31);
+
+	call ensure_open_block;
+	if op_p -> basic_operand.kind = BOP_SSA_F64 then
+	     return (op_p -> basic_operand.reg_id);
+
+	if op_p -> basic_operand.kind = BOP_CONST_F64 then do;
+	     r = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (r) || " = const.f64 "
+		|| f2s (op_p -> basic_operand.fval));
+	     return (r);
+	end;
+
+	if op_p -> basic_operand.kind = BOP_VAR_NUM then do;
+	     vn = op_p -> basic_operand.var_num;
+	     /* Fast strength-reduced i32 FOR-loop IV */
+	     if ^g_in_fn & vn >= 1 & vn <= 286 then do;
+		if g_iv_i32_reg (vn) ^= 0 then do;
+		     r = next_vreg ();
+		     r2 = next_vreg ();
+		     call emit_ln (g_body_buf, "    " || vreg (r) || " = load.i32 "
+			|| vreg (g_iv_i32_reg (vn)) || ", align " || i2s (g_i32_align));
+		     call emit_ln (g_body_buf, "    " || vreg (r2) || " = sitofp.f64 " || vreg (r));
+		     return (r2);
+		end;
+	     end;
+	     ps = get_var_ptr (vn);
+	     r = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (r) || " = load.f64 "
+		|| ps || ", align " || i2s (g_f64_align));
+	     return (r);
+	end;
+
+	if op_p -> basic_operand.kind = BOP_ARR_ELEM_NUM then do;
+	     r = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (r) || " = load.f64 "
+		|| vreg (op_p -> basic_operand.reg_id) || ", align " || i2s (g_f64_align));
+	     return (r);
+	end;
+
+	if op_p -> basic_operand.kind = BOP_FN_RET_NUM then do;
+	     r = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (r) || " = load.f64 "
+		|| vreg (g_cur_fn_ret_reg) || ", align " || i2s (g_f64_align));
+	     return (r);
+	end;
+
+	r = next_vreg ();
+	call emit_ln (g_body_buf, "    " || vreg (r) || " = const.f64 0.0");
+	return (r);
+     end load_num_internal;
+
+/* Load an operand as an iptr index (fast-pathing const f64 and i32 FOR IVs!) */
+load_index_iptr:
+     proc (op_p) returns (fixed bin (31));
+dcl	op_p			ptr;
+dcl	r			fixed bin (31);
+dcl	r2			fixed bin (31);
+dcl	vn			fixed bin (31);
+dcl	iv			fixed bin (31);
+
+	call ensure_open_block;
+	if op_p -> basic_operand.kind = BOP_CONST_F64 then do;
+	     iv = fixed (op_p -> basic_operand.fval, 31);
+	     r = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (r) || " = const." || g_iptr_ty || " " || i2s (iv));
+	     return (r);
+	end;
+	if op_p -> basic_operand.kind = BOP_VAR_NUM then do;
+	     vn = op_p -> basic_operand.var_num;
+	     if ^g_in_fn & vn >= 1 & vn <= 286 then do;
+		if g_iv_i32_reg (vn) ^= 0 then do;
+		     /* ZERO fptosi/sitofp round-trip inside FOR loops! */
+		     r = next_vreg ();
+		     call emit_ln (g_body_buf, "    " || vreg (r) || " = load.i32 "
+			|| vreg (g_iv_i32_reg (vn)) || ", align " || i2s (g_i32_align));
+		     return (emit_i32_to_iptr (g_body_buf, r));
+		end;
+	     end;
+	end;
+	r = load_num_internal (op_p);
+	r2 = next_vreg ();
+	call emit_ln (g_body_buf, "    " || vreg (r2) || " = fptosi." || g_iptr_ty
+	     || " " || vreg (r) || " [unsafe]");
+	return (r2);
+     end load_index_iptr;
+
+load_str_op:
+     entry (op_p) returns (fixed bin (31));
+	r_ret = load_str_internal (op_p);
+	return (r_ret);
+
+load_str_internal:
+     proc (op_p) returns (fixed bin (31));
+dcl	op_p			ptr;
+dcl	r			fixed bin (31);
+dcl	ps			char (32) varying;
+
+	call ensure_open_block;
+	if op_p -> basic_operand.kind = BOP_SSA_STR then
+	     return (op_p -> basic_operand.reg_id);
+
+	if op_p -> basic_operand.kind = BOP_CONST_STR then do;
+	     r = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (r) || " = addr @__bstr_"
+		|| i2s (op_p -> basic_operand.str_id));
+	     return (r);
+	end;
+
+	if op_p -> basic_operand.kind = BOP_VAR_STR then do;
+	     ps = get_var_ptr (op_p -> basic_operand.var_num);
+	     r = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (r) || " = load.ptr "
+		|| ps || ", align " || i2s (g_ptr_align));
+	     return (r);
+	end;
+
+	if op_p -> basic_operand.kind = BOP_ARR_ELEM_STR then do;
+	     r = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (r) || " = load.ptr "
+		|| vreg (op_p -> basic_operand.reg_id) || ", align " || i2s (g_ptr_align));
+	     return (r);
+	end;
+
+	if op_p -> basic_operand.kind = BOP_FN_RET_STR then do;
+	     r = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (r) || " = load.ptr "
+		|| vreg (g_cur_fn_ret_reg) || ", align " || i2s (g_ptr_align));
+	     return (r);
+	end;
+
+	r = next_vreg ();
+	call emit_ln (g_body_buf, "    " || vreg (r) || " = addr @__bstr_1");
+	return (r);
+     end load_str_internal;
+
+store_num_op:
+     entry (dst_p, val_reg);
+dcl	dst_p			ptr;
+dcl	val_reg			fixed bin (31);
+dcl	dps			char (32) varying;
+dcl	dvn			fixed bin (31);
+dcl	ri			fixed bin (31);
+
+	call ensure_open_block;
+	if dst_p -> basic_operand.kind = BOP_VAR_NUM then do;
+	     dvn = dst_p -> basic_operand.var_num;
+	     if ^g_in_fn & dvn >= 1 & dvn <= 286 then do;
+		if g_iv_i32_reg (dvn) ^= 0 then do;
+		     ri = next_vreg ();
+		     call emit_ln (g_body_buf, "    " || vreg (ri) || " = fptosi.i32 "
+			|| vreg (val_reg) || " [unsafe]");
+		     call emit_ln (g_body_buf, "    store.i32 " || vreg (ri) || ", "
+			|| vreg (g_iv_i32_reg (dvn)) || ", align " || i2s (g_i32_align));
+		     return;
+		end;
+	     end;
+	     dps = get_var_ptr (dvn);
+	     call emit_ln (g_body_buf, "    store.f64 " || vreg (val_reg) || ", "
+		|| dps || ", align " || i2s (g_f64_align));
+	     return;
+	end;
+	if dst_p -> basic_operand.kind = BOP_ARR_ELEM_NUM then do;
+	     call emit_ln (g_body_buf, "    store.f64 " || vreg (val_reg) || ", "
+		|| vreg (dst_p -> basic_operand.reg_id) || ", align " || i2s (g_f64_align));
+	     return;
+	end;
+	if dst_p -> basic_operand.kind = BOP_FN_RET_NUM then do;
+	     call emit_ln (g_body_buf, "    store.f64 " || vreg (val_reg) || ", "
+		|| vreg (g_cur_fn_ret_reg) || ", align " || i2s (g_f64_align));
+	     return;
+	end;
+	return;
+
+store_str_op:
+     entry (dst_p, val_reg);
+	call ensure_open_block;
+	call mark_ext (EXT_STR_ASSIGN);
+	if dst_p -> basic_operand.kind = BOP_VAR_STR then do;
+	     dps = get_var_ptr (dst_p -> basic_operand.var_num);
+	     call emit_ln (g_body_buf, "    call @__basic_str_assign (" || dps || ", "
+		|| vreg (val_reg) || ")");
+	     return;
+	end;
+	if dst_p -> basic_operand.kind = BOP_ARR_ELEM_STR then do;
+	     call emit_ln (g_body_buf, "    call @__basic_str_assign ("
+		|| vreg (dst_p -> basic_operand.reg_id) || ", " || vreg (val_reg) || ")");
+	     return;
+	end;
+	if dst_p -> basic_operand.kind = BOP_FN_RET_STR then do;
+	     call emit_ln (g_body_buf, "    call @__basic_str_assign ("
+		|| vreg (g_cur_fn_ret_reg) || ", " || vreg (val_reg) || ")");
+	     return;
+	end;
+	return;
+
+/* Obtain pointer to basic_arr_t descriptor for array vn (-26..26) */
+get_arr_desc_reg:
+     entry (vn) returns (fixed bin (31));
+dcl	vn			fixed bin (31);
+	r_ret = get_arr_desc_internal (vn);
+	return (r_ret);
+
+get_arr_desc_internal:
+     proc (vn) returns (fixed bin (31));
+dcl	vn			fixed bin (31);
+dcl	rp			fixed bin (31);
+dcl	rp2			fixed bin (31);
+
+	call ensure_open_block;
+	if g_in_fn then do;
+	     rp = next_vreg ();
+	     rp2 = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (rp) || " = ptr_add.iptr %__env, "
+		|| i2s (g_arr_env_off (vn)) || " [inbounds]");
+	     call emit_ln (g_body_buf, "    " || vreg (rp2) || " = load.ptr "
+		|| vreg (rp) || ", align " || i2s (g_ptr_align));
+	     return (rp2);
+	end;
+	if g_arr_kind (vn) = BARR_PARAM then do;
+	     /* Return a register alias for %pN */
+	     rp = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (rp) || " = ptr_add.iptr %p"
+		|| i2s (g_arr_reg (vn)) || ", 0 [inbounds]");
+	     return (rp);
+	end;
+	return (g_arr_reg (vn));
+     end get_arr_desc_internal;
+
+/* Compute pointer to array element A(i) or A(i, j) */
+emit_arr_elem_ptr:
+     entry (vn, ndims, sub1_p, sub2_p) returns (fixed bin (31));
+dcl	ndims			fixed bin (31);
+dcl	sub1_p			ptr;
+dcl	sub2_p			ptr;
+dcl	ri1			fixed bin (31);
+dcl	ri2			fixed bin (31);
+dcl	r_desc			fixed bin (31);
+dcl	r_base			fixed bin (31);
+dcl	r_d2p			fixed bin (31);
+dcl	r_d2_32			fixed bin (31);
+dcl	r_d2			fixed bin (31);
+dcl	r_mul			fixed bin (31);
+dcl	r_flat			fixed bin (31);
+dcl	r_ep			fixed bin (31);
+dcl	sh			fixed bin (31);
+
+	call ensure_open_block;
+	ri1 = load_index_iptr (sub1_p);
+
+	if vn < 0 then do;
+	     if g_ptr_bytes = 2 then sh = 1;
+	     else if g_ptr_bytes = 4 then sh = 2;
+	     else sh = 3;
+	end;
+	else sh = 3; /* f64 = 8 bytes */
+
+	if g_arr_kind (vn) = BARR_DIRECT & ^g_in_fn then do;
+	     /* FAST PATH: direct stack array, compile-time stride! */
+	     if ndims = 1 then do;
+		r_flat = ri1;
+	     end;
+	     else do;
+		ri2 = load_index_iptr (sub2_p);
+		r_mul = next_vreg ();
+		call emit_ln (g_body_buf, "    " || vreg (r_mul) || " = mul." || g_iptr_ty
+		     || " " || vreg (ri1) || ", " || i2s (g_arr_b2 (vn)) || " [unsafe_s]");
+		r_flat = next_vreg ();
+		call emit_ln (g_body_buf, "    " || vreg (r_flat) || " = add." || g_iptr_ty
+		     || " " || vreg (r_mul) || ", " || vreg (ri2) || " [unsafe_s]");
+	     end;
+	     r_off = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (r_off) || " = shl." || g_iptr_ty
+		|| " " || vreg (r_flat) || ", " || i2s (sh));
+	     r_ep = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (r_ep) || " = ptr_add." || g_iptr_ty
+		|| " " || vreg (g_arr_reg (vn)) || ", " || vreg (r_off) || " [inbounds]");
+	     return (r_ep);
+	end;
+
+	/* Descriptor-backed array (BARR_DESC / BARR_PARAM / captured in DEF FN) */
+	r_desc = get_arr_desc_internal (vn);
+	r_base = next_vreg ();
+	call emit_ln (g_body_buf, "    " || vreg (r_base) || " = load.ptr "
+	     || vreg (r_desc) || ", align " || i2s (g_ptr_align));
+	if ndims = 1 then do;
+	     r_flat = ri1;
+	end;
+	else do;
+	     ri2 = load_index_iptr (sub2_p);
+	     r_d2p = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (r_d2p) || " = ptr_add.iptr "
+		|| vreg (r_desc) || ", " || i2s (g_ptr_bytes + 4) || " [inbounds]");
+	     r_d2_32 = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (r_d2_32) || " = load.i32 "
+		|| vreg (r_d2p) || ", align " || i2s (g_i32_align));
+	     r_d2 = emit_i32_to_iptr (g_body_buf, r_d2_32);
+	     r_mul = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (r_mul) || " = mul." || g_iptr_ty
+		|| " " || vreg (ri1) || ", " || vreg (r_d2) || " [unsafe_s]");
+	     r_flat = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (r_flat) || " = add." || g_iptr_ty
+		|| " " || vreg (r_mul) || ", " || vreg (ri2) || " [unsafe_s]");
+	end;
+	r_off = next_vreg ();
+	call emit_ln (g_body_buf, "    " || vreg (r_off) || " = shl." || g_iptr_ty
+	     || " " || vreg (r_flat) || ", " || i2s (sh));
+	r_ep = next_vreg ();
+	call emit_ln (g_body_buf, "    " || vreg (r_ep) || " = ptr_add." || g_iptr_ty
+	     || " " || vreg (r_base) || ", " || vreg (r_off) || " [inbounds]");
+	return (r_ep);
+
+/* ========================================================================= */
+/* Arithmetic, string, comparison, and built-in function emission            */
+/* ========================================================================= */
+
+emit_binop:
+     entry (opcode, lhs_p, rhs_p, out_p);
+dcl	opcode			fixed bin (31);
+dcl	lhs_p			ptr;
+dcl	rhs_p			ptr;
+dcl	out_p			ptr;
+dcl	rl			fixed bin (31);
+dcl	rr			fixed bin (31);
+dcl	res			fixed bin (31);
+dcl	rtmp			fixed bin (31);
+dcl	fv			float bin (53);
+
+	call ensure_open_block;
+
+	/* Compile-time constant folding for numeric ops (+,-,*,/) */
+	if opcode >= 1 & opcode <= 4 &
+	   lhs_p -> basic_operand.kind = BOP_CONST_F64 &
+	   rhs_p -> basic_operand.kind = BOP_CONST_F64 then do;
+	     if opcode = 1 then fv = lhs_p -> basic_operand.fval + rhs_p -> basic_operand.fval;
+	     else if opcode = 2 then fv = lhs_p -> basic_operand.fval - rhs_p -> basic_operand.fval;
+	     else if opcode = 3 then fv = lhs_p -> basic_operand.fval * rhs_p -> basic_operand.fval;
+	     else if rhs_p -> basic_operand.fval ^= 0.0e0 then
+		fv = lhs_p -> basic_operand.fval / rhs_p -> basic_operand.fval;
+	     else go to emit_dyn_binop;
+	     out_p -> basic_operand.kind = BOP_CONST_F64;
+	     out_p -> basic_operand.is_str = 0;
+	     out_p -> basic_operand.fval = fv;
+	     return;
+	end;
+
+emit_dyn_binop:
+	if opcode = 6 then do;
+	     /* String concatenation */
+	     call mark_ext (EXT_STR_CONCAT);
+	     rl = load_str_internal (lhs_p);
+	     rr = load_str_internal (rhs_p);
+	     res = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = call @__basic_str_concat ("
+		|| vreg (rl) || ", " || vreg (rr) || ")");
+	     out_p -> basic_operand.kind = BOP_SSA_STR;
+	     out_p -> basic_operand.is_str = 1;
+	     out_p -> basic_operand.reg_id = res;
+	     return;
+	end;
+
+	if opcode = 5 then do;
+	     /* Exponentiation: specialize small constant exponents! */
+	     if rhs_p -> basic_operand.kind = BOP_CONST_F64 then do;
+		fv = rhs_p -> basic_operand.fval;
+		if fv = 0.0e0 then do;
+		     out_p -> basic_operand.kind = BOP_CONST_F64;
+		     out_p -> basic_operand.is_str = 0;
+		     out_p -> basic_operand.fval = 1.0e0;
+		     return;
+		end;
+		if fv = 1.0e0 then do;
+		     rl = load_num_internal (lhs_p);
+		     out_p -> basic_operand.kind = BOP_SSA_F64;
+		     out_p -> basic_operand.is_str = 0;
+		     out_p -> basic_operand.reg_id = rl;
+		     return;
+		end;
+		if fv = 2.0e0 then do;
+		     rl = load_num_internal (lhs_p);
+		     res = next_vreg ();
+		     call emit_ln (g_body_buf, "    " || vreg (res) || " = fmul.f64 "
+			|| vreg (rl) || ", " || vreg (rl) || g_fp_flag);
+		     out_p -> basic_operand.kind = BOP_SSA_F64;
+		     out_p -> basic_operand.is_str = 0;
+		     out_p -> basic_operand.reg_id = res;
+		     return;
+		end;
+		if fv = 3.0e0 then do;
+		     rl = load_num_internal (lhs_p);
+		     rtmp = next_vreg ();
+		     res = next_vreg ();
+		     call emit_ln (g_body_buf, "    " || vreg (rtmp) || " = fmul.f64 "
+			|| vreg (rl) || ", " || vreg (rl) || g_fp_flag);
+		     call emit_ln (g_body_buf, "    " || vreg (res) || " = fmul.f64 "
+			|| vreg (rtmp) || ", " || vreg (rl) || g_fp_flag);
+		     out_p -> basic_operand.kind = BOP_SSA_F64;
+		     out_p -> basic_operand.is_str = 0;
+		     out_p -> basic_operand.reg_id = res;
+		     return;
+		end;
+		if fv = 0.5e0 then do;
+		     rl = load_num_internal (lhs_p);
+		     res = next_vreg ();
+		     call emit_ln (g_body_buf, "    " || vreg (res) || " = fsqrt.f64 "
+			|| vreg (rl) || g_fp_flag);
+		     out_p -> basic_operand.kind = BOP_SSA_F64;
+		     out_p -> basic_operand.is_str = 0;
+		     out_p -> basic_operand.reg_id = res;
+		     return;
+		end;
+	     end;
+	     call mark_ext (EXT_POW);
+	     rl = load_num_internal (lhs_p);
+	     rr = load_num_internal (rhs_p);
+	     res = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = call @__basic_pow ("
+		|| vreg (rl) || ", " || vreg (rr) || ")");
+	     out_p -> basic_operand.kind = BOP_SSA_F64;
+	     out_p -> basic_operand.is_str = 0;
+	     out_p -> basic_operand.reg_id = res;
+	     return;
+	end;
+
+	rl = load_num_internal (lhs_p);
+	rr = load_num_internal (rhs_p);
+	res = next_vreg ();
+	if opcode = 1 then
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = fadd.f64 "
+		|| vreg (rl) || ", " || vreg (rr) || g_fp_flag);
+	else if opcode = 2 then
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = fsub.f64 "
+		|| vreg (rl) || ", " || vreg (rr) || g_fp_flag);
+	else if opcode = 3 then
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = fmul.f64 "
+		|| vreg (rl) || ", " || vreg (rr) || g_fp_flag);
+	else
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = fdiv.f64 "
+		|| vreg (rl) || ", " || vreg (rr) || g_fp_flag);
+
+	out_p -> basic_operand.kind = BOP_SSA_F64;
+	out_p -> basic_operand.is_str = 0;
+	out_p -> basic_operand.reg_id = res;
+	return;
+
+emit_neg:
+     entry (src_p, out_p);
+dcl	src_p			ptr;
+	call ensure_open_block;
+	if src_p -> basic_operand.kind = BOP_CONST_F64 then do;
+	     out_p -> basic_operand.kind = BOP_CONST_F64;
+	     out_p -> basic_operand.is_str = 0;
+	     out_p -> basic_operand.fval = -(src_p -> basic_operand.fval);
+	     return;
+	end;
+	rl = load_num_internal (src_p);
+	res = next_vreg ();
+	call emit_ln (g_body_buf, "    " || vreg (res) || " = fneg.f64 " || vreg (rl));
+	out_p -> basic_operand.kind = BOP_SSA_F64;
+	out_p -> basic_operand.is_str = 0;
+	out_p -> basic_operand.reg_id = res;
+	return;
+
+/* Emit built-in function call (native PIR ops where possible!) */
+emit_builtin_fn:
+     entry (fn_id, nargs, arg_regs, out_p);
+dcl	fn_id			fixed bin (31);
+dcl	nargs			fixed bin (31);
+dcl	arg_regs		(32) fixed bin (31);
+dcl	r_a			fixed bin (31);
+dcl	r_b			fixed bin (31);
+dcl	r_c			fixed bin (31);
+dcl	r_gt			fixed bin (31);
+dcl	r_lt			fixed bin (31);
+dcl	r_g32			fixed bin (31);
+dcl	r_l32			fixed bin (31);
+dcl	r_sub			fixed bin (31);
+dcl	r_z0			fixed bin (31);
+dcl	ai			fixed bin (31);
+
+	call ensure_open_block;
+	out_p -> basic_operand.is_str = 0;
+	out_p -> basic_operand.kind = BOP_SSA_F64;
+
+	/* Native PIR floating-point math instructions! */
+	if fn_id = BFN_ABS then do;
+	     res = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = fabs.f64 " || vreg (arg_regs (1)));
+	     out_p -> basic_operand.reg_id = res;
+	     return;
+	end;
+	if fn_id = BFN_SQR then do;
+	     res = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = fsqrt.f64 "
+		|| vreg (arg_regs (1)) || g_fp_flag);
+	     out_p -> basic_operand.reg_id = res;
+	     return;
+	end;
+	if fn_id = BFN_INT then do;
+	     res = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = floor.f64 " || vreg (arg_regs (1)));
+	     out_p -> basic_operand.reg_id = res;
+	     return;
+	end;
+	if fn_id = BFN_CLG then do;
+	     res = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = ceil.f64 " || vreg (arg_regs (1)));
+	     out_p -> basic_operand.reg_id = res;
+	     return;
+	end;
+	if fn_id = BFN_SGN then do;
+	     r_z0 = next_vreg ();
+	     r_gt = next_vreg ();
+	     r_lt = next_vreg ();
+	     r_g32 = next_vreg ();
+	     r_l32 = next_vreg ();
+	     r_sub = next_vreg ();
+	     res = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (r_z0) || " = const.f64 0.0");
+	     call emit_ln (g_body_buf, "    " || vreg (r_gt) || " = fcmp_ogt.f64 "
+		|| vreg (arg_regs (1)) || ", " || vreg (r_z0));
+	     call emit_ln (g_body_buf, "    " || vreg (r_lt) || " = fcmp_olt.f64 "
+		|| vreg (arg_regs (1)) || ", " || vreg (r_z0));
+	     call emit_ln (g_body_buf, "    " || vreg (r_g32) || " = zext.i32 " || vreg (r_gt));
+	     call emit_ln (g_body_buf, "    " || vreg (r_l32) || " = zext.i32 " || vreg (r_lt));
+	     call emit_ln (g_body_buf, "    " || vreg (r_sub) || " = sub.i32 "
+		|| vreg (r_g32) || ", " || vreg (r_l32) || " [unsafe_s]");
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = sitofp.f64 " || vreg (r_sub));
+	     out_p -> basic_operand.reg_id = res;
+	     return;
+	end;
+	if fn_id = BFN_MAX | fn_id = BFN_MIN then do;
+	     res = arg_regs (1);
+	     do ai = 2 to nargs;
+		r_a = next_vreg ();
+		if fn_id = BFN_MAX then
+		     call emit_ln (g_body_buf, "    " || vreg (r_a) || " = fmax.f64 "
+			|| vreg (res) || ", " || vreg (arg_regs (ai)));
+		else
+		     call emit_ln (g_body_buf, "    " || vreg (r_a) || " = fmin.f64 "
+			|| vreg (res) || ", " || vreg (arg_regs (ai)));
+		res = r_a;
+	     end;
+	     out_p -> basic_operand.reg_id = res;
+	     return;
+	end;
+
+	/* Transcendentals & runtime numeric helpers */
+	res = next_vreg ();
+	if fn_id = BFN_SIN then do;
+	     call mark_ext (EXT_SIN);
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = call @__basic_sin (" || vreg (arg_regs (1)) || ")");
+	end;
+	else if fn_id = BFN_COS then do;
+	     call mark_ext (EXT_COS);
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = call @__basic_cos (" || vreg (arg_regs (1)) || ")");
+	end;
+	else if fn_id = BFN_TAN then do;
+	     call mark_ext (EXT_TAN);
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = call @__basic_tan (" || vreg (arg_regs (1)) || ")");
+	end;
+	else if fn_id = BFN_COT then do;
+	     call mark_ext (EXT_COT);
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = call @__basic_cot (" || vreg (arg_regs (1)) || ")");
+	end;
+	else if fn_id = BFN_ATN then do;
+	     call mark_ext (EXT_ATN);
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = call @__basic_atn (" || vreg (arg_regs (1)) || ")");
+	end;
+	else if fn_id = BFN_EXP then do;
+	     call mark_ext (EXT_EXP);
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = call @__basic_exp (" || vreg (arg_regs (1)) || ")");
+	end;
+	else if fn_id = BFN_LOG then do;
+	     call mark_ext (EXT_LOG);
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = call @__basic_log (" || vreg (arg_regs (1)) || ")");
+	end;
+	else if fn_id = BFN_MOD then do;
+	     call mark_ext (EXT_MOD);
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = call @__basic_mod ("
+		|| vreg (arg_regs (1)) || ", " || vreg (arg_regs (2)) || ")");
+	end;
+	else if fn_id = BFN_RND then do;
+	     call mark_ext (EXT_RND);
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = call @__basic_rnd ()");
+	end;
+	else if fn_id = BFN_TIM then do;
+	     call mark_ext (EXT_TIM);
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = call @__basic_tim ()");
+	end;
+	else if fn_id = BFN_CNT then do;
+	     call mark_ext (EXT_CNT);
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = call @__basic_cnt ()");
+	end;
+	else if fn_id = BFN_NUM then do;
+	     call mark_ext (EXT_NUM);
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = call @__basic_num ()");
+	end;
+	else if fn_id = BFN_DET then do;
+	     call mark_ext (EXT_DET);
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = call @__basic_det ()");
+	end;
+	else if fn_id = BFN_LEN then do;
+	     call mark_ext (EXT_STR_LEN);
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = call @__basic_str_len (" || vreg (arg_regs (1)) || ")");
+	end;
+	else if fn_id = BFN_VAL then do;
+	     call mark_ext (EXT_STR_VAL);
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = call @__basic_str_val (" || vreg (arg_regs (1)) || ")");
+	end;
+	else if fn_id = BFN_TST then do;
+	     call mark_ext (EXT_STR_TST);
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = call @__basic_str_tst (" || vreg (arg_regs (1)) || ")");
+	end;
+	else if fn_id = BFN_POS then do;
+	     call mark_ext (EXT_STR_POS);
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = call @__basic_str_pos ("
+		|| vreg (arg_regs (1)) || ", " || vreg (arg_regs (2)) || ", " || vreg (arg_regs (3)) || ")");
+	end;
+	else if fn_id = BFN_HPS | fn_id = BFN_LIN | fn_id = BFN_LOC | fn_id = BFN_LOF | fn_id = BFN_MAR then do;
+	     call mark_ext (EXT_FILE_FN);
+	     r_a = emit_const_i32_to (g_body_buf, fn_id);
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = call @__basic_file_fn ("
+		|| vreg (r_a) || ", " || vreg (arg_regs (1)) || ")");
+	end;
+	else if fn_id = BFN_PER | fn_id = BFN_TYP then do;
+	     call mark_ext (EXT_FILE_STR_FN);
+	     r_a = emit_const_i32_to (g_body_buf, fn_id);
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = call @__basic_file_str_fn ("
+		|| vreg (r_a) || ", " || vreg (arg_regs (1)) || ", " || vreg (arg_regs (2)) || ")");
+	end;
+	/* String-returning built-in functions */
+	else if fn_id = BFN_CHR_S then do;
+	     call mark_ext (EXT_STR_CHR);
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = call @__basic_str_chr (" || vreg (arg_regs (1)) || ")");
+	     out_p -> basic_operand.kind = BOP_SSA_STR;
+	     out_p -> basic_operand.is_str = 1;
+	end;
+	else if fn_id = BFN_STR_S then do;
+	     call mark_ext (EXT_STR_STR);
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = call @__basic_str_str (" || vreg (arg_regs (1)) || ")");
+	     out_p -> basic_operand.kind = BOP_SSA_STR;
+	     out_p -> basic_operand.is_str = 1;
+	end;
+	else if fn_id = BFN_SEG_S then do;
+	     call mark_ext (EXT_STR_SEG);
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = call @__basic_str_seg ("
+		|| vreg (arg_regs (1)) || ", " || vreg (arg_regs (2)) || ", " || vreg (arg_regs (3)) || ")");
+	     out_p -> basic_operand.kind = BOP_SSA_STR;
+	     out_p -> basic_operand.is_str = 1;
+	end;
+	else if fn_id = BFN_SST_S | fn_id = BFN_MID_S then do;
+	     call mark_ext (EXT_STR_SST);
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = call @__basic_str_sst ("
+		|| vreg (arg_regs (1)) || ", " || vreg (arg_regs (2)) || ", " || vreg (arg_regs (3)) || ")");
+	     out_p -> basic_operand.kind = BOP_SSA_STR;
+	     out_p -> basic_operand.is_str = 1;
+	end;
+	else if fn_id = BFN_LEFT_S then do;
+	     call mark_ext (EXT_STR_LEFT);
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = call @__basic_str_left ("
+		|| vreg (arg_regs (1)) || ", " || vreg (arg_regs (2)) || ")");
+	     out_p -> basic_operand.kind = BOP_SSA_STR;
+	     out_p -> basic_operand.is_str = 1;
+	end;
+	else if fn_id = BFN_RIGHT_S then do;
+	     call mark_ext (EXT_STR_RIGHT);
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = call @__basic_str_right ("
+		|| vreg (arg_regs (1)) || ", " || vreg (arg_regs (2)) || ")");
+	     out_p -> basic_operand.kind = BOP_SSA_STR;
+	     out_p -> basic_operand.is_str = 1;
+	end;
+	else if fn_id = BFN_CLK_S then do;
+	     call mark_ext (EXT_STR_CLK);
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = call @__basic_str_clk ()");
+	     out_p -> basic_operand.kind = BOP_SSA_STR;
+	     out_p -> basic_operand.is_str = 1;
+	end;
+	else if fn_id = BFN_DAT_S then do;
+	     call mark_ext (EXT_STR_DAT);
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = call @__basic_str_dat ()");
+	     out_p -> basic_operand.kind = BOP_SSA_STR;
+	     out_p -> basic_operand.is_str = 1;
+	end;
+	else if fn_id = BFN_USR_S then do;
+	     call mark_ext (EXT_STR_USR);
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = call @__basic_str_usr ()");
+	     out_p -> basic_operand.kind = BOP_SSA_STR;
+	     out_p -> basic_operand.is_str = 1;
+	end;
+	else if fn_id = BFN_ARG_S then do;
+	     call mark_ext (EXT_STR_ARG);
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = call @__basic_str_arg (" || vreg (arg_regs (1)) || ")");
+	     out_p -> basic_operand.kind = BOP_SSA_STR;
+	     out_p -> basic_operand.is_str = 1;
+	end;
+	else do;
+	     call emit_ln (g_body_buf, "    " || vreg (res) || " = const.f64 0.0");
+	end;
+
+	out_p -> basic_operand.reg_id = res;
+	return;
+
+emit_user_fn_call:
+     entry (fn_num, nargs, arg_regs, out_p);
+dcl	call_s			char (512) varying;
+dcl	env_arg			char (28) varying;
+dcl	fn_nm			char (48) varying;
+dcl	ci			fixed bin (31);
+
+	call ensure_open_block;
+	if g_in_fn then env_arg = "%__env";
+	else if g_cur_env_reg ^= 0 then env_arg = vreg (g_cur_env_reg);
+	else env_arg = "null";
+
+	fn_nm = make_fn_sym (g_cur_prog_id, fn_num);
+	res = next_vreg ();
+	call_s = "    " || vreg (res) || " = call @" || fn_nm || " (" || env_arg;
+	do ci = 1 to nargs;
+	     call_s = call_s || ", " || vreg (arg_regs (ci));
+	end;
+	call_s = call_s || ")";
+	call emit_ln (g_body_buf, call_s);
+
+	if fn_num < 0 then do;
+	     out_p -> basic_operand.kind = BOP_SSA_STR;
+	     out_p -> basic_operand.is_str = 1;
+	end;
+	else do;
+	     out_p -> basic_operand.kind = BOP_SSA_F64;
+	     out_p -> basic_operand.is_str = 0;
+	end;
+	out_p -> basic_operand.reg_id = res;
+	return;
+
+/* ========================================================================= */
+/* Control flow: line labels, GOTO, IF, ON GOTO/GOSUB, GOSUB/RETURN, FOR     */
+/* ========================================================================= */
+
+emit_line_label:
+     entry (lineno, is_target);
+dcl	lineno			fixed bin (31);
+dcl	is_target		bit (1) aligned;
+	if ^is_target & ^is_terminated () then return;
+	if ^is_terminated () then
+	     call emit_ln (g_body_buf, "    jmp L" || i2s (lineno));
+	call emit_ln (g_body_buf, "L" || i2s (lineno) || ":");
+	call set_terminated ("0"b);
+	return;
+
+emit_goto:
+     entry (target_ln);
+dcl	target_ln		fixed bin (31);
+	call ensure_open_block;
+	call emit_ln (g_body_buf, "    jmp L" || i2s (target_ln));
+	call set_terminated ("1"b);
+	return;
+
+emit_stop:
+     entry;
+	call ensure_open_block;
+	if g_in_fn then
+	     call emit_ln (g_body_buf, "    jmp L_fn_exit");
+	else
+	     call emit_ln (g_body_buf, "    jmp L_exit");
+	call set_terminated ("1"b);
+	return;
+
+emit_if_rel:
+     entry (rel_op, is_str_cmp, lhs_reg, rhs_reg, target_ln);
+dcl	rel_op			fixed bin (31);
+dcl	is_str_cmp		fixed bin (31);
+dcl	lhs_reg			fixed bin (31);
+dcl	rhs_reg			fixed bin (31);
+dcl	r_cmp			fixed bin (31);
+dcl	r_cond			fixed bin (31);
+dcl	fall_lbl		fixed bin (31);
+dcl	op_s			char (16) varying;
+
+	call ensure_open_block;
+	r_cond = next_vreg ();
+	if is_str_cmp = 0 then do;
+	     /* rel_op: 1(=) 2(<) 3(<=) 4(=<) 5(<>) 6(><) 7(>=) 8(=>) 9(>) */
+	     if rel_op = 1 then op_s = "fcmp_oeq.f64";
+	     else if rel_op = 2 then op_s = "fcmp_olt.f64";
+	     else if rel_op = 3 | rel_op = 4 then op_s = "fcmp_ole.f64";
+	     else if rel_op = 5 | rel_op = 6 then op_s = "fcmp_une.f64";
+	     else if rel_op = 7 | rel_op = 8 then op_s = "fcmp_oge.f64";
+	     else op_s = "fcmp_ogt.f64";
+	     call emit_ln (g_body_buf, "    " || vreg (r_cond) || " = " || op_s
+		|| " " || vreg (lhs_reg) || ", " || vreg (rhs_reg));
+	end;
+	else do;
+	     call mark_ext (EXT_STR_CMP);
+	     r_cmp = next_vreg ();
+	     r_z = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (r_cmp) || " = call @__basic_str_cmp ("
+		|| vreg (lhs_reg) || ", " || vreg (rhs_reg) || ")");
+	     call emit_ln (g_body_buf, "    " || vreg (r_z) || " = const.i32 0");
+	     if rel_op = 1 then op_s = "cmp_eq.i32";
+	     else if rel_op = 2 then op_s = "cmp_lt_s.i32";
+	     else if rel_op = 3 | rel_op = 4 then op_s = "cmp_le_s.i32";
+	     else if rel_op = 5 | rel_op = 6 then op_s = "cmp_ne.i32";
+	     else if rel_op = 7 | rel_op = 8 then op_s = "cmp_ge_s.i32";
+	     else op_s = "cmp_gt_s.i32";
+	     call emit_ln (g_body_buf, "    " || vreg (r_cond) || " = " || op_s
+		|| " " || vreg (r_cmp) || ", " || vreg (r_z));
+	end;
+
+	fall_lbl = next_lbl ();
+	call emit_ln (g_body_buf, "    br " || vreg (r_cond) || ", L"
+	     || i2s (target_ln) || ", F" || i2s (fall_lbl));
+	call emit_ln (g_body_buf, "F" || i2s (fall_lbl) || ":");
+	return;
+
+emit_if_eof:
+     entry (is_end, file_reg, target_ln);
+dcl	is_end			bit (1) aligned;
+dcl	file_reg		fixed bin (31);
+dcl	r_eof			fixed bin (31);
+dcl	fl			fixed bin (31);
+
+	call ensure_open_block;
+	call mark_ext (EXT_CHECK_EOF);
+	r_eof = next_vreg ();
+	r_z0 = next_vreg ();
+	r_c = next_vreg ();
+	call emit_ln (g_body_buf, "    " || vreg (r_eof) || " = call @__basic_check_eof ("
+	     || vreg (file_reg) || ")");
+	call emit_ln (g_body_buf, "    " || vreg (r_z0) || " = const.i32 0");
+	if is_end then
+	     call emit_ln (g_body_buf, "    " || vreg (r_c) || " = cmp_ne.i32 "
+		|| vreg (r_eof) || ", " || vreg (r_z0));
+	else
+	     call emit_ln (g_body_buf, "    " || vreg (r_c) || " = cmp_eq.i32 "
+		|| vreg (r_eof) || ", " || vreg (r_z0));
+	fl = next_lbl ();
+	call emit_ln (g_body_buf, "    br " || vreg (r_c) || ", L"
+	     || i2s (target_ln) || ", F" || i2s (fl));
+	call emit_ln (g_body_buf, "F" || i2s (fl) || ":");
+	return;
+
+emit_gosub:
+     entry (target_ln);
+dcl	gid			fixed bin (31);
+dcl	r_spn			fixed bin (31);
+dcl	r_sh			fixed bin (31);
+
+	call ensure_open_block;
+	g_cur_gosub_cnt = g_cur_gosub_cnt + 1;
+	gid = g_cur_gosub_cnt;
+
+	r_sp = next_vreg ();
+	call emit_ln (g_body_buf, "    " || vreg (r_sp) || " = load.i32 "
+	     || vreg (g_cur_gosub_sp_reg) || ", align " || i2s (g_i32_align));
+	r_off = emit_i32_to_iptr (g_body_buf, r_sp);
+	r_sh = next_vreg ();
+	call emit_ln (g_body_buf, "    " || vreg (r_sh) || " = shl." || g_iptr_ty
+	     || " " || vreg (r_off) || ", 2");
+	r_ptr = next_vreg ();
+	call emit_ln (g_body_buf, "    " || vreg (r_ptr) || " = ptr_add." || g_iptr_ty
+	     || " " || vreg (g_cur_gosub_stk_reg) || ", " || vreg (r_sh) || " [inbounds]");
+	r_id = emit_const_i32_to (g_body_buf, gid);
+	call emit_ln (g_body_buf, "    store.i32 " || vreg (r_id) || ", "
+	     || vreg (r_ptr) || ", align " || i2s (g_i32_align));
+	r_spn = next_vreg ();
+	call emit_ln (g_body_buf, "    " || vreg (r_spn) || " = add.i32 "
+	     || vreg (r_sp) || ", 1 [unsafe_s]");
+	call emit_ln (g_body_buf, "    store.i32 " || vreg (r_spn) || ", "
+	     || vreg (g_cur_gosub_sp_reg) || ", align " || i2s (g_i32_align));
+	call emit_ln (g_body_buf, "    jmp L" || i2s (target_ln));
+	call emit_ln (g_body_buf, "Gret_" || i2s (gid) || ":");
+	return;
+
+emit_return:
+     entry;
+	call ensure_open_block;
+	if g_cur_uses_gosub then
+	     call emit_ln (g_body_buf, "    jmp L_gosub_ret");
+	else
+	     call emit_ln (g_body_buf, "    jmp L_exit");
+	call set_terminated ("1"b);
+	return;
+
+emit_on_branch:
+     entry (is_gosub, expr_reg, n_tgts, tgts);
+dcl	is_gosub		bit (1) aligned;
+dcl	expr_reg		fixed bin (31);
+dcl	n_tgts			fixed bin (31);
+dcl	tgts			(64) fixed bin (31);
+dcl	r_idx			fixed bin (31);
+dcl	oi			fixed bin (31);
+
+	call ensure_open_block;
+	r_idx = next_vreg ();
+	call emit_ln (g_body_buf, "    " || vreg (r_idx) || " = fptosi.i32 "
+	     || vreg (expr_reg) || " [unsafe]");
+
+	if ^is_gosub then do;
+	     fl = next_lbl ();
+	     call emit_ln (g_body_buf, "    switch.i32 " || vreg (r_idx) || ", F" || i2s (fl));
+	     do oi = 1 to n_tgts;
+		call emit_ln (g_body_buf, "        .case " || i2s (oi) || ", L" || i2s (tgts (oi)));
+	     end;
+	     call emit_ln (g_body_buf, "    .endswitch");
+	     call emit_ln (g_body_buf, "F" || i2s (fl) || ":");
+	     return;
+	end;
+
+	/* ON expr GOSUB: push return id once before switch, fallthrough skips push */
+	g_cur_gosub_cnt = g_cur_gosub_cnt + 1;
+	gid = g_cur_gosub_cnt;
+	fl = next_lbl ();
+	call emit_ln (g_body_buf, "    switch.i32 " || vreg (r_idx) || ", Gret_" || i2s (gid));
+	do oi = 1 to n_tgts;
+	     call emit_ln (g_body_buf, "        .case " || i2s (oi) || ", F" || i2s (fl) || "_" || i2s (oi));
+	end;
+	call emit_ln (g_body_buf, "    .endswitch");
+
+	do oi = 1 to n_tgts;
+	     call emit_ln (g_body_buf, "F" || i2s (fl) || "_" || i2s (oi) || ":");
+	     r_sp = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (r_sp) || " = load.i32 "
+		|| vreg (g_cur_gosub_sp_reg) || ", align " || i2s (g_i32_align));
+	     r_off = emit_i32_to_iptr (g_body_buf, r_sp);
+	     r_sh = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (r_sh) || " = shl." || g_iptr_ty
+		|| " " || vreg (r_off) || ", 2");
+	     r_ptr = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (r_ptr) || " = ptr_add." || g_iptr_ty
+		|| " " || vreg (g_cur_gosub_stk_reg) || ", " || vreg (r_sh) || " [inbounds]");
+	     r_id = emit_const_i32_to (g_body_buf, gid);
+	     call emit_ln (g_body_buf, "    store.i32 " || vreg (r_id) || ", "
+		|| vreg (r_ptr) || ", align " || i2s (g_i32_align));
+	     r_spn = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (r_spn) || " = add.i32 "
+		|| vreg (r_sp) || ", 1 [unsafe_s]");
+	     call emit_ln (g_body_buf, "    store.i32 " || vreg (r_spn) || ", "
+		|| vreg (g_cur_gosub_sp_reg) || ", align " || i2s (g_i32_align));
+	     call emit_ln (g_body_buf, "    jmp L" || i2s (tgts (oi)));
+	end;
+	call emit_ln (g_body_buf, "Gret_" || i2s (gid) || ":");
+	return;
+
+/* ========================================================================= */
+/* FOR / NEXT loops (with strength-reduced i32 IV fast path!)                */
+/* ========================================================================= */
+
+emit_for_begin:
+     entry (vn, init_reg, limit_reg, step_reg, step_dir, use_fast_i32, init_i32_val,
+	    out_lbl_cond, out_lbl_step, out_lbl_exit, out_lim_slot, out_stp_slot, out_iv_slot);
+dcl	init_reg		fixed bin (31);
+dcl	limit_reg		fixed bin (31);
+dcl	step_reg		fixed bin (31);
+dcl	step_dir		fixed bin (31); /* 1=pos const, -1=neg const, 0=var */
+dcl	use_fast_i32		bit (1) aligned;
+dcl	init_i32_val		fixed bin (31);
+dcl	out_lbl_cond		fixed bin (31);
+dcl	out_lbl_step		fixed bin (31);
+dcl	out_lbl_exit		fixed bin (31);
+dcl	out_lim_slot		fixed bin (31);
+dcl	out_stp_slot		fixed bin (31);
+dcl	out_iv_slot		fixed bin (31);
+
+dcl	vps			char (32) varying;
+dcl	r_v			fixed bin (31);
+dcl	r_lim			fixed bin (31);
+dcl	r_stp			fixed bin (31);
+dcl	r_c1			fixed bin (31);
+dcl	r_c2			fixed bin (31);
+dcl	r_c3			fixed bin (31);
+dcl	lbl_body		fixed bin (31);
+dcl	lbl_pre			fixed bin (31);
+dcl	lbl_pos			fixed bin (31);
+dcl	lbl_neg			fixed bin (31);
+
+	call ensure_open_block;
+	out_lbl_cond = next_lbl ();
+	out_lbl_step = next_lbl ();
+	out_lbl_exit = next_lbl ();
+	lbl_body = next_lbl ();
+	out_iv_slot = 0;
+
+	/* FAST PATH: constant step = +1, non-negative integer init, local non-captured var */
+	if use_fast_i32 & ^g_in_fn & g_var_kind (vn) = BVAR_LOCAL & g_iv_i32_reg (vn) = 0 then do;
+	     /* Allocate i32 IV and i32 limit slots in entry block (mem2reg promotes both!) */
+	     out_iv_slot = next_vreg ();
+	     out_lim_slot = next_vreg ();
+	     out_stp_slot = 0;
+	     call emit_ln (g_entry_buf, "    " || vreg (out_iv_slot)
+		|| " = alloca.ptr 4, align " || i2s (g_i32_align));
+	     call emit_ln (g_entry_buf, "    " || vreg (out_lim_slot)
+		|| " = alloca.ptr 4, align " || i2s (g_i32_align));
+
+	     /* Guard limit < init (0 iterations: store init to var and skip loop) */
+	     vps = get_var_ptr (vn);
+	     call emit_ln (g_body_buf, "    store.f64 " || vreg (init_reg) || ", "
+		|| vps || ", align " || i2s (g_f64_align));
+	     r_c1 = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (r_c1) || " = fcmp_ogt.f64 "
+		|| vreg (init_reg) || ", " || vreg (limit_reg));
+	     lbl_pre = next_lbl ();
+	     call emit_ln (g_body_buf, "    br " || vreg (r_c1) || ", F"
+		|| i2s (out_lbl_exit) || ", F" || i2s (lbl_pre));
+
+	     call emit_ln (g_body_buf, "F" || i2s (lbl_pre) || ":");
+	     r_v = emit_const_i32_to (g_body_buf, init_i32_val);
+	     call emit_ln (g_body_buf, "    store.i32 " || vreg (r_v) || ", "
+		|| vreg (out_iv_slot) || ", align " || i2s (g_i32_align));
+	     r_lim = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (r_lim) || " = fptosi.i32 "
+		|| vreg (limit_reg) || " [unsafe]");
+	     call emit_ln (g_body_buf, "    store.i32 " || vreg (r_lim) || ", "
+		|| vreg (out_lim_slot) || ", align " || i2s (g_i32_align));
+	     call emit_ln (g_body_buf, "    jmp F" || i2s (out_lbl_cond));
+
+	     /* Loop condition in pure i32! */
+	     call emit_ln (g_body_buf, "F" || i2s (out_lbl_cond) || ":");
+	     r_v = next_vreg ();
+	     r_lim = next_vreg ();
+	     r_c2 = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (r_v) || " = load.i32 "
+		|| vreg (out_iv_slot) || ", align " || i2s (g_i32_align));
+	     call emit_ln (g_body_buf, "    " || vreg (r_lim) || " = load.i32 "
+		|| vreg (out_lim_slot) || ", align " || i2s (g_i32_align));
+	     call emit_ln (g_body_buf, "    " || vreg (r_c2) || " = cmp_gt_s.i32 "
+		|| vreg (r_v) || ", " || vreg (r_lim));
+	     call emit_ln (g_body_buf, "    br " || vreg (r_c2) || ", F"
+		|| i2s (out_lbl_step) || ", F" || i2s (lbl_body));
+
+	     call emit_ln (g_body_buf, "F" || i2s (lbl_body) || ":");
+	     g_iv_i32_reg (vn) = out_iv_slot;
+	     return;
+	end;
+
+	/* GENERAL PATH: f64 FOR loop (handles arbitrary step, negative/fractional step, etc.) */
+	out_lim_slot = next_vreg ();
+	out_stp_slot = next_vreg ();
+	call emit_ln (g_entry_buf, "    " || vreg (out_lim_slot)
+	     || " = alloca.ptr 8, align " || i2s (g_f64_align));
+	call emit_ln (g_entry_buf, "    " || vreg (out_stp_slot)
+	     || " = alloca.ptr 8, align " || i2s (g_f64_align));
+
+	vps = get_var_ptr (vn);
+	call emit_ln (g_body_buf, "    store.f64 " || vreg (init_reg) || ", "
+	     || vps || ", align " || i2s (g_f64_align));
+	call emit_ln (g_body_buf, "    store.f64 " || vreg (limit_reg) || ", "
+	     || vreg (out_lim_slot) || ", align " || i2s (g_f64_align));
+	call emit_ln (g_body_buf, "    store.f64 " || vreg (step_reg) || ", "
+	     || vreg (out_stp_slot) || ", align " || i2s (g_f64_align));
+	call emit_ln (g_body_buf, "    jmp F" || i2s (out_lbl_cond));
+
+	call emit_ln (g_body_buf, "F" || i2s (out_lbl_cond) || ":");
+	vps = get_var_ptr (vn);
+	r_v = next_vreg ();
+	r_lim = next_vreg ();
+	call emit_ln (g_body_buf, "    " || vreg (r_v) || " = load.f64 "
+	     || vps || ", align " || i2s (g_f64_align));
+	call emit_ln (g_body_buf, "    " || vreg (r_lim) || " = load.f64 "
+	     || vreg (out_lim_slot) || ", align " || i2s (g_f64_align));
+
+	if step_dir = 1 then do;
+	     r_c1 = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (r_c1) || " = fcmp_ogt.f64 "
+		|| vreg (r_v) || ", " || vreg (r_lim));
+	     call emit_ln (g_body_buf, "    br " || vreg (r_c1) || ", F"
+		|| i2s (out_lbl_exit) || ", F" || i2s (lbl_body));
+	end;
+	else if step_dir = -1 then do;
+	     r_c1 = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (r_c1) || " = fcmp_olt.f64 "
+		|| vreg (r_v) || ", " || vreg (r_lim));
+	     call emit_ln (g_body_buf, "    br " || vreg (r_c1) || ", F"
+		|| i2s (out_lbl_exit) || ", F" || i2s (lbl_body));
+	end;
+	else do;
+	     /* Dynamic step sign check */
+	     r_stp = next_vreg ();
+	     r_z0 = next_vreg ();
+	     r_c1 = next_vreg ();
+	     lbl_pos = next_lbl ();
+	     lbl_neg = next_lbl ();
+	     call emit_ln (g_body_buf, "    " || vreg (r_stp) || " = load.f64 "
+		|| vreg (out_stp_slot) || ", align " || i2s (g_f64_align));
+	     call emit_ln (g_body_buf, "    " || vreg (r_z0) || " = const.f64 0.0");
+	     call emit_ln (g_body_buf, "    " || vreg (r_c1) || " = fcmp_olt.f64 "
+		|| vreg (r_stp) || ", " || vreg (r_z0));
+	     call emit_ln (g_body_buf, "    br " || vreg (r_c1) || ", F"
+		|| i2s (lbl_neg) || ", F" || i2s (lbl_pos));
+
+	     call emit_ln (g_body_buf, "F" || i2s (lbl_pos) || ":");
+	     r_c2 = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (r_c2) || " = fcmp_ogt.f64 "
+		|| vreg (r_v) || ", " || vreg (r_lim));
+	     call emit_ln (g_body_buf, "    br " || vreg (r_c2) || ", F"
+		|| i2s (out_lbl_exit) || ", F" || i2s (lbl_body));
+
+	     call emit_ln (g_body_buf, "F" || i2s (lbl_neg) || ":");
+	     r_c3 = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (r_c3) || " = fcmp_olt.f64 "
+		|| vreg (r_v) || ", " || vreg (r_lim));
+	     call emit_ln (g_body_buf, "    br " || vreg (r_c3) || ", F"
+		|| i2s (out_lbl_exit) || ", F" || i2s (lbl_body));
+	end;
+
+	call emit_ln (g_body_buf, "F" || i2s (lbl_body) || ":");
+	return;
+
+emit_for_next:
+     entry (vn, lbl_cond, lbl_step, lbl_exit, stp_slot, iv_slot);
+dcl	lbl_cond		fixed bin (31);
+dcl	lbl_step		fixed bin (31);
+dcl	lbl_exit		fixed bin (31);
+dcl	stp_slot		fixed bin (31);
+dcl	iv_slot			fixed bin (31);
+dcl	r_nv			fixed bin (31);
+dcl	r_fv			fixed bin (31);
+
+	call ensure_open_block;
+	if iv_slot ^= 0 then do;
+	     /* Fast i32 IV increment & backedge */
+	     r_v = next_vreg ();
+	     r_nv = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (r_v) || " = load.i32 "
+		|| vreg (iv_slot) || ", align " || i2s (g_i32_align));
+	     call emit_ln (g_body_buf, "    " || vreg (r_nv) || " = add.i32 "
+		|| vreg (r_v) || ", 1 [unsafe_s]");
+	     call emit_ln (g_body_buf, "    store.i32 " || vreg (r_nv) || ", "
+		|| vreg (iv_slot) || ", align " || i2s (g_i32_align));
+	     call emit_ln (g_body_buf, "    jmp F" || i2s (lbl_cond));
+
+	     /* Loop exit epilogue: write final f64 value back to scalar slot */
+	     call emit_ln (g_body_buf, "F" || i2s (lbl_step) || ":");
+	     g_iv_i32_reg (vn) = 0;
+	     r_v = next_vreg ();
+	     r_fv = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (r_v) || " = load.i32 "
+		|| vreg (iv_slot) || ", align " || i2s (g_i32_align));
+	     call emit_ln (g_body_buf, "    " || vreg (r_fv) || " = sitofp.f64 " || vreg (r_v));
+	     vps = get_var_ptr (vn);
+	     call emit_ln (g_body_buf, "    store.f64 " || vreg (r_fv) || ", "
+		|| vps || ", align " || i2s (g_f64_align));
+	     call emit_ln (g_body_buf, "    jmp F" || i2s (lbl_exit));
+
+	     call emit_ln (g_body_buf, "F" || i2s (lbl_exit) || ":");
+	     call set_terminated ("0"b);
+	     return;
+	end;
+
+	/* General f64 NEXT */
+	vps = get_var_ptr (vn);
+	r_v = next_vreg ();
+	r_stp = next_vreg ();
+	r_nv = next_vreg ();
+	call emit_ln (g_body_buf, "    " || vreg (r_v) || " = load.f64 "
+	     || vps || ", align " || i2s (g_f64_align));
+	call emit_ln (g_body_buf, "    " || vreg (r_stp) || " = load.f64 "
+	     || vreg (stp_slot) || ", align " || i2s (g_f64_align));
+	call emit_ln (g_body_buf, "    " || vreg (r_nv) || " = fadd.f64 "
+	     || vreg (r_v) || ", " || vreg (r_stp) || g_fp_flag);
+	call emit_ln (g_body_buf, "    store.f64 " || vreg (r_nv) || ", "
+	     || vps || ", align " || i2s (g_f64_align));
+	call emit_ln (g_body_buf, "    jmp F" || i2s (lbl_cond));
+	call emit_ln (g_body_buf, "F" || i2s (lbl_exit) || ":");
+	call set_terminated ("0"b);
+	return;
+
+/* ========================================================================= */
+/* CALL "subname": args                                                      */
+/* ========================================================================= */
+
+emit_sub_call_arg_ptr:
+     entry (op_p) returns (fixed bin (31));
+dcl	r_tmp			fixed bin (31);
+dcl	r_val			fixed bin (31);
+dcl	ps2			char (32) varying;
+
+	call ensure_open_block;
+	if op_p -> basic_operand.kind = BOP_VAR_NUM then do;
+	     /* Pass address of scalar variable directly (by reference) */
+	     ps2 = get_var_ptr (op_p -> basic_operand.var_num);
+	     r_tmp = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (r_tmp) || " = ptr_add.iptr "
+		|| ps2 || ", 0 [inbounds]");
+	     return (r_tmp);
+	end;
+	if op_p -> basic_operand.kind = BOP_VAR_STR then do;
+	     ps2 = get_var_ptr (op_p -> basic_operand.var_num);
+	     r_tmp = next_vreg ();
+	     call emit_ln (g_body_buf, "    " || vreg (r_tmp) || " = ptr_add.iptr "
+		|| ps2 || ", 0 [inbounds]");
+	     return (r_tmp);
+	end;
+	if op_p -> basic_operand.kind = BOP_ARR_ELEM_NUM |
+	   op_p -> basic_operand.kind = BOP_ARR_ELEM_STR |
+	   op_p -> basic_operand.kind = BOP_ARR_DESC then do;
+	     return (op_p -> basic_operand.reg_id);
+	end;
+	/* Expression/constant argument: copy to temporary alloca and pass its ptr */
+	if op_p -> basic_operand.is_str = 0 then do;
+	     r_val = load_num_internal (op_p);
+	     r_tmp = next_vreg ();
+	     call emit_ln (g_entry_buf, "    " || vreg (r_tmp)
+		|| " = alloca.ptr 8, align " || i2s (g_f64_align));
+	     call emit_ln (g_body_buf, "    store.f64 " || vreg (r_val) || ", "
+		|| vreg (r_tmp) || ", align " || i2s (g_f64_align));
+	     return (r_tmp);
+	end;
+	else do;
+	     r_val = load_str_internal (op_p);
+	     r_tmp = next_vreg ();
+	     call emit_ln (g_entry_buf, "    " || vreg (r_tmp)
+		|| " = alloca.ptr " || i2s (g_ptr_bytes) || ", align " || i2s (g_ptr_align));
+	     call emit_ln (g_body_buf, "    store.ptr " || vreg (r_val) || ", "
+		|| vreg (r_tmp) || ", align " || i2s (g_ptr_align));
+	     return (r_tmp);
+	end;
+
+emit_sub_call:
+     entry (sub_name, nargs, arg_regs);
+dcl	cs			char (512) varying;
+dcl	si2			fixed bin (31);
+	call ensure_open_block;
+	cs = "    call @basic_sub_" || sub_name || " (";
+	do si2 = 1 to nargs;
+	     if si2 > 1 then cs = cs || ", ";
+	     cs = cs || vreg (arg_regs (si2));
+	end;
+	cs = cs || ")";
+	call emit_ln (g_body_buf, cs);
+	return;
+
+/* ========================================================================= */
+/* I/O, DATA, FILE, MAT, CHANGE runtime statement emitters                   */
+/* ========================================================================= */
+
+emit_void_call0:
+     entry (eid, sym_name);
+dcl	eid			fixed bin (31);
+dcl	sym_name		char (*) varying;
+	call ensure_open_block;
+	call mark_ext (eid);
+	call emit_ln (g_body_buf, "    call @" || sym_name || " ()");
+	return;
+
+emit_void_call1:
+     entry (eid, sym_name, r1);
+dcl	r1			fixed bin (31);
+	call ensure_open_block;
+	call mark_ext (eid);
+	call emit_ln (g_body_buf, "    call @" || sym_name || " (" || vreg (r1) || ")");
+	return;
+
+emit_void_call2:
+     entry (eid, sym_name, r1, r2);
+dcl	r2			fixed bin (31);
+	call ensure_open_block;
+	call mark_ext (eid);
+	call emit_ln (g_body_buf, "    call @" || sym_name || " ("
+	     || vreg (r1) || ", " || vreg (r2) || ")");
+	return;
+
+emit_void_call3:
+     entry (eid, sym_name, r1, r2, r3);
+dcl	r3			fixed bin (31);
+	call ensure_open_block;
+	call mark_ext (eid);
+	call emit_ln (g_body_buf, "    call @" || sym_name || " ("
+	     || vreg (r1) || ", " || vreg (r2) || ", " || vreg (r3) || ")");
+	return;
+
+emit_void_call4:
+     entry (eid, sym_name, r1, r2, r3, r4);
+dcl	r4			fixed bin (31);
+	call ensure_open_block;
+	call mark_ext (eid);
+	call emit_ln (g_body_buf, "    call @" || sym_name || " ("
+	     || vreg (r1) || ", " || vreg (r2) || ", " || vreg (r3) || ", " || vreg (r4) || ")");
+	return;
+
+emit_val_call0:
+     entry (eid, sym_name) returns (fixed bin (31));
+	call ensure_open_block;
+	call mark_ext (eid);
+	res = next_vreg ();
+	call emit_ln (g_body_buf, "    " || vreg (res) || " = call @" || sym_name || " ()");
+	return (res);
+
+emit_val_call2:
+     entry (eid, sym_name, r1, r2) returns (fixed bin (31));
+	call ensure_open_block;
+	call mark_ext (eid);
+	res = next_vreg ();
+	call emit_ln (g_body_buf, "    " || vreg (res) || " = call @" || sym_name || " ("
+	     || vreg (r1) || ", " || vreg (r2) || ")");
+	return (res);
+
+emit_const_i32:
+     entry (val) returns (fixed bin (31));
+dcl	val			fixed bin (31);
+	call ensure_open_block;
+	r_ret = emit_const_i32_to (g_body_buf, val);
+	return (r_ret);
+
+emit_const_f64:
+     entry (fval) returns (fixed bin (31));
+dcl	fval			float bin (53);
+	call ensure_open_block;
+	res = next_vreg ();
+	call emit_ln (g_body_buf, "    " || vreg (res) || " = const.f64 " || f2s (fval));
+	return (res);
+
+     end basic_pir_emit;

@@ -1,0 +1,107 @@
+/*
+ * Copyright (c) 2026 Ummon Karpe
+ * SPDX-License-Identifier: MIT
+ *
+ * Shared IR / operand / pre-scan metadata definitions between
+ * multics/basic_.pl1 and src/basic_pir_emit.pl1.
+ */
+
+/* Operand kinds on the Multics BASIC expression operand stack */
+dcl	(
+	BOP_NONE		init (0),
+	BOP_SSA_F64		init (1),	/* reg_id = PIR SSA %vN (f64) */
+	BOP_CONST_F64		init (2),	/* fval = compile-time f64 constant */
+	BOP_SSA_STR		init (3),	/* reg_id = PIR SSA %vN (ptr to basic_str) */
+	BOP_CONST_STR		init (4),	/* str_id = rodata string constant id */
+	BOP_VAR_NUM		init (5),	/* var_num = 1..286 (or local/param/fn_ret) */
+	BOP_VAR_STR		init (6),	/* var_num = -1..-286 */
+	BOP_ARR_ELEM_NUM	init (7),	/* reg_id = ptr to f64 element */
+	BOP_ARR_ELEM_STR	init (8),	/* reg_id = ptr to ptr element */
+	BOP_FN_RET_NUM		init (9),	/* current DEF FN numeric return slot */
+	BOP_FN_RET_STR		init (10),	/* current DEF FN string return slot */
+	BOP_ARR_DESC		init (11),	/* reg_id = ptr to basic_arr_t descriptor */
+	BOP_FILE_VAL		init (12),	/* reg_id = f64 file number */
+	BOP_FN_REF		init (13)	/* var_num = user fn (-26..26) or builtin */
+	)			fixed bin (31) int static;
+
+/* Scalar variable storage kinds in current subprogram */
+dcl	(
+	BVAR_NONE		init (0),
+	BVAR_LOCAL		init (1),	/* individual stack alloca (mem2reg-friendly!) */
+	BVAR_PARAM		init (2),	/* SUB parameter: ptr to f64 or ptr to str ptr */
+	BVAR_ENV		init (3),	/* captured by DEF FN: offset in %__env frame */
+	BVAR_FN_ARG		init (4),	/* DEF FN by-value arg (or local alloca) */
+	BVAR_FN_LOCAL		init (5)	/* DEF FN local alloca */
+	)			fixed bin (31) int static;
+
+/* Array storage kinds */
+dcl	(
+	BARR_NONE		init (0),
+	BARR_DIRECT		init (1),	/* fixed-size local f64 stack alloca (no desc!) */
+	BARR_DESC		init (2),	/* local basic_arr_t descriptor */
+	BARR_PARAM		init (3),	/* SUB array param: ptr to basic_arr_t */
+	BARR_ENV_DESC		init (4)	/* captured array descriptor in %__env */
+	)			fixed bin (31) int static;
+
+/* Built-in function IDs (matches basic_data$functions.fn_id) */
+dcl	(
+	BFN_ABS			init (1),
+	BFN_ATN			init (2),
+	BFN_CLG			init (3),
+	BFN_CNT			init (4),
+	BFN_CON			init (5),
+	BFN_COS			init (6),
+	BFN_COT			init (7),
+	BFN_DET			init (8),
+	BFN_EXP			init (9),
+	BFN_HPS			init (10),
+	BFN_IDN			init (11),
+	BFN_INT			init (12),
+	BFN_INV			init (13),
+	BFN_LEN			init (14),
+	BFN_LIN			init (15),
+	BFN_LOC			init (16),
+	BFN_LOF			init (17),
+	BFN_LOG			init (18),
+	BFN_MAR			init (19),
+	BFN_MAX			init (20),
+	BFN_MIN			init (21),
+	BFN_MOD			init (22),
+	BFN_NUM			init (23),
+	BFN_PER			init (24),
+	BFN_POS			init (25),
+	BFN_RND			init (26),
+	BFN_SGN			init (27),
+	BFN_SIN			init (28),
+	BFN_SPC			init (29),
+	BFN_SQR			init (30),
+	BFN_TAB			init (31),
+	BFN_TAN			init (32),
+	BFN_TIM			init (33),
+	BFN_TRN			init (34),
+	BFN_TST			init (35),
+	BFN_TYP			init (36),
+	BFN_VAL			init (37),
+	BFN_ZER			init (38),
+	BFN_ARG_S		init (39),
+	BFN_CHR_S		init (40),
+	BFN_CLK_S		init (41),
+	BFN_DAT_S		init (42),
+	BFN_NUL_S		init (43),
+	BFN_SEG_S		init (44),
+	BFN_SST_S		init (45),
+	BFN_STR_S		init (46),
+	BFN_USR_S		init (47),
+	BFN_MID_S		init (48),
+	BFN_LEFT_S		init (49),
+	BFN_RIGHT_S		init (50)
+	)			fixed bin (31) int static;
+
+/* Operand descriptor struct */
+dcl	1 basic_operand		aligned based,
+	  2 kind		fixed bin (31),
+	  2 is_str		fixed bin (31),
+	  2 reg_id		fixed bin (31),
+	  2 var_num		fixed bin (31),
+	  2 str_id		fixed bin (31),
+	  2 fval		float bin (53);

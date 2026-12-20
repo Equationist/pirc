@@ -1,0 +1,362 @@
+/*
+ * Adapted from Multics basic_next_line.alm (see ../LICENSE.Multics).
+ * Copyright (c) 1972 MIT & Honeywell Information Systems Inc.
+ * Copyright (c) 2026 Ummon Karpe (pure-PL/I port for basic-pir).
+ *
+ * Processes the next logical BASIC statement from the input source buffer:
+ * - Parses leading line number on the first statement of each physical line
+ * - Strips spaces, HT, CR outside string literals
+ * - Folds uppercase A-Z to lowercase a-z outside string literals
+ * - Classifies every character into Multics character classes (1..18)
+ * - Handles quoted strings ("..." with "" escape), storing string length
+ *   in ch_byte(quote_pos) and raw characters in ch(quote_pos+1 ..)
+ * - Handles remarks (') skipping to next backslash or newline
+ * - Handles multi-statement backslash (\) separators (preserving \))
+ * - Gracefully handles blank lines and final line without trailing NL
+ */
+basic_next_line:
+     proc (st_p);
+
+dcl	st_p			ptr;
+
+%include basic_next_line;
+
+dcl	pl1rt_read_u8		entry (ptr, fixed bin (31)) returns (fixed bin (31));
+dcl	byte			builtin;
+
+/* Character classes (matching basic_next_line.alm & basic_.pl1) */
+dcl	(
+	CLS_SKIP		init (0),
+	CLS_PLUS		init (1),
+	CLS_MINUS		init (2),
+	CLS_TIMES		init (3),
+	CLS_DIVIDE		init (4),
+	CLS_POWER		init (5),
+	CLS_CONCAT		init (6),
+	CLS_LETTER		init (7),
+	CLS_DIGIT		init (8),
+	CLS_DECIMAL		init (9),
+	CLS_DOLLAR		init (10),
+	CLS_PUNC		init (11),
+	CLS_RELATION		init (12),
+	CLS_ASSIGN		init (13),
+	CLS_NL			init (14),
+	CLS_QUOTE		init (15),
+	CLS_INVALID		init (16),
+	CLS_REMARK		init (17),
+	CLS_BACKSLASH		init (18)
+	)			fixed bin (31) int static;
+
+dcl	MAX_LEN			fixed bin (31) int static init (255);
+
+dcl	pos			fixed bin (31);
+dcl	slen			fixed bin (31);
+dcl	out_n			fixed bin (31);
+dcl	c			fixed bin (31);
+dcl	cls			fixed bin (31);
+dcl	rep			fixed bin (31);
+dcl	lnum			fixed bin (31);
+dcl	ndig			fixed bin (31);
+dcl	qpos			fixed bin (31);
+dcl	slen_str		fixed bin (31);
+dcl	look			fixed bin (31);
+dcl	c2			fixed bin (31);
+dcl	is_rparen		bit (1) aligned;
+
+	slen = st_p -> next_line_storage.input_length;
+	pos = st_p -> next_line_storage.input_pos;
+
+restart_line:
+	out_n = 0;
+	st_p -> next_line_storage.ch_count = 0;
+	st_p -> next_line_storage.error_number = 0;
+	st_p -> next_line_storage.statement_number = st_p -> next_line_storage.statement_ending;
+
+	if pos >= slen then do;
+	     st_p -> next_line_storage.input_pos = pos;
+	     st_p -> next_line_storage.error_number = -4;
+	     return;
+	end;
+
+	/* First statement on a physical line: parse leading line number */
+	if st_p -> next_line_storage.statement_number = 0 then do;
+	     /* Skip blank lines (spaces/tabs/CR/LF) */
+	     do while (pos < slen);
+		c = pl1rt_read_u8 (st_p -> next_line_storage.input_pt, pos);
+		if c = 32 | c = 9 | c = 13 | c = 10 then
+		     pos = pos + 1;
+		else
+		     go to check_digits;
+	     end;
+	     st_p -> next_line_storage.input_pos = pos;
+	     st_p -> next_line_storage.error_number = -4;
+	     return;
+
+check_digits:
+	     lnum = 0;
+	     ndig = 0;
+	     do while (pos < slen);
+		c = pl1rt_read_u8 (st_p -> next_line_storage.input_pt, pos);
+		if c >= 48 & c <= 57 then do;
+		     lnum = lnum * 10 + (c - 48);
+		     ndig = ndig + 1;
+		     pos = pos + 1;
+		end;
+		else
+		     go to done_digits;
+	     end;
+
+done_digits:
+	     if ndig = 0 then do;
+		/* Skip to end of line and report no line number (-5) */
+		call skip_to_eol;
+		st_p -> next_line_storage.input_pos = pos;
+		st_p -> next_line_storage.error_number = -5;
+		return;
+	     end;
+	     st_p -> next_line_storage.line_number = lnum;
+	end;
+
+	/* Scan characters of this statement */
+scan_loop:
+	if pos >= slen then do;
+	     /* End of file without trailing newline: terminate gracefully */
+	     st_p -> next_line_storage.statement_ending = 0;
+	     out_n = out_n + 1;
+	     st_p -> next_line_storage.ch_class (out_n) = CLS_NL;
+	     st_p -> next_line_storage.ch_byte (out_n) = 10;
+	     st_p -> next_line_storage.ch (out_n) = byte (10);
+	     st_p -> next_line_storage.ch_count = out_n;
+	     st_p -> next_line_storage.input_pos = pos;
+	     st_p -> next_line_storage.error_number = out_n;
+	     return;
+	end;
+
+	c = pl1rt_read_u8 (st_p -> next_line_storage.input_pt, pos);
+	pos = pos + 1;
+
+process_char:
+	call classify_char (c, cls, rep);
+	if cls = CLS_SKIP then go to scan_loop;
+
+	if cls = CLS_NL then do;
+	     st_p -> next_line_storage.statement_ending = 0;
+	     out_n = out_n + 1;
+	     st_p -> next_line_storage.ch_class (out_n) = CLS_NL;
+	     st_p -> next_line_storage.ch_byte (out_n) = 10;
+	     st_p -> next_line_storage.ch (out_n) = byte (10);
+	     st_p -> next_line_storage.ch_count = out_n;
+	     st_p -> next_line_storage.input_pos = pos;
+	     st_p -> next_line_storage.error_number = out_n;
+	     return;
+	end;
+
+	if cls = CLS_REMARK then do;
+	     call skip_remark;
+	     if st_p -> next_line_storage.statement_ending ^= 0 then do;
+		out_n = out_n + 1;
+		st_p -> next_line_storage.ch_class (out_n) = CLS_BACKSLASH;
+		st_p -> next_line_storage.ch_byte (out_n) = 92;
+		st_p -> next_line_storage.ch (out_n) = byte (92);
+	     end;
+	     else do;
+		out_n = out_n + 1;
+		st_p -> next_line_storage.ch_class (out_n) = CLS_NL;
+		st_p -> next_line_storage.ch_byte (out_n) = 10;
+		st_p -> next_line_storage.ch (out_n) = byte (10);
+	     end;
+	     st_p -> next_line_storage.ch_count = out_n;
+	     st_p -> next_line_storage.input_pos = pos;
+	     st_p -> next_line_storage.error_number = out_n;
+	     return;
+	end;
+
+	if cls = CLS_BACKSLASH then do;
+	     /* Look ahead past whitespace to check for \) (ASC function) */
+	     is_rparen = "0"b;
+	     look = pos;
+	     do while (look < slen);
+		c2 = pl1rt_read_u8 (st_p -> next_line_storage.input_pt, look);
+		if c2 = 32 | c2 = 9 | c2 = 13 then
+		     look = look + 1;
+		else do;
+		     if c2 = 41 then is_rparen = "1"b;
+		     go to done_bs_look;
+		end;
+	     end;
+done_bs_look:
+	     if ^is_rparen then do;
+		st_p -> next_line_storage.statement_ending =
+		     st_p -> next_line_storage.statement_ending + 1;
+		out_n = out_n + 1;
+		st_p -> next_line_storage.ch_class (out_n) = CLS_BACKSLASH;
+		st_p -> next_line_storage.ch_byte (out_n) = 92;
+		st_p -> next_line_storage.ch (out_n) = byte (92);
+		st_p -> next_line_storage.ch_count = out_n;
+		st_p -> next_line_storage.input_pos = pos;
+		st_p -> next_line_storage.error_number = out_n;
+		return;
+	     end;
+	end;
+
+	if out_n >= MAX_LEN then do;
+	     call skip_to_eol;
+	     st_p -> next_line_storage.input_pos = pos;
+	     st_p -> next_line_storage.error_number = -1;
+	     return;
+	end;
+
+	out_n = out_n + 1;
+	st_p -> next_line_storage.ch_class (out_n) = cls;
+	st_p -> next_line_storage.ch_byte (out_n) = rep;
+	st_p -> next_line_storage.ch (out_n) = byte (rep);
+
+	if cls ^= CLS_QUOTE then go to scan_loop;
+
+	/* Quoted string literal: store length in ch_byte(qpos), raw chars after */
+	qpos = out_n;
+	slen_str = 0;
+
+str_loop:
+	if pos >= slen then do;
+	     st_p -> next_line_storage.input_pos = pos;
+	     st_p -> next_line_storage.error_number = -3;
+	     return;
+	end;
+	c = pl1rt_read_u8 (st_p -> next_line_storage.input_pt, pos);
+	pos = pos + 1;
+	if c = 10 then do;
+	     /* Unterminated string before newline */
+	     st_p -> next_line_storage.statement_ending = 0;
+	     st_p -> next_line_storage.input_pos = pos;
+	     st_p -> next_line_storage.error_number = -3;
+	     return;
+	end;
+	if c = 34 then do;
+	     /* Check for doubled quote ("") inside string */
+	     if pos < slen then do;
+		c2 = pl1rt_read_u8 (st_p -> next_line_storage.input_pt, pos);
+		if c2 = 34 then do;
+		     pos = pos + 1;
+		     if out_n >= MAX_LEN then do;
+			call skip_to_eol;
+			st_p -> next_line_storage.input_pos = pos;
+			st_p -> next_line_storage.error_number = -1;
+			return;
+		     end;
+		     out_n = out_n + 1;
+		     slen_str = slen_str + 1;
+		     st_p -> next_line_storage.ch_class (out_n) = 0;
+		     st_p -> next_line_storage.ch_byte (out_n) = 34;
+		     st_p -> next_line_storage.ch (out_n) = byte (34);
+		     go to str_loop;
+		end;
+	     end;
+	     /* End of quoted string */
+	     st_p -> next_line_storage.ch_byte (qpos) = slen_str;
+	     go to scan_loop;
+	end;
+
+	if out_n >= MAX_LEN then do;
+	     call skip_to_eol;
+	     st_p -> next_line_storage.input_pos = pos;
+	     st_p -> next_line_storage.error_number = -1;
+	     return;
+	end;
+	out_n = out_n + 1;
+	slen_str = slen_str + 1;
+	st_p -> next_line_storage.ch_class (out_n) = 0;
+	st_p -> next_line_storage.ch_byte (out_n) = c;
+	st_p -> next_line_storage.ch (out_n) = byte (c);
+	go to str_loop;
+
+skip_to_eol:
+     proc;
+dcl	sc			fixed bin (31);
+	do while (pos < slen);
+	     sc = pl1rt_read_u8 (st_p -> next_line_storage.input_pt, pos);
+	     pos = pos + 1;
+	     if sc = 10 then do;
+		st_p -> next_line_storage.statement_ending = 0;
+		return;
+	     end;
+	end;
+	st_p -> next_line_storage.statement_ending = 0;
+     end skip_to_eol;
+
+skip_remark:
+     proc;
+dcl	sc			fixed bin (31);
+	do while (pos < slen);
+	     sc = pl1rt_read_u8 (st_p -> next_line_storage.input_pt, pos);
+	     pos = pos + 1;
+	     if sc = 92 then do;
+		st_p -> next_line_storage.statement_ending =
+		     st_p -> next_line_storage.statement_ending + 1;
+		return;
+	     end;
+	     if sc = 10 then do;
+		st_p -> next_line_storage.statement_ending = 0;
+		return;
+	     end;
+	end;
+	st_p -> next_line_storage.statement_ending = 0;
+     end skip_remark;
+
+classify_char:
+     proc (ch_in, out_cls, out_rep);
+dcl	ch_in			fixed bin (31);
+dcl	out_cls			fixed bin (31);
+dcl	out_rep			fixed bin (31);
+
+	out_rep = ch_in;
+
+	/* Whitespace to ignore outside strings: space, HT, CR */
+	if ch_in = 32 | ch_in = 9 | ch_in = 13 then do;
+	     out_cls = CLS_SKIP;
+	     return;
+	end;
+	if ch_in = 10 then do;
+	     out_cls = CLS_NL;
+	     return;
+	end;
+	/* Uppercase A-Z -> fold to a-z */
+	if ch_in >= 65 & ch_in <= 90 then do;
+	     out_cls = CLS_LETTER;
+	     out_rep = ch_in + 32;
+	     return;
+	end;
+	/* Lowercase a-z */
+	if ch_in >= 97 & ch_in <= 122 then do;
+	     out_cls = CLS_LETTER;
+	     return;
+	end;
+	/* Digits 0-9 */
+	if ch_in >= 48 & ch_in <= 57 then do;
+	     out_cls = CLS_DIGIT;
+	     return;
+	end;
+	if ch_in = 43 then do; out_cls = CLS_PLUS; return; end;       /* + */
+	if ch_in = 45 then do; out_cls = CLS_MINUS; return; end;      /* - */
+	if ch_in = 42 then do; out_cls = CLS_TIMES; return; end;      /* * */
+	if ch_in = 47 then do; out_cls = CLS_DIVIDE; return; end;     /* / */
+	if ch_in = 94 then do; out_cls = CLS_POWER; return; end;      /* ^ */
+	if ch_in = 38 then do; out_cls = CLS_CONCAT; return; end;     /* & */
+	if ch_in = 46 then do; out_cls = CLS_DECIMAL; return; end;    /* . */
+	if ch_in = 36 then do; out_cls = CLS_DOLLAR; return; end;     /* $ */
+	if ch_in = 34 then do; out_cls = CLS_QUOTE; return; end;      /* " */
+	if ch_in = 39 then do; out_cls = CLS_REMARK; return; end;     /* ' */
+	if ch_in = 92 then do; out_cls = CLS_BACKSLASH; return; end;  /* \ */
+	if ch_in = 61 then do; out_cls = CLS_ASSIGN; return; end;     /* = */
+	if ch_in = 60 | ch_in = 62 then do; out_cls = CLS_RELATION; return; end; /* < > */
+	/* Punctuation: # ( ) , : ; [ ] { } */
+	if ch_in = 35 | ch_in = 40 | ch_in = 41 | ch_in = 44 |
+	   ch_in = 58 | ch_in = 59 | ch_in = 91 | ch_in = 93 |
+	   ch_in = 123 | ch_in = 125 then do;
+	     out_cls = CLS_PUNC;
+	     return;
+	end;
+	out_cls = CLS_INVALID;
+     end classify_char;
+
+     end basic_next_line;

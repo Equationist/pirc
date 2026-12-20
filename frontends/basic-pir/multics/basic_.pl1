@@ -1,0 +1,2828 @@
+/*
+ * Adapted from Multics bound_basic_.s.archive/basic_.pl1 (see ../LICENSE.Multics).
+ * Copyright (c) 1972 by Massachusetts Institute of Technology and
+ * Honeywell Information Systems Inc.
+ * Copyright (c) 1982, 1988 Honeywell Bull Inc.
+ * Copyright (c) 2026 Ummon Karpe (adapted for portable, optimizable PIR v1.0.0).
+ *
+ * Authentic Multics BASIC lexer, expression parser, and statement compiler,
+ * running a fast Pass 1 metadata/capture/array/loop pre-scan followed by
+ * Pass 2 SSA PIR v1.0.0 code emission via basic_pir_emit.
+ */
+basic_:
+     proc (src_p, src_l, tgt_triple, fast_math_sw, err_count);
+
+dcl	src_p			ptr;
+dcl	src_l			fixed bin (31);
+dcl	tgt_triple		char (*) varying;
+dcl	fast_math_sw		bit (1) aligned;
+dcl	err_count		fixed bin (31);
+
+%include basic_data;
+%include basic_next_line;
+%include basic_param_types;
+%include basic_pir_ir;
+%include pl1rt_host;
+%include pir_target_info;
+
+/* External entries */
+dcl	basic_next_line		entry (ptr);
+
+dcl	basic_pir_emit$begin_module entry (char (*) varying, bit (1) aligned);
+dcl	basic_pir_emit$end_module entry ();
+dcl	basic_pir_emit$intern_str entry (char (*) varying) returns (fixed bin (31));
+dcl	basic_pir_emit$emit_data_tables entry (fixed bin (31), fixed bin (31), (1024) float bin (53), fixed bin (31), (1024) fixed bin (31));
+dcl	basic_pir_emit$begin_proc entry (fixed bin (31), bit (1) aligned, char (*) varying, fixed bin (31),
+				(32) fixed bin (31), (32) fixed bin (31),
+				(-286:286) bit (1) aligned, (-286:286) bit (1) aligned,
+				(-26:26) fixed bin (31), (-26:26) fixed bin (31), (-26:26) fixed bin (31),
+				(-26:26) bit (1) aligned, (-26:26) bit (1) aligned,
+				bit (1) aligned, bit (1) aligned, bit (1) aligned,
+				fixed bin (31), fixed bin (31));
+dcl	basic_pir_emit$end_proc	entry ();
+dcl	basic_pir_emit$begin_def_fn entry (fixed bin (31), fixed bin (31), fixed bin (31), (64) fixed bin (31));
+dcl	basic_pir_emit$end_def_fn entry ();
+dcl	basic_pir_emit$load_num_op entry (ptr) returns (fixed bin (31));
+dcl	basic_pir_emit$load_str_op entry (ptr) returns (fixed bin (31));
+dcl	basic_pir_emit$store_num_op entry (ptr, fixed bin (31));
+dcl	basic_pir_emit$store_str_op entry (ptr, fixed bin (31));
+dcl	basic_pir_emit$get_arr_desc_reg entry (fixed bin (31)) returns (fixed bin (31));
+dcl	basic_pir_emit$emit_arr_elem_ptr entry (fixed bin (31), fixed bin (31), ptr, ptr) returns (fixed bin (31));
+dcl	basic_pir_emit$emit_binop entry (fixed bin (31), ptr, ptr, ptr);
+dcl	basic_pir_emit$emit_neg	entry (ptr, ptr);
+dcl	basic_pir_emit$emit_builtin_fn entry (fixed bin (31), fixed bin (31), (32) fixed bin (31), ptr);
+dcl	basic_pir_emit$emit_user_fn_call entry (fixed bin (31), fixed bin (31), (32) fixed bin (31), ptr);
+dcl	basic_pir_emit$emit_line_label entry (fixed bin (31), bit (1) aligned);
+dcl	basic_pir_emit$emit_goto entry (fixed bin (31));
+dcl	basic_pir_emit$emit_stop entry ();
+dcl	basic_pir_emit$emit_if_rel entry (fixed bin (31), fixed bin (31), fixed bin (31), fixed bin (31), fixed bin (31));
+dcl	basic_pir_emit$emit_if_eof entry (bit (1) aligned, fixed bin (31), fixed bin (31));
+dcl	basic_pir_emit$emit_gosub entry (fixed bin (31));
+dcl	basic_pir_emit$emit_return entry ();
+dcl	basic_pir_emit$emit_on_branch entry (bit (1) aligned, fixed bin (31), fixed bin (31), (64) fixed bin (31));
+dcl	basic_pir_emit$emit_for_begin entry (fixed bin (31), fixed bin (31), fixed bin (31), fixed bin (31),
+				fixed bin (31), bit (1) aligned, fixed bin (31),
+				fixed bin (31), fixed bin (31), fixed bin (31),
+				fixed bin (31), fixed bin (31), fixed bin (31));
+dcl	basic_pir_emit$emit_for_next entry (fixed bin (31), fixed bin (31), fixed bin (31), fixed bin (31),
+				fixed bin (31), fixed bin (31));
+dcl	basic_pir_emit$emit_sub_call_arg_ptr entry (ptr) returns (fixed bin (31));
+dcl	basic_pir_emit$emit_sub_call entry (char (*) varying, fixed bin (31), (32) fixed bin (31));
+dcl	basic_pir_emit$emit_void_call0 entry (fixed bin (31), char (*) varying);
+dcl	basic_pir_emit$emit_void_call1 entry (fixed bin (31), char (*) varying, fixed bin (31));
+dcl	basic_pir_emit$emit_void_call2 entry (fixed bin (31), char (*) varying, fixed bin (31), fixed bin (31));
+dcl	basic_pir_emit$emit_void_call3 entry (fixed bin (31), char (*) varying, fixed bin (31), fixed bin (31), fixed bin (31));
+dcl	basic_pir_emit$emit_void_call4 entry (fixed bin (31), char (*) varying, fixed bin (31), fixed bin (31), fixed bin (31), fixed bin (31));
+dcl	basic_pir_emit$emit_val_call0 entry (fixed bin (31), char (*) varying) returns (fixed bin (31));
+dcl	basic_pir_emit$emit_val_call2 entry (fixed bin (31), char (*) varying, fixed bin (31), fixed bin (31)) returns (fixed bin (31));
+dcl	basic_pir_emit$emit_const_i32 entry (fixed bin (31)) returns (fixed bin (31));
+dcl	basic_pir_emit$emit_const_f64 entry (float bin (53)) returns (fixed bin (31));
+
+dcl	(abs, addr, byte, divide, fixed, float, hbound, index, length, max, min, mod, null, sign, substr, verify) builtin;
+
+/* Extern IDs matching basic_pir_emit.pl1 */
+dcl	(
+	E_RANDOMIZE		init (14),
+	E_USE_TTY		init (36),
+	E_USE_FILE		init (37),
+	E_FILE_OPEN		init (38),
+	E_PRINT_NUM		init (39),
+	E_PRINT_STR		init (40),
+	E_PRINT_NL		init (41),
+	E_PRINT_COMMA		init (42),
+	E_PRINT_END		init (43),
+	E_PRINT_TAB		init (44),
+	E_PRINT_SPC		init (45),
+	E_PU_START		init (46),
+	E_PU_NUM		init (47),
+	E_PU_STR		init (48),
+	E_PU_END		init (49),
+	E_SETDIGITS		init (50),
+	E_MARGIN		init (51),
+	E_INPUT_NUM		init (52),
+	E_INPUT_STR		init (53),
+	E_LINPUT_STR		init (54),
+	E_END_INPUT		init (55),
+	E_READ_NUM		init (56),
+	E_READ_STR		init (57),
+	E_WRITE_NUM		init (58),
+	E_WRITE_STR		init (59),
+	E_DATA_READ_NUM		init (61),
+	E_DATA_READ_STR		init (62),
+	E_DATA_RESET		init (63),
+	E_FILE_RESET		init (64),
+	E_FILE_RESET_RAND	init (65),
+	E_FILE_SCRATCH		init (66),
+	E_ARR_REDIM		init (71),
+	E_MAT_CONST		init (73),
+	E_MAT_UNARY		init (74),
+	E_MAT_BINARY		init (75),
+	E_MAT_SCALAR_MUL	init (76),
+	E_MAT_DOT		init (77),
+	E_MAT_PRINT		init (78),
+	E_MAT_PRINT_USING	init (79),
+	E_MAT_IO		init (80),
+	E_CHANGE_TO_ARR		init (81),
+	E_CHANGE_TO_STR		init (82)
+	)			fixed bin (31) int static;
+
+/* Token type bit masks (authentic Multics basic_.pl1) */
+dcl	(
+	end_token		init (0),
+	is_numeric		init (1),
+	is_string		init (2),
+	is_variable		init (4),
+	is_constant		init (8),
+	is_function		init (16),
+	is_user			init (32),
+	is_basic		init (64),
+	is_operator		init (128),
+	is_assign		init (256),
+	is_relational		init (512),
+	is_punctuation		init (1024),
+	is_secondary		init (2048),
+	is_integer		init (4096)
+	)			fixed bin (31) int static;
+
+dcl	(
+	numeric_variable_token	init (5),	/* is_numeric + is_variable */
+	string_variable_token	init (6),	/* is_string + is_variable */
+	user_numeric_fun_token	init (49),	/* is_numeric + is_function + is_user */
+	user_string_fun_token	init (50),	/* is_string + is_function + is_user */
+	numeric_constant_token	init (9),	/* is_numeric + is_constant */
+	integer_constant_token	init (4105),	/* is_numeric + is_constant + is_integer */
+	string_constant_token	init (10),	/* is_string + is_constant */
+	basic_numeric_fun_token	init (81),	/* is_numeric + is_function + is_basic */
+	basic_string_fun_token	init (82),	/* is_string + is_function + is_basic */
+	secondary_token		init (2048),
+	numeric_operator_token	init (129),	/* is_numeric + is_operator */
+	string_operator_token	init (130),	/* is_string + is_operator */
+	relational_token	init (512),
+	assign_token		init (256),
+	punctuation_token	init (1024)
+	)			fixed bin (31) int static;
+
+/* Statement IDs (1..35, matching Multics basic_data.alm) */
+dcl	(
+	call_statement		init (1),
+	chain_statement		init (2),
+	change_statement	init (3),
+	data_statement		init (4),
+	def_statement		init (5),
+	dim_statement		init (6),
+	end_statement		init (7),
+	file_statement		init (8),
+	fnend_statement		init (9),
+	for_statement		init (10),
+	goto_statement		init (11),
+	gosub_statement		init (12),
+	if_statement		init (13),
+	input_statement		init (14),
+	let_statement		init (15),
+	library_statement	init (16),
+	linput_statement	init (17),
+	margin_statement	init (18),
+	mat_statement		init (19),
+	next_statement		init (20),
+	on_statement		init (21),
+	print_statement		init (22),
+	randomize_statement	init (23),
+	read_statement		init (24),
+	remark_statement	init (25),
+	reset_statement		init (26),
+	return_statement	init (27),
+	scratch_statement	init (28),
+	setdigits_statement	init (29),
+	stop_statement		init (30),
+	sub_statement		init (31),
+	subend_statement	init (32),
+	teach_statement		init (33),
+	time_statement		init (34),
+	write_statement		init (35)
+	)			fixed bin (31) int static;
+
+/* Character classes (matching basic_next_line) */
+dcl	(
+	plus_cls		init (1),
+	minus_cls		init (2),
+	times_cls		init (3),
+	quotient_cls		init (4),
+	power_cls		init (5),
+	concat_cls		init (6),
+	letter_cls		init (7),
+	digit_cls		init (8),
+	decimal_cls		init (9),
+	dollar_cls		init (10),
+	punctuation_cls		init (11),
+	relational_cls		init (12),
+	assign_cls		init (13),
+	new_line_cls		init (14),
+	quote_cls		init (15),
+	illegal_cls		init (16),
+	remark_cls		init (17),
+	backslash_cls		init (18)
+	)			fixed bin (31) int static;
+
+/* Expression operators */
+dcl	(
+	plus_op			init (1),
+	minus_op		init (2),
+	times_op		init (3),
+	divide_op		init (4),
+	power_op		init (5),
+	string_op		init (6),
+	unary_minus_op		init (7),
+	open_paren		init (8),
+	close_paren		init (9),
+	comma_op		init (10)
+	)			fixed bin (31) int static;
+
+/* Built-in function classes */
+dcl	(
+	n_0_fun			init (1),
+	n_n_fun			init (2),
+	n_s_fun			init (3),
+	n_f_fun			init (4),
+	s_0_fun			init (5),
+	s_n_fun			init (6),
+	s_nn_fun		init (7),
+	n_nn_fun		init (8),
+	n_fs_fun		init (9),
+	n_ssn_fun		init (10),
+	s_snn_fun		init (11),
+	n_var_fun		init (12),
+	matrix_fun		init (13),
+	print_fun		init (14),
+	matrix_constant		init (15),
+	s_sn_fun		init (16),
+	pos_args		init (17)
+	)			fixed bin (31) int static;
+
+dcl	number_of_args_required (17) fixed bin (31) int static
+				init (0, 1, 1, 1, 0, 1, 2, 2, 2, 3, 3, -1, 0, 1, 0, 2, 1);
+
+dcl	letter_a		fixed bin (31) int static init (97);
+dcl	digit_0			fixed bin (31) int static init (48);
+dcl	max_line_number		fixed bin (31) int static init (99999);
+
+/* Scanner storage */
+dcl	1 nls			aligned,
+	  2 input_pt		ptr,
+	  2 input_length	fixed bin (31),
+	  2 input_pos		fixed bin (31),
+	  2 line_number		fixed bin (31),
+	  2 error_number	fixed bin (31),
+	  2 statement_number	fixed bin (31),
+	  2 statement_ending	fixed bin (31),
+	  2 ch_count		fixed bin (31),
+	  2 ch_class		(256) fixed bin (31),
+	  2 ch_byte		(256) fixed bin (31),
+	  2 ch			(256) char (1) aligned;
+
+/* Token stream for current statement */
+dcl	1 tokens		(256) aligned,
+	  2 type		fixed bin (31),
+	  2 name		char (8),
+	  2 number		fixed bin (31),
+	  2 str_val		char (256) varying,
+	  2 value		float bin (53);
+
+/* Operand & operator stacks for shunting-yard expression parser */
+dcl	1 op_stk		(64) aligned like basic_operand;
+
+dcl	operator_stk		(64) fixed bin (31);
+dcl	operand_level		fixed bin (31);
+dcl	operator_level		fixed bin (31);
+
+/* Per-subprogram metadata collected in Pass 1 and consumed in Pass 2 */
+dcl	pass_num		fixed bin (31);
+dcl	prog_id			fixed bin (31);
+dcl	number_of_errors	fixed bin (31);
+dcl	statement_type		fixed bin (31);
+dcl	current_token		fixed bin (31);
+dcl	number_of_tokens	fixed bin (31);
+dcl	number_of_assigns	fixed bin (31);
+dcl	current_line_number	fixed bin (31);
+dcl	first_statement		bit (1) aligned;
+dcl	last_statement		bit (1) aligned;
+dcl	eof_reached		bit (1) aligned;
+
+dcl	sub_is_main		bit (1) aligned;
+dcl	sub_name		char (64) varying;
+dcl	sub_npars		fixed bin (31);
+dcl	sub_param_vars		(32) fixed bin (31);
+dcl	sub_param_kinds		(32) fixed bin (31);
+
+dcl	meta_used_vars		(-286:286) bit (1) aligned;
+dcl	meta_cap_vars		(-286:286) bit (1) aligned;
+dcl	meta_arr_dims		(-26:26) fixed bin (31);
+dcl	meta_arr_b1		(-26:26) fixed bin (31);
+dcl	meta_arr_b2		(-26:26) fixed bin (31);
+dcl	meta_arr_desc_req	(-26:26) bit (1) aligned;
+dcl	meta_arr_cap		(-26:26) bit (1) aligned;
+
+dcl	meta_uses_rt_init	bit (1) aligned;
+dcl	meta_uses_gosub		bit (1) aligned;
+dcl	meta_uses_data		bit (1) aligned;
+
+dcl	meta_data_num_cnt	fixed bin (31);
+dcl	meta_data_nums		(1024) float bin (53);
+dcl	meta_data_str_cnt	fixed bin (31);
+dcl	meta_data_str_ids	(1024) fixed bin (31);
+
+dcl	meta_n_tgts		fixed bin (31);
+dcl	meta_tgts		(1024) fixed bin (31);
+
+/* FOR loop tracking (both Pass 1 fast-i32 eligibility and Pass 2 stack) */
+dcl	meta_for_cnt		fixed bin (31);
+dcl	meta_for_unsafe		(256) bit (1) aligned;
+dcl	p1_for_depth		fixed bin (31);
+dcl	p1_for_id		(32) fixed bin (31);
+dcl	p1_for_var		(32) fixed bin (31);
+
+dcl	p2_for_seq		fixed bin (31);
+dcl	for_level		fixed bin (31);
+dcl	for_var			(32) fixed bin (31);
+dcl	for_lbl_cond		(32) fixed bin (31);
+dcl	for_lbl_step		(32) fixed bin (31);
+dcl	for_lbl_exit		(32) fixed bin (31);
+dcl	for_lim_slot		(32) fixed bin (31);
+dcl	for_stp_slot		(32) fixed bin (31);
+dcl	for_iv_slot		(32) fixed bin (31);
+
+/* DEF FN state */
+dcl	fn_name			fixed bin (31);
+dcl	fn_al_cnt		fixed bin (31);
+dcl	fn_al_vars		(64) fixed bin (31);
+dcl	fn_is_local		(-286:286) bit (1) aligned;
+
+/* Subprogram start bookmark for Pass 1 -> Pass 2 rewind */
+dcl	saved_pos		fixed bin (31);
+dcl	saved_stmt_end		fixed bin (31);
+
+dcl	vi			fixed bin (31);
+dcl	NL_CH			char (1) int static init ("
+");
+
+	/* ---- Compiler Main Entry ---- */
+	err_count = 0;
+	number_of_errors = 0;
+	prog_id = 0;
+
+	nls.input_pt = src_p;
+	nls.input_length = src_l;
+	nls.input_pos = 0;
+	nls.line_number = 0;
+	nls.error_number = 0;
+	nls.statement_number = 0;
+	nls.statement_ending = 0;
+	eof_reached = "0"b;
+
+	call basic_pir_emit$begin_module (tgt_triple, fast_math_sw);
+
+	/* Compile each program / SUB unit in the source file */
+	do while (nls.input_pos < nls.input_length & ^eof_reached & number_of_errors = 0);
+	     saved_pos = nls.input_pos;
+	     saved_stmt_end = nls.statement_ending;
+
+	     /* Reset per-subprogram metadata */
+	     call reset_subprogram_meta;
+
+	     /* PASS 1: pre-scan subprogram */
+	     pass_num = 1;
+	     first_statement = "1"b;
+	     last_statement = "0"b;
+	     current_line_number = -1;
+	     fn_name = 0;
+	     p1_for_depth = 0;
+	     meta_for_cnt = 0;
+
+	     do while (^last_statement & ^eof_reached & number_of_errors = 0);
+		call lexical_analyzer;
+		if eof_reached then go to p1_done;
+		call prescan_statement;
+	     end;
+p1_done:
+	     /* If nothing was found before EOF (trailing whitespace/remarks), stop */
+	     if first_statement then go to all_progs_done;
+	     if number_of_errors > 0 then go to all_progs_done;
+
+	     prog_id = prog_id + 1;
+
+	     /* Emit DATA tables if used */
+	     if meta_uses_data & (meta_data_num_cnt > 0 | meta_data_str_cnt > 0) then
+		call basic_pir_emit$emit_data_tables (prog_id,
+		     meta_data_num_cnt, meta_data_nums,
+		     meta_data_str_cnt, meta_data_str_ids);
+
+	     /* Begin PIR procedure */
+	     call basic_pir_emit$begin_proc (prog_id, sub_is_main, sub_name,
+		sub_npars, sub_param_vars, sub_param_kinds,
+		meta_used_vars, meta_cap_vars,
+		meta_arr_dims, meta_arr_b1, meta_arr_b2,
+		meta_arr_desc_req, meta_arr_cap,
+		meta_uses_rt_init, meta_uses_gosub, meta_uses_data,
+		meta_data_num_cnt, meta_data_str_cnt);
+
+	     /* PASS 2: rewind and emit PIR for subprogram */
+	     nls.input_pos = saved_pos;
+	     nls.statement_ending = saved_stmt_end;
+	     nls.line_number = 0;
+	     eof_reached = "0"b;
+
+	     pass_num = 2;
+	     first_statement = "1"b;
+	     last_statement = "0"b;
+	     current_line_number = -1;
+	     fn_name = 0;
+	     for_level = 0;
+	     p2_for_seq = 0;
+
+	     do while (^last_statement & ^eof_reached & number_of_errors = 0);
+		operand_level = 0;
+		operator_level = 0;
+		call lexical_analyzer;
+		if eof_reached then go to p2_done;
+		call compile_statement;
+	     end;
+p2_done:
+	     call basic_pir_emit$end_proc ();
+	end;
+all_progs_done:
+
+	call basic_pir_emit$end_module ();
+	err_count = number_of_errors;
+	return;
+
+/* ========================================================================= */
+/* Helpers: metadata reset, error reporting, jump-target lookup              */
+/* ========================================================================= */
+
+reset_subprogram_meta:
+     proc;
+dcl	i			fixed bin (31);
+	sub_is_main = "1"b;
+	sub_name = "main_";
+	sub_npars = 0;
+	meta_uses_rt_init = "0"b;
+	meta_uses_gosub = "0"b;
+	meta_uses_data = "0"b;
+	meta_data_num_cnt = 0;
+	meta_data_str_cnt = 0;
+	meta_n_tgts = 0;
+	meta_for_cnt = 0;
+	do i = -286 to 286;
+	     meta_used_vars (i) = "0"b;
+	     meta_cap_vars (i) = "0"b;
+	     fn_is_local (i) = "0"b;
+	end;
+	do i = -26 to 26;
+	     meta_arr_dims (i) = 0;
+	     meta_arr_b1 (i) = 0;
+	     meta_arr_b2 (i) = 0;
+	     meta_arr_desc_req (i) = "0"b;
+	     meta_arr_cap (i) = "0"b;
+	end;
+	do i = 1 to 256;
+	     meta_for_unsafe (i) = "0"b;
+	end;
+     end reset_subprogram_meta;
+
+report_error:
+     proc (msg);
+dcl	msg			char (*) varying;
+	number_of_errors = number_of_errors + 1;
+	call pir_emit_util$emit_stderr ("basic-pir: line " || pir_emit_util$i2s (current_line_number) || ": " || msg || NL_CH);
+     end report_error;
+
+add_jump_target:
+     proc (ln);
+dcl	ln			fixed bin (31);
+dcl	i			fixed bin (31);
+	do i = 1 to meta_n_tgts;
+	     if meta_tgts (i) = ln then return;
+	end;
+	if meta_n_tgts < 1024 then do;
+	     meta_n_tgts = meta_n_tgts + 1;
+	     meta_tgts (meta_n_tgts) = ln;
+	end;
+     end add_jump_target;
+
+is_jump_target:
+     proc (ln) returns (bit (1) aligned);
+dcl	ln			fixed bin (31);
+dcl	i			fixed bin (31);
+	do i = 1 to meta_n_tgts;
+	     if meta_tgts (i) = ln then return ("1"b);
+	end;
+	return ("0"b);
+     end is_jump_target;
+
+bit_has:
+     proc (mask, flag) returns (bit (1) aligned);
+dcl	mask			fixed bin (31);
+dcl	flag			fixed bin (31);
+	return (mod (divide (mask, flag, 31, 0), 2) = 1);
+     end bit_has;
+
+/* ========================================================================= */
+/* Authentic Multics BASIC Lexical Analyzer (adapted from basic_.pl1)        */
+/* ========================================================================= */
+
+lexical_analyzer:
+     proc;
+dcl	(i, j, k, ip, tok_len)	fixed bin (31);
+dcl	numsign			float bin (53);
+dcl	is_int			bit (1) aligned;
+dcl	abbrev			char (4);
+dcl	cs1_val			fixed bin (31);
+dcl	stm			char (4);
+dcl	rest			char (8);
+dcl	q_str			char (256) varying;
+dcl	s_id			fixed bin (31);
+
+lex_loop:
+	if nls.input_pos >= nls.input_length then do;
+	     eof_reached = "1"b;
+	     statement_type = end_statement;
+	     current_token = 1;
+	     number_of_tokens = 1;
+	     tokens (1).type = end_token;
+	     return;
+	end;
+
+	call basic_next_line (addr (nls));
+
+	if nls.error_number = -3 then do;
+	     if nls.ch (1) = "r" & nls.ch (2) = "e" & nls.ch (3) = "m" then
+		nls.error_number = 6;
+	end;
+
+	if nls.error_number = -4 then do;
+	     eof_reached = "1"b;
+	     statement_type = end_statement;
+	     current_token = 1;
+	     number_of_tokens = 1;
+	     tokens (1).type = end_token;
+	     return;
+	end;
+
+	if nls.error_number < 0 then do;
+	     call report_error ("lexical error in input line");
+	     eof_reached = "1"b;
+	     return;
+	end;
+
+	if nls.statement_number = 0 then do;
+	     if nls.line_number > max_line_number then do;
+		call report_error ("line number too large");
+		return;
+	     end;
+	     current_line_number = nls.line_number;
+	end;
+
+	if nls.ch_class (1) = new_line_cls | nls.ch_class (1) = backslash_cls then
+	     go to lex_loop;
+
+	if nls.ch_class (1) ^= letter_cls then do;
+	     call report_error ("invalid statement");
+	     return;
+	end;
+
+	stm = "    ";
+	substr (stm, 1, 1) = nls.ch (1);
+	j = nls.ch_byte (1) - letter_a + 1;
+
+	/* Implicit LET: single letter followed by non-letter (e.g. A = 1, A(I) = 2, A$ = "x") */
+	if nls.ch_class (2) ^= letter_cls then do;
+	     statement_type = let_statement;
+	     ip = 0;
+	     go to have_stmt_type;
+	end;
+
+	substr (stm, 2, 1) = nls.ch (2);
+
+	/* Implicit LET to FNx return value (FNA = ...), not FNEND */
+	if stm = "fn  " & nls.ch (4) ^= "n" then do;
+	     statement_type = let_statement;
+	     ip = 0;
+	     go to have_stmt_type;
+	end;
+
+	ip = 2;
+	if stm = "if  " then statement_type = if_statement;
+	else if stm = "on  " then statement_type = on_statement;
+	else do;
+	     ip = ip + 1;
+	     if nls.ch_class (3) ^= letter_cls then do;
+		call report_error ("invalid statement");
+		return;
+	     end;
+	     substr (stm, 3, 1) = nls.ch (3);
+	     do statement_type = basic_data$statement_spelling (j).start
+		to basic_data$statement_spelling (j).finish;
+		if stm = basic_data$statement_list (statement_type).first then
+		     go to have_stmt_type;
+	     end;
+	     call report_error ("unknown statement keyword");
+	     return;
+	end;
+
+have_stmt_type:
+	if statement_type = sub_statement then do;
+	     if nls.ch_class (ip + 1) ^= quote_cls then
+		statement_type = subend_statement;
+	end;
+
+	k = basic_data$statement_list (statement_type).number;
+	if k > 0 then do;
+	     rest = "        ";
+	     do i = 1 to k;
+		ip = ip + 1;
+		if nls.ch_class (ip) ^= letter_cls then do;
+		     call report_error ("invalid statement spelling");
+		     return;
+		end;
+		substr (rest, i, 1) = nls.ch (ip);
+	     end;
+	     if rest ^= basic_data$statement_list (statement_type).rest then do;
+		if statement_type ^= chain_statement then do;
+		     call report_error ("invalid statement spelling");
+		     return;
+		end;
+		ip = ip + 1;
+		if nls.ch_class (ip) ^= letter_cls then do;
+		     call report_error ("invalid statement spelling");
+		     return;
+		end;
+		substr (rest, 3, 1) = nls.ch (ip);
+		if substr (rest, 1, 4) ^= "nge " then do;
+		     call report_error ("invalid statement spelling");
+		     return;
+		end;
+		statement_type = change_statement;
+	     end;
+	end;
+
+	if statement_type = remark_statement then do;
+	     if pass_num = 2 & nls.statement_number = 0 then do;
+		if is_jump_target (current_line_number) then
+		     call basic_pir_emit$emit_line_label (current_line_number, "1"b);
+	     end;
+	     go to lex_loop;
+	end;
+
+	if statement_type = data_statement then do;
+	     if pass_num = 1 then do;
+		meta_uses_data = "1"b;
+		go to next_data_val;
+	     end;
+	     if nls.statement_number = 0 then do;
+		if is_jump_target (current_line_number) then
+		     call basic_pir_emit$emit_line_label (current_line_number, "1"b);
+	     end;
+	     go to lex_loop;
+	end;
+
+	number_of_assigns = 0;
+	current_token = 0;
+
+next_tok:
+	current_token = current_token + 1;
+	if current_token >= 255 then do;
+	     call report_error ("statement too long");
+	     return;
+	end;
+	tokens (current_token).name = "        ";
+	tokens (current_token).type = end_token;
+	tokens (current_token).number = 0;
+	tokens (current_token).value = 0.0e0;
+	tokens (current_token).str_val = "";
+
+	ip = ip + 1;
+	k = nls.ch_class (ip);
+
+	if k = new_line_cls | k = backslash_cls then do;
+	     tokens (current_token).type = end_token;
+	     number_of_tokens = current_token;
+	     current_token = 1;
+	     return;
+	end;
+
+	/* Letter: variable, function, ASC(...), or secondary keyword */
+	if k = letter_cls then do;
+	     substr (tokens (current_token).name, 1, 1) = nls.ch (ip);
+	     tokens (current_token).number = nls.ch_byte (ip) - letter_a + 1;
+	     ip = ip + 1;
+
+	     if nls.ch_class (ip) = digit_cls then do;
+		substr (tokens (current_token).name, 2, 1) = nls.ch (ip);
+		tokens (current_token).number =
+		     tokens (current_token).number + 26 * (nls.ch_byte (ip) - digit_0 + 1);
+		ip = ip + 1;
+		if nls.ch_class (ip) = dollar_cls then do;
+		     tokens (current_token).type = string_variable_token;
+		     tokens (current_token).number = -tokens (current_token).number;
+		end;
+		else do;
+		     tokens (current_token).type = numeric_variable_token;
+		     ip = ip - 1;
+		end;
+		go to next_tok;
+	     end;
+
+	     if nls.ch_class (ip) = dollar_cls then do;
+		tokens (current_token).type = string_variable_token;
+		tokens (current_token).number = -tokens (current_token).number;
+		go to next_tok;
+	     end;
+
+	     if nls.ch_class (ip) ^= letter_cls then do;
+		tokens (current_token).type = numeric_variable_token;
+		ip = ip - 1;
+		go to next_tok;
+	     end;
+
+	     /* Two consecutive letters */
+	     substr (tokens (current_token).name, 2, 1) = nls.ch (ip);
+	     if substr (tokens (current_token).name, 1, 4) = "to  " then do;
+is_sec:
+		tokens (current_token).type = secondary_token;
+		go to next_tok;
+	     end;
+
+	     ip = ip + 1;
+	     if nls.ch_class (ip) ^= letter_cls then do;
+		call report_error ("invalid variable name");
+		return;
+	     end;
+
+	     /* Three letters */
+	     substr (tokens (current_token).name, 3, 1) = nls.ch (ip);
+	     if substr (tokens (current_token).name, 1, 4) = "bit " |
+		substr (tokens (current_token).name, 1, 4) = "end " then go to is_sec;
+
+	     if substr (tokens (current_token).name, 2, 2) = "to" then do;
+split_tok:
+		current_token = current_token + 1;
+		tokens (current_token).type = secondary_token;
+		tokens (current_token).name = substr (tokens (current_token - 1).name, 2) || " ";
+		substr (tokens (current_token - 1).name, 2, 7) = "       ";
+		tokens (current_token - 1).type = numeric_variable_token;
+		tokens (current_token - 1).number = char_to_letter_num (substr (tokens (current_token - 1).name, 1, 1));
+		go to next_tok;
+	     end;
+
+	     /* User-defined function FNx / FNx$ */
+	     if substr (tokens (current_token).name, 1, 2) = "fn" then do;
+		tokens (current_token).number = nls.ch_byte (ip) - letter_a + 1;
+		ip = ip + 1;
+		if nls.ch_class (ip) = dollar_cls then do;
+		     tokens (current_token).type = user_string_fun_token;
+		     tokens (current_token).number = -tokens (current_token).number;
+		end;
+		else do;
+		     tokens (current_token).type = user_numeric_fun_token;
+		     ip = ip - 1;
+		end;
+		go to next_tok;
+	     end;
+
+	     /* ASC(...) compile-time character code constant */
+	     if substr (tokens (current_token).name, 1, 3) = "asc" then do;
+		ip = ip + 1;
+		if nls.ch (ip) ^= "(" then do;
+		     call report_error ("invalid ASC()");
+		     return;
+		end;
+		tok_len = 0;
+		abbrev = "    ";
+asc_lp:
+		ip = ip + 1;
+		if tok_len > 3 | nls.ch_class (ip) = new_line_cls then do;
+		     call report_error ("invalid ASC() argument");
+		     return;
+		end;
+		if tok_len = 0 | nls.ch (ip) ^= ")" then do;
+		     tok_len = tok_len + 1;
+		     substr (abbrev, tok_len, 1) = nls.ch (ip);
+		     go to asc_lp;
+		end;
+		cs1_val = -1;
+		if tok_len = 1 then
+		     cs1_val = nls.ch_byte (ip - 1);
+		else if tok_len = 3 & substr (abbrev, 1, 2) = "lc" then
+		     cs1_val = nls.ch_byte (ip - 1);
+		else if tok_len = 3 & substr (abbrev, 1, 2) = "uc" then
+		     cs1_val = nls.ch_byte (ip - 1) - 32;
+		else do;
+		     do i = 1 to basic_data$ascii_table_length;
+			if abbrev = basic_data$ascii_table (i).abbreviation then do;
+			     cs1_val = basic_data$ascii_table (i).val;
+			     go to asc_found;
+			end;
+		     end;
+asc_found:
+		end;
+		if cs1_val < 0 then do;
+		     call report_error ("unknown ASC() abbreviation");
+		     return;
+		end;
+		tokens (current_token).type = numeric_constant_token;
+		tokens (current_token).value = float (cs1_val, 53);
+		go to next_tok;
+	     end;
+
+	     /* Predefined numeric function lookup */
+	     j = char_to_letter_num (substr (tokens (current_token).name, 1, 1));
+	     do i = basic_data$numeric_spelling (j).start to basic_data$numeric_spelling (j).finish;
+		if substr (tokens (current_token).name, 1, 4) = basic_data$functions (i).name then do;
+		     if nls.ch_class (ip + 1) = dollar_cls then do;
+			call report_error ("unexpected $ on numeric function");
+			return;
+		     end;
+		     /* Special case: "for i = 0 to t step ..." -> "tstep" not "tst" */
+		     if substr (tokens (current_token).name, 1, 4) = "tst " &
+			nls.ch (ip + 1) = "e" & nls.ch (ip + 2) = "p" then
+			go to not_a_fn;
+		     tokens (current_token).type = basic_numeric_fun_token;
+		     tokens (current_token).number = i;
+		     go to next_tok;
+		end;
+	     end;
+
+	     /* Check 3-letter string functions */
+	     if match_string_fn (j) then go to next_tok;
+
+not_a_fn:
+	     ip = ip + 1;
+	     if nls.ch_class (ip) ^= letter_cls then do;
+		call report_error ("invalid identifier");
+		return;
+	     end;
+
+	     /* Four letters */
+	     substr (tokens (current_token).name, 4, 1) = nls.ch (ip);
+	     if substr (tokens (current_token).name, 1, 4) ^= "righ" then do;
+		if match_string_fn (j) then go to next_tok;
+	     end;
+
+	     if substr (tokens (current_token).name, 1, 4) = "step" |
+		substr (tokens (current_token).name, 1, 4) = "goto" |
+		substr (tokens (current_token).name, 1, 4) = "then" |
+		substr (tokens (current_token).name, 1, 4) = "more" |
+		substr (tokens (current_token).name, 1, 4) = "read" then go to is_sec;
+
+	     if substr (tokens (current_token).name, 2, 3) = "bit" then go to split_tok;
+
+	     ip = ip + 1;
+	     if nls.ch_class (ip) ^= letter_cls then do;
+		call report_error ("invalid identifier");
+		return;
+	     end;
+
+	     /* Five letters */
+	     substr (tokens (current_token).name, 5, 1) = nls.ch (ip);
+	     if substr (tokens (current_token).name, 1, 5) = "right" then do;
+		if match_string_fn (j) then go to next_tok;
+	     end;
+
+	     if tokens (current_token).name = "gosub   " |
+		tokens (current_token).name = "using   " then go to is_sec;
+
+	     if statement_type = mat_statement then do;
+		if tokens (current_token).name = "input   " |
+		   tokens (current_token).name = "print   " |
+		   tokens (current_token).name = "write   " then go to is_sec;
+	     end;
+
+	     if substr (tokens (current_token).name, 2, 4) = "then" |
+		substr (tokens (current_token).name, 2, 4) = "goto" |
+		substr (tokens (current_token).name, 2, 4) = "step" then go to split_tok;
+
+	     ip = ip + 1;
+	     if nls.ch_class (ip) = letter_cls then do;
+		substr (tokens (current_token).name, 6, 1) = nls.ch (ip);
+		if statement_type = mat_statement & tokens (current_token).name = "linput  " then
+		     go to is_sec;
+		if substr (tokens (current_token).name, 2, 5) = "gosub" then go to split_tok;
+	     end;
+
+	     call report_error ("invalid identifier");
+	     return;
+	end;
+
+	/* Digit or decimal point: numeric constant */
+	if k = digit_cls | k = decimal_cls then do;
+	     tokens (current_token).value = scan_number (is_int);
+	     if is_int then tokens (current_token).type = integer_constant_token;
+	     else tokens (current_token).type = numeric_constant_token;
+	     go to next_tok;
+	end;
+
+	/* Arithmetic operators + - * / ^ */
+	if k >= plus_cls & k <= power_cls then do;
+	     tokens (current_token).type = numeric_operator_token;
+	     tokens (current_token).number = k;
+	     substr (tokens (current_token).name, 1, 1) = nls.ch (ip);
+	     go to next_tok;
+	end;
+
+	/* String concat operator & */
+	if k = concat_cls then do;
+	     tokens (current_token).type = string_operator_token;
+	     tokens (current_token).number = k;
+	     substr (tokens (current_token).name, 1, 1) = nls.ch (ip);
+	     go to next_tok;
+	end;
+
+	/* = (assignment outside IF, relational inside IF) */
+	if k = assign_cls & statement_type ^= if_statement then do;
+	     tokens (current_token).type = assign_token;
+	     number_of_assigns = number_of_assigns + 1;
+	     substr (tokens (current_token).name, 1, 1) = "=";
+	     go to next_tok;
+	end;
+
+	/* Relational operators =, <, <=, =<, <>, ><, >=, =>, > */
+	if k = relational_cls | k = assign_cls then do;
+	     substr (tokens (current_token).name, 1, 1) = nls.ch (ip);
+	     ip = ip + 1;
+	     if nls.ch_class (ip) = relational_cls | nls.ch_class (ip) = assign_cls then
+		substr (tokens (current_token).name, 2, 1) = nls.ch (ip);
+	     else
+		ip = ip - 1;
+	     do i = 1 to basic_data$relational_table_length;
+		if substr (tokens (current_token).name, 1, 4) = basic_data$relational_table (i) then do;
+		     tokens (current_token).type = relational_token;
+		     tokens (current_token).number = i;
+		     go to next_tok;
+		end;
+	     end;
+	     call report_error ("invalid relational operator");
+	     return;
+	end;
+
+	/* Quoted string literal */
+	if k = quote_cls then do;
+	     q_str = scan_quoted_str ();
+	     tokens (current_token).type = string_constant_token;
+	     tokens (current_token).str_val = q_str;
+	     if pass_num = 2 then
+		tokens (current_token).number = basic_pir_emit$intern_str (q_str);
+	     go to next_tok;
+	end;
+
+	/* Punctuation: # ( ) , : ; [ ] { } */
+	if k = punctuation_cls then do;
+	     tokens (current_token).type = punctuation_token;
+	     substr (tokens (current_token).name, 1, 1) = nls.ch (ip);
+	     go to next_tok;
+	end;
+
+	call report_error ("unexpected character");
+	return;
+
+/* ---- DATA statement value parser (runs in Pass 1) ---- */
+next_data_val:
+	numsign = 1.0e0;
+	ip = ip + 1;
+	k = nls.ch_class (ip);
+	if k = new_line_cls | k = backslash_cls then go to lex_loop;
+
+	if k = minus_cls then do;
+	     numsign = -1.0e0;
+	     ip = ip + 1;
+	     k = nls.ch_class (ip);
+	end;
+	else if k = plus_cls then do;
+	     ip = ip + 1;
+	     k = nls.ch_class (ip);
+	end;
+
+	if k = digit_cls | k = decimal_cls then do;
+	     if meta_data_num_cnt < 1024 then do;
+		meta_data_num_cnt = meta_data_num_cnt + 1;
+		meta_data_nums (meta_data_num_cnt) = numsign * scan_number (is_int);
+	     end;
+	     else do;
+		/* Still advance ip */
+		numsign = scan_number (is_int);
+	     end;
+	end;
+	else if k = quote_cls then do;
+	     q_str = scan_quoted_str ();
+	     s_id = basic_pir_emit$intern_str (q_str);
+	     if meta_data_str_cnt < 1024 then do;
+		meta_data_str_cnt = meta_data_str_cnt + 1;
+		meta_data_str_ids (meta_data_str_cnt) = s_id;
+	     end;
+	end;
+	else do;
+	     /* Unquoted string data item */
+	     q_str = "";
+	     do while (nls.ch (ip) ^= "," & nls.ch_class (ip) ^= new_line_cls &
+		       nls.ch_class (ip) ^= backslash_cls);
+		q_str = q_str || nls.ch (ip);
+		ip = ip + 1;
+	     end;
+	     ip = ip - 1;
+	     s_id = basic_pir_emit$intern_str (q_str);
+	     if meta_data_str_cnt < 1024 then do;
+		meta_data_str_cnt = meta_data_str_cnt + 1;
+		meta_data_str_ids (meta_data_str_cnt) = s_id;
+	     end;
+	end;
+
+	ip = ip + 1;
+	if nls.ch (ip) = "," then go to next_data_val;
+	go to lex_loop;
+
+match_string_fn:
+     proc (let_idx) returns (bit (1) aligned);
+dcl	let_idx			fixed bin (31);
+dcl	si			fixed bin (31);
+	do si = basic_data$string_spelling (let_idx).start to basic_data$string_spelling (let_idx).finish;
+	     if substr (tokens (current_token).name, 1, 4) = basic_data$functions (si).name then do;
+		ip = ip + 1;
+		if nls.ch_class (ip) ^= dollar_cls then do;
+		     /* Check "to s step" -> "sstep" */
+		     if substr (tokens (current_token).name, 1, 3) = "sst" &
+			nls.ch_class (ip) = letter_cls & nls.ch_class (ip + 1) = letter_cls then do;
+			substr (tokens (current_token).name, 4, 1) = nls.ch (ip);
+			substr (tokens (current_token).name, 5, 1) = nls.ch (ip + 1);
+			ip = ip + 1;
+			if substr (tokens (current_token).name, 1, 5) = "sstep" then do;
+			     current_token = current_token + 1;
+			     tokens (current_token).type = secondary_token;
+			     tokens (current_token).name = "step    ";
+			     tokens (current_token - 1).name = "s       ";
+			     tokens (current_token - 1).type = numeric_variable_token;
+			     tokens (current_token - 1).number = 19;
+			     return ("1"b);
+			end;
+		     end;
+		     ip = ip - 1;
+		     return ("0"b);
+		end;
+		tokens (current_token).type = basic_string_fun_token;
+		tokens (current_token).number = si;
+		return ("1"b);
+	     end;
+	end;
+	return ("0"b);
+     end match_string_fn;
+
+char_to_letter_num:
+     proc (c1) returns (fixed bin (31));
+dcl	c1			char (1);
+dcl	abc			char (26) int static init ("abcdefghijklmnopqrstuvwxyz");
+dcl	idx			fixed bin (31);
+	idx = index (abc, c1);
+	if idx < 1 then idx = 1;
+	return (idx);
+     end char_to_letter_num;
+
+length_of_name:
+     proc (nm) returns (fixed bin (31));
+dcl	nm			char (8);
+dcl	ln			fixed bin (31);
+	ln = 8;
+	do while (ln > 1 & substr (nm, ln, 1) = " ");
+	     ln = ln - 1;
+	end;
+	return (ln);
+     end length_of_name;
+
+scan_number:
+     proc (out_is_int) returns (float bin (53));
+dcl	out_is_int		bit (1) aligned;
+dcl	nbuf			char (64);
+dcl	nlen			fixed bin (31);
+dcl	val			float bin (53);
+
+	nlen = 0;
+	out_is_int = (nls.ch_class (ip) = digit_cls);
+
+	do while (nls.ch_class (ip) = digit_cls);
+	     if nlen < 60 then do;
+		nlen = nlen + 1;
+		substr (nbuf, nlen, 1) = nls.ch (ip);
+	     end;
+	     ip = ip + 1;
+	end;
+
+	if nls.ch (ip) = "." then do;
+	     out_is_int = "0"b;
+	     if nlen < 60 then do;
+		nlen = nlen + 1;
+		substr (nbuf, nlen, 1) = ".";
+	     end;
+	     ip = ip + 1;
+	     do while (nls.ch_class (ip) = digit_cls);
+		if nlen < 60 then do;
+		     nlen = nlen + 1;
+		     substr (nbuf, nlen, 1) = nls.ch (ip);
+		end;
+		ip = ip + 1;
+	     end;
+	end;
+
+	if nls.ch (ip) = "e" then do;
+	     out_is_int = "0"b;
+	     if nlen < 60 then do;
+		nlen = nlen + 1;
+		substr (nbuf, nlen, 1) = "e";
+	     end;
+	     ip = ip + 1;
+	     if nls.ch (ip) = "+" | nls.ch (ip) = "-" then do;
+		if nlen < 60 then do;
+		     nlen = nlen + 1;
+		     substr (nbuf, nlen, 1) = nls.ch (ip);
+		end;
+		ip = ip + 1;
+	     end;
+	     do while (nls.ch_class (ip) = digit_cls);
+		if nlen < 60 then do;
+		     nlen = nlen + 1;
+		     substr (nbuf, nlen, 1) = nls.ch (ip);
+		end;
+		ip = ip + 1;
+	     end;
+	end;
+
+	ip = ip - 1;
+	if nlen = 0 then return (0.0e0);
+	val = pl1rt_char_to_f64 (addr (nbuf), fixed (nlen, 63));
+	return (val);
+     end scan_number;
+
+scan_quoted_str:
+     proc returns (char (256) varying);
+dcl	slen			fixed bin (31);
+dcl	si			fixed bin (31);
+dcl	res			char (256) varying;
+	slen = nls.ch_byte (ip);
+	res = "";
+	do si = 1 to slen;
+	     ip = ip + 1;
+	     res = res || nls.ch (ip);
+	end;
+	return (res);
+     end scan_quoted_str;
+
+     end lexical_analyzer;
+
+/* ========================================================================= */
+/* PASS 1: Fast Metadata Pre-Scan (variables, captures, DIMs, jumps, FORs)   */
+/* ========================================================================= */
+
+prescan_statement:
+     proc;
+dcl	ti			fixed bin (31);
+dcl	vn			fixed bin (31);
+dcl	nd			fixed bin (31);
+dcl	b1			fixed bin (31);
+dcl	b2			fixed bin (31);
+dcl	pk			fixed bin (31);
+dcl	fid			fixed bin (31);
+dcl	fi			fixed bin (31);
+dcl	ci			fixed bin (31);
+dcl	is_arr_ref		bit (1) aligned;
+
+	if first_statement then do;
+	     first_statement = "0"b;
+	     if statement_type = sub_statement then do;
+		sub_is_main = "0"b;
+		sub_name = tokens (1).str_val;
+		sub_npars = 0;
+		if substr (tokens (2).name, 1, 4) = ":   " then do;
+		     ti = 3;
+		     do while (ti < number_of_tokens);
+			if bit_has (tokens (ti).type, is_variable) then do;
+			     vn = tokens (ti).number;
+			     sub_npars = sub_npars + 1;
+			     sub_param_vars (sub_npars) = vn;
+			     if substr (tokens (ti + 1).name, 1, 4) = "(   " then do;
+				nd = 1;
+				ti = ti + 2;
+				if substr (tokens (ti).name, 1, 4) = ",   " then do;
+				     nd = 2;
+				     ti = ti + 1;
+				end;
+				if nd = 1 then pk = numeric_list_param;
+				else pk = numeric_table_param;
+				if vn < 0 then pk = pk + 1;
+				sub_param_kinds (sub_npars) = pk;
+				meta_arr_dims (vn) = nd;
+				meta_arr_desc_req (vn) = "1"b;
+				ti = ti + 1; /* skip ')' */
+			     end;
+			     else do;
+				if vn < 0 then pk = string_scalar_param;
+				else pk = numeric_scalar_param;
+				sub_param_kinds (sub_npars) = pk;
+				meta_used_vars (vn) = "1"b;
+				ti = ti + 1;
+			     end;
+			end;
+			else do;
+			     ti = ti + 1;
+			end;
+			if ti < number_of_tokens & substr (tokens (ti).name, 1, 4) = ",   " then
+			     ti = ti + 1;
+		     end;
+		end;
+		return;
+	     end;
+	     else do;
+		sub_is_main = "1"b;
+		sub_name = "main_";
+	     end;
+	end;
+
+	if statement_type = end_statement | statement_type = subend_statement then do;
+	     last_statement = "1"b;
+	     return;
+	end;
+
+	/* Runtime-init feature detection */
+	if statement_type = print_statement | statement_type = input_statement |
+	   statement_type = linput_statement | statement_type = file_statement |
+	   statement_type = write_statement | statement_type = scratch_statement |
+	   statement_type = margin_statement | statement_type = setdigits_statement |
+	   statement_type = randomize_statement then
+	     meta_uses_rt_init = "1"b;
+
+	if statement_type = read_statement then do;
+	     if substr (tokens (1).name, 1, 4) = "#   " then meta_uses_rt_init = "1"b;
+	     else meta_uses_data = "1"b;
+	end;
+	if statement_type = reset_statement then do;
+	     if number_of_tokens = 1 then meta_uses_data = "1"b;
+	     else meta_uses_rt_init = "1"b;
+	end;
+	if statement_type = gosub_statement then meta_uses_gosub = "1"b;
+
+	/* DEF FN start/end tracking for capture analysis */
+	if statement_type = def_statement then do;
+	     fn_name = tokens (1).number;
+	     fn_al_cnt = 0;
+	     ti = 2;
+	     if substr (tokens (2).name, 1, 4) = "(   " then do;
+		ti = 3;
+		do while (ti < number_of_tokens & substr (tokens (ti).name, 1, 4) ^= ")   ");
+		     if bit_has (tokens (ti).type, is_variable) then do;
+			vn = tokens (ti).number;
+			fn_al_cnt = fn_al_cnt + 1;
+			fn_al_vars (fn_al_cnt) = vn;
+			fn_is_local (vn) = "1"b;
+		     end;
+		     ti = ti + 1;
+		end;
+		if ti < number_of_tokens then ti = ti + 1; /* skip ')' */
+	     end;
+	     if ti < number_of_tokens & substr (tokens (ti).name, 1, 4) = "=   " then do;
+		/* Single-line DEF FN: scan RHS tokens for captured outer vars/arrays */
+		call prescan_tokens (ti + 1, number_of_tokens - 1, "1"b);
+		call clear_fn_locals;
+		fn_name = 0;
+	     end;
+	     else do;
+		/* Multi-line DEF FN: collect local variable list */
+		do while (ti < number_of_tokens);
+		     if bit_has (tokens (ti).type, is_variable) then do;
+			vn = tokens (ti).number;
+			fn_al_cnt = fn_al_cnt + 1;
+			fn_al_vars (fn_al_cnt) = vn;
+			fn_is_local (vn) = "1"b;
+		     end;
+		     ti = ti + 1;
+		end;
+	     end;
+	     return;
+	end;
+
+	if statement_type = fnend_statement then do;
+	     call clear_fn_locals;
+	     fn_name = 0;
+	     return;
+	end;
+
+	/* DIM statement: record exact static array bounds */
+	if statement_type = dim_statement then do;
+	     ti = 1;
+	     do while (ti < number_of_tokens);
+		if bit_has (tokens (ti).type, is_variable) & abs (tokens (ti).number) <= 26 then do;
+		     vn = tokens (ti).number;
+		     b1 = fixed (tokens (ti + 2).value, 31) + 1;
+		     if substr (tokens (ti + 3).name, 1, 4) = ")   " then do;
+			meta_arr_dims (vn) = 1;
+			meta_arr_b1 (vn) = b1;
+			meta_arr_b2 (vn) = 1;
+			ti = ti + 4;
+		     end;
+		     else do;
+			b2 = fixed (tokens (ti + 4).value, 31) + 1;
+			meta_arr_dims (vn) = 2;
+			meta_arr_b1 (vn) = b1;
+			meta_arr_b2 (vn) = b2;
+			ti = ti + 6;
+		     end;
+		     if vn < 0 then meta_arr_desc_req (vn) = "1"b;
+		end;
+		else ti = ti + 1;
+		if ti < number_of_tokens & substr (tokens (ti).name, 1, 4) = ",   " then
+		     ti = ti + 1;
+	     end;
+	     return;
+	end;
+
+	/* FOR / NEXT tracking for safe i32 IV strength reduction */
+	if statement_type = for_statement then do;
+	     meta_for_cnt = meta_for_cnt + 1;
+	     if p1_for_depth < 32 then do;
+		p1_for_depth = p1_for_depth + 1;
+		p1_for_id (p1_for_depth) = meta_for_cnt;
+		p1_for_var (p1_for_depth) = tokens (1).number;
+	     end;
+	     if fn_name ^= 0 then do;
+		if meta_for_cnt <= 256 then meta_for_unsafe (meta_for_cnt) = "1"b;
+	     end;
+	     call prescan_tokens (1, number_of_tokens - 1, (fn_name ^= 0));
+	     return;
+	end;
+
+	if statement_type = next_statement then do;
+	     if p1_for_depth > 0 then p1_for_depth = p1_for_depth - 1;
+	     call prescan_tokens (1, number_of_tokens - 1, (fn_name ^= 0));
+	     return;
+	end;
+
+	/* Any branch/call inside a FOR body conservatively marks enclosing FOR loops non-i32 */
+	if statement_type = goto_statement | statement_type = if_statement |
+	   statement_type = on_statement | statement_type = gosub_statement |
+	   statement_type = return_statement | statement_type = stop_statement |
+	   statement_type = call_statement then do;
+	     do fi = 1 to p1_for_depth;
+		if p1_for_id (fi) <= 256 then meta_for_unsafe (p1_for_id (fi)) = "1"b;
+	     end;
+	end;
+
+	/* Any LET/INPUT/READ assigning to an active FOR var marks that FOR loop non-i32 */
+	if statement_type = let_statement | statement_type = input_statement |
+	   statement_type = read_statement then do;
+	     do fi = 1 to p1_for_depth;
+		if tokens (1).type = numeric_variable_token &
+		   tokens (1).number = p1_for_var (fi) then do;
+		     if p1_for_id (fi) <= 256 then meta_for_unsafe (p1_for_id (fi)) = "1"b;
+		end;
+	     end;
+	end;
+
+	/* Jump target collection */
+	if statement_type = goto_statement | statement_type = gosub_statement then do;
+	     if tokens (1).type = integer_constant_token then
+		call add_jump_target (fixed (tokens (1).value, 31));
+	end;
+	else if statement_type = if_statement then do;
+	     if tokens (number_of_tokens - 1).type = integer_constant_token then
+		call add_jump_target (fixed (tokens (number_of_tokens - 1).value, 31));
+	end;
+	else if statement_type = on_statement then do;
+	     do ti = 1 to number_of_tokens - 1;
+		if tokens (ti).type = secondary_token then do;
+		     if substr (tokens (ti).name, 1, 4) = "gosu" then meta_uses_gosub = "1"b;
+		     do ci = ti + 1 to number_of_tokens - 1;
+			if tokens (ci).type = integer_constant_token then
+			     call add_jump_target (fixed (tokens (ci).value, 31));
+		     end;
+		     go to p1_on_done;
+		end;
+	     end;
+p1_on_done:
+	end;
+
+	/* MAT & CHANGE require descriptors for any referenced matrix/vector */
+	if statement_type = mat_statement | statement_type = change_statement then do;
+	     if statement_type = mat_statement then do;
+		if tokens (1).name = "print   " | tokens (1).name = "input   " |
+		   tokens (1).name = "linput  " | tokens (1).name = "write   " then
+		     meta_uses_rt_init = "1"b;
+		else if tokens (1).name = "read    " then do;
+		     if substr (tokens (2).name, 1, 4) = "#   " then meta_uses_rt_init = "1"b;
+		     else meta_uses_data = "1"b;
+		end;
+	     end;
+	     do ti = 1 to number_of_tokens - 1;
+		if bit_has (tokens (ti).type, is_variable) & abs (tokens (ti).number) <= 26 then do;
+		     vn = tokens (ti).number;
+		     /* Check if bare matrix ref (not scalar or subscripted) */
+		     if statement_type = mat_statement then do;
+			if ti = 1 |
+			   (ti >= 2 & (substr (tokens (ti - 1).name, 1, 4) = "=   " |
+			               substr (tokens (ti - 1).name, 1, 4) = "+   " |
+			               substr (tokens (ti - 1).name, 1, 4) = "-   " |
+			               substr (tokens (ti - 1).name, 1, 4) = "*   " |
+			               substr (tokens (ti - 1).name, 1, 4) = "(   " |
+			               substr (tokens (ti - 1).name, 1, 4) = ",   " |
+			               substr (tokens (ti - 1).name, 1, 4) = ":   " |
+			               tokens (ti - 1).type = secondary_token)) then do;
+			     meta_arr_desc_req (vn) = "1"b;
+			     if meta_arr_dims (vn) = 0 then do;
+				meta_arr_dims (vn) = 2;
+				meta_arr_b1 (vn) = 11;
+				meta_arr_b2 (vn) = 11;
+			     end;
+			end;
+		     end;
+		     else do;
+			/* CHANGE: numeric list requires descriptor */
+			if vn > 0 then do;
+			     meta_arr_desc_req (vn) = "1"b;
+			     if meta_arr_dims (vn) = 0 then do;
+				meta_arr_dims (vn) = 1;
+				meta_arr_b1 (vn) = 11;
+				meta_arr_b2 (vn) = 1;
+			     end;
+			end;
+		     end;
+		end;
+	     end;
+	end;
+
+	/* CALL: mark array arguments A() or M(,) as needing descriptors */
+	if statement_type = call_statement then do;
+	     do ti = 2 to number_of_tokens - 1;
+		if bit_has (tokens (ti).type, is_variable) & abs (tokens (ti).number) <= 26 &
+		   substr (tokens (ti + 1).name, 1, 4) = "(   " &
+		   (substr (tokens (ti + 2).name, 1, 4) = ")   " |
+		    substr (tokens (ti + 2).name, 1, 4) = ",   ") then do;
+		     vn = tokens (ti).number;
+		     meta_arr_desc_req (vn) = "1"b;
+		     if meta_arr_dims (vn) = 0 then do;
+			if substr (tokens (ti + 2).name, 1, 4) = ",   " then do;
+			     meta_arr_dims (vn) = 2;
+			     meta_arr_b1 (vn) = 11;
+			     meta_arr_b2 (vn) = 11;
+			end;
+			else do;
+			     meta_arr_dims (vn) = 1;
+			     meta_arr_b1 (vn) = 11;
+			     meta_arr_b2 (vn) = 1;
+			end;
+		     end;
+		end;
+	     end;
+	end;
+
+	call prescan_tokens (1, number_of_tokens - 1, (fn_name ^= 0));
+	return;
+
+clear_fn_locals:
+     proc;
+dcl	li			fixed bin (31);
+	do li = 1 to fn_al_cnt;
+	     fn_is_local (fn_al_vars (li)) = "0"b;
+	end;
+	fn_al_cnt = 0;
+     end clear_fn_locals;
+
+prescan_tokens:
+     proc (t_start, t_end, in_def_fn);
+dcl	t_start			fixed bin (31);
+dcl	t_end			fixed bin (31);
+dcl	in_def_fn		bit (1) aligned;
+dcl	ti			fixed bin (31);
+dcl	vn			fixed bin (31);
+dcl	fid			fixed bin (31);
+dcl	nd			fixed bin (31);
+dcl	pd			fixed bin (31);
+dcl	k			fixed bin (31);
+
+	do ti = t_start to t_end;
+	     if bit_has (tokens (ti).type, is_basic) then do;
+		fid = basic_data$functions (tokens (ti).number).fn_id;
+		if fid = BFN_ARG_S | fid = BFN_CNT | fid = BFN_CLK_S |
+		   fid = BFN_DAT_S | fid = BFN_USR_S | fid = BFN_TIM |
+		   fid = BFN_RND then
+		     meta_uses_rt_init = "1"b;
+	     end;
+	     else if bit_has (tokens (ti).type, is_variable) then do;
+		vn = tokens (ti).number;
+		if abs (vn) <= 26 & substr (tokens (ti + 1).name, 1, 4) = "(   " then do;
+		     /* Array reference: determine 1D vs 2D by counting top-level commas */
+		     nd = 1;
+		     pd = 1;
+		     k = ti + 2;
+		     do while (k <= t_end & pd > 0);
+			if substr (tokens (k).name, 1, 4) = "(   " then pd = pd + 1;
+			else if substr (tokens (k).name, 1, 4) = ")   " then pd = pd - 1;
+			else if pd = 1 & substr (tokens (k).name, 1, 4) = ",   " then nd = nd + 1;
+			k = k + 1;
+		     end;
+		     if meta_arr_dims (vn) = 0 then do;
+			meta_arr_dims (vn) = nd;
+			meta_arr_b1 (vn) = 11;
+			if nd = 2 then meta_arr_b2 (vn) = 11;
+			else meta_arr_b2 (vn) = 1;
+		     end;
+		     if vn < 0 then meta_arr_desc_req (vn) = "1"b;
+		     if in_def_fn then do;
+			meta_arr_cap (vn) = "1"b;
+			meta_arr_desc_req (vn) = "1"b;
+		     end;
+		end;
+		else do;
+		     /* Scalar variable reference */
+		     if in_def_fn then do;
+			if ^fn_is_local (vn) then do;
+			     meta_used_vars (vn) = "1"b;
+			     meta_cap_vars (vn) = "1"b;
+			end;
+		     end;
+		     else do;
+			meta_used_vars (vn) = "1"b;
+		     end;
+		end;
+	     end;
+	end;
+     end prescan_tokens;
+
+     end prescan_statement;
+
+/* ========================================================================= */
+/* PASS 2: Multics BASIC Statement Compiler -> PIR v1.0.0                    */
+/* ========================================================================= */
+
+compile_statement:
+     proc;
+dcl	i			fixed bin (31);
+dcl	j			fixed bin (31);
+dcl	n_args			fixed bin (31);
+dcl	n_locals		fixed bin (31);
+dcl	vn			fixed bin (31);
+dcl	r1			fixed bin (31);
+dcl	r2			fixed bin (31);
+dcl	r3			fixed bin (31);
+dcl	r4			fixed bin (31);
+dcl	rel_op			fixed bin (31);
+dcl	tgt_ln			fixed bin (31);
+dcl	is_gs			bit (1) aligned;
+dcl	n_tgts			fixed bin (31);
+dcl	on_tgts			(64) fixed bin (31);
+dcl	call_name		char (64) varying;
+dcl	call_nargs		fixed bin (31);
+dcl	call_args		(32) fixed bin (31);
+dcl	step_dir		fixed bin (31);
+dcl	use_fast_i32		bit (1) aligned;
+dcl	init_i32_val		fixed bin (31);
+dcl	l_cond			fixed bin (31);
+dcl	l_step			fixed bin (31);
+dcl	l_exit			fixed bin (31);
+dcl	s_lim			fixed bin (31);
+dcl	s_stp			fixed bin (31);
+dcl	s_iv			fixed bin (31);
+dcl	1 tmp_op		aligned like basic_operand;
+dcl	sep_code		fixed bin (31);
+dcl	mat_dst			fixed bin (31);
+dcl	mat_a			fixed bin (31);
+dcl	mat_b			fixed bin (31);
+dcl	mat_op_code		fixed bin (31);
+dcl	have_redim		bit (1) aligned;
+dcl	m_d1			fixed bin (31);
+dcl	m_d2			fixed bin (31);
+
+	/* Emit line label if first statement on line and line is a jump target */
+	if first_statement then do;
+	     first_statement = "0"b;
+	     if statement_type = sub_statement then return;
+	end;
+
+	if nls.statement_number = 0 & statement_type ^= def_statement &
+	   statement_type ^= sub_statement &
+	   statement_type ^= subend_statement & statement_type ^= end_statement &
+	   statement_type ^= fnend_statement then do;
+	     call basic_pir_emit$emit_line_label (current_line_number,
+		is_jump_target (current_line_number));
+	end;
+	else if nls.statement_number = 0 &
+	        (statement_type = end_statement | statement_type = subend_statement |
+		 statement_type = fnend_statement) then do;
+	     if is_jump_target (current_line_number) then
+		call basic_pir_emit$emit_line_label (current_line_number, "1"b);
+	end;
+
+	/* ---- CALL "sub": args ---- */
+	if statement_type = call_statement then do;
+	     if tokens (1).type ^= string_constant_token then do;
+		call report_error ("CALL requires string subprogram name");
+		return;
+	     end;
+	     call_name = tokens (1).str_val;
+	     call_nargs = 0;
+	     current_token = 2;
+	     if substr (tokens (current_token).name, 1, 4) = ":   " then do;
+call_arg_loop:
+		current_token = current_token + 1;
+		if current_token >= number_of_tokens then do;
+		     call report_error ("missing CALL argument");
+		     return;
+		end;
+		/* Check for array passed by reference: A() or M(,) */
+		if bit_has (tokens (current_token).type, is_variable) &
+		   abs (tokens (current_token).number) <= 26 &
+		   substr (tokens (current_token + 1).name, 1, 4) = "(   " &
+		   (substr (tokens (current_token + 2).name, 1, 4) = ")   " |
+		    substr (tokens (current_token + 2).name, 1, 4) = ",   ") then do;
+		     vn = tokens (current_token).number;
+		     current_token = current_token + 2;
+		     if substr (tokens (current_token).name, 1, 4) = ",   " then
+			current_token = current_token + 1;
+		     current_token = current_token + 1; /* skip ')' */
+		     call_nargs = call_nargs + 1;
+		     call_args (call_nargs) = basic_pir_emit$get_arr_desc_reg (vn);
+		end;
+		else do;
+		     call expression;
+		     call_nargs = call_nargs + 1;
+		     call_args (call_nargs) =
+			basic_pir_emit$emit_sub_call_arg_ptr (addr (op_stk (operand_level)));
+		     operand_level = operand_level - 1;
+		end;
+		if substr (tokens (current_token).name, 1, 4) = ",   " then
+		     go to call_arg_loop;
+	     end;
+	     call basic_pir_emit$emit_sub_call (call_name, call_nargs, call_args);
+	     return;
+	end;
+
+	/* ---- CHANGE s$ TO a [BIT n] / CHANGE a TO s$ [BIT n] ---- */
+	if statement_type = change_statement then do;
+	     if bit_has (tokens (1).type, is_string) then do;
+		call expression;
+		r1 = basic_pir_emit$load_str_op (addr (op_stk (operand_level)));
+		operand_level = operand_level - 1;
+		if substr (tokens (current_token).name, 1, 4) ^= "to  " then do;
+		     call report_error ("CHANGE missing TO");
+		     return;
+		end;
+		current_token = current_token + 1;
+		vn = tokens (current_token).number;
+		r2 = basic_pir_emit$get_arr_desc_reg (vn);
+		current_token = current_token + 1;
+		if substr (tokens (current_token).name, 1, 4) = "bit " then do;
+		     current_token = current_token + 1;
+		     call expression;
+		     r3 = basic_pir_emit$load_num_op (addr (op_stk (operand_level)));
+		     operand_level = operand_level - 1;
+		end;
+		else r3 = basic_pir_emit$emit_const_f64 (8.0e0);
+		call basic_pir_emit$emit_void_call3 (E_CHANGE_TO_ARR, "__basic_change_to_arr", r1, r2, r3);
+	     end;
+	     else do;
+		vn = tokens (1).number;
+		r1 = basic_pir_emit$get_arr_desc_reg (vn);
+		current_token = 2;
+		if substr (tokens (current_token).name, 1, 4) ^= "to  " then do;
+		     call report_error ("CHANGE missing TO");
+		     return;
+		end;
+		current_token = current_token + 1;
+		call reference;
+		r2 = basic_pir_emit$emit_sub_call_arg_ptr (addr (op_stk (operand_level)));
+		operand_level = operand_level - 1;
+		if substr (tokens (current_token).name, 1, 4) = "bit " then do;
+		     current_token = current_token + 1;
+		     call expression;
+		     r3 = basic_pir_emit$load_num_op (addr (op_stk (operand_level)));
+		     operand_level = operand_level - 1;
+		end;
+		else r3 = basic_pir_emit$emit_const_f64 (8.0e0);
+		call basic_pir_emit$emit_void_call3 (E_CHANGE_TO_STR, "__basic_change_to_str", r1, r2, r3);
+	     end;
+	     return;
+	end;
+
+	/* ---- DATA / DIM / REM / TIME / LIBRARY (handled in Pass 1 or no-op) ---- */
+	if statement_type = data_statement | statement_type = dim_statement |
+	   statement_type = remark_statement | statement_type = time_statement |
+	   statement_type = library_statement then return;
+
+	/* ---- DEF FNx[(args)] [= expr | locals] ---- */
+	if statement_type = def_statement then do;
+	     fn_name = tokens (1).number;
+	     fn_al_cnt = 0;
+	     n_args = 0;
+	     current_token = 2;
+	     if substr (tokens (2).name, 1, 4) = "(   " then do;
+		current_token = 3;
+		if substr (tokens (3).name, 1, 4) ^= ")   " then do;
+		     call parse_fn_vars;
+		end;
+		n_args = fn_al_cnt;
+		if substr (tokens (current_token).name, 1, 4) = ")   " then
+		     current_token = current_token + 1;
+	     end;
+
+	     if substr (tokens (current_token).name, 1, 4) = "=   " then do;
+		/* Single-line DEF FN */
+		call basic_pir_emit$begin_def_fn (fn_name, n_args, 0, fn_al_vars);
+		current_token = current_token + 1;
+		call expression;
+		if fn_name < 0 then do;
+		     r1 = basic_pir_emit$load_str_op (addr (op_stk (operand_level)));
+		     tmp_op.kind = BOP_FN_RET_STR;
+		     call basic_pir_emit$store_str_op (addr (tmp_op), r1);
+		end;
+		else do;
+		     r1 = basic_pir_emit$load_num_op (addr (op_stk (operand_level)));
+		     tmp_op.kind = BOP_FN_RET_NUM;
+		     call basic_pir_emit$store_num_op (addr (tmp_op), r1);
+		end;
+		operand_level = operand_level - 1;
+		call basic_pir_emit$end_def_fn ();
+		fn_name = 0;
+	     end;
+	     else do;
+		/* Multi-line DEF FN */
+		if current_token < number_of_tokens then
+		     call parse_fn_vars;
+		n_locals = fn_al_cnt - n_args;
+		call basic_pir_emit$begin_def_fn (fn_name, n_args, n_locals, fn_al_vars);
+	     end;
+	     return;
+	end;
+
+	/* ---- FNEND ---- */
+	if statement_type = fnend_statement then do;
+	     call basic_pir_emit$end_def_fn ();
+	     fn_name = 0;
+	     return;
+	end;
+
+	/* ---- END / SUBEND ---- */
+	if statement_type = end_statement | statement_type = subend_statement then do;
+	     last_statement = "1"b;
+	     call basic_pir_emit$emit_stop ();
+	     return;
+	end;
+
+	/* ---- FILE #n: "name" ---- */
+	if statement_type = file_statement then do;
+	     current_token = 2; /* skip '#' */
+	     call expression;
+	     r1 = basic_pir_emit$load_num_op (addr (op_stk (operand_level)));
+	     operand_level = operand_level - 1;
+	     if substr (tokens (current_token).name, 1, 4) = ":   " then
+		current_token = current_token + 1;
+	     call expression;
+	     r2 = basic_pir_emit$load_str_op (addr (op_stk (operand_level)));
+	     operand_level = operand_level - 1;
+	     call basic_pir_emit$emit_void_call2 (E_FILE_OPEN, "__basic_file_open", r1, r2);
+	     return;
+	end;
+
+	/* ---- FOR var = init TO limit [STEP step] ---- */
+	if statement_type = for_statement then do;
+	     p2_for_seq = p2_for_seq + 1;
+	     vn = tokens (1).number;
+	     current_token = 3; /* skip var and '=' */
+	     call expression;
+	     /* Remember init operand before loading */
+	     tmp_op = op_stk (operand_level);
+	     r1 = basic_pir_emit$load_num_op (addr (op_stk (operand_level)));
+	     operand_level = operand_level - 1;
+
+	     if substr (tokens (current_token).name, 1, 4) ^= "to  " then do;
+		call report_error ("FOR missing TO");
+		return;
+	     end;
+	     current_token = current_token + 1;
+	     call expression;
+	     r2 = basic_pir_emit$load_num_op (addr (op_stk (operand_level)));
+	     operand_level = operand_level - 1;
+
+	     use_fast_i32 = "0"b;
+	     init_i32_val = 0;
+	     if substr (tokens (current_token).name, 1, 4) ^= "step" then do;
+		step_dir = 1;
+		r3 = basic_pir_emit$emit_const_f64 (1.0e0);
+		if tmp_op.kind = BOP_CONST_F64 & tmp_op.fval >= 0.0e0 &
+		   tmp_op.fval <= 1000000.0e0 then do;
+		     init_i32_val = fixed (tmp_op.fval, 31);
+		     if float (init_i32_val, 53) = tmp_op.fval then do;
+			if p2_for_seq <= 256 then do;
+			     if ^meta_for_unsafe (p2_for_seq) then use_fast_i32 = "1"b;
+			end;
+		     end;
+		end;
+	     end;
+	     else do;
+		current_token = current_token + 1;
+		call expression;
+		if op_stk (operand_level).kind = BOP_CONST_F64 then do;
+		     if op_stk (operand_level).fval < 0.0e0 then step_dir = -1;
+		     else step_dir = 1;
+		     if op_stk (operand_level).fval = 1.0e0 &
+			tmp_op.kind = BOP_CONST_F64 & tmp_op.fval >= 0.0e0 &
+			tmp_op.fval <= 1000000.0e0 then do;
+			init_i32_val = fixed (tmp_op.fval, 31);
+			if float (init_i32_val, 53) = tmp_op.fval then do;
+			     if p2_for_seq <= 256 then do;
+				if ^meta_for_unsafe (p2_for_seq) then use_fast_i32 = "1"b;
+			     end;
+			end;
+		     end;
+		end;
+		else step_dir = 0;
+		r3 = basic_pir_emit$load_num_op (addr (op_stk (operand_level)));
+		operand_level = operand_level - 1;
+	     end;
+
+	     call basic_pir_emit$emit_for_begin (vn, r1, r2, r3, step_dir,
+		use_fast_i32, init_i32_val,
+		l_cond, l_step, l_exit, s_lim, s_stp, s_iv);
+
+	     for_level = for_level + 1;
+	     for_var (for_level) = vn;
+	     for_lbl_cond (for_level) = l_cond;
+	     for_lbl_step (for_level) = l_step;
+	     for_lbl_exit (for_level) = l_exit;
+	     for_lim_slot (for_level) = s_lim;
+	     for_stp_slot (for_level) = s_stp;
+	     for_iv_slot (for_level) = s_iv;
+	     return;
+	end;
+
+	/* ---- NEXT var ---- */
+	if statement_type = next_statement then do;
+	     if for_level <= 0 then do;
+		call report_error ("NEXT without FOR");
+		return;
+	     end;
+	     vn = for_var (for_level);
+	     call basic_pir_emit$emit_for_next (vn,
+		for_lbl_cond (for_level), for_lbl_step (for_level),
+		for_lbl_exit (for_level), for_stp_slot (for_level),
+		for_iv_slot (for_level));
+	     for_level = for_level - 1;
+	     return;
+	end;
+
+	/* ---- GOTO line ---- */
+	if statement_type = goto_statement then do;
+	     tgt_ln = fixed (tokens (1).value, 31);
+	     call basic_pir_emit$emit_goto (tgt_ln);
+	     return;
+	end;
+
+	/* ---- GOSUB line ---- */
+	if statement_type = gosub_statement then do;
+	     tgt_ln = fixed (tokens (1).value, 31);
+	     call basic_pir_emit$emit_gosub (tgt_ln);
+	     return;
+	end;
+
+	/* ---- RETURN ---- */
+	if statement_type = return_statement then do;
+	     call basic_pir_emit$emit_return ();
+	     return;
+	end;
+
+	/* ---- STOP ---- */
+	if statement_type = stop_statement then do;
+	     call basic_pir_emit$emit_stop ();
+	     return;
+	end;
+
+	/* ---- IF ... THEN/GOTO line ---- */
+	if statement_type = if_statement then do;
+	     if tokens (1).type = secondary_token then do;
+		/* IF MORE #f THEN line / IF END #f THEN line */
+		is_gs = (substr (tokens (1).name, 1, 4) = "end ");
+		current_token = 3; /* skip MORE/END and '#' */
+		call expression;
+		r1 = basic_pir_emit$load_num_op (addr (op_stk (operand_level)));
+		operand_level = operand_level - 1;
+		current_token = current_token + 1; /* skip THEN/GOTO */
+		tgt_ln = fixed (tokens (current_token).value, 31);
+		call basic_pir_emit$emit_if_eof (is_gs, r1, tgt_ln);
+		return;
+	     end;
+
+	     call expression;
+	     if tokens (current_token).type ^= relational_token then do;
+		call report_error ("IF missing relational operator");
+		return;
+	     end;
+	     rel_op = tokens (current_token).number;
+	     current_token = current_token + 1;
+	     call expression;
+
+	     if op_stk (1).is_str ^= op_stk (2).is_str then do;
+		call report_error ("mixed types in IF comparison");
+		return;
+	     end;
+	     if op_stk (1).is_str = 0 then do;
+		r1 = basic_pir_emit$load_num_op (addr (op_stk (1)));
+		r2 = basic_pir_emit$load_num_op (addr (op_stk (2)));
+	     end;
+	     else do;
+		r1 = basic_pir_emit$load_str_op (addr (op_stk (1)));
+		r2 = basic_pir_emit$load_str_op (addr (op_stk (2)));
+	     end;
+	     operand_level = 0;
+
+	     current_token = current_token + 1; /* skip THEN/GOTO */
+	     tgt_ln = fixed (tokens (current_token).value, 31);
+	     call basic_pir_emit$emit_if_rel (rel_op, op_stk (1).is_str, r1, r2, tgt_ln);
+	     return;
+	end;
+
+	/* ---- ON expr GOTO/THEN/GOSUB l1, l2, ... ---- */
+	if statement_type = on_statement then do;
+	     call expression;
+	     r1 = basic_pir_emit$load_num_op (addr (op_stk (operand_level)));
+	     operand_level = operand_level - 1;
+	     is_gs = (substr (tokens (current_token).name, 1, 4) = "gosu");
+	     n_tgts = 0;
+on_lp:
+	     current_token = current_token + 1;
+	     n_tgts = n_tgts + 1;
+	     on_tgts (n_tgts) = fixed (tokens (current_token).value, 31);
+	     current_token = current_token + 1;
+	     if substr (tokens (current_token).name, 1, 4) = ",   " then go to on_lp;
+	     call basic_pir_emit$emit_on_branch (is_gs, r1, n_tgts, on_tgts);
+	     return;
+	end;
+
+	/* ---- LET (supports chained A = B = C = expr) ---- */
+	if statement_type = let_statement then do;
+	     if number_of_assigns = 0 then do;
+		call report_error ("missing = in LET");
+		return;
+	     end;
+	     do while (operand_level < number_of_assigns);
+		call reference;
+		if tokens (current_token).type ^= assign_token then do;
+		     call report_error ("expected = in LET");
+		     return;
+		end;
+		current_token = current_token + 1;
+	     end;
+	     call expression;
+	     if op_stk (1).is_str = 0 then do;
+		r1 = basic_pir_emit$load_num_op (addr (op_stk (operand_level)));
+		operand_level = operand_level - 1;
+		do while (operand_level > 0);
+		     call basic_pir_emit$store_num_op (addr (op_stk (operand_level)), r1);
+		     operand_level = operand_level - 1;
+		end;
+	     end;
+	     else do;
+		r1 = basic_pir_emit$load_str_op (addr (op_stk (operand_level)));
+		operand_level = operand_level - 1;
+		do while (operand_level > 0);
+		     call basic_pir_emit$store_str_op (addr (op_stk (operand_level)), r1);
+		     operand_level = operand_level - 1;
+		end;
+	     end;
+	     return;
+	end;
+
+	/* ---- PRINT [#f:] [USING fmt,] items ---- */
+	if statement_type = print_statement then do;
+	     call emit_optional_file;
+	     if tokens (current_token).name = "using   " then do;
+		current_token = current_token + 1;
+		call expression;
+		r1 = basic_pir_emit$load_str_op (addr (op_stk (operand_level)));
+		operand_level = operand_level - 1;
+		call basic_pir_emit$emit_void_call1 (E_PU_START, "__basic_print_using_start", r1);
+
+pu_lp:
+		if current_token >= number_of_tokens then do;
+		     call basic_pir_emit$emit_void_call0 (E_PU_END, "__basic_print_using_end");
+		     call basic_pir_emit$emit_void_call0 (E_PRINT_NL, "__basic_print_nl");
+		     return;
+		end;
+		if substr (tokens (current_token).name, 1, 4) = ";   " then do;
+		     call basic_pir_emit$emit_void_call0 (E_PU_END, "__basic_print_using_end");
+		     return;
+		end;
+		if substr (tokens (current_token).name, 1, 4) = ",   " then
+		     current_token = current_token + 1;
+		call expression;
+		if op_stk (operand_level).is_str = 0 then do;
+		     r1 = basic_pir_emit$load_num_op (addr (op_stk (operand_level)));
+		     call basic_pir_emit$emit_void_call1 (E_PU_NUM, "__basic_print_using_num", r1);
+		end;
+		else do;
+		     r1 = basic_pir_emit$load_str_op (addr (op_stk (operand_level)));
+		     call basic_pir_emit$emit_void_call1 (E_PU_STR, "__basic_print_using_str", r1);
+		end;
+		operand_level = operand_level - 1;
+		go to pu_lp;
+	     end;
+
+pr_lp:
+	     if current_token >= number_of_tokens then do;
+		call basic_pir_emit$emit_void_call0 (E_PRINT_NL, "__basic_print_nl");
+		return;
+	     end;
+	     if substr (tokens (current_token).name, 1, 4) = ",   " then do;
+		call basic_pir_emit$emit_void_call0 (E_PRINT_COMMA, "__basic_print_comma");
+		current_token = current_token + 1;
+		if current_token < number_of_tokens then go to pr_lp;
+		call basic_pir_emit$emit_void_call0 (E_PRINT_END, "__basic_print_end");
+		return;
+	     end;
+	     if substr (tokens (current_token).name, 1, 4) = ";   " then do;
+		current_token = current_token + 1;
+		if current_token < number_of_tokens then go to pr_lp;
+		call basic_pir_emit$emit_void_call0 (E_PRINT_END, "__basic_print_end");
+		return;
+	     end;
+	     /* TAB(x) / SPC(x) */
+	     if tokens (current_token).type = basic_numeric_fun_token then do;
+		if basic_data$functions (tokens (current_token).number).class = print_fun then do;
+		     i = basic_data$functions (tokens (current_token).number).fn_id;
+		     current_token = current_token + 2; /* skip fn and '(' */
+		     call expression;
+		     r1 = basic_pir_emit$load_num_op (addr (op_stk (operand_level)));
+		     operand_level = operand_level - 1;
+		     if substr (tokens (current_token).name, 1, 4) = ")   " then
+			current_token = current_token + 1;
+		     if i = BFN_TAB then
+			call basic_pir_emit$emit_void_call1 (E_PRINT_TAB, "__basic_print_tab", r1);
+		     else
+			call basic_pir_emit$emit_void_call1 (E_PRINT_SPC, "__basic_print_spc", r1);
+		     go to pr_sep;
+		end;
+	     end;
+	     call expression;
+	     if op_stk (operand_level).is_str = 0 then do;
+		r1 = basic_pir_emit$load_num_op (addr (op_stk (operand_level)));
+		call basic_pir_emit$emit_void_call1 (E_PRINT_NUM, "__basic_print_num", r1);
+	     end;
+	     else do;
+		r1 = basic_pir_emit$load_str_op (addr (op_stk (operand_level)));
+		call basic_pir_emit$emit_void_call1 (E_PRINT_STR, "__basic_print_str", r1);
+	     end;
+	     operand_level = operand_level - 1;
+
+pr_sep:
+	     if substr (tokens (current_token).name, 1, 4) = ",   " then do;
+		call basic_pir_emit$emit_void_call0 (E_PRINT_COMMA, "__basic_print_comma");
+		current_token = current_token + 1;
+		if current_token < number_of_tokens then go to pr_lp;
+		call basic_pir_emit$emit_void_call0 (E_PRINT_END, "__basic_print_end");
+		return;
+	     end;
+	     if substr (tokens (current_token).name, 1, 4) = ";   " then do;
+		current_token = current_token + 1;
+		if current_token < number_of_tokens then go to pr_lp;
+		call basic_pir_emit$emit_void_call0 (E_PRINT_END, "__basic_print_end");
+		return;
+	     end;
+	     call basic_pir_emit$emit_void_call0 (E_PRINT_NL, "__basic_print_nl");
+	     return;
+	end;
+
+	/* ---- INPUT [#f:] vars ---- */
+	if statement_type = input_statement then do;
+	     call emit_optional_file;
+	     call emit_input_list (1);
+	     return;
+	end;
+
+	/* ---- LINPUT [#f:] str_vars ---- */
+	if statement_type = linput_statement then do;
+	     call emit_optional_file;
+	     call emit_input_list (2);
+	     return;
+	end;
+
+	/* ---- READ [#f:] vars ---- */
+	if statement_type = read_statement then do;
+	     if substr (tokens (1).name, 1, 4) = "#   " then do;
+		call emit_optional_file;
+		call emit_input_list (3);
+	     end;
+	     else do;
+		call emit_input_list (4);
+	     end;
+	     return;
+	end;
+
+	/* ---- WRITE #f: exprs ---- */
+	if statement_type = write_statement then do;
+	     call emit_optional_file;
+wr_lp:
+	     call expression;
+	     if op_stk (operand_level).is_str = 0 then do;
+		r1 = basic_pir_emit$load_num_op (addr (op_stk (operand_level)));
+		call basic_pir_emit$emit_void_call1 (E_WRITE_NUM, "__basic_write_num", r1);
+	     end;
+	     else do;
+		r1 = basic_pir_emit$load_str_op (addr (op_stk (operand_level)));
+		call basic_pir_emit$emit_void_call1 (E_WRITE_STR, "__basic_write_str", r1);
+	     end;
+	     operand_level = operand_level - 1;
+	     if substr (tokens (current_token).name, 1, 4) = ",   " then do;
+		current_token = current_token + 1;
+		go to wr_lp;
+	     end;
+	     return;
+	end;
+
+	/* ---- RESET [#f [: pos]] ---- */
+	if statement_type = reset_statement then do;
+	     if number_of_tokens = 1 then do;
+		call basic_pir_emit$emit_void_call0 (E_DATA_RESET, "__basic_data_reset");
+		return;
+	     end;
+	     call emit_optional_file;
+	     if current_token >= number_of_tokens then
+		call basic_pir_emit$emit_void_call0 (E_FILE_RESET, "__basic_file_reset");
+	     else do;
+		call expression;
+		r1 = basic_pir_emit$load_num_op (addr (op_stk (operand_level)));
+		operand_level = operand_level - 1;
+		call basic_pir_emit$emit_void_call1 (E_FILE_RESET_RAND, "__basic_file_reset_rand", r1);
+	     end;
+	     return;
+	end;
+
+	/* ---- SCRATCH #f ---- */
+	if statement_type = scratch_statement then do;
+	     call emit_optional_file;
+	     call basic_pir_emit$emit_void_call0 (E_FILE_SCRATCH, "__basic_file_scratch");
+	     return;
+	end;
+
+	/* ---- MARGIN [#f:] expr ---- */
+	if statement_type = margin_statement then do;
+	     call emit_optional_file;
+	     call expression;
+	     r1 = basic_pir_emit$load_num_op (addr (op_stk (operand_level)));
+	     operand_level = operand_level - 1;
+	     call basic_pir_emit$emit_void_call1 (E_MARGIN, "__basic_margin", r1);
+	     return;
+	end;
+
+	/* ---- SETDIGITS expr ---- */
+	if statement_type = setdigits_statement then do;
+	     call expression;
+	     r1 = basic_pir_emit$load_num_op (addr (op_stk (operand_level)));
+	     operand_level = operand_level - 1;
+	     call basic_pir_emit$emit_void_call1 (E_SETDIGITS, "__basic_setdigits", r1);
+	     return;
+	end;
+
+	/* ---- RANDOMIZE ---- */
+	if statement_type = randomize_statement then do;
+	     call basic_pir_emit$emit_void_call0 (E_RANDOMIZE, "__basic_randomize");
+	     return;
+	end;
+
+	/* ---- MAT statements ---- */
+	if statement_type = mat_statement then do;
+	     call compile_mat_statement;
+	     return;
+	end;
+
+	return;
+
+/* ---- Sub-helpers of compile_statement ---- */
+
+parse_fn_vars:
+     proc;
+	do while (current_token < number_of_tokens);
+	     if ^bit_has (tokens (current_token).type, is_variable) then return;
+	     fn_al_cnt = fn_al_cnt + 1;
+	     fn_al_vars (fn_al_cnt) = tokens (current_token).number;
+	     current_token = current_token + 1;
+	     if substr (tokens (current_token).name, 1, 4) ^= ",   " then return;
+	     current_token = current_token + 1;
+	end;
+     end parse_fn_vars;
+
+emit_optional_file:
+     proc;
+dcl	rf			fixed bin (31);
+	if substr (tokens (current_token).name, 1, 4) ^= "#   " then do;
+	     call basic_pir_emit$emit_void_call0 (E_USE_TTY, "__basic_use_tty");
+	     return;
+	end;
+	current_token = current_token + 1;
+	call expression;
+	rf = basic_pir_emit$load_num_op (addr (op_stk (operand_level)));
+	operand_level = operand_level - 1;
+	if substr (tokens (current_token).name, 1, 4) = ":   " then
+	     current_token = current_token + 1;
+	call basic_pir_emit$emit_void_call1 (E_USE_FILE, "__basic_use_file", rf);
+     end emit_optional_file;
+
+emit_input_list:
+     proc (mode);
+dcl	mode			fixed bin (31); /* 1=INPUT, 2=LINPUT, 3=FILE READ, 4=DATA READ */
+dcl	rv			fixed bin (31);
+inp_lp:
+	call reference;
+	if op_stk (1).is_str = 0 then do;
+	     if mode = 1 then rv = basic_pir_emit$emit_val_call0 (E_INPUT_NUM, "__basic_input_num");
+	     else if mode = 3 then rv = basic_pir_emit$emit_val_call0 (E_READ_NUM, "__basic_read_num");
+	     else rv = basic_pir_emit$emit_val_call0 (E_DATA_READ_NUM, "__basic_data_read_num");
+	     call basic_pir_emit$store_num_op (addr (op_stk (1)), rv);
+	end;
+	else do;
+	     if mode = 1 then rv = basic_pir_emit$emit_val_call0 (E_INPUT_STR, "__basic_input_str");
+	     else if mode = 2 then rv = basic_pir_emit$emit_val_call0 (E_LINPUT_STR, "__basic_linput_str");
+	     else if mode = 3 then rv = basic_pir_emit$emit_val_call0 (E_READ_STR, "__basic_read_str");
+	     else rv = basic_pir_emit$emit_val_call0 (E_DATA_READ_STR, "__basic_data_read_str");
+	     call basic_pir_emit$store_str_op (addr (op_stk (1)), rv);
+	end;
+	operand_level = 0;
+	if substr (tokens (current_token).name, 1, 4) = ",   " then do;
+	     current_token = current_token + 1;
+	     if current_token < number_of_tokens then go to inp_lp;
+	     return;
+	end;
+	if mode = 1 | mode = 2 then
+	     call basic_pir_emit$emit_void_call0 (E_END_INPUT, "__basic_end_input");
+     end emit_input_list;
+
+emit_mat_ref_opt_redim:
+     proc (out_desc_r);
+dcl	out_desc_r		fixed bin (31);
+dcl	mvn			fixed bin (31);
+dcl	rd1			fixed bin (31);
+dcl	rd2			fixed bin (31);
+dcl	rnd			fixed bin (31);
+
+	mvn = tokens (current_token).number;
+	out_desc_r = basic_pir_emit$get_arr_desc_reg (mvn);
+	current_token = current_token + 1;
+	if substr (tokens (current_token).name, 1, 4) = "(   " then do;
+	     current_token = current_token + 1;
+	     call expression;
+	     rd1 = basic_pir_emit$load_num_op (addr (op_stk (operand_level)));
+	     operand_level = operand_level - 1;
+	     if substr (tokens (current_token).name, 1, 4) = ",   " then do;
+		current_token = current_token + 1;
+		call expression;
+		rd2 = basic_pir_emit$load_num_op (addr (op_stk (operand_level)));
+		operand_level = operand_level - 1;
+		rnd = basic_pir_emit$emit_const_i32 (2);
+	     end;
+	     else do;
+		rd2 = basic_pir_emit$emit_const_f64 (0.0e0);
+		rnd = basic_pir_emit$emit_const_i32 (1);
+	     end;
+	     if substr (tokens (current_token).name, 1, 4) = ")   " then
+		current_token = current_token + 1;
+	     call basic_pir_emit$emit_void_call4 (E_ARR_REDIM, "__basic_arr_redim",
+		out_desc_r, rnd, rd1, rd2);
+	end;
+     end emit_mat_ref_opt_redim;
+
+compile_mat_statement:
+     proc;
+dcl	md			fixed bin (31);
+dcl	ma			fixed bin (31);
+dcl	mb			fixed bin (31);
+dcl	mk			fixed bin (31);
+dcl	mr			fixed bin (31);
+dcl	mop			fixed bin (31);
+dcl	fnid			fixed bin (31);
+
+	if tokens (1).type = secondary_token then do;
+	     current_token = 2;
+	     if tokens (1).name = "print   " then do;
+		call emit_optional_file;
+		if tokens (current_token).name = "using   " then do;
+		     current_token = current_token + 1;
+		     call expression;
+		     mr = basic_pir_emit$load_str_op (addr (op_stk (operand_level)));
+		     operand_level = operand_level - 1;
+		     call basic_pir_emit$emit_void_call1 (E_PU_START, "__basic_print_using_start", mr);
+		     do while (substr (tokens (current_token).name, 1, 4) = ",   ");
+			current_token = current_token + 1;
+			call emit_mat_ref_opt_redim (md);
+			call basic_pir_emit$emit_void_call1 (E_MAT_PRINT_USING, "__basic_mat_print_using", md);
+		     end;
+		     call basic_pir_emit$emit_void_call0 (E_PU_END, "__basic_print_using_end");
+		     call basic_pir_emit$emit_void_call0 (E_PRINT_NL, "__basic_print_nl");
+		     return;
+		end;
+mp_lp:
+		call emit_mat_ref_opt_redim (md);
+		sep_code = index (",;", substr (tokens (current_token).name, 1, 1));
+		mk = basic_pir_emit$emit_const_i32 (sep_code);
+		call basic_pir_emit$emit_void_call2 (E_MAT_PRINT, "__basic_mat_print", md, mk);
+		if sep_code ^= 0 then do;
+		     current_token = current_token + 1;
+		     if current_token < number_of_tokens then go to mp_lp;
+		end;
+		return;
+	     end;
+	     if tokens (1).name = "read    " then do;
+		if substr (tokens (2).name, 1, 4) = "#   " then do;
+		     call emit_optional_file;
+		     mop = 2;
+		end;
+		else mop = 1; /* DATA read */
+mrd_lp:
+		call emit_mat_ref_opt_redim (md);
+		mk = basic_pir_emit$emit_const_i32 (mop);
+		call basic_pir_emit$emit_void_call2 (E_MAT_IO, "__basic_mat_io", md, mk);
+		if substr (tokens (current_token).name, 1, 4) = ",   " then do;
+		     current_token = current_token + 1;
+		     go to mrd_lp;
+		end;
+		return;
+	     end;
+	     if tokens (1).name = "write   " then do;
+		call emit_optional_file;
+mwr_lp:
+		call emit_mat_ref_opt_redim (md);
+		mk = basic_pir_emit$emit_const_i32 (3);
+		call basic_pir_emit$emit_void_call2 (E_MAT_IO, "__basic_mat_io", md, mk);
+		if substr (tokens (current_token).name, 1, 4) = ",   " then do;
+		     current_token = current_token + 1;
+		     go to mwr_lp;
+		end;
+		return;
+	     end;
+	     if tokens (1).name = "input   " | tokens (1).name = "linput  " then do;
+		call emit_optional_file;
+		if tokens (1).name = "linput  " then mop = 5;
+		else mop = 4;
+min_lp:
+		call emit_mat_ref_opt_redim (md);
+		mk = basic_pir_emit$emit_const_i32 (mop);
+		call basic_pir_emit$emit_void_call2 (E_MAT_IO, "__basic_mat_io", md, mk);
+		if substr (tokens (current_token).name, 1, 4) = ",   " then do;
+		     current_token = current_token + 1;
+		     if current_token < number_of_tokens then go to min_lp;
+		end;
+		return;
+	     end;
+	     return;
+	end;
+
+	/* Matrix assignment: MAT A = ... */
+	if abs (tokens (1).number) <= 26 & substr (tokens (2).name, 1, 4) = "=   " then do;
+	     /* Check dot product: MAT s = v1 * v2 when both v1, v2 are 1D */
+	     if number_of_tokens = 6 & substr (tokens (4).name, 1, 4) = "*   " then do;
+		if meta_arr_dims (tokens (3).number) = 1 & meta_arr_dims (tokens (5).number) = 1 then
+		     go to mat_dot_case;
+	     end;
+
+	     md = basic_pir_emit$get_arr_desc_reg (tokens (1).number);
+
+	     /* MAT A = CON/ZER/IDN/NUL$[(d1[,d2])] or TRN(B) or INV(B) */
+	     if tokens (3).type = basic_numeric_fun_token | tokens (3).type = basic_string_fun_token then do;
+		fnid = basic_data$functions (tokens (3).number).fn_id;
+		if basic_data$functions (tokens (3).number).class = matrix_constant then do;
+		     /* Handle optional redim on CON/ZER/IDN/NUL$ */
+		     current_token = 4;
+		     if substr (tokens (current_token).name, 1, 4) = "(   " then do;
+			current_token = 1;
+			/* Re-use emit_mat_ref_opt_redim style on token 4 */
+			current_token = 5;
+			call expression;
+			ma = basic_pir_emit$load_num_op (addr (op_stk (operand_level)));
+			operand_level = operand_level - 1;
+			if substr (tokens (current_token).name, 1, 4) = ",   " then do;
+			     current_token = current_token + 1;
+			     call expression;
+			     mb = basic_pir_emit$load_num_op (addr (op_stk (operand_level)));
+			     operand_level = operand_level - 1;
+			     mk = basic_pir_emit$emit_const_i32 (2);
+			end;
+			else do;
+			     mb = basic_pir_emit$emit_const_f64 (0.0e0);
+			     mk = basic_pir_emit$emit_const_i32 (1);
+			end;
+			call basic_pir_emit$emit_void_call4 (E_ARR_REDIM, "__basic_arr_redim", md, mk, ma, mb);
+		     end;
+		     if fnid = BFN_CON then mop = 1;
+		     else if fnid = BFN_ZER then mop = 2;
+		     else if fnid = BFN_IDN then mop = 3;
+		     else mop = 4; /* NUL$ */
+		     mk = basic_pir_emit$emit_const_i32 (mop);
+		     call basic_pir_emit$emit_void_call2 (E_MAT_CONST, "__basic_mat_const", md, mk);
+		     return;
+		end;
+		/* TRN(B) or INV(B) */
+		ma = basic_pir_emit$get_arr_desc_reg (tokens (5).number);
+		if fnid = BFN_TRN then mop = 3;
+		else mop = 4; /* INV */
+		mk = basic_pir_emit$emit_const_i32 (mop);
+		call basic_pir_emit$emit_void_call3 (E_MAT_UNARY, "__basic_mat_unary", md, ma, mk);
+		return;
+	     end;
+
+	     /* MAT A = B */
+	     if tokens (4).type = end_token then do;
+		ma = basic_pir_emit$get_arr_desc_reg (tokens (3).number);
+		if tokens (1).number < 0 then mop = 2;
+		else mop = 1;
+		mk = basic_pir_emit$emit_const_i32 (mop);
+		call basic_pir_emit$emit_void_call3 (E_MAT_UNARY, "__basic_mat_unary", md, ma, mk);
+		return;
+	     end;
+
+	     /* MAT A = (expr) * B */
+	     if substr (tokens (3).name, 1, 4) = "(   " then do;
+		current_token = 4;
+		call expression;
+		mr = basic_pir_emit$load_num_op (addr (op_stk (operand_level)));
+		operand_level = operand_level - 1;
+		current_token = current_token + 2; /* skip ')' and '*' */
+		ma = basic_pir_emit$get_arr_desc_reg (tokens (current_token).number);
+		call basic_pir_emit$emit_void_call3 (E_MAT_SCALAR_MUL, "__basic_mat_scalar_mul", md, ma, mr);
+		return;
+	     end;
+
+	     /* MAT A = B + C / B - C / B * C */
+	     ma = basic_pir_emit$get_arr_desc_reg (tokens (3).number);
+	     mb = basic_pir_emit$get_arr_desc_reg (tokens (5).number);
+	     if substr (tokens (4).name, 1, 4) = "+   " then mop = 1;
+	     else if substr (tokens (4).name, 1, 4) = "-   " then mop = 2;
+	     else mop = 3; /* matrix multiply (runtime inspects ndims of ma, mb!) */
+	     mk = basic_pir_emit$emit_const_i32 (mop);
+	     call basic_pir_emit$emit_void_call4 (E_MAT_BINARY, "__basic_mat_binary", md, ma, mb, mk);
+	     return;
+	end;
+
+mat_dot_case:
+	/* MAT scalar_ref = vec1 * vec2 */
+	current_token = 1;
+	call reference;
+	current_token = current_token + 1; /* skip '=' */
+	ma = basic_pir_emit$get_arr_desc_reg (tokens (current_token).number);
+	current_token = current_token + 2; /* skip vec1 and '*' */
+	mb = basic_pir_emit$get_arr_desc_reg (tokens (current_token).number);
+	mr = basic_pir_emit$emit_val_call2 (E_MAT_DOT, "__basic_mat_dot", ma, mb);
+	call basic_pir_emit$store_num_op (addr (op_stk (1)), mr);
+	operand_level = 0;
+     end compile_mat_statement;
+
+/* ========================================================================= */
+/* Reference & Shunting-Yard Expression Compiler (adapted from basic_.pl1)   */
+/* ========================================================================= */
+
+reference:
+     proc;
+dcl	vn			fixed bin (31);
+dcl	nd			fixed bin (31);
+dcl	ep			fixed bin (31);
+
+	if bit_has (tokens (current_token).type, is_user) then do;
+	     if tokens (current_token).number = fn_name then do;
+		operand_level = operand_level + 1;
+		if fn_name < 0 then do;
+		     op_stk (operand_level).kind = BOP_FN_RET_STR;
+		     op_stk (operand_level).is_str = 1;
+		end;
+		else do;
+		     op_stk (operand_level).kind = BOP_FN_RET_NUM;
+		     op_stk (operand_level).is_str = 0;
+		end;
+		current_token = current_token + 1;
+		return;
+	     end;
+	end;
+
+	if ^bit_has (tokens (current_token).type, is_variable) then do;
+	     call report_error ("expected variable reference");
+	     return;
+	end;
+
+	vn = tokens (current_token).number;
+	current_token = current_token + 1;
+
+	if substr (tokens (current_token).name, 1, 4) ^= "(   " then do;
+	     operand_level = operand_level + 1;
+	     op_stk (operand_level).var_num = vn;
+	     if vn < 0 then do;
+		op_stk (operand_level).kind = BOP_VAR_STR;
+		op_stk (operand_level).is_str = 1;
+	     end;
+	     else do;
+		op_stk (operand_level).kind = BOP_VAR_NUM;
+		op_stk (operand_level).is_str = 0;
+	     end;
+	     return;
+	end;
+
+	/* Subscripted array LHS */
+	current_token = current_token + 1; /* skip '(' */
+	call expression;
+	nd = 1;
+	if substr (tokens (current_token).name, 1, 4) = ",   " then do;
+	     current_token = current_token + 1;
+	     call expression;
+	     nd = 2;
+	end;
+	if substr (tokens (current_token).name, 1, 4) = ")   " then
+	     current_token = current_token + 1;
+
+	if nd = 1 then do;
+	     ep = basic_pir_emit$emit_arr_elem_ptr (vn, 1,
+		addr (op_stk (operand_level)), null);
+	end;
+	else do;
+	     ep = basic_pir_emit$emit_arr_elem_ptr (vn, 2,
+		addr (op_stk (operand_level - 1)), addr (op_stk (operand_level)));
+	     operand_level = operand_level - 1;
+	end;
+	op_stk (operand_level).reg_id = ep;
+	if vn < 0 then do;
+	     op_stk (operand_level).kind = BOP_ARR_ELEM_STR;
+	     op_stk (operand_level).is_str = 1;
+	end;
+	else do;
+	     op_stk (operand_level).kind = BOP_ARR_ELEM_NUM;
+	     op_stk (operand_level).is_str = 0;
+	end;
+     end reference;
+
+expression:
+     proc;
+dcl	(cur_op, cur_prec, opc, optype, parens_level) fixed bin (31);
+dcl	(parens_type, parens_count, parens_token, start_op_level) (0:32) fixed bin (31);
+dcl	1 res_op		aligned like basic_operand;
+dcl	arg_regs		(32) fixed bin (31);
+dcl	(ai, fn_tok_idx, fid, fcls, fnum, vn, ep) fixed bin (31);
+
+dcl	precedence		(0:9) fixed bin (31) int static
+				init (14, 4, 4, 6, 6, 10, 4, 12, 2, 1);
+dcl	right_precedence	(0:10) fixed bin (31) int static
+				init (0, 3, 3, 5, 5, 10, 3, 12, 14, 1, 1);
+
+dcl	(
+	exp_paren		init (1),
+	sub_paren		init (2),
+	fun_paren		init (3),
+	user_fun_paren		init (4)
+	)			fixed bin (31) int static;
+
+	parens_level = 0;
+	start_op_level (0) = operator_level;
+
+want_operand:
+	if bit_has (tokens (current_token).type, is_operator) then do;
+	     if tokens (current_token).number = plus_op then do;
+		current_token = current_token + 1;
+		go to want_operand;
+	     end;
+	     if tokens (current_token).number = minus_op then do;
+		if bit_has (tokens (current_token + 1).type, is_constant) &
+		   ^bit_has (tokens (current_token + 1).type, is_string) then do;
+		     current_token = current_token + 1;
+		     operand_level = operand_level + 1;
+		     op_stk (operand_level).kind = BOP_CONST_F64;
+		     op_stk (operand_level).is_str = 0;
+		     op_stk (operand_level).fval = -(tokens (current_token).value);
+		     go to want_operator;
+		end;
+		cur_op = unary_minus_op;
+		go to check_stack;
+	     end;
+	     call report_error ("unexpected operator in expression");
+	     return;
+	end;
+
+	if bit_has (tokens (current_token).type, is_variable) then do;
+	     vn = tokens (current_token).number;
+	     current_token = current_token + 1;
+	     if substr (tokens (current_token).name, 1, 4) ^= "(   " then do;
+		operand_level = operand_level + 1;
+		op_stk (operand_level).var_num = vn;
+		if vn < 0 then do;
+		     op_stk (operand_level).kind = BOP_VAR_STR;
+		     op_stk (operand_level).is_str = 1;
+		end;
+		else do;
+		     op_stk (operand_level).kind = BOP_VAR_NUM;
+		     op_stk (operand_level).is_str = 0;
+		end;
+		go to want_op;
+	     end;
+	     call push_paren (sub_paren);
+	     go to stack_it;
+	end;
+
+	if bit_has (tokens (current_token).type, is_constant) then do;
+	     operand_level = operand_level + 1;
+	     if bit_has (tokens (current_token).type, is_string) then do;
+		op_stk (operand_level).kind = BOP_CONST_STR;
+		op_stk (operand_level).is_str = 1;
+		op_stk (operand_level).str_id = tokens (current_token).number;
+	     end;
+	     else do;
+		op_stk (operand_level).kind = BOP_CONST_F64;
+		op_stk (operand_level).is_str = 0;
+		op_stk (operand_level).fval = tokens (current_token).value;
+	     end;
+	     go to want_operator;
+	end;
+
+	if bit_has (tokens (current_token).type, is_function) then do;
+	     if bit_has (tokens (current_token).type, is_user) then do;
+		if substr (tokens (current_token + 1).name, 1, 4) ^= "(   " then do;
+		     if fn_name = tokens (current_token).number then do;
+			operand_level = operand_level + 1;
+			if fn_name < 0 then do;
+			     op_stk (operand_level).kind = BOP_FN_RET_STR;
+			     op_stk (operand_level).is_str = 1;
+			end;
+			else do;
+			     op_stk (operand_level).kind = BOP_FN_RET_NUM;
+			     op_stk (operand_level).is_str = 0;
+			end;
+		     end;
+		     else do;
+			/* 0-arg user function call */
+			operand_level = operand_level + 1;
+			call basic_pir_emit$emit_user_fn_call (tokens (current_token).number,
+			     0, arg_regs, addr (op_stk (operand_level)));
+		     end;
+		     go to want_operator;
+		end;
+		current_token = current_token + 1;
+		call push_paren (user_fun_paren);
+		go to stack_it;
+	     end;
+
+	     /* Built-in system function */
+	     fcls = basic_data$functions (tokens (current_token).number).class;
+	     if number_of_args_required (fcls) = 0 then do;
+		fid = basic_data$functions (tokens (current_token).number).fn_id;
+		operand_level = operand_level + 1;
+		call basic_pir_emit$emit_builtin_fn (fid, 0, arg_regs, addr (op_stk (operand_level)));
+		go to want_operator;
+	     end;
+
+	     current_token = current_token + 1;
+	     if fcls = n_f_fun | fcls = n_fs_fun then do;
+		/* Skip '#' after '(' for file functions HPS(#1), LOC(#1), etc. */
+		if substr (tokens (current_token + 1).name, 1, 4) = "#   " then do;
+		     tokens (current_token) = tokens (current_token - 1);
+		     current_token = current_token + 1;
+		end;
+	     end;
+	     call push_paren (fun_paren);
+	     go to stack_it;
+	end;
+
+	if bit_has (tokens (current_token).type, is_punctuation) then do;
+	     if substr (tokens (current_token).name, 1, 4) = "(   " then do;
+		call push_paren (exp_paren);
+		go to stack_it;
+	     end;
+	end;
+
+	call report_error ("syntax error in expression");
+	return;
+
+want_operator:
+	current_token = current_token + 1;
+
+want_op:
+	if bit_has (tokens (current_token).type, is_operator) then
+	     cur_op = tokens (current_token).number;
+	else if substr (tokens (current_token).name, 1, 4) = ")   " then
+	     cur_op = close_paren;
+	else if substr (tokens (current_token).name, 1, 4) = ",   " then
+	     cur_op = comma_op;
+	else
+	     cur_op = 0;
+
+check_stack:
+	cur_prec = right_precedence (cur_op);
+
+	do while (operator_level > start_op_level (parens_level));
+	     opc = operator_stk (operator_level);
+	     if precedence (opc) <= cur_prec then go to stack_operator;
+
+	     if opc >= plus_op & opc <= string_op then do;
+		/* '+' on two strings -> string concatenation (Multics BASIC) */
+		if opc = plus_op & op_stk (operand_level).is_str = 1 &
+		   op_stk (operand_level - 1).is_str = 1 then
+		     opc = string_op;
+		call basic_pir_emit$emit_binop (opc,
+		     addr (op_stk (operand_level - 1)),
+		     addr (op_stk (operand_level)),
+		     addr (res_op));
+		operand_level = operand_level - 1;
+		op_stk (operand_level) = res_op;
+		operator_level = operator_level - 1;
+	     end;
+	     else if opc = unary_minus_op then do;
+		call basic_pir_emit$emit_neg (addr (op_stk (operand_level)), addr (res_op));
+		op_stk (operand_level) = res_op;
+		operator_level = operator_level - 1;
+	     end;
+	     else if opc = open_paren then do;
+		if cur_op = comma_op then do;
+		     if parens_type (parens_level) = exp_paren then do;
+			call report_error ("unexpected comma in parenthesized expression");
+			return;
+		     end;
+		     parens_count (parens_level) = parens_count (parens_level) + 1;
+		     current_token = current_token + 1;
+		     go to want_operand;
+		end;
+		if cur_op ^= close_paren then do;
+		     call report_error ("missing closing parenthesis");
+		     return;
+		end;
+
+		fn_tok_idx = parens_token (parens_level);
+		if parens_type (parens_level) = sub_paren then do;
+		     vn = tokens (fn_tok_idx).number;
+		     if parens_count (parens_level) = 1 then do;
+			ep = basic_pir_emit$emit_arr_elem_ptr (vn, 1,
+			     addr (op_stk (operand_level)), null);
+		     end;
+		     else do;
+			ep = basic_pir_emit$emit_arr_elem_ptr (vn, 2,
+			     addr (op_stk (operand_level - 1)), addr (op_stk (operand_level)));
+			operand_level = operand_level - 1;
+		     end;
+		     op_stk (operand_level).reg_id = ep;
+		     if vn < 0 then do;
+			op_stk (operand_level).kind = BOP_ARR_ELEM_STR;
+			op_stk (operand_level).is_str = 1;
+		     end;
+		     else do;
+			op_stk (operand_level).kind = BOP_ARR_ELEM_NUM;
+			op_stk (operand_level).is_str = 0;
+		     end;
+		end;
+		else if parens_type (parens_level) = fun_paren then do;
+		     fid = basic_data$functions (tokens (fn_tok_idx).number).fn_id;
+		     ai = parens_count (parens_level);
+		     do j = 1 to ai;
+			if op_stk (operand_level - ai + j).is_str = 1 then
+			     arg_regs (j) = basic_pir_emit$load_str_op (addr (op_stk (operand_level - ai + j)));
+			else
+			     arg_regs (j) = basic_pir_emit$load_num_op (addr (op_stk (operand_level - ai + j)));
+		     end;
+		     /* POS(a$, b$) with 2 args defaults 3rd arg to 1.0 */
+		     if fid = BFN_POS & ai = 2 then do;
+			arg_regs (3) = basic_pir_emit$emit_const_f64 (1.0e0);
+		     end;
+		     operand_level = operand_level - ai + 1;
+		     call basic_pir_emit$emit_builtin_fn (fid, ai, arg_regs, addr (op_stk (operand_level)));
+		end;
+		else if parens_type (parens_level) = user_fun_paren then do;
+		     fnum = tokens (fn_tok_idx).number;
+		     ai = parens_count (parens_level);
+		     do j = 1 to ai;
+			if op_stk (operand_level - ai + j).is_str = 1 then
+			     arg_regs (j) = basic_pir_emit$load_str_op (addr (op_stk (operand_level - ai + j)));
+			else
+			     arg_regs (j) = basic_pir_emit$load_num_op (addr (op_stk (operand_level - ai + j)));
+		     end;
+		     operand_level = operand_level - ai + 1;
+		     call basic_pir_emit$emit_user_fn_call (fnum, ai, arg_regs, addr (op_stk (operand_level)));
+		end;
+
+		operator_level = operator_level - 1;
+		parens_level = parens_level - 1;
+		go to want_operator;
+	     end;
+	end;
+
+stack_operator:
+	if cur_op = 0 | cur_op >= close_paren then return;
+
+stack_it:
+	operator_level = operator_level + 1;
+	operator_stk (operator_level) = cur_op;
+	current_token = current_token + 1;
+	go to want_operand;
+
+push_paren:
+     proc (pt);
+dcl	pt			fixed bin (31);
+	parens_level = parens_level + 1;
+	cur_op = open_paren;
+	parens_type (parens_level) = pt;
+	parens_count (parens_level) = 1;
+	parens_token (parens_level) = current_token - 1;
+	start_op_level (parens_level) = operator_level;
+     end push_paren;
+
+     end expression;
+
+     end compile_statement;
+
+     end basic_;

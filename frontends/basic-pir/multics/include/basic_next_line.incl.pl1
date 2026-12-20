@@ -1,0 +1,17 @@
+/*
+ * Adapted from Multics basic_next_line.alm (see ../../LICENSE.Multics).
+ * Working storage passed to basic_next_line().
+ */
+
+dcl	1 next_line_storage	aligned based,
+	  2 input_pt		ptr,
+	  2 input_length	fixed bin (31),
+	  2 input_pos		fixed bin (31),
+	  2 line_number		fixed bin (31),
+	  2 error_number	fixed bin (31),
+	  2 statement_number	fixed bin (31),
+	  2 statement_ending	fixed bin (31),
+	  2 ch_count		fixed bin (31),
+	  2 ch_class		(256) fixed bin (31),
+	  2 ch_byte		(256) fixed bin (31),
+	  2 ch			(256) char (1) aligned;

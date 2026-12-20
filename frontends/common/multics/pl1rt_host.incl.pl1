@@ -1,0 +1,46 @@
+/*
+ * Copyright (c) 2026 Ummon Karpe
+ * SPDX-License-Identifier: MIT
+ *
+ * Shared external declarations for libpl1rt.a host, buffer, pointer-map,
+ * string-set, raw memory, and numeric conversion intrinsics used by
+ * PL/I-hosted Multics frontends (basic-pir, future cobol-pir, etc.).
+ */
+
+dcl	pl1rt_host_argc		entry () returns (fixed bin (31));
+dcl	pl1rt_host_argv		entry (fixed bin (31), ptr, fixed bin (31)) returns (fixed bin (31));
+dcl	pl1rt_host_read_file	entry (ptr, fixed bin (31), ptr) returns (ptr);
+dcl	pl1rt_host_add_incdir	entry (ptr, fixed bin (31));
+dcl	pl1rt_host_open_out	entry (ptr, fixed bin (31)) returns (fixed bin (31));
+dcl	pl1rt_host_write_out	entry (ptr, fixed bin (31));
+dcl	pl1rt_host_close_out	entry ();
+dcl	pl1rt_host_stderr	entry (ptr, fixed bin (31));
+dcl	pl1rt_host_stdout	entry (ptr, fixed bin (31));
+dcl	pl1rt_host_exit		entry (fixed bin (31));
+
+dcl	pl1rt_buf_reset		entry (fixed bin (31));
+dcl	pl1rt_buf_write		entry (fixed bin (31), ptr, fixed bin (31));
+dcl	pl1rt_buf_append	entry (fixed bin (31), fixed bin (31));
+dcl	pl1rt_buf_flush_out	entry (fixed bin (31));
+
+dcl	pl1rt_map_clear		entry (fixed bin (31));
+dcl	pl1rt_map_get		entry (fixed bin (31), ptr) returns (fixed bin (63));
+dcl	pl1rt_map_set		entry (fixed bin (31), ptr, fixed bin (63));
+
+dcl	pl1rt_strset_clear	entry (fixed bin (31));
+dcl	pl1rt_strset_add	entry (fixed bin (31), ptr, fixed bin (31)) returns (fixed bin (31));
+
+dcl	pl1rt_read_u8		entry (ptr, fixed bin (31)) returns (fixed bin (31));
+dcl	pl1rt_read_i32		entry (ptr, fixed bin (31)) returns (fixed bin (31));
+dcl	pl1rt_read_i64		entry (ptr, fixed bin (31)) returns (fixed bin (63));
+dcl	pl1rt_write_u8		entry (ptr, fixed bin (31), fixed bin (31));
+dcl	pl1rt_write_i32		entry (ptr, fixed bin (31), fixed bin (31));
+dcl	pl1rt_write_i64		entry (ptr, fixed bin (31), fixed bin (63));
+dcl	pl1rt_write_f32		entry (ptr, fixed bin (31), float bin (53));
+dcl	pl1rt_write_f64		entry (ptr, fixed bin (31), float bin (53));
+
+dcl	pl1rt_f64_to_pir	entry (float bin (53), ptr, fixed bin (31)) returns (fixed bin (31));
+dcl	pl1rt_char_to_i64	entry (ptr, fixed bin (63)) returns (fixed bin (63));
+dcl	pl1rt_char_to_f64	entry (ptr, fixed bin (63)) returns (float bin (53));
+dcl	pl1rt_alloc		entry (fixed bin (63)) returns (ptr);
+dcl	pl1rt_free		entry (ptr);

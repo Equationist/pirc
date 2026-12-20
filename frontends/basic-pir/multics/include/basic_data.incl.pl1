@@ -1,0 +1,35 @@
+/*
+ * Adapted from Multics basic_data.alm (see ../../LICENSE.Multics).
+ * External static compiler tables for Multics BASIC -> PIR v1.0.0.
+ */
+
+dcl	1 basic_data$statement_spelling (1:26) aligned ext static,
+	  2 start		fixed bin (31),
+	  2 finish		fixed bin (31);
+
+dcl	1 basic_data$statement_list (1:35) aligned ext static,
+	  2 first		char (4),
+	  2 rest		char (8),
+	  2 number		fixed bin (31);
+
+dcl	1 basic_data$functions (1:50) aligned ext static,
+	  2 name		char (4),
+	  2 class		fixed bin (31),
+	  2 fn_id		fixed bin (31);
+
+dcl	1 basic_data$numeric_spelling (1:26) aligned ext static,
+	  2 start		fixed bin (31),
+	  2 finish		fixed bin (31);
+
+dcl	1 basic_data$string_spelling (1:26) aligned ext static,
+	  2 start		fixed bin (31),
+	  2 finish		fixed bin (31);
+
+dcl	1 basic_data$ascii_table (1:43) aligned ext static,
+	  2 val			fixed bin (31),
+	  2 abbreviation	char (4);
+
+dcl	basic_data$ascii_table_length fixed bin (31) ext static;
+
+dcl	basic_data$relational_table (1:9) char (4) aligned ext static;
+dcl	basic_data$relational_table_length fixed bin (31) ext static;

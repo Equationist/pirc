@@ -1,0 +1,274 @@
+/*
+ * Adapted from Multics basic_data.alm (see ../LICENSE.Multics).
+ * Copyright (c) 1972 MIT & Honeywell Information Systems Inc.
+ * Copyright (c) 2026 Ummon Karpe (PL/I port for basic-pir).
+ *
+ * Defines and initializes all Multics BASIC compiler tables.
+ * Compile with --define-globals.
+ */
+basic_data$init:
+     proc;
+
+%include basic_data;
+%include basic_pir_ir;
+
+dcl	i			fixed bin (31);
+
+/* Function class constants (matching basic_.pl1) */
+dcl	(
+	c_n_0			init (1),
+	c_n_n			init (2),
+	c_n_s			init (3),
+	c_n_f			init (4),
+	c_s_0			init (5),
+	c_s_n			init (6),
+	c_s_nn			init (7),
+	c_n_nn			init (8),
+	c_n_fs			init (9),
+	c_n_ssn			init (10),
+	c_s_snn			init (11),
+	c_n_var			init (12),
+	c_matrix		init (13),
+	c_print_fun		init (14),
+	c_matrix_const		init (15),
+	c_s_sn			init (16),
+	c_pos_args		init (17)
+	)			fixed bin (31) int static;
+
+	/* Initialize spelling tables to empty (0, -1) */
+	do i = 1 to 26;
+	     basic_data$statement_spelling (i).start = 0;
+	     basic_data$statement_spelling (i).finish = -1;
+	     basic_data$numeric_spelling (i).start = 0;
+	     basic_data$numeric_spelling (i).finish = -1;
+	     basic_data$string_spelling (i).start = 0;
+	     basic_data$string_spelling (i).finish = -1;
+	end;
+
+	/* Statement spelling index by first letter (a=1 .. z=26) */
+	basic_data$statement_spelling (3).start = 1;   basic_data$statement_spelling (3).finish = 3;   /* c */
+	basic_data$statement_spelling (4).start = 4;   basic_data$statement_spelling (4).finish = 6;   /* d */
+	basic_data$statement_spelling (5).start = 7;   basic_data$statement_spelling (5).finish = 7;   /* e */
+	basic_data$statement_spelling (6).start = 8;   basic_data$statement_spelling (6).finish = 10;  /* f */
+	basic_data$statement_spelling (7).start = 11;  basic_data$statement_spelling (7).finish = 12;  /* g */
+	basic_data$statement_spelling (9).start = 13;  basic_data$statement_spelling (9).finish = 14;  /* i */
+	basic_data$statement_spelling (12).start = 15; basic_data$statement_spelling (12).finish = 17; /* l */
+	basic_data$statement_spelling (13).start = 18; basic_data$statement_spelling (13).finish = 19; /* m */
+	basic_data$statement_spelling (14).start = 20; basic_data$statement_spelling (14).finish = 20; /* n */
+	basic_data$statement_spelling (15).start = 21; basic_data$statement_spelling (15).finish = 21; /* o */
+	basic_data$statement_spelling (16).start = 22; basic_data$statement_spelling (16).finish = 22; /* p */
+	basic_data$statement_spelling (18).start = 23; basic_data$statement_spelling (18).finish = 27; /* r */
+	basic_data$statement_spelling (19).start = 28; basic_data$statement_spelling (19).finish = 32; /* s */
+	basic_data$statement_spelling (20).start = 33; basic_data$statement_spelling (20).finish = 34; /* t */
+	basic_data$statement_spelling (23).start = 35; basic_data$statement_spelling (23).finish = 35; /* w */
+
+	/* Statement list (1..35) */
+	call set_stmt (1,  "cal ", "l       ", 1);
+	call set_stmt (2,  "cha ", "in      ", 2);
+	call set_stmt (3,  "cha ", "nge     ", 3);
+	call set_stmt (4,  "dat ", "a       ", 1);
+	call set_stmt (5,  "def ", "        ", 0);
+	call set_stmt (6,  "dim ", "        ", 0);
+	call set_stmt (7,  "end ", "        ", 0);
+	call set_stmt (8,  "fil ", "e       ", 1);
+	call set_stmt (9,  "fne ", "nd      ", 2);
+	call set_stmt (10, "for ", "        ", 0);
+	call set_stmt (11, "got ", "o       ", 1);
+	call set_stmt (12, "gos ", "ub      ", 2);
+	call set_stmt (13, "if  ", "        ", 0);
+	call set_stmt (14, "inp ", "ut      ", 2);
+	call set_stmt (15, "let ", "        ", 0);
+	call set_stmt (16, "lib ", "rary    ", 4);
+	call set_stmt (17, "lin ", "put     ", 3);
+	call set_stmt (18, "mar ", "gin     ", 3);
+	call set_stmt (19, "mat ", "        ", 0);
+	call set_stmt (20, "nex ", "t       ", 1);
+	call set_stmt (21, "on  ", "        ", 0);
+	call set_stmt (22, "pri ", "nt      ", 2);
+	call set_stmt (23, "ran ", "domize  ", 6);
+	call set_stmt (24, "rea ", "d       ", 1);
+	call set_stmt (25, "rem ", "        ", 0);
+	call set_stmt (26, "res ", "et      ", 2);
+	call set_stmt (27, "ret ", "urn     ", 3);
+	call set_stmt (28, "scr ", "atch    ", 4);
+	call set_stmt (29, "set ", "digits  ", 6);
+	call set_stmt (30, "sto ", "p       ", 1);
+	call set_stmt (31, "sub ", "        ", 0);
+	call set_stmt (32, "sub ", "end     ", 3);
+	call set_stmt (33, "tea ", "ch      ", 2);
+	call set_stmt (34, "tim ", "e       ", 1);
+	call set_stmt (35, "wri ", "te      ", 2);
+
+	/* Predefined numeric functions (1..38) */
+	call set_fn (1,  "abs ", c_n_n,          BFN_ABS);
+	call set_fn (2,  "atn ", c_n_n,          BFN_ATN);
+	call set_fn (3,  "clg ", c_n_n,          BFN_CLG);
+	call set_fn (4,  "cnt ", c_n_0,          BFN_CNT);
+	call set_fn (5,  "con ", c_matrix_const, BFN_CON);
+	call set_fn (6,  "cos ", c_n_n,          BFN_COS);
+	call set_fn (7,  "cot ", c_n_n,          BFN_COT);
+	call set_fn (8,  "det ", c_n_0,          BFN_DET);
+	call set_fn (9,  "exp ", c_n_n,          BFN_EXP);
+	call set_fn (10, "hps ", c_n_f,          BFN_HPS);
+	call set_fn (11, "idn ", c_matrix_const, BFN_IDN);
+	call set_fn (12, "int ", c_n_n,          BFN_INT);
+	call set_fn (13, "inv ", c_matrix,       BFN_INV);
+	call set_fn (14, "len ", c_n_s,          BFN_LEN);
+	call set_fn (15, "lin ", c_n_f,          BFN_LIN);
+	call set_fn (16, "loc ", c_n_f,          BFN_LOC);
+	call set_fn (17, "lof ", c_n_f,          BFN_LOF);
+	call set_fn (18, "log ", c_n_n,          BFN_LOG);
+	call set_fn (19, "mar ", c_n_f,          BFN_MAR);
+	call set_fn (20, "max ", c_n_var,        BFN_MAX);
+	call set_fn (21, "min ", c_n_var,        BFN_MIN);
+	call set_fn (22, "mod ", c_n_nn,         BFN_MOD);
+	call set_fn (23, "num ", c_n_0,          BFN_NUM);
+	call set_fn (24, "per ", c_n_fs,         BFN_PER);
+	call set_fn (25, "pos ", c_pos_args,     BFN_POS);
+	call set_fn (26, "rnd ", c_n_0,          BFN_RND);
+	call set_fn (27, "sgn ", c_n_n,          BFN_SGN);
+	call set_fn (28, "sin ", c_n_n,          BFN_SIN);
+	call set_fn (29, "spc ", c_print_fun,    BFN_SPC);
+	call set_fn (30, "sqr ", c_n_n,          BFN_SQR);
+	call set_fn (31, "tab ", c_print_fun,    BFN_TAB);
+	call set_fn (32, "tan ", c_n_n,          BFN_TAN);
+	call set_fn (33, "tim ", c_n_0,          BFN_TIM);
+	call set_fn (34, "trn ", c_matrix,       BFN_TRN);
+	call set_fn (35, "tst ", c_n_s,          BFN_TST);
+	call set_fn (36, "typ ", c_n_fs,         BFN_TYP);
+	call set_fn (37, "val ", c_n_s,          BFN_VAL);
+	call set_fn (38, "zer ", c_matrix_const, BFN_ZER);
+
+	/* Predefined string functions (39..50) */
+	call set_fn (39, "arg ", c_s_n,          BFN_ARG_S);
+	call set_fn (40, "chr ", c_s_n,          BFN_CHR_S);
+	call set_fn (41, "clk ", c_s_0,          BFN_CLK_S);
+	call set_fn (42, "dat ", c_s_0,          BFN_DAT_S);
+	call set_fn (43, "nul ", c_matrix_const, BFN_NUL_S);
+	call set_fn (44, "seg ", c_s_snn,        BFN_SEG_S);
+	call set_fn (45, "sst ", c_s_snn,        BFN_SST_S);
+	call set_fn (46, "str ", c_s_n,          BFN_STR_S);
+	call set_fn (47, "usr ", c_s_0,          BFN_USR_S);
+	call set_fn (48, "mid ", c_s_snn,        BFN_MID_S);
+	call set_fn (49, "left", c_s_sn,         BFN_LEFT_S);
+	call set_fn (50, "righ", c_s_sn,         BFN_RIGHT_S);
+
+	/* Numeric function spelling index */
+	basic_data$numeric_spelling (1).start = 1;   basic_data$numeric_spelling (1).finish = 2;   /* a */
+	basic_data$numeric_spelling (3).start = 3;   basic_data$numeric_spelling (3).finish = 7;   /* c */
+	basic_data$numeric_spelling (4).start = 8;   basic_data$numeric_spelling (4).finish = 8;   /* d */
+	basic_data$numeric_spelling (5).start = 9;   basic_data$numeric_spelling (5).finish = 9;   /* e */
+	basic_data$numeric_spelling (8).start = 10;  basic_data$numeric_spelling (8).finish = 10;  /* h */
+	basic_data$numeric_spelling (9).start = 11;  basic_data$numeric_spelling (9).finish = 13;  /* i */
+	basic_data$numeric_spelling (12).start = 14; basic_data$numeric_spelling (12).finish = 18; /* l */
+	basic_data$numeric_spelling (13).start = 19; basic_data$numeric_spelling (13).finish = 22; /* m */
+	basic_data$numeric_spelling (14).start = 23; basic_data$numeric_spelling (14).finish = 23; /* n */
+	basic_data$numeric_spelling (16).start = 24; basic_data$numeric_spelling (16).finish = 25; /* p */
+	basic_data$numeric_spelling (18).start = 26; basic_data$numeric_spelling (18).finish = 26; /* r */
+	basic_data$numeric_spelling (19).start = 27; basic_data$numeric_spelling (19).finish = 30; /* s */
+	basic_data$numeric_spelling (20).start = 31; basic_data$numeric_spelling (20).finish = 36; /* t */
+	basic_data$numeric_spelling (22).start = 37; basic_data$numeric_spelling (22).finish = 37; /* v */
+	basic_data$numeric_spelling (26).start = 38; basic_data$numeric_spelling (26).finish = 38; /* z */
+
+	/* String function spelling index */
+	basic_data$string_spelling (1).start = 39;  basic_data$string_spelling (1).finish = 39;  /* a */
+	basic_data$string_spelling (3).start = 40;  basic_data$string_spelling (3).finish = 41;  /* c */
+	basic_data$string_spelling (4).start = 42;  basic_data$string_spelling (4).finish = 42;  /* d */
+	basic_data$string_spelling (12).start = 49; basic_data$string_spelling (12).finish = 49; /* l (left$) */
+	basic_data$string_spelling (13).start = 48; basic_data$string_spelling (13).finish = 48; /* m (mid$) */
+	basic_data$string_spelling (14).start = 43; basic_data$string_spelling (14).finish = 43; /* n (nul$) */
+	basic_data$string_spelling (18).start = 50; basic_data$string_spelling (18).finish = 50; /* r (right$) */
+	basic_data$string_spelling (19).start = 44; basic_data$string_spelling (19).finish = 46; /* s (seg$,sst$,str$) */
+	basic_data$string_spelling (21).start = 47; basic_data$string_spelling (21).finish = 47; /* u (usr$) */
+
+	/* ASCII abbreviation table for ASC(...) (43 entries) */
+	call set_asc (1,  0,   "nul ");
+	call set_asc (2,  1,   "soh ");
+	call set_asc (3,  2,   "stx ");
+	call set_asc (4,  3,   "etx ");
+	call set_asc (5,  4,   "eot ");
+	call set_asc (6,  5,   "enq ");
+	call set_asc (7,  6,   "ack ");
+	call set_asc (8,  7,   "bel ");
+	call set_asc (9,  8,   "bs  ");
+	call set_asc (10, 9,   "ht  ");
+	call set_asc (11, 10,  "lf  ");
+	call set_asc (12, 11,  "vt  ");
+	call set_asc (13, 12,  "ff  ");
+	call set_asc (14, 13,  "cr  ");
+	call set_asc (15, 14,  "so  ");
+	call set_asc (16, 15,  "si  ");
+	call set_asc (17, 16,  "dle ");
+	call set_asc (18, 17,  "dc1 ");
+	call set_asc (19, 18,  "dc2 ");
+	call set_asc (20, 19,  "dc3 ");
+	call set_asc (21, 20,  "dc4 ");
+	call set_asc (22, 21,  "nak ");
+	call set_asc (23, 22,  "syn ");
+	call set_asc (24, 23,  "etb ");
+	call set_asc (25, 24,  "can ");
+	call set_asc (26, 25,  "em  ");
+	call set_asc (27, 26,  "sub ");
+	call set_asc (28, 27,  "esc ");
+	call set_asc (29, 28,  "fs  ");
+	call set_asc (30, 29,  "gs  ");
+	call set_asc (31, 30,  "rs  ");
+	call set_asc (32, 31,  "us  ");
+	call set_asc (33, 32,  "sp  ");
+	call set_asc (34, 95,  "bkr ");
+	call set_asc (35, 95,  "und ");
+	call set_asc (36, 96,  "gra ");
+	call set_asc (37, 123, "lbr ");
+	call set_asc (38, 124, "vln ");
+	call set_asc (39, 125, "rbr ");
+	call set_asc (40, 126, "til ");
+	call set_asc (41, 34,  "quo ");
+	call set_asc (42, 34,  "qt  ");
+	call set_asc (43, 39,  "apo ");
+	basic_data$ascii_table_length = 43;
+
+	/* Relational operator table (1..9) */
+	basic_data$relational_table (1) = "=   ";
+	basic_data$relational_table (2) = "<   ";
+	basic_data$relational_table (3) = "<=  ";
+	basic_data$relational_table (4) = "=<  ";
+	basic_data$relational_table (5) = "<>  ";
+	basic_data$relational_table (6) = "><  ";
+	basic_data$relational_table (7) = ">=  ";
+	basic_data$relational_table (8) = "=>  ";
+	basic_data$relational_table (9) = ">   ";
+	basic_data$relational_table_length = 9;
+	return;
+
+set_stmt:
+     proc (idx, f, r, n);
+dcl	idx			fixed bin (31);
+dcl	f			char (4);
+dcl	r			char (8);
+dcl	n			fixed bin (31);
+	basic_data$statement_list (idx).first = f;
+	basic_data$statement_list (idx).rest = r;
+	basic_data$statement_list (idx).number = n;
+     end set_stmt;
+
+set_fn:
+     proc (idx, nm, cl, fid);
+dcl	idx			fixed bin (31);
+dcl	nm			char (4);
+dcl	cl			fixed bin (31);
+dcl	fid			fixed bin (31);
+	basic_data$functions (idx).name = nm;
+	basic_data$functions (idx).class = cl;
+	basic_data$functions (idx).fn_id = fid;
+     end set_fn;
+
+set_asc:
+     proc (idx, v, ab);
+dcl	idx			fixed bin (31);
+dcl	v			fixed bin (31);
+dcl	ab			char (4);
+	basic_data$ascii_table (idx).val = v;
+	basic_data$ascii_table (idx).abbreviation = ab;
+     end set_asc;
+
+     end basic_data$init;

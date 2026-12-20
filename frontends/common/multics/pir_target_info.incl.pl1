@@ -1,0 +1,29 @@
+/*
+ * Copyright (c) 2026 Ummon Karpe
+ * SPDX-License-Identifier: MIT
+ *
+ * Canonical PIR v1.0.0 target classification structure & shared emitter
+ * helper declarations for PL/I-hosted Multics frontends (basic-pir,
+ * future cobol-pir, etc.).
+ */
+
+dcl	1 pir_target_info	aligned based,
+	  2 ptr_bytes		fixed bin (31),
+	  2 max_align		fixed bin (31),
+	  2 ptr_align		fixed bin (31),
+	  2 f64_align		fixed bin (31),
+	  2 i32_align		fixed bin (31),
+	  2 i64_align		fixed bin (31),
+	  2 is_big_endian	bit (1) aligned,
+	  2 iptr_ty		char (4) varying;
+
+dcl	pir_emit_util$classify_target entry (char (*) varying, ptr);
+dcl	pir_emit_util$emit_s	entry (fixed bin (31), char (*) varying);
+dcl	pir_emit_util$emit_ln	entry (fixed bin (31), char (*) varying);
+dcl	pir_emit_util$emit_i8_bytes entry (fixed bin (31), ptr, fixed bin (31), bit (1) aligned);
+dcl	pir_emit_util$emit_stderr entry (char (*) varying);
+dcl	pir_emit_util$i2s	entry (fixed bin (31)) returns (char (24) varying);
+dcl	pir_emit_util$i64_to_s	entry (fixed bin (63)) returns (char (24) varying);
+dcl	pir_emit_util$f2s	entry (float bin (53)) returns (char (48) varying);
+dcl	pir_emit_util$vreg	entry (fixed bin (31)) returns (char (28) varying);
+dcl	pir_emit_util$clamp_align entry (fixed bin (31), fixed bin (31)) returns (fixed bin (31));

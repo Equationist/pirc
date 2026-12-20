@@ -1,0 +1,251 @@
+/*
+ * Copyright (c) 2026 Ummon Karpe
+ * SPDX-License-Identifier: MIT
+ *
+ * pir_emit_util — Shared PIR v1.0.0 target classification, buffer output,
+ * and formatting utilities for PL/I-hosted Multics frontends (basic-pir,
+ * future cobol-pir, etc.).
+ */
+pir_emit_util:
+     proc;
+
+%include pl1rt_host;
+%include pir_target_info;
+
+dcl	(addr, divide, index, length, mod, substr) builtin;
+
+dcl	NL_CH			char (1) int static init ("
+");
+dcl	DIGS			char (10) int static init ("0123456789");
+
+	return;
+
+/* ========================================================================= */
+/* Canonical 119-Target Triple Classifier                                    */
+/* ========================================================================= */
+
+classify_target:
+     entry (p_triple, p_info);
+dcl	p_triple		char (*) varying;
+dcl	p_info			ptr;
+dcl	arch			char (32) varying;
+dcl	dash			fixed bin (31);
+dcl	pb			fixed bin (31);
+dcl	ma			fixed bin (31);
+dcl	be			bit (1) aligned;
+
+	dash = index (p_triple, "-");
+	if dash > 1 then arch = substr (p_triple, 1, dash - 1);
+	else arch = p_triple;
+
+	pb = 8;
+	ma = 8;
+	be = "0"b;
+
+	/* 8-bit MCUs (16-bit pointers, 1-byte alignment) */
+	if arch = "avr" | arch = "pic18" | arch = "pic16" |
+	   arch = "i8051" | arch = "z80" | arch = "stm8" |
+	   arch = "mos6502" | arch = "mos65c02" | arch = "mos65816" then do;
+	     pb = 2;
+	     ma = 1;
+	end;
+	/* 16-bit MCUs (16-bit pointers, 2-byte alignment) */
+	else if arch = "msp430" | arch = "i8086" | arch = "pic24" then do;
+	     pb = 2;
+	     ma = 2;
+	end;
+	/* 32-bit architectures (32-bit pointers, up to 8-byte alignment) */
+	else if arch = "i386" | arch = "i686" | arch = "x86" |
+		arch = "riscv32" | arch = "riscv32ec" |
+		arch = "riscv32imac" | arch = "riscv32imafc" |
+		arch = "powerpc" | arch = "mips" | arch = "mipsel" |
+		arch = "sparc" | arch = "m68k" | arch = "xtensa" |
+		(length (arch) >= 3 & substr (arch, 1, 3) = "arm") |
+		(length (arch) >= 5 & substr (arch, 1, 5) = "thumb") then do;
+	     pb = 4;
+	     ma = 8;
+	end;
+
+	/* Big-endian architectures */
+	if arch = "powerpc64" | arch = "powerpc" |
+	   arch = "sparc64" | arch = "sparc" |
+	   arch = "mips64" | arch = "mips" |
+	   arch = "s390x" | arch = "m68k" | arch = "stm8" then
+	     be = "1"b;
+
+	p_info -> pir_target_info.ptr_bytes = pb;
+	p_info -> pir_target_info.max_align = ma;
+	p_info -> pir_target_info.is_big_endian = be;
+	p_info -> pir_target_info.ptr_align = clamp_align_int (pb, ma);
+	p_info -> pir_target_info.f64_align = clamp_align_int (8, ma);
+	p_info -> pir_target_info.i32_align = clamp_align_int (4, ma);
+	p_info -> pir_target_info.i64_align = clamp_align_int (8, ma);
+	if pb = 2 then p_info -> pir_target_info.iptr_ty = "i16";
+	else if pb = 4 then p_info -> pir_target_info.iptr_ty = "i32";
+	else p_info -> pir_target_info.iptr_ty = "i64";
+	return;
+
+/* ========================================================================= */
+/* Buffer & Stderr Output Helpers                                            */
+/* ========================================================================= */
+
+emit_s:
+     entry (p_buf, p_str);
+dcl	p_buf			fixed bin (31);
+dcl	p_str			char (*) varying;
+dcl	s_tmp			char (512);
+dcl	s_len			fixed bin (31);
+	s_len = length (p_str);
+	if s_len <= 0 then return;
+	if s_len > 512 then s_len = 512;
+	s_tmp = substr (p_str, 1, s_len);
+	call pl1rt_buf_write (p_buf, addr (s_tmp), s_len);
+	return;
+
+emit_ln:
+     entry (p_buf, p_str);
+dcl	ln_tmp			char (514);
+dcl	ln_len			fixed bin (31);
+	ln_len = length (p_str);
+	if ln_len > 512 then ln_len = 512;
+	if ln_len > 0 then ln_tmp = substr (p_str, 1, ln_len);
+	substr (ln_tmp, ln_len + 1, 1) = NL_CH;
+	call pl1rt_buf_write (p_buf, addr (ln_tmp), ln_len + 1);
+	return;
+
+emit_stderr:
+     entry (p_str);
+dcl	e_tmp			char (512);
+dcl	e_len			fixed bin (31);
+	e_len = length (p_str);
+	if e_len <= 0 then return;
+	if e_len > 512 then e_len = 512;
+	e_tmp = substr (p_str, 1, e_len);
+	call pl1rt_host_stderr (addr (e_tmp), e_len);
+	return;
+
+emit_i8_bytes:
+     entry (p_buf, p_data, p_len, p_nul);
+dcl	p_data			ptr;
+dcl	p_len			fixed bin (31);
+dcl	p_nul			bit (1) aligned;
+dcl	bi			fixed bin (31);
+dcl	bv			fixed bin (31);
+dcl	bline			char (512) varying;
+
+	if p_len > 0 then do;
+	     bline = "    .i8 ";
+	     do bi = 1 to p_len;
+		bv = pl1rt_read_u8 (p_data, bi - 1);
+		if mod (bi - 1, 16) > 0 then bline = bline || ", ";
+		bline = bline || i64_to_s_int (bv);
+		if mod (bi, 16) = 0 & bi < p_len then do;
+		     call emit_ln_int (p_buf, bline);
+		     bline = "    .i8 ";
+		end;
+	     end;
+	     if p_nul then bline = bline || ", 0";
+	     call emit_ln_int (p_buf, bline);
+	end;
+	else if p_nul then do;
+	     call emit_ln_int (p_buf, "    .i8 0");
+	end;
+	return;
+
+/* ========================================================================= */
+/* Formatting & Alignment Utilities                                          */
+/* ========================================================================= */
+
+i2s:
+     entry (p_i32) returns (char (24) varying);
+dcl	p_i32			fixed bin (31);
+dcl	r_i2s			char (24) varying;
+	r_i2s = i64_to_s_int (p_i32);
+	return (r_i2s);
+
+i64_to_s:
+     entry (p_i64) returns (char (24) varying);
+dcl	p_i64			fixed bin (63);
+dcl	r_i64s			char (24) varying;
+	r_i64s = i64_to_s_int (p_i64);
+	return (r_i64s);
+
+f2s:
+     entry (p_f64) returns (char (48) varying);
+dcl	p_f64			float bin (53);
+dcl	fbuf			char (48);
+dcl	fn			fixed bin (31);
+dcl	r_f2s			char (48) varying;
+	fn = pl1rt_f64_to_pir (p_f64, addr (fbuf), 48);
+	if fn <= 0 then r_f2s = "0.0";
+	else r_f2s = substr (fbuf, 1, fn);
+	return (r_f2s);
+
+vreg:
+     entry (p_i32) returns (char (28) varying);
+dcl	r_vreg			char (28) varying;
+	r_vreg = "%v" || i64_to_s_int (p_i32);
+	return (r_vreg);
+
+clamp_align:
+     entry (p_align, p_max_a) returns (fixed bin (31));
+dcl	p_align			fixed bin (31);
+dcl	p_max_a			fixed bin (31);
+dcl	r_ca			fixed bin (31);
+	r_ca = clamp_align_int (p_align, p_max_a);
+	return (r_ca);
+
+/* ---- Internal helpers ---- */
+
+clamp_align_int:
+     proc (a, ma_lim) returns (fixed bin (31));
+dcl	a			fixed bin (31);
+dcl	ma_lim			fixed bin (31);
+	if a > ma_lim then return (ma_lim);
+	if a < 1 then return (1);
+	return (a);
+     end clamp_align_int;
+
+emit_ln_int:
+     proc (bid, s);
+dcl	bid			fixed bin (31);
+dcl	s			char (*) varying;
+dcl	t			char (514);
+dcl	n			fixed bin (31);
+	n = length (s);
+	if n > 512 then n = 512;
+	if n > 0 then t = substr (s, 1, n);
+	substr (t, n + 1, 1) = NL_CH;
+	call pl1rt_buf_write (bid, addr (t), n + 1);
+     end emit_ln_int;
+
+i64_to_s_int:
+     proc (v) returns (char (24) varying);
+dcl	v			fixed bin (63);
+dcl	pic			char (24);
+dcl	res			char (24) varying;
+dcl	neg			bit (1) aligned;
+dcl	uv			fixed bin (63);
+dcl	pos			fixed bin (31);
+dcl	d			fixed bin (31);
+
+	if v = 0 then return ("0");
+	neg = (v < 0);
+	uv = v;
+	if neg then uv = -uv;
+	pos = 24;
+	do while (uv > 0);
+	     d = mod (uv, 10);
+	     substr (pic, pos, 1) = substr (DIGS, d + 1, 1);
+	     pos = pos - 1;
+	     uv = divide (uv, 10, 63, 0);
+	end;
+	if neg then do;
+	     substr (pic, pos, 1) = "-";
+	     pos = pos - 1;
+	end;
+	res = substr (pic, pos + 1, 24 - pos);
+	return (res);
+     end i64_to_s_int;
+
+     end pir_emit_util;

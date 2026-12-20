@@ -9,7 +9,7 @@
 # conventions, by-value struct ABI & isolation, recursion & callee-saved
 # registers, sub-word signed/unsigned widening & div/mod/shifts, initialized
 # globals, and switch/case dispatch -> exact exit code 42, or 1..8 on failure)
-# for EVERY built frontend language (all 18 frontends) and executes EVERY
+# for EVERY built frontend language (all 19 frontends) and executes EVERY
 # combination LIVE in emulators/simulators across ALL 119 canonical target
 # triples reported by `pirc --list-targets`.
 #
@@ -240,6 +240,7 @@ ALL_FES=()
 [ -x "$ROOT/frontends/p5-pir/bin/p5-pir" ]          && ALL_FES+=("p5")
 [ -x "$ROOT/frontends/a68-pir/bin/a68-pir" ]        && ALL_FES+=("a68")
 [ -x "$ROOT/frontends/pl1-pir/bin/pl1-pir" ]        && ALL_FES+=("pl1")
+[ -x "$ROOT/frontends/basic-pir/bin/basic-pir" ]    && ALL_FES+=("basic")
 [ -x "$ROOT/frontends/zig-pir/bin/zig-pir" ]        && ALL_FES+=("zig")
 [ -x "$ROOT/frontends/dmd-pir/bin/dmd-pir" ]        && ALL_FES+=("dmd")
 [ -x "$ROOT/frontends/nim-pir/bin/nim-pir" ]        && ALL_FES+=("nim")
@@ -554,6 +555,8 @@ compile_fe_to_pir() {
             "$ROOT/frontends/a68-pir/bin/a68-pir" --target="$tgt" --out-dir "$wdir" --no-checks -o "$raw_pir" "$PROGS/porta68.a68" >"$err_f" 2>&1 && ok=1 ;;
         pl1)
             "$ROOT/frontends/pl1-pir/bin/pl1-pir" --target="$tgt" -o "$raw_pir" "$PROGS/port_pl1.pl1" >"$err_f" 2>&1 && ok=1 ;;
+        basic)
+            "$ROOT/frontends/basic-pir/bin/basic-pir" --target="$tgt" -o "$raw_pir" "$PROGS/port_basic.bas" >"$err_f" 2>&1 && ok=1 ;;
         zig)
             "$ROOT/frontends/zig-pir/bin/zig-pir" --pirc="$PIRC" --target="$tgt" --emit-pir "$PROGS/port_zig.zig" -o "$raw_pir" >"$err_f" 2>&1 && ok=1 ;;
         dmd)
@@ -980,6 +983,20 @@ entry:
     call @pl1_port_pl1(%n0, %args, %n0, %one)
     %r = load.i32 %ret_slot, align 4
     ret %r
+.endproc
+EOF
+            ;;
+        basic)
+            cat "$raw_pir" > "$out_pir"
+            cat >> "$out_pir" <<'EOF'
+
+.proc export @main () : i32, cc "c"
+entry:
+    %r_slot = alloca f64
+    call @basic_sub_port_basic(%r_slot)
+    %fv = load.f64 %r_slot, align 1
+    %iv = fptosi.i32 %fv [unsafe]
+    ret %iv
 .endproc
 EOF
             ;;
