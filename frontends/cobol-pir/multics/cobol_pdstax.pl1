@@ -1,0 +1,3093 @@
+/*
+ * Adapted from Multics bound_cobol_front_ (cobol_pdstax.pl1,
+ * cobol_pd_code.pl1, cobol_repl3.pl1; see ../LICENSE.Multics).
+ * Copyright (c) 1972 by Massachusetts Institute of Technology and
+ * Honeywell Information Systems Inc.
+ * Copyright (c) 1982, 1989 Bull HN Information Systems Inc.
+ * Copyright (c) 2026 Ummon Karpe (adapted for cobol-pir).
+ *
+ * Multics COBOL Procedure Division Syntax, Name Replacement, and PIR
+ * Code-Generation Driver:
+ * - Drives multi-program compilation units (main + subprograms).
+ * - Pass 1 pre-scan collects sections, paragraphs, PERFORM exit targets,
+ *   and address-taken DISPLAY items for optimal SSA scalar promotion.
+ * - Pass 2 compiles all ANSI COBOL-74 / Multics COBOL / COBOL-85
+ *   Procedure Division statements directly to portable PIR v1.0.0 via
+ *   cobol_pir_emit.
+ */
+cobol_pdstax:
+     proc;
+
+%include cobol_reswd;
+%include cobol_tokens;
+%include cobol_dd;
+%include cobol_pir_ir;
+%include pl1rt_host;
+%include pir_target_info;
+
+dcl	(addr, divide, index, length, max, min, mod, substr) builtin;
+
+dcl	g_perf_cursor		fixed bin (31) int static;
+dcl	g_cur_para		fixed bin (31) int static;
+dcl	g_next_sent_lbl		fixed bin (31) int static;
+dcl	g_has_next_sent		bit (1) aligned int static;
+dcl	g_pd_end_pos		fixed bin (31) int static;
+dcl	g_temp_depth		fixed bin (31) int static;
+
+	return;
+
+/* ========================================================================= */
+/* Top-Level Entry: Compile All Programs in Token Stream                     */
+/* ========================================================================= */
+
+compile_all:
+     entry (p_target);
+dcl	p_target		char (*) varying;
+dcl	 1 tinfo aligned like pir_target_info;
+dcl	prog_idx		fixed bin (31);
+
+	call pir_emit_util$classify_target (p_target, addr (tinfo));
+	call cobol_pir_emit$begin_module (p_target);
+
+	cobol_toks$pos = 1;
+	prog_idx = 0;
+
+	do while (^is_eof ());
+	     /* Skip stray END PROGRAM headers between programs */
+	     if is_rw (RW_END) & peek_rw (1) = RW_PROGRAM then do;
+		call adv; call adv;
+		if cur_kind () = TOK_USERWORD | cur_kind () = TOK_ALPHALIT then call adv;
+		call eat_period;
+		go to ca_next;
+	     end;
+	     prog_idx = prog_idx + 1;
+	     call cobol_ddsyntax$parse_program_hdr (prog_idx, tinfo.ptr_bytes);
+	     call compile_procedure_division;
+	     if is_rw (RW_END) & peek_rw (1) = RW_PROGRAM then do;
+		call adv; call adv;
+		if cur_kind () = TOK_USERWORD | cur_kind () = TOK_ALPHALIT then call adv;
+		call eat_period;
+	     end;
+ca_next:
+	end;
+
+	call cobol_pir_emit$end_module ();
+	return;
+
+/* ========================================================================= */
+/* Compile One Program's PROCEDURE DIVISION                                  */
+/* ========================================================================= */
+
+compile_procedure_division:
+     proc;
+dcl	pd_start		fixed bin (31);
+dcl	di			fixed bin (31);
+dcl	u_cnt			fixed bin (31);
+dcl	u_dd			fixed bin (31);
+dcl	pi			fixed bin (31);
+dcl	saved_pos		fixed bin (31);
+
+	cobol_paras$count = 0;
+	cobol_perfs$count = 0;
+	cobol_prog$info.has_out_perform = "0"b;
+	g_cur_para = 0;
+	g_perf_cursor = 0;
+	g_next_sent_lbl = 0;
+	g_has_next_sent = "0"b;
+	g_temp_depth = 0;
+
+	if is_rw (RW_PROCEDURE) then do;
+	     call adv;
+	     if is_rw (RW_DIVISION) then call adv;
+	     /* Optional USING param1 param2 ... */
+	     if is_rw (RW_USING) then do;
+		call adv;
+		u_cnt = 0;
+		do while (^is_eof () & ^is_period () & ^is_rw (RW_RETURNING));
+		     if is_rw (RW_BY) then call adv;
+		     if is_rw (RW_REFERENCE) | is_rw (RW_VALUE) then call adv;
+		     if cur_kind () = TOK_USERWORD then do;
+			u_dd = resolve_simple_dd (cobol_lex$get_text (cobol_toks$pos));
+			call adv;
+			if u_dd > 0 & u_cnt < MAX_USING then do;
+			     u_cnt = u_cnt + 1;
+			     cobol_prog$info.using_dd (u_cnt) = u_dd;
+			     cobol_dd$items (u_dd).link_param_idx = u_cnt;
+			end;
+		     end;
+		     else
+			call adv;
+		end;
+		cobol_prog$info.using_cnt = u_cnt;
+		if u_cnt > 0 then
+		     cobol_prog$info.is_main = "0"b;
+	     end;
+	     /* Optional RETURNING ret-item */
+	     if is_rw (RW_RETURNING) then do;
+		call adv;
+		if cur_kind () = TOK_USERWORD then do;
+		     cobol_prog$info.returning_dd = resolve_simple_dd (cobol_lex$get_text (cobol_toks$pos));
+		     call adv;
+		end;
+	     end;
+	     call eat_period;
+	end;
+
+	/* Re-evaluate static WS flag now that is_main is finalized */
+	do di = 1 to cobol_dd$count;
+	     if cobol_dd$items (di).section = SEC_WS & cobol_dd$items (di).parent = 0 then do;
+		if ^cobol_prog$info.is_main & ^cobol_prog$info.is_initial & ^cobol_prog$info.is_recursive then do;
+		     cobol_dd$items (di).is_static_ws = "1"b;
+		     if cobol_dd$items (di).cat = CAT_NUM_DISP then
+			cobol_dd$items (di).is_scalar_fast = "0"b;
+		end;
+	     end;
+	end;
+
+	pd_start = cobol_toks$pos;
+
+	/* Pass 1: Pre-scan sections, paragraphs, PERFORM sites, and CALL-escaped DISPLAY items */
+	call prescan_pd (pd_start);
+
+	/* Pass 2: Emit PIR procedure */
+	cobol_toks$pos = pd_start;
+	g_perf_cursor = 0;
+	g_cur_para = 0;
+	call cobol_pir_emit$begin_prog ();
+
+	do while (cobol_toks$pos < g_pd_end_pos);
+	     /* Check for DECLARATIVES ... END DECLARATIVES */
+	     if is_rw (RW_DECLARATIVES) then do;
+		call skip_declaratives;
+		go to cpd_next;
+	     end;
+
+	     /* Check if current token starts a Section or Paragraph header */
+	     pi = find_para_at_tok (cobol_toks$pos);
+	     if pi > 0 then do;
+		if g_cur_para > 0 then
+		     call cobol_pir_emit$emit_para_exit (g_cur_para);
+		g_cur_para = pi;
+		call cobol_pir_emit$emit_para_entry (pi);
+		/* Advance past header: name [SECTION] . */
+		call adv;
+		if is_rw (RW_SECTION) then do;
+		     call adv;
+		     if cur_kind () = TOK_NUMLIT then call adv; /* optional priority number */
+		end;
+		call eat_period;
+		go to cpd_next;
+	     end;
+
+	     /* Compile one sentence (statements up to '.') */
+	     call parse_sentence;
+cpd_next:
+	end;
+
+	if g_cur_para > 0 then
+	     call cobol_pir_emit$emit_para_exit (g_cur_para);
+
+	call cobol_pir_emit$end_prog ();
+	cobol_toks$pos = g_pd_end_pos;
+     end compile_procedure_division;
+
+/* ========================================================================= */
+/* Pass 1 Pre-Scan of PROCEDURE DIVISION                                     */
+/* ========================================================================= */
+
+prescan_pd:
+     proc (start_pos);
+dcl	start_pos		fixed bin (31);
+dcl	p			fixed bin (31);
+dcl	k			fixed bin (31);
+dcl	s			fixed bin (31);
+dcl	cur_sec			fixed bin (31);
+dcl	pid			fixed bin (31);
+dcl	nm			char (256) varying;
+dcl	p1_nm			char (256) varying;
+dcl	p2_nm			char (256) varying;
+dcl	p1_id			fixed bin (31);
+dcl	p2_id			fixed bin (31);
+dcl	exit_p			fixed bin (31);
+dcl	ri			fixed bin (31);
+dcl	dd_id			fixed bin (31);
+dcl	in_call_using		bit (1) aligned;
+
+	/* First pass: locate end of program & collect all sections/paragraphs */
+	p = start_pos;
+	cur_sec = 0;
+	do while (p <= cobol_toks$count);
+	     k = cobol_toks$t (p).kind;
+	     s = cobol_toks$t (p).sub;
+	     if k = TOK_EOF then go to ps_end_found;
+	     if k = TOK_RESWD & s = RW_IDENTIFICATION then go to ps_end_found;
+	     if k = TOK_RESWD & s = RW_END & p + 1 <= cobol_toks$count then do;
+		if cobol_toks$t (p + 1).kind = TOK_RESWD & cobol_toks$t (p + 1).sub = RW_PROGRAM then
+		     go to ps_end_found;
+	     end;
+
+	     /* Section header: <word/num> SECTION [priority] . */
+	     if (k = TOK_USERWORD | k = TOK_NUMLIT) & p + 1 <= cobol_toks$count then do;
+		if cobol_toks$t (p + 1).kind = TOK_RESWD & cobol_toks$t (p + 1).sub = RW_SECTION then do;
+		     pid = add_para (cobol_lex$get_text (p), p, "1"b, 0);
+		     cur_sec = pid;
+		     p = p + 2;
+		     if p <= cobol_toks$count & cobol_toks$t (p).kind = TOK_NUMLIT then p = p + 1;
+		     if p <= cobol_toks$count & cobol_toks$t (p).kind = TOK_PUNCT &
+			cobol_toks$t (p).sub = PUNC_PERIOD then p = p + 1;
+		     go to ps_h_next;
+		end;
+		/* Paragraph header: <word/num> . at start of statement (preceded by '.' or start_pos) */
+		if cobol_toks$t (p + 1).kind = TOK_PUNCT & cobol_toks$t (p + 1).sub = PUNC_PERIOD then do;
+		     if p = start_pos | is_tok_period (p - 1) then do;
+			/* Make sure it's not a single-word statement like EXIT. or CONTINUE. or GOBACK. */
+			pid = add_para (cobol_lex$get_text (p), p, "0"b, cur_sec);
+			if cur_sec > 0 then
+			     cobol_paras$p (cur_sec).end_para = pid;
+			p = p + 2;
+			go to ps_h_next;
+		     end;
+		end;
+	     end;
+	     p = p + 1;
+ps_h_next:
+	end;
+
+ps_end_found:
+	g_pd_end_pos = p;
+
+	/* Ensure sections with no sub-paragraphs have end_para = self */
+	do pid = 1 to cobol_paras$count;
+	     if cobol_paras$p (pid).is_section & cobol_paras$p (pid).end_para = 0 then
+		cobol_paras$p (pid).end_para = pid;
+	end;
+
+	/* Second pass: find all out-of-line PERFORM sites & demote CALL/refmod DISPLAY items */
+	p = start_pos;
+	in_call_using = "0"b;
+	do while (p < g_pd_end_pos);
+	     k = cobol_toks$t (p).kind;
+	     s = cobol_toks$t (p).sub;
+
+	     if k = TOK_RESWD & s = RW_PERFORM then do;
+		/* Out-of-line PERFORM if next token is a known paragraph/section name (and not N TIMES) */
+		if p + 1 < g_pd_end_pos then do;
+		     if (cobol_toks$t (p + 1).kind = TOK_USERWORD | cobol_toks$t (p + 1).kind = TOK_NUMLIT) &
+			^(p + 2 < g_pd_end_pos & cobol_toks$t (p + 2).kind = TOK_RESWD &
+			  cobol_toks$t (p + 2).sub = RW_TIMES) then do;
+			p1_nm = cobol_lex$get_text (p + 1);
+			p1_id = find_para_by_name (p1_nm);
+			if p1_id > 0 then do;
+			     p2_id = p1_id;
+			     /* Check optional THRU / THROUGH para2 */
+			     if p + 3 < g_pd_end_pos &
+				cobol_toks$t (p + 2).kind = TOK_RESWD &
+				cobol_toks$t (p + 2).sub = RW_THRU then do;
+				p2_nm = cobol_lex$get_text (p + 3);
+				p2_id = find_para_by_name (p2_nm);
+				if p2_id = 0 then p2_id = p1_id;
+			     end;
+			     exit_p = p2_id;
+			     if cobol_paras$p (exit_p).is_section then
+				exit_p = cobol_paras$p (exit_p).end_para;
+			     if cobol_perfs$count < 512 then do;
+				ri = cobol_perfs$count + 1;
+				cobol_perfs$count = ri;
+				cobol_perfs$r (ri).exit_para = exit_p;
+				cobol_perfs$r (ri).site_id = ri;
+				cobol_paras$p (exit_p).is_perf_exit = "1"b;
+				cobol_prog$info.has_out_perform = "1"b;
+			     end;
+			end;
+		     end;
+		end;
+	     end;
+	     else if k = TOK_RESWD & s = RW_CALL then do;
+		in_call_using = "1"b;
+	     end;
+	     else if k = TOK_PUNCT & s = PUNC_PERIOD then do;
+		in_call_using = "0"b;
+	     end;
+	     else if k = TOK_RESWD & cobol_reswd_table$is_verb (s) then do;
+		in_call_using = "0"b;
+	     end;
+	     else if k = TOK_USERWORD then do;
+		/* If passed to CALL USING or ref-modified (followed by '(' ... ':'), demote DISPLAY scalar */
+		if in_call_using then do;
+		     dd_id = resolve_simple_dd (cobol_lex$get_text (p));
+		     if dd_id > 0 then do;
+			cobol_dd$items (dd_id).addr_taken = "1"b;
+			if cobol_dd$items (dd_id).cat = CAT_NUM_DISP then
+			     cobol_dd$items (dd_id).is_scalar_fast = "0"b;
+		     end;
+		end;
+		else if p + 1 < g_pd_end_pos &
+			cobol_toks$t (p + 1).kind = TOK_PUNCT &
+			cobol_toks$t (p + 1).sub = PUNC_LPAREN then do;
+		     /* Check if ':' appears before matching ')' -> refmod */
+		     if has_colon_in_parens (p + 2) then do;
+			dd_id = resolve_simple_dd (cobol_lex$get_text (p));
+			if dd_id > 0 & cobol_dd$items (dd_id).cat = CAT_NUM_DISP then
+			     cobol_dd$items (dd_id).is_scalar_fast = "0"b;
+		     end;
+		end;
+	     end;
+
+	     p = p + 1;
+	end;
+     end prescan_pd;
+
+has_colon_in_parens:
+     proc (p0) returns (bit (1) aligned);
+dcl	p0			fixed bin (31);
+dcl	p			fixed bin (31);
+dcl	dep			fixed bin (31);
+	p = p0;
+	dep = 1;
+	do while (p < g_pd_end_pos & dep > 0);
+	     if cobol_toks$t (p).kind = TOK_PUNCT then do;
+		if cobol_toks$t (p).sub = PUNC_LPAREN then dep = dep + 1;
+		else if cobol_toks$t (p).sub = PUNC_RPAREN then dep = dep - 1;
+		else if cobol_toks$t (p).sub = PUNC_COLON & dep = 1 then return ("1"b);
+	     end;
+	     p = p + 1;
+	end;
+	return ("0"b);
+     end has_colon_in_parens;
+
+skip_declaratives:
+     proc;
+	call adv;
+	call eat_period;
+	do while (cobol_toks$pos < g_pd_end_pos);
+	     if is_rw (RW_END) & peek_rw (1) = RW_DECLARATIVES then do;
+		call adv; call adv; call eat_period;
+		return;
+	     end;
+	     call adv;
+	end;
+     end skip_declaratives;
+
+/* ========================================================================= */
+/* Sentence & Statement-List Parsing                                         */
+/* ========================================================================= */
+
+parse_sentence:
+     proc;
+	g_has_next_sent = "0"b;
+	g_next_sent_lbl = 0;
+
+	do while (cobol_toks$pos < g_pd_end_pos & ^is_period ());
+	     if find_para_at_tok (cobol_toks$pos) > 0 then go to ps_sent_end;
+	     call parse_stmt;
+	end;
+	call eat_period;
+
+ps_sent_end:
+	if g_has_next_sent then do;
+	     call cobol_pir_emit$emit_lbl (g_next_sent_lbl);
+	     g_has_next_sent = "0"b;
+	end;
+     end parse_sentence;
+
+parse_stmt_block:
+     proc (stop_else, stop_when, stop_end_kw);
+dcl	stop_else		bit (1) aligned;
+dcl	stop_when		bit (1) aligned;
+dcl	stop_end_kw		fixed bin (31);
+
+	do while (cobol_toks$pos < g_pd_end_pos & ^is_period ());
+	     if find_para_at_tok (cobol_toks$pos) > 0 then return;
+	     if stop_else & is_rw (RW_ELSE) then return;
+	     if stop_when & is_rw (RW_WHEN) then return;
+	     if stop_end_kw > 0 & is_rw (stop_end_kw) then return;
+	     if is_any_scope_end () then return;
+	     if is_rw (RW_NOT) & (peek_rw (1) = RW_ON | peek_rw (1) = RW_AT |
+		peek_rw (1) = RW_INVALID | peek_rw (1) = RW_SIZE | peek_rw (1) = RW_OVERFLOW) then
+		return;
+	     call parse_stmt;
+	end;
+     end parse_stmt_block;
+
+is_any_scope_end:
+     proc returns (bit (1) aligned);
+dcl	k			fixed bin (31);
+	if cur_kind () ^= TOK_RESWD then return ("0"b);
+	k = cobol_toks$t (cobol_toks$pos).sub;
+	return (k >= RW_END_IF & k <= RW_END_DISPLAY);
+     end is_any_scope_end;
+
+/* ========================================================================= */
+/* Main Statement Dispatcher                                                 */
+/* ========================================================================= */
+
+parse_stmt:
+     proc;
+dcl	k			fixed bin (31);
+
+	if cur_kind () ^= TOK_RESWD then do;
+	     call adv;
+	     return;
+	end;
+	k = cobol_toks$t (cobol_toks$pos).sub;
+
+	if k = RW_MOVE then call stmt_move;
+	else if k = RW_INITIALIZE then call stmt_initialize;
+	else if k = RW_ADD then call stmt_add;
+	else if k = RW_SUBTRACT then call stmt_subtract;
+	else if k = RW_MULTIPLY then call stmt_multiply;
+	else if k = RW_DIVIDE then call stmt_divide;
+	else if k = RW_COMPUTE then call stmt_compute;
+	else if k = RW_IF then call stmt_if;
+	else if k = RW_EVALUATE then call stmt_evaluate;
+	else if k = RW_PERFORM then call stmt_perform;
+	else if k = RW_GO then call stmt_goto;
+	else if k = RW_CALL then call stmt_call;
+	else if k = RW_SET then call stmt_set;
+	else if k = RW_SEARCH then call stmt_search;
+	else if k = RW_DISPLAY then call stmt_display;
+	else if k = RW_ACCEPT then call stmt_accept;
+	else if k = RW_OPEN then call stmt_open;
+	else if k = RW_CLOSE then call stmt_close;
+	else if k = RW_READ then call stmt_read;
+	else if k = RW_WRITE then call stmt_write;
+	else if k = RW_INSPECT then call stmt_inspect;
+	else if k = RW_STRING then call stmt_string;
+	else if k = RW_UNSTRING then call stmt_unstring;
+	else if k = RW_STOP then call stmt_stop;
+	else if k = RW_EXIT then call stmt_exit;
+	else if k = RW_GOBACK then do;
+	     call adv;
+	     call cobol_pir_emit$emit_exit_prog ();
+	end;
+	else if k = RW_CONTINUE then do;
+	     call adv;
+	end;
+	else if k = RW_NEXT then do;
+	     call adv;
+	     if is_rw (RW_SENTENCE) then call adv;
+	     if ^g_has_next_sent then do;
+		g_has_next_sent = "1"b;
+		g_next_sent_lbl = cobol_pir_emit$new_lbl ();
+	     end;
+	     call cobol_pir_emit$emit_jmp (g_next_sent_lbl);
+	end;
+	else do;
+	     call adv;
+	end;
+     end parse_stmt;
+
+/* ========================================================================= */
+/* MOVE & MOVE CORRESPONDING & INITIALIZE                                    */
+/* ========================================================================= */
+
+stmt_move:
+     proc;
+dcl	 1 src_val aligned like cobol_val;
+dcl	 1 dst_ref aligned like cobol_ref;
+dcl	 1 src_ref aligned like cobol_ref;
+dcl	is_corr			bit (1) aligned;
+
+	call adv; /* consume MOVE */
+	is_corr = "0"b;
+	if is_rw (RW_CORRESPONDING) then do;
+	     is_corr = "1"b;
+	     call adv;
+	end;
+
+	if is_corr then do;
+	     call parse_ref (addr (src_ref));
+	     if is_rw (RW_TO) then call adv;
+	     do while (can_start_ref ());
+		call parse_ref (addr (dst_ref));
+		call emit_move_corr (src_ref.dd_id, dst_ref.dd_id);
+	     end;
+	     return;
+	end;
+
+	call parse_rval (addr (src_val));
+	if is_rw (RW_TO) then call adv;
+	do while (can_start_ref ());
+	     call parse_ref (addr (dst_ref));
+	     call cobol_pir_emit$emit_move (addr (src_val), addr (dst_ref));
+	end;
+     end stmt_move;
+
+emit_move_corr:
+     proc (src_grp, dst_grp);
+dcl	src_grp			fixed bin (31);
+dcl	dst_grp			fixed bin (31);
+dcl	sc			fixed bin (31);
+dcl	dc			fixed bin (31);
+dcl	sn			fixed bin (31);
+dcl	 1 s_ref aligned like cobol_ref;
+dcl	 1 d_ref aligned like cobol_ref;
+dcl	 1 s_val aligned like cobol_val;
+
+	if src_grp <= 0 | dst_grp <= 0 then return;
+	sc = cobol_dd$items (src_grp).first_child;
+	do while (sc > 0);
+	     sn = cobol_dd$items (sc).name_len;
+	     if sn > 0 & substr (cobol_dd$items (sc).name, 1, sn) ^= "filler" then do;
+		dc = cobol_dd$items (dst_grp).first_child;
+		do while (dc > 0);
+		     if cobol_dd$items (dc).name_len = sn then do;
+			if substr (cobol_dd$items (dc).name, 1, sn) =
+			   substr (cobol_dd$items (sc).name, 1, sn) then do;
+			     if cobol_dd$items (sc).is_group & cobol_dd$items (dc).is_group then
+				call emit_move_corr (sc, dc);
+			     else if ^cobol_dd$items (sc).is_group & ^cobol_dd$items (dc).is_group then do;
+				call init_ref (addr (s_ref), sc);
+				call init_ref (addr (d_ref), dc);
+				call cobol_pir_emit$load_any (addr (s_ref), addr (s_val));
+				call cobol_pir_emit$emit_move (addr (s_val), addr (d_ref));
+			     end;
+			end;
+		     end;
+		     dc = cobol_dd$items (dc).next_sib;
+		end;
+	     end;
+	     sc = cobol_dd$items (sc).next_sib;
+	end;
+     end emit_move_corr;
+
+stmt_initialize:
+     proc;
+dcl	 1 ref aligned like cobol_ref;
+	call adv;
+	do while (can_start_ref ());
+	     call parse_ref (addr (ref));
+	     call cobol_pir_emit$emit_init_item (addr (ref));
+	end;
+	/* Skip optional REPLACING ... clause */
+	if is_rw (RW_REPLACING) then do;
+	     call adv;
+	     do while (^is_stmt_end ());
+		call adv;
+	     end;
+	end;
+     end stmt_initialize;
+
+/* ========================================================================= */
+/* Arithmetic Statements: ADD, SUBTRACT, MULTIPLY, DIVIDE, COMPUTE           */
+/* ========================================================================= */
+
+stmt_add:
+     proc;
+dcl	 1 sum_v aligned like cobol_val;
+dcl	 1 rhs_v aligned like cobol_val;
+dcl	 1 tmp_v aligned like cobol_val;
+dcl	 1 dst_v aligned like cobol_val;
+dcl	 1 res_v aligned like cobol_val;
+dcl	 1 dst_ref aligned like cobol_ref;
+dcl	rnd			bit (1) aligned;
+dcl	has_se			bit (1) aligned;
+dcl	se_flag			fixed bin (31);
+dcl	se_acc			fixed bin (31);
+dcl	first			bit (1) aligned;
+dcl	has_giving		bit (1) aligned;
+dcl	 1 to_v aligned like cobol_val;
+dcl	has_to_v		bit (1) aligned;
+
+	call adv; /* consume ADD */
+	first = "1"b;
+	do while (^is_eof () & ^is_rw (RW_TO) & ^is_rw (RW_GIVING) & ^is_stmt_end ());
+	     call parse_rval (addr (rhs_v));
+	     if first then do;
+		sum_v = rhs_v;
+		first = "0"b;
+	     end;
+	     else do;
+		call cobol_pir_emit$emit_arith_binop (OP_PLUS, addr (sum_v), addr (rhs_v), addr (tmp_v));
+		sum_v = tmp_v;
+	     end;
+	end;
+
+	has_giving = "0"b;
+	has_to_v = "0"b;
+	se_acc = 0;
+
+	if is_rw (RW_TO) then do;
+	     call adv;
+	     /* Peek ahead to see if GIVING follows: ADD a TO b GIVING c */
+	     if peek_has_giving () then do;
+		call parse_rval (addr (to_v));
+		call cobol_pir_emit$emit_arith_binop (OP_PLUS, addr (sum_v), addr (to_v), addr (tmp_v));
+		sum_v = tmp_v;
+		has_giving = "1"b;
+	     end;
+	     else do;
+		/* ADD a b TO c [ROUNDED] d [ROUNDED] ... */
+		do while (can_start_ref ());
+		     call parse_ref (addr (dst_ref));
+		     rnd = "0"b;
+		     if is_rw (RW_ROUNDED) then do; rnd = "1"b; call adv; end;
+		     call cobol_pir_emit$load_num (addr (dst_ref), addr (dst_v));
+		     call cobol_pir_emit$emit_arith_binop (OP_PLUS, addr (dst_v), addr (sum_v), addr (res_v));
+		     se_flag = cobol_pir_emit$store_num (addr (dst_ref), addr (res_v), rnd, has_size_error_ahead ());
+		     if se_flag > 0 then se_acc = combine_se (se_acc, se_flag);
+		end;
+	     end;
+	end;
+
+	if is_rw (RW_GIVING) then do;
+	     call adv;
+	     do while (can_start_ref ());
+		call parse_ref (addr (dst_ref));
+		rnd = "0"b;
+		if is_rw (RW_ROUNDED) then do; rnd = "1"b; call adv; end;
+		se_flag = cobol_pir_emit$store_num (addr (dst_ref), addr (sum_v), rnd, has_size_error_ahead ());
+		if se_flag > 0 then se_acc = combine_se (se_acc, se_flag);
+	     end;
+	end;
+
+	call handle_size_error_clauses (se_acc, RW_END_ADD);
+     end stmt_add;
+
+stmt_subtract:
+     proc;
+dcl	 1 sub_v aligned like cobol_val;
+dcl	 1 rhs_v aligned like cobol_val;
+dcl	 1 tmp_v aligned like cobol_val;
+dcl	 1 from_v aligned like cobol_val;
+dcl	 1 res_v aligned like cobol_val;
+dcl	 1 dst_ref aligned like cobol_ref;
+dcl	rnd			bit (1) aligned;
+dcl	first			bit (1) aligned;
+dcl	se_flag			fixed bin (31);
+dcl	se_acc			fixed bin (31);
+
+	call adv; /* consume SUBTRACT */
+	first = "1"b;
+	do while (^is_eof () & ^is_rw (RW_FROM) & ^is_stmt_end ());
+	     call parse_rval (addr (rhs_v));
+	     if first then do;
+		sub_v = rhs_v;
+		first = "0"b;
+	     end;
+	     else do;
+		call cobol_pir_emit$emit_arith_binop (OP_PLUS, addr (sub_v), addr (rhs_v), addr (tmp_v));
+		sub_v = tmp_v;
+	     end;
+	end;
+
+	se_acc = 0;
+	if is_rw (RW_FROM) then do;
+	     call adv;
+	     if peek_has_giving () then do;
+		call parse_rval (addr (from_v));
+		call cobol_pir_emit$emit_arith_binop (OP_MINUS, addr (from_v), addr (sub_v), addr (res_v));
+		if is_rw (RW_GIVING) then call adv;
+		do while (can_start_ref ());
+		     call parse_ref (addr (dst_ref));
+		     rnd = "0"b;
+		     if is_rw (RW_ROUNDED) then do; rnd = "1"b; call adv; end;
+		     se_flag = cobol_pir_emit$store_num (addr (dst_ref), addr (res_v), rnd, has_size_error_ahead ());
+		     if se_flag > 0 then se_acc = combine_se (se_acc, se_flag);
+		end;
+	     end;
+	     else do;
+		do while (can_start_ref ());
+		     call parse_ref (addr (dst_ref));
+		     rnd = "0"b;
+		     if is_rw (RW_ROUNDED) then do; rnd = "1"b; call adv; end;
+		     call cobol_pir_emit$load_num (addr (dst_ref), addr (from_v));
+		     call cobol_pir_emit$emit_arith_binop (OP_MINUS, addr (from_v), addr (sub_v), addr (res_v));
+		     se_flag = cobol_pir_emit$store_num (addr (dst_ref), addr (res_v), rnd, has_size_error_ahead ());
+		     if se_flag > 0 then se_acc = combine_se (se_acc, se_flag);
+		end;
+	     end;
+	end;
+
+	call handle_size_error_clauses (se_acc, RW_END_SUBTRACT);
+     end stmt_subtract;
+
+stmt_multiply:
+     proc;
+dcl	 1 a_v aligned like cobol_val;
+dcl	 1 b_v aligned like cobol_val;
+dcl	 1 res_v aligned like cobol_val;
+dcl	 1 dst_ref aligned like cobol_ref;
+dcl	rnd			bit (1) aligned;
+dcl	se_flag			fixed bin (31);
+dcl	se_acc			fixed bin (31);
+
+	call adv; /* consume MULTIPLY */
+	call parse_rval (addr (a_v));
+	if is_rw (RW_BY) then call adv;
+
+	se_acc = 0;
+	if peek_has_giving () then do;
+	     call parse_rval (addr (b_v));
+	     call cobol_pir_emit$emit_arith_binop (OP_MUL, addr (a_v), addr (b_v), addr (res_v));
+	     if is_rw (RW_GIVING) then call adv;
+	     do while (can_start_ref ());
+		call parse_ref (addr (dst_ref));
+		rnd = "0"b;
+		if is_rw (RW_ROUNDED) then do; rnd = "1"b; call adv; end;
+		se_flag = cobol_pir_emit$store_num (addr (dst_ref), addr (res_v), rnd, has_size_error_ahead ());
+		if se_flag > 0 then se_acc = combine_se (se_acc, se_flag);
+	     end;
+	end;
+	else do;
+	     do while (can_start_ref ());
+		call parse_ref (addr (dst_ref));
+		rnd = "0"b;
+		if is_rw (RW_ROUNDED) then do; rnd = "1"b; call adv; end;
+		call cobol_pir_emit$load_num (addr (dst_ref), addr (b_v));
+		call cobol_pir_emit$emit_arith_binop (OP_MUL, addr (a_v), addr (b_v), addr (res_v));
+		se_flag = cobol_pir_emit$store_num (addr (dst_ref), addr (res_v), rnd, has_size_error_ahead ());
+		if se_flag > 0 then se_acc = combine_se (se_acc, se_flag);
+	     end;
+	end;
+
+	call handle_size_error_clauses (se_acc, RW_END_MULTIPLY);
+     end stmt_multiply;
+
+stmt_divide:
+     proc;
+dcl	 1 op1_v aligned like cobol_val;
+dcl	 1 op2_v aligned like cobol_val;
+dcl	 1 num_v aligned like cobol_val;
+dcl	 1 den_v aligned like cobol_val;
+dcl	 1 q_v aligned like cobol_val;
+dcl	 1 prod_v aligned like cobol_val;
+dcl	 1 rem_v aligned like cobol_val;
+dcl	 1 dst_ref aligned like cobol_ref;
+dcl	 1 rem_ref aligned like cobol_ref;
+dcl	is_by			bit (1) aligned;
+dcl	rnd			bit (1) aligned;
+dcl	se_flag			fixed bin (31);
+dcl	se_acc			fixed bin (31);
+dcl	want_se			bit (1) aligned;
+dcl	den_reg			fixed bin (31);
+dcl	z_reg			fixed bin (31);
+dcl	is_div0			fixed bin (31);
+dcl	lbl_ok			fixed bin (31);
+dcl	lbl_done		fixed bin (31);
+dcl	 1 q_loaded aligned like cobol_val;
+dcl	has_q_ref		bit (1) aligned;
+dcl	 1 q_dst_ref aligned like cobol_ref;
+
+	call adv; /* consume DIVIDE */
+	call parse_rval (addr (op1_v));
+	is_by = "0"b;
+	if is_rw (RW_BY) then do; is_by = "1"b; call adv; end;
+	else if is_rw (RW_INTO) then call adv;
+
+	want_se = has_size_error_ahead ();
+	se_acc = 0;
+	has_q_ref = "0"b;
+
+	if is_by | peek_has_giving () then do;
+	     call parse_rval (addr (op2_v));
+	     if is_by then do; num_v = op1_v; den_v = op2_v; end;
+	     else do; num_v = op2_v; den_v = op1_v; end;
+
+	     /* Check division by zero if ON SIZE ERROR is present */
+	     lbl_done = 0;
+	     if want_se then do;
+		den_reg = cobol_pir_emit$val_to_i64 (addr (den_v), den_v.scale);
+		z_reg = cobol_pir_emit$emit_const_i64_reg (0);
+		is_div0 = cobol_pir_emit$emit_i64_cmp_raw (CMP_EQ, den_reg, z_reg);
+		se_acc = is_div0;
+		lbl_ok = cobol_pir_emit$new_lbl ();
+		lbl_done = cobol_pir_emit$new_lbl ();
+		call cobol_pir_emit$emit_br (is_div0, lbl_done, lbl_ok);
+		call cobol_pir_emit$emit_lbl (lbl_ok);
+	     end;
+
+	     call cobol_pir_emit$emit_arith_binop (OP_DIV, addr (num_v), addr (den_v), addr (q_v));
+
+	     if is_rw (RW_GIVING) then call adv;
+	     do while (can_start_ref ());
+		call parse_ref (addr (dst_ref));
+		rnd = "0"b;
+		if is_rw (RW_ROUNDED) then do; rnd = "1"b; call adv; end;
+		se_flag = cobol_pir_emit$store_num (addr (dst_ref), addr (q_v), rnd, want_se);
+		if ^has_q_ref then do;
+		     q_dst_ref = dst_ref;
+		     has_q_ref = "1"b;
+		end;
+	     end;
+
+	     if is_rw (RW_REMAINDER) then do;
+		call adv;
+		call parse_ref (addr (rem_ref));
+		if has_q_ref then do;
+		     call cobol_pir_emit$load_num (addr (q_dst_ref), addr (q_loaded));
+		     call cobol_pir_emit$emit_arith_binop (OP_MUL, addr (q_loaded), addr (den_v), addr (prod_v));
+		     call cobol_pir_emit$emit_arith_binop (OP_MINUS, addr (num_v), addr (prod_v), addr (rem_v));
+		     se_flag = cobol_pir_emit$store_num (addr (rem_ref), addr (rem_v), "0"b, "0"b);
+		end;
+	     end;
+
+	     if want_se then do;
+		call cobol_pir_emit$emit_jmp (lbl_done);
+		call cobol_pir_emit$emit_lbl (lbl_done);
+	     end;
+	end;
+	else do;
+	     /* DIVIDE a INTO b [ROUNDED] ... */
+	     den_v = op1_v;
+	     lbl_done = 0;
+	     if want_se then do;
+		den_reg = cobol_pir_emit$val_to_i64 (addr (den_v), den_v.scale);
+		z_reg = cobol_pir_emit$emit_const_i64_reg (0);
+		is_div0 = cobol_pir_emit$emit_i64_cmp_raw (CMP_EQ, den_reg, z_reg);
+		se_acc = is_div0;
+		lbl_ok = cobol_pir_emit$new_lbl ();
+		lbl_done = cobol_pir_emit$new_lbl ();
+		call cobol_pir_emit$emit_br (is_div0, lbl_done, lbl_ok);
+		call cobol_pir_emit$emit_lbl (lbl_ok);
+	     end;
+	     do while (can_start_ref ());
+		call parse_ref (addr (dst_ref));
+		rnd = "0"b;
+		if is_rw (RW_ROUNDED) then do; rnd = "1"b; call adv; end;
+		call cobol_pir_emit$load_num (addr (dst_ref), addr (num_v));
+		call cobol_pir_emit$emit_arith_binop (OP_DIV, addr (num_v), addr (den_v), addr (q_v));
+		se_flag = cobol_pir_emit$store_num (addr (dst_ref), addr (q_v), rnd, want_se);
+	     end;
+	     if want_se then do;
+		call cobol_pir_emit$emit_jmp (lbl_done);
+		call cobol_pir_emit$emit_lbl (lbl_done);
+	     end;
+	end;
+
+	call handle_size_error_clauses (se_acc, RW_END_DIVIDE);
+     end stmt_divide;
+
+stmt_compute:
+     proc;
+dcl	 1 dsts (1:16) aligned like cobol_ref;
+dcl	rnds (1:16)		bit (1) aligned;
+dcl	ndsts			fixed bin (31);
+dcl	 1 res_v aligned like cobol_val;
+dcl	di			fixed bin (31);
+dcl	se_flag			fixed bin (31);
+dcl	se_acc			fixed bin (31);
+
+	call adv; /* consume COMPUTE */
+	ndsts = 0;
+	do while (can_start_ref ());
+	     if ndsts < 16 then do;
+		ndsts = ndsts + 1;
+		call parse_ref (addr (dsts (ndsts)));
+		rnds (ndsts) = "0"b;
+		if is_rw (RW_ROUNDED) then do;
+		     rnds (ndsts) = "1"b;
+		     call adv;
+		end;
+	     end;
+	     else call adv;
+	end;
+
+	if (cur_kind () = TOK_OP & cobol_toks$t (cobol_toks$pos).sub = OP_EQ) | is_rw (RW_EQUAL) then
+	     call adv;
+
+	call parse_expr (addr (res_v));
+
+	se_acc = 0;
+	do di = 1 to ndsts;
+	     se_flag = cobol_pir_emit$store_num (addr (dsts (di)), addr (res_v), rnds (di), has_size_error_ahead ());
+	     if se_flag > 0 then se_acc = combine_se (se_acc, se_flag);
+	end;
+
+	call handle_size_error_clauses (se_acc, RW_END_COMPUTE);
+     end stmt_compute;
+
+combine_se:
+     proc (acc, flg) returns (fixed bin (31));
+dcl	acc			fixed bin (31);
+dcl	flg			fixed bin (31);
+	if acc = 0 then return (flg);
+	return (cobol_pir_emit$emit_i1_binop (2, acc, flg)); /* OR */
+     end combine_se;
+
+has_size_error_ahead:
+     proc returns (bit (1) aligned);
+dcl	p			fixed bin (31);
+dcl	k			fixed bin (31);
+dcl	s			fixed bin (31);
+	p = cobol_toks$pos;
+	do while (p < g_pd_end_pos);
+	     k = cobol_toks$t (p).kind;
+	     s = cobol_toks$t (p).sub;
+	     if k = TOK_PUNCT & s = PUNC_PERIOD then return ("0"b);
+	     if k = TOK_RESWD then do;
+		if s = RW_SIZE then return ("1"b);
+		if (s >= RW_END_IF & s <= RW_END_DISPLAY) | cobol_reswd_table$is_verb (s) then
+		     return ("0"b);
+	     end;
+	     p = p + 1;
+	end;
+	return ("0"b);
+     end has_size_error_ahead;
+
+peek_has_giving:
+     proc returns (bit (1) aligned);
+dcl	p			fixed bin (31);
+dcl	k			fixed bin (31);
+dcl	s			fixed bin (31);
+	p = cobol_toks$pos;
+	do while (p < g_pd_end_pos);
+	     k = cobol_toks$t (p).kind;
+	     s = cobol_toks$t (p).sub;
+	     if k = TOK_PUNCT & s = PUNC_PERIOD then return ("0"b);
+	     if k = TOK_RESWD then do;
+		if s = RW_GIVING then return ("1"b);
+		if s = RW_SIZE | s = RW_ON | s = RW_NOT |
+		   (s >= RW_END_IF & s <= RW_END_DISPLAY) | cobol_reswd_table$is_verb (s) then
+		     return ("0"b);
+	     end;
+	     p = p + 1;
+	end;
+	return ("0"b);
+     end peek_has_giving;
+
+handle_size_error_clauses:
+     proc (se_reg, end_kw);
+dcl	se_reg			fixed bin (31);
+dcl	end_kw			fixed bin (31);
+dcl	lbl_se			fixed bin (31);
+dcl	lbl_not_se		fixed bin (31);
+dcl	lbl_done		fixed bin (31);
+dcl	has_on			bit (1) aligned;
+dcl	has_not			bit (1) aligned;
+
+	has_on = (is_rw (RW_ON) & peek_rw (1) = RW_SIZE) | is_rw (RW_SIZE);
+	has_not = is_rw (RW_NOT) & (peek_rw (1) = RW_ON | peek_rw (1) = RW_SIZE);
+
+	if ^has_on & ^has_not then do;
+	     if is_rw (end_kw) then call adv;
+	     return;
+	end;
+
+	lbl_se = cobol_pir_emit$new_lbl ();
+	lbl_not_se = cobol_pir_emit$new_lbl ();
+	lbl_done = cobol_pir_emit$new_lbl ();
+
+	if se_reg > 0 then
+	     call cobol_pir_emit$emit_br (se_reg, lbl_se, lbl_not_se);
+	else
+	     call cobol_pir_emit$emit_jmp (lbl_not_se);
+
+	call cobol_pir_emit$emit_lbl (lbl_se);
+	if has_on then do;
+	     if is_rw (RW_ON) then call adv;
+	     if is_rw (RW_SIZE) then call adv;
+	     if is_rw (RW_ERROR) then call adv;
+	     call parse_stmt_block ("0"b, "0"b, end_kw);
+	end;
+	call cobol_pir_emit$emit_jmp (lbl_done);
+
+	call cobol_pir_emit$emit_lbl (lbl_not_se);
+	if is_rw (RW_NOT) & (peek_rw (1) = RW_ON | peek_rw (1) = RW_SIZE) then do;
+	     call adv;
+	     if is_rw (RW_ON) then call adv;
+	     if is_rw (RW_SIZE) then call adv;
+	     if is_rw (RW_ERROR) then call adv;
+	     call parse_stmt_block ("0"b, "0"b, end_kw);
+	end;
+	call cobol_pir_emit$emit_jmp (lbl_done);
+	call cobol_pir_emit$emit_lbl (lbl_done);
+
+	if is_rw (end_kw) then call adv;
+     end handle_size_error_clauses;
+
+/* ========================================================================= */
+/* IF / ELSE / END-IF                                                        */
+/* ========================================================================= */
+
+stmt_if:
+     proc;
+dcl	cond_reg		fixed bin (31);
+dcl	lbl_then		fixed bin (31);
+dcl	lbl_else		fixed bin (31);
+dcl	lbl_end			fixed bin (31);
+
+	call adv; /* consume IF */
+	cond_reg = parse_cond ();
+	if is_rw (RW_THEN) then call adv;
+
+	lbl_then = cobol_pir_emit$new_lbl ();
+	lbl_else = cobol_pir_emit$new_lbl ();
+	lbl_end = cobol_pir_emit$new_lbl ();
+
+	call cobol_pir_emit$emit_br (cond_reg, lbl_then, lbl_else);
+	call cobol_pir_emit$emit_lbl (lbl_then);
+	call parse_stmt_block ("1"b, "0"b, RW_END_IF);
+	call cobol_pir_emit$emit_jmp (lbl_end);
+
+	call cobol_pir_emit$emit_lbl (lbl_else);
+	if is_rw (RW_ELSE) then do;
+	     call adv;
+	     call parse_stmt_block ("0"b, "0"b, RW_END_IF);
+	end;
+	call cobol_pir_emit$emit_jmp (lbl_end);
+	call cobol_pir_emit$emit_lbl (lbl_end);
+
+	if is_rw (RW_END_IF) then call adv;
+     end stmt_if;
+
+/* ========================================================================= */
+/* EVALUATE / WHEN / WHEN OTHER / END-EVALUATE                               */
+/* ========================================================================= */
+
+stmt_evaluate:
+     proc;
+dcl	 1 subjs (1:8) aligned like cobol_val;
+dcl	subj_is_true (1:8)	bit (1) aligned;
+dcl	subj_is_false (1:8)	bit (1) aligned;
+dcl	nsubj			fixed bin (31);
+dcl	lbl_end			fixed bin (31);
+dcl	lbl_next_when		fixed bin (31);
+dcl	lbl_body		fixed bin (31);
+dcl	si			fixed bin (31);
+dcl	c_reg			fixed bin (31);
+dcl	one_c			fixed bin (31);
+dcl	 1 w_val aligned like cobol_val;
+dcl	 1 w_hi aligned like cobol_val;
+dcl	c1			fixed bin (31);
+dcl	c2			fixed bin (31);
+dcl	is_not			bit (1) aligned;
+dcl	is_other		bit (1) aligned;
+
+	call adv; /* consume EVALUATE */
+	nsubj = 0;
+	do while (^is_eof () & ^is_rw (RW_WHEN) & ^is_period ());
+	     if nsubj < 8 then do;
+		nsubj = nsubj + 1;
+		subj_is_true (nsubj) = "0"b;
+		subj_is_false (nsubj) = "0"b;
+		if is_rw (RW_TRUE) then do;
+		     subj_is_true (nsubj) = "1"b;
+		     call adv;
+		end;
+		else if is_rw (RW_FALSE) then do;
+		     subj_is_false (nsubj) = "1"b;
+		     call adv;
+		end;
+		else
+		     call parse_expr (addr (subjs (nsubj)));
+	     end;
+	     if is_rw (RW_ALSO) then call adv;
+	     else go to ev_subjs_done;
+	end;
+ev_subjs_done:
+
+	lbl_end = cobol_pir_emit$new_lbl ();
+
+	do while (is_rw (RW_WHEN));
+	     lbl_body = cobol_pir_emit$new_lbl ();
+	     lbl_next_when = cobol_pir_emit$new_lbl ();
+	     is_other = "0"b;
+
+	     /* Multiple consecutive WHEN headers can share one body */
+	     c_reg = 0;
+	     do while (is_rw (RW_WHEN));
+		call adv; /* consume WHEN */
+		if is_rw (RW_OTHER) then do;
+		     call adv;
+		     is_other = "1"b;
+		end;
+		else do;
+		     one_c = 0;
+		     do si = 1 to nsubj;
+			if si > 1 then do;
+			     if is_rw (RW_ALSO) then call adv;
+			end;
+			if is_rw (RW_ANY) then do;
+			     call adv;
+			     /* always matches */
+			end;
+			else if subj_is_true (si) then do;
+			     c1 = parse_cond ();
+			     if one_c = 0 then one_c = c1;
+			     else one_c = cobol_pir_emit$emit_i1_binop (1, one_c, c1);
+			end;
+			else if subj_is_false (si) then do;
+			     c1 = cobol_pir_emit$emit_i1_not (parse_cond ());
+			     if one_c = 0 then one_c = c1;
+			     else one_c = cobol_pir_emit$emit_i1_binop (1, one_c, c1);
+			end;
+			else do;
+			     is_not = "0"b;
+			     if is_rw (RW_NOT) then do; is_not = "1"b; call adv; end;
+			     call parse_expr (addr (w_val));
+			     if is_rw (RW_THRU) then do;
+				call adv;
+				call parse_expr (addr (w_hi));
+				c1 = cobol_pir_emit$emit_cmp (CMP_GE, addr (subjs (si)), addr (w_val));
+				c2 = cobol_pir_emit$emit_cmp (CMP_LE, addr (subjs (si)), addr (w_hi));
+				c1 = cobol_pir_emit$emit_i1_binop (1, c1, c2);
+			     end;
+			     else do;
+				c1 = cobol_pir_emit$emit_cmp (CMP_EQ, addr (subjs (si)), addr (w_val));
+			     end;
+			     if is_not then c1 = cobol_pir_emit$emit_i1_not (c1);
+			     if one_c = 0 then one_c = c1;
+			     else one_c = cobol_pir_emit$emit_i1_binop (1, one_c, c1);
+			end;
+		     end;
+		     if one_c = 0 then is_other = "1"b;
+		     else if c_reg = 0 then c_reg = one_c;
+		     else c_reg = cobol_pir_emit$emit_i1_binop (2, c_reg, one_c);
+		end;
+	     end;
+
+	     if is_other | c_reg = 0 then
+		call cobol_pir_emit$emit_jmp (lbl_body);
+	     else
+		call cobol_pir_emit$emit_br (c_reg, lbl_body, lbl_next_when);
+
+	     call cobol_pir_emit$emit_lbl (lbl_body);
+	     call parse_stmt_block ("0"b, "1"b, RW_END_EVALUATE);
+	     call cobol_pir_emit$emit_jmp (lbl_end);
+	     call cobol_pir_emit$emit_lbl (lbl_next_when);
+	end;
+
+	call cobol_pir_emit$emit_jmp (lbl_end);
+	call cobol_pir_emit$emit_lbl (lbl_end);
+	if is_rw (RW_END_EVALUATE) then call adv;
+     end stmt_evaluate;
+
+/* ========================================================================= */
+/* PERFORM (Out-of-Line, THRU, Inline, TIMES, UNTIL, VARYING, AFTER)         */
+/* ========================================================================= */
+
+stmt_perform:
+     proc;
+dcl	is_out			bit (1) aligned;
+dcl	p1_id			fixed bin (31);
+dcl	p2_id			fixed bin (31);
+dcl	site_id			fixed bin (31);
+dcl	test_after		bit (1) aligned;
+dcl	 1 n_val aligned like cobol_val;
+dcl	n_reg			fixed bin (31);
+dcl	 1 cnt_ref aligned like cobol_ref;
+dcl	lbl_cond		fixed bin (31);
+dcl	lbl_body		fixed bin (31);
+dcl	lbl_step		fixed bin (31);
+dcl	lbl_end			fixed bin (31);
+dcl	c_reg			fixed bin (31);
+dcl	i_alloca		fixed bin (31);
+dcl	 1 v_refs (1:4) aligned like cobol_ref;
+dcl	 1 v_from (1:4) aligned like cobol_val;
+dcl	 1 v_by (1:4) aligned like cobol_val;
+dcl	v_cond_pos (1:4)	fixed bin (31);
+dcl	nv			fixed bin (31);
+dcl	vi			fixed bin (31);
+dcl	saved_p			fixed bin (31);
+dcl	body_pos		fixed bin (31);
+dcl	lbl_vc (1:4)		fixed bin (31);
+dcl	lbl_vs (1:4)		fixed bin (31);
+dcl	lbl_ve (1:4)		fixed bin (31);
+dcl	 1 cur_v aligned like cobol_val;
+dcl	 1 nxt_v aligned like cobol_val;
+dcl	dummy_se		fixed bin (31);
+
+	call adv; /* consume PERFORM */
+
+	is_out = "0"b;
+	p1_id = 0; p2_id = 0; site_id = 0;
+
+	/* Check if out-of-line PERFORM para [THRU para2] */
+	if (cur_kind () = TOK_USERWORD | cur_kind () = TOK_NUMLIT) & ^is_times_ahead () then do;
+	     p1_id = find_para_by_name (cobol_lex$get_text (cobol_toks$pos));
+	     if p1_id > 0 then do;
+		is_out = "1"b;
+		call adv;
+		p2_id = p1_id;
+		if is_rw (RW_THRU) then do;
+		     call adv;
+		     if cur_kind () = TOK_USERWORD | cur_kind () = TOK_NUMLIT then do;
+			p2_id = find_para_by_name (cobol_lex$get_text (cobol_toks$pos));
+			if p2_id = 0 then p2_id = p1_id;
+			call adv;
+		     end;
+		end;
+		if cobol_paras$p (p2_id).is_section then
+		     p2_id = cobol_paras$p (p2_id).end_para;
+		g_perf_cursor = g_perf_cursor + 1;
+		site_id = g_perf_cursor;
+	     end;
+	end;
+
+	/* Optional WITH TEST BEFORE | AFTER */
+	test_after = "0"b;
+	if is_rw (RW_WITH) then call adv;
+	if is_rw (RW_TEST) then do;
+	     call adv;
+	     if is_rw (RW_AFTER) then do; test_after = "1"b; call adv; end;
+	     else if is_rw (RW_BEFORE) then call adv;
+	end;
+
+	/* Form 1: PERFORM [p1 [THRU p2]] VARYING ... [AFTER ...] */
+	if is_rw (RW_VARYING) then do;
+	     nv = 0;
+	     do while ((is_rw (RW_VARYING) | is_rw (RW_AFTER)) & nv < 4);
+		call adv;
+		nv = nv + 1;
+		call parse_ref (addr (v_refs (nv)));
+		if is_rw (RW_FROM) then call adv;
+		call parse_rval (addr (v_from (nv)));
+		if is_rw (RW_BY) then call adv;
+		call parse_rval (addr (v_by (nv)));
+		if is_rw (RW_UNTIL) then call adv;
+		v_cond_pos (nv) = cobol_toks$pos;
+		call skip_cond_tokens;
+	     end;
+
+	     do vi = 1 to nv;
+		lbl_vc (vi) = cobol_pir_emit$new_lbl ();
+		lbl_vs (vi) = cobol_pir_emit$new_lbl ();
+		lbl_ve (vi) = cobol_pir_emit$new_lbl ();
+	     end;
+	     lbl_body = cobol_pir_emit$new_lbl ();
+
+	     /* Emit nested loop headers 1..nv */
+	     do vi = 1 to nv;
+		dummy_se = cobol_pir_emit$store_num (addr (v_refs (vi)), addr (v_from (vi)), "0"b, "0"b);
+		if test_after & vi = nv then
+		     call cobol_pir_emit$emit_jmp (lbl_body);
+		else
+		     call cobol_pir_emit$emit_jmp (lbl_vc (vi));
+
+		call cobol_pir_emit$emit_lbl (lbl_vc (vi));
+		saved_p = cobol_toks$pos;
+		cobol_toks$pos = v_cond_pos (vi);
+		c_reg = parse_cond ();
+		cobol_toks$pos = saved_p;
+		if vi < nv then do;
+		     /* If outer condition false, fall into next level's init block */
+		     lbl_step = cobol_pir_emit$new_lbl ();
+		     call cobol_pir_emit$emit_br (c_reg, lbl_ve (vi), lbl_step);
+		     call cobol_pir_emit$emit_lbl (lbl_step);
+		end;
+		else do;
+		     call cobol_pir_emit$emit_br (c_reg, lbl_ve (vi), lbl_body);
+		end;
+	     end;
+
+	     /* Loop body */
+	     call cobol_pir_emit$emit_lbl (lbl_body);
+	     if is_out then
+		call cobol_pir_emit$emit_perform_call (p1_id, p2_id, site_id);
+	     else do;
+		call parse_stmt_block ("0"b, "0"b, RW_END_PERFORM);
+		if is_rw (RW_END_PERFORM) then call adv;
+	     end;
+	     call cobol_pir_emit$emit_jmp (lbl_vs (nv));
+
+	     /* Emit steps & exits from innermost nv down to 1 */
+	     do vi = nv to 1 by -1;
+		call cobol_pir_emit$emit_lbl (lbl_vs (vi));
+		call cobol_pir_emit$load_num (addr (v_refs (vi)), addr (cur_v));
+		call cobol_pir_emit$emit_arith_binop (OP_PLUS, addr (cur_v), addr (v_by (vi)), addr (nxt_v));
+		dummy_se = cobol_pir_emit$store_num (addr (v_refs (vi)), addr (nxt_v), "0"b, "0"b);
+		call cobol_pir_emit$emit_jmp (lbl_vc (vi));
+
+		call cobol_pir_emit$emit_lbl (lbl_ve (vi));
+		if vi > 1 then
+		     call cobol_pir_emit$emit_jmp (lbl_vs (vi - 1));
+	     end;
+	     return;
+	end;
+
+	/* Form 2: PERFORM [p1 [THRU p2]] UNTIL cond */
+	if is_rw (RW_UNTIL) then do;
+	     call adv;
+	     lbl_cond = cobol_pir_emit$new_lbl ();
+	     lbl_body = cobol_pir_emit$new_lbl ();
+	     lbl_end = cobol_pir_emit$new_lbl ();
+	     if test_after then
+		call cobol_pir_emit$emit_jmp (lbl_body);
+	     else
+		call cobol_pir_emit$emit_jmp (lbl_cond);
+
+	     call cobol_pir_emit$emit_lbl (lbl_cond);
+	     c_reg = parse_cond ();
+	     call cobol_pir_emit$emit_br (c_reg, lbl_end, lbl_body);
+
+	     call cobol_pir_emit$emit_lbl (lbl_body);
+	     if is_out then
+		call cobol_pir_emit$emit_perform_call (p1_id, p2_id, site_id);
+	     else do;
+		call parse_stmt_block ("0"b, "0"b, RW_END_PERFORM);
+		if is_rw (RW_END_PERFORM) then call adv;
+	     end;
+	     call cobol_pir_emit$emit_jmp (lbl_cond);
+	     call cobol_pir_emit$emit_lbl (lbl_end);
+	     return;
+	end;
+
+	/* Form 3: PERFORM [p1 [THRU p2]] n TIMES */
+	if is_times_ahead () then do;
+	     call parse_rval (addr (n_val));
+	     if is_rw (RW_TIMES) then call adv;
+	     n_reg = cobol_pir_emit$val_to_i64 (addr (n_val), 0);
+	     call emit_perform_times (n_reg, is_out, p1_id, p2_id, site_id);
+	     return;
+	end;
+
+	/* Form 4: Simple out-of-line PERFORM p1 [THRU p2] or inline PERFORM ... END-PERFORM */
+	if is_out then do;
+	     call cobol_pir_emit$emit_perform_call (p1_id, p2_id, site_id);
+	end;
+	else do;
+	     call parse_stmt_block ("0"b, "0"b, RW_END_PERFORM);
+	     if is_rw (RW_END_PERFORM) then call adv;
+	end;
+perf_done_lbl:
+     end stmt_perform;
+
+/* Clean recursive implementation of PERFORM VARYING [AFTER ...] */
+/* Let's wire this properly right after we check stmt_perform above! */
+emit_perform_times:
+     proc (n_reg, is_out, p1_id, p2_id, site_id);
+dcl	n_reg			fixed bin (31);
+dcl	is_out			bit (1) aligned;
+dcl	p1_id			fixed bin (31);
+dcl	p2_id			fixed bin (31);
+dcl	site_id			fixed bin (31);
+dcl	lbl_cond		fixed bin (31);
+dcl	lbl_body		fixed bin (31);
+dcl	lbl_end			fixed bin (31);
+dcl	cnt_dd			fixed bin (31);
+dcl	 1 cnt_ref aligned like cobol_ref;
+dcl	 1 v_zero aligned like cobol_val;
+dcl	 1 v_one aligned like cobol_val;
+dcl	 1 v_cur aligned like cobol_val;
+dcl	 1 v_nxt aligned like cobol_val;
+dcl	cur_r			fixed bin (31);
+dcl	cmp_r			fixed bin (31);
+dcl	dse			fixed bin (31);
+
+	/* Allocate a scratch temporary DD counter via emit_temp_loop */
+	lbl_cond = cobol_pir_emit$new_lbl ();
+	lbl_body = cobol_pir_emit$new_lbl ();
+	lbl_end = cobol_pir_emit$new_lbl ();
+
+	/* Use a depth-indexed anonymous temp slot (-1..-16 handled by cobol_pir_emit!) */
+	g_temp_depth = g_temp_depth + 1;
+	cnt_dd = -g_temp_depth;
+	if cnt_dd < -16 then cnt_dd = -16;
+	call init_ref (addr (cnt_ref), cnt_dd);
+	v_zero.kind = CV_CONST_I64; v_zero.ival = 0; v_zero.scale = 0; v_zero.is_num = "1"b;
+	v_one.kind = CV_CONST_I64; v_one.ival = 1; v_one.scale = 0; v_one.is_num = "1"b;
+	dse = cobol_pir_emit$store_num (addr (cnt_ref), addr (v_zero), "0"b, "0"b);
+	call cobol_pir_emit$emit_jmp (lbl_cond);
+
+	call cobol_pir_emit$emit_lbl (lbl_cond);
+	call cobol_pir_emit$load_num (addr (cnt_ref), addr (v_cur));
+	cur_r = cobol_pir_emit$val_to_i64 (addr (v_cur), 0);
+	cmp_r = cobol_pir_emit$emit_i64_cmp_raw (CMP_LT, cur_r, n_reg);
+	call cobol_pir_emit$emit_br (cmp_r, lbl_body, lbl_end);
+
+	call cobol_pir_emit$emit_lbl (lbl_body);
+	if is_out then
+	     call cobol_pir_emit$emit_perform_call (p1_id, p2_id, site_id);
+	else do;
+	     call parse_stmt_block ("0"b, "0"b, RW_END_PERFORM);
+	     if is_rw (RW_END_PERFORM) then call adv;
+	end;
+	call cobol_pir_emit$load_num (addr (cnt_ref), addr (v_cur));
+	call cobol_pir_emit$emit_arith_binop (OP_PLUS, addr (v_cur), addr (v_one), addr (v_nxt));
+	dse = cobol_pir_emit$store_num (addr (cnt_ref), addr (v_nxt), "0"b, "0"b);
+	call cobol_pir_emit$emit_jmp (lbl_cond);
+
+	call cobol_pir_emit$emit_lbl (lbl_end);
+	g_temp_depth = g_temp_depth - 1;
+     end emit_perform_times;
+
+is_times_ahead:
+     proc returns (bit (1) aligned);
+dcl	p			fixed bin (31);
+dcl	k			fixed bin (31);
+	/* Look past a single numeric literal or identifier (plus optional qualifiers/subscripts) for TIMES */
+	p = cobol_toks$pos;
+	if p >= g_pd_end_pos then return ("0"b);
+	k = cobol_toks$t (p).kind;
+	if k ^= TOK_NUMLIT & k ^= TOK_USERWORD then return ("0"b);
+	p = p + 1;
+	/* Skip optional OF/IN qualifiers and (subscripts) */
+	do while (p < g_pd_end_pos);
+	     if cobol_toks$t (p).kind = TOK_RESWD & cobol_toks$t (p).sub = RW_TIMES then
+		return ("1"b);
+	     if cobol_toks$t (p).kind = TOK_PUNCT & cobol_toks$t (p).sub = PUNC_LPAREN then do;
+		p = p + 1;
+		do while (p < g_pd_end_pos & ^(cobol_toks$t (p).kind = TOK_PUNCT & cobol_toks$t (p).sub = PUNC_RPAREN));
+		     p = p + 1;
+		end;
+		p = p + 1;
+	     end;
+	     else if cobol_toks$t (p).kind = TOK_RESWD &
+		     (cobol_toks$t (p).sub = RW_OF | cobol_toks$t (p).sub = RW_IN) then
+		p = p + 2;
+	     else
+		return ("0"b);
+	end;
+	return ("0"b);
+     end is_times_ahead;
+
+skip_cond_tokens:
+     proc;
+dcl	dep			fixed bin (31);
+dcl	k			fixed bin (31);
+dcl	s			fixed bin (31);
+	dep = 0;
+	do while (cobol_toks$pos < g_pd_end_pos);
+	     k = cur_kind ();
+	     s = cobol_toks$t (cobol_toks$pos).sub;
+	     if k = TOK_PUNCT then do;
+		if s = PUNC_PERIOD & dep = 0 then return;
+		if s = PUNC_LPAREN then dep = dep + 1;
+		else if s = PUNC_RPAREN then do;
+		     if dep = 0 then return;
+		     dep = dep - 1;
+		end;
+	     end;
+	     else if k = TOK_RESWD & dep = 0 then do;
+		if s = RW_AFTER | s = RW_END_PERFORM | s = RW_THEN | s = RW_ELSE |
+		   cobol_reswd_table$is_verb (s) then
+		     return;
+	     end;
+	     call adv;
+	end;
+     end skip_cond_tokens;
+
+/* ========================================================================= */
+/* GO TO & GO TO ... DEPENDING ON                                            */
+/* ========================================================================= */
+
+stmt_goto:
+     proc;
+dcl	targets (64)		fixed bin (31);
+dcl	nt			fixed bin (31);
+dcl	pid			fixed bin (31);
+dcl	 1 idx_v aligned like cobol_val;
+dcl	idx_r			fixed bin (31);
+
+	call adv; /* consume GO */
+	if is_rw (RW_TO) then call adv;
+
+	nt = 0;
+	do while (cur_kind () = TOK_USERWORD | cur_kind () = TOK_NUMLIT);
+	     pid = find_para_by_name (cobol_lex$get_text (cobol_toks$pos));
+	     if pid = 0 then go to gt_done_list;
+	     call adv;
+	     if nt < 64 then do;
+		nt = nt + 1;
+		targets (nt) = pid;
+	     end;
+	end;
+gt_done_list:
+	if is_rw (RW_DEPENDING) then do;
+	     call adv;
+	     if is_rw (RW_ON) then call adv;
+	     call parse_rval (addr (idx_v));
+	     idx_r = cobol_pir_emit$val_to_i64 (addr (idx_v), 0);
+	     call cobol_pir_emit$emit_goto_dep (idx_r, nt, targets);
+	end;
+	else if nt >= 1 then do;
+	     call cobol_pir_emit$emit_jmp (-targets (1)); /* negative = para label! */
+	end;
+     end stmt_goto;
+
+/* ========================================================================= */
+/* CALL "subprog" USING ... [RETURNING ...]                                  */
+/* ========================================================================= */
+
+stmt_call:
+     proc;
+dcl	cname			char (64) varying;
+dcl	nargs			fixed bin (31);
+dcl	arg_regs (32)		fixed bin (31);
+dcl	arg_modes (32)		fixed bin (31);
+dcl	arg_ptrs (32)		ptr;
+dcl	cur_mode		fixed bin (31);
+dcl	 1 aref aligned like cobol_ref;
+dcl	 1 aval aligned like cobol_val;
+dcl	 1 ret_ref aligned like cobol_ref;
+dcl	has_ret			bit (1) aligned;
+dcl	 1 rc_ref aligned like cobol_ref;
+dcl	 1 rc_val aligned like cobol_val;
+dcl	dse			fixed bin (31);
+
+	call adv; /* consume CALL */
+	cname = "";
+	if cur_kind () = TOK_ALPHALIT | cur_kind () = TOK_USERWORD then do;
+	     cname = cobol_lex$get_text (cobol_toks$pos);
+	     call adv;
+	end;
+
+	nargs = 0;
+	cur_mode = 1; /* 1=BY REFERENCE, 2=BY CONTENT, 3=BY VALUE */
+	if is_rw (RW_USING) then do;
+	     call adv;
+	     do while (^is_eof () & ^is_period () & ^is_rw (RW_RETURNING) &
+		     ^is_rw (RW_END_CALL) & ^is_rw (RW_ON) & ^is_rw (RW_NOT) &
+		     ^is_any_scope_end ());
+		if is_rw (RW_BY) then call adv;
+		if is_rw (RW_REFERENCE) then do; cur_mode = 1; call adv; end;
+		else if is_rw (RW_CONTENT) then do; cur_mode = 2; call adv; end;
+		else if is_rw (RW_VALUE) then do; cur_mode = 3; call adv; end;
+		else if is_rw (RW_OMITTED) then do; call adv; end;
+		else if cur_kind () = TOK_RESWD & cobol_reswd_table$is_verb (cobol_toks$t (cobol_toks$pos).sub) then
+		     go to call_args_done;
+		else do;
+		     if nargs < 32 then do;
+			nargs = nargs + 1;
+			arg_modes (nargs) = cur_mode;
+			if cur_mode = 1 & can_start_ref () then do;
+			     call parse_ref (addr (aref));
+			     arg_regs (nargs) = cobol_pir_emit$prep_call_arg (1, addr (aref), addr (aval));
+			end;
+			else do;
+			     /* BY CONTENT or BY VALUE or literal */
+			     call parse_rval (addr (aval));
+			     arg_regs (nargs) = cobol_pir_emit$prep_call_arg (cur_mode, addr (aref), addr (aval));
+			end;
+		     end;
+		     else call adv;
+		end;
+	     end;
+	end;
+call_args_done:
+	has_ret = "0"b;
+	if is_rw (RW_RETURNING) then do;
+	     call adv;
+	     call parse_ref (addr (ret_ref));
+	     has_ret = "1"b;
+	end;
+
+	call cobol_pir_emit$emit_call (cname, nargs, arg_regs, arg_modes, arg_ptrs);
+
+	if has_ret then do;
+	     call init_ref (addr (rc_ref), 0);
+	     rc_ref.is_return_code = "1"b;
+	     call cobol_pir_emit$load_num (addr (rc_ref), addr (rc_val));
+	     dse = cobol_pir_emit$store_num (addr (ret_ref), addr (rc_val), "0"b, "0"b);
+	end;
+
+	if is_rw (RW_END_CALL) then call adv;
+     end stmt_call;
+
+/* ========================================================================= */
+/* SET Statement                                                             */
+/* ========================================================================= */
+
+stmt_set:
+     proc;
+dcl	 1 refs (1:16) aligned like cobol_ref;
+dcl	nrefs			fixed bin (31);
+dcl	 1 val aligned like cobol_val;
+dcl	 1 cur_v aligned like cobol_val;
+dcl	 1 res_v aligned like cobol_val;
+dcl	ri			fixed bin (31);
+dcl	op			fixed bin (31);
+dcl	par_dd			fixed bin (31);
+dcl	 1 par_ref aligned like cobol_ref;
+dcl	cid			fixed bin (31);
+dcl	dse			fixed bin (31);
+
+	call adv; /* consume SET */
+	nrefs = 0;
+	do while (can_start_ref ());
+	     if nrefs < 16 then do;
+		nrefs = nrefs + 1;
+		call parse_ref (addr (refs (nrefs)));
+	     end;
+	     else call adv;
+	end;
+
+	if is_rw (RW_TO) then do;
+	     call adv;
+	     if is_rw (RW_TRUE) then do;
+		call adv;
+		/* SET cond-88 TO TRUE -> move first VALUE of level-88 to parent */
+		do ri = 1 to nrefs;
+		     if refs (ri).dd_id > 0 then do;
+			if cobol_dd$items (refs (ri).dd_id).level = 88 then do;
+			     par_dd = cobol_dd$items (refs (ri).dd_id).parent;
+			     cid = cobol_dd$items (refs (ri).dd_id).cond_first;
+			     if par_dd > 0 & cid > 0 then do;
+				call init_ref (addr (par_ref), par_dd);
+				call cond88_lo_to_val (cid, addr (val));
+				call cobol_pir_emit$emit_move (addr (val), addr (par_ref));
+			     end;
+			end;
+		     end;
+		end;
+	     end;
+	     else do;
+		call parse_rval (addr (val));
+		do ri = 1 to nrefs;
+		     call cobol_pir_emit$emit_move (addr (val), addr (refs (ri)));
+		end;
+	     end;
+	end;
+	else if is_rw (RW_UP) | is_rw (RW_DOWN) then do;
+	     if is_rw (RW_UP) then op = OP_PLUS;
+	     else op = OP_MINUS;
+	     call adv;
+	     if is_rw (RW_BY) then call adv;
+	     call parse_rval (addr (val));
+	     do ri = 1 to nrefs;
+		call cobol_pir_emit$load_num (addr (refs (ri)), addr (cur_v));
+		call cobol_pir_emit$emit_arith_binop (op, addr (cur_v), addr (val), addr (res_v));
+		dse = cobol_pir_emit$store_num (addr (refs (ri)), addr (res_v), "0"b, "0"b);
+	     end;
+	end;
+     end stmt_set;
+
+/* ========================================================================= */
+/* SEARCH & SEARCH ALL                                                       */
+/* ========================================================================= */
+
+stmt_search:
+     proc;
+dcl	is_all			bit (1) aligned;
+dcl	tbl_dd			fixed bin (31);
+dcl	 1 idx_ref aligned like cobol_ref;
+dcl	has_idx			bit (1) aligned;
+dcl	max_n			fixed bin (31);
+dcl	lbl_loop		fixed bin (31);
+dcl	lbl_at_end		fixed bin (31);
+dcl	lbl_check		fixed bin (31);
+dcl	lbl_found		fixed bin (31);
+dcl	lbl_next_w		fixed bin (31);
+dcl	lbl_step		fixed bin (31);
+dcl	lbl_done		fixed bin (31);
+dcl	 1 cur_v aligned like cobol_val;
+dcl	 1 one_v aligned like cobol_val;
+dcl	 1 nxt_v aligned like cobol_val;
+dcl	cur_r			fixed bin (31);
+dcl	lim_r			fixed bin (31);
+dcl	cmp_r			fixed bin (31);
+dcl	c_reg			fixed bin (31);
+dcl	dse			fixed bin (31);
+dcl	di			fixed bin (31);
+
+	call adv; /* consume SEARCH */
+	is_all = "0"b;
+	if is_rw (RW_ALL) then do; is_all = "1"b; call adv; end;
+
+	tbl_dd = 0;
+	if cur_kind () = TOK_USERWORD then do;
+	     tbl_dd = resolve_simple_dd (cobol_lex$get_text (cobol_toks$pos));
+	     call adv;
+	end;
+	has_idx = "0"b;
+	if is_rw (RW_VARYING) then do;
+	     call adv;
+	     call parse_ref (addr (idx_ref));
+	     has_idx = "1"b;
+	end;
+	else if tbl_dd > 0 then do;
+	     /* Find auto-created INDEX item immediately following tbl_dd */
+	     do di = tbl_dd + 1 to min (cobol_dd$count, tbl_dd + 8);
+		if cobol_dd$items (di).usage = USG_INDEX then do;
+		     call init_ref (addr (idx_ref), di);
+		     has_idx = "1"b;
+		     go to srch_idx_ok;
+		end;
+	     end;
+	end;
+srch_idx_ok:
+	if ^has_idx then call init_ref (addr (idx_ref), -2);
+
+	max_n = 1;
+	if tbl_dd > 0 then max_n = cobol_dd$items (tbl_dd).occurs_max;
+
+	/* For SEARCH ALL, start from 1 */
+	one_v.kind = CV_CONST_I64; one_v.ival = 1; one_v.scale = 0; one_v.is_num = "1"b;
+	if is_all then
+	     dse = cobol_pir_emit$store_num (addr (idx_ref), addr (one_v), "0"b, "0"b);
+
+	lbl_loop = cobol_pir_emit$new_lbl ();
+	lbl_at_end = cobol_pir_emit$new_lbl ();
+	lbl_check = cobol_pir_emit$new_lbl ();
+	lbl_step = cobol_pir_emit$new_lbl ();
+	lbl_done = cobol_pir_emit$new_lbl ();
+
+	call cobol_pir_emit$emit_jmp (lbl_loop);
+	call cobol_pir_emit$emit_lbl (lbl_loop);
+	call cobol_pir_emit$load_num (addr (idx_ref), addr (cur_v));
+	cur_r = cobol_pir_emit$val_to_i64 (addr (cur_v), 0);
+	lim_r = cobol_pir_emit$emit_const_i64_reg (max_n);
+	cmp_r = cobol_pir_emit$emit_i64_cmp_raw (CMP_GT, cur_r, lim_r);
+	call cobol_pir_emit$emit_br (cmp_r, lbl_at_end, lbl_check);
+
+	call cobol_pir_emit$emit_lbl (lbl_at_end);
+	if is_rw (RW_AT) then call adv;
+	if is_rw (RW_END) then do;
+	     call adv;
+	     call parse_stmt_block ("0"b, "1"b, RW_END_SEARCH);
+	end;
+	call cobol_pir_emit$emit_jmp (lbl_done);
+
+	call cobol_pir_emit$emit_lbl (lbl_check);
+	do while (is_rw (RW_WHEN));
+	     call adv;
+	     lbl_found = cobol_pir_emit$new_lbl ();
+	     lbl_next_w = cobol_pir_emit$new_lbl ();
+	     c_reg = parse_cond ();
+	     call cobol_pir_emit$emit_br (c_reg, lbl_found, lbl_next_w);
+	     call cobol_pir_emit$emit_lbl (lbl_found);
+	     call parse_stmt_block ("0"b, "1"b, RW_END_SEARCH);
+	     call cobol_pir_emit$emit_jmp (lbl_done);
+	     call cobol_pir_emit$emit_lbl (lbl_next_w);
+	end;
+	call cobol_pir_emit$emit_jmp (lbl_step);
+
+	call cobol_pir_emit$emit_lbl (lbl_step);
+	call cobol_pir_emit$load_num (addr (idx_ref), addr (cur_v));
+	call cobol_pir_emit$emit_arith_binop (OP_PLUS, addr (cur_v), addr (one_v), addr (nxt_v));
+	dse = cobol_pir_emit$store_num (addr (idx_ref), addr (nxt_v), "0"b, "0"b);
+	call cobol_pir_emit$emit_jmp (lbl_loop);
+
+	call cobol_pir_emit$emit_lbl (lbl_done);
+	if is_rw (RW_END_SEARCH) then call adv;
+     end stmt_search;
+
+/* ========================================================================= */
+/* DISPLAY, ACCEPT, OPEN, CLOSE, READ, WRITE                                 */
+/* ========================================================================= */
+
+stmt_display:
+     proc;
+dcl	 1 v aligned like cobol_val;
+dcl	no_adv			bit (1) aligned;
+dcl	dd_hint			fixed bin (31);
+dcl	saved_p			fixed bin (31);
+
+	call adv; /* consume DISPLAY */
+	no_adv = "0"b;
+	do while (^is_eof () & ^is_period () & ^is_rw (RW_END_DISPLAY) &
+		^is_any_scope_end () & ^is_rw (RW_ELSE) & ^is_rw (RW_WHEN));
+	     if is_rw (RW_UPON) then do;
+		call adv;
+		if ^is_eof () then call adv;
+	     end;
+	     else if is_rw (RW_WITH) then do;
+		call adv;
+		if is_rw (RW_NO) then do;
+		     call adv;
+		     if is_rw (RW_ADVANCING) then call adv;
+		     no_adv = "1"b;
+		end;
+	     end;
+	     else if is_rw (RW_NO) then do;
+		call adv;
+		if is_rw (RW_ADVANCING) then call adv;
+		no_adv = "1"b;
+	     end;
+	     else if cur_kind () = TOK_RESWD & cobol_reswd_table$is_verb (cobol_toks$t (cobol_toks$pos).sub) then
+		go to disp_done;
+	     else do;
+		dd_hint = 0;
+		if cur_kind () = TOK_USERWORD then
+		     dd_hint = resolve_simple_dd (cobol_lex$get_text (cobol_toks$pos));
+		call parse_rval (addr (v));
+		call cobol_pir_emit$emit_display_val (addr (v), dd_hint);
+	     end;
+	end;
+disp_done:
+	if ^no_adv then
+	     call cobol_pir_emit$emit_display_nl ();
+	if is_rw (RW_END_DISPLAY) then call adv;
+     end stmt_display;
+
+stmt_accept:
+     proc;
+dcl	 1 dst_ref aligned like cobol_ref;
+dcl	mode			fixed bin (31);
+
+	call adv; /* consume ACCEPT */
+	call parse_ref (addr (dst_ref));
+	mode = 0; /* 0=stdin, 1=DATE, 2=DAY, 3=TIME, 4=DAY-OF-WEEK, 5=COMMAND-LINE */
+	if is_rw (RW_FROM) then do;
+	     call adv;
+	     if is_rw (RW_DATE) then do; mode = 1; call adv; end;
+	     else if is_rw (RW_DAY) then do; mode = 2; call adv; end;
+	     else if is_rw (RW_TIME) then do; mode = 3; call adv; end;
+	     else if is_rw (RW_DAY_OF_WEEK) then do; mode = 4; call adv; end;
+	     else if is_rw (RW_COMMAND_LINE) then do; mode = 5; call adv; end;
+	     else call adv;
+	end;
+	call cobol_pir_emit$emit_accept (addr (dst_ref), mode);
+	if is_rw (RW_END_ACCEPT) then call adv;
+     end stmt_accept;
+
+stmt_open:
+     proc;
+dcl	mode			fixed bin (31);
+dcl	fid			fixed bin (31);
+
+	call adv; /* consume OPEN */
+	mode = 1;
+	do while (^is_stmt_end ());
+	     if is_rw (RW_INPUT) then do; mode = 1; call adv; end;
+	     else if is_rw (RW_OUTPUT) then do; mode = 2; call adv; end;
+	     else if is_rw (RW_EXTEND) then do; mode = 3; call adv; end;
+	     else if is_rw (RW_I_O) then do; mode = 4; call adv; end;
+	     else if cur_kind () = TOK_USERWORD then do;
+		fid = find_file_id (cobol_lex$get_text (cobol_toks$pos));
+		call adv;
+		if fid > 0 then call cobol_pir_emit$emit_file_open (fid, mode);
+	     end;
+	     else call adv;
+	end;
+     end stmt_open;
+
+stmt_close:
+     proc;
+dcl	fid			fixed bin (31);
+	call adv; /* consume CLOSE */
+	do while (cur_kind () = TOK_USERWORD);
+	     fid = find_file_id (cobol_lex$get_text (cobol_toks$pos));
+	     call adv;
+	     if fid > 0 then call cobol_pir_emit$emit_file_close (fid);
+	end;
+     end stmt_close;
+
+stmt_read:
+     proc;
+dcl	fid			fixed bin (31);
+dcl	has_into		bit (1) aligned;
+dcl	 1 into_ref aligned like cobol_ref;
+dcl	 1 rec_ref aligned like cobol_ref;
+dcl	 1 rec_v aligned like cobol_val;
+dcl	eof_reg			fixed bin (31);
+dcl	lbl_eof			fixed bin (31);
+dcl	lbl_ok			fixed bin (31);
+dcl	lbl_done		fixed bin (31);
+
+	call adv; /* consume READ */
+	fid = 0;
+	if cur_kind () = TOK_USERWORD then do;
+	     fid = find_file_id (cobol_lex$get_text (cobol_toks$pos));
+	     call adv;
+	end;
+	if is_rw (RW_NEXT) then call adv;
+	if is_rw (RW_RECORD) then call adv;
+	has_into = "0"b;
+	if is_rw (RW_INTO) then do;
+	     call adv;
+	     call parse_ref (addr (into_ref));
+	     has_into = "1"b;
+	end;
+
+	eof_reg = cobol_pir_emit$emit_file_read (fid);
+	lbl_eof = cobol_pir_emit$new_lbl ();
+	lbl_ok = cobol_pir_emit$new_lbl ();
+	lbl_done = cobol_pir_emit$new_lbl ();
+
+	call cobol_pir_emit$emit_br (eof_reg, lbl_eof, lbl_ok);
+
+	call cobol_pir_emit$emit_lbl (lbl_ok);
+	if has_into & fid > 0 then do;
+	     if cobol_files$f (fid).rec_dd > 0 then do;
+		call init_ref (addr (rec_ref), cobol_files$f (fid).rec_dd);
+		call cobol_pir_emit$load_any (addr (rec_ref), addr (rec_v));
+		call cobol_pir_emit$emit_move (addr (rec_v), addr (into_ref));
+	     end;
+	end;
+	/* Skip ahead to parse AT END and NOT AT END cleanly */
+	/* Wait: AT END comes BEFORE NOT AT END in COBOL syntax! Emit lbl_eof first, then lbl_ok! */
+	call cobol_pir_emit$emit_jmp (lbl_done);
+
+	call cobol_pir_emit$emit_lbl (lbl_eof);
+	if is_rw (RW_AT) then call adv;
+	if is_rw (RW_END) then do;
+	     call adv;
+	     call parse_stmt_block ("0"b, "0"b, RW_END_READ);
+	end;
+	call cobol_pir_emit$emit_jmp (lbl_done);
+
+	if is_rw (RW_NOT) then do;
+	     call adv;
+	     if is_rw (RW_AT) then call adv;
+	     if is_rw (RW_END) then call adv;
+	     /* NOT AT END block: emit guarded by ^eof_reg */
+	     lbl_ok = cobol_pir_emit$new_lbl ();
+	     call cobol_pir_emit$emit_lbl (lbl_done);
+	     lbl_done = cobol_pir_emit$new_lbl ();
+	     call cobol_pir_emit$emit_br (eof_reg, lbl_done, lbl_ok);
+	     call cobol_pir_emit$emit_lbl (lbl_ok);
+	     call parse_stmt_block ("0"b, "0"b, RW_END_READ);
+	     call cobol_pir_emit$emit_jmp (lbl_done);
+	end;
+
+	call cobol_pir_emit$emit_lbl (lbl_done);
+	if is_rw (RW_END_READ) then call adv;
+     end stmt_read;
+
+stmt_write:
+     proc;
+dcl	rec_dd			fixed bin (31);
+dcl	 1 rec_ref aligned like cobol_ref;
+dcl	 1 from_v aligned like cobol_val;
+dcl	fid			fixed bin (31);
+dcl	adv_lines		fixed bin (31);
+
+	call adv; /* consume WRITE */
+	call parse_ref (addr (rec_ref));
+	rec_dd = rec_ref.dd_id;
+	fid = 0;
+	if rec_dd > 0 then fid = cobol_dd$items (rec_dd).file_id;
+
+	if is_rw (RW_FROM) then do;
+	     call adv;
+	     call parse_rval (addr (from_v));
+	     call cobol_pir_emit$emit_move (addr (from_v), addr (rec_ref));
+	end;
+
+	adv_lines = 0;
+	if is_rw (RW_BEFORE) | is_rw (RW_AFTER) then do;
+	     call adv;
+	     if is_rw (RW_ADVANCING) then call adv;
+	     if is_rw (RW_PAGE) then do; adv_lines = 1; call adv; end;
+	     else do;
+		if cur_kind () = TOK_NUMLIT then do;
+		     adv_lines = parse_int_tok (cobol_toks$pos);
+		     call adv;
+		end;
+		else if cur_kind () = TOK_USERWORD then call adv;
+		if is_rw (RW_LINE) | is_rw (RW_LINES) then call adv;
+	     end;
+	end;
+
+	call cobol_pir_emit$emit_file_write (fid, rec_dd, adv_lines);
+	if is_rw (RW_END_WRITE) then call adv;
+     end stmt_write;
+
+/* ========================================================================= */
+/* INSPECT, STRING, UNSTRING                                                 */
+/* ========================================================================= */
+
+stmt_inspect:
+     proc;
+dcl	 1 target_ref aligned like cobol_ref;
+dcl	 1 ctr_ref aligned like cobol_ref;
+dcl	 1 pat_v aligned like cobol_val;
+dcl	 1 rep_v aligned like cobol_val;
+dcl	mode			fixed bin (31);
+dcl	delim_mode		fixed bin (31);
+dcl	 1 delim_v aligned like cobol_val;
+
+	call adv; /* consume INSPECT */
+	call parse_ref (addr (target_ref));
+
+	if is_rw (RW_TALLYING) then do;
+	     call adv;
+	     do while (can_start_ref ());
+		call parse_ref (addr (ctr_ref));
+		if is_rw (RW_FOR) then call adv;
+		do while (is_rw (RW_CHARACTERS) | is_rw (RW_ALL) | is_rw (RW_LEADING));
+		     pat_v.kind = CV_NONE;
+		     if is_rw (RW_CHARACTERS) then do; mode = 1; call adv; end;
+		     else if is_rw (RW_ALL) then do; mode = 2; call adv; call parse_rval (addr (pat_v)); end;
+		     else do; mode = 3; call adv; call parse_rval (addr (pat_v)); end;
+		     delim_mode = 0; delim_v.kind = CV_NONE;
+		     if is_rw (RW_BEFORE) | is_rw (RW_AFTER) then do;
+			if is_rw (RW_BEFORE) then delim_mode = 1; else delim_mode = 2;
+			call adv;
+			if is_rw (RW_INITIAL) then call adv;
+			call parse_rval (addr (delim_v));
+		     end;
+		     call cobol_pir_emit$emit_inspect_tally (addr (target_ref), mode, delim_mode,
+				addr (ctr_ref), addr (pat_v), addr (delim_v));
+		end;
+	     end;
+	end;
+
+	if is_rw (RW_REPLACING) then do;
+	     call adv;
+	     do while (is_rw (RW_CHARACTERS) | is_rw (RW_ALL) | is_rw (RW_LEADING) | is_rw (RW_FIRST));
+		pat_v.kind = CV_NONE;
+		if is_rw (RW_CHARACTERS) then do; mode = 1; call adv; end;
+		else if is_rw (RW_ALL) then do; mode = 2; call adv; call parse_rval (addr (pat_v)); end;
+		else if is_rw (RW_LEADING) then do; mode = 3; call adv; call parse_rval (addr (pat_v)); end;
+		else do; mode = 4; call adv; call parse_rval (addr (pat_v)); end;
+		if is_rw (RW_BY) then call adv;
+		call parse_rval (addr (rep_v));
+		delim_v.kind = CV_NONE;
+		if is_rw (RW_BEFORE) | is_rw (RW_AFTER) then do;
+		     call adv;
+		     if is_rw (RW_INITIAL) then call adv;
+		     call parse_rval (addr (delim_v));
+		end;
+		call cobol_pir_emit$emit_inspect_repl (addr (target_ref), mode, addr (pat_v), addr (rep_v), addr (delim_v), addr (target_ref));
+	     end;
+	end;
+
+	if is_rw (RW_CONVERTING) then do;
+	     call adv;
+	     call parse_rval (addr (pat_v));
+	     if is_rw (RW_TO) then call adv;
+	     call parse_rval (addr (rep_v));
+	     call cobol_pir_emit$emit_inspect_conv (addr (target_ref), addr (pat_v), addr (rep_v));
+	end;
+     end stmt_inspect;
+
+stmt_string:
+     proc;
+dcl	 1 pieces (1:16) aligned like cobol_val;
+dcl	dmodes (1:16)		fixed bin (31);
+dcl	 1 delims (1:16) aligned like cobol_val;
+dcl	np			fixed bin (31);
+dcl	gstart			fixed bin (31);
+dcl	i			fixed bin (31);
+dcl	 1 dst_ref aligned like cobol_ref;
+dcl	 1 ptr_ref aligned like cobol_ref;
+dcl	has_ptr			bit (1) aligned;
+dcl	ovf_reg			fixed bin (31);
+
+	call adv; /* consume STRING */
+	np = 0;
+	do while (^is_eof () & ^is_rw (RW_INTO) & ^is_period ());
+	     gstart = np + 1;
+	     do while (^is_eof () & ^is_rw (RW_DELIMITED) & ^is_rw (RW_INTO) & ^is_period ());
+		if np < 16 then do;
+		     np = np + 1;
+		     call parse_rval (addr (pieces (np)));
+		     dmodes (np) = 0;
+		     delims (np).kind = CV_NONE;
+		end;
+		else call adv;
+	     end;
+	     if is_rw (RW_DELIMITED) then do;
+		call adv;
+		if is_rw (RW_BY) then call adv;
+		if is_rw (RW_SIZE) then do;
+		     call adv;
+		     do i = gstart to np; dmodes (i) = 0; end;
+		end;
+		else do;
+		     call parse_rval (addr (delims (gstart)));
+		     do i = gstart to np;
+			dmodes (i) = 1;
+			delims (i) = delims (gstart);
+		     end;
+		end;
+	     end;
+	end;
+
+	if is_rw (RW_INTO) then call adv;
+	call parse_ref (addr (dst_ref));
+	has_ptr = "0"b;
+	if is_rw (RW_WITH) then call adv;
+	if is_rw (RW_POINTER) then do;
+	     call adv;
+	     call parse_ref (addr (ptr_ref));
+	     has_ptr = "1"b;
+	end;
+
+	call cobol_pir_emit$emit_string_begin (addr (dst_ref), addr (ptr_ref), has_ptr);
+	do i = 1 to np;
+	     call cobol_pir_emit$emit_string_piece (addr (pieces (i)), dmodes (i), addr (delims (i)));
+	end;
+	ovf_reg = cobol_pir_emit$emit_string_end (addr (ptr_ref), has_ptr);
+	call handle_overflow_clauses (ovf_reg, RW_END_STRING);
+     end stmt_string;
+
+stmt_unstring:
+     proc;
+dcl	 1 src_ref aligned like cobol_ref;
+dcl	 1 d_vals (1:8) aligned like cobol_val;
+dcl	d_all (1:8)		bit (1) aligned;
+dcl	nd			fixed bin (31);
+dcl	 1 into_refs (1:16) aligned like cobol_ref;
+dcl	 1 del_refs (1:16) aligned like cobol_ref;
+dcl	has_del (1:16)		bit (1) aligned;
+dcl	 1 cnt_refs (1:16) aligned like cobol_ref;
+dcl	has_cnt (1:16)		bit (1) aligned;
+dcl	ni			fixed bin (31);
+dcl	 1 ptr_ref aligned like cobol_ref;
+dcl	has_ptr			bit (1) aligned;
+dcl	 1 tal_ref aligned like cobol_ref;
+dcl	has_tal			bit (1) aligned;
+dcl	i			fixed bin (31);
+dcl	ovf_reg			fixed bin (31);
+
+	call adv; /* consume UNSTRING */
+	call parse_ref (addr (src_ref));
+	nd = 0;
+	if is_rw (RW_DELIMITED) then do;
+	     call adv;
+	     if is_rw (RW_BY) then call adv;
+	     do while (^is_eof () & ^is_rw (RW_INTO) & ^is_period ());
+		if nd < 8 then do;
+		     nd = nd + 1;
+		     d_all (nd) = "0"b;
+		     if is_rw (RW_ALL) then do; d_all (nd) = "1"b; call adv; end;
+		     call parse_rval (addr (d_vals (nd)));
+		end;
+		if is_rw (RW_OR) then call adv;
+		else go to uns_d_done;
+	     end;
+	end;
+uns_d_done:
+	ni = 0;
+	if is_rw (RW_INTO) then do;
+	     call adv;
+	     do while (can_start_ref ());
+		if ni < 16 then do;
+		     ni = ni + 1;
+		     call parse_ref (addr (into_refs (ni)));
+		     has_del (ni) = "0"b;
+		     has_cnt (ni) = "0"b;
+		     if is_rw (RW_DELIMITER) then do;
+			call adv;
+			if is_rw (RW_IN) then call adv;
+			call parse_ref (addr (del_refs (ni)));
+			has_del (ni) = "1"b;
+		     end;
+		     if is_rw (RW_COUNT) then do;
+			call adv;
+			if is_rw (RW_IN) then call adv;
+			call parse_ref (addr (cnt_refs (ni)));
+			has_cnt (ni) = "1"b;
+		     end;
+		end;
+		else call adv;
+	     end;
+	end;
+
+	has_ptr = "0"b; has_tal = "0"b;
+	if is_rw (RW_WITH) then call adv;
+	if is_rw (RW_POINTER) then do;
+	     call adv;
+	     call parse_ref (addr (ptr_ref));
+	     has_ptr = "1"b;
+	end;
+	if is_rw (RW_TALLYING) then do;
+	     call adv;
+	     if is_rw (RW_IN) then call adv;
+	     call parse_ref (addr (tal_ref));
+	     has_tal = "1"b;
+	end;
+
+	call cobol_pir_emit$emit_unstring_begin (addr (src_ref), addr (ptr_ref), has_ptr);
+	do i = 1 to nd;
+	     call cobol_pir_emit$emit_unstring_delim (addr (d_vals (i)), d_all (i));
+	end;
+	do i = 1 to ni;
+	     call cobol_pir_emit$emit_unstring_into (addr (into_refs (i)), addr (del_refs (i)), has_del (i),
+			addr (cnt_refs (i)), has_cnt (i));
+	end;
+	ovf_reg = cobol_pir_emit$emit_unstring_end (addr (ptr_ref), has_ptr, addr (tal_ref), has_tal);
+	call handle_overflow_clauses (ovf_reg, RW_END_UNSTRING);
+     end stmt_unstring;
+
+handle_overflow_clauses:
+     proc (ovf_reg, end_kw);
+dcl	ovf_reg			fixed bin (31);
+dcl	end_kw			fixed bin (31);
+dcl	lbl_ovf			fixed bin (31);
+dcl	lbl_ok			fixed bin (31);
+dcl	lbl_done		fixed bin (31);
+dcl	has_on			bit (1) aligned;
+dcl	has_not			bit (1) aligned;
+
+	has_on = (is_rw (RW_ON) & peek_rw (1) = RW_OVERFLOW) | is_rw (RW_OVERFLOW);
+	has_not = is_rw (RW_NOT) & (peek_rw (1) = RW_ON | peek_rw (1) = RW_OVERFLOW);
+
+	if ^has_on & ^has_not then do;
+	     if is_rw (end_kw) then call adv;
+	     return;
+	end;
+
+	lbl_ovf = cobol_pir_emit$new_lbl ();
+	lbl_ok = cobol_pir_emit$new_lbl ();
+	lbl_done = cobol_pir_emit$new_lbl ();
+	call cobol_pir_emit$emit_br (ovf_reg, lbl_ovf, lbl_ok);
+
+	call cobol_pir_emit$emit_lbl (lbl_ovf);
+	if has_on then do;
+	     if is_rw (RW_ON) then call adv;
+	     if is_rw (RW_OVERFLOW) then call adv;
+	     call parse_stmt_block ("0"b, "0"b, end_kw);
+	end;
+	call cobol_pir_emit$emit_jmp (lbl_done);
+
+	call cobol_pir_emit$emit_lbl (lbl_ok);
+	if is_rw (RW_NOT) then do;
+	     call adv;
+	     if is_rw (RW_ON) then call adv;
+	     if is_rw (RW_OVERFLOW) then call adv;
+	     call parse_stmt_block ("0"b, "0"b, end_kw);
+	end;
+	call cobol_pir_emit$emit_jmp (lbl_done);
+	call cobol_pir_emit$emit_lbl (lbl_done);
+	if is_rw (end_kw) then call adv;
+     end handle_overflow_clauses;
+
+stmt_stop:
+     proc;
+	call adv; /* consume STOP */
+	if is_rw (RW_RUN) then do;
+	     call adv;
+	     call cobol_pir_emit$emit_stop_run ();
+	end;
+	else do;
+	     if ^is_period () then call adv;
+	     call cobol_pir_emit$emit_stop_run ();
+	end;
+     end stmt_stop;
+
+stmt_exit:
+     proc;
+	call adv; /* consume EXIT */
+	if is_rw (RW_PROGRAM) then do;
+	     call adv;
+	     call cobol_pir_emit$emit_exit_prog ();
+	end;
+	/* Plain EXIT. is a no-op paragraph endpoint */
+     end stmt_exit;
+
+/* ========================================================================= */
+/* Condition Parser (OR, AND, NOT, Abbreviated Relations, Level-88, Class)   */
+/* ========================================================================= */
+
+parse_cond:
+     proc returns (fixed bin (31));
+dcl	lhs			fixed bin (31);
+dcl	rhs			fixed bin (31);
+dcl	 1 last_subj aligned like cobol_val;
+dcl	last_op			fixed bin (31);
+dcl	has_subj		bit (1) aligned;
+
+	has_subj = "0"b;
+	last_op = CMP_EQ;
+	lhs = parse_cond_and (addr (last_subj), last_op, has_subj);
+	do while (is_rw (RW_OR));
+	     call adv;
+	     rhs = parse_cond_and (addr (last_subj), last_op, has_subj);
+	     lhs = cobol_pir_emit$emit_i1_binop (2, lhs, rhs);
+	end;
+	return (lhs);
+     end parse_cond;
+
+parse_cond_and:
+     proc (p_subj, p_op, p_has) returns (fixed bin (31));
+dcl	p_subj			ptr;
+dcl	p_op			fixed bin (31);
+dcl	p_has			bit (1) aligned;
+dcl	lhs			fixed bin (31);
+dcl	rhs			fixed bin (31);
+
+	lhs = parse_cond_atom (p_subj, p_op, p_has);
+	do while (is_rw (RW_AND));
+	     call adv;
+	     rhs = parse_cond_atom (p_subj, p_op, p_has);
+	     lhs = cobol_pir_emit$emit_i1_binop (1, lhs, rhs);
+	end;
+	return (lhs);
+     end parse_cond_and;
+
+parse_cond_atom:
+     proc (p_subj, p_op, p_has) returns (fixed bin (31));
+dcl	p_subj			ptr;
+dcl	p_op			fixed bin (31);
+dcl	p_has			bit (1) aligned;
+dcl	neg			bit (1) aligned;
+dcl	res			fixed bin (31);
+dcl	 1 lhs aligned like cobol_val;
+dcl	 1 rhs aligned like cobol_val;
+dcl	op			fixed bin (31);
+dcl	c88_dd			fixed bin (31);
+dcl	saved_p			fixed bin (31);
+dcl	 1 z_val aligned like cobol_val;
+dcl	is_not_rel		bit (1) aligned;
+
+	neg = "0"b;
+	if is_rw (RW_NOT) then do;
+	     neg = "1"b;
+	     call adv;
+	end;
+
+	/* Parenthesized condition vs parenthesized arithmetic expression */
+	if cur_kind () = TOK_PUNCT & cobol_toks$t (cobol_toks$pos).sub = PUNC_LPAREN then do;
+	     if is_paren_cond () then do;
+		call adv;
+		res = parse_cond ();
+		if cur_kind () = TOK_PUNCT & cobol_toks$t (cobol_toks$pos).sub = PUNC_RPAREN then call adv;
+		if neg then res = cobol_pir_emit$emit_i1_not (res);
+		return (res);
+	     end;
+	end;
+
+	/* Abbreviated relation starting directly with relop (e.g. AND < 10) */
+	if p_has & is_relop_start () then do;
+	     op = parse_relop ();
+	     p_op = op;
+	     call parse_expr (addr (rhs));
+	     res = cobol_pir_emit$emit_cmp (op, p_subj, addr (rhs));
+	     if neg then res = cobol_pir_emit$emit_i1_not (res);
+	     return (res);
+	end;
+
+	/* Check level-88 condition name */
+	if cur_kind () = TOK_USERWORD then do;
+	     c88_dd = resolve_simple_dd (cobol_lex$get_text (cobol_toks$pos));
+	     if c88_dd > 0 then do;
+		if cobol_dd$items (c88_dd).level = 88 then do;
+		     call adv;
+		     call skip_qual_only;
+		     res = emit_cond88_test (c88_dd);
+		     if neg then res = cobol_pir_emit$emit_i1_not (res);
+		     return (res);
+		end;
+	     end;
+	end;
+
+	call parse_expr (addr (lhs));
+
+	/* Check sign/class test: IS [NOT] POSITIVE|NEGATIVE|ZERO|NUMERIC|ALPHABETIC */
+	if is_rw (RW_IS) | is_rw (RW_POSITIVE) | is_rw (RW_NEGATIVE) |
+	   is_rw (RW_NUMERIC) | is_rw (RW_ALPHABETIC) | is_relop_start () |
+	   (is_rw (RW_NOT) & (is_relop_at (cobol_toks$pos + 1) |
+	    peek_rw (1) = RW_POSITIVE | peek_rw (1) = RW_NEGATIVE |
+	    peek_rw (1) = RW_ZERO | peek_rw (1) = RW_NUMERIC | peek_rw (1) = RW_ALPHABETIC)) then do;
+
+	     if is_rw (RW_IS) then call adv;
+	     is_not_rel = "0"b;
+	     if is_rw (RW_NOT) then do;
+		is_not_rel = "1"b;
+		call adv;
+	     end;
+
+	     if is_rw (RW_POSITIVE) then do;
+		call adv;
+		z_val.kind = CV_CONST_I64; z_val.ival = 0; z_val.scale = 0; z_val.is_num = "1"b;
+		res = cobol_pir_emit$emit_cmp (CMP_GT, addr (lhs), addr (z_val));
+	     end;
+	     else if is_rw (RW_NEGATIVE) then do;
+		call adv;
+		z_val.kind = CV_CONST_I64; z_val.ival = 0; z_val.scale = 0; z_val.is_num = "1"b;
+		res = cobol_pir_emit$emit_cmp (CMP_LT, addr (lhs), addr (z_val));
+	     end;
+	     else if is_rw (RW_ZERO) then do;
+		call adv;
+		z_val.kind = CV_CONST_I64; z_val.ival = 0; z_val.scale = 0; z_val.is_num = "1"b;
+		res = cobol_pir_emit$emit_cmp (CMP_EQ, addr (lhs), addr (z_val));
+	     end;
+	     else if is_rw (RW_NUMERIC) then do;
+		call adv;
+		res = cobol_pir_emit$emit_class_test (addr (lhs), 1);
+	     end;
+	     else if is_rw (RW_ALPHABETIC) then do;
+		call adv;
+		res = cobol_pir_emit$emit_class_test (addr (lhs), 2);
+	     end;
+	     else if is_rw (RW_ALPHABETIC_LOWER) then do;
+		call adv;
+		res = cobol_pir_emit$emit_class_test (addr (lhs), 3);
+	     end;
+	     else if is_rw (RW_ALPHABETIC_UPPER) then do;
+		call adv;
+		res = cobol_pir_emit$emit_class_test (addr (lhs), 4);
+	     end;
+	     else do;
+		op = parse_relop ();
+		if is_not_rel then do;
+		     op = invert_cmp (op);
+		     is_not_rel = "0"b;
+		end;
+		p_subj -> cobol_val = lhs;
+		p_op = op;
+		p_has = "1"b;
+		call parse_expr (addr (rhs));
+		res = cobol_pir_emit$emit_cmp (op, addr (lhs), addr (rhs));
+	     end;
+
+	     if is_not_rel then res = cobol_pir_emit$emit_i1_not (res);
+	     if neg then res = cobol_pir_emit$emit_i1_not (res);
+	     return (res);
+	end;
+
+	/* Abbreviated relation with implied subject and operator (e.g. IF A = 1 OR 2) */
+	if p_has then do;
+	     res = cobol_pir_emit$emit_cmp (p_op, p_subj, addr (lhs));
+	     if neg then res = cobol_pir_emit$emit_i1_not (res);
+	     return (res);
+	end;
+
+	/* Fallback: compare nonzero */
+	z_val.kind = CV_CONST_I64; z_val.ival = 0; z_val.scale = 0; z_val.is_num = "1"b;
+	res = cobol_pir_emit$emit_cmp (CMP_NE, addr (lhs), addr (z_val));
+	if neg then res = cobol_pir_emit$emit_i1_not (res);
+	return (res);
+     end parse_cond_atom;
+
+is_paren_cond:
+     proc returns (bit (1) aligned);
+dcl	p			fixed bin (31);
+dcl	dep			fixed bin (31);
+dcl	k			fixed bin (31);
+dcl	s			fixed bin (31);
+	p = cobol_toks$pos + 1;
+	dep = 1;
+	do while (p < g_pd_end_pos & dep > 0);
+	     k = cobol_toks$t (p).kind;
+	     s = cobol_toks$t (p).sub;
+	     if k = TOK_PUNCT then do;
+		if s = PUNC_LPAREN then dep = dep + 1;
+		else if s = PUNC_RPAREN then dep = dep - 1;
+	     end;
+	     else if dep = 1 then do;
+		if k = TOK_OP & s >= OP_EQ & s <= OP_GE then return ("1"b);
+		if k = TOK_RESWD & (s = RW_AND | s = RW_OR | s = RW_NOT | s = RW_EQUAL |
+		   s = RW_GREATER | s = RW_LESS | s = RW_POSITIVE | s = RW_NEGATIVE |
+		   s = RW_NUMERIC | s = RW_ALPHABETIC) then return ("1"b);
+	     end;
+	     p = p + 1;
+	end;
+	return ("0"b);
+     end is_paren_cond;
+
+is_relop_start:
+     proc returns (bit (1) aligned);
+	return (is_relop_at (cobol_toks$pos));
+     end is_relop_start;
+
+is_relop_at:
+     proc (p) returns (bit (1) aligned);
+dcl	p			fixed bin (31);
+dcl	k			fixed bin (31);
+dcl	s			fixed bin (31);
+	if p >= g_pd_end_pos then return ("0"b);
+	k = cobol_toks$t (p).kind;
+	s = cobol_toks$t (p).sub;
+	if k = TOK_OP & s >= OP_EQ & s <= OP_GE then return ("1"b);
+	if k = TOK_RESWD & (s = RW_EQUAL | s = RW_GREATER | s = RW_LESS) then return ("1"b);
+	return ("0"b);
+     end is_relop_at;
+
+parse_relop:
+     proc returns (fixed bin (31));
+dcl	s			fixed bin (31);
+	if cur_kind () = TOK_OP then do;
+	     s = cobol_toks$t (cobol_toks$pos).sub;
+	     call adv;
+	     if s = OP_EQ then return (CMP_EQ);
+	     if s = OP_NE then return (CMP_NE);
+	     if s = OP_LT then return (CMP_LT);
+	     if s = OP_LE then return (CMP_LE);
+	     if s = OP_GT then return (CMP_GT);
+	     if s = OP_GE then return (CMP_GE);
+	end;
+	if is_rw (RW_EQUAL) then do;
+	     call adv;
+	     if is_rw (RW_TO) then call adv;
+	     return (CMP_EQ);
+	end;
+	if is_rw (RW_GREATER) then do;
+	     call adv;
+	     if is_rw (RW_THAN) then call adv;
+	     if is_rw (RW_OR) then do;
+		call adv;
+		if is_rw (RW_EQUAL) then call adv;
+		if is_rw (RW_TO) then call adv;
+		return (CMP_GE);
+	     end;
+	     return (CMP_GT);
+	end;
+	if is_rw (RW_LESS) then do;
+	     call adv;
+	     if is_rw (RW_THAN) then call adv;
+	     if is_rw (RW_OR) then do;
+		call adv;
+		if is_rw (RW_EQUAL) then call adv;
+		if is_rw (RW_TO) then call adv;
+		return (CMP_LE);
+	     end;
+	     return (CMP_LT);
+	end;
+	return (CMP_EQ);
+     end parse_relop;
+
+invert_cmp:
+     proc (op) returns (fixed bin (31));
+dcl	op			fixed bin (31);
+	if op = CMP_EQ then return (CMP_NE);
+	if op = CMP_NE then return (CMP_EQ);
+	if op = CMP_LT then return (CMP_GE);
+	if op = CMP_LE then return (CMP_GT);
+	if op = CMP_GT then return (CMP_LE);
+	if op = CMP_GE then return (CMP_LT);
+	return (CMP_NE);
+     end invert_cmp;
+
+emit_cond88_test:
+     proc (c88_dd) returns (fixed bin (31));
+dcl	c88_dd			fixed bin (31);
+dcl	par_dd			fixed bin (31);
+dcl	 1 par_ref aligned like cobol_ref;
+dcl	 1 par_v aligned like cobol_val;
+dcl	 1 lo_v aligned like cobol_val;
+dcl	 1 hi_v aligned like cobol_val;
+dcl	fi			fixed bin (31);
+dcl	cnt			fixed bin (31);
+dcl	i			fixed bin (31);
+dcl	cid			fixed bin (31);
+dcl	acc			fixed bin (31);
+dcl	c1			fixed bin (31);
+dcl	c2			fixed bin (31);
+
+	par_dd = cobol_dd$items (c88_dd).parent;
+	call init_ref (addr (par_ref), par_dd);
+	call cobol_pir_emit$load_any (addr (par_ref), addr (par_v));
+
+	fi = cobol_dd$items (c88_dd).cond_first;
+	cnt = cobol_dd$items (c88_dd).cond_count;
+	acc = 0;
+	do i = 0 to cnt - 1;
+	     cid = fi + i;
+	     call cond88_lo_to_val (cid, addr (lo_v));
+	     if cobol_cond88$v (cid).has_thru then do;
+		call cond88_hi_to_val (cid, addr (hi_v));
+		c1 = cobol_pir_emit$emit_cmp (CMP_GE, addr (par_v), addr (lo_v));
+		c2 = cobol_pir_emit$emit_cmp (CMP_LE, addr (par_v), addr (hi_v));
+		c1 = cobol_pir_emit$emit_i1_binop (1, c1, c2);
+	     end;
+	     else do;
+		c1 = cobol_pir_emit$emit_cmp (CMP_EQ, addr (par_v), addr (lo_v));
+	     end;
+	     if acc = 0 then acc = c1;
+	     else acc = cobol_pir_emit$emit_i1_binop (2, acc, c1);
+	end;
+	if acc = 0 then do;
+	     c1 = cobol_pir_emit$emit_const_i64_reg (0);
+	     acc = cobol_pir_emit$emit_i64_cmp_raw (CMP_NE, c1, c1);
+	end;
+	return (acc);
+     end emit_cond88_test;
+
+cond88_lo_to_val:
+     proc (cid, pv);
+dcl	cid			fixed bin (31);
+dcl	pv			ptr;
+dcl	vk			fixed bin (31);
+dcl	s			char (256) varying;
+	vk = cobol_cond88$v (cid).lo_kind;
+	pv -> cobol_val.reg = 0;
+	pv -> cobol_val.scale = 0;
+	pv -> cobol_val.ival = 0;
+	pv -> cobol_val.fval = 0.0e0;
+	pv -> cobol_val.len_reg = 0;
+	pv -> cobol_val.len_val = 0;
+	pv -> cobol_val.str_id = 0;
+	pv -> cobol_val.fig_kind = 0;
+	pv -> cobol_val.is_num = "0"b;
+	if vk = VAL_NUM then do;
+	     pv -> cobol_val.kind = CV_CONST_I64;
+	     pv -> cobol_val.ival = cobol_cond88$v (cid).lo_num;
+	     pv -> cobol_val.scale = cobol_cond88$v (cid).lo_scale;
+	     pv -> cobol_val.is_num = "1"b;
+	end;
+	else if vk = VAL_ALPHA then do;
+	     s = cobol_lex$get_pool_str (cobol_cond88$v (cid).lo_off, cobol_cond88$v (cid).lo_len);
+	     pv -> cobol_val.kind = CV_CONST_STR;
+	     pv -> cobol_val.str_id = cobol_pir_emit$intern_str (s);
+	     pv -> cobol_val.len_val = length (s);
+	end;
+	else do;
+	     pv -> cobol_val.kind = CV_FIG;
+	     pv -> cobol_val.fig_kind = vk;
+	     if vk = VAL_ZERO then pv -> cobol_val.is_num = "1"b;
+	end;
+     end cond88_lo_to_val;
+
+cond88_hi_to_val:
+     proc (cid, pv);
+dcl	cid			fixed bin (31);
+dcl	pv			ptr;
+dcl	vk			fixed bin (31);
+dcl	s			char (256) varying;
+	vk = cobol_cond88$v (cid).lo_kind;
+	pv -> cobol_val.reg = 0;
+	pv -> cobol_val.scale = 0;
+	pv -> cobol_val.ival = 0;
+	pv -> cobol_val.fval = 0.0e0;
+	pv -> cobol_val.len_reg = 0;
+	pv -> cobol_val.len_val = 0;
+	pv -> cobol_val.str_id = 0;
+	pv -> cobol_val.fig_kind = 0;
+	pv -> cobol_val.is_num = "0"b;
+	if vk = VAL_NUM then do;
+	     pv -> cobol_val.kind = CV_CONST_I64;
+	     pv -> cobol_val.ival = cobol_cond88$v (cid).hi_num;
+	     pv -> cobol_val.scale = cobol_cond88$v (cid).hi_scale;
+	     pv -> cobol_val.is_num = "1"b;
+	end;
+	else do;
+	     s = cobol_lex$get_pool_str (cobol_cond88$v (cid).hi_off, cobol_cond88$v (cid).hi_len);
+	     pv -> cobol_val.kind = CV_CONST_STR;
+	     pv -> cobol_val.str_id = cobol_pir_emit$intern_str (s);
+	     pv -> cobol_val.len_val = length (s);
+	end;
+     end cond88_hi_to_val;
+
+/* ========================================================================= */
+/* Arithmetic Expression Parser (+, -, *, /, **, unary +/-, parens)          */
+/* ========================================================================= */
+
+parse_expr:
+     proc (out_v);
+dcl	out_v			ptr;
+dcl	 1 lhs aligned like cobol_val;
+dcl	 1 rhs aligned like cobol_val;
+dcl	 1 res aligned like cobol_val;
+dcl	op			fixed bin (31);
+
+	call parse_term (addr (lhs));
+	do while (cur_kind () = TOK_OP & (cobol_toks$t (cobol_toks$pos).sub = OP_PLUS |
+		cobol_toks$t (cobol_toks$pos).sub = OP_MINUS));
+	     op = cobol_toks$t (cobol_toks$pos).sub;
+	     call adv;
+	     call parse_term (addr (rhs));
+	     call cobol_pir_emit$emit_arith_binop (op, addr (lhs), addr (rhs), addr (res));
+	     lhs = res;
+	end;
+	out_v -> cobol_val = lhs;
+     end parse_expr;
+
+parse_term:
+     proc (out_v);
+dcl	out_v			ptr;
+dcl	 1 lhs aligned like cobol_val;
+dcl	 1 rhs aligned like cobol_val;
+dcl	 1 res aligned like cobol_val;
+dcl	op			fixed bin (31);
+
+	call parse_pow (addr (lhs));
+	do while (cur_kind () = TOK_OP & (cobol_toks$t (cobol_toks$pos).sub = OP_MUL |
+		cobol_toks$t (cobol_toks$pos).sub = OP_DIV));
+	     op = cobol_toks$t (cobol_toks$pos).sub;
+	     call adv;
+	     call parse_pow (addr (rhs));
+	     call cobol_pir_emit$emit_arith_binop (op, addr (lhs), addr (rhs), addr (res));
+	     lhs = res;
+	end;
+	out_v -> cobol_val = lhs;
+     end parse_term;
+
+parse_pow:
+     proc (out_v);
+dcl	out_v			ptr;
+dcl	 1 lhs aligned like cobol_val;
+dcl	 1 rhs aligned like cobol_val;
+dcl	 1 res aligned like cobol_val;
+
+	call parse_unary (addr (lhs));
+	if cur_kind () = TOK_OP & cobol_toks$t (cobol_toks$pos).sub = OP_POW then do;
+	     call adv;
+	     call parse_pow (addr (rhs));
+	     call cobol_pir_emit$emit_arith_binop (OP_POW, addr (lhs), addr (rhs), addr (res));
+	     lhs = res;
+	end;
+	out_v -> cobol_val = lhs;
+     end parse_pow;
+
+parse_unary:
+     proc (out_v);
+dcl	out_v			ptr;
+dcl	 1 v aligned like cobol_val;
+	if cur_kind () = TOK_OP & cobol_toks$t (cobol_toks$pos).sub = OP_MINUS then do;
+	     call adv;
+	     call parse_unary (addr (v));
+	     call cobol_pir_emit$emit_arith_neg (addr (v), out_v);
+	     return;
+	end;
+	if cur_kind () = TOK_OP & cobol_toks$t (cobol_toks$pos).sub = OP_PLUS then do;
+	     call adv;
+	     call parse_unary (out_v);
+	     return;
+	end;
+	call parse_primary (out_v);
+     end parse_unary;
+
+parse_primary:
+     proc (out_v);
+dcl	out_v			ptr;
+	if cur_kind () = TOK_PUNCT & cobol_toks$t (cobol_toks$pos).sub = PUNC_LPAREN then do;
+	     call adv;
+	     call parse_expr (out_v);
+	     if cur_kind () = TOK_PUNCT & cobol_toks$t (cobol_toks$pos).sub = PUNC_RPAREN then
+		call adv;
+	     return;
+	end;
+	call parse_rval (out_v);
+     end parse_primary;
+
+/* ========================================================================= */
+/* R-Value & Data-Item Reference Parsing (Subscripts, Qualifiers, Refmod)    */
+/* ========================================================================= */
+
+parse_rval:
+     proc (out_v);
+dcl	out_v			ptr;
+dcl	s			char (256) varying;
+dcl	vn			fixed bin (63);
+dcl	vs			fixed bin (31);
+dcl	vg			bit (1) aligned;
+dcl	 1 ref aligned like cobol_ref;
+
+	out_v -> cobol_val.kind = CV_NONE;
+	out_v -> cobol_val.reg = 0;
+	out_v -> cobol_val.scale = 0;
+	out_v -> cobol_val.ival = 0;
+	out_v -> cobol_val.fval = 0.0e0;
+	out_v -> cobol_val.len_reg = 0;
+	out_v -> cobol_val.len_val = 0;
+	out_v -> cobol_val.str_id = 0;
+	out_v -> cobol_val.fig_kind = 0;
+	out_v -> cobol_val.is_num = "0"b;
+
+	if cur_kind () = TOK_NUMLIT then do;
+	     s = cobol_lex$get_text (cobol_toks$pos);
+	     call cobol_ddsyntax$parse_num_lit (s, vn, vs, vg);
+	     out_v -> cobol_val.kind = CV_CONST_I64;
+	     out_v -> cobol_val.ival = vn;
+	     out_v -> cobol_val.scale = vs;
+	     out_v -> cobol_val.is_num = "1"b;
+	     call adv;
+	     return;
+	end;
+
+	if cur_kind () = TOK_ALPHALIT then do;
+	     s = cobol_lex$get_text (cobol_toks$pos);
+	     out_v -> cobol_val.kind = CV_CONST_STR;
+	     out_v -> cobol_val.str_id = cobol_pir_emit$intern_str (s);
+	     out_v -> cobol_val.len_val = length (s);
+	     call adv;
+	     return;
+	end;
+
+	if is_rw (RW_ZERO) then do;
+	     out_v -> cobol_val.kind = CV_FIG;
+	     out_v -> cobol_val.fig_kind = VAL_ZERO;
+	     out_v -> cobol_val.is_num = "1"b;
+	     call adv;
+	     return;
+	end;
+	if is_rw (RW_SPACE) then do;
+	     out_v -> cobol_val.kind = CV_FIG;
+	     out_v -> cobol_val.fig_kind = VAL_SPACE;
+	     call adv;
+	     return;
+	end;
+	if is_rw (RW_HIGH_VALUE) then do;
+	     out_v -> cobol_val.kind = CV_FIG;
+	     out_v -> cobol_val.fig_kind = VAL_HIGH;
+	     call adv;
+	     return;
+	end;
+	if is_rw (RW_LOW_VALUE) then do;
+	     out_v -> cobol_val.kind = CV_FIG;
+	     out_v -> cobol_val.fig_kind = VAL_LOW;
+	     call adv;
+	     return;
+	end;
+	if is_rw (RW_QUOTE) then do;
+	     out_v -> cobol_val.kind = CV_FIG;
+	     out_v -> cobol_val.fig_kind = VAL_QUOTE;
+	     call adv;
+	     return;
+	end;
+	if is_rw (RW_ALL) then do;
+	     call adv;
+	     out_v -> cobol_val.kind = CV_FIG;
+	     out_v -> cobol_val.fig_kind = VAL_ALL;
+	     if cur_kind () = TOK_ALPHALIT then do;
+		s = cobol_lex$get_text (cobol_toks$pos);
+		out_v -> cobol_val.str_id = cobol_pir_emit$intern_str (s);
+		out_v -> cobol_val.len_val = length (s);
+		call adv;
+	     end;
+	     else if is_rw (RW_ZERO) then do; out_v -> cobol_val.fig_kind = VAL_ZERO; call adv; end;
+	     else if is_rw (RW_SPACE) then do; out_v -> cobol_val.fig_kind = VAL_SPACE; call adv; end;
+	     return;
+	end;
+	if is_rw (RW_LENGTH) then do;
+	     call adv;
+	     if is_rw (RW_OF) then call adv;
+	     call parse_ref (addr (ref));
+	     out_v -> cobol_val.kind = CV_CONST_I64;
+	     out_v -> cobol_val.scale = 0;
+	     out_v -> cobol_val.is_num = "1"b;
+	     if ref.dd_id > 0 then
+		out_v -> cobol_val.ival = cobol_dd$items (ref.dd_id).byte_size;
+	     else
+		out_v -> cobol_val.ival = 0;
+	     return;
+	end;
+
+	if can_start_ref () then do;
+	     call parse_ref (addr (ref));
+	     call cobol_pir_emit$load_any (addr (ref), out_v);
+	     return;
+	end;
+
+	/* Unknown token fallback */
+	out_v -> cobol_val.kind = CV_CONST_I64;
+	out_v -> cobol_val.ival = 0;
+	out_v -> cobol_val.is_num = "1"b;
+	call adv;
+     end parse_rval;
+
+can_start_ref:
+     proc returns (bit (1) aligned);
+	if cur_kind () = TOK_USERWORD then return ("1"b);
+	if is_rw (RW_RETURN_CODE) then return ("1"b);
+	return ("0"b);
+     end can_start_ref;
+
+parse_ref:
+     proc (p_ref);
+dcl	p_ref			ptr;
+dcl	nm			char (256) varying;
+dcl	quals (8)		char (32) varying;
+dcl	nq			fixed bin (31);
+dcl	 1 sub_v aligned like cobol_val;
+dcl	 1 len_v aligned like cobol_val;
+dcl	i			fixed bin (31);
+
+	call init_ref (p_ref, 0);
+
+	if is_rw (RW_RETURN_CODE) then do;
+	     p_ref -> cobol_ref.is_return_code = "1"b;
+	     call adv;
+	     return;
+	end;
+
+	if cur_kind () ^= TOK_USERWORD then return;
+	nm = cobol_lex$get_text (cobol_toks$pos);
+	call adv;
+
+	nq = 0;
+	do while (is_rw (RW_OF) | is_rw (RW_IN));
+	     call adv;
+	     if cur_kind () = TOK_USERWORD then do;
+		if nq < 8 then do;
+		     nq = nq + 1;
+		     quals (nq) = cobol_lex$get_text (cobol_toks$pos);
+		end;
+		call adv;
+	     end;
+	end;
+
+	p_ref -> cobol_ref.dd_id = cobol_ddsyntax$resolve_dd (nm, nq, quals);
+
+	/* Parse optional (sub1, sub2, ...) and/or (start:len) */
+	do while (cur_kind () = TOK_PUNCT & cobol_toks$t (cobol_toks$pos).sub = PUNC_LPAREN);
+	     if has_colon_in_parens (cobol_toks$pos + 1) then do;
+		/* Reference modification: (start:[len]) */
+		call adv; /* consume ( */
+		call parse_expr (addr (sub_v));
+		p_ref -> cobol_ref.has_refmod = "1"b;
+		p_ref -> cobol_ref.rm_start_reg = cobol_pir_emit$val_to_i64 (addr (sub_v), 0);
+		if cur_kind () = TOK_PUNCT & cobol_toks$t (cobol_toks$pos).sub = PUNC_COLON then
+		     call adv;
+		if ^(cur_kind () = TOK_PUNCT & cobol_toks$t (cobol_toks$pos).sub = PUNC_RPAREN) then do;
+		     call parse_expr (addr (len_v));
+		     p_ref -> cobol_ref.rm_has_len = "1"b;
+		     p_ref -> cobol_ref.rm_len_reg = cobol_pir_emit$val_to_i64 (addr (len_v), 0);
+		end;
+		if cur_kind () = TOK_PUNCT & cobol_toks$t (cobol_toks$pos).sub = PUNC_RPAREN then
+		     call adv;
+	     end;
+	     else do;
+		/* Subscripts: (s1 [s2 [s3]]) */
+		call adv; /* consume ( */
+		do while (^is_eof () & ^(cur_kind () = TOK_PUNCT & cobol_toks$t (cobol_toks$pos).sub = PUNC_RPAREN));
+		     call parse_expr (addr (sub_v));
+		     if p_ref -> cobol_ref.nsubs < 4 then do;
+			p_ref -> cobol_ref.nsubs = p_ref -> cobol_ref.nsubs + 1;
+			p_ref -> cobol_ref.sub_reg (p_ref -> cobol_ref.nsubs) =
+			     cobol_pir_emit$val_to_i64 (addr (sub_v), 0);
+		     end;
+		end;
+		if cur_kind () = TOK_PUNCT & cobol_toks$t (cobol_toks$pos).sub = PUNC_RPAREN then
+		     call adv;
+	     end;
+	end;
+     end parse_ref;
+
+/* ========================================================================= */
+/* Helpers                                                                   */
+/* ========================================================================= */
+
+init_ref:
+     proc (p_ref, dd_id);
+dcl	p_ref			ptr;
+dcl	dd_id			fixed bin (31);
+dcl	i			fixed bin (31);
+	p_ref -> cobol_ref.dd_id = dd_id;
+	p_ref -> cobol_ref.is_return_code = "0"b;
+	p_ref -> cobol_ref.nsubs = 0;
+	do i = 1 to 4; p_ref -> cobol_ref.sub_reg (i) = 0; end;
+	p_ref -> cobol_ref.has_refmod = "0"b;
+	p_ref -> cobol_ref.rm_start_reg = 0;
+	p_ref -> cobol_ref.rm_has_len = "0"b;
+	p_ref -> cobol_ref.rm_len_reg = 0;
+     end init_ref;
+
+resolve_simple_dd:
+     proc (nm) returns (fixed bin (31));
+dcl	nm			char (*) varying;
+dcl	dq (8)			char (32) varying;
+	return (cobol_ddsyntax$resolve_dd (nm, 0, dq));
+     end resolve_simple_dd;
+
+skip_qual_only:
+     proc;
+	do while (is_rw (RW_OF) | is_rw (RW_IN));
+	     call adv;
+	     if cur_kind () = TOK_USERWORD then call adv;
+	end;
+     end skip_qual_only;
+
+add_para:
+     proc (nm, tidx, is_sec, sec_id) returns (fixed bin (31));
+dcl	nm			char (*) varying;
+dcl	tidx			fixed bin (31);
+dcl	is_sec			bit (1) aligned;
+dcl	sec_id			fixed bin (31);
+dcl	pid			fixed bin (31);
+dcl	s			char (32) varying;
+
+	if cobol_paras$count >= MAX_PARAS then return (0);
+	pid = cobol_paras$count + 1;
+	cobol_paras$count = pid;
+	s = nm;
+	if length (s) > 32 then s = substr (s, 1, 32);
+	cobol_paras$p (pid).name = s;
+	cobol_paras$p (pid).name_len = length (s);
+	cobol_paras$p (pid).sec_id = sec_id;
+	cobol_paras$p (pid).is_section = is_sec;
+	cobol_paras$p (pid).end_para = 0;
+	cobol_paras$p (pid).tok_idx = tidx;
+	cobol_paras$p (pid).is_perf_exit = "0"b;
+	cobol_paras$p (pid).ret_first = 0;
+	cobol_paras$p (pid).ret_count = 0;
+	return (pid);
+     end add_para;
+
+find_para_by_name:
+     proc (nm) returns (fixed bin (31));
+dcl	nm			char (*) varying;
+dcl	i			fixed bin (31);
+dcl	nl			fixed bin (31);
+	nl = length (nm);
+	do i = 1 to cobol_paras$count;
+	     if cobol_paras$p (i).name_len = nl then do;
+		if substr (cobol_paras$p (i).name, 1, nl) = nm then return (i);
+	     end;
+	end;
+	return (0);
+     end find_para_by_name;
+
+find_para_at_tok:
+     proc (tidx) returns (fixed bin (31));
+dcl	tidx			fixed bin (31);
+dcl	i			fixed bin (31);
+	do i = 1 to cobol_paras$count;
+	     if cobol_paras$p (i).tok_idx = tidx then return (i);
+	end;
+	return (0);
+     end find_para_at_tok;
+
+find_file_id:
+     proc (nm) returns (fixed bin (31));
+dcl	nm			char (*) varying;
+dcl	i			fixed bin (31);
+dcl	nl			fixed bin (31);
+	nl = length (nm);
+	do i = 1 to cobol_files$count;
+	     if cobol_files$f (i).name_len = nl then do;
+		if substr (cobol_files$f (i).name, 1, nl) = nm then return (i);
+	     end;
+	end;
+	return (0);
+     end find_file_id;
+
+is_tok_period:
+     proc (p) returns (bit (1) aligned);
+dcl	p			fixed bin (31);
+	if p < 1 | p > cobol_toks$count then return ("0"b);
+	return (cobol_toks$t (p).kind = TOK_PUNCT & cobol_toks$t (p).sub = PUNC_PERIOD);
+     end is_tok_period;
+
+cur_kind:
+     proc returns (fixed bin (31));
+	if cobol_toks$pos > cobol_toks$count then return (TOK_EOF);
+	return (cobol_toks$t (cobol_toks$pos).kind);
+     end cur_kind;
+
+is_eof:
+     proc returns (bit (1) aligned);
+	return (cur_kind () = TOK_EOF);
+     end is_eof;
+
+is_rw:
+     proc (k) returns (bit (1) aligned);
+dcl	k			fixed bin (31);
+	if cur_kind () ^= TOK_RESWD then return ("0"b);
+	return (cobol_toks$t (cobol_toks$pos).sub = k);
+     end is_rw;
+
+peek_rw:
+     proc (delta) returns (fixed bin (31));
+dcl	delta			fixed bin (31);
+dcl	idx			fixed bin (31);
+	idx = cobol_toks$pos + delta;
+	if idx > cobol_toks$count then return (0);
+	if cobol_toks$t (idx).kind ^= TOK_RESWD then return (0);
+	return (cobol_toks$t (idx).sub);
+     end peek_rw;
+
+is_period:
+     proc returns (bit (1) aligned);
+	return (cur_kind () = TOK_PUNCT & cobol_toks$t (cobol_toks$pos).sub = PUNC_PERIOD);
+     end is_period;
+
+is_stmt_end:
+     proc returns (bit (1) aligned);
+	if is_eof () | is_period () | is_any_scope_end () then return ("1"b);
+	if is_rw (RW_ELSE) | is_rw (RW_WHEN) then return ("1"b);
+	if cur_kind () = TOK_RESWD & cobol_reswd_table$is_verb (cobol_toks$t (cobol_toks$pos).sub) then
+	     return ("1"b);
+	return ("0"b);
+     end is_stmt_end;
+
+adv:
+     proc;
+	if cobol_toks$pos <= cobol_toks$count then
+	     cobol_toks$pos = cobol_toks$pos + 1;
+     end adv;
+
+eat_period:
+     proc;
+	if is_period () then call adv;
+     end eat_period;
+
+parse_int_tok:
+     proc (p) returns (fixed bin (31));
+dcl	p			fixed bin (31);
+dcl	s			char (256) varying;
+dcl	vn			fixed bin (63);
+dcl	vs			fixed bin (31);
+dcl	vg			bit (1) aligned;
+	s = cobol_lex$get_text (p);
+	call cobol_ddsyntax$parse_num_lit (s, vn, vs, vg);
+	return (fixed (vn, 31));
+     end parse_int_tok;
+
+     end cobol_pdstax;

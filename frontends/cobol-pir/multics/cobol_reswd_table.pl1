@@ -1,0 +1,444 @@
+/*
+ * Adapted from Multics bound_cobol_front_ (cobol_reswd_table_.alm &
+ * cobol_res_words.pl1; see ../LICENSE.Multics).
+ * Copyright (c) 1972 by Massachusetts Institute of Technology and
+ * Honeywell Information Systems Inc.
+ * Copyright (c) 1982, 1989 Bull HN Information Systems Inc.
+ * Copyright (c) 2026 Ummon Karpe (pure-PL/I port for cobol-pir).
+ *
+ * Defines and initializes all Multics COBOL reserved words, canonical
+ * Multics key numbers, and external static compiler tables.
+ * Compile with --define-globals.
+ */
+cobol_reswd_table:
+     proc;
+
+%include cobol_reswd;
+%include cobol_tokens;
+%include cobol_dd;
+%include pl1rt_host;
+
+dcl	(addr, index, length, substr) builtin;
+
+dcl	ALPHA			char (26) int static init ("abcdefghijklmnopqrstuvwxyz");
+
+	return;
+
+/* ========================================================================= */
+/* Initialize Multics COBOL Reserved Word Table                              */
+/* ========================================================================= */
+
+init:
+     entry;
+dcl	i			fixed bin (31);
+dcl	ch			char (1);
+dcl	ci			fixed bin (31);
+
+	cobol_reswd_data$count = 0;
+	do i = 1 to 26;
+	     cobol_reswd_data$alpha_start (i) = 0;
+	     cobol_reswd_data$alpha_end (i) = -1;
+	end;
+
+	/* ---- A ---- */
+	call add_rw ("accept", RW_ACCEPT, "1"b);
+	call add_rw ("access", RW_ACCESS, "0"b);
+	call add_rw ("add", RW_ADD, "1"b);
+	call add_rw ("address", RW_ADDRESS, "0"b);
+	call add_rw ("advancing", RW_ADVANCING, "0"b);
+	call add_rw ("after", RW_AFTER, "0"b);
+	call add_rw ("all", RW_ALL, "0"b);
+	call add_rw ("alphabetic", RW_ALPHABETIC, "0"b);
+	call add_rw ("alphabetic-lower", RW_ALPHABETIC_LOWER, "0"b);
+	call add_rw ("alphabetic-upper", RW_ALPHABETIC_UPPER, "0"b);
+	call add_rw ("alphanumeric", RW_ALPHANUMERIC, "0"b);
+	call add_rw ("also", RW_ALSO, "0"b);
+	call add_rw ("alter", RW_ALTER, "1"b);
+	call add_rw ("and", RW_AND, "0"b);
+	call add_rw ("any", RW_ANY, "0"b);
+	call add_rw ("are", RW_ARE, "0"b);
+	call add_rw ("ascending", RW_ASCENDING, "0"b);
+	call add_rw ("assign", RW_ASSIGN, "0"b);
+	call add_rw ("at", RW_AT, "0"b);
+	call add_rw ("author", RW_AUTHOR, "0"b);
+
+	/* ---- B ---- */
+	call add_rw ("before", RW_BEFORE, "0"b);
+	call add_rw ("binary", RW_BINARY, "0"b);
+	call add_rw ("blank", RW_BLANK, "0"b);
+	call add_rw ("block", RW_BLOCK, "0"b);
+	call add_rw ("by", RW_BY, "0"b);
+
+	/* ---- C ---- */
+	call add_rw ("call", RW_CALL, "1"b);
+	call add_rw ("cancel", RW_CANCEL, "1"b);
+	call add_rw ("character", RW_CHARACTER, "0"b);
+	call add_rw ("characters", RW_CHARACTERS, "0"b);
+	call add_rw ("close", RW_CLOSE, "1"b);
+	call add_rw ("comma", RW_COMMA, "0"b);
+	call add_rw ("command-line", RW_COMMAND_LINE, "0"b);
+	call add_rw ("common", RW_COMMON, "0"b);
+	call add_rw ("comp", RW_COMP, "0"b);
+	call add_rw ("comp-1", RW_COMP_1, "0"b);
+	call add_rw ("comp-2", RW_COMP_2, "0"b);
+	call add_rw ("comp-3", RW_COMP_3, "0"b);
+	call add_rw ("comp-4", RW_COMP_4, "0"b);
+	call add_rw ("comp-5", RW_COMP_5, "0"b);
+	call add_rw ("comp-6", RW_COMP_6, "0"b);
+	call add_rw ("comp-7", RW_COMP_7, "0"b);
+	call add_rw ("comp-8", RW_COMP_8, "0"b);
+	call add_rw ("computational", RW_COMP, "0"b);
+	call add_rw ("computational-1", RW_COMP_1, "0"b);
+	call add_rw ("computational-2", RW_COMP_2, "0"b);
+	call add_rw ("computational-3", RW_COMP_3, "0"b);
+	call add_rw ("computational-4", RW_COMP_4, "0"b);
+	call add_rw ("computational-5", RW_COMP_5, "0"b);
+	call add_rw ("computational-6", RW_COMP_6, "0"b);
+	call add_rw ("computational-7", RW_COMP_7, "0"b);
+	call add_rw ("computational-8", RW_COMP_8, "0"b);
+	call add_rw ("compute", RW_COMPUTE, "1"b);
+	call add_rw ("configuration", RW_CONFIGURATION, "0"b);
+	call add_rw ("console", RW_CONSOLE, "0"b);
+	call add_rw ("contains", RW_CONTAINS, "0"b);
+	call add_rw ("content", RW_CONTENT, "0"b);
+	call add_rw ("continue", RW_CONTINUE, "1"b);
+	call add_rw ("converting", RW_CONVERTING, "0"b);
+	call add_rw ("copy", RW_COPY, "0"b);
+	call add_rw ("corr", RW_CORRESPONDING, "0"b);
+	call add_rw ("corresponding", RW_CORRESPONDING, "0"b);
+	call add_rw ("count", RW_COUNT, "0"b);
+	call add_rw ("currency", RW_CURRENCY, "0"b);
+
+	/* ---- D ---- */
+	call add_rw ("data", RW_DATA, "0"b);
+	call add_rw ("date", RW_DATE, "0"b);
+	call add_rw ("date-compiled", RW_DATE_COMPILED, "0"b);
+	call add_rw ("date-written", RW_DATE_WRITTEN, "0"b);
+	call add_rw ("day", RW_DAY, "0"b);
+	call add_rw ("day-of-week", RW_DAY_OF_WEEK, "0"b);
+	call add_rw ("decimal-point", RW_DECIMAL_POINT, "0"b);
+	call add_rw ("declaratives", RW_DECLARATIVES, "0"b);
+	call add_rw ("delete", RW_DELETE, "1"b);
+	call add_rw ("delimited", RW_DELIMITED, "0"b);
+	call add_rw ("delimiter", RW_DELIMITER, "0"b);
+	call add_rw ("depending", RW_DEPENDING, "0"b);
+	call add_rw ("descending", RW_DESCENDING, "0"b);
+	call add_rw ("display", RW_DISPLAY, "1"b);
+	call add_rw ("divide", RW_DIVIDE, "1"b);
+	call add_rw ("division", RW_DIVISION, "0"b);
+	call add_rw ("down", RW_DOWN, "0"b);
+	call add_rw ("dynamic", RW_DYNAMIC, "0"b);
+
+	/* ---- E ---- */
+	call add_rw ("else", RW_ELSE, "0"b);
+	call add_rw ("end", RW_END, "0"b);
+	call add_rw ("end-accept", RW_END_ACCEPT, "0"b);
+	call add_rw ("end-add", RW_END_ADD, "0"b);
+	call add_rw ("end-call", RW_END_CALL, "0"b);
+	call add_rw ("end-compute", RW_END_COMPUTE, "0"b);
+	call add_rw ("end-delete", RW_END_DELETE, "0"b);
+	call add_rw ("end-display", RW_END_DISPLAY, "0"b);
+	call add_rw ("end-divide", RW_END_DIVIDE, "0"b);
+	call add_rw ("end-evaluate", RW_END_EVALUATE, "0"b);
+	call add_rw ("end-if", RW_END_IF, "0"b);
+	call add_rw ("end-multiply", RW_END_MULTIPLY, "0"b);
+	call add_rw ("end-perform", RW_END_PERFORM, "0"b);
+	call add_rw ("end-read", RW_END_READ, "0"b);
+	call add_rw ("end-return", RW_END_RETURN, "0"b);
+	call add_rw ("end-rewrite", RW_END_REWRITE, "0"b);
+	call add_rw ("end-search", RW_END_SEARCH, "0"b);
+	call add_rw ("end-start", RW_END_START, "0"b);
+	call add_rw ("end-string", RW_END_STRING, "0"b);
+	call add_rw ("end-subtract", RW_END_SUBTRACT, "0"b);
+	call add_rw ("end-unstring", RW_END_UNSTRING, "0"b);
+	call add_rw ("end-write", RW_END_WRITE, "0"b);
+	call add_rw ("environment", RW_ENVIRONMENT, "0"b);
+	call add_rw ("equal", RW_EQUAL, "0"b);
+	call add_rw ("equals", RW_EQUAL, "0"b);
+	call add_rw ("error", RW_ERROR, "0"b);
+	call add_rw ("evaluate", RW_EVALUATE, "1"b);
+	call add_rw ("exception", RW_EXCEPTION, "0"b);
+	call add_rw ("exit", RW_EXIT, "1"b);
+	call add_rw ("extend", RW_EXTEND, "0"b);
+	call add_rw ("external", RW_EXTERNAL, "0"b);
+
+	/* ---- F ---- */
+	call add_rw ("false", RW_FALSE, "0"b);
+	call add_rw ("fd", RW_FD, "0"b);
+	call add_rw ("file", RW_FILE, "0"b);
+	call add_rw ("file-control", RW_FILE_CONTROL, "0"b);
+	call add_rw ("filler", RW_FILLER, "0"b);
+	call add_rw ("first", RW_FIRST, "0"b);
+	call add_rw ("for", RW_FOR, "0"b);
+	call add_rw ("from", RW_FROM, "0"b);
+	call add_rw ("function", RW_FUNCTION, "0"b);
+
+	/* ---- G ---- */
+	call add_rw ("giving", RW_GIVING, "0"b);
+	call add_rw ("global", RW_GLOBAL, "0"b);
+	call add_rw ("go", RW_GO, "1"b);
+	call add_rw ("goback", RW_GOBACK, "1"b);
+	call add_rw ("greater", RW_GREATER, "0"b);
+
+	/* ---- H ---- */
+	call add_rw ("high-value", RW_HIGH_VALUE, "0"b);
+	call add_rw ("high-values", RW_HIGH_VALUE, "0"b);
+
+	/* ---- I ---- */
+	call add_rw ("i-o", RW_I_O, "0"b);
+	call add_rw ("i-o-control", RW_I_O_CONTROL, "0"b);
+	call add_rw ("id", RW_IDENTIFICATION, "0"b);
+	call add_rw ("identification", RW_IDENTIFICATION, "0"b);
+	call add_rw ("if", RW_IF, "1"b);
+	call add_rw ("in", RW_IN, "0"b);
+	call add_rw ("index", RW_INDEX, "0"b);
+	call add_rw ("indexed", RW_INDEXED, "0"b);
+	call add_rw ("initial", RW_INITIAL, "0"b);
+	call add_rw ("initialize", RW_INITIALIZE, "1"b);
+	call add_rw ("initiate", RW_INITIATE, "1"b);
+	call add_rw ("input", RW_INPUT, "0"b);
+	call add_rw ("input-output", RW_INPUT_OUTPUT, "0"b);
+	call add_rw ("inspect", RW_INSPECT, "1"b);
+	call add_rw ("installation", RW_INSTALLATION, "0"b);
+	call add_rw ("into", RW_INTO, "0"b);
+	call add_rw ("invalid", RW_INVALID, "0"b);
+	call add_rw ("is", RW_IS, "0"b);
+
+	/* ---- J ---- */
+	call add_rw ("just", RW_JUSTIFIED, "0"b);
+	call add_rw ("justified", RW_JUSTIFIED, "0"b);
+
+	/* ---- K ---- */
+	call add_rw ("key", RW_KEY, "0"b);
+
+	/* ---- L ---- */
+	call add_rw ("label", RW_LABEL, "0"b);
+	call add_rw ("leading", RW_LEADING, "0"b);
+	call add_rw ("left", RW_LEFT, "0"b);
+	call add_rw ("length", RW_LENGTH, "0"b);
+	call add_rw ("less", RW_LESS, "0"b);
+	call add_rw ("line", RW_LINE, "0"b);
+	call add_rw ("lines", RW_LINES, "0"b);
+	call add_rw ("linkage", RW_LINKAGE, "0"b);
+	call add_rw ("local-storage", RW_LOCAL_STORAGE, "0"b);
+	call add_rw ("low-value", RW_LOW_VALUE, "0"b);
+	call add_rw ("low-values", RW_LOW_VALUE, "0"b);
+
+	/* ---- M ---- */
+	call add_rw ("merge", RW_MERGE, "1"b);
+	call add_rw ("mode", RW_MODE, "0"b);
+	call add_rw ("move", RW_MOVE, "1"b);
+	call add_rw ("multiply", RW_MULTIPLY, "1"b);
+
+	/* ---- N ---- */
+	call add_rw ("negative", RW_NEGATIVE, "0"b);
+	call add_rw ("next", RW_NEXT, "0"b);
+	call add_rw ("no", RW_NO, "0"b);
+	call add_rw ("not", RW_NOT, "0"b);
+	call add_rw ("null", RW_NULL, "0"b);
+	call add_rw ("nulls", RW_NULL, "0"b);
+	call add_rw ("numeric", RW_NUMERIC, "0"b);
+
+	/* ---- O ---- */
+	call add_rw ("object-computer", RW_OBJECT_COMPUTER, "0"b);
+	call add_rw ("occurs", RW_OCCURS, "0"b);
+	call add_rw ("of", RW_OF, "0"b);
+	call add_rw ("omitted", RW_OMITTED, "0"b);
+	call add_rw ("on", RW_ON, "0"b);
+	call add_rw ("open", RW_OPEN, "1"b);
+	call add_rw ("or", RW_OR, "0"b);
+	call add_rw ("organization", RW_ORGANIZATION, "0"b);
+	call add_rw ("other", RW_OTHER, "0"b);
+	call add_rw ("output", RW_OUTPUT, "0"b);
+	call add_rw ("overflow", RW_OVERFLOW, "0"b);
+
+	/* ---- P ---- */
+	call add_rw ("packed-decimal", RW_PACKED_DECIMAL, "0"b);
+	call add_rw ("page", RW_PAGE, "0"b);
+	call add_rw ("perform", RW_PERFORM, "1"b);
+	call add_rw ("pic", RW_PIC, "0"b);
+	call add_rw ("picture", RW_PIC, "0"b);
+	call add_rw ("pointer", RW_POINTER, "0"b);
+	call add_rw ("positive", RW_POSITIVE, "0"b);
+	call add_rw ("procedure", RW_PROCEDURE, "0"b);
+	call add_rw ("proceed", RW_PROCEED, "0"b);
+	call add_rw ("program", RW_PROGRAM, "0"b);
+	call add_rw ("program-id", RW_PROGRAM_ID, "0"b);
+
+	/* ---- Q ---- */
+	call add_rw ("quote", RW_QUOTE, "0"b);
+	call add_rw ("quotes", RW_QUOTE, "0"b);
+
+	/* ---- R ---- */
+	call add_rw ("random", RW_RANDOM, "0"b);
+	call add_rw ("read", RW_READ, "1"b);
+	call add_rw ("receive", RW_RECEIVE, "1"b);
+	call add_rw ("record", RW_RECORD, "0"b);
+	call add_rw ("recording", RW_RECORDING, "0"b);
+	call add_rw ("records", RW_RECORDS, "0"b);
+	call add_rw ("recursive", RW_RECURSIVE, "0"b);
+	call add_rw ("redefines", RW_REDEFINES, "0"b);
+	call add_rw ("reference", RW_REFERENCE, "0"b);
+	call add_rw ("relative", RW_RELATIVE, "0"b);
+	call add_rw ("release", RW_RELEASE, "1"b);
+	call add_rw ("remainder", RW_REMAINDER, "0"b);
+	call add_rw ("remarks", RW_REMARKS, "0"b);
+	call add_rw ("renames", RW_RENAMES, "0"b);
+	call add_rw ("replacing", RW_REPLACING, "0"b);
+	call add_rw ("return", RW_RETURN, "1"b);
+	call add_rw ("return-code", RW_RETURN_CODE, "0"b);
+	call add_rw ("returning", RW_RETURNING, "0"b);
+	call add_rw ("rewrite", RW_REWRITE, "1"b);
+	call add_rw ("right", RW_RIGHT, "0"b);
+	call add_rw ("rounded", RW_ROUNDED, "0"b);
+	call add_rw ("run", RW_RUN, "0"b);
+
+	/* ---- S ---- */
+	call add_rw ("sd", RW_SD, "0"b);
+	call add_rw ("search", RW_SEARCH, "1"b);
+	call add_rw ("section", RW_SECTION, "0"b);
+	call add_rw ("security", RW_SECURITY, "0"b);
+	call add_rw ("select", RW_SELECT, "0"b);
+	call add_rw ("send", RW_SEND, "1"b);
+	call add_rw ("sentence", RW_SENTENCE, "0"b);
+	call add_rw ("separate", RW_SEPARATE, "0"b);
+	call add_rw ("sequential", RW_SEQUENTIAL, "0"b);
+	call add_rw ("set", RW_SET, "1"b);
+	call add_rw ("sign", RW_SIGN, "0"b);
+	call add_rw ("size", RW_SIZE, "0"b);
+	call add_rw ("sort", RW_SORT, "1"b);
+	call add_rw ("source-computer", RW_SOURCE_COMPUTER, "0"b);
+	call add_rw ("space", RW_SPACE, "0"b);
+	call add_rw ("spaces", RW_SPACE, "0"b);
+	call add_rw ("special-names", RW_SPECIAL_NAMES, "0"b);
+	call add_rw ("standard", RW_STANDARD, "0"b);
+	call add_rw ("start", RW_START, "1"b);
+	call add_rw ("status", RW_STATUS, "0"b);
+	call add_rw ("stop", RW_STOP, "1"b);
+	call add_rw ("string", RW_STRING, "1"b);
+	call add_rw ("subtract", RW_SUBTRACT, "1"b);
+	call add_rw ("sync", RW_SYNCHRONIZED, "0"b);
+	call add_rw ("synchronized", RW_SYNCHRONIZED, "0"b);
+	call add_rw ("sysin", RW_SYSIN, "0"b);
+	call add_rw ("sysout", RW_SYSOUT, "0"b);
+
+	/* ---- T ---- */
+	call add_rw ("tallying", RW_TALLYING, "0"b);
+	call add_rw ("terminate", RW_TERMINATE, "1"b);
+	call add_rw ("test", RW_TEST, "0"b);
+	call add_rw ("than", RW_THAN, "0"b);
+	call add_rw ("then", RW_THEN, "0"b);
+	call add_rw ("through", RW_THRU, "0"b);
+	call add_rw ("thru", RW_THRU, "0"b);
+	call add_rw ("time", RW_TIME, "0"b);
+	call add_rw ("times", RW_TIMES, "0"b);
+	call add_rw ("to", RW_TO, "0"b);
+	call add_rw ("trailing", RW_TRAILING, "0"b);
+	call add_rw ("true", RW_TRUE, "0"b);
+
+	/* ---- U ---- */
+	call add_rw ("unstring", RW_UNSTRING, "1"b);
+	call add_rw ("until", RW_UNTIL, "0"b);
+	call add_rw ("up", RW_UP, "0"b);
+	call add_rw ("upon", RW_UPON, "0"b);
+	call add_rw ("usage", RW_USAGE, "0"b);
+	call add_rw ("use", RW_USE, "1"b);
+	call add_rw ("using", RW_USING, "0"b);
+
+	/* ---- V ---- */
+	call add_rw ("value", RW_VALUE, "0"b);
+	call add_rw ("values", RW_VALUES, "0"b);
+	call add_rw ("varying", RW_VARYING, "0"b);
+
+	/* ---- W ---- */
+	call add_rw ("when", RW_WHEN, "0"b);
+	call add_rw ("with", RW_WITH, "0"b);
+	call add_rw ("working-storage", RW_WORKING_STORAGE, "0"b);
+	call add_rw ("write", RW_WRITE, "1"b);
+
+	/* ---- Z ---- */
+	call add_rw ("zero", RW_ZERO, "0"b);
+	call add_rw ("zeroes", RW_ZERO, "0"b);
+	call add_rw ("zeros", RW_ZERO, "0"b);
+
+	/* Build first-letter index for fast O(1) bucket lookup */
+	do i = 1 to cobol_reswd_data$count;
+	     ch = substr (cobol_reswd_data$entries (i).word, 1, 1);
+	     ci = index (ALPHA, ch);
+	     if ci >= 1 & ci <= 26 then do;
+		if cobol_reswd_data$alpha_start (ci) = 0 then
+		     cobol_reswd_data$alpha_start (ci) = i;
+		cobol_reswd_data$alpha_end (ci) = i;
+	     end;
+	end;
+
+	/* Allocate token string pool */
+	cobol_toks$pool = pl1rt_alloc (TOK_POOL_CAP);
+	cobol_toks$pool_used = 0;
+	cobol_toks$count = 0;
+	cobol_toks$pos = 1;
+	cobol_toks$err_count = 0;
+	return;
+
+/* ========================================================================= */
+/* Lookup Reserved Word (case-folded lowercase input)                        */
+/* ========================================================================= */
+
+lookup:
+     entry (p_word) returns (fixed bin (31));
+dcl	p_word			char (*) varying;
+dcl	wl			fixed bin (31);
+dcl	li			fixed bin (31);
+dcl	lo			fixed bin (31);
+dcl	hi			fixed bin (31);
+dcl	c1			char (1);
+dcl	idx			fixed bin (31);
+
+	wl = length (p_word);
+	if wl < 2 | wl > 24 then return (0);
+	c1 = substr (p_word, 1, 1);
+	idx = index (ALPHA, c1);
+	if idx < 1 | idx > 26 then return (0);
+	lo = cobol_reswd_data$alpha_start (idx);
+	hi = cobol_reswd_data$alpha_end (idx);
+	if lo = 0 then return (0);
+	do li = lo to hi;
+	     if cobol_reswd_data$entries (li).wlen = wl then do;
+		if substr (cobol_reswd_data$entries (li).word, 1, wl) = p_word then
+		     return (cobol_reswd_data$entries (li).key);
+	     end;
+	end;
+	return (0);
+
+/* ========================================================================= */
+/* Check if Reserved Word Key is a Procedure Division Verb                   */
+/* ========================================================================= */
+
+is_verb:
+     entry (p_key) returns (bit (1) aligned);
+dcl	p_key			fixed bin (31);
+	if p_key >= 1 & p_key <= 47 then do;
+	     if p_key ^= RW_ERROR & p_key ^= RW_OVERFLOW then
+		return ("1"b);
+	end;
+	return ("0"b);
+
+/* ---- Internal helper ---- */
+
+add_rw:
+     proc (w, k, v);
+dcl	w			char (*) varying;
+dcl	k			fixed bin (31);
+dcl	v			bit (1) aligned;
+dcl	n			fixed bin (31);
+
+	n = cobol_reswd_data$count + 1;
+	if n > MAX_RESWDS then return;
+	cobol_reswd_data$count = n;
+	cobol_reswd_data$entries (n).word = w;
+	cobol_reswd_data$entries (n).wlen = length (w);
+	cobol_reswd_data$entries (n).key = k;
+	cobol_reswd_data$entries (n).is_verb = v;
+     end add_rw;
+
+     end cobol_reswd_table;

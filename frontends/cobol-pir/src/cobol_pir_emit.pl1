@@ -1,0 +1,3351 @@
+/*
+ * Copyright (c) 2026 Ummon Karpe
+ * SPDX-License-Identifier: MIT
+ *
+ * cobol_pir_emit — Portable, optimizable PIR v1.0.0 HIR code generator
+ * for the adapted Multics COBOL compiler (cobol-pir).
+ *
+ * Key portability & optimization features:
+ * - Full 119-target awareness via shared frontends/common/multics/pir_emit_util
+ *   (ptr_bytes 2/4/8, clamped alignment 1/2/8, endian-safe .i16/.i32/.i64/.f64
+ *   data directives, iptr-width ptr_add).
+ * - Individual non-escaping typed allocas for scalar COMP/BINARY/INDEX/FLOAT
+ *   and unescaped standalone DISPLAY numeric items (100% mem2reg-promotable).
+ * - Contiguous byte buffers with align-1 loads/stores for group records,
+ *   REDEFINES overlays, OCCURS tables, and alphanumeric/edited fields.
+ * - Lazily emitted freestanding internal PIR helpers (@__cobol_memcpy,
+ *   @__cobol_memfill, @__cobol_memcmp_pad, @__cobol_disp_to_i64,
+ *   @__cobol_i64_to_disp, @__cobol_bcd_to_i64, @__cobol_i64_to_bcd) so
+ *   computational COBOL programs emit ZERO external runtime dependencies!
+ * - Portable PERFORM [THRU] return-site stack using switch.i32.
+ */
+cobol_pir_emit:
+     proc;
+
+%include cobol_reswd;
+%include cobol_tokens;
+%include cobol_dd;
+%include cobol_pir_ir;
+%include pl1rt_host;
+%include pir_target_info;
+
+dcl	(addr, abs, divide, index, length, max, min, mod, substr) builtin;
+
+/* Buffer IDs (within PL1RT_NBUFS = 8) */
+dcl	(
+	BUF_HDR			init (0),
+	BUF_DATA		init (1),
+	BUF_HELPERS		init (2),
+	BUF_PROCS		init (3),
+	BUF_ENTRY		init (4),
+	BUF_BODY		init (5)
+	)			fixed bin (31) int static;
+
+/* Lazily emitted freestanding internal PIR helpers */
+dcl	(
+	HLP_MEMCPY		init (1),
+	HLP_MEMFILL		init (2),
+	HLP_MEMCMP_PAD		init (3),
+	HLP_DISP_TO_I64		init (4),
+	HLP_I64_TO_DISP		init (5),
+	HLP_BCD_TO_I64		init (6),
+	HLP_I64_TO_BCD		init (7),
+	HLP_POW_I64		init (8),
+	HLP_CLASS_TEST		init (9)
+	)			fixed bin (31) int static;
+
+/* Lazily emitted C runtime externs */
+dcl	(
+	EXT_RT_INIT		init (1),
+	EXT_RT_FINI		init (2),
+	EXT_DISPLAY_BYTES	init (3),
+	EXT_DISPLAY_I64		init (4),
+	EXT_DISPLAY_F64		init (5),
+	EXT_DISPLAY_NL		init (6),
+	EXT_ACCEPT_LINE		init (7),
+	EXT_ACCEPT_SPEC		init (8),
+	EXT_FORMAT_EDIT		init (9),
+	EXT_POW_F64		init (10),
+	EXT_FILE_OPEN		init (11),
+	EXT_FILE_CLOSE		init (12),
+	EXT_FILE_READ		init (13),
+	EXT_FILE_WRITE		init (14),
+	EXT_INSPECT_TALLY	init (15),
+	EXT_INSPECT_REPL	init (16),
+	EXT_INSPECT_CONV	init (17),
+	EXT_STR_BEGIN		init (18),
+	EXT_STR_PIECE		init (19),
+	EXT_STR_END		init (20),
+	EXT_UNSTR_BEGIN		init (21),
+	EXT_UNSTR_DELIM		init (22),
+	EXT_UNSTR_INTO		init (23),
+	EXT_UNSTR_END		init (24)
+	)			fixed bin (31) int static;
+
+dcl	MAX_HLP			fixed bin (31) int static init (9);
+dcl	MAX_EXT			fixed bin (31) int static init (24);
+
+/* Target info */
+dcl	g_target		char (128) varying int static;
+dcl	g_ptr_bytes		fixed bin (31) int static;
+dcl	g_max_align		fixed bin (31) int static;
+dcl	g_ptr_align		fixed bin (31) int static;
+dcl	g_f64_align		fixed bin (31) int static;
+dcl	g_i32_align		fixed bin (31) int static;
+dcl	g_i64_align		fixed bin (31) int static;
+dcl	g_i16_align		fixed bin (31) int static;
+dcl	g_iptr_ty		char (4) varying int static;
+
+/* Module-wide tables */
+dcl	g_hlp_used (1:9)	bit (1) aligned int static;
+dcl	g_ext_used (1:24)	bit (1) aligned int static;
+dcl	g_nstrs			fixed bin (31) int static;
+dcl	g_str_pool (1:1024)	char (256) varying int static;
+dcl	g_ext_calls_cnt		fixed bin (31) int static;
+dcl	g_ext_calls (1:64)	char (64) varying int static;
+dcl	g_ext_call_nargs (1:64)	fixed bin (31) int static;
+dcl	g_def_progs_cnt		fixed bin (31) int static;
+dcl	g_def_progs (1:64)	char (64) varying int static;
+
+/* Active procedure state */
+dcl	g_vreg			fixed bin (31) int static;
+dcl	g_lbl			fixed bin (31) int static;
+dcl	g_term			bit (1) aligned int static;
+dcl	g_rc_reg		fixed bin (31) int static;
+dcl	g_perf_sp_reg		fixed bin (31) int static;
+dcl	g_perf_end_reg		fixed bin (31) int static;
+dcl	g_perf_ret_reg		fixed bin (31) int static;
+dcl	g_tmp_regs (1:16)	fixed bin (31) int static;
+dcl	g_dd_slot (1:2048)	fixed bin (31) int static;
+dcl	g_prog_uses_rt		bit (1) aligned int static;
+
+	return;
+
+/* ========================================================================= */
+/* Module Begin / End                                                        */
+/* ========================================================================= */
+
+begin_module:
+     entry (p_target);
+dcl	p_target		char (*) varying;
+dcl	1 ti			aligned like pir_target_info;
+dcl	i			fixed bin (31);
+
+	g_target = p_target;
+	call pir_emit_util$classify_target (p_target, addr (ti));
+	g_ptr_bytes = ti.ptr_bytes;
+	g_max_align = ti.max_align;
+	g_ptr_align = ti.ptr_align;
+	g_f64_align = ti.f64_align;
+	g_i32_align = ti.i32_align;
+	g_i64_align = ti.i64_align;
+	g_i16_align = pir_emit_util$clamp_align (2, g_max_align);
+	g_iptr_ty = ti.iptr_ty;
+
+	do i = 0 to 5; call pl1rt_buf_reset (i); end;
+	do i = 1 to MAX_HLP; g_hlp_used (i) = "0"b; end;
+	do i = 1 to MAX_EXT; g_ext_used (i) = "0"b; end;
+	g_nstrs = 0;
+	g_ext_calls_cnt = 0;
+	g_def_progs_cnt = 0;
+
+	call emit_ln (BUF_HDR, "; Generated by cobol-pir (Adapted Multics COBOL -> PIR v1.0.0 HIR)");
+	call emit_ln (BUF_HDR, ".target """ || g_target || """");
+	call emit_ln (BUF_HDR, "");
+	return;
+
+end_module:
+     entry;
+dcl	ei			fixed bin (31);
+dcl	di			fixed bin (31);
+dcl	ai			fixed bin (31);
+dcl	is_def			bit (1) aligned;
+dcl	sig_s			char (512) varying;
+
+	/* Emit lazily used runtime extern declarations */
+	if g_ext_used (EXT_RT_INIT) then
+	     call emit_ln (BUF_HDR, ".proc extern @__cobol_rt_init (%a: i32, %b: ptr) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_RT_FINI) then
+	     call emit_ln (BUF_HDR, ".proc extern @__cobol_rt_fini () : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_DISPLAY_BYTES) then
+	     call emit_ln (BUF_HDR, ".proc extern @__cobol_display_bytes (%p: ptr, %n: i32) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_DISPLAY_I64) then
+	     call emit_ln (BUF_HDR, ".proc extern @__cobol_display_i64 (%v: i64, %dig: i32, %sc: i32, %sg: i32) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_DISPLAY_F64) then
+	     call emit_ln (BUF_HDR, ".proc extern @__cobol_display_f64 (%v: f64) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_DISPLAY_NL) then
+	     call emit_ln (BUF_HDR, ".proc extern @__cobol_display_nl () : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_ACCEPT_LINE) then
+	     call emit_ln (BUF_HDR, ".proc extern @__cobol_accept_line (%p: ptr, %n: i32) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_ACCEPT_SPEC) then
+	     call emit_ln (BUF_HDR, ".proc extern @__cobol_accept_special (%p: ptr, %n: i32, %mode: i32) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_FORMAT_EDIT) then
+	     call emit_ln (BUF_HDR, ".proc extern @__cobol_format_edit (%dst: ptr, %dlen: i32, %pic: ptr, %plen: i32, %val: i64, %vsc: i32, %bz: i32, %dc: i32) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_POW_F64) then
+	     call emit_ln (BUF_HDR, ".proc extern @__cobol_pow_f64 (%a: f64, %b: f64) : f64, cc ""c"", readonly, nounwind");
+	if g_ext_used (EXT_FILE_OPEN) then
+	     call emit_ln (BUF_HDR, ".proc extern @__cobol_file_open (%fid: i32, %path: ptr, %plen: i32, %org: i32, %mode: i32) : i32, cc ""c"", nounwind");
+	if g_ext_used (EXT_FILE_CLOSE) then
+	     call emit_ln (BUF_HDR, ".proc extern @__cobol_file_close (%fid: i32) : i32, cc ""c"", nounwind");
+	if g_ext_used (EXT_FILE_READ) then
+	     call emit_ln (BUF_HDR, ".proc extern @__cobol_file_read (%fid: i32, %rec: ptr, %rlen: i32) : i32, cc ""c"", nounwind");
+	if g_ext_used (EXT_FILE_WRITE) then
+	     call emit_ln (BUF_HDR, ".proc extern @__cobol_file_write (%fid: i32, %rec: ptr, %rlen: i32, %adv: i32) : i32, cc ""c"", nounwind");
+	if g_ext_used (EXT_INSPECT_TALLY) then
+	     call emit_ln (BUF_HDR, ".proc extern @__cobol_inspect_tally (%s: ptr, %sl: i32, %mode: i32, %dm: i32, %pat: ptr, %pl: i32, %del: ptr, %dl: i32) : i64, cc ""c"", readonly, nounwind");
+	if g_ext_used (EXT_INSPECT_REPL) then
+	     call emit_ln (BUF_HDR, ".proc extern @__cobol_inspect_replace (%s: ptr, %sl: i32, %mode: i32, %pat: ptr, %pl: i32, %rep: ptr, %rl: i32) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_INSPECT_CONV) then
+	     call emit_ln (BUF_HDR, ".proc extern @__cobol_inspect_convert (%s: ptr, %sl: i32, %from: ptr, %fl: i32, %to: ptr, %tl: i32) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_STR_BEGIN) then
+	     call emit_ln (BUF_HDR, ".proc extern @__cobol_string_begin (%dst: ptr, %dlen: i32, %ptrv: i32) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_STR_PIECE) then
+	     call emit_ln (BUF_HDR, ".proc extern @__cobol_string_piece (%src: ptr, %slen: i32, %dmode: i32, %del: ptr, %dlen: i32) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_STR_END) then
+	     call emit_ln (BUF_HDR, ".proc extern @__cobol_string_end (%out_ptr: ptr) : i32, cc ""c"", nounwind");
+	if g_ext_used (EXT_UNSTR_BEGIN) then
+	     call emit_ln (BUF_HDR, ".proc extern @__cobol_unstring_begin (%src: ptr, %slen: i32, %ptrv: i32) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_UNSTR_DELIM) then
+	     call emit_ln (BUF_HDR, ".proc extern @__cobol_unstring_delim (%del: ptr, %dlen: i32, %is_all: i32) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_UNSTR_INTO) then
+	     call emit_ln (BUF_HDR, ".proc extern @__cobol_unstring_into (%dst: ptr, %dlen: i32, %ddel: ptr, %ddlen: i32, %out_cnt: ptr) : void, cc ""c"", nounwind");
+	if g_ext_used (EXT_UNSTR_END) then
+	     call emit_ln (BUF_HDR, ".proc extern @__cobol_unstring_end (%out_ptr: ptr, %out_tal: ptr) : i32, cc ""c"", nounwind");
+
+	/* Emit extern declarations for CALLed subprograms not defined in this module */
+	do ei = 1 to g_ext_calls_cnt;
+	     is_def = "0"b;
+	     do di = 1 to g_def_progs_cnt;
+		if g_def_progs (di) = g_ext_calls (ei) then is_def = "1"b;
+	     end;
+	     if ^is_def then do;
+		sig_s = ".proc extern @cobol_" || g_ext_calls (ei) || " (";
+		do ai = 1 to g_ext_call_nargs (ei);
+		     if ai > 1 then sig_s = sig_s || ", ";
+		     sig_s = sig_s || "%p" || i2s (ai) || ": ptr";
+		end;
+		sig_s = sig_s || ") : i32, cc ""c"", nounwind";
+		call emit_ln (BUF_HDR, sig_s);
+	     end;
+	end;
+
+	/* Emit lazily used freestanding internal helper procedures */
+	call emit_all_used_helpers;
+
+	call emit_ln (BUF_HDR, "");
+	call pl1rt_buf_flush_out (BUF_HDR);
+	call pl1rt_buf_flush_out (BUF_DATA);
+	call pl1rt_buf_flush_out (BUF_HELPERS);
+	call pl1rt_buf_flush_out (BUF_PROCS);
+	return;
+
+/* ========================================================================= */
+/* Program Begin / End                                                       */
+/* ========================================================================= */
+
+begin_prog:
+     entry;
+dcl	pnm			char (64) varying;
+dcl	hdr_s			char (512) varying;
+dcl	r			fixed bin (31);
+
+	call pl1rt_buf_reset (BUF_ENTRY);
+	call pl1rt_buf_reset (BUF_BODY);
+	g_vreg = 0;
+	g_lbl = 0;
+	g_term = "0"b;
+	g_prog_uses_rt = "0"b;
+
+	do i = 1 to 16; g_tmp_regs (i) = 0; end;
+	do i = 1 to cobol_dd$count; g_dd_slot (i) = 0; end;
+
+	pnm = norm_sym (substr (cobol_prog$info.prog_name, 1, cobol_prog$info.prog_name_len));
+	if g_def_progs_cnt < 64 then do;
+	     g_def_progs_cnt = g_def_progs_cnt + 1;
+	     g_def_progs (g_def_progs_cnt) = pnm;
+	end;
+
+	if cobol_prog$info.is_main then do;
+	     call emit_ln (BUF_ENTRY, ".proc export @main (%argc: i32, %argv: ptr) : i32, cc ""c""");
+	end;
+	else do;
+	     hdr_s = ".proc export @cobol_" || pnm || " (";
+	     do i = 1 to cobol_prog$info.using_cnt;
+		if i > 1 then hdr_s = hdr_s || ", ";
+		hdr_s = hdr_s || "%p" || i2s (i) || ": ptr";
+	     end;
+	     hdr_s = hdr_s || ") : i32, cc ""c""";
+	     call emit_ln (BUF_ENTRY, hdr_s);
+	end;
+	call emit_ln (BUF_ENTRY, "entry:");
+
+	/* RETURN-CODE special register (i32, initialized to 0) */
+	g_rc_reg = next_vreg ();
+	call emit_ln (BUF_ENTRY, "    " || vreg (g_rc_reg) || " = alloca.ptr 4, align " || i2s (g_i32_align));
+	call emit_ln (BUF_ENTRY, "    store.i32 0, " || vreg (g_rc_reg) || ", align " || i2s (g_i32_align));
+
+	/* Portable PERFORM [THRU] return stack (emitted only if program has out-of-line PERFORM) */
+	g_perf_sp_reg = 0;
+	g_perf_end_reg = 0;
+	g_perf_ret_reg = 0;
+	if cobol_prog$info.has_out_perform then do;
+	     g_perf_sp_reg = next_vreg ();
+	     g_perf_end_reg = next_vreg ();
+	     g_perf_ret_reg = next_vreg ();
+	     call emit_ln (BUF_ENTRY, "    " || vreg (g_perf_sp_reg) || " = alloca.ptr 4, align " || i2s (g_i32_align));
+	     call emit_ln (BUF_ENTRY, "    store.i32 0, " || vreg (g_perf_sp_reg) || ", align " || i2s (g_i32_align));
+	     call emit_ln (BUF_ENTRY, "    " || vreg (g_perf_end_reg) || " = alloca.ptr 128, align " || i2s (g_i32_align));
+	     call emit_ln (BUF_ENTRY, "    " || vreg (g_perf_ret_reg) || " = alloca.ptr 128, align " || i2s (g_i32_align));
+	end;
+
+	/* Allocate and initialize all root Data Division items */
+	do i = 1 to cobol_dd$count;
+	     if cobol_dd$items (i).parent = 0 &
+		cobol_dd$items (i).level ^= 88 &
+		cobol_dd$items (i).level ^= 66 &
+		cobol_dd$items (i).redefines_dd = 0 then do;
+		call alloc_root_dd (i);
+	     end;
+	end;
+
+	call emit_ln (BUF_BODY, "L_body_start:");
+	return;
+
+end_prog:
+     entry;
+dcl	r_rc			fixed bin (31);
+dcl	ret_dd			fixed bin (31);
+dcl	1 rv			aligned like cobol_val;
+dcl	1 ret_ref_s		aligned like cobol_ref;
+dcl	r_i64			fixed bin (31);
+dcl	r_i32			fixed bin (31);
+
+	/* Close body fallthrough to L_prog_exit */
+	if ^g_term then
+	     call emit_ln (BUF_BODY, "    jmp L_prog_exit");
+
+	call emit_ln (BUF_BODY, "L_prog_exit:");
+	if cobol_prog$info.is_main & g_prog_uses_rt then do;
+	     call mark_ext (EXT_RT_FINI);
+	     call emit_ln (BUF_BODY, "    call @__cobol_rt_fini ()");
+	end;
+
+	ret_dd = cobol_prog$info.returning_dd;
+	if ret_dd > 0 then do;
+	     ret_ref_s.dd_id = ret_dd; ret_ref_s.is_return_code = "0"b; ret_ref_s.nsubs = 0; ret_ref_s.has_refmod = "0"b;
+	     call load_num_int (addr (ret_ref_s), addr (rv));
+	     r_i64 = val_to_i64_int (addr (rv), 0);
+	     r_i32 = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_i32) || " = trunc.i32 " || vreg (r_i64));
+	     call emit_ln (BUF_BODY, "    ret " || vreg (r_i32));
+	end;
+	else do;
+	     r_rc = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_rc) || " = load.i32 " || vreg (g_rc_reg) || ", align " || i2s (g_i32_align));
+	     call emit_ln (BUF_BODY, "    ret " || vreg (r_rc));
+	end;
+	call emit_ln (BUF_BODY, ".endproc");
+	call emit_ln (BUF_BODY, "");
+
+	/* If main used runtime, inject __cobol_rt_init right before jmp L_body_start */
+	if cobol_prog$info.is_main & g_prog_uses_rt then do;
+	     call mark_ext (EXT_RT_INIT);
+	     call emit_ln (BUF_ENTRY, "    call @__cobol_rt_init (%argc, %argv)");
+	end;
+	call emit_ln (BUF_ENTRY, "    jmp L_body_start");
+
+	call pl1rt_buf_append (BUF_PROCS, BUF_ENTRY);
+	call pl1rt_buf_append (BUF_PROCS, BUF_BODY);
+	return;
+
+/* ========================================================================= */
+/* Root Data Item Allocation & Initialization                                */
+/* ========================================================================= */
+
+alloc_root_dd:
+     proc (id);
+dcl	id			fixed bin (31);
+dcl	r			fixed bin (31);
+dcl	sz			fixed bin (31);
+dcl	al			fixed bin (31);
+dcl	cat			fixed bin (31);
+dcl	sec			fixed bin (31);
+dcl	gsym			char (64) varying;
+dcl	i			fixed bin (31);
+dcl	iv			fixed bin (63);
+
+	sec = cobol_dd$items (id).section;
+	cat = cobol_dd$items (id).cat;
+	sz = cobol_dd$items (id).total_size;
+	if sz < 1 then sz = 1;
+
+	/* LINKAGE SECTION roots map directly to incoming %pK parameters */
+	if sec = SEC_LINK then do;
+	     if cobol_dd$items (id).link_param_idx > 0 then
+		g_dd_slot (id) = -cobol_dd$items (id).link_param_idx; /* negative = %pK */
+	     else do;
+		/* Unbound linkage item: allocate safe scratch slot */
+		r = next_vreg ();
+		g_dd_slot (id) = r;
+		call emit_ln (BUF_ENTRY, "    " || vreg (r) || " = alloca.ptr " || i2s (sz) || ", align 1");
+	     end;
+	     return;
+	end;
+
+	/* Persistent static WORKING-STORAGE globals for non-main non-INITIAL subprograms */
+	if cobol_dd$items (id).is_static_ws then do;
+	     gsym = "@__cws_" || i2s (cobol_prog$info.prog_idx) || "_" || i2s (id);
+	     if cobol_dd$items (id).is_scalar_fast then do;
+		if cat = CAT_NUM_BIN then do;
+		     if sz = 2 then al = g_i16_align;
+		     else if sz = 4 then al = g_i32_align;
+		     else al = g_i64_align;
+		     call emit_ln (BUF_DATA, ".data " || gsym || ", align " || i2s (al));
+		     iv = cobol_dd$items (id).val_num;
+		     if sz = 2 then call emit_ln (BUF_DATA, "    .i16 " || i64_to_s (iv));
+		     else if sz = 4 then call emit_ln (BUF_DATA, "    .i32 " || i64_to_s (iv));
+		     else call emit_ln (BUF_DATA, "    .i64 " || i64_to_s (iv));
+		     call emit_ln (BUF_DATA, ".enddata");
+		end;
+		else if cat = CAT_NUM_FLOAT then do;
+		     if sz = 4 then al = g_i32_align; else al = g_f64_align;
+		     call emit_ln (BUF_DATA, ".data " || gsym || ", align " || i2s (al));
+		     if sz = 4 then call emit_ln (BUF_DATA, "    .f32 " || f2s (cobol_dd$items (id).val_flt));
+		     else call emit_ln (BUF_DATA, "    .f64 " || f2s (cobol_dd$items (id).val_flt));
+		     call emit_ln (BUF_DATA, ".enddata");
+		end;
+		else do;
+		     call emit_ln (BUF_DATA, ".data " || gsym || ", align " || i2s (g_ptr_align));
+		     call emit_ln (BUF_DATA, "    .zero " || i2s (g_ptr_bytes));
+		     call emit_ln (BUF_DATA, ".enddata");
+		end;
+	     end;
+	     else do;
+		call emit_static_mem_global (id, gsym, sz);
+	     end;
+	     r = next_vreg ();
+	     g_dd_slot (id) = r;
+	     call emit_ln (BUF_ENTRY, "    " || vreg (r) || " = addr " || gsym);
+	     return;
+	end;
+
+	/* Fast scalar alloca in BUF_ENTRY (100% mem2reg-promotable!) */
+	if cobol_dd$items (id).is_scalar_fast then do;
+	     r = next_vreg ();
+	     g_dd_slot (id) = r;
+	     if cat = CAT_NUM_BIN then do;
+		iv = cobol_dd$items (id).val_num;
+		if sz = 2 then do;
+		     call emit_ln (BUF_ENTRY, "    " || vreg (r) || " = alloca.ptr 2, align " || i2s (g_i16_align));
+		     call emit_ln (BUF_ENTRY, "    store.i16 " || i64_to_s (iv) || ", " || vreg (r) || ", align " || i2s (g_i16_align));
+		end;
+		else if sz = 4 then do;
+		     call emit_ln (BUF_ENTRY, "    " || vreg (r) || " = alloca.ptr 4, align " || i2s (g_i32_align));
+		     call emit_ln (BUF_ENTRY, "    store.i32 " || i64_to_s (iv) || ", " || vreg (r) || ", align " || i2s (g_i32_align));
+		end;
+		else do;
+		     call emit_ln (BUF_ENTRY, "    " || vreg (r) || " = alloca.ptr 8, align " || i2s (g_i64_align));
+		     call emit_ln (BUF_ENTRY, "    store.i64 " || i64_to_s (iv) || ", " || vreg (r) || ", align " || i2s (g_i64_align));
+		end;
+	     end;
+	     else if cat = CAT_NUM_DISP then do;
+		/* Standalone DISPLAY numeric promoted to native i64 alloca! */
+		iv = cobol_dd$items (id).val_num;
+		call emit_ln (BUF_ENTRY, "    " || vreg (r) || " = alloca.ptr 8, align " || i2s (g_i64_align));
+		call emit_ln (BUF_ENTRY, "    store.i64 " || i64_to_s (iv) || ", " || vreg (r) || ", align " || i2s (g_i64_align));
+	     end;
+	     else if cat = CAT_NUM_FLOAT then do;
+		if sz = 4 then do;
+		     call emit_ln (BUF_ENTRY, "    " || vreg (r) || " = alloca.ptr 4, align " || i2s (g_i32_align));
+		     call emit_ln (BUF_ENTRY, "    store.f32 " || f2s (cobol_dd$items (id).val_flt) || ", " || vreg (r) || ", align " || i2s (g_i32_align));
+		end;
+		else do;
+		     call emit_ln (BUF_ENTRY, "    " || vreg (r) || " = alloca.ptr 8, align " || i2s (g_f64_align));
+		     call emit_ln (BUF_ENTRY, "    store.f64 " || f2s (cobol_dd$items (id).val_flt) || ", " || vreg (r) || ", align " || i2s (g_f64_align));
+		end;
+	     end;
+	     else do;
+		call emit_ln (BUF_ENTRY, "    " || vreg (r) || " = alloca.ptr " || i2s (g_ptr_bytes) || ", align " || i2s (g_ptr_align));
+		call emit_ln (BUF_ENTRY, "    store.ptr null, " || vreg (r) || ", align " || i2s (g_ptr_align));
+	     end;
+	     return;
+	end;
+
+	/* Contiguous byte buffer alloca for groups, tables, REDEFINES, alpha, DISPLAY/COMP-3 in memory */
+	r = next_vreg ();
+	g_dd_slot (id) = r;
+	call emit_ln (BUF_ENTRY, "    " || vreg (r) || " = alloca.ptr " || i2s (sz) || ", align " || i2s (g_i32_align));
+	/* Initialize memory buffer with COBOL VALUEs (default: spaces for alpha/group, zeros for numeric) */
+	call init_mem_tree (BUF_ENTRY, id, r, 0);
+     end alloc_root_dd;
+
+/* Emit static .data global for non-scalar static WS item (fill with spaces/zeros/literals) */
+emit_static_mem_global:
+     proc (id, gsym, sz);
+dcl	id			fixed bin (31);
+dcl	gsym			char (*) varying;
+dcl	sz			fixed bin (31);
+dcl	buf			ptr;
+dcl	i			fixed bin (31);
+
+	buf = pl1rt_alloc (sz);
+	do i = 0 to sz - 1; call pl1rt_write_u8 (buf, i, 32); end;
+	call fill_static_buf (id, buf, 0, sz);
+	call emit_ln (BUF_DATA, ".data " || gsym || ", align 1");
+	call pir_emit_util$emit_i8_bytes (BUF_DATA, buf, sz, "0"b);
+	call emit_ln (BUF_DATA, ".enddata");
+	call pl1rt_free (buf);
+     end emit_static_mem_global;
+
+fill_static_buf:
+     proc (id, buf, base_off, max_sz);
+dcl	id			fixed bin (31);
+dcl	buf			ptr;
+dcl	base_off		fixed bin (31);
+dcl	max_sz			fixed bin (31);
+dcl	ch			fixed bin (31);
+dcl	occ			fixed bin (31);
+dcl	o_off			fixed bin (31);
+dcl	bsz			fixed bin (31);
+dcl	cat			fixed bin (31);
+dcl	vk			fixed bin (31);
+dcl	s			char (256) varying;
+dcl	sl			fixed bin (31);
+dcl	k			fixed bin (31);
+dcl	b			fixed bin (31);
+dcl	tmp_c			char (256);
+dcl	iv			fixed bin (63);
+dcl	d			fixed bin (31);
+dcl	nd			fixed bin (31);
+dcl	neg			bit (1) aligned;
+
+	bsz = cobol_dd$items (id).byte_size;
+	do occ = 0 to cobol_dd$items (id).occurs_max - 1;
+	     o_off = base_off + occ * bsz;
+	     if cobol_dd$items (id).is_group then do;
+		if cobol_dd$items (id).val_kind ^= VAL_NONE then
+		     call fill_alpha_bytes (buf, o_off, bsz, max_sz, id);
+		ch = cobol_dd$items (id).first_child;
+		do while (ch > 0);
+		     if cobol_dd$items (ch).redefines_dd = 0 then
+			call fill_static_buf (ch, buf, o_off + (cobol_dd$items (ch).byte_offset - cobol_dd$items (id).byte_offset), max_sz);
+		     ch = cobol_dd$items (ch).next_sib;
+		end;
+	     end;
+	     else do;
+		cat = cobol_dd$items (id).cat;
+		vk = cobol_dd$items (id).val_kind;
+		if cat = CAT_ALPHA | cat = CAT_ALPHA_EDIT | cat = CAT_NUM_EDIT then do;
+		     call fill_alpha_bytes (buf, o_off, bsz, max_sz, id);
+		end;
+		else if cat = CAT_NUM_DISP then do;
+		     /* Write ASCII digits */
+		     iv = cobol_dd$items (id).val_num;
+		     neg = (iv < 0);
+		     if neg then iv = -iv;
+		     nd = cobol_dd$items (id).digits;
+		     do k = bsz - 1 to 0 by -1;
+			if o_off + k < max_sz then do;
+			     if cobol_dd$items (id).sign_sep & cobol_dd$items (id).sign_lead & k = 0 then do;
+				if neg then call pl1rt_write_u8 (buf, o_off + k, 45);
+				else call pl1rt_write_u8 (buf, o_off + k, 43);
+			     end;
+			     else if cobol_dd$items (id).sign_sep & ^cobol_dd$items (id).sign_lead & k = bsz - 1 then do;
+				if neg then call pl1rt_write_u8 (buf, o_off + k, 45);
+				else call pl1rt_write_u8 (buf, o_off + k, 43);
+			     end;
+			     else do;
+				d = mod (iv, 10);
+				iv = divide (iv, 10, 63, 0);
+				call pl1rt_write_u8 (buf, o_off + k, 48 + d);
+			     end;
+			end;
+		     end;
+		end;
+		else do;
+		     /* Zero-fill binary/packed/float in static buffer */
+		     do k = 0 to bsz - 1;
+			if o_off + k < max_sz then call pl1rt_write_u8 (buf, o_off + k, 0);
+		     end;
+		end;
+	     end;
+	end;
+     end fill_static_buf;
+
+fill_alpha_bytes:
+     proc (buf, off, bsz, max_sz, id);
+dcl	buf			ptr;
+dcl	off			fixed bin (31);
+dcl	bsz			fixed bin (31);
+dcl	max_sz			fixed bin (31);
+dcl	id			fixed bin (31);
+dcl	vk			fixed bin (31);
+dcl	s			char (256) varying;
+dcl	sl			fixed bin (31);
+dcl	k			fixed bin (31);
+dcl	mk			fixed bin (31);
+dcl	fill_b			fixed bin (31);
+dcl	tmp_c			char (256);
+
+	vk = cobol_dd$items (id).val_kind;
+	fill_b = 32;
+	if vk = VAL_ZERO then fill_b = 48;
+	else if vk = VAL_HIGH then fill_b = 255;
+	else if vk = VAL_LOW then fill_b = 0;
+	else if vk = VAL_QUOTE then fill_b = 34;
+
+	if vk = VAL_ALPHA | vk = VAL_ALL then do;
+	     s = cobol_lex$get_pool_str (cobol_dd$items (id).val_off, cobol_dd$items (id).val_len);
+	     sl = length (s);
+	     if sl > 0 then tmp_c = s;
+	     do k = 0 to bsz - 1;
+		if off + k < max_sz then do;
+		     if vk = VAL_ALL & sl > 0 then do;
+			mk = mod (k, sl);
+			call pl1rt_write_u8 (buf, off + k, pl1rt_read_u8 (addr (tmp_c), mk));
+		     end;
+		     else if k < sl then
+			call pl1rt_write_u8 (buf, off + k, pl1rt_read_u8 (addr (tmp_c), k));
+		     else
+			call pl1rt_write_u8 (buf, off + k, 32);
+		end;
+	     end;
+	end;
+	else do;
+	     do k = 0 to bsz - 1;
+		if off + k < max_sz then call pl1rt_write_u8 (buf, off + k, fill_b);
+	     end;
+	end;
+     end fill_alpha_bytes;
+
+/* Initialize stack memory buffer in BUF_ENTRY (or BUF_BODY for INITIALIZE) */
+init_mem_tree:
+     proc (bid, id, base_reg, rel_off);
+dcl	bid			fixed bin (31);
+dcl	id			fixed bin (31);
+dcl	base_reg		fixed bin (31);
+dcl	rel_off			fixed bin (31);
+dcl	ch			fixed bin (31);
+dcl	occ			fixed bin (31);
+dcl	bsz			fixed bin (31);
+dcl	tsz			fixed bin (31);
+dcl	o_off			fixed bin (31);
+dcl	p_reg			fixed bin (31);
+dcl	cat			fixed bin (31);
+dcl	vk			fixed bin (31);
+dcl	fill_b			fixed bin (31);
+dcl	s			char (256) varying;
+dcl	sl			fixed bin (31);
+dcl	sid			fixed bin (31);
+dcl	sr			fixed bin (31);
+dcl	iv			fixed bin (63);
+dcl	cp_n			fixed bin (31);
+
+	bsz = cobol_dd$items (id).byte_size;
+	tsz = cobol_dd$items (id).total_size;
+
+	/* Fast bulk space/zero init at root before filling specific children */
+	if rel_off = 0 & cobol_dd$items (id).parent = 0 then do;
+	     if cobol_dd$items (id).is_group | cobol_dd$items (id).cat = CAT_ALPHA |
+		cobol_dd$items (id).cat = CAT_ALPHA_EDIT | cobol_dd$items (id).cat = CAT_NUM_EDIT then
+		call emit_ln (bid, "    memset " || vreg (base_reg) || ", 32, " || i2s (tsz) || ", align 1");
+	     else
+		call emit_ln (bid, "    memset " || vreg (base_reg) || ", 0, " || i2s (tsz) || ", align 1");
+	end;
+
+	/* For large OCCURS (> 16) with no child VALUEs, skip per-element unrolling */
+	if cobol_dd$items (id).occurs_max > 16 & ^subtree_has_val (id) then do;
+	     if cobol_dd$items (id).cat = CAT_NUM_DISP then do;
+		p_reg = emit_ptr_off (bid, base_reg, rel_off);
+		call emit_ln (bid, "    memset " || vreg (p_reg) || ", 48, " || i2s (tsz) || ", align 1");
+	     end;
+	     else if cobol_dd$items (id).cat = CAT_NUM_BIN | cobol_dd$items (id).cat = CAT_NUM_FLOAT then do;
+		p_reg = emit_ptr_off (bid, base_reg, rel_off);
+		call emit_ln (bid, "    memset " || vreg (p_reg) || ", 0, " || i2s (tsz) || ", align 1");
+	     end;
+	     return;
+	end;
+
+	do occ = 0 to cobol_dd$items (id).occurs_max - 1;
+	     o_off = rel_off + occ * bsz;
+	     if cobol_dd$items (id).is_group then do;
+		if cobol_dd$items (id).val_kind ^= VAL_NONE then do;
+		     p_reg = emit_ptr_off (bid, base_reg, o_off);
+		     call emit_init_alpha (bid, p_reg, bsz, id);
+		end;
+		ch = cobol_dd$items (id).first_child;
+		do while (ch > 0);
+		     if cobol_dd$items (ch).redefines_dd = 0 then
+			call init_mem_tree (bid, ch, base_reg, o_off + (cobol_dd$items (ch).byte_offset - cobol_dd$items (id).byte_offset));
+		     ch = cobol_dd$items (ch).next_sib;
+		end;
+	     end;
+	     else do;
+		cat = cobol_dd$items (id).cat;
+		vk = cobol_dd$items (id).val_kind;
+		p_reg = emit_ptr_off (bid, base_reg, o_off);
+		if cat = CAT_ALPHA | cat = CAT_ALPHA_EDIT | cat = CAT_NUM_EDIT then do;
+		     if vk ^= VAL_NONE then
+			call emit_init_alpha (bid, p_reg, bsz, id);
+		end;
+		else if cat = CAT_NUM_BIN then do;
+		     iv = cobol_dd$items (id).val_num;
+		     if bsz = 2 then
+			call emit_ln (bid, "    store.i16 " || i64_to_s (iv) || ", " || vreg (p_reg) || ", align 1");
+		     else if bsz = 4 then
+			call emit_ln (bid, "    store.i32 " || i64_to_s (iv) || ", " || vreg (p_reg) || ", align 1");
+		     else
+			call emit_ln (bid, "    store.i64 " || i64_to_s (iv) || ", " || vreg (p_reg) || ", align 1");
+		end;
+		else if cat = CAT_NUM_FLOAT then do;
+		     if bsz = 4 then
+			call emit_ln (bid, "    store.f32 " || f2s (cobol_dd$items (id).val_flt) || ", " || vreg (p_reg) || ", align 1");
+		     else
+			call emit_ln (bid, "    store.f64 " || f2s (cobol_dd$items (id).val_flt) || ", " || vreg (p_reg) || ", align 1");
+		end;
+		else if cat = CAT_NUM_DISP then do;
+		     iv = cobol_dd$items (id).val_num;
+		     if iv = 0 & ^cobol_dd$items (id).sign_sep then
+			call emit_ln (bid, "    memset " || vreg (p_reg) || ", 48, " || i2s (bsz) || ", align 1");
+		     else do;
+			call mark_hlp (HLP_I64_TO_DISP);
+			call emit_ln (bid, "    call @__cobol_i64_to_disp (" || vreg (p_reg) || ", "
+			     || i2s (bsz) || ", " || i64_to_s (iv) || ", "
+			     || bool_i32 (cobol_dd$items (id).is_signed) || ", "
+			     || bool_i32 (cobol_dd$items (id).sign_sep) || ", "
+			     || bool_i32 (cobol_dd$items (id).sign_lead) || ")");
+		     end;
+		end;
+		else if cat = CAT_NUM_PACKED then do;
+		     call mark_hlp (HLP_I64_TO_BCD);
+		     call emit_ln (bid, "    call @__cobol_i64_to_bcd (" || vreg (p_reg) || ", "
+			|| i2s (bsz) || ", " || i64_to_s (cobol_dd$items (id).val_num) || ", "
+			|| bool_i32 (cobol_dd$items (id).is_signed) || ")");
+		end;
+	     end;
+	end;
+     end init_mem_tree;
+
+subtree_has_val:
+     proc (id) returns (bit (1) aligned);
+dcl	id			fixed bin (31);
+dcl	ch			fixed bin (31);
+	if cobol_dd$items (id).val_kind ^= VAL_NONE then return ("1"b);
+	ch = cobol_dd$items (id).first_child;
+	do while (ch > 0);
+	     if subtree_has_val (ch) then return ("1"b);
+	     ch = cobol_dd$items (ch).next_sib;
+	end;
+	return ("0"b);
+     end subtree_has_val;
+
+emit_init_alpha:
+     proc (bid, p_reg, bsz, id);
+dcl	bid			fixed bin (31);
+dcl	p_reg			fixed bin (31);
+dcl	bsz			fixed bin (31);
+dcl	id			fixed bin (31);
+dcl	vk			fixed bin (31);
+dcl	s			char (256) varying;
+dcl	sl			fixed bin (31);
+dcl	sid			fixed bin (31);
+dcl	sr			fixed bin (31);
+dcl	cp_n			fixed bin (31);
+dcl	p2			fixed bin (31);
+dcl	fill_b			fixed bin (31);
+dcl	k			fixed bin (31);
+
+	vk = cobol_dd$items (id).val_kind;
+	if vk = VAL_ALPHA then do;
+	     s = cobol_lex$get_pool_str (cobol_dd$items (id).val_off, cobol_dd$items (id).val_len);
+	     sl = length (s);
+	     cp_n = min (sl, bsz);
+	     if cp_n > 0 then do;
+		sid = intern_str_int (s);
+		sr = next_vreg ();
+		call emit_ln (bid, "    " || vreg (sr) || " = addr @__cstr_" || i2s (sid));
+		call emit_ln (bid, "    memcpy " || vreg (p_reg) || ", " || vreg (sr) || ", " || i2s (cp_n) || ", align 1");
+	     end;
+	     if cp_n < bsz then do;
+		p2 = emit_ptr_off (bid, p_reg, cp_n);
+		call emit_ln (bid, "    memset " || vreg (p2) || ", 32, " || i2s (bsz - cp_n) || ", align 1");
+	     end;
+	end;
+	else if vk = VAL_ALL then do;
+	     s = cobol_lex$get_pool_str (cobol_dd$items (id).val_off, cobol_dd$items (id).val_len);
+	     sl = length (s);
+	     if sl = 1 then do;
+		fill_b = str_byte1 (s);
+		call emit_ln (bid, "    memset " || vreg (p_reg) || ", " || i2s (fill_b) || ", " || i2s (bsz) || ", align 1");
+	     end;
+	     else if sl > 1 then do;
+		sid = intern_str_int (s);
+		sr = next_vreg ();
+		call emit_ln (bid, "    " || vreg (sr) || " = addr @__cstr_" || i2s (sid));
+		k = 0;
+		do while (k < bsz);
+		     cp_n = min (sl, bsz - k);
+		     p2 = emit_ptr_off (bid, p_reg, k);
+		     call emit_ln (bid, "    memcpy " || vreg (p2) || ", " || vreg (sr) || ", " || i2s (cp_n) || ", align 1");
+		     k = k + cp_n;
+		end;
+	     end;
+	end;
+	else do;
+	     fill_b = 32;
+	     if vk = VAL_ZERO then fill_b = 48;
+	     else if vk = VAL_HIGH then fill_b = 255;
+	     else if vk = VAL_LOW then fill_b = 0;
+	     else if vk = VAL_QUOTE then fill_b = 34;
+	     call emit_ln (bid, "    memset " || vreg (p_reg) || ", " || i2s (fill_b) || ", " || i2s (bsz) || ", align 1");
+	end;
+     end emit_init_alpha;
+
+/* ========================================================================= */
+/* Control Flow, Labels, Paragraphs, PERFORM [THRU], GO TO DEPENDING         */
+/* ========================================================================= */
+
+intern_str:
+     entry (p_s) returns (fixed bin (31));
+dcl	p_s			char (*) varying;
+dcl	is_r			fixed bin (31);
+	is_r = intern_str_int (p_s);
+	return (is_r);
+
+new_lbl:
+     entry returns (fixed bin (31));
+	g_lbl = g_lbl + 1;
+	return (g_lbl);
+
+emit_lbl:
+     entry (p_lbl);
+dcl	p_lbl			fixed bin (31);
+	if ^g_term then
+	     call emit_ln (BUF_BODY, "    jmp L" || i2s (p_lbl));
+	call emit_ln (BUF_BODY, "L" || i2s (p_lbl) || ":");
+	g_term = "0"b;
+	return;
+
+emit_jmp:
+     entry (p_lbl);
+dcl	t_lbl			char (32) varying;
+	if g_term then return;
+	if p_lbl < 0 then t_lbl = "P" || i2s (-p_lbl);
+	else t_lbl = "L" || i2s (p_lbl);
+	call emit_ln (BUF_BODY, "    jmp " || t_lbl);
+	g_term = "1"b;
+	return;
+
+emit_br:
+     entry (p_cond, p_t, p_f);
+dcl	p_cond			fixed bin (31);
+dcl	p_t			fixed bin (31);
+dcl	p_f			fixed bin (31);
+	if g_term then return;
+	call emit_ln (BUF_BODY, "    br " || vreg (p_cond) || ", L" || i2s (p_t) || ", L" || i2s (p_f));
+	g_term = "1"b;
+	return;
+
+is_terminated:
+     entry returns (bit (1) aligned);
+	return (g_term);
+
+emit_para_entry:
+     entry (p_pid);
+dcl	p_pid			fixed bin (31);
+	if ^g_term then
+	     call emit_ln (BUF_BODY, "    jmp P" || i2s (p_pid));
+	call emit_ln (BUF_BODY, "P" || i2s (p_pid) || ":");
+	g_term = "0"b;
+	return;
+
+emit_para_exit:
+     entry (p_pid);
+dcl	r_sp			fixed bin (31);
+dcl	r_gt0			fixed bin (31);
+dcl	r_sp1			fixed bin (31);
+dcl	r_off			fixed bin (31);
+dcl	r_ep			fixed bin (31);
+dcl	r_ev			fixed bin (31);
+dcl	r_eq			fixed bin (31);
+dcl	r_rp			fixed bin (31);
+dcl	r_rv			fixed bin (31);
+dcl	l_chk			fixed bin (31);
+dcl	l_pop			fixed bin (31);
+dcl	l_fall			fixed bin (31);
+dcl	ri			fixed bin (31);
+
+	if ^cobol_paras$p (p_pid).is_perf_exit then return;
+	if g_term then return;
+
+	l_chk = next_lbl_int ();
+	l_pop = next_lbl_int ();
+	l_fall = next_lbl_int ();
+
+	r_sp = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (r_sp) || " = load.i32 " || vreg (g_perf_sp_reg) || ", align " || i2s (g_i32_align));
+	r_gt0 = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (r_gt0) || " = cmp_gt_s.i32 " || vreg (r_sp) || ", 0");
+	call emit_ln (BUF_BODY, "    br " || vreg (r_gt0) || ", L" || i2s (l_chk) || ", L" || i2s (l_fall));
+
+	call emit_ln (BUF_BODY, "L" || i2s (l_chk) || ":");
+	r_sp1 = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (r_sp1) || " = sub.i32 " || vreg (r_sp) || ", 1 [unsafe_s]");
+	r_off = emit_i32_scaled4 (BUF_BODY, r_sp1);
+	r_ep = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (r_ep) || " = ptr_add." || g_iptr_ty || " " || vreg (g_perf_end_reg) || ", " || vreg (r_off) || " [inbounds]");
+	r_ev = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (r_ev) || " = load.i32 " || vreg (r_ep) || ", align " || i2s (g_i32_align));
+	r_eq = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (r_eq) || " = cmp_eq.i32 " || vreg (r_ev) || ", " || i2s (p_pid));
+	call emit_ln (BUF_BODY, "    br " || vreg (r_eq) || ", L" || i2s (l_pop) || ", L" || i2s (l_fall));
+
+	call emit_ln (BUF_BODY, "L" || i2s (l_pop) || ":");
+	call emit_ln (BUF_BODY, "    store.i32 " || vreg (r_sp1) || ", " || vreg (g_perf_sp_reg) || ", align " || i2s (g_i32_align));
+	r_rp = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (r_rp) || " = ptr_add." || g_iptr_ty || " " || vreg (g_perf_ret_reg) || ", " || vreg (r_off) || " [inbounds]");
+	r_rv = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (r_rv) || " = load.i32 " || vreg (r_rp) || ", align " || i2s (g_i32_align));
+	call emit_ln (BUF_BODY, "    switch.i32 " || vreg (r_rv) || ", L" || i2s (l_fall));
+	do ri = 1 to cobol_perfs$count;
+	     if cobol_perfs$r (ri).exit_para = p_pid then
+		call emit_ln (BUF_BODY, "        .case " || i2s (cobol_perfs$r (ri).site_id) || ", Pret_" || i2s (cobol_perfs$r (ri).site_id));
+	end;
+	call emit_ln (BUF_BODY, "    .endswitch");
+
+	call emit_ln (BUF_BODY, "L" || i2s (l_fall) || ":");
+	g_term = "0"b;
+	return;
+
+emit_perform_call:
+     entry (p_p1, p_p2, p_site);
+dcl	p_p1			fixed bin (31);
+dcl	p_p2			fixed bin (31);
+dcl	p_site			fixed bin (31);
+dcl	r_sp2			fixed bin (31);
+
+	call ensure_open;
+	r_sp = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (r_sp) || " = load.i32 " || vreg (g_perf_sp_reg) || ", align " || i2s (g_i32_align));
+	r_off = emit_i32_scaled4 (BUF_BODY, r_sp);
+	r_ep = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (r_ep) || " = ptr_add." || g_iptr_ty || " " || vreg (g_perf_end_reg) || ", " || vreg (r_off) || " [inbounds]");
+	call emit_ln (BUF_BODY, "    store.i32 " || i2s (p_p2) || ", " || vreg (r_ep) || ", align " || i2s (g_i32_align));
+	r_rp = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (r_rp) || " = ptr_add." || g_iptr_ty || " " || vreg (g_perf_ret_reg) || ", " || vreg (r_off) || " [inbounds]");
+	call emit_ln (BUF_BODY, "    store.i32 " || i2s (p_site) || ", " || vreg (r_rp) || ", align " || i2s (g_i32_align));
+	r_sp2 = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (r_sp2) || " = add.i32 " || vreg (r_sp) || ", 1 [unsafe_s]");
+	call emit_ln (BUF_BODY, "    store.i32 " || vreg (r_sp2) || ", " || vreg (g_perf_sp_reg) || ", align " || i2s (g_i32_align));
+	call emit_ln (BUF_BODY, "    jmp P" || i2s (p_p1));
+	call emit_ln (BUF_BODY, "Pret_" || i2s (p_site) || ":");
+	g_term = "0"b;
+	return;
+
+emit_goto_dep:
+     entry (p_idx64, p_nt, p_targets);
+dcl	p_idx64			fixed bin (31);
+dcl	p_nt			fixed bin (31);
+dcl	p_targets (64)		fixed bin (31);
+dcl	r32			fixed bin (31);
+
+	call ensure_open;
+	l_fall = next_lbl_int ();
+	r32 = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (r32) || " = trunc.i32 " || vreg (p_idx64));
+	call emit_ln (BUF_BODY, "    switch.i32 " || vreg (r32) || ", L" || i2s (l_fall));
+	do i = 1 to p_nt;
+	     call emit_ln (BUF_BODY, "        .case " || i2s (i) || ", P" || i2s (p_targets (i)));
+	end;
+	call emit_ln (BUF_BODY, "    .endswitch");
+	call emit_ln (BUF_BODY, "L" || i2s (l_fall) || ":");
+	g_term = "0"b;
+	return;
+
+emit_switch_i32:
+     entry (p_reg, p_nc, p_vals, p_lbls, p_def);
+dcl	p_reg			fixed bin (31);
+dcl	p_nc			fixed bin (31);
+dcl	p_vals (64)		fixed bin (31);
+dcl	p_lbls (64)		fixed bin (31);
+dcl	p_def			fixed bin (31);
+	call ensure_open;
+	call emit_ln (BUF_BODY, "    switch.i32 " || vreg (p_reg) || ", L" || i2s (p_def));
+	do i = 1 to p_nc;
+	     call emit_ln (BUF_BODY, "        .case " || i2s (p_vals (i)) || ", L" || i2s (p_lbls (i)));
+	end;
+	call emit_ln (BUF_BODY, "    .endswitch");
+	g_term = "1"b;
+	return;
+
+emit_stop_run:
+     entry;
+	if g_term then return;
+	call emit_ln (BUF_BODY, "    jmp L_prog_exit");
+	g_term = "1"b;
+	return;
+
+emit_exit_prog:
+     entry;
+	if g_term then return;
+	call emit_ln (BUF_BODY, "    jmp L_prog_exit");
+	g_term = "1"b;
+	return;
+
+/* ========================================================================= */
+/* Reference Address Computation (Hierarchy, Multi-Dim OCCURS, Refmod)       */
+/* ========================================================================= */
+
+ref_addr:
+     entry (p_ref, p_out_lreg, p_out_lval) returns (fixed bin (31));
+dcl	p_ref			ptr;
+dcl	p_out_lreg		fixed bin (31);
+dcl	p_out_lval		fixed bin (31);
+dcl	ra_r			fixed bin (31);
+	ra_r = ref_addr_int (p_ref, p_out_lreg, p_out_lval);
+	return (ra_r);
+
+ref_addr_int:
+     proc (p_ref, out_lreg, out_lval) returns (fixed bin (31));
+dcl	p_ref			ptr;
+dcl	out_lreg		fixed bin (31);
+dcl	out_lval		fixed bin (31);
+dcl	dd			fixed bin (31);
+dcl	root			fixed bin (31);
+dcl	base_r			fixed bin (31);
+dcl	base_s			char (32) varying;
+dcl	cur_r			fixed bin (31);
+dcl	occ_chain (1:4)		fixed bin (31);
+dcl	nocc			fixed bin (31);
+dcl	a			fixed bin (31);
+dcl	i			fixed bin (31);
+dcl	si			fixed bin (31);
+dcl	r_m1			fixed bin (31);
+dcl	r_str			fixed bin (31);
+dcl	r_off			fixed bin (31);
+dcl	r_iptr			fixed bin (31);
+dcl	r_len			fixed bin (31);
+dcl	r_rem			fixed bin (31);
+dcl	off0			fixed bin (31);
+
+	call ensure_open;
+	out_lreg = 0;
+	out_lval = 1;
+
+	if p_ref -> cobol_ref.is_return_code then do;
+	     out_lval = 4;
+	     return (g_rc_reg);
+	end;
+
+	dd = p_ref -> cobol_ref.dd_id;
+	if dd < 0 then do;
+	     /* Anonymous temp i64 loop slot (-1..-16) */
+	     i = -dd;
+	     if i < 1 then i = 1;
+	     if i > 16 then i = 16;
+	     if g_tmp_regs (i) = 0 then do;
+		g_tmp_regs (i) = next_vreg ();
+		call emit_ln (BUF_ENTRY, "    " || vreg (g_tmp_regs (i)) || " = alloca.ptr 8, align " || i2s (g_i64_align));
+		call emit_ln (BUF_ENTRY, "    store.i64 0, " || vreg (g_tmp_regs (i)) || ", align " || i2s (g_i64_align));
+	     end;
+	     out_lval = 8;
+	     return (g_tmp_regs (i));
+	end;
+	if dd = 0 then return (g_rc_reg);
+
+	root = cobol_dd$items (dd).root_dd;
+	base_r = g_dd_slot (root);
+	if base_r < 0 then do;
+	     /* LINKAGE parameter %pK -> materialize copy or pass %pK */
+	     cur_r = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (cur_r) || " = copy.ptr %p" || i2s (-base_r));
+	end;
+	else
+	     cur_r = base_r;
+
+	/* Add static byte offset within root */
+	off0 = cobol_dd$items (dd).byte_offset;
+	if off0 > 0 then
+	     cur_r = emit_ptr_off (BUF_BODY, cur_r, off0);
+
+	/* Collect OCCURS ancestors outermost -> innermost */
+	nocc = 0;
+	a = dd;
+	do while (a > 0);
+	     if cobol_dd$items (a).occurs_max > 1 then do;
+		if nocc < 4 then do;
+		     nocc = nocc + 1;
+		     occ_chain (nocc) = a;
+		end;
+	     end;
+	     a = cobol_dd$items (a).parent;
+	end;
+
+	/* Apply subscripts (outermost first: occ_chain(nocc) down to occ_chain(1)) */
+	si = 0;
+	do i = nocc to 1 by -1;
+	     si = si + 1;
+	     if si <= p_ref -> cobol_ref.nsubs then do;
+		r_m1 = next_vreg ();
+		call emit_ln (BUF_BODY, "    " || vreg (r_m1) || " = sub.i64 " || vreg (p_ref -> cobol_ref.sub_reg (si)) || ", 1");
+		r_str = next_vreg ();
+		call emit_ln (BUF_BODY, "    " || vreg (r_str) || " = mul.i64 " || vreg (r_m1) || ", " || i2s (cobol_dd$items (occ_chain (i)).byte_size));
+		r_iptr = emit_i64_to_iptr (BUF_BODY, r_str);
+		r_off = next_vreg ();
+		call emit_ln (BUF_BODY, "    " || vreg (r_off) || " = ptr_add." || g_iptr_ty || " " || vreg (cur_r) || ", " || vreg (r_iptr) || " [inbounds]");
+		cur_r = r_off;
+	     end;
+	end;
+
+	out_lval = cobol_dd$items (dd).byte_size;
+
+	/* Apply optional reference modification (start:[len]) */
+	if p_ref -> cobol_ref.has_refmod then do;
+	     r_m1 = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_m1) || " = sub.i64 " || vreg (p_ref -> cobol_ref.rm_start_reg) || ", 1");
+	     r_iptr = emit_i64_to_iptr (BUF_BODY, r_m1);
+	     r_off = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_off) || " = ptr_add." || g_iptr_ty || " " || vreg (cur_r) || ", " || vreg (r_iptr) || " [inbounds]");
+	     cur_r = r_off;
+	     if p_ref -> cobol_ref.rm_has_len then do;
+		r_len = next_vreg ();
+		call emit_ln (BUF_BODY, "    " || vreg (r_len) || " = trunc.i32 " || vreg (p_ref -> cobol_ref.rm_len_reg));
+		out_lreg = r_len;
+	     end;
+	     else do;
+		r_rem = next_vreg ();
+		call emit_ln (BUF_BODY, "    " || vreg (r_rem) || " = sub.i64 " || i2s (out_lval) || ", " || vreg (r_m1));
+		r_len = next_vreg ();
+		call emit_ln (BUF_BODY, "    " || vreg (r_len) || " = trunc.i32 " || vreg (r_rem));
+		out_lreg = r_len;
+	     end;
+	end;
+
+	return (cur_r);
+     end ref_addr_int;
+
+/* ========================================================================= */
+/* Load / Store / MOVE / INITIALIZE                                          */
+/* ========================================================================= */
+
+load_num:
+     entry (p_ref, p_out);
+dcl	p_out			ptr;
+	call load_num_int (p_ref, p_out);
+	return;
+
+load_any:
+     entry (p_ref, p_out);
+dcl	dd			fixed bin (31);
+dcl	cat			fixed bin (31);
+dcl	pr			fixed bin (31);
+dcl	lr			fixed bin (31);
+dcl	lv			fixed bin (31);
+
+	if p_ref -> cobol_ref.is_return_code | p_ref -> cobol_ref.dd_id < 0 then do;
+	     call load_num_int (p_ref, p_out);
+	     return;
+	end;
+	dd = p_ref -> cobol_ref.dd_id;
+	if dd = 0 then do;
+	     call zero_val (p_out);
+	     return;
+	end;
+	cat = cobol_dd$items (dd).cat;
+	if ^(p_ref -> cobol_ref.has_refmod) &
+	   (cat = CAT_NUM_BIN | cat = CAT_NUM_DISP | cat = CAT_NUM_PACKED | cat = CAT_NUM_FLOAT) then do;
+	     call load_num_int (p_ref, p_out);
+	     return;
+	end;
+
+	/* Group / alpha / edited / refmod -> CV_BYTES */
+	call zero_val (p_out);
+	pr = ref_addr_int (p_ref, lr, lv);
+	p_out -> cobol_val.kind = CV_BYTES;
+	p_out -> cobol_val.reg = pr;
+	p_out -> cobol_val.len_reg = lr;
+	p_out -> cobol_val.len_val = lv;
+	return;
+
+load_num_int:
+     proc (p_ref, p_out);
+dcl	p_ref			ptr;
+dcl	p_out			ptr;
+dcl	dd			fixed bin (31);
+dcl	pr			fixed bin (31);
+dcl	lr			fixed bin (31);
+dcl	lv			fixed bin (31);
+dcl	cat			fixed bin (31);
+dcl	sz			fixed bin (31);
+dcl	al			fixed bin (31);
+dcl	r1			fixed bin (31);
+dcl	r2			fixed bin (31);
+
+	call ensure_open;
+	call zero_val (p_out);
+	p_out -> cobol_val.is_num = "1"b;
+
+	if p_ref -> cobol_ref.is_return_code then do;
+	     r1 = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r1) || " = load.i32 " || vreg (g_rc_reg) || ", align " || i2s (g_i32_align));
+	     r2 = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r2) || " = sext.i64 " || vreg (r1));
+	     p_out -> cobol_val.kind = CV_I64;
+	     p_out -> cobol_val.reg = r2;
+	     return;
+	end;
+
+	dd = p_ref -> cobol_ref.dd_id;
+	if dd < 0 then do;
+	     pr = ref_addr_int (p_ref, lr, lv);
+	     r1 = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r1) || " = load.i64 " || vreg (pr) || ", align " || i2s (g_i64_align));
+	     p_out -> cobol_val.kind = CV_I64;
+	     p_out -> cobol_val.reg = r1;
+	     return;
+	end;
+	if dd = 0 then return;
+
+	pr = ref_addr_int (p_ref, lr, lv);
+	cat = cobol_dd$items (dd).cat;
+	sz = cobol_dd$items (dd).byte_size;
+	p_out -> cobol_val.scale = cobol_dd$items (dd).scale;
+
+	if cobol_dd$items (dd).is_scalar_fast then do;
+	     if cat = CAT_NUM_DISP then do;
+		r1 = next_vreg ();
+		call emit_ln (BUF_BODY, "    " || vreg (r1) || " = load.i64 " || vreg (pr) || ", align " || i2s (g_i64_align));
+		p_out -> cobol_val.kind = CV_I64;
+		p_out -> cobol_val.reg = r1;
+		return;
+	     end;
+	     if cat = CAT_NUM_BIN then do;
+		if sz = 2 then al = g_i16_align;
+		else if sz = 4 then al = g_i32_align;
+		else al = g_i64_align;
+		call emit_load_bin (pr, sz, al, cobol_dd$items (dd).is_signed, r2);
+		p_out -> cobol_val.kind = CV_I64;
+		p_out -> cobol_val.reg = r2;
+		return;
+	     end;
+	     if cat = CAT_NUM_FLOAT then do;
+		if sz = 4 then do;
+		     r1 = next_vreg ();
+		     call emit_ln (BUF_BODY, "    " || vreg (r1) || " = load.f32 " || vreg (pr) || ", align " || i2s (g_i32_align));
+		     r2 = next_vreg ();
+		     call emit_ln (BUF_BODY, "    " || vreg (r2) || " = fpext.f64 " || vreg (r1));
+		end;
+		else do;
+		     r2 = next_vreg ();
+		     call emit_ln (BUF_BODY, "    " || vreg (r2) || " = load.f64 " || vreg (pr) || ", align " || i2s (g_f64_align));
+		end;
+		p_out -> cobol_val.kind = CV_F64;
+		p_out -> cobol_val.reg = r2;
+		return;
+	     end;
+	end;
+
+	/* In-memory (group/table/REDEFINES/LINKAGE) numeric load (align 1 for safety!) */
+	if cat = CAT_NUM_BIN then do;
+	     call emit_load_bin (pr, sz, 1, cobol_dd$items (dd).is_signed, r2);
+	     p_out -> cobol_val.kind = CV_I64;
+	     p_out -> cobol_val.reg = r2;
+	end;
+	else if cat = CAT_NUM_FLOAT then do;
+	     if sz = 4 then do;
+		r1 = next_vreg ();
+		call emit_ln (BUF_BODY, "    " || vreg (r1) || " = load.f32 " || vreg (pr) || ", align 1");
+		r2 = next_vreg ();
+		call emit_ln (BUF_BODY, "    " || vreg (r2) || " = fpext.f64 " || vreg (r1));
+	     end;
+	     else do;
+		r2 = next_vreg ();
+		call emit_ln (BUF_BODY, "    " || vreg (r2) || " = load.f64 " || vreg (pr) || ", align 1");
+	     end;
+	     p_out -> cobol_val.kind = CV_F64;
+	     p_out -> cobol_val.reg = r2;
+	end;
+	else if cat = CAT_NUM_PACKED then do;
+	     call mark_hlp (HLP_BCD_TO_I64);
+	     r1 = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r1) || " = call @__cobol_bcd_to_i64 ("
+		|| vreg (pr) || ", " || i2s (sz) || ", " || bool_i32 (cobol_dd$items (dd).is_signed) || ")");
+	     p_out -> cobol_val.kind = CV_I64;
+	     p_out -> cobol_val.reg = r1;
+	end;
+	else do;
+	     /* CAT_NUM_DISP or alpha coerced to numeric */
+	     call mark_hlp (HLP_DISP_TO_I64);
+	     r1 = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r1) || " = call @__cobol_disp_to_i64 ("
+		|| vreg (pr) || ", " || i2s (lv) || ", "
+		|| bool_i32 (cobol_dd$items (dd).is_signed) || ", "
+		|| bool_i32 (cobol_dd$items (dd).sign_sep) || ", "
+		|| bool_i32 (cobol_dd$items (dd).sign_lead) || ")");
+	     p_out -> cobol_val.kind = CV_I64;
+	     p_out -> cobol_val.reg = r1;
+	end;
+     end load_num_int;
+
+emit_load_bin:
+     proc (pr, sz, al, is_sg, out_r);
+dcl	pr			fixed bin (31);
+dcl	sz			fixed bin (31);
+dcl	al			fixed bin (31);
+dcl	is_sg			bit (1) aligned;
+dcl	out_r			fixed bin (31);
+dcl	r1			fixed bin (31);
+
+	if sz = 2 then do;
+	     r1 = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r1) || " = load.i16 " || vreg (pr) || ", align " || i2s (al));
+	     out_r = next_vreg ();
+	     if is_sg then call emit_ln (BUF_BODY, "    " || vreg (out_r) || " = sext.i64 " || vreg (r1));
+	     else call emit_ln (BUF_BODY, "    " || vreg (out_r) || " = zext.i64 " || vreg (r1));
+	end;
+	else if sz = 4 then do;
+	     r1 = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r1) || " = load.i32 " || vreg (pr) || ", align " || i2s (al));
+	     out_r = next_vreg ();
+	     if is_sg then call emit_ln (BUF_BODY, "    " || vreg (out_r) || " = sext.i64 " || vreg (r1));
+	     else call emit_ln (BUF_BODY, "    " || vreg (out_r) || " = zext.i64 " || vreg (r1));
+	end;
+	else do;
+	     out_r = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (out_r) || " = load.i64 " || vreg (pr) || ", align " || i2s (al));
+	end;
+     end emit_load_bin;
+
+store_num:
+     entry (p_ref, p_val, p_rnd, p_want_se) returns (fixed bin (31));
+dcl	p_val			ptr;
+dcl	p_rnd			bit (1) aligned;
+dcl	p_want_se		bit (1) aligned;
+dcl	sn_r			fixed bin (31);
+	sn_r = store_num_int (p_ref, p_val, p_rnd, p_want_se);
+	return (sn_r);
+
+store_num_int:
+     proc (p_ref, p_val, rnd, want_se) returns (fixed bin (31));
+dcl	p_ref			ptr;
+dcl	p_val			ptr;
+dcl	rnd			bit (1) aligned;
+dcl	want_se			bit (1) aligned;
+dcl	dd			fixed bin (31);
+dcl	pr			fixed bin (31);
+dcl	lr			fixed bin (31);
+dcl	lv			fixed bin (31);
+dcl	cat			fixed bin (31);
+dcl	sz			fixed bin (31);
+dcl	al			fixed bin (31);
+dcl	dscale			fixed bin (31);
+dcl	ddig			fixed bin (31);
+dcl	r_i64			fixed bin (31);
+dcl	r_f64			fixed bin (31);
+dcl	r_f32			fixed bin (31);
+dcl	r_tr			fixed bin (31);
+dcl	r_abs			fixed bin (31);
+dcl	r_ovf			fixed bin (31);
+dcl	lim			fixed bin (63);
+dcl	l_ok			fixed bin (31);
+dcl	l_skip			fixed bin (31);
+dcl	pic_s			char (256) varying;
+dcl	pic_sid			fixed bin (31);
+dcl	pic_r			fixed bin (31);
+
+	call ensure_open;
+
+	if p_ref -> cobol_ref.is_return_code then do;
+	     r_i64 = val_to_i64_int (p_val, 0);
+	     r_tr = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_tr) || " = trunc.i32 " || vreg (r_i64));
+	     call emit_ln (BUF_BODY, "    store.i32 " || vreg (r_tr) || ", " || vreg (g_rc_reg) || ", align " || i2s (g_i32_align));
+	     return (0);
+	end;
+
+	dd = p_ref -> cobol_ref.dd_id;
+	if dd < 0 then do;
+	     pr = ref_addr_int (p_ref, lr, lv);
+	     r_i64 = val_to_i64_int (p_val, 0);
+	     call emit_ln (BUF_BODY, "    store.i64 " || vreg (r_i64) || ", " || vreg (pr) || ", align " || i2s (g_i64_align));
+	     return (0);
+	end;
+	if dd = 0 then return (0);
+
+	pr = ref_addr_int (p_ref, lr, lv);
+	cat = cobol_dd$items (dd).cat;
+	sz = cobol_dd$items (dd).byte_size;
+	dscale = cobol_dd$items (dd).scale;
+	ddig = cobol_dd$items (dd).digits;
+
+	/* Floating-point destinations */
+	if cat = CAT_NUM_FLOAT then do;
+	     r_f64 = val_to_f64_int (p_val);
+	     if cobol_dd$items (dd).is_scalar_fast then do;
+		if sz = 4 then al = g_i32_align; else al = g_f64_align;
+	     end;
+	     else al = 1;
+	     if sz = 4 then do;
+		r_f32 = next_vreg ();
+		call emit_ln (BUF_BODY, "    " || vreg (r_f32) || " = fptrunc.f32 " || vreg (r_f64));
+		call emit_ln (BUF_BODY, "    store.f32 " || vreg (r_f32) || ", " || vreg (pr) || ", align " || i2s (al));
+	     end;
+	     else
+		call emit_ln (BUF_BODY, "    store.f64 " || vreg (r_f64) || ", " || vreg (pr) || ", align " || i2s (al));
+	     return (0);
+	end;
+
+	/* Numeric-edited destination (uses runtime formatter) */
+	if cat = CAT_NUM_EDIT then do;
+	     r_i64 = val_to_i64_rounded (p_val, dscale, rnd);
+	     pic_s = cobol_lex$get_pool_str (cobol_dd$items (dd).pic_off, cobol_dd$items (dd).pic_len);
+	     pic_sid = intern_str_int (pic_s);
+	     pic_r = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (pic_r) || " = addr @__cstr_" || i2s (pic_sid));
+	     call mark_ext (EXT_FORMAT_EDIT);
+	     call emit_ln (BUF_BODY, "    call @__cobol_format_edit (" || vreg (pr) || ", "
+		|| i2s (sz) || ", " || vreg (pic_r) || ", " || i2s (length (pic_s)) || ", "
+		|| vreg (r_i64) || ", " || i2s (dscale) || ", "
+		|| bool_i32 (cobol_dd$items (dd).blank_zero) || ", "
+		|| bool_i32 (cobol_prog$info.decimal_comma) || ")");
+	     return (0);
+	end;
+
+	/* Fixed-point scaled integer store */
+	r_i64 = val_to_i64_rounded (p_val, dscale, rnd);
+
+	/* Optional ON SIZE ERROR check */
+	r_ovf = 0;
+	l_skip = 0;
+	if want_se & ddig > 0 & ddig <= 18 then do;
+	     lim = cobol_ddsyntax$pow10 (ddig);
+	     r_abs = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_abs) || " = abs.i64 " || vreg (r_i64));
+	     r_ovf = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_ovf) || " = cmp_ge_s.i64 " || vreg (r_abs) || ", " || i64_to_s (lim));
+	     l_ok = next_lbl_int ();
+	     l_skip = next_lbl_int ();
+	     call emit_ln (BUF_BODY, "    br " || vreg (r_ovf) || ", L" || i2s (l_skip) || ", L" || i2s (l_ok));
+	     call emit_ln (BUF_BODY, "L" || i2s (l_ok) || ":");
+	     g_term = "0"b;
+	end;
+
+	/* Unsigned COBOL numeric destination takes absolute value */
+	if ^cobol_dd$items (dd).is_signed then do;
+	     r_abs = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_abs) || " = abs.i64 " || vreg (r_i64));
+	     r_i64 = r_abs;
+	end;
+
+	if cobol_dd$items (dd).is_scalar_fast then do;
+	     if cat = CAT_NUM_DISP then do;
+		/* Truncate high digits to PIC width if < 18 digits */
+		if ddig > 0 & ddig <= 17 & ^want_se then do;
+		     lim = cobol_ddsyntax$pow10 (ddig);
+		     r_tr = next_vreg ();
+		     call emit_ln (BUF_BODY, "    " || vreg (r_tr) || " = rem_s.i64 " || vreg (r_i64) || ", " || i64_to_s (lim));
+		     r_i64 = r_tr;
+		end;
+		call emit_ln (BUF_BODY, "    store.i64 " || vreg (r_i64) || ", " || vreg (pr) || ", align " || i2s (g_i64_align));
+	     end;
+	     else do;
+		if sz = 2 then do;
+		     r_tr = next_vreg ();
+		     call emit_ln (BUF_BODY, "    " || vreg (r_tr) || " = trunc.i16 " || vreg (r_i64));
+		     call emit_ln (BUF_BODY, "    store.i16 " || vreg (r_tr) || ", " || vreg (pr) || ", align " || i2s (g_i16_align));
+		end;
+		else if sz = 4 then do;
+		     r_tr = next_vreg ();
+		     call emit_ln (BUF_BODY, "    " || vreg (r_tr) || " = trunc.i32 " || vreg (r_i64));
+		     call emit_ln (BUF_BODY, "    store.i32 " || vreg (r_tr) || ", " || vreg (pr) || ", align " || i2s (g_i32_align));
+		end;
+		else
+		     call emit_ln (BUF_BODY, "    store.i64 " || vreg (r_i64) || ", " || vreg (pr) || ", align " || i2s (g_i64_align));
+	     end;
+	end;
+	else if cat = CAT_NUM_BIN then do;
+	     if sz = 2 then do;
+		r_tr = next_vreg ();
+		call emit_ln (BUF_BODY, "    " || vreg (r_tr) || " = trunc.i16 " || vreg (r_i64));
+		call emit_ln (BUF_BODY, "    store.i16 " || vreg (r_tr) || ", " || vreg (pr) || ", align 1");
+	     end;
+	     else if sz = 4 then do;
+		r_tr = next_vreg ();
+		call emit_ln (BUF_BODY, "    " || vreg (r_tr) || " = trunc.i32 " || vreg (r_i64));
+		call emit_ln (BUF_BODY, "    store.i32 " || vreg (r_tr) || ", " || vreg (pr) || ", align 1");
+	     end;
+	     else
+		call emit_ln (BUF_BODY, "    store.i64 " || vreg (r_i64) || ", " || vreg (pr) || ", align 1");
+	end;
+	else if cat = CAT_NUM_PACKED then do;
+	     call mark_hlp (HLP_I64_TO_BCD);
+	     call emit_ln (BUF_BODY, "    call @__cobol_i64_to_bcd (" || vreg (pr) || ", "
+		|| i2s (sz) || ", " || vreg (r_i64) || ", "
+		|| bool_i32 (cobol_dd$items (dd).is_signed) || ")");
+	end;
+	else do;
+	     call mark_hlp (HLP_I64_TO_DISP);
+	     call emit_ln (BUF_BODY, "    call @__cobol_i64_to_disp (" || vreg (pr) || ", "
+		|| i2s (sz) || ", " || vreg (r_i64) || ", "
+		|| bool_i32 (cobol_dd$items (dd).is_signed) || ", "
+		|| bool_i32 (cobol_dd$items (dd).sign_sep) || ", "
+		|| bool_i32 (cobol_dd$items (dd).sign_lead) || ")");
+	end;
+
+	if l_skip > 0 then do;
+	     call emit_ln (BUF_BODY, "    jmp L" || i2s (l_skip));
+	     call emit_ln (BUF_BODY, "L" || i2s (l_skip) || ":");
+	     g_term = "0"b;
+	end;
+	return (r_ovf);
+     end store_num_int;
+
+emit_move:
+     entry (p_src, p_dst_ref);
+dcl	p_src			ptr;
+dcl	p_dst_ref		ptr;
+dcl	dse			fixed bin (31);
+dcl	sr			fixed bin (31);
+dcl	slr			fixed bin (31);
+dcl	slv			fixed bin (31);
+dcl	fill_b			fixed bin (31);
+dcl	r_dl			fixed bin (31);
+dcl	r_sl			fixed bin (31);
+dcl	r_min			fixed bin (31);
+dcl	r_gt			fixed bin (31);
+dcl	r_pad			fixed bin (31);
+dcl	r_rem			fixed bin (31);
+dcl	r_p2			fixed bin (31);
+dcl	r_ip			fixed bin (31);
+dcl	r_s2			fixed bin (31);
+dcl	l_pad			fixed bin (31);
+dcl	l_done			fixed bin (31);
+dcl	r_tmp			fixed bin (31);
+dcl	r_v64			fixed bin (31);
+dcl	k			fixed bin (31);
+dcl	cp_n			fixed bin (31);
+dcl	p2			fixed bin (31);
+
+	call ensure_open;
+
+	if p_dst_ref -> cobol_ref.is_return_code | p_dst_ref -> cobol_ref.dd_id < 0 then do;
+	     dse = store_num_int (p_dst_ref, p_src, "0"b, "0"b);
+	     return;
+	end;
+
+	dd = p_dst_ref -> cobol_ref.dd_id;
+	if dd = 0 then return;
+	cat = cobol_dd$items (dd).cat;
+
+	/* Numeric / Numeric-Edited destinations (when not reference-modified) */
+	if ^(p_dst_ref -> cobol_ref.has_refmod) &
+	   (cat = CAT_NUM_BIN | cat = CAT_NUM_DISP | cat = CAT_NUM_PACKED |
+	    cat = CAT_NUM_FLOAT | cat = CAT_NUM_EDIT) then do;
+	     dse = store_num_int (p_dst_ref, p_src, "0"b, "0"b);
+	     return;
+	end;
+
+	/* Group / Alphanumeric / Refmod byte move */
+	pr = ref_addr_int (p_dst_ref, lr, lv);
+	if lr > 0 then r_dl = lr;
+	else do;
+	     r_dl = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_dl) || " = const.i32 " || i2s (lv));
+	end;
+
+	/* Figurative constant fill */
+	if p_src -> cobol_val.kind = CV_FIG then do;
+	     if p_src -> cobol_val.fig_kind = VAL_ALL & p_src -> cobol_val.len_val > 1 then do;
+		sr = next_vreg ();
+		call emit_ln (BUF_BODY, "    " || vreg (sr) || " = addr @__cstr_" || i2s (p_src -> cobol_val.str_id));
+		call mark_hlp (HLP_MEMCPY);
+		k = 0;
+		do while (k < lv);
+		     cp_n = min (p_src -> cobol_val.len_val, lv - k);
+		     p2 = emit_ptr_off (BUF_BODY, pr, k);
+		     call emit_ln (BUF_BODY, "    call @__cobol_memcpy (" || vreg (p2) || ", " || vreg (sr) || ", " || i2s (cp_n) || ")");
+		     k = k + cp_n;
+		end;
+		return;
+	     end;
+	     fill_b = fig_byte (p_src);
+	     call mark_hlp (HLP_MEMFILL);
+	     call emit_ln (BUF_BODY, "    call @__cobol_memfill (" || vreg (pr) || ", " || i2s (fill_b) || ", " || vreg (r_dl) || ")");
+	     return;
+	end;
+
+	/* Obtain source bytes pointer & length */
+	if p_src -> cobol_val.kind = CV_CONST_STR then do;
+	     sr = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (sr) || " = addr @__cstr_" || i2s (p_src -> cobol_val.str_id));
+	     r_sl = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_sl) || " = const.i32 " || i2s (p_src -> cobol_val.len_val));
+	end;
+	else if p_src -> cobol_val.kind = CV_BYTES then do;
+	     sr = p_src -> cobol_val.reg;
+	     if p_src -> cobol_val.len_reg > 0 then r_sl = p_src -> cobol_val.len_reg;
+	     else do;
+		r_sl = next_vreg ();
+		call emit_ln (BUF_BODY, "    " || vreg (r_sl) || " = const.i32 " || i2s (p_src -> cobol_val.len_val));
+	     end;
+	end;
+	else do;
+	     /* Numeric value moved into alphanumeric destination -> format digits into scratch buffer */
+	     r_v64 = val_to_i64_int (p_src, 0);
+	     sr = next_vreg ();
+	     call emit_ln (BUF_ENTRY, "    " || vreg (sr) || " = alloca.ptr 24, align 1");
+	     call mark_hlp (HLP_I64_TO_DISP);
+	     call emit_ln (BUF_BODY, "    call @__cobol_i64_to_disp (" || vreg (sr) || ", " || i2s (min (lv, 18)) || ", " || vreg (r_v64) || ", 0, 0, 0)");
+	     r_sl = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_sl) || " = const.i32 " || i2s (min (lv, 18)));
+	end;
+
+	call mark_hlp (HLP_MEMCPY);
+	call mark_hlp (HLP_MEMFILL);
+
+	if cobol_dd$items (dd).just_right & ^(p_dst_ref -> cobol_ref.has_refmod) then do;
+	     /* JUSTIFIED RIGHT: space-fill, then copy rightmost bytes to right end */
+	     call emit_ln (BUF_BODY, "    call @__cobol_memfill (" || vreg (pr) || ", 32, " || vreg (r_dl) || ")");
+	     r_min = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_min) || " = min_s.i32 " || vreg (r_sl) || ", " || vreg (r_dl));
+	     r_off = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_off) || " = sub.i32 " || vreg (r_dl) || ", " || vreg (r_min));
+	     r_ip = emit_i32_to_iptr (BUF_BODY, r_off);
+	     r_p2 = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_p2) || " = ptr_add." || g_iptr_ty || " " || vreg (pr) || ", " || vreg (r_ip) || " [inbounds]");
+	     r_sp = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_sp) || " = sub.i32 " || vreg (r_sl) || ", " || vreg (r_min));
+	     r_ip = emit_i32_to_iptr (BUF_BODY, r_sp);
+	     r_s2 = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_s2) || " = ptr_add." || g_iptr_ty || " " || vreg (sr) || ", " || vreg (r_ip) || " [inbounds]");
+	     call emit_ln (BUF_BODY, "    call @__cobol_memcpy (" || vreg (r_p2) || ", " || vreg (r_s2) || ", " || vreg (r_min) || ")");
+	end;
+	else do;
+	     /* Standard left-justified COBOL alphanumeric MOVE with right space-padding */
+	     r_min = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_min) || " = min_s.i32 " || vreg (r_sl) || ", " || vreg (r_dl));
+	     call emit_ln (BUF_BODY, "    call @__cobol_memcpy (" || vreg (pr) || ", " || vreg (sr) || ", " || vreg (r_min) || ")");
+	     r_rem = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_rem) || " = sub.i32 " || vreg (r_dl) || ", " || vreg (r_min));
+	     r_gt = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_gt) || " = cmp_gt_s.i32 " || vreg (r_rem) || ", 0");
+	     l_pad = next_lbl_int ();
+	     l_done = next_lbl_int ();
+	     call emit_ln (BUF_BODY, "    br " || vreg (r_gt) || ", L" || i2s (l_pad) || ", L" || i2s (l_done));
+	     call emit_ln (BUF_BODY, "L" || i2s (l_pad) || ":");
+	     r_ip = emit_i32_to_iptr (BUF_BODY, r_min);
+	     r_p2 = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_p2) || " = ptr_add." || g_iptr_ty || " " || vreg (pr) || ", " || vreg (r_ip) || " [inbounds]");
+	     call emit_ln (BUF_BODY, "    call @__cobol_memfill (" || vreg (r_p2) || ", 32, " || vreg (r_rem) || ")");
+	     call emit_ln (BUF_BODY, "    jmp L" || i2s (l_done));
+	     call emit_ln (BUF_BODY, "L" || i2s (l_done) || ":");
+	     g_term = "0"b;
+	end;
+	return;
+
+emit_init_item:
+     entry (p_ref);
+dcl	1 vz			aligned like cobol_val;
+dcl	1 vs			aligned like cobol_val;
+dcl	1 cref			aligned like cobol_ref;
+dcl	ch			fixed bin (31);
+
+	dd = p_ref -> cobol_ref.dd_id;
+	if dd <= 0 then return;
+	if cobol_dd$items (dd).is_group then do;
+	     ch = cobol_dd$items (dd).first_child;
+	     do while (ch > 0);
+		if cobol_dd$items (ch).redefines_dd = 0 then do;
+		     cref = p_ref -> cobol_ref;
+		     cref.dd_id = ch;
+		     call emit_init_item_rec (addr (cref));
+		end;
+		ch = cobol_dd$items (ch).next_sib;
+	     end;
+	end;
+	else do;
+	     call emit_init_item_rec (p_ref);
+	end;
+	return;
+
+emit_init_item_rec:
+     proc (p_r);
+dcl	p_r			ptr;
+dcl	dd			fixed bin (31);
+dcl	cat			fixed bin (31);
+dcl	ch			fixed bin (31);
+dcl	1 cr			aligned like cobol_ref;
+dcl	1 v			aligned like cobol_val;
+dcl	dse			fixed bin (31);
+
+	dd = p_r -> cobol_ref.dd_id;
+	if cobol_dd$items (dd).is_group then do;
+	     ch = cobol_dd$items (dd).first_child;
+	     do while (ch > 0);
+		if cobol_dd$items (ch).redefines_dd = 0 then do;
+		     cr = p_r -> cobol_ref;
+		     cr.dd_id = ch;
+		     call emit_init_item_rec (addr (cr));
+		end;
+		ch = cobol_dd$items (ch).next_sib;
+	     end;
+	     return;
+	end;
+	cat = cobol_dd$items (dd).cat;
+	call zero_val (addr (v));
+	if cat = CAT_NUM_BIN | cat = CAT_NUM_DISP | cat = CAT_NUM_PACKED |
+	   cat = CAT_NUM_FLOAT | cat = CAT_NUM_EDIT then do;
+	     v.kind = CV_CONST_I64; v.ival = 0; v.scale = 0; v.is_num = "1"b;
+	     dse = store_num_int (p_r, addr (v), "0"b, "0"b);
+	end;
+	else do;
+	     v.kind = CV_FIG; v.fig_kind = VAL_SPACE;
+	     call cobol_pir_emit$emit_move (addr (v), p_r);
+	end;
+     end emit_init_item_rec;
+
+/* ========================================================================= */
+/* Arithmetic, Scaling, Comparisons, Boolean & Class Tests                   */
+/* ========================================================================= */
+
+val_to_i64:
+     entry (p_val, p_scale) returns (fixed bin (31));
+dcl	p_scale			fixed bin (31);
+dcl	vr			fixed bin (31);
+	vr = val_to_i64_int (p_val, p_scale);
+	return (vr);
+
+val_to_f64:
+     entry (p_val) returns (fixed bin (31));
+dcl	fr			fixed bin (31);
+	fr = val_to_f64_int (p_val);
+	return (fr);
+
+val_to_i64_int:
+     proc (pv, tgt_scale) returns (fixed bin (31));
+dcl	pv			ptr;
+dcl	tgt_scale		fixed bin (31);
+	return (val_to_i64_rounded (pv, tgt_scale, "0"b));
+     end val_to_i64_int;
+
+val_to_i64_rounded:
+     proc (pv, tgt_scale, rnd) returns (fixed bin (31));
+dcl	pv			ptr;
+dcl	tgt_scale		fixed bin (31);
+dcl	rnd			bit (1) aligned;
+dcl	k			fixed bin (31);
+dcl	sc			fixed bin (31);
+dcl	iv			fixed bin (63);
+dcl	r			fixed bin (31);
+dcl	r2			fixed bin (31);
+dcl	r_f			fixed bin (31);
+dcl	r_mul			fixed bin (31);
+dcl	r_neg			fixed bin (31);
+dcl	r_hlf			fixed bin (31);
+dcl	r_adj			fixed bin (31);
+dcl	fac			fixed bin (63);
+dcl	hlf			fixed bin (63);
+
+	call ensure_open;
+	k = pv -> cobol_val.kind;
+
+	if k = CV_FIG then do;
+	     r = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r) || " = const.i64 0");
+	     return (r);
+	end;
+
+	if k = CV_CONST_I64 then do;
+	     iv = pv -> cobol_val.ival;
+	     sc = pv -> cobol_val.scale;
+	     if tgt_scale > sc then
+		iv = iv * cobol_ddsyntax$pow10 (tgt_scale - sc);
+	     else if sc > tgt_scale then do;
+		fac = cobol_ddsyntax$pow10 (sc - tgt_scale);
+		if rnd then do;
+		     hlf = divide (fac, 2, 63, 0);
+		     if iv >= 0 then iv = iv + hlf;
+		     else iv = iv - hlf;
+		end;
+		iv = divide (iv, fac, 63, 0);
+	     end;
+	     r = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r) || " = const.i64 " || i64_to_s (iv));
+	     return (r);
+	end;
+
+	if k = CV_F64 | k = CV_CONST_F64 then do;
+	     r_f = val_to_f64_int (pv);
+	     if tgt_scale > 0 then do;
+		fac = cobol_ddsyntax$pow10 (tgt_scale);
+		r_mul = next_vreg ();
+		call emit_ln (BUF_BODY, "    " || vreg (r_mul) || " = fmul.f64 " || vreg (r_f) || ", " || i64_to_s (fac) || ".0");
+		r_f = r_mul;
+	     end;
+	     if rnd then do;
+		r2 = next_vreg ();
+		call emit_ln (BUF_BODY, "    " || vreg (r2) || " = round.f64 " || vreg (r_f));
+		r_f = r2;
+	     end;
+	     r = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r) || " = fptosi.i64 " || vreg (r_f));
+	     return (r);
+	end;
+
+	if k = CV_BYTES then do;
+	     call mark_hlp (HLP_DISP_TO_I64);
+	     if pv -> cobol_val.len_reg > 0 then r2 = pv -> cobol_val.len_reg;
+	     else do;
+		r2 = next_vreg ();
+		call emit_ln (BUF_BODY, "    " || vreg (r2) || " = const.i32 " || i2s (pv -> cobol_val.len_val));
+	     end;
+	     r = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r) || " = call @__cobol_disp_to_i64 (" || vreg (pv -> cobol_val.reg) || ", " || vreg (r2) || ", 1, 1, 1)");
+	     if tgt_scale > 0 then do;
+		fac = cobol_ddsyntax$pow10 (tgt_scale);
+		r2 = next_vreg ();
+		call emit_ln (BUF_BODY, "    " || vreg (r2) || " = mul.i64 " || vreg (r) || ", " || i64_to_s (fac));
+		return (r2);
+	     end;
+	     return (r);
+	end;
+
+	/* CV_I64 */
+	r = pv -> cobol_val.reg;
+	sc = pv -> cobol_val.scale;
+	if tgt_scale > sc then do;
+	     fac = cobol_ddsyntax$pow10 (tgt_scale - sc);
+	     r2 = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r2) || " = mul.i64 " || vreg (r) || ", " || i64_to_s (fac));
+	     return (r2);
+	end;
+	else if sc > tgt_scale then do;
+	     fac = cobol_ddsyntax$pow10 (sc - tgt_scale);
+	     if rnd then do;
+		hlf = divide (fac, 2, 63, 0);
+		r_neg = next_vreg ();
+		call emit_ln (BUF_BODY, "    " || vreg (r_neg) || " = cmp_lt_s.i64 " || vreg (r) || ", 0");
+		r_hlf = next_vreg ();
+		call emit_ln (BUF_BODY, "    " || vreg (r_hlf) || " = select.i64 " || vreg (r_neg) || ", " || i64_to_s (-hlf) || ", " || i64_to_s (hlf));
+		r_adj = next_vreg ();
+		call emit_ln (BUF_BODY, "    " || vreg (r_adj) || " = add.i64 " || vreg (r) || ", " || vreg (r_hlf));
+		r = r_adj;
+	     end;
+	     r2 = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r2) || " = div_s.i64 " || vreg (r) || ", " || i64_to_s (fac));
+	     return (r2);
+	end;
+	return (r);
+     end val_to_i64_rounded;
+
+val_to_f64_int:
+     proc (pv) returns (fixed bin (31));
+dcl	pv			ptr;
+dcl	k			fixed bin (31);
+dcl	r			fixed bin (31);
+dcl	r2			fixed bin (31);
+dcl	r_i			fixed bin (31);
+dcl	fac			fixed bin (63);
+
+	call ensure_open;
+	k = pv -> cobol_val.kind;
+	if k = CV_F64 then return (pv -> cobol_val.reg);
+	if k = CV_CONST_F64 then do;
+	     r = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r) || " = const.f64 " || f2s (pv -> cobol_val.fval));
+	     return (r);
+	end;
+	r_i = val_to_i64_int (pv, pv -> cobol_val.scale);
+	r = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (r) || " = sitofp.f64 " || vreg (r_i));
+	if pv -> cobol_val.scale > 0 then do;
+	     fac = cobol_ddsyntax$pow10 (pv -> cobol_val.scale);
+	     r2 = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r2) || " = fdiv.f64 " || vreg (r) || ", " || i64_to_s (fac) || ".0");
+	     return (r2);
+	end;
+	return (r);
+     end val_to_f64_int;
+
+emit_arith_binop:
+     entry (p_op, p_l, p_r, p_out);
+dcl	p_op			fixed bin (31);
+dcl	p_l			ptr;
+dcl	p_r			ptr;
+dcl	sl			fixed bin (31);
+dcl	sc			fixed bin (31);
+dcl	rl			fixed bin (31);
+dcl	rr			fixed bin (31);
+dcl	res			fixed bin (31);
+dcl	fl			fixed bin (31);
+dcl	ex_sc			fixed bin (31);
+dcl	fac			fixed bin (63);
+
+	call ensure_open;
+	call zero_val (p_out);
+	p_out -> cobol_val.is_num = "1"b;
+
+	/* Floating-point promotion if either operand is float */
+	if p_l -> cobol_val.kind = CV_F64 | p_l -> cobol_val.kind = CV_CONST_F64 |
+	   p_r -> cobol_val.kind = CV_F64 | p_r -> cobol_val.kind = CV_CONST_F64 then do;
+	     fl = val_to_f64_int (p_l);
+	     fr = val_to_f64_int (p_r);
+	     res = next_vreg ();
+	     if p_op = OP_PLUS then call emit_ln (BUF_BODY, "    " || vreg (res) || " = fadd.f64 " || vreg (fl) || ", " || vreg (fr));
+	     else if p_op = OP_MINUS then call emit_ln (BUF_BODY, "    " || vreg (res) || " = fsub.f64 " || vreg (fl) || ", " || vreg (fr));
+	     else if p_op = OP_MUL then call emit_ln (BUF_BODY, "    " || vreg (res) || " = fmul.f64 " || vreg (fl) || ", " || vreg (fr));
+	     else if p_op = OP_DIV then call emit_ln (BUF_BODY, "    " || vreg (res) || " = fdiv.f64 " || vreg (fl) || ", " || vreg (fr));
+	     else do;
+		call mark_ext (EXT_POW_F64);
+		call emit_ln (BUF_BODY, "    " || vreg (res) || " = call @__cobol_pow_f64 (" || vreg (fl) || ", " || vreg (fr) || ")");
+	     end;
+	     p_out -> cobol_val.kind = CV_F64;
+	     p_out -> cobol_val.reg = res;
+	     return;
+	end;
+
+	sl = p_l -> cobol_val.scale;
+	sr = p_r -> cobol_val.scale;
+
+	if p_op = OP_PLUS | p_op = OP_MINUS then do;
+	     sc = max (sl, sr);
+	     rl = val_to_i64_int (p_l, sc);
+	     rr = val_to_i64_int (p_r, sc);
+	     res = next_vreg ();
+	     if p_op = OP_PLUS then
+		call emit_ln (BUF_BODY, "    " || vreg (res) || " = add.i64 " || vreg (rl) || ", " || vreg (rr));
+	     else
+		call emit_ln (BUF_BODY, "    " || vreg (res) || " = sub.i64 " || vreg (rl) || ", " || vreg (rr));
+	     p_out -> cobol_val.kind = CV_I64;
+	     p_out -> cobol_val.reg = res;
+	     p_out -> cobol_val.scale = sc;
+	end;
+	else if p_op = OP_MUL then do;
+	     sc = sl + sr;
+	     rl = val_to_i64_int (p_l, sl);
+	     rr = val_to_i64_int (p_r, sr);
+	     res = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (res) || " = mul.i64 " || vreg (rl) || ", " || vreg (rr));
+	     p_out -> cobol_val.kind = CV_I64;
+	     p_out -> cobol_val.reg = res;
+	     p_out -> cobol_val.scale = sc;
+	end;
+	else if p_op = OP_DIV then do;
+	     /* Keep extra fractional precision for ROUNDED / decimal destinations! */
+	     ex_sc = max (sl, sr);
+	     if ex_sc < 4 then ex_sc = 4;
+	     if ex_sc > 6 then ex_sc = 6;
+	     /* If both operands are pure integers (scale 0), keep integer precision OR scale?
+	        In COBOL, COMPUTE X = 7 / 2 with PIC 9V99 gives 3.50, and with PIC 9 gives 3!
+	        Using ex_sc = 4 (multiply num by 10^(4 + sr - sl)) gives exact 4-decimal quotient
+	        which truncates/rounds cleanly to BOTH integer (3) and decimal (3.50)!
+	        Only guard against overflow for huge >14-digit dividends by using ex_sc=0 if needed. */
+	     rl = val_to_i64_int (p_l, ex_sc + sr);
+	     rr = val_to_i64_int (p_r, sr);
+	     res = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (res) || " = div_s.i64 " || vreg (rl) || ", " || vreg (rr));
+	     p_out -> cobol_val.kind = CV_I64;
+	     p_out -> cobol_val.reg = res;
+	     p_out -> cobol_val.scale = ex_sc;
+	end;
+	else do;
+	     /* OP_POW: integer exponentiation via freestanding @__cobol_pow_i64 when scale=0 */
+	     if sl = 0 & sr = 0 then do;
+		rl = val_to_i64_int (p_l, 0);
+		rr = val_to_i64_int (p_r, 0);
+		call mark_hlp (HLP_POW_I64);
+		res = next_vreg ();
+		call emit_ln (BUF_BODY, "    " || vreg (res) || " = call @__cobol_pow_i64 (" || vreg (rl) || ", " || vreg (rr) || ")");
+		p_out -> cobol_val.kind = CV_I64;
+		p_out -> cobol_val.reg = res;
+		p_out -> cobol_val.scale = 0;
+	     end;
+	     else do;
+		fl = val_to_f64_int (p_l);
+		fr = val_to_f64_int (p_r);
+		call mark_ext (EXT_POW_F64);
+		res = next_vreg ();
+		call emit_ln (BUF_BODY, "    " || vreg (res) || " = call @__cobol_pow_f64 (" || vreg (fl) || ", " || vreg (fr) || ")");
+		p_out -> cobol_val.kind = CV_F64;
+		p_out -> cobol_val.reg = res;
+	     end;
+	end;
+	return;
+
+emit_arith_neg:
+     entry (p_src, p_out);
+dcl	r1			fixed bin (31);
+dcl	r2			fixed bin (31);
+
+	call ensure_open;
+	p_out -> cobol_val = p_src -> cobol_val;
+	if p_src -> cobol_val.kind = CV_CONST_I64 then do;
+	     p_out -> cobol_val.ival = -(p_src -> cobol_val.ival);
+	     return;
+	end;
+	if p_src -> cobol_val.kind = CV_CONST_F64 then do;
+	     p_out -> cobol_val.fval = -(p_src -> cobol_val.fval);
+	     return;
+	end;
+	if p_src -> cobol_val.kind = CV_F64 then do;
+	     r2 = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r2) || " = fneg.f64 " || vreg (p_src -> cobol_val.reg));
+	     p_out -> cobol_val.reg = r2;
+	     return;
+	end;
+	r1 = val_to_i64_int (p_src, p_src -> cobol_val.scale);
+	r2 = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (r2) || " = neg.i64 " || vreg (r1));
+	p_out -> cobol_val.kind = CV_I64;
+	p_out -> cobol_val.reg = r2;
+	p_out -> cobol_val.is_num = "1"b;
+	return;
+
+emit_cmp:
+     entry (p_op, p_l, p_r) returns (fixed bin (31));
+dcl	pl			fixed bin (31);
+dcl	ll			fixed bin (31);
+dcl	rcmp			fixed bin (31);
+dcl	op_s			char (24) varying;
+dcl	is_alpha_cmp		bit (1) aligned;
+
+	call ensure_open;
+
+	is_alpha_cmp = "0"b;
+	if (p_l -> cobol_val.kind = CV_BYTES | p_l -> cobol_val.kind = CV_CONST_STR) |
+	   (p_r -> cobol_val.kind = CV_BYTES | p_r -> cobol_val.kind = CV_CONST_STR) then
+	     is_alpha_cmp = "1"b;
+
+	if is_alpha_cmp then do;
+	     call val_to_bytes (p_l, pl, ll);
+	     call val_to_bytes (p_r, pr, lr);
+	     call mark_hlp (HLP_MEMCMP_PAD);
+	     rcmp = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (rcmp) || " = call @__cobol_memcmp_pad ("
+		|| vreg (pl) || ", " || vreg (ll) || ", " || vreg (pr) || ", " || vreg (lr) || ")");
+	     res = next_vreg ();
+	     op_s = cmp_op_name (p_op, "i32");
+	     call emit_ln (BUF_BODY, "    " || vreg (res) || " = " || op_s || " " || vreg (rcmp) || ", 0");
+	     return (res);
+	end;
+
+	/* Float comparison */
+	if p_l -> cobol_val.kind = CV_F64 | p_l -> cobol_val.kind = CV_CONST_F64 |
+	   p_r -> cobol_val.kind = CV_F64 | p_r -> cobol_val.kind = CV_CONST_F64 then do;
+	     fl = val_to_f64_int (p_l);
+	     fr = val_to_f64_int (p_r);
+	     res = next_vreg ();
+	     if p_op = CMP_EQ then op_s = "fcmp_oeq.f64";
+	     else if p_op = CMP_NE then op_s = "fcmp_one.f64";
+	     else if p_op = CMP_LT then op_s = "fcmp_olt.f64";
+	     else if p_op = CMP_LE then op_s = "fcmp_ole.f64";
+	     else if p_op = CMP_GT then op_s = "fcmp_ogt.f64";
+	     else op_s = "fcmp_oge.f64";
+	     call emit_ln (BUF_BODY, "    " || vreg (res) || " = " || op_s || " " || vreg (fl) || ", " || vreg (fr));
+	     return (res);
+	end;
+
+	/* Scaled i64 comparison */
+	sc = max (p_l -> cobol_val.scale, p_r -> cobol_val.scale);
+	rl = val_to_i64_int (p_l, sc);
+	rr = val_to_i64_int (p_r, sc);
+	res = next_vreg ();
+	op_s = cmp_op_name (p_op, "i64");
+	call emit_ln (BUF_BODY, "    " || vreg (res) || " = " || op_s || " " || vreg (rl) || ", " || vreg (rr));
+	return (res);
+
+emit_class_test:
+     entry (p_val, p_cls) returns (fixed bin (31));
+dcl	p_cls			fixed bin (31);
+dcl	rc			fixed bin (31);
+
+	call ensure_open;
+	if p_val -> cobol_val.kind = CV_I64 | p_val -> cobol_val.kind = CV_CONST_I64 |
+	   p_val -> cobol_val.kind = CV_F64 | p_val -> cobol_val.kind = CV_CONST_F64 then do;
+	     res = next_vreg ();
+	     if p_cls = 1 then call emit_ln (BUF_BODY, "    " || vreg (res) || " = const.i8 1");
+	     else call emit_ln (BUF_BODY, "    " || vreg (res) || " = const.i8 0");
+	     return (res);
+	end;
+	call val_to_bytes (p_val, pr, lr);
+	call mark_hlp (HLP_CLASS_TEST);
+	rc = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (rc) || " = call @__cobol_class_test (" || vreg (pr) || ", " || vreg (lr) || ", " || i2s (p_cls) || ")");
+	res = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (res) || " = cmp_ne.i32 " || vreg (rc) || ", 0");
+	return (res);
+
+emit_i1_not:
+     entry (p_not_r) returns (fixed bin (31));
+dcl	p_not_r			fixed bin (31);
+	call ensure_open;
+	res = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (res) || " = xor.i8 " || vreg (p_not_r) || ", 1");
+	return (res);
+
+emit_i1_binop:
+     entry (p_op, p_a, p_b) returns (fixed bin (31));
+dcl	p_a			fixed bin (31);
+dcl	p_b			fixed bin (31);
+	call ensure_open;
+	res = next_vreg ();
+	if p_op = 1 then
+	     call emit_ln (BUF_BODY, "    " || vreg (res) || " = and.i8 " || vreg (p_a) || ", " || vreg (p_b));
+	else
+	     call emit_ln (BUF_BODY, "    " || vreg (res) || " = or.i8 " || vreg (p_a) || ", " || vreg (p_b));
+	return (res);
+
+emit_const_i64_reg:
+     entry (p_v) returns (fixed bin (31));
+dcl	p_v			fixed bin (63);
+	call ensure_open;
+	res = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (res) || " = const.i64 " || i64_to_s (p_v));
+	return (res);
+
+emit_const_i32_reg:
+     entry (p_v32) returns (fixed bin (31));
+dcl	p_v32			fixed bin (31);
+	call ensure_open;
+	res = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (res) || " = const.i32 " || i2s (p_v32));
+	return (res);
+
+emit_i64_to_i32:
+     entry (p_r64) returns (fixed bin (31));
+dcl	p_r64			fixed bin (31);
+	call ensure_open;
+	res = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (res) || " = trunc.i32 " || vreg (p_r64));
+	return (res);
+
+emit_i64_binop_raw:
+     entry (p_op, p_a, p_b) returns (fixed bin (31));
+	call ensure_open;
+	res = next_vreg ();
+	if p_op = OP_PLUS then call emit_ln (BUF_BODY, "    " || vreg (res) || " = add.i64 " || vreg (p_a) || ", " || vreg (p_b));
+	else if p_op = OP_MINUS then call emit_ln (BUF_BODY, "    " || vreg (res) || " = sub.i64 " || vreg (p_a) || ", " || vreg (p_b));
+	else if p_op = OP_MUL then call emit_ln (BUF_BODY, "    " || vreg (res) || " = mul.i64 " || vreg (p_a) || ", " || vreg (p_b));
+	else call emit_ln (BUF_BODY, "    " || vreg (res) || " = div_s.i64 " || vreg (p_a) || ", " || vreg (p_b));
+	return (res);
+
+emit_i64_cmp_raw:
+     entry (p_op, p_a, p_b) returns (fixed bin (31));
+	call ensure_open;
+	res = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (res) || " = " || cmp_op_name (p_op, "i64") || " " || vreg (p_a) || ", " || vreg (p_b));
+	return (res);
+
+/* ========================================================================= */
+/* Subprogram CALL                                                           */
+/* ========================================================================= */
+
+prep_call_arg:
+     entry (p_mode, p_ref, p_val) returns (fixed bin (31));
+dcl	p_mode			fixed bin (31);
+dcl	r_f64			fixed bin (31);
+dcl	r_len			fixed bin (31);
+
+	call ensure_open;
+	if p_mode = 1 then do;
+	     /* BY REFERENCE: direct pointer to data item */
+	     pr = ref_addr_int (p_ref, lr, lv);
+	     return (pr);
+	end;
+
+	/* BY CONTENT / BY VALUE: copy into isolated stack temporary and pass its ptr */
+	if p_val -> cobol_val.kind = CV_BYTES | p_val -> cobol_val.kind = CV_CONST_STR then do;
+	     call val_to_bytes (p_val, pr, r_len);
+	     lv = p_val -> cobol_val.len_val;
+	     if lv < 1 then lv = 1;
+	     r_tmp = next_vreg ();
+	     call emit_ln (BUF_ENTRY, "    " || vreg (r_tmp) || " = alloca.ptr " || i2s (lv) || ", align 1");
+	     call mark_hlp (HLP_MEMCPY);
+	     call emit_ln (BUF_BODY, "    call @__cobol_memcpy (" || vreg (r_tmp) || ", " || vreg (pr) || ", " || vreg (r_len) || ")");
+	     return (r_tmp);
+	end;
+	if p_val -> cobol_val.kind = CV_F64 | p_val -> cobol_val.kind = CV_CONST_F64 then do;
+	     r_f64 = val_to_f64_int (p_val);
+	     r_tmp = next_vreg ();
+	     call emit_ln (BUF_ENTRY, "    " || vreg (r_tmp) || " = alloca.ptr 8, align " || i2s (g_f64_align));
+	     call emit_ln (BUF_BODY, "    store.f64 " || vreg (r_f64) || ", " || vreg (r_tmp) || ", align " || i2s (g_f64_align));
+	     return (r_tmp);
+	end;
+
+	/* Integer BY CONTENT: store as i32 (standard PIC S9(9) COMP width) into temp slot */
+	r_i64 = val_to_i64_int (p_val, p_val -> cobol_val.scale);
+	r_i32 = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (r_i32) || " = trunc.i32 " || vreg (r_i64));
+	r_tmp = next_vreg ();
+	call emit_ln (BUF_ENTRY, "    " || vreg (r_tmp) || " = alloca.ptr 8, align " || i2s (g_i64_align));
+	call emit_ln (BUF_BODY, "    store.i32 " || vreg (r_i32) || ", " || vreg (r_tmp) || ", align " || i2s (g_i32_align));
+	return (r_tmp);
+
+emit_call:
+     entry (p_name, p_nargs, p_regs, p_modes, p_ptrs);
+dcl	p_name			char (*) varying;
+dcl	p_nargs			fixed bin (31);
+dcl	p_regs (32)		fixed bin (31);
+dcl	p_modes (32)		fixed bin (31);
+dcl	p_ptrs (32)		ptr;
+dcl	snm			char (64) varying;
+dcl	line_s			char (512) varying;
+dcl	r_ret			fixed bin (31);
+dcl	found			bit (1) aligned;
+
+	call ensure_open;
+	snm = norm_sym (p_name);
+
+	found = "0"b;
+	do ai = 1 to g_ext_calls_cnt;
+	     if g_ext_calls (ai) = snm then found = "1"b;
+	end;
+	if ^found & g_ext_calls_cnt < 64 then do;
+	     g_ext_calls_cnt = g_ext_calls_cnt + 1;
+	     g_ext_calls (g_ext_calls_cnt) = snm;
+	     g_ext_call_nargs (g_ext_calls_cnt) = p_nargs;
+	end;
+
+	r_ret = next_vreg ();
+	line_s = "    " || vreg (r_ret) || " = call @cobol_" || snm || " (";
+	do ai = 1 to p_nargs;
+	     if ai > 1 then line_s = line_s || ", ";
+	     line_s = line_s || vreg (p_regs (ai));
+	end;
+	line_s = line_s || ")";
+	call emit_ln (BUF_BODY, line_s);
+	call emit_ln (BUF_BODY, "    store.i32 " || vreg (r_ret) || ", " || vreg (g_rc_reg) || ", align " || i2s (g_i32_align));
+	return;
+
+/* ========================================================================= */
+/* Runtime-Backed Statements: DISPLAY, ACCEPT, Files, INSPECT, STRING/UNSTR  */
+/* ========================================================================= */
+
+emit_display_val:
+     entry (p_val, p_dd_hint);
+dcl	p_dd_hint		fixed bin (31);
+dcl	dig			fixed bin (31);
+dcl	sg			fixed bin (31);
+
+	call ensure_open;
+	g_prog_uses_rt = "1"b;
+	if p_val -> cobol_val.kind = CV_BYTES | p_val -> cobol_val.kind = CV_CONST_STR |
+	   p_val -> cobol_val.kind = CV_FIG then do;
+	     call val_to_bytes (p_val, pr, lr);
+	     call mark_ext (EXT_DISPLAY_BYTES);
+	     call emit_ln (BUF_BODY, "    call @__cobol_display_bytes (" || vreg (pr) || ", " || vreg (lr) || ")");
+	     return;
+	end;
+	if p_val -> cobol_val.kind = CV_F64 | p_val -> cobol_val.kind = CV_CONST_F64 then do;
+	     r_f64 = val_to_f64_int (p_val);
+	     call mark_ext (EXT_DISPLAY_F64);
+	     call emit_ln (BUF_BODY, "    call @__cobol_display_f64 (" || vreg (r_f64) || ")");
+	     return;
+	end;
+
+	sc = p_val -> cobol_val.scale;
+	dig = 0; sg = 0;
+	if p_dd_hint > 0 then do;
+	     dig = cobol_dd$items (p_dd_hint).digits;
+	     if cobol_dd$items (p_dd_hint).is_signed then sg = 1;
+	     if cobol_dd$items (p_dd_hint).cat = CAT_NUM_BIN then dig = 0; /* compact binary display */
+	end;
+	r_i64 = val_to_i64_int (p_val, sc);
+	call mark_ext (EXT_DISPLAY_I64);
+	call emit_ln (BUF_BODY, "    call @__cobol_display_i64 (" || vreg (r_i64) || ", "
+	     || i2s (dig) || ", " || i2s (sc) || ", " || i2s (sg) || ")");
+	return;
+
+emit_display_nl:
+     entry;
+	call ensure_open;
+	g_prog_uses_rt = "1"b;
+	call mark_ext (EXT_DISPLAY_NL);
+	call emit_ln (BUF_BODY, "    call @__cobol_display_nl ()");
+	return;
+
+emit_accept:
+     entry (p_ref, p_mode);
+dcl	r_buf			fixed bin (31);
+dcl	1 bv			aligned like cobol_val;
+
+	call ensure_open;
+	g_prog_uses_rt = "1"b;
+	dd = p_ref -> cobol_ref.dd_id;
+	if dd > 0 & cobol_dd$items (dd).is_scalar_fast then do;
+	     /* Accept into temp buffer then convert to scalar */
+	     r_buf = next_vreg ();
+	     call emit_ln (BUF_ENTRY, "    " || vreg (r_buf) || " = alloca.ptr 32, align 1");
+	     if p_mode = 0 then do;
+		call mark_ext (EXT_ACCEPT_LINE);
+		call emit_ln (BUF_BODY, "    call @__cobol_accept_line (" || vreg (r_buf) || ", 32)");
+	     end;
+	     else do;
+		call mark_ext (EXT_ACCEPT_SPEC);
+		call emit_ln (BUF_BODY, "    call @__cobol_accept_special (" || vreg (r_buf) || ", 32, " || i2s (p_mode) || ")");
+	     end;
+	     call zero_val (addr (bv));
+	     bv.kind = CV_BYTES; bv.reg = r_buf; bv.len_val = 32;
+	     lr = store_num_int (p_ref, addr (bv), "0"b, "0"b);
+	     return;
+	end;
+	pr = ref_addr_int (p_ref, lr, lv);
+	if lr = 0 then do;
+	     lr = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (lr) || " = const.i32 " || i2s (lv));
+	end;
+	if p_mode = 0 then do;
+	     call mark_ext (EXT_ACCEPT_LINE);
+	     call emit_ln (BUF_BODY, "    call @__cobol_accept_line (" || vreg (pr) || ", " || vreg (lr) || ")");
+	end;
+	else do;
+	     call mark_ext (EXT_ACCEPT_SPEC);
+	     call emit_ln (BUF_BODY, "    call @__cobol_accept_special (" || vreg (pr) || ", " || vreg (lr) || ", " || i2s (p_mode) || ")");
+	end;
+	return;
+
+emit_file_open:
+     entry (p_fid, p_mode);
+dcl	p_fid			fixed bin (31);
+dcl	path_s			char (256) varying;
+dcl	sid			fixed bin (31);
+dcl	1 aref			aligned like cobol_ref;
+
+	call ensure_open;
+	g_prog_uses_rt = "1"b;
+	if p_fid < 1 | p_fid > cobol_files$count then return;
+	if cobol_files$f (p_fid).assign_is_dd & cobol_files$f (p_fid).assign_dd > 0 then do;
+	     aref.dd_id = cobol_files$f (p_fid).assign_dd;
+	     aref.is_return_code = "0"b; aref.nsubs = 0; aref.has_refmod = "0"b;
+	     pr = ref_addr_int (addr (aref), lr, lv);
+	     if lr = 0 then do;
+		lr = next_vreg ();
+		call emit_ln (BUF_BODY, "    " || vreg (lr) || " = const.i32 " || i2s (lv));
+	     end;
+	end;
+	else do;
+	     path_s = cobol_lex$get_pool_str (cobol_files$f (p_fid).assign_off, cobol_files$f (p_fid).assign_len);
+	     sid = intern_str_int (path_s);
+	     pr = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (pr) || " = addr @__cstr_" || i2s (sid));
+	     lr = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (lr) || " = const.i32 " || i2s (length (path_s)));
+	end;
+	call mark_ext (EXT_FILE_OPEN);
+	rc = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (rc) || " = call @__cobol_file_open (" || i2s (p_fid) || ", "
+	     || vreg (pr) || ", " || vreg (lr) || ", " || i2s (cobol_files$f (p_fid).org) || ", " || i2s (p_mode) || ")");
+	call store_file_status (p_fid, rc);
+	return;
+
+emit_file_close:
+     entry (p_fid);
+	call ensure_open;
+	g_prog_uses_rt = "1"b;
+	call mark_ext (EXT_FILE_CLOSE);
+	rc = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (rc) || " = call @__cobol_file_close (" || i2s (p_fid) || ")");
+	call store_file_status (p_fid, rc);
+	return;
+
+emit_file_read:
+     entry (p_fid) returns (fixed bin (31));
+dcl	rec_dd			fixed bin (31);
+dcl	1 rref			aligned like cobol_ref;
+dcl	eof_r			fixed bin (31);
+
+	call ensure_open;
+	g_prog_uses_rt = "1"b;
+	rec_dd = 0;
+	if p_fid >= 1 & p_fid <= cobol_files$count then rec_dd = cobol_files$f (p_fid).rec_dd;
+	rref.dd_id = rec_dd; rref.is_return_code = "0"b; rref.nsubs = 0; rref.has_refmod = "0"b;
+	pr = ref_addr_int (addr (rref), lr, lv);
+	call mark_ext (EXT_FILE_READ);
+	rc = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (rc) || " = call @__cobol_file_read (" || i2s (p_fid) || ", "
+	     || vreg (pr) || ", " || i2s (lv) || ")");
+	call store_file_status (p_fid, rc);
+	eof_r = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (eof_r) || " = cmp_eq.i32 " || vreg (rc) || ", 10");
+	return (eof_r);
+
+emit_file_write:
+     entry (p_fid, p_rec_dd, p_adv);
+dcl	p_rec_dd		fixed bin (31);
+dcl	p_adv			fixed bin (31);
+
+	call ensure_open;
+	g_prog_uses_rt = "1"b;
+	rref.dd_id = p_rec_dd; rref.is_return_code = "0"b; rref.nsubs = 0; rref.has_refmod = "0"b;
+	pr = ref_addr_int (addr (rref), lr, lv);
+	call mark_ext (EXT_FILE_WRITE);
+	rc = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (rc) || " = call @__cobol_file_write (" || i2s (p_fid) || ", "
+	     || vreg (pr) || ", " || i2s (lv) || ", " || i2s (p_adv) || ")");
+	call store_file_status (p_fid, rc);
+	return;
+
+store_file_status:
+     proc (fid, rc_i32);
+dcl	fid			fixed bin (31);
+dcl	rc_i32			fixed bin (31);
+dcl	sdd			fixed bin (31);
+dcl	1 sref			aligned like cobol_ref;
+dcl	1 sv			aligned like cobol_val;
+dcl	r64			fixed bin (31);
+dcl	dse			fixed bin (31);
+	if fid < 1 | fid > cobol_files$count then return;
+	sdd = cobol_files$f (fid).status_dd;
+	if sdd <= 0 then return;
+	sref.dd_id = sdd; sref.is_return_code = "0"b; sref.nsubs = 0; sref.has_refmod = "0"b;
+	r64 = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (r64) || " = sext.i64 " || vreg (rc_i32));
+	call zero_val (addr (sv));
+	sv.kind = CV_I64; sv.reg = r64; sv.is_num = "1"b;
+	if cobol_dd$items (sdd).cat = CAT_ALPHA then
+	     call cobol_pir_emit$emit_move (addr (sv), addr (sref));
+	else
+	     dse = store_num_int (addr (sref), addr (sv), "0"b, "0"b);
+     end store_file_status;
+
+emit_inspect_tally:
+     entry (p_tref, p_mode, p_dmode, p_cref, p_pat, p_del);
+dcl	p_tref			ptr;
+dcl	p_dmode			fixed bin (31);
+dcl	p_cref			ptr;
+dcl	p_pat			ptr;
+dcl	p_del			ptr;
+dcl	tp			fixed bin (31);
+dcl	tl			fixed bin (31);
+dcl	tlv			fixed bin (31);
+dcl	pp			fixed bin (31);
+dcl	dp			fixed bin (31);
+dcl	dl			fixed bin (31);
+dcl	r_cnt			fixed bin (31);
+dcl	1 cur_v			aligned like cobol_val;
+dcl	1 add_v			aligned like cobol_val;
+dcl	1 res_v			aligned like cobol_val;
+
+	call ensure_open;
+	g_prog_uses_rt = "1"b;
+	tp = ref_addr_int (p_tref, tl, tlv);
+	if tl = 0 then do; tl = next_vreg (); call emit_ln (BUF_BODY, "    " || vreg (tl) || " = const.i32 " || i2s (tlv)); end;
+	if p_pat -> cobol_val.kind ^= CV_NONE then call val_to_bytes (p_pat, pp, pl);
+	else do;
+	     pp = next_vreg (); call emit_ln (BUF_BODY, "    " || vreg (pp) || " = copy.ptr null");
+	     pl = next_vreg (); call emit_ln (BUF_BODY, "    " || vreg (pl) || " = const.i32 0");
+	end;
+	if p_del -> cobol_val.kind ^= CV_NONE then call val_to_bytes (p_del, dp, dl);
+	else do;
+	     dp = next_vreg (); call emit_ln (BUF_BODY, "    " || vreg (dp) || " = copy.ptr null");
+	     dl = next_vreg (); call emit_ln (BUF_BODY, "    " || vreg (dl) || " = const.i32 0");
+	end;
+	call mark_ext (EXT_INSPECT_TALLY);
+	r_cnt = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (r_cnt) || " = call @__cobol_inspect_tally ("
+	     || vreg (tp) || ", " || vreg (tl) || ", " || i2s (p_mode) || ", " || i2s (p_dmode) || ", "
+	     || vreg (pp) || ", " || vreg (pl) || ", " || vreg (dp) || ", " || vreg (dl) || ")");
+	call load_num_int (p_cref, addr (cur_v));
+	call zero_val (addr (add_v));
+	add_v.kind = CV_I64; add_v.reg = r_cnt; add_v.is_num = "1"b;
+	call cobol_pir_emit$emit_arith_binop (OP_PLUS, addr (cur_v), addr (add_v), addr (res_v));
+	dse = store_num_int (p_cref, addr (res_v), "0"b, "0"b);
+	return;
+
+emit_inspect_repl:
+     entry (p_tref, p_mode, p_pat, p_rep, p_del, p_dummy);
+dcl	p_rep			ptr;
+dcl	p_dummy			ptr;
+dcl	rp			fixed bin (31);
+
+	call ensure_open;
+	g_prog_uses_rt = "1"b;
+	tp = ref_addr_int (p_tref, tl, tlv);
+	if tl = 0 then do; tl = next_vreg (); call emit_ln (BUF_BODY, "    " || vreg (tl) || " = const.i32 " || i2s (tlv)); end;
+	if p_pat -> cobol_val.kind ^= CV_NONE then call val_to_bytes (p_pat, pp, pl);
+	else do;
+	     pp = next_vreg (); call emit_ln (BUF_BODY, "    " || vreg (pp) || " = copy.ptr null");
+	     pl = next_vreg (); call emit_ln (BUF_BODY, "    " || vreg (pl) || " = const.i32 0");
+	end;
+	call val_to_bytes (p_rep, rp, rl);
+	call mark_ext (EXT_INSPECT_REPL);
+	call emit_ln (BUF_BODY, "    call @__cobol_inspect_replace ("
+	     || vreg (tp) || ", " || vreg (tl) || ", " || i2s (p_mode) || ", "
+	     || vreg (pp) || ", " || vreg (pl) || ", " || vreg (rp) || ", " || vreg (rl) || ")");
+	return;
+
+emit_inspect_conv:
+     entry (p_tref, p_from, p_to);
+dcl	p_from			ptr;
+dcl	p_to			ptr;
+dcl	fp			fixed bin (31);
+dcl	qp			fixed bin (31);
+dcl	ql			fixed bin (31);
+
+	call ensure_open;
+	g_prog_uses_rt = "1"b;
+	tp = ref_addr_int (p_tref, tl, tlv);
+	if tl = 0 then do; tl = next_vreg (); call emit_ln (BUF_BODY, "    " || vreg (tl) || " = const.i32 " || i2s (tlv)); end;
+	call val_to_bytes (p_from, fp, fl);
+	call val_to_bytes (p_to, qp, ql);
+	call mark_ext (EXT_INSPECT_CONV);
+	call emit_ln (BUF_BODY, "    call @__cobol_inspect_convert ("
+	     || vreg (tp) || ", " || vreg (tl) || ", " || vreg (fp) || ", " || vreg (fl) || ", "
+	     || vreg (qp) || ", " || vreg (ql) || ")");
+	return;
+
+emit_string_begin:
+     entry (p_dref, p_pref, p_has_p);
+dcl	p_dref			ptr;
+dcl	p_pref			ptr;
+dcl	p_has_p			bit (1) aligned;
+dcl	dlv			fixed bin (31);
+dcl	1 pv			aligned like cobol_val;
+dcl	p64			fixed bin (31);
+dcl	p32			fixed bin (31);
+
+	call ensure_open;
+	g_prog_uses_rt = "1"b;
+	dp = ref_addr_int (p_dref, dl, dlv);
+	if dl = 0 then do; dl = next_vreg (); call emit_ln (BUF_BODY, "    " || vreg (dl) || " = const.i32 " || i2s (dlv)); end;
+	if p_has_p then do;
+	     call load_num_int (p_pref, addr (pv));
+	     p64 = val_to_i64_int (addr (pv), 0);
+	     p32 = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (p32) || " = trunc.i32 " || vreg (p64));
+	end;
+	else do;
+	     p32 = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (p32) || " = const.i32 1");
+	end;
+	call mark_ext (EXT_STR_BEGIN);
+	call emit_ln (BUF_BODY, "    call @__cobol_string_begin (" || vreg (dp) || ", " || vreg (dl) || ", " || vreg (p32) || ")");
+	return;
+
+emit_string_piece:
+     entry (p_src, p_dmode, p_del);
+dcl	sp			fixed bin (31);
+
+	call ensure_open;
+	call val_to_bytes (p_src, sp, sl);
+	if p_dmode > 0 & p_del -> cobol_val.kind ^= CV_NONE then call val_to_bytes (p_del, dp, dl);
+	else do;
+	     dp = next_vreg (); call emit_ln (BUF_BODY, "    " || vreg (dp) || " = copy.ptr null");
+	     dl = next_vreg (); call emit_ln (BUF_BODY, "    " || vreg (dl) || " = const.i32 0");
+	end;
+	call mark_ext (EXT_STR_PIECE);
+	call emit_ln (BUF_BODY, "    call @__cobol_string_piece (" || vreg (sp) || ", " || vreg (sl) || ", "
+	     || i2s (p_dmode) || ", " || vreg (dp) || ", " || vreg (dl) || ")");
+	return;
+
+emit_string_end:
+     entry (p_pref, p_has_p) returns (fixed bin (31));
+dcl	r_slot			fixed bin (31);
+dcl	r_ovf			fixed bin (31);
+dcl	r_pv			fixed bin (31);
+dcl	r_p64			fixed bin (31);
+dcl	r_b			fixed bin (31);
+
+	call ensure_open;
+	r_slot = next_vreg ();
+	call emit_ln (BUF_ENTRY, "    " || vreg (r_slot) || " = alloca.ptr 4, align " || i2s (g_i32_align));
+	call mark_ext (EXT_STR_END);
+	r_ovf = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (r_ovf) || " = call @__cobol_string_end (" || vreg (r_slot) || ")");
+	if p_has_p then do;
+	     r_pv = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_pv) || " = load.i32 " || vreg (r_slot) || ", align " || i2s (g_i32_align));
+	     r_p64 = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_p64) || " = sext.i64 " || vreg (r_pv));
+	     call zero_val (addr (pv));
+	     pv.kind = CV_I64; pv.reg = r_p64; pv.is_num = "1"b;
+	     dse = store_num_int (p_pref, addr (pv), "0"b, "0"b);
+	end;
+	r_b = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (r_b) || " = cmp_ne.i32 " || vreg (r_ovf) || ", 0");
+	return (r_b);
+
+emit_unstring_begin:
+     entry (p_sref, p_pref, p_has_p);
+dcl	p_sref			ptr;
+
+	call ensure_open;
+	g_prog_uses_rt = "1"b;
+	sp = ref_addr_int (p_sref, sl, slv);
+	if sl = 0 then do; sl = next_vreg (); call emit_ln (BUF_BODY, "    " || vreg (sl) || " = const.i32 " || i2s (slv)); end;
+	if p_has_p then do;
+	     call load_num_int (p_pref, addr (pv));
+	     p64 = val_to_i64_int (addr (pv), 0);
+	     p32 = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (p32) || " = trunc.i32 " || vreg (p64));
+	end;
+	else do;
+	     p32 = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (p32) || " = const.i32 1");
+	end;
+	call mark_ext (EXT_UNSTR_BEGIN);
+	call emit_ln (BUF_BODY, "    call @__cobol_unstring_begin (" || vreg (sp) || ", " || vreg (sl) || ", " || vreg (p32) || ")");
+	return;
+
+emit_unstring_delim:
+     entry (p_del, p_all);
+dcl	p_all			bit (1) aligned;
+
+	call ensure_open;
+	call val_to_bytes (p_del, dp, dl);
+	call mark_ext (EXT_UNSTR_DELIM);
+	call emit_ln (BUF_BODY, "    call @__cobol_unstring_delim (" || vreg (dp) || ", " || vreg (dl) || ", " || bool_i32 (p_all) || ")");
+	return;
+
+emit_unstring_into:
+     entry (p_dref, p_delref, p_hdel, p_cntref, p_hcnt);
+dcl	p_delref		ptr;
+dcl	p_hdel			bit (1) aligned;
+dcl	p_cntref		ptr;
+dcl	p_hcnt			bit (1) aligned;
+dcl	xp			fixed bin (31);
+dcl	xl			fixed bin (31);
+dcl	xlv			fixed bin (31);
+dcl	r_cslot			fixed bin (31);
+dcl	r_cv			fixed bin (31);
+dcl	r_c64			fixed bin (31);
+dcl	1 cv			aligned like cobol_val;
+
+	call ensure_open;
+	dp = ref_addr_int (p_dref, dl, dlv);
+	if dl = 0 then do; dl = next_vreg (); call emit_ln (BUF_BODY, "    " || vreg (dl) || " = const.i32 " || i2s (dlv)); end;
+	if p_hdel then do;
+	     xp = ref_addr_int (p_delref, xl, xlv);
+	     if xl = 0 then do; xl = next_vreg (); call emit_ln (BUF_BODY, "    " || vreg (xl) || " = const.i32 " || i2s (xlv)); end;
+	end;
+	else do;
+	     xp = next_vreg (); call emit_ln (BUF_BODY, "    " || vreg (xp) || " = copy.ptr null");
+	     xl = next_vreg (); call emit_ln (BUF_BODY, "    " || vreg (xl) || " = const.i32 0");
+	end;
+	r_cslot = next_vreg ();
+	call emit_ln (BUF_ENTRY, "    " || vreg (r_cslot) || " = alloca.ptr 4, align " || i2s (g_i32_align));
+	call mark_ext (EXT_UNSTR_INTO);
+	call emit_ln (BUF_BODY, "    call @__cobol_unstring_into (" || vreg (dp) || ", " || vreg (dl) || ", "
+	     || vreg (xp) || ", " || vreg (xl) || ", " || vreg (r_cslot) || ")");
+	if p_hcnt then do;
+	     r_cv = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_cv) || " = load.i32 " || vreg (r_cslot) || ", align " || i2s (g_i32_align));
+	     r_c64 = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_c64) || " = sext.i64 " || vreg (r_cv));
+	     call zero_val (addr (cv));
+	     cv.kind = CV_I64; cv.reg = r_c64; cv.is_num = "1"b;
+	     dse = store_num_int (p_cntref, addr (cv), "0"b, "0"b);
+	end;
+	return;
+
+emit_unstring_end:
+     entry (p_pref, p_has_p, p_tref, p_has_t) returns (fixed bin (31));
+dcl	p_has_t			bit (1) aligned;
+dcl	r_ps			fixed bin (31);
+dcl	r_ts			fixed bin (31);
+dcl	r_v			fixed bin (31);
+dcl	r_64			fixed bin (31);
+dcl	1 v			aligned like cobol_val;
+
+	call ensure_open;
+	r_ps = next_vreg ();
+	r_ts = next_vreg ();
+	call emit_ln (BUF_ENTRY, "    " || vreg (r_ps) || " = alloca.ptr 4, align " || i2s (g_i32_align));
+	call emit_ln (BUF_ENTRY, "    " || vreg (r_ts) || " = alloca.ptr 4, align " || i2s (g_i32_align));
+	call mark_ext (EXT_UNSTR_END);
+	r_ovf = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (r_ovf) || " = call @__cobol_unstring_end (" || vreg (r_ps) || ", " || vreg (r_ts) || ")");
+	if p_has_p then do;
+	     r_v = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_v) || " = load.i32 " || vreg (r_ps) || ", align " || i2s (g_i32_align));
+	     r_64 = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_64) || " = sext.i64 " || vreg (r_v));
+	     call zero_val (addr (v));
+	     v.kind = CV_I64; v.reg = r_64; v.is_num = "1"b;
+	     dse = store_num_int (p_pref, addr (v), "0"b, "0"b);
+	end;
+	if p_has_t then do;
+	     r_v = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_v) || " = load.i32 " || vreg (r_ts) || ", align " || i2s (g_i32_align));
+	     r_64 = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (r_64) || " = sext.i64 " || vreg (r_v));
+	     call zero_val (addr (v));
+	     v.kind = CV_I64; v.reg = r_64; v.is_num = "1"b;
+	     dse = store_num_int (p_tref, addr (v), "0"b, "0"b);
+	end;
+	r_b = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (r_b) || " = cmp_ne.i32 " || vreg (r_ovf) || ", 0");
+	return (r_b);
+
+emit_return_code_store:
+     entry (p_r32);
+dcl	p_r32			fixed bin (31);
+	call ensure_open;
+	call emit_ln (BUF_BODY, "    store.i32 " || vreg (p_r32) || ", " || vreg (g_rc_reg) || ", align " || i2s (g_i32_align));
+	return;
+
+/* ========================================================================= */
+/* Freestanding Internal PIR Helper Procedures (Emitted Lazily)              */
+/* ========================================================================= */
+
+emit_all_used_helpers:
+     proc;
+dcl	ip			char (4) varying;
+dcl	i32_to_ip		char (32) varying;
+
+	ip = g_iptr_ty;
+
+	/* 1. @__cobol_memcpy (ptr %dst, ptr %src, i32 %n) */
+	if g_hlp_used (HLP_MEMCPY) then do;
+	     call emit_ln (BUF_HELPERS, ".proc @__cobol_memcpy (%dst: ptr, %src: ptr, %n: i32) : void, cc ""c"", nounwind");
+	     call emit_ln (BUF_HELPERS, "entry:");
+	     call emit_ln (BUF_HELPERS, "    jmp Lloop(0)");
+	     call emit_ln (BUF_HELPERS, "Lloop(%i: i32):");
+	     call emit_ln (BUF_HELPERS, "    %c = cmp_lt_s.i32 %i, %n");
+	     call emit_ln (BUF_HELPERS, "    br %c, Lbody, Ldone");
+	     call emit_ln (BUF_HELPERS, "Lbody:");
+	     call emit_cast_i32_ip (BUF_HELPERS, "%i", "%off");
+	     call emit_ln (BUF_HELPERS, "    %sp = ptr_add." || ip || " %src, %off [inbounds]");
+	     call emit_ln (BUF_HELPERS, "    %dp = ptr_add." || ip || " %dst, %off [inbounds]");
+	     call emit_ln (BUF_HELPERS, "    %b = load.i8 %sp, align 1");
+	     call emit_ln (BUF_HELPERS, "    store.i8 %b, %dp, align 1");
+	     call emit_ln (BUF_HELPERS, "    %i2 = add.i32 %i, 1 [unsafe_s]");
+	     call emit_ln (BUF_HELPERS, "    jmp Lloop(%i2)");
+	     call emit_ln (BUF_HELPERS, "Ldone:");
+	     call emit_ln (BUF_HELPERS, "    ret");
+	     call emit_ln (BUF_HELPERS, ".endproc");
+	     call emit_ln (BUF_HELPERS, "");
+	end;
+
+	/* 2. @__cobol_memfill (ptr %dst, i32 %ch, i32 %n) */
+	if g_hlp_used (HLP_MEMFILL) then do;
+	     call emit_ln (BUF_HELPERS, ".proc @__cobol_memfill (%dst: ptr, %ch: i32, %n: i32) : void, cc ""c"", nounwind");
+	     call emit_ln (BUF_HELPERS, "entry:");
+	     call emit_ln (BUF_HELPERS, "    %b = trunc.i8 %ch");
+	     call emit_ln (BUF_HELPERS, "    jmp Lloop(0)");
+	     call emit_ln (BUF_HELPERS, "Lloop(%i: i32):");
+	     call emit_ln (BUF_HELPERS, "    %c = cmp_lt_s.i32 %i, %n");
+	     call emit_ln (BUF_HELPERS, "    br %c, Lbody, Ldone");
+	     call emit_ln (BUF_HELPERS, "Lbody:");
+	     call emit_cast_i32_ip (BUF_HELPERS, "%i", "%off");
+	     call emit_ln (BUF_HELPERS, "    %dp = ptr_add." || ip || " %dst, %off [inbounds]");
+	     call emit_ln (BUF_HELPERS, "    store.i8 %b, %dp, align 1");
+	     call emit_ln (BUF_HELPERS, "    %i2 = add.i32 %i, 1 [unsafe_s]");
+	     call emit_ln (BUF_HELPERS, "    jmp Lloop(%i2)");
+	     call emit_ln (BUF_HELPERS, "Ldone:");
+	     call emit_ln (BUF_HELPERS, "    ret");
+	     call emit_ln (BUF_HELPERS, ".endproc");
+	     call emit_ln (BUF_HELPERS, "");
+	end;
+
+	/* 3. @__cobol_memcmp_pad (ptr %a, i32 %la, ptr %b, i32 %lb) : i32 */
+	if g_hlp_used (HLP_MEMCMP_PAD) then do;
+	     call emit_ln (BUF_HELPERS, ".proc @__cobol_memcmp_pad (%a: ptr, %la: i32, %b: ptr, %lb: i32) : i32, cc ""c"", readonly, nounwind");
+	     call emit_ln (BUF_HELPERS, "entry:");
+	     call emit_ln (BUF_HELPERS, "    %lim = max_s.i32 %la, %lb");
+	     call emit_ln (BUF_HELPERS, "    jmp Lloop(0)");
+	     call emit_ln (BUF_HELPERS, "Lloop(%i: i32):");
+	     call emit_ln (BUF_HELPERS, "    %c = cmp_lt_s.i32 %i, %lim");
+	     call emit_ln (BUF_HELPERS, "    br %c, Lgeta, Lsame");
+	     call emit_ln (BUF_HELPERS, "Lgeta:");
+	     call emit_ln (BUF_HELPERS, "    %ina = cmp_lt_s.i32 %i, %la");
+	     call emit_ln (BUF_HELPERS, "    br %ina, Llda, Lpada");
+	     call emit_ln (BUF_HELPERS, "Llda:");
+	     call emit_cast_i32_ip (BUF_HELPERS, "%i", "%oa");
+	     call emit_ln (BUF_HELPERS, "    %pa = ptr_add." || ip || " %a, %oa [inbounds]");
+	     call emit_ln (BUF_HELPERS, "    %ba = load.i8 %pa, align 1");
+	     call emit_ln (BUF_HELPERS, "    %ca = zext.i32 %ba");
+	     call emit_ln (BUF_HELPERS, "    jmp Lgetb(%ca)");
+	     call emit_ln (BUF_HELPERS, "Lpada:");
+	     call emit_ln (BUF_HELPERS, "    jmp Lgetb(32)");
+	     call emit_ln (BUF_HELPERS, "Lgetb(%va: i32):");
+	     call emit_ln (BUF_HELPERS, "    %inb = cmp_lt_s.i32 %i, %lb");
+	     call emit_ln (BUF_HELPERS, "    br %inb, Lldb, Lpadb");
+	     call emit_ln (BUF_HELPERS, "Lldb:");
+	     call emit_cast_i32_ip (BUF_HELPERS, "%i", "%ob");
+	     call emit_ln (BUF_HELPERS, "    %pb = ptr_add." || ip || " %b, %ob [inbounds]");
+	     call emit_ln (BUF_HELPERS, "    %bb = load.i8 %pb, align 1");
+	     call emit_ln (BUF_HELPERS, "    %cb = zext.i32 %bb");
+	     call emit_ln (BUF_HELPERS, "    jmp Lcmp(%cb)");
+	     call emit_ln (BUF_HELPERS, "Lpadb:");
+	     call emit_ln (BUF_HELPERS, "    jmp Lcmp(32)");
+	     call emit_ln (BUF_HELPERS, "Lcmp(%vb: i32):");
+	     call emit_ln (BUF_HELPERS, "    %diff = sub.i32 %va, %vb");
+	     call emit_ln (BUF_HELPERS, "    %nz = cmp_ne.i32 %diff, 0");
+	     call emit_ln (BUF_HELPERS, "    br %nz, Lretd, Lnext");
+	     call emit_ln (BUF_HELPERS, "Lretd:");
+	     call emit_ln (BUF_HELPERS, "    ret %diff");
+	     call emit_ln (BUF_HELPERS, "Lnext:");
+	     call emit_ln (BUF_HELPERS, "    %i2 = add.i32 %i, 1 [unsafe_s]");
+	     call emit_ln (BUF_HELPERS, "    jmp Lloop(%i2)");
+	     call emit_ln (BUF_HELPERS, "Lsame:");
+	     call emit_ln (BUF_HELPERS, "    ret 0");
+	     call emit_ln (BUF_HELPERS, ".endproc");
+	     call emit_ln (BUF_HELPERS, "");
+	end;
+
+	/* 4. @__cobol_disp_to_i64 (ptr %p, i32 %n, i32 %sg, i32 %sep, i32 %lead) : i64 */
+	if g_hlp_used (HLP_DISP_TO_I64) then do;
+	     call emit_ln (BUF_HELPERS, ".proc @__cobol_disp_to_i64 (%p: ptr, %n: i32, %sg: i32, %sep: i32, %lead: i32) : i64, cc ""c"", readonly, nounwind");
+	     call emit_ln (BUF_HELPERS, "entry:");
+	     call emit_ln (BUF_HELPERS, "    jmp Lloop(0, 0, 0)");
+	     call emit_ln (BUF_HELPERS, "Lloop(%i: i32, %acc: i64, %neg: i32):");
+	     call emit_ln (BUF_HELPERS, "    %c = cmp_lt_s.i32 %i, %n");
+	     call emit_ln (BUF_HELPERS, "    br %c, Lbody, Ldone");
+	     call emit_ln (BUF_HELPERS, "Lbody:");
+	     call emit_cast_i32_ip (BUF_HELPERS, "%i", "%off");
+	     call emit_ln (BUF_HELPERS, "    %bp = ptr_add." || ip || " %p, %off [inbounds]");
+	     call emit_ln (BUF_HELPERS, "    %b8 = load.i8 %bp, align 1");
+	     call emit_ln (BUF_HELPERS, "    %ch = zext.i32 %b8");
+	     call emit_ln (BUF_HELPERS, "    %is_m = cmp_eq.i32 %ch, 45");
+	     call emit_ln (BUF_HELPERS, "    br %is_m, Lneg, Lchk_d");
+	     call emit_ln (BUF_HELPERS, "Lneg:");
+	     call emit_ln (BUF_HELPERS, "    %i_n = add.i32 %i, 1 [unsafe_s]");
+	     call emit_ln (BUF_HELPERS, "    jmp Lloop(%i_n, %acc, 1)");
+	     call emit_ln (BUF_HELPERS, "Lchk_d:");
+	     call emit_ln (BUF_HELPERS, "    %ge0 = cmp_ge_s.i32 %ch, 48");
+	     call emit_ln (BUF_HELPERS, "    %le9 = cmp_le_s.i32 %ch, 57");
+	     call emit_ln (BUF_HELPERS, "    %isd = and.i8 %ge0, %le9");
+	     call emit_ln (BUF_HELPERS, "    br %isd, Ldig, Lchk_ov");
+	     call emit_ln (BUF_HELPERS, "Ldig:");
+	     call emit_ln (BUF_HELPERS, "    %d32 = sub.i32 %ch, 48");
+	     call emit_ln (BUF_HELPERS, "    %d64 = sext.i64 %d32");
+	     call emit_ln (BUF_HELPERS, "    %a10 = mul.i64 %acc, 10");
+	     call emit_ln (BUF_HELPERS, "    %a2 = add.i64 %a10, %d64");
+	     call emit_ln (BUF_HELPERS, "    %i_d = add.i32 %i, 1 [unsafe_s]");
+	     call emit_ln (BUF_HELPERS, "    jmp Lloop(%i_d, %a2, %neg)");
+	     call emit_ln (BUF_HELPERS, "Lchk_ov:");
+	     /* Overpunched negative ASCII digits: 'p'..'y' (112..121) -> 0..9 negative; 'J'..'R' (74..82) -> 1..9 negative; '}' (125) -> 0 negative */
+	     call emit_ln (BUF_HELPERS, "    %gp = cmp_ge_s.i32 %ch, 112");
+	     call emit_ln (BUF_HELPERS, "    %ly = cmp_le_s.i32 %ch, 121");
+	     call emit_ln (BUF_HELPERS, "    %iov = and.i8 %gp, %ly");
+	     call emit_ln (BUF_HELPERS, "    br %iov, Lov, Lskip");
+	     call emit_ln (BUF_HELPERS, "Lov:");
+	     call emit_ln (BUF_HELPERS, "    %do32 = sub.i32 %ch, 112");
+	     call emit_ln (BUF_HELPERS, "    %do64 = sext.i64 %do32");
+	     call emit_ln (BUF_HELPERS, "    %ao10 = mul.i64 %acc, 10");
+	     call emit_ln (BUF_HELPERS, "    %ao2 = add.i64 %ao10, %do64");
+	     call emit_ln (BUF_HELPERS, "    %i_o = add.i32 %i, 1 [unsafe_s]");
+	     call emit_ln (BUF_HELPERS, "    jmp Lloop(%i_o, %ao2, 1)");
+	     call emit_ln (BUF_HELPERS, "Lskip:");
+	     call emit_ln (BUF_HELPERS, "    %i_s = add.i32 %i, 1 [unsafe_s]");
+	     call emit_ln (BUF_HELPERS, "    jmp Lloop(%i_s, %acc, %neg)");
+	     call emit_ln (BUF_HELPERS, "Ldone:");
+	     call emit_ln (BUF_HELPERS, "    %want_n = cmp_ne.i32 %neg, 0");
+	     call emit_ln (BUF_HELPERS, "    %want_s = cmp_ne.i32 %sg, 0");
+	     call emit_ln (BUF_HELPERS, "    %do_neg = and.i8 %want_n, %want_s");
+	     call emit_ln (BUF_HELPERS, "    %nacc = neg.i64 %acc");
+	     call emit_ln (BUF_HELPERS, "    %res = select.i64 %do_neg, %nacc, %acc");
+	     call emit_ln (BUF_HELPERS, "    ret %res");
+	     call emit_ln (BUF_HELPERS, ".endproc");
+	     call emit_ln (BUF_HELPERS, "");
+	end;
+
+	/* 5. @__cobol_i64_to_disp (ptr %p, i32 %n, i64 %val, i32 %sg, i32 %sep, i32 %lead) */
+	if g_hlp_used (HLP_I64_TO_DISP) then do;
+	     call emit_ln (BUF_HELPERS, ".proc @__cobol_i64_to_disp (%p: ptr, %n: i32, %val: i64, %sg: i32, %sep: i32, %lead: i32) : void, cc ""c"", nounwind");
+	     call emit_ln (BUF_HELPERS, "entry:");
+	     call emit_ln (BUF_HELPERS, "    %is_n = cmp_lt_s.i64 %val, 0");
+	     call emit_ln (BUF_HELPERS, "    %av = abs.i64 %val");
+	     call emit_ln (BUF_HELPERS, "    %has_sep = cmp_ne.i32 %sep, 0");
+	     call emit_ln (BUF_HELPERS, "    br %has_sep, Lsep, Lnosep");
+	     call emit_ln (BUF_HELPERS, "Lsep:");
+	     call emit_ln (BUF_HELPERS, "    %sch = select.i8 %is_n, 45, 43");
+	     call emit_ln (BUF_HELPERS, "    %is_ld = cmp_ne.i32 %lead, 0");
+	     call emit_ln (BUF_HELPERS, "    br %is_ld, Lsepl, Lsept");
+	     call emit_ln (BUF_HELPERS, "Lsepl:");
+	     call emit_ln (BUF_HELPERS, "    store.i8 %sch, %p, align 1");
+	     call emit_ln (BUF_HELPERS, "    %n1 = sub.i32 %n, 1");
+	     call emit_ln (BUF_HELPERS, "    jmp Lfill(1, %n1, %av, 0)");
+	     call emit_ln (BUF_HELPERS, "Lsept:");
+	     call emit_ln (BUF_HELPERS, "    %last = sub.i32 %n, 1");
+	     call emit_cast_i32_ip (BUF_HELPERS, "%last", "%lo");
+	     call emit_ln (BUF_HELPERS, "    %lp = ptr_add." || ip || " %p, %lo [inbounds]");
+	     call emit_ln (BUF_HELPERS, "    store.i8 %sch, %lp, align 1");
+	     call emit_ln (BUF_HELPERS, "    %last2 = sub.i32 %last, 1");
+	     call emit_ln (BUF_HELPERS, "    jmp Lfill(0, %last2, %av, 0)");
+	     call emit_ln (BUF_HELPERS, "Lnosep:");
+	     call emit_ln (BUF_HELPERS, "    %ov_sg = cmp_ne.i32 %sg, 0");
+	     call emit_ln (BUF_HELPERS, "    %do_ov = and.i8 %is_n, %ov_sg");
+	     call emit_ln (BUF_HELPERS, "    %ov32 = zext.i32 %do_ov");
+	     call emit_ln (BUF_HELPERS, "    %end0 = sub.i32 %n, 1");
+	     call emit_ln (BUF_HELPERS, "    jmp Lfill(0, %end0, %av, %ov32)");
+	     call emit_ln (BUF_HELPERS, "Lfill(%lo_i: i32, %hi_i: i32, %cur: i64, %ov: i32):");
+	     call emit_ln (BUF_HELPERS, "    %ok = cmp_ge_s.i32 %hi_i, %lo_i");
+	     call emit_ln (BUF_HELPERS, "    br %ok, Lfbody, Ldone");
+	     call emit_ln (BUF_HELPERS, "Lfbody:");
+	     call emit_ln (BUF_HELPERS, "    %d64 = rem_s.i64 %cur, 10");
+	     call emit_ln (BUF_HELPERS, "    %q64 = div_s.i64 %cur, 10");
+	     call emit_ln (BUF_HELPERS, "    %d8 = trunc.i8 %d64");
+	     call emit_ln (BUF_HELPERS, "    %is_ov = cmp_ne.i32 %ov, 0");
+	     call emit_ln (BUF_HELPERS, "    %base = select.i8 %is_ov, 112, 48");
+	     call emit_ln (BUF_HELPERS, "    %ch8 = add.i8 %d8, %base");
+	     call emit_cast_i32_ip (BUF_HELPERS, "%hi_i", "%fo");
+	     call emit_ln (BUF_HELPERS, "    %fp = ptr_add." || ip || " %p, %fo [inbounds]");
+	     call emit_ln (BUF_HELPERS, "    store.i8 %ch8, %fp, align 1");
+	     call emit_ln (BUF_HELPERS, "    %hi2 = sub.i32 %hi_i, 1");
+	     call emit_ln (BUF_HELPERS, "    jmp Lfill(%lo_i, %hi2, %q64, 0)");
+	     call emit_ln (BUF_HELPERS, "Ldone:");
+	     call emit_ln (BUF_HELPERS, "    ret");
+	     call emit_ln (BUF_HELPERS, ".endproc");
+	     call emit_ln (BUF_HELPERS, "");
+	end;
+
+	/* 6. @__cobol_bcd_to_i64 (ptr %p, i32 %nbytes, i32 %sg) : i64 */
+	if g_hlp_used (HLP_BCD_TO_I64) then do;
+	     call emit_ln (BUF_HELPERS, ".proc @__cobol_bcd_to_i64 (%p: ptr, %nb: i32, %sg: i32) : i64, cc ""c"", readonly, nounwind");
+	     call emit_ln (BUF_HELPERS, "entry:");
+	     call emit_ln (BUF_HELPERS, "    %last = sub.i32 %nb, 1");
+	     call emit_ln (BUF_HELPERS, "    jmp Lloop(0, 0)");
+	     call emit_ln (BUF_HELPERS, "Lloop(%i: i32, %acc: i64):");
+	     call emit_ln (BUF_HELPERS, "    %c = cmp_lt_s.i32 %i, %last");
+	     call emit_ln (BUF_HELPERS, "    br %c, Lbody, Llast");
+	     call emit_ln (BUF_HELPERS, "Lbody:");
+	     call emit_cast_i32_ip (BUF_HELPERS, "%i", "%off");
+	     call emit_ln (BUF_HELPERS, "    %bp = ptr_add." || ip || " %p, %off [inbounds]");
+	     call emit_ln (BUF_HELPERS, "    %b8 = load.i8 %bp, align 1");
+	     call emit_ln (BUF_HELPERS, "    %b32 = zext.i32 %b8");
+	     call emit_ln (BUF_HELPERS, "    %hi = shr.i32 %b32, 4");
+	     call emit_ln (BUF_HELPERS, "    %lo = and.i32 %b32, 15");
+	     call emit_ln (BUF_HELPERS, "    %h64 = zext.i64 %hi");
+	     call emit_ln (BUF_HELPERS, "    %l64 = zext.i64 %lo");
+	     call emit_ln (BUF_HELPERS, "    %a1 = mul.i64 %acc, 10");
+	     call emit_ln (BUF_HELPERS, "    %a2 = add.i64 %a1, %h64");
+	     call emit_ln (BUF_HELPERS, "    %a3 = mul.i64 %a2, 10");
+	     call emit_ln (BUF_HELPERS, "    %a4 = add.i64 %a3, %l64");
+	     call emit_ln (BUF_HELPERS, "    %i2 = add.i32 %i, 1 [unsafe_s]");
+	     call emit_ln (BUF_HELPERS, "    jmp Lloop(%i2, %a4)");
+	     call emit_ln (BUF_HELPERS, "Llast:");
+	     call emit_cast_i32_ip (BUF_HELPERS, "%last", "%lo2");
+	     call emit_ln (BUF_HELPERS, "    %lp = ptr_add." || ip || " %p, %lo2 [inbounds]");
+	     call emit_ln (BUF_HELPERS, "    %lb8 = load.i8 %lp, align 1");
+	     call emit_ln (BUF_HELPERS, "    %lb32 = zext.i32 %lb8");
+	     call emit_ln (BUF_HELPERS, "    %ld = shr.i32 %lb32, 4");
+	     call emit_ln (BUF_HELPERS, "    %sn = and.i32 %lb32, 15");
+	     call emit_ln (BUF_HELPERS, "    %ld64 = zext.i64 %ld");
+	     call emit_ln (BUF_HELPERS, "    %af1 = mul.i64 %acc, 10");
+	     call emit_ln (BUF_HELPERS, "    %af2 = add.i64 %af1, %ld64");
+	     call emit_ln (BUF_HELPERS, "    %is_d = cmp_eq.i32 %sn, 13");
+	     call emit_ln (BUF_HELPERS, "    %want_s = cmp_ne.i32 %sg, 0");
+	     call emit_ln (BUF_HELPERS, "    %dneg = and.i8 %is_d, %want_s");
+	     call emit_ln (BUF_HELPERS, "    %naf = neg.i64 %af2");
+	     call emit_ln (BUF_HELPERS, "    %res = select.i64 %dneg, %naf, %af2");
+	     call emit_ln (BUF_HELPERS, "    ret %res");
+	     call emit_ln (BUF_HELPERS, ".endproc");
+	     call emit_ln (BUF_HELPERS, "");
+	end;
+
+	/* 7. @__cobol_i64_to_bcd (ptr %p, i32 %nbytes, i64 %val, i32 %sg) */
+	if g_hlp_used (HLP_I64_TO_BCD) then do;
+	     call emit_ln (BUF_HELPERS, ".proc @__cobol_i64_to_bcd (%p: ptr, %nb: i32, %val: i64, %sg: i32) : void, cc ""c"", nounwind");
+	     call emit_ln (BUF_HELPERS, "entry:");
+	     call emit_ln (BUF_HELPERS, "    %is_n = cmp_lt_s.i64 %val, 0");
+	     call emit_ln (BUF_HELPERS, "    %av = abs.i64 %val");
+	     call emit_ln (BUF_HELPERS, "    %want_s = cmp_ne.i32 %sg, 0");
+	     call emit_ln (BUF_HELPERS, "    %sn_p = select.i32 %want_s, 12, 15");
+	     call emit_ln (BUF_HELPERS, "    %sn = select.i32 %is_n, 13, %sn_p");
+	     call emit_ln (BUF_HELPERS, "    %d0 = rem_s.i64 %av, 10");
+	     call emit_ln (BUF_HELPERS, "    %q0 = div_s.i64 %av, 10");
+	     call emit_ln (BUF_HELPERS, "    %d0_32 = trunc.i32 %d0");
+	     call emit_ln (BUF_HELPERS, "    %hi0 = shl.i32 %d0_32, 4");
+	     call emit_ln (BUF_HELPERS, "    %b0_32 = or.i32 %hi0, %sn");
+	     call emit_ln (BUF_HELPERS, "    %b0 = trunc.i8 %b0_32");
+	     call emit_ln (BUF_HELPERS, "    %last = sub.i32 %nb, 1");
+	     call emit_cast_i32_ip (BUF_HELPERS, "%last", "%lo0");
+	     call emit_ln (BUF_HELPERS, "    %lp = ptr_add." || ip || " %p, %lo0 [inbounds]");
+	     call emit_ln (BUF_HELPERS, "    store.i8 %b0, %lp, align 1");
+	     call emit_ln (BUF_HELPERS, "    %i0 = sub.i32 %last, 1");
+	     call emit_ln (BUF_HELPERS, "    jmp Lloop(%i0, %q0)");
+	     call emit_ln (BUF_HELPERS, "Lloop(%i: i32, %cur: i64):");
+	     call emit_ln (BUF_HELPERS, "    %ok = cmp_ge_s.i32 %i, 0");
+	     call emit_ln (BUF_HELPERS, "    br %ok, Lbody, Ldone");
+	     call emit_ln (BUF_HELPERS, "Lbody:");
+	     call emit_ln (BUF_HELPERS, "    %lo_d = rem_s.i64 %cur, 10");
+	     call emit_ln (BUF_HELPERS, "    %q1 = div_s.i64 %cur, 10");
+	     call emit_ln (BUF_HELPERS, "    %hi_d = rem_s.i64 %q1, 10");
+	     call emit_ln (BUF_HELPERS, "    %q2 = div_s.i64 %q1, 10");
+	     call emit_ln (BUF_HELPERS, "    %h32 = trunc.i32 %hi_d");
+	     call emit_ln (BUF_HELPERS, "    %l32 = trunc.i32 %lo_d");
+	     call emit_ln (BUF_HELPERS, "    %hs = shl.i32 %h32, 4");
+	     call emit_ln (BUF_HELPERS, "    %bv = or.i32 %hs, %l32");
+	     call emit_ln (BUF_HELPERS, "    %b8 = trunc.i8 %bv");
+	     call emit_cast_i32_ip (BUF_HELPERS, "%i", "%off");
+	     call emit_ln (BUF_HELPERS, "    %bp = ptr_add." || ip || " %p, %off [inbounds]");
+	     call emit_ln (BUF_HELPERS, "    store.i8 %b8, %bp, align 1");
+	     call emit_ln (BUF_HELPERS, "    %i2 = sub.i32 %i, 1");
+	     call emit_ln (BUF_HELPERS, "    jmp Lloop(%i2, %q2)");
+	     call emit_ln (BUF_HELPERS, "Ldone:");
+	     call emit_ln (BUF_HELPERS, "    ret");
+	     call emit_ln (BUF_HELPERS, ".endproc");
+	     call emit_ln (BUF_HELPERS, "");
+	end;
+
+	/* 8. @__cobol_pow_i64 (i64 %base, i64 %exp) : i64 */
+	if g_hlp_used (HLP_POW_I64) then do;
+	     call emit_ln (BUF_HELPERS, ".proc @__cobol_pow_i64 (%base: i64, %exp: i64) : i64, cc ""c"", readonly, nounwind");
+	     call emit_ln (BUF_HELPERS, "entry:");
+	     call emit_ln (BUF_HELPERS, "    jmp Lloop(1, %base, %exp)");
+	     call emit_ln (BUF_HELPERS, "Lloop(%r: i64, %b: i64, %e: i64):");
+	     call emit_ln (BUF_HELPERS, "    %c = cmp_gt_s.i64 %e, 0");
+	     call emit_ln (BUF_HELPERS, "    br %c, Lbody, Ldone");
+	     call emit_ln (BUF_HELPERS, "Lbody:");
+	     call emit_ln (BUF_HELPERS, "    %odd = and.i64 %e, 1");
+	     call emit_ln (BUF_HELPERS, "    %is_o = cmp_ne.i64 %odd, 0");
+	     call emit_ln (BUF_HELPERS, "    %rm = mul.i64 %r, %b");
+	     call emit_ln (BUF_HELPERS, "    %r2 = select.i64 %is_o, %rm, %r");
+	     call emit_ln (BUF_HELPERS, "    %b2 = mul.i64 %b, %b");
+	     call emit_ln (BUF_HELPERS, "    %e2 = shr.i64 %e, 1");
+	     call emit_ln (BUF_HELPERS, "    jmp Lloop(%r2, %b2, %e2)");
+	     call emit_ln (BUF_HELPERS, "Ldone:");
+	     call emit_ln (BUF_HELPERS, "    ret %r");
+	     call emit_ln (BUF_HELPERS, ".endproc");
+	     call emit_ln (BUF_HELPERS, "");
+	end;
+
+	/* 9. @__cobol_class_test (ptr %p, i32 %n, i32 %cls) : i32 */
+	if g_hlp_used (HLP_CLASS_TEST) then do;
+	     call emit_ln (BUF_HELPERS, ".proc @__cobol_class_test (%p: ptr, %n: i32, %cls: i32) : i32, cc ""c"", readonly, nounwind");
+	     call emit_ln (BUF_HELPERS, "entry:");
+	     call emit_ln (BUF_HELPERS, "    jmp Lloop(0)");
+	     call emit_ln (BUF_HELPERS, "Lloop(%i: i32):");
+	     call emit_ln (BUF_HELPERS, "    %c = cmp_lt_s.i32 %i, %n");
+	     call emit_ln (BUF_HELPERS, "    br %c, Lbody, Lok");
+	     call emit_ln (BUF_HELPERS, "Lbody:");
+	     call emit_cast_i32_ip (BUF_HELPERS, "%i", "%off");
+	     call emit_ln (BUF_HELPERS, "    %bp = ptr_add." || ip || " %p, %off [inbounds]");
+	     call emit_ln (BUF_HELPERS, "    %b8 = load.i8 %bp, align 1");
+	     call emit_ln (BUF_HELPERS, "    %ch = zext.i32 %b8");
+	     call emit_ln (BUF_HELPERS, "    %is1 = cmp_eq.i32 %cls, 1");
+	     call emit_ln (BUF_HELPERS, "    br %is1, Lnum, Lalpha");
+	     call emit_ln (BUF_HELPERS, "Lnum:");
+	     call emit_ln (BUF_HELPERS, "    %g0 = cmp_ge_s.i32 %ch, 48");
+	     call emit_ln (BUF_HELPERS, "    %l9 = cmp_le_s.i32 %ch, 57");
+	     call emit_ln (BUF_HELPERS, "    %okn = and.i8 %g0, %l9");
+	     call emit_ln (BUF_HELPERS, "    br %okn, Lnext, Lfail");
+	     call emit_ln (BUF_HELPERS, "Lalpha:");
+	     call emit_ln (BUF_HELPERS, "    %gu = cmp_ge_s.i32 %ch, 65");
+	     call emit_ln (BUF_HELPERS, "    %lu = cmp_le_s.i32 %ch, 90");
+	     call emit_ln (BUF_HELPERS, "    %isu = and.i8 %gu, %lu");
+	     call emit_ln (BUF_HELPERS, "    %gl = cmp_ge_s.i32 %ch, 97");
+	     call emit_ln (BUF_HELPERS, "    %ll = cmp_le_s.i32 %ch, 122");
+	     call emit_ln (BUF_HELPERS, "    %isl = and.i8 %gl, %ll");
+	     call emit_ln (BUF_HELPERS, "    %isp = cmp_eq.i32 %ch, 32");
+	     call emit_ln (BUF_HELPERS, "    %ul = or.i8 %isu, %isl");
+	     call emit_ln (BUF_HELPERS, "    %oka = or.i8 %ul, %isp");
+	     call emit_ln (BUF_HELPERS, "    br %oka, Lnext, Lfail");
+	     call emit_ln (BUF_HELPERS, "Lnext:");
+	     call emit_ln (BUF_HELPERS, "    %i2 = add.i32 %i, 1 [unsafe_s]");
+	     call emit_ln (BUF_HELPERS, "    jmp Lloop(%i2)");
+	     call emit_ln (BUF_HELPERS, "Lok:");
+	     call emit_ln (BUF_HELPERS, "    ret 1");
+	     call emit_ln (BUF_HELPERS, "Lfail:");
+	     call emit_ln (BUF_HELPERS, "    ret 0");
+	     call emit_ln (BUF_HELPERS, ".endproc");
+	     call emit_ln (BUF_HELPERS, "");
+	end;
+     end emit_all_used_helpers;
+
+emit_cast_i32_ip:
+     proc (bid, src_nm, dst_nm);
+dcl	bid			fixed bin (31);
+dcl	src_nm			char (*) varying;
+dcl	dst_nm			char (*) varying;
+	if g_ptr_bytes = 8 then
+	     call emit_ln (bid, "    " || dst_nm || " = sext.i64 " || src_nm);
+	else if g_ptr_bytes = 2 then
+	     call emit_ln (bid, "    " || dst_nm || " = trunc.i16 " || src_nm);
+	else
+	     call emit_ln (bid, "    " || dst_nm || " = copy.i32 " || src_nm);
+     end emit_cast_i32_ip;
+
+/* ========================================================================= */
+/* Internal Emitter Utilities                                                */
+/* ========================================================================= */
+
+val_to_bytes:
+     proc (pv, out_p, out_l);
+dcl	pv			ptr;
+dcl	out_p			fixed bin (31);
+dcl	out_l			fixed bin (31);
+dcl	k			fixed bin (31);
+dcl	fb			fixed bin (31);
+dcl	sid			fixed bin (31);
+dcl	s1			char (1) varying;
+
+	k = pv -> cobol_val.kind;
+	if k = CV_BYTES then do;
+	     out_p = pv -> cobol_val.reg;
+	     if pv -> cobol_val.len_reg > 0 then out_l = pv -> cobol_val.len_reg;
+	     else do;
+		out_l = next_vreg ();
+		call emit_ln (BUF_BODY, "    " || vreg (out_l) || " = const.i32 " || i2s (pv -> cobol_val.len_val));
+	     end;
+	     return;
+	end;
+	if k = CV_CONST_STR then do;
+	     out_p = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (out_p) || " = addr @__cstr_" || i2s (pv -> cobol_val.str_id));
+	     out_l = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (out_l) || " = const.i32 " || i2s (pv -> cobol_val.len_val));
+	     return;
+	end;
+	if k = CV_FIG then do;
+	     if pv -> cobol_val.fig_kind = VAL_ALL & pv -> cobol_val.str_id > 0 then do;
+		out_p = next_vreg ();
+		call emit_ln (BUF_BODY, "    " || vreg (out_p) || " = addr @__cstr_" || i2s (pv -> cobol_val.str_id));
+		out_l = next_vreg ();
+		call emit_ln (BUF_BODY, "    " || vreg (out_l) || " = const.i32 " || i2s (pv -> cobol_val.len_val));
+		return;
+	     end;
+	     fb = fig_byte (pv);
+	     sid = intern_byte1 (fb);
+	     out_p = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (out_p) || " = addr @__cstr_" || i2s (sid));
+	     out_l = next_vreg ();
+	     call emit_ln (BUF_BODY, "    " || vreg (out_l) || " = const.i32 1");
+	     return;
+	end;
+	sid = intern_str_int ("");
+	out_p = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (out_p) || " = addr @__cstr_" || i2s (sid));
+	out_l = next_vreg ();
+	call emit_ln (BUF_BODY, "    " || vreg (out_l) || " = const.i32 0");
+     end val_to_bytes;
+
+intern_str_int:
+     proc (s) returns (fixed bin (31));
+dcl	s			char (*) varying;
+dcl	si			fixed bin (31);
+dcl	slen			fixed bin (31);
+dcl	ch_buf			char (256);
+
+	do si = 1 to g_nstrs;
+	     if g_str_pool (si) = s then return (si);
+	end;
+	if g_nstrs >= 1024 then return (1);
+	g_nstrs = g_nstrs + 1;
+	si = g_nstrs;
+	g_str_pool (si) = s;
+	slen = length (s);
+	call emit_ln (BUF_DATA, ".rodata @__cstr_" || i2s (si) || ", align 1");
+	if slen > 0 then ch_buf = s;
+	call pir_emit_util$emit_i8_bytes (BUF_DATA, addr (ch_buf), slen, "1"b);
+	call emit_ln (BUF_DATA, ".enddata");
+	return (si);
+     end intern_str_int;
+
+intern_byte1:
+     proc (bv) returns (fixed bin (31));
+dcl	bv			fixed bin (31);
+dcl	si			fixed bin (31);
+	if g_nstrs >= 1024 then return (1);
+	g_nstrs = g_nstrs + 1;
+	si = g_nstrs;
+	g_str_pool (si) = "__byte_" || i2s (bv);
+	call emit_ln (BUF_DATA, ".rodata @__cstr_" || i2s (si) || ", align 1");
+	call emit_ln (BUF_DATA, "    .i8 " || i2s (bv) || ", 0");
+	call emit_ln (BUF_DATA, ".enddata");
+	return (si);
+     end intern_byte1;
+
+fig_byte:
+     proc (pv) returns (fixed bin (31));
+dcl	pv			ptr;
+dcl	fk			fixed bin (31);
+	fk = pv -> cobol_val.fig_kind;
+	if fk = VAL_ZERO then return (48);
+	if fk = VAL_SPACE then return (32);
+	if fk = VAL_HIGH then return (255);
+	if fk = VAL_LOW then return (0);
+	if fk = VAL_QUOTE then return (34);
+	if fk = VAL_ALL & pv -> cobol_val.str_id > 0 then
+	     return (str_byte1 (g_str_pool (pv -> cobol_val.str_id)));
+	return (32);
+     end fig_byte;
+
+str_byte1:
+     proc (s) returns (fixed bin (31));
+dcl	s			char (*) varying;
+dcl	c1			char (1);
+	if length (s) = 0 then return (32);
+	c1 = substr (s, 1, 1);
+	return (pl1rt_read_u8 (addr (c1), 0));
+     end str_byte1;
+
+emit_ptr_off:
+     proc (bid, base_r, off) returns (fixed bin (31));
+dcl	bid			fixed bin (31);
+dcl	base_r			fixed bin (31);
+dcl	off			fixed bin (31);
+dcl	r			fixed bin (31);
+	if off = 0 then return (base_r);
+	r = next_vreg ();
+	call emit_ln (bid, "    " || vreg (r) || " = ptr_add.iptr " || vreg (base_r) || ", " || i2s (off) || " [inbounds]");
+	return (r);
+     end emit_ptr_off;
+
+emit_i32_to_iptr:
+     proc (bid, r32) returns (fixed bin (31));
+dcl	bid			fixed bin (31);
+dcl	r32			fixed bin (31);
+dcl	ro			fixed bin (31);
+	if g_ptr_bytes = 4 then return (r32);
+	ro = next_vreg ();
+	if g_ptr_bytes = 8 then
+	     call emit_ln (bid, "    " || vreg (ro) || " = sext.i64 " || vreg (r32));
+	else
+	     call emit_ln (bid, "    " || vreg (ro) || " = trunc.i16 " || vreg (r32));
+	return (ro);
+     end emit_i32_to_iptr;
+
+emit_i64_to_iptr:
+     proc (bid, r64) returns (fixed bin (31));
+dcl	bid			fixed bin (31);
+dcl	r64			fixed bin (31);
+dcl	ro			fixed bin (31);
+	if g_ptr_bytes = 8 then return (r64);
+	ro = next_vreg ();
+	if g_ptr_bytes = 4 then
+	     call emit_ln (bid, "    " || vreg (ro) || " = trunc.i32 " || vreg (r64));
+	else
+	     call emit_ln (bid, "    " || vreg (ro) || " = trunc.i16 " || vreg (r64));
+	return (ro);
+     end emit_i64_to_iptr;
+
+emit_i32_scaled4:
+     proc (bid, r32) returns (fixed bin (31));
+dcl	bid			fixed bin (31);
+dcl	r32			fixed bin (31);
+dcl	ri			fixed bin (31);
+dcl	ro			fixed bin (31);
+	ri = emit_i32_to_iptr (bid, r32);
+	ro = next_vreg ();
+	call emit_ln (bid, "    " || vreg (ro) || " = shl." || g_iptr_ty || " " || vreg (ri) || ", 2");
+	return (ro);
+     end emit_i32_scaled4;
+
+cmp_op_name:
+     proc (op, ty) returns (char (24) varying);
+dcl	op			fixed bin (31);
+dcl	ty			char (*) varying;
+	if op = CMP_EQ then return ("cmp_eq." || ty);
+	if op = CMP_NE then return ("cmp_ne." || ty);
+	if op = CMP_LT then return ("cmp_lt_s." || ty);
+	if op = CMP_LE then return ("cmp_le_s." || ty);
+	if op = CMP_GT then return ("cmp_gt_s." || ty);
+	return ("cmp_ge_s." || ty);
+     end cmp_op_name;
+
+norm_sym:
+     proc (s) returns (char (64) varying);
+dcl	s			char (*) varying;
+dcl	res			char (64) varying;
+dcl	i			fixed bin (31);
+dcl	n			fixed bin (31);
+dcl	ch			char (1);
+dcl	b			fixed bin (31);
+
+	res = "";
+	n = length (s);
+	if n > 64 then n = 64;
+	do i = 1 to n;
+	     ch = substr (s, i, 1);
+	     b = pl1rt_read_u8 (addr (ch), 0);
+	     if b >= 65 & b <= 90 then b = b + 32;
+	     if b = 45 then res = res || "_";
+	     else if b >= 97 & b <= 122 then res = res || substr ("abcdefghijklmnopqrstuvwxyz", b - 96, 1);
+	     else if b >= 48 & b <= 57 then res = res || substr ("0123456789", b - 47, 1);
+	     else if b = 95 then res = res || "_";
+	end;
+	if length (res) = 0 then res = "prog";
+	return (res);
+     end norm_sym;
+
+bool_i32:
+     proc (b) returns (char (2) varying);
+dcl	b			bit (1) aligned;
+	if b then return ("1");
+	return ("0");
+     end bool_i32;
+
+zero_val:
+     proc (pv);
+dcl	pv			ptr;
+	pv -> cobol_val.kind = CV_NONE;
+	pv -> cobol_val.reg = 0;
+	pv -> cobol_val.scale = 0;
+	pv -> cobol_val.ival = 0;
+	pv -> cobol_val.fval = 0.0e0;
+	pv -> cobol_val.len_reg = 0;
+	pv -> cobol_val.len_val = 0;
+	pv -> cobol_val.str_id = 0;
+	pv -> cobol_val.fig_kind = 0;
+	pv -> cobol_val.is_num = "0"b;
+     end zero_val;
+
+ensure_open:
+     proc;
+dcl	ul			fixed bin (31);
+	if g_term then do;
+	     ul = next_lbl_int ();
+	     call emit_ln (BUF_BODY, "L" || i2s (ul) || ":");
+	     g_term = "0"b;
+	end;
+     end ensure_open;
+
+mark_hlp:
+     proc (id);
+dcl	id			fixed bin (31);
+	if id >= 1 & id <= MAX_HLP then g_hlp_used (id) = "1"b;
+     end mark_hlp;
+
+mark_ext:
+     proc (id);
+dcl	id			fixed bin (31);
+	if id >= 1 & id <= MAX_EXT then g_ext_used (id) = "1"b;
+     end mark_ext;
+
+next_vreg:
+     proc returns (fixed bin (31));
+	g_vreg = g_vreg + 1;
+	return (g_vreg);
+     end next_vreg;
+
+next_lbl_int:
+     proc returns (fixed bin (31));
+	g_lbl = g_lbl + 1;
+	return (g_lbl);
+     end next_lbl_int;
+
+emit_ln:
+     proc (bid, s);
+dcl	bid			fixed bin (31);
+dcl	s			char (*) varying;
+	call pir_emit_util$emit_ln (bid, s);
+     end emit_ln;
+
+i2s:
+     proc (v) returns (char (24) varying);
+dcl	v			fixed bin (31);
+	return (pir_emit_util$i2s (v));
+     end i2s;
+
+i64_to_s:
+     proc (v) returns (char (24) varying);
+dcl	v			fixed bin (63);
+	return (pir_emit_util$i64_to_s (v));
+     end i64_to_s;
+
+f2s:
+     proc (v) returns (char (48) varying);
+dcl	v			float bin (53);
+	return (pir_emit_util$f2s (v));
+     end f2s;
+
+vreg:
+     proc (v) returns (char (28) varying);
+dcl	v			fixed bin (31);
+	return (pir_emit_util$vreg (v));
+     end vreg;
+
+     end cobol_pir_emit;

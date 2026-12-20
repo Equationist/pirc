@@ -1,0 +1,782 @@
+/*
+ * Adapted from Multics bound_cobol_front_ (cobol_lex.pl1, cobol_gns.pl1,
+ * cobol_res_words.pl1; see ../LICENSE.Multics).
+ * Copyright (c) 1972 by Massachusetts Institute of Technology and
+ * Honeywell Information Systems Inc.
+ * Copyright (c) 1982, 1989 Bull HN Information Systems Inc.
+ * Copyright (c) 2026 Ummon Karpe (adapted for cobol-pir).
+ *
+ * Multics COBOL Lexical Analysis Phase:
+ * - Supports both classic fixed-format COBOL (cols 1-6 sequence, col 7
+ *   indicator * / - D, cols 8-11 Area A, cols 12-72 Area B, cols 73+
+ *   ignored) and free-format COBOL (--free or auto-detected, *> comments).
+ * - Handles continuation lines (col 7 = '-') including continued literals.
+ * - Handles COPY <copybook> inclusion (via pl1rt_host_read_file).
+ * - Scans PICTURE/PIC character-strings as TOK_PIC tokens.
+ * - Classifies words via cobol_reswd_table$lookup into TOK_RESWD vs
+ *   TOK_USERWORD, preserving Area-A column metadata for paragraph/section
+ *   recognition.
+ */
+cobol_lex:
+     proc;
+
+%include cobol_reswd;
+%include cobol_tokens;
+%include pl1rt_host;
+%include pir_target_info;
+
+dcl	(addr, byte, index, length, null, substr) builtin;
+
+/* Format mode: 0 = auto, 1 = fixed, 2 = free */
+dcl	g_fmt_mode		fixed bin (31) int static;
+dcl	g_prev_was_pic		bit (1) aligned int static;
+dcl	g_in_pic_is		bit (1) aligned int static;
+dcl	g_in_remark_para	bit (1) aligned int static;
+
+	return;
+
+/* ========================================================================= */
+/* Scan Source Buffer into Multics COBOL Token Stream                        */
+/* ========================================================================= */
+
+scan:
+     entry (p_src, p_len, p_mode);
+dcl	p_src			ptr;
+dcl	p_len			fixed bin (31);
+dcl	p_mode			fixed bin (31);
+
+	cobol_toks$count = 0;
+	cobol_toks$pool_used = 0;
+	cobol_toks$pos = 1;
+	cobol_toks$err_count = 0;
+	g_prev_was_pic = "0"b;
+	g_in_pic_is = "0"b;
+	g_in_remark_para = "0"b;
+
+	if p_mode = 0 then
+	     g_fmt_mode = detect_format (p_src, p_len);
+	else
+	     g_fmt_mode = p_mode;
+
+	call scan_buffer (p_src, p_len);
+
+	/* Append TOK_EOF sentinel */
+	call push_tok (TOK_EOF, 0, 0, 0, 0, 0, "0"b);
+	return;
+
+/* ========================================================================= */
+/* Pool & Diagnostic Helpers                                                 */
+/* ========================================================================= */
+
+get_text:
+     entry (p_tid) returns (char (256) varying);
+dcl	p_tid			fixed bin (31);
+dcl	gt_res			char (256) varying;
+	if p_tid < 1 | p_tid > cobol_toks$count then return ("");
+	gt_res = read_pool (cobol_toks$t (p_tid).text_off, cobol_toks$t (p_tid).text_len);
+	return (gt_res);
+
+get_pool_str:
+     entry (p_off, p_slen) returns (char (256) varying);
+dcl	p_off			fixed bin (31);
+dcl	p_slen			fixed bin (31);
+dcl	gp_res			char (256) varying;
+	gp_res = read_pool (p_off, p_slen);
+	return (gp_res);
+
+alloc_pool:
+     entry (p_str, p_out_off, p_out_len);
+dcl	p_str			char (*) varying;
+dcl	p_out_off		fixed bin (31);
+dcl	p_out_len		fixed bin (31);
+	call write_pool (p_str, p_out_off, p_out_len);
+	return;
+
+error:
+     entry (p_line, p_msg);
+dcl	p_line			fixed bin (31);
+dcl	p_msg			char (*) varying;
+	cobol_toks$err_count = cobol_toks$err_count + 1;
+	call pir_emit_util$emit_stderr ("cobol-pir: line " || pir_emit_util$i2s (p_line) || ": " || p_msg || "
+");
+	return;
+
+/* ========================================================================= */
+/* Auto-Detect Fixed vs Free Format                                          */
+/* ========================================================================= */
+
+detect_format:
+     proc (src, slen) returns (fixed bin (31));
+dcl	src			ptr;
+dcl	slen			fixed bin (31);
+dcl	pos			fixed bin (31);
+dcl	lstart			fixed bin (31);
+dcl	lend			fixed bin (31);
+dcl	ll			fixed bin (31);
+dcl	c			fixed bin (31);
+dcl	c7			fixed bin (31);
+dcl	i			fixed bin (31);
+dcl	w			char (32) varying;
+dcl	ch			fixed bin (31);
+
+	pos = 0;
+	do while (pos < slen);
+	     lstart = pos;
+	     do while (pos < slen);
+		c = pl1rt_read_u8 (src, pos);
+		if c = 10 then go to df_eol;
+		pos = pos + 1;
+	     end;
+df_eol:
+	     lend = pos;
+	     if pos < slen then pos = pos + 1;
+	     if lend > lstart then do;
+		if pl1rt_read_u8 (src, lend - 1) = 13 then lend = lend - 1;
+	     end;
+	     ll = lend - lstart;
+	     /* Skip blank lines */
+	     i = 0;
+	     do while (i < ll);
+		c = pl1rt_read_u8 (src, lstart + i);
+		if c ^= 32 & c ^= 9 then go to df_nonblank;
+		i = i + 1;
+	     end;
+	     go to df_next;
+
+df_nonblank:
+	     /* Check for *> free-format comment */
+	     if i + 1 < ll then do;
+		if pl1rt_read_u8 (src, lstart + i) = 42 &
+		   pl1rt_read_u8 (src, lstart + i + 1) = 62 then
+		     return (2);
+	     end;
+	     /* Check if col 1 starts with IDENTIFICATION / ID / PROCEDURE / DATA / ENVIRONMENT */
+	     if i = 0 then do;
+		w = "";
+		do while (i < ll & i < 20);
+		     ch = pl1rt_read_u8 (src, lstart + i);
+		     if ch >= 65 & ch <= 90 then ch = ch + 32;
+		     if (ch >= 97 & ch <= 122) | ch = 45 then
+			w = w || byte (ch);
+		     else
+			go to df_chk_w;
+		     i = i + 1;
+		end;
+df_chk_w:
+		if w = "identification" | w = "id" | w = "program-id" |
+		   w = "environment" | w = "data" | w = "procedure" then
+		     return (2);
+	     end;
+	     /* Classic fixed-format: col 7 is *, /, -, space, or cols 1..6 are digits/spaces */
+	     if ll >= 7 then do;
+		c7 = pl1rt_read_u8 (src, lstart + 6);
+		if c7 = 42 | c7 = 47 | c7 = 32 | c7 = 45 | c7 = 68 | c7 = 100 then do;
+		     /* Verify cols 1..6 are spaces or digits */
+		     do i = 0 to 5;
+			c = pl1rt_read_u8 (src, lstart + i);
+			if c ^= 32 & ^(c >= 48 & c <= 57) then go to df_not_fixed;
+		     end;
+		     return (1);
+		end;
+	     end;
+df_not_fixed:
+	     if i < 6 then return (2);
+	     return (1);
+df_next:
+	end;
+	return (1);
+     end detect_format;
+
+/* ========================================================================= */
+/* Scan Buffer Line by Line                                                  */
+/* ========================================================================= */
+
+scan_buffer:
+     proc (src, slen);
+dcl	src			ptr;
+dcl	slen			fixed bin (31);
+dcl	pos			fixed bin (31);
+dcl	lno			fixed bin (31);
+dcl	lstart			fixed bin (31);
+dcl	lend			fixed bin (31);
+dcl	ll			fixed bin (31);
+dcl	c			fixed bin (31);
+dcl	ind			fixed bin (31);
+dcl	c_start			fixed bin (31);
+dcl	c_end			fixed bin (31);
+dcl	cont_sw			bit (1) aligned;
+
+	pos = 0;
+	lno = 0;
+	do while (pos < slen);
+	     lno = lno + 1;
+	     lstart = pos;
+	     do while (pos < slen);
+		c = pl1rt_read_u8 (src, pos);
+		if c = 10 then go to sb_eol;
+		pos = pos + 1;
+	     end;
+sb_eol:
+	     lend = pos;
+	     if pos < slen then pos = pos + 1;
+	     if lend > lstart then do;
+		if pl1rt_read_u8 (src, lend - 1) = 13 then lend = lend - 1;
+	     end;
+	     ll = lend - lstart;
+	     cont_sw = "0"b;
+
+	     if g_fmt_mode = 1 then do;
+		/* Fixed-format COBOL: cols 1-6 seq, col 7 indicator, cols 8-72 code */
+		if ll <= 6 then go to sb_next;
+		ind = pl1rt_read_u8 (src, lstart + 6);
+		if ind = 42 | ind = 47 | ind = 68 | ind = 100 then /* * / D d */
+		     go to sb_next;
+		if ind = 45 then cont_sw = "1"b; /* - continuation */
+		c_start = 7; /* 0-based index of col 8 */
+		c_end = ll;
+		if c_end > 72 then c_end = 72;
+		call scan_line (src, lstart, c_start, c_end, lno, cont_sw, "1"b);
+	     end;
+	     else do;
+		/* Free-format COBOL */
+		call scan_line (src, lstart, 0, ll, lno, "0"b, "0"b);
+	     end;
+sb_next:
+	end;
+     end scan_buffer;
+
+/* ========================================================================= */
+/* Scan One Line Slice                                                       */
+/* ========================================================================= */
+
+scan_line:
+     proc (src, lstart, c_start, c_end, lno, cont_sw, is_fixed);
+dcl	src			ptr;
+dcl	lstart			fixed bin (31);
+dcl	c_start			fixed bin (31);
+dcl	c_end			fixed bin (31);
+dcl	lno			fixed bin (31);
+dcl	cont_sw			bit (1) aligned;
+dcl	is_fixed		bit (1) aligned;
+
+dcl	i			fixed bin (31);
+dcl	c			fixed bin (31);
+dcl	c2			fixed bin (31);
+dcl	col1			fixed bin (31);
+dcl	area_a			bit (1) aligned;
+dcl	tok_s			char (256) varying;
+dcl	qch			fixed bin (31);
+dcl	off			fixed bin (31);
+dcl	tlen			fixed bin (31);
+dcl	rw			fixed bin (31);
+dcl	has_dot			bit (1) aligned;
+dcl	is_neg_num		bit (1) aligned;
+dcl	prev_kind		fixed bin (31);
+dcl	prev_sub		fixed bin (31);
+dcl	prev_str		char (256) varying;
+dcl	copy_path		char (256) varying;
+dcl	copy_tmp		char (256);
+dcl	copy_p			ptr;
+dcl	copy_l			fixed bin (31);
+
+	i = c_start;
+
+	/* Skip leading whitespace; handle continuation of alphanumeric literal */
+	if cont_sw then do;
+	     do while (i < c_end);
+		c = pl1rt_read_u8 (src, lstart + i);
+		if c ^= 32 & c ^= 9 then go to sl_cont_chk;
+		i = i + 1;
+	     end;
+	     return;
+sl_cont_chk:
+	     if (c = 34 | c = 39) & cobol_toks$count > 0 then do;
+		if cobol_toks$t (cobol_toks$count).kind = TOK_ALPHALIT then do;
+		     qch = c;
+		     i = i + 1;
+		     tok_s = read_pool (cobol_toks$t (cobol_toks$count).text_off,
+					cobol_toks$t (cobol_toks$count).text_len);
+		     do while (i < c_end);
+			c = pl1rt_read_u8 (src, lstart + i);
+			if c = qch then do;
+			     if i + 1 < c_end & pl1rt_read_u8 (src, lstart + i + 1) = qch then do;
+				if length (tok_s) < 255 then tok_s = tok_s || byte (qch);
+				i = i + 2;
+			     end;
+			     else do;
+				i = i + 1;
+				go to sl_cont_done;
+			     end;
+			end;
+			else do;
+			     if length (tok_s) < 255 then tok_s = tok_s || byte (c);
+			     i = i + 1;
+			end;
+		     end;
+sl_cont_done:
+		     call write_pool (tok_s, off, tlen);
+		     cobol_toks$t (cobol_toks$count).text_off = off;
+		     cobol_toks$t (cobol_toks$count).text_len = tlen;
+		end;
+	     end;
+	end;
+
+	do while (i < c_end);
+	     c = pl1rt_read_u8 (src, lstart + i);
+
+	     /* Whitespace, comma, semicolon are COBOL separators */
+	     if c = 32 | c = 9 | c = 44 | c = 59 then do;
+		i = i + 1;
+		go to sl_loop_end;
+	     end;
+
+	     /* Free-format comment *> or fixed-format inline *> */
+	     if c = 42 & i + 1 < c_end then do;
+		if pl1rt_read_u8 (src, lstart + i + 1) = 62 then return;
+	     end;
+
+	     col1 = i + 1;
+	     if is_fixed then
+		area_a = (col1 >= 8 & col1 <= 11);
+	     else
+		area_a = (col1 <= 4);
+
+	     /* Skip IDENTIFICATION DIVISION comment-entry paragraphs (AUTHOR, etc.) */
+	     if g_in_remark_para then do;
+		/* Stop remark skipping at Area-A word or known division/paragraph header */
+		if is_alpha (c) then do;
+		     tok_s = peek_word_lower (src, lstart, i, c_end);
+		     rw = cobol_reswd_table$lookup (tok_s);
+		     if rw = RW_ENVIRONMENT | rw = RW_DATA | rw = RW_PROCEDURE |
+			rw = RW_PROGRAM_ID | rw = RW_AUTHOR | rw = RW_INSTALLATION |
+			rw = RW_DATE_WRITTEN | rw = RW_DATE_COMPILED | rw = RW_SECURITY |
+			rw = RW_REMARKS then do;
+			g_in_remark_para = "0"b;
+		     end;
+		     else do;
+			i = i + 1;
+			go to sl_loop_end;
+		     end;
+		end;
+		else do;
+		     i = i + 1;
+		     go to sl_loop_end;
+		end;
+	     end;
+
+	     /* Special PICTURE character-string scanning after PIC / PICTURE [IS] */
+	     if g_prev_was_pic then do;
+		if is_alpha (c) then do;
+		     tok_s = peek_word_lower (src, lstart, i, c_end);
+		     if tok_s = "is" & ^g_in_pic_is then do;
+			g_in_pic_is = "1"b;
+			i = i + 2;
+			call push_tok (TOK_RESWD, RW_IS, lno, col1, 0, 0, area_a);
+			go to sl_loop_end;
+		     end;
+		end;
+		g_prev_was_pic = "0"b;
+		g_in_pic_is = "0"b;
+		tok_s = "";
+		do while (i < c_end);
+		     c = pl1rt_read_u8 (src, lstart + i);
+		     if c = 32 | c = 9 | c = 59 then go to sl_pic_done;
+		     /* Period ends PIC string if followed by space, EOL, or comma/semicolon */
+		     if c = 46 then do;
+			if i + 1 >= c_end then go to sl_pic_done;
+			c2 = pl1rt_read_u8 (src, lstart + i + 1);
+			if c2 = 32 | c2 = 9 | c2 = 44 | c2 = 59 then go to sl_pic_done;
+		     end;
+		     /* Comma ends PIC string if followed by space or EOL */
+		     if c = 44 then do;
+			if i + 1 >= c_end then go to sl_pic_done;
+			c2 = pl1rt_read_u8 (src, lstart + i + 1);
+			if c2 = 32 | c2 = 9 then go to sl_pic_done;
+		     end;
+		     if c >= 97 & c <= 122 then c = c - 32; /* uppercase PIC chars */
+		     if length (tok_s) < 255 then tok_s = tok_s || byte (c);
+		     i = i + 1;
+		end;
+sl_pic_done:
+		call write_pool (tok_s, off, tlen);
+		call push_tok (TOK_PIC, 0, lno, col1, off, tlen, area_a);
+		go to sl_loop_end;
+	     end;
+
+	     /* Alphanumeric quoted literal "..." or '...' */
+	     if c = 34 | c = 39 then do;
+		qch = c;
+		i = i + 1;
+		tok_s = "";
+		do while (i < c_end);
+		     c = pl1rt_read_u8 (src, lstart + i);
+		     if c = qch then do;
+			if i + 1 < c_end & pl1rt_read_u8 (src, lstart + i + 1) = qch then do;
+			     if length (tok_s) < 255 then tok_s = tok_s || byte (qch);
+			     i = i + 2;
+			end;
+			else do;
+			     i = i + 1;
+			     go to sl_str_done;
+			end;
+		     end;
+		     else do;
+			if length (tok_s) < 255 then tok_s = tok_s || byte (c);
+			i = i + 1;
+		     end;
+		end;
+sl_str_done:
+		call write_pool (tok_s, off, tlen);
+		call push_tok (TOK_ALPHALIT, 0, lno, col1, off, tlen, area_a);
+		go to sl_loop_end;
+	     end;
+
+	     /* Numeric literal or signed numeric literal (+123, -45.67, .5) */
+	     is_neg_num = "0"b;
+	     if (c = 43 | c = 45) & i + 1 < c_end then do;
+		c2 = pl1rt_read_u8 (src, lstart + i + 1);
+		if (c2 >= 48 & c2 <= 57) | (c2 = 46 & i + 2 < c_end & is_digit (pl1rt_read_u8 (src, lstart + i + 2))) then do;
+		     /* Only bind sign directly to literal if previous token isn't an operand/rparen */
+		     prev_kind = 0;
+		     prev_sub = 0;
+		     if cobol_toks$count > 0 then do;
+			prev_kind = cobol_toks$t (cobol_toks$count).kind;
+			prev_sub = cobol_toks$t (cobol_toks$count).sub;
+		     end;
+		     if prev_kind ^= TOK_USERWORD & prev_kind ^= TOK_NUMLIT &
+			^(prev_kind = TOK_PUNCT & prev_sub = PUNC_RPAREN) then
+			is_neg_num = "1"b;
+		end;
+	     end;
+
+	     if is_digit (c) | is_neg_num |
+		(c = 46 & i + 1 < c_end & is_digit (pl1rt_read_u8 (src, lstart + i + 1))) then do;
+		/* Check if digit-leading COBOL identifier (e.g. 100-MAIN-PARA, 999-EXIT) */
+		if is_digit (c) & has_ident_chars (src, lstart, i, c_end) then
+		     go to sl_scan_word;
+
+		tok_s = "";
+		has_dot = "0"b;
+		if c = 43 | c = 45 then do;
+		     tok_s = byte (c);
+		     i = i + 1;
+		end;
+		do while (i < c_end);
+		     c = pl1rt_read_u8 (src, lstart + i);
+		     if is_digit (c) then do;
+			if length (tok_s) < 64 then tok_s = tok_s || byte (c);
+			i = i + 1;
+		     end;
+		     else if c = 46 & ^has_dot & i + 1 < c_end &
+			     is_digit (pl1rt_read_u8 (src, lstart + i + 1)) then do;
+			has_dot = "1"b;
+			if length (tok_s) < 64 then tok_s = tok_s || ".";
+			i = i + 1;
+		     end;
+		     else
+			go to sl_num_done;
+		end;
+sl_num_done:
+		call write_pool (tok_s, off, tlen);
+		call push_tok (TOK_NUMLIT, 0, lno, col1, off, tlen, area_a);
+		go to sl_loop_end;
+	     end;
+
+	     /* Word (reserved word or user-defined identifier) */
+	     if is_alpha (c) | c = 95 then do;
+sl_scan_word:
+		tok_s = "";
+		do while (i < c_end);
+		     c = pl1rt_read_u8 (src, lstart + i);
+		     if is_alpha (c) | is_digit (c) | c = 45 | c = 95 then do;
+			if c >= 65 & c <= 90 then c = c + 32;
+			if length (tok_s) < 64 then tok_s = tok_s || byte (c);
+			i = i + 1;
+		     end;
+		     else
+			go to sl_word_done;
+		end;
+sl_word_done:
+		rw = cobol_reswd_table$lookup (tok_s);
+		if rw > 0 then do;
+		     if rw = RW_PIC then do;
+			g_prev_was_pic = "1"b;
+			g_in_pic_is = "0"b;
+		     end;
+		     else if rw = RW_AUTHOR | rw = RW_INSTALLATION |
+			     rw = RW_DATE_WRITTEN | rw = RW_DATE_COMPILED |
+			     rw = RW_SECURITY | rw = RW_REMARKS then do;
+			/* Skip comment-entry text until next division/header */
+			g_in_remark_para = "1"b;
+			go to sl_loop_end;
+		     end;
+		     else if rw = RW_COPY then do;
+			/* Inline COPY copybook expansion if available */
+			do while (i < c_end);
+			     c = pl1rt_read_u8 (src, lstart + i);
+			     if c ^= 32 & c ^= 9 then go to sl_copy_nm;
+			     i = i + 1;
+			end;
+sl_copy_nm:
+			copy_path = "";
+			if i < c_end then do;
+			     c = pl1rt_read_u8 (src, lstart + i);
+			     if c = 34 | c = 39 then do;
+				qch = c;
+				i = i + 1;
+				do while (i < c_end);
+				     c = pl1rt_read_u8 (src, lstart + i);
+				     i = i + 1;
+				     if c = qch then go to sl_copy_read;
+				     copy_path = copy_path || byte (c);
+				end;
+			     end;
+			     else do;
+				do while (i < c_end);
+				     c = pl1rt_read_u8 (src, lstart + i);
+				     if is_alpha (c) | is_digit (c) | c = 45 | c = 95 | c = 46 then do;
+					if c = 46 & (i + 1 >= c_end | pl1rt_read_u8 (src, lstart + i + 1) = 32) then
+					     go to sl_copy_read;
+					copy_path = copy_path || byte (c);
+					i = i + 1;
+				     end;
+				     else
+					go to sl_copy_read;
+				end;
+			     end;
+			end;
+sl_copy_read:
+			if i < c_end & pl1rt_read_u8 (src, lstart + i) = 46 then i = i + 1;
+			if length (copy_path) > 0 then do;
+			     copy_tmp = copy_path;
+			     copy_l = 0;
+			     copy_p = pl1rt_host_read_file (addr (copy_tmp), length (copy_path), addr (copy_l));
+			     if copy_p ^= null then
+				call scan_buffer (copy_p, copy_l);
+			end;
+			go to sl_loop_end;
+		     end;
+		     call write_pool (tok_s, off, tlen);
+		     call push_tok (TOK_RESWD, rw, lno, col1, off, tlen, area_a);
+		end;
+		else do;
+		     call write_pool (tok_s, off, tlen);
+		     call push_tok (TOK_USERWORD, 0, lno, col1, off, tlen, area_a);
+		end;
+		go to sl_loop_end;
+	     end;
+
+	     /* Punctuation & Operators */
+	     if c = 46 then do; /* . */
+		call push_tok (TOK_PUNCT, PUNC_PERIOD, lno, col1, 0, 0, area_a);
+		i = i + 1;
+	     end;
+	     else if c = 40 then do; /* ( */
+		call push_tok (TOK_PUNCT, PUNC_LPAREN, lno, col1, 0, 0, area_a);
+		i = i + 1;
+	     end;
+	     else if c = 41 then do; /* ) */
+		call push_tok (TOK_PUNCT, PUNC_RPAREN, lno, col1, 0, 0, area_a);
+		i = i + 1;
+	     end;
+	     else if c = 58 then do; /* : */
+		call push_tok (TOK_PUNCT, PUNC_COLON, lno, col1, 0, 0, area_a);
+		i = i + 1;
+	     end;
+	     else if c = 43 then do; /* + */
+		call push_tok (TOK_OP, OP_PLUS, lno, col1, 0, 0, area_a);
+		i = i + 1;
+	     end;
+	     else if c = 45 then do; /* - */
+		call push_tok (TOK_OP, OP_MINUS, lno, col1, 0, 0, area_a);
+		i = i + 1;
+	     end;
+	     else if c = 42 then do; /* * or ** */
+		if i + 1 < c_end & pl1rt_read_u8 (src, lstart + i + 1) = 42 then do;
+		     call push_tok (TOK_OP, OP_POW, lno, col1, 0, 0, area_a);
+		     i = i + 2;
+		end;
+		else do;
+		     call push_tok (TOK_OP, OP_MUL, lno, col1, 0, 0, area_a);
+		     i = i + 1;
+		end;
+	     end;
+	     else if c = 47 then do; /* / */
+		call push_tok (TOK_OP, OP_DIV, lno, col1, 0, 0, area_a);
+		i = i + 1;
+	     end;
+	     else if c = 61 then do; /* = */
+		call push_tok (TOK_OP, OP_EQ, lno, col1, 0, 0, area_a);
+		i = i + 1;
+	     end;
+	     else if c = 60 then do; /* <, <=, <> */
+		if i + 1 < c_end then do;
+		     c2 = pl1rt_read_u8 (src, lstart + i + 1);
+		     if c2 = 61 then do;
+			call push_tok (TOK_OP, OP_LE, lno, col1, 0, 0, area_a);
+			i = i + 2;
+			go to sl_loop_end;
+		     end;
+		     if c2 = 62 then do;
+			call push_tok (TOK_OP, OP_NE, lno, col1, 0, 0, area_a);
+			i = i + 2;
+			go to sl_loop_end;
+		     end;
+		end;
+		call push_tok (TOK_OP, OP_LT, lno, col1, 0, 0, area_a);
+		i = i + 1;
+	     end;
+	     else if c = 62 then do; /* >, >= */
+		if i + 1 < c_end & pl1rt_read_u8 (src, lstart + i + 1) = 61 then do;
+		     call push_tok (TOK_OP, OP_GE, lno, col1, 0, 0, area_a);
+		     i = i + 2;
+		end;
+		else do;
+		     call push_tok (TOK_OP, OP_GT, lno, col1, 0, 0, area_a);
+		     i = i + 1;
+		end;
+	     end;
+	     else do;
+		/* Ignore unrecognized stray characters safely */
+		i = i + 1;
+	     end;
+
+sl_loop_end:
+	end;
+     end scan_line;
+
+/* ========================================================================= */
+/* Internal Lexer Helpers                                                    */
+/* ========================================================================= */
+
+is_alpha:
+     proc (ch) returns (bit (1) aligned);
+dcl	ch			fixed bin (31);
+	return ((ch >= 65 & ch <= 90) | (ch >= 97 & ch <= 122));
+     end is_alpha;
+
+is_digit:
+     proc (ch) returns (bit (1) aligned);
+dcl	ch			fixed bin (31);
+	return (ch >= 48 & ch <= 57);
+     end is_digit;
+
+has_ident_chars:
+     proc (src, lstart, idx, c_end) returns (bit (1) aligned);
+dcl	src			ptr;
+dcl	lstart			fixed bin (31);
+dcl	idx			fixed bin (31);
+dcl	c_end			fixed bin (31);
+dcl	k			fixed bin (31);
+dcl	ch			fixed bin (31);
+dcl	saw_alpha		bit (1) aligned;
+
+	saw_alpha = "0"b;
+	k = idx;
+	do while (k < c_end);
+	     ch = pl1rt_read_u8 (src, lstart + k);
+	     if is_alpha (ch) | ch = 45 | ch = 95 then
+		saw_alpha = "1"b;
+	     else if ^is_digit (ch) then
+		return (saw_alpha);
+	     k = k + 1;
+	end;
+	return (saw_alpha);
+     end has_ident_chars;
+
+peek_word_lower:
+     proc (src, lstart, idx, c_end) returns (char (32) varying);
+dcl	src			ptr;
+dcl	lstart			fixed bin (31);
+dcl	idx			fixed bin (31);
+dcl	c_end			fixed bin (31);
+dcl	k			fixed bin (31);
+dcl	ch			fixed bin (31);
+dcl	res			char (32) varying;
+
+	res = "";
+	k = idx;
+	do while (k < c_end & length (res) < 32);
+	     ch = pl1rt_read_u8 (src, lstart + k);
+	     if is_alpha (ch) | is_digit (ch) | ch = 45 | ch = 95 then do;
+		if ch >= 65 & ch <= 90 then ch = ch + 32;
+		res = res || byte (ch);
+		k = k + 1;
+	     end;
+	     else
+		return (res);
+	end;
+	return (res);
+     end peek_word_lower;
+
+push_tok:
+     proc (k, s, ln, cl, off, tl, aa);
+dcl	k			fixed bin (31);
+dcl	s			fixed bin (31);
+dcl	ln			fixed bin (31);
+dcl	cl			fixed bin (31);
+dcl	off			fixed bin (31);
+dcl	tl			fixed bin (31);
+dcl	aa			bit (1) aligned;
+dcl	n			fixed bin (31);
+
+	n = cobol_toks$count + 1;
+	if n > MAX_TOKS then return;
+	cobol_toks$count = n;
+	cobol_toks$t (n).kind = k;
+	cobol_toks$t (n).sub = s;
+	cobol_toks$t (n).line = ln;
+	cobol_toks$t (n).col = cl;
+	cobol_toks$t (n).text_off = off;
+	cobol_toks$t (n).text_len = tl;
+	cobol_toks$t (n).area_a = aa;
+     end push_tok;
+
+write_pool:
+     proc (s, out_off, out_len);
+dcl	s			char (*) varying;
+dcl	out_off			fixed bin (31);
+dcl	out_len			fixed bin (31);
+dcl	i			fixed bin (31);
+dcl	n			fixed bin (31);
+dcl	tmp			char (256);
+dcl	b			fixed bin (31);
+
+	n = length (s);
+	if n > 256 then n = 256;
+	out_off = cobol_toks$pool_used;
+	out_len = n;
+	if out_off + n > TOK_POOL_CAP then do;
+	     out_len = 0;
+	     return;
+	end;
+	if n > 0 then do;
+	     tmp = substr (s, 1, n);
+	     do i = 0 to n - 1;
+		b = pl1rt_read_u8 (addr (tmp), i);
+		call pl1rt_write_u8 (cobol_toks$pool, out_off + i, b);
+	     end;
+	end;
+	cobol_toks$pool_used = out_off + n;
+     end write_pool;
+
+read_pool:
+     proc (off, slen) returns (char (256) varying);
+dcl	off			fixed bin (31);
+dcl	slen			fixed bin (31);
+dcl	i			fixed bin (31);
+dcl	n			fixed bin (31);
+dcl	buf			char (256);
+dcl	res			char (256) varying;
+
+	n = slen;
+	if n <= 0 then return ("");
+	if n > 256 then n = 256;
+	do i = 0 to n - 1;
+	     call pl1rt_write_u8 (addr (buf), i, pl1rt_read_u8 (cobol_toks$pool, off + i));
+	end;
+	res = substr (buf, 1, n);
+	return (res);
+     end read_pool;
+
+     end cobol_lex;

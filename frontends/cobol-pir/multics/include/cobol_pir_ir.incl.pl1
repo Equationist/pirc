@@ -1,0 +1,119 @@
+/*
+ * Copyright (c) 2026 Ummon Karpe
+ * SPDX-License-Identifier: MIT
+ *
+ * Shared IR / value / reference descriptors and PIR v1.0.0 emitter
+ * declarations between multics/cobol_pdstax.pl1 and src/cobol_pir_emit.pl1.
+ */
+
+/* Value representation kinds in PIR expression evaluation */
+dcl	(
+	CV_NONE			init (0),
+	CV_I64			init (1),	/* SSA %vN : i64 (scaled by 10^scale) */
+	CV_CONST_I64		init (2),	/* compile-time fixed bin(63) (scaled) */
+	CV_F64			init (3),	/* SSA %vN : f64 */
+	CV_CONST_F64		init (4),	/* compile-time float bin(53) */
+	CV_BYTES		init (5),	/* ptr %vN + length (SSA len_reg or const len_val) */
+	CV_CONST_STR		init (6),	/* rodata string str_id + length */
+	CV_FIG			init (7)	/* figurative constant (fig_kind) */
+	)			fixed bin (31) int static;
+
+/* Comparison operators */
+dcl	(
+	CMP_EQ			init (1),
+	CMP_NE			init (2),
+	CMP_LT			init (3),
+	CMP_LE			init (4),
+	CMP_GT			init (5),
+	CMP_GE			init (6)
+	)			fixed bin (31) int static;
+
+/* Runtime value descriptor */
+dcl	1 cobol_val		aligned based,
+	  2 kind		fixed bin (31),
+	  2 reg			fixed bin (31),	/* SSA %vN */
+	  2 scale		fixed bin (31),	/* decimal scale for CV_I64/CV_CONST_I64 */
+	  2 ival		fixed bin (63),	/* constant integer value */
+	  2 fval		float bin (53),	/* constant float value */
+	  2 len_reg		fixed bin (31),	/* dynamic byte length reg (0 if const) */
+	  2 len_val		fixed bin (31),	/* constant byte length */
+	  2 str_id		fixed bin (31),	/* rodata str id for CV_CONST_STR/ALL */
+	  2 fig_kind		fixed bin (31),	/* VAL_ZERO/SPACE/HIGH/LOW/QUOTE/ALL */
+	  2 is_num		bit (1) aligned;
+
+/* Data-item reference (DD id + optional subscripts + optional refmod) */
+dcl	1 cobol_ref		aligned based,
+	  2 dd_id		fixed bin (31),
+	  2 is_return_code	bit (1) aligned,
+	  2 nsubs		fixed bin (31),
+	  2 sub_reg (1:4)	fixed bin (31),	/* SSA i64 1-based subscript regs */
+	  2 has_refmod		bit (1) aligned,
+	  2 rm_start_reg	fixed bin (31),	/* SSA i64 1-based start */
+	  2 rm_has_len		bit (1) aligned,
+	  2 rm_len_reg		fixed bin (31);	/* SSA i64 length */
+
+/* PIR Emitter entry points */
+dcl	cobol_pir_emit$begin_module entry (char (*) varying);
+dcl	cobol_pir_emit$end_module entry ();
+dcl	cobol_pir_emit$begin_prog entry ();
+dcl	cobol_pir_emit$end_prog	entry ();
+dcl	cobol_pir_emit$intern_str entry (char (*) varying) returns (fixed bin (31));
+dcl	cobol_pir_emit$new_lbl	entry () returns (fixed bin (31));
+dcl	cobol_pir_emit$emit_lbl	entry (fixed bin (31));
+dcl	cobol_pir_emit$emit_jmp	entry (fixed bin (31));
+dcl	cobol_pir_emit$emit_br	entry (fixed bin (31), fixed bin (31), fixed bin (31));
+dcl	cobol_pir_emit$emit_para_entry entry (fixed bin (31));
+dcl	cobol_pir_emit$emit_para_exit entry (fixed bin (31));
+dcl	cobol_pir_emit$emit_perform_call entry (fixed bin (31), fixed bin (31), fixed bin (31));
+dcl	cobol_pir_emit$emit_goto_dep entry (fixed bin (31), fixed bin (31), (64) fixed bin (31));
+dcl	cobol_pir_emit$emit_switch_i32 entry (fixed bin (31), fixed bin (31), (64) fixed bin (31), (64) fixed bin (31), fixed bin (31));
+dcl	cobol_pir_emit$emit_stop_run entry ();
+dcl	cobol_pir_emit$emit_exit_prog entry ();
+
+/* Reference & Value operations */
+dcl	cobol_pir_emit$ref_addr	entry (ptr, fixed bin (31), fixed bin (31)) returns (fixed bin (31));
+dcl	cobol_pir_emit$load_num	entry (ptr, ptr);
+dcl	cobol_pir_emit$load_any	entry (ptr, ptr);
+dcl	cobol_pir_emit$store_num entry (ptr, ptr, bit (1) aligned, bit (1) aligned) returns (fixed bin (31));
+dcl	cobol_pir_emit$emit_move entry (ptr, ptr);
+dcl	cobol_pir_emit$emit_init_item entry (ptr);
+
+/* Arithmetic & Comparisons */
+dcl	cobol_pir_emit$val_to_i64 entry (ptr, fixed bin (31)) returns (fixed bin (31));
+dcl	cobol_pir_emit$val_to_f64 entry (ptr) returns (fixed bin (31));
+dcl	cobol_pir_emit$emit_arith_binop entry (fixed bin (31), ptr, ptr, ptr);
+dcl	cobol_pir_emit$emit_arith_neg entry (ptr, ptr);
+dcl	cobol_pir_emit$emit_cmp	entry (fixed bin (31), ptr, ptr) returns (fixed bin (31));
+dcl	cobol_pir_emit$emit_class_test entry (ptr, fixed bin (31)) returns (fixed bin (31));
+dcl	cobol_pir_emit$emit_i1_not entry (fixed bin (31)) returns (fixed bin (31));
+dcl	cobol_pir_emit$emit_i1_binop entry (fixed bin (31), fixed bin (31), fixed bin (31)) returns (fixed bin (31));
+dcl	cobol_pir_emit$emit_const_i64_reg entry (fixed bin (63)) returns (fixed bin (31));
+dcl	cobol_pir_emit$emit_const_i32_reg entry (fixed bin (31)) returns (fixed bin (31));
+dcl	cobol_pir_emit$emit_i64_to_i32 entry (fixed bin (31)) returns (fixed bin (31));
+dcl	cobol_pir_emit$emit_i64_binop_raw entry (fixed bin (31), fixed bin (31), fixed bin (31)) returns (fixed bin (31));
+dcl	cobol_pir_emit$emit_i64_cmp_raw entry (fixed bin (31), fixed bin (31), fixed bin (31)) returns (fixed bin (31));
+
+/* Subprogram CALL */
+dcl	cobol_pir_emit$emit_call entry (char (*) varying, fixed bin (31), (32) fixed bin (31), (32) fixed bin (31), (32) ptr);
+dcl	cobol_pir_emit$prep_call_arg entry (fixed bin (31), ptr, ptr) returns (fixed bin (31));
+
+/* Runtime-backed statements (DISPLAY, ACCEPT, Files, INSPECT, STRING, UNSTRING) */
+dcl	cobol_pir_emit$emit_display_val entry (ptr, fixed bin (31));
+dcl	cobol_pir_emit$emit_display_nl entry ();
+dcl	cobol_pir_emit$emit_accept entry (ptr, fixed bin (31));
+dcl	cobol_pir_emit$emit_file_open entry (fixed bin (31), fixed bin (31));
+dcl	cobol_pir_emit$emit_file_close entry (fixed bin (31));
+dcl	cobol_pir_emit$emit_file_read entry (fixed bin (31)) returns (fixed bin (31));
+dcl	cobol_pir_emit$emit_file_write entry (fixed bin (31), fixed bin (31), fixed bin (31));
+dcl	cobol_pir_emit$emit_inspect_tally entry (ptr, fixed bin (31), fixed bin (31), ptr, ptr, ptr);
+dcl	cobol_pir_emit$emit_inspect_repl entry (ptr, fixed bin (31), ptr, ptr, ptr, ptr);
+dcl	cobol_pir_emit$emit_inspect_conv entry (ptr, ptr, ptr);
+dcl	cobol_pir_emit$emit_string_begin entry (ptr, ptr, bit (1) aligned);
+dcl	cobol_pir_emit$emit_string_piece entry (ptr, fixed bin (31), ptr);
+dcl	cobol_pir_emit$emit_string_end entry (ptr, bit (1) aligned) returns (fixed bin (31));
+dcl	cobol_pir_emit$emit_unstring_begin entry (ptr, ptr, bit (1) aligned);
+dcl	cobol_pir_emit$emit_unstring_delim entry (ptr, bit (1) aligned);
+dcl	cobol_pir_emit$emit_unstring_into entry (ptr, ptr, bit (1) aligned, ptr, bit (1) aligned);
+dcl	cobol_pir_emit$emit_unstring_end entry (ptr, bit (1) aligned, ptr, bit (1) aligned) returns (fixed bin (31));
+dcl	cobol_pir_emit$emit_return_code_store entry (fixed bin (31));
+dcl	cobol_pir_emit$is_terminated entry () returns (bit (1) aligned);

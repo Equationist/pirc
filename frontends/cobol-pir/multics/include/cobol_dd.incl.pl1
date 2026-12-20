@@ -1,0 +1,194 @@
+/*
+ * Adapted from Multics bound_cobol_front_ Data Division & Environment
+ * Division tables (cobol_ddsyntax.pl1, cobol_ddalloc.pl1; see ../../LICENSE.Multics).
+ * Copyright (c) 1972 by Massachusetts Institute of Technology and
+ * Honeywell Information Systems Inc.
+ * Copyright (c) 2026 Ummon Karpe (adapted for cobol-pir).
+ *
+ * Data item descriptors, level-88 condition values, file control entries,
+ * and per-program compilation metadata.
+ */
+
+/* Data Division sections */
+dcl	(
+	SEC_FILE		init (1),
+	SEC_WS			init (2),
+	SEC_LS			init (3),
+	SEC_LINK		init (4)
+	)			fixed bin (31) int static;
+
+/* COBOL data categories */
+dcl	(
+	CAT_GROUP		init (1),
+	CAT_ALPHA		init (2),
+	CAT_NUM_DISP		init (3),
+	CAT_NUM_BIN		init (4),
+	CAT_NUM_PACKED		init (5),
+	CAT_NUM_FLOAT		init (6),
+	CAT_NUM_EDIT		init (7),
+	CAT_ALPHA_EDIT		init (8),
+	CAT_COND		init (9),
+	CAT_PTR			init (10)
+	)			fixed bin (31) int static;
+
+/* USAGE clauses */
+dcl	(
+	USG_DISPLAY		init (1),
+	USG_COMP		init (2),
+	USG_COMP1		init (3),
+	USG_COMP2		init (4),
+	USG_COMP3		init (5),
+	USG_COMP5		init (6),
+	USG_INDEX		init (7),
+	USG_POINTER		init (8)
+	)			fixed bin (31) int static;
+
+/* Initial VALUE kinds */
+dcl	(
+	VAL_NONE		init (0),
+	VAL_NUM			init (1),
+	VAL_ALPHA		init (2),
+	VAL_ZERO		init (3),
+	VAL_SPACE		init (4),
+	VAL_HIGH		init (5),
+	VAL_LOW			init (6),
+	VAL_QUOTE		init (7),
+	VAL_ALL			init (8)
+	)			fixed bin (31) int static;
+
+/* File organizations */
+dcl	(
+	ORG_SEQ			init (1),
+	ORG_LINE_SEQ		init (2),
+	ORG_REL			init (3),
+	ORG_IDX			init (4)
+	)			fixed bin (31) int static;
+
+dcl	MAX_DD			fixed bin (31) int static init (2048);
+dcl	MAX_COND88		fixed bin (31) int static init (1024);
+dcl	MAX_FILES		fixed bin (31) int static init (32);
+dcl	MAX_USING		fixed bin (31) int static init (32);
+dcl	MAX_PARAS		fixed bin (31) int static init (512);
+
+/* Per-program metadata (reset for each PROGRAM-ID in the source file) */
+dcl	1 cobol_prog$info	aligned ext static,
+	  2 prog_idx		fixed bin (31),	/* 1 for first program, 2.. for subsequent */
+	  2 prog_name		char (64),
+	  2 prog_name_len	fixed bin (31),
+	  2 is_initial		bit (1) aligned,
+	  2 is_recursive	bit (1) aligned,
+	  2 is_main		bit (1) aligned, /* true if first prog & no USING */
+	  2 decimal_comma	bit (1) aligned,
+	  2 currency_ch		char (1),
+	  2 using_cnt		fixed bin (31),
+	  2 using_dd (1:32)	fixed bin (31),	/* DD id of each USING parameter */
+	  2 returning_dd	fixed bin (31),	/* DD id of RETURNING item (0 if none) */
+	  2 has_out_perform	bit (1) aligned;
+
+/* File-Control / FD table */
+dcl	1 cobol_files$f (1:32)	aligned ext static,
+	  2 name		char (32),
+	  2 name_len		fixed bin (31),
+	  2 assign_off		fixed bin (31),	/* offset in tok_pool */
+	  2 assign_len		fixed bin (31),
+	  2 assign_is_dd	bit (1) aligned, /* true if ASSIGN TO data-item */
+	  2 assign_dd		fixed bin (31),
+	  2 org			fixed bin (31),
+	  2 status_dd		fixed bin (31),	/* DD id of FILE STATUS item (0 if none) */
+	  2 status_name		char (32),
+	  2 status_name_len	fixed bin (31),
+	  2 rec_dd		fixed bin (31),	/* primary 01 record DD id under FD */
+	  2 rec_size		fixed bin (31);
+
+dcl	cobol_files$count	fixed bin (31) ext static;
+
+/* Data Description Entry table */
+dcl	1 cobol_dd$items (1:2048) aligned ext static,
+	  2 name		char (32),
+	  2 name_len		fixed bin (31),
+	  2 level		fixed bin (31),
+	  2 section		fixed bin (31),
+	  2 file_id		fixed bin (31),
+	  2 parent		fixed bin (31),
+	  2 first_child		fixed bin (31),
+	  2 next_sib		fixed bin (31),
+	  2 root_dd		fixed bin (31),
+	  2 cat			fixed bin (31),
+	  2 usage		fixed bin (31),
+	  2 digits		fixed bin (31),
+	  2 scale		fixed bin (31),	/* fractional digits after V */
+	  2 byte_size		fixed bin (31),	/* size of one occurrence */
+	  2 total_size		fixed bin (31),	/* byte_size * occurs_max */
+	  2 byte_offset		fixed bin (31),	/* offset from root_dd */
+	  2 occurs_max		fixed bin (31),
+	  2 occurs_min		fixed bin (31),
+	  2 occurs_dep_dd	fixed bin (31),
+	  2 occurs_dep_name	char (32),
+	  2 occurs_dep_nlen	fixed bin (31),
+	  2 redefines_dd	fixed bin (31),
+	  2 renames_from	fixed bin (31),
+	  2 renames_thru	fixed bin (31),
+	  2 link_param_idx	fixed bin (31),	/* 1..32 if LINKAGE param root */
+	  2 pic_off		fixed bin (31),	/* raw PIC string in tok_pool */
+	  2 pic_len		fixed bin (31),
+	  2 val_kind		fixed bin (31),
+	  2 val_off		fixed bin (31),	/* raw string in tok_pool */
+	  2 val_len		fixed bin (31),
+	  2 val_num		fixed bin (63),	/* scaled integer value */
+	  2 val_flt		float bin (53),
+	  2 cond_first		fixed bin (31),	/* first index in cobol_cond88$v */
+	  2 cond_count		fixed bin (31),
+	  2 is_group		bit (1) aligned,
+	  2 is_signed		bit (1) aligned,
+	  2 sign_sep		bit (1) aligned,
+	  2 sign_lead		bit (1) aligned,
+	  2 just_right		bit (1) aligned,
+	  2 blank_zero		bit (1) aligned,
+	  2 is_redefined	bit (1) aligned,
+	  2 is_scalar_fast	bit (1) aligned,
+	  2 addr_taken		bit (1) aligned,
+	  2 is_static_ws	bit (1) aligned;
+
+dcl	cobol_dd$count		fixed bin (31) ext static;
+
+/* Level-88 condition value ranges */
+dcl	1 cobol_cond88$v (1:1024) aligned ext static,
+	  2 lo_kind		fixed bin (31),
+	  2 lo_num		fixed bin (63),
+	  2 lo_scale		fixed bin (31),
+	  2 lo_off		fixed bin (31),
+	  2 lo_len		fixed bin (31),
+	  2 has_thru		bit (1) aligned,
+	  2 hi_num		fixed bin (63),
+	  2 hi_scale		fixed bin (31),
+	  2 hi_off		fixed bin (31),
+	  2 hi_len		fixed bin (31);
+
+dcl	cobol_cond88$count	fixed bin (31) ext static;
+
+/* Procedure-division paragraph/section table */
+dcl	1 cobol_paras$p (1:512)	aligned ext static,
+	  2 name		char (32),
+	  2 name_len		fixed bin (31),
+	  2 sec_id		fixed bin (31),	/* owning section para_id (0 if none) */
+	  2 is_section		bit (1) aligned,
+	  2 end_para		fixed bin (31),	/* for sections: last para_id in section */
+	  2 tok_idx		fixed bin (31),
+	  2 is_perf_exit	bit (1) aligned, /* true if target of PERFORM [THRU P] */
+	  2 ret_first		fixed bin (31),	/* return-site list bounds */
+	  2 ret_count		fixed bin (31);
+
+dcl	cobol_paras$count	fixed bin (31) ext static;
+
+/* PERFORM return site table (maps ret_site_id -> exit para_id) */
+dcl	1 cobol_perfs$r (1:512)	aligned ext static,
+	  2 exit_para		fixed bin (31),
+	  2 site_id		fixed bin (31);
+
+dcl	cobol_perfs$count	fixed bin (31) ext static;
+
+/* Data Division phase entries */
+dcl	cobol_ddsyntax$parse_program_hdr entry (fixed bin (31), fixed bin (31));
+dcl	cobol_ddsyntax$resolve_dd entry (char (*) varying, fixed bin (31), (8) char (32) varying) returns (fixed bin (31));
+dcl	cobol_ddsyntax$parse_num_lit entry (char (*) varying, fixed bin (63), fixed bin (31), bit (1) aligned);
+dcl	cobol_ddsyntax$pow10	entry (fixed bin (31)) returns (fixed bin (63));

@@ -82,6 +82,10 @@ a.out
 /frontends/basic-pir/bin/
 /frontends/basic-pir/build/
 
+# Frontends: cobol-pir build outputs
+/frontends/cobol-pir/bin/
+/frontends/cobol-pir/build/
+
 # Frontends: dmd-pir build outputs & fetched upstream DMD
 /frontends/dmd-pir/bin/
 /frontends/dmd-pir/build/

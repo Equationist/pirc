@@ -1,0 +1,72 @@
+/*
+ * Adapted from Multics bound_cobol_front_ token stream definitions
+ * (cobol_lex.pl1, cobol_gns.pl1; see ../../LICENSE.Multics).
+ * Copyright (c) 1972 by Massachusetts Institute of Technology and
+ * Honeywell Information Systems Inc.
+ * Copyright (c) 2026 Ummon Karpe (adapted for cobol-pir).
+ *
+ * Authentic Multics COBOL token types and flat token-stream storage.
+ */
+
+/* Multics COBOL token types (matching cobol_type1..cobol_type19) */
+dcl	(
+	TOK_RESWD		init (1),	/* Reserved word (rw_key set) */
+	TOK_NUMLIT		init (2),	/* Numeric literal */
+	TOK_ALPHALIT		init (3),	/* Alphanumeric quoted literal */
+	TOK_PIC			init (4),	/* PICTURE character-string */
+	TOK_PROCNAME		init (7),	/* Procedure / paragraph name */
+	TOK_USERWORD		init (8),	/* User-defined word (identifier) */
+	TOK_OP			init (10),	/* Arithmetic / relational operator */
+	TOK_PUNCT		init (11),	/* Punctuation: . ( ) : , ; */
+	TOK_EOF			init (99)	/* End of token stream */
+	)			fixed bin (31) int static;
+
+/* Operator sub-codes (when tok_type = TOK_OP) */
+dcl	(
+	OP_PLUS			init (1),	/* + */
+	OP_MINUS		init (2),	/* - */
+	OP_MUL			init (3),	/* * */
+	OP_DIV			init (4),	/* / */
+	OP_POW			init (5),	/* ** */
+	OP_EQ			init (6),	/* = */
+	OP_NE			init (7),	/* <> or != */
+	OP_LT			init (8),	/* < */
+	OP_GT			init (9),	/* > */
+	OP_LE			init (10),	/* <= */
+	OP_GE			init (11)	/* >= */
+	)			fixed bin (31) int static;
+
+/* Punctuation sub-codes (when tok_type = TOK_PUNCT) */
+dcl	(
+	PUNC_PERIOD		init (1),	/* . */
+	PUNC_LPAREN		init (2),	/* ( */
+	PUNC_RPAREN		init (3),	/* ) */
+	PUNC_COLON		init (4)	/* : */
+	)			fixed bin (31) int static;
+
+/* Token stream limits */
+dcl	MAX_TOKS		fixed bin (31) int static init (24576);
+dcl	TOK_POOL_CAP		fixed bin (31) int static init (524288);
+
+/* Flat token stream (ext static, defined by m_cobol_reswd_table) */
+dcl	1 cobol_toks$t (1:24576) aligned ext static,
+	  2 kind		fixed bin (31),
+	  2 sub			fixed bin (31),	/* rw_key / op / punct / sign flag */
+	  2 line		fixed bin (31),
+	  2 col			fixed bin (31),
+	  2 text_off		fixed bin (31),	/* byte offset in tok_pool */
+	  2 text_len		fixed bin (31),
+	  2 area_a		bit (1) aligned; /* true if started in Area A (cols 8..11) */
+
+dcl	cobol_toks$count	fixed bin (31) ext static;
+dcl	cobol_toks$pool		ptr ext static;
+dcl	cobol_toks$pool_used	fixed bin (31) ext static;
+dcl	cobol_toks$pos		fixed bin (31) ext static;
+dcl	cobol_toks$err_count	fixed bin (31) ext static;
+
+/* Lexer entry points */
+dcl	cobol_lex$scan		entry (ptr, fixed bin (31), fixed bin (31));
+dcl	cobol_lex$get_text	entry (fixed bin (31)) returns (char (256) varying);
+dcl	cobol_lex$get_pool_str	entry (fixed bin (31), fixed bin (31)) returns (char (256) varying);
+dcl	cobol_lex$alloc_pool	entry (char (*) varying, fixed bin (31), fixed bin (31));
+dcl	cobol_lex$error		entry (fixed bin (31), char (*) varying);

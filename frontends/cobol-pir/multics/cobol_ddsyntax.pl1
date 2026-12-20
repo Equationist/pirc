@@ -1,0 +1,1535 @@
+/*
+ * Adapted from Multics bound_cobol_front_ (cobol_idedsyn.pl1,
+ * cobol_ddsyntax.pl1, cobol_ddact1.pl1, cobol_ddact2.pl1,
+ * cobol_ddalloc.pl1, cobol_pic_val_comp.pl1; see ../LICENSE.Multics).
+ * Copyright (c) 1972 by Massachusetts Institute of Technology and
+ * Honeywell Information Systems Inc.
+ * Copyright (c) 1982, 1989 Bull HN Information Systems Inc.
+ * Copyright (c) 2026 Ummon Karpe (adapted for cobol-pir).
+ *
+ * Parses IDENTIFICATION, ENVIRONMENT, and DATA divisions, analyzes
+ * PICTURE / USAGE / VALUE / OCCURS / REDEFINES / RENAMES / level-88
+ * clauses, builds the hierarchical data-item tree, and allocates exact
+ * byte offsets and sizes for all 119 PIR targets.
+ */
+cobol_ddsyntax:
+     proc;
+
+%include cobol_reswd;
+%include cobol_tokens;
+%include cobol_dd;
+%include pl1rt_host;
+%include pir_target_info;
+
+dcl	(addr, byte, divide, fixed, index, length, max, mod, substr) builtin;
+
+dcl	g_ptr_bytes		fixed bin (31) int static;
+dcl	g_cur_sec		fixed bin (31) int static;
+dcl	g_cur_file		fixed bin (31) int static;
+
+	return;
+
+/* ========================================================================= */
+/* Parse IDENTIFICATION + ENVIRONMENT + DATA Divisions for One Program       */
+/* ========================================================================= */
+
+parse_program_hdr:
+     entry (p_prog_idx, p_ptr_bytes);
+dcl	p_prog_idx		fixed bin (31);
+dcl	p_ptr_bytes		fixed bin (31);
+
+	g_ptr_bytes = p_ptr_bytes;
+
+	/* Reset per-program metadata */
+	cobol_prog$info.prog_idx = p_prog_idx;
+	cobol_prog$info.prog_name = "main";
+	cobol_prog$info.prog_name_len = 4;
+	cobol_prog$info.is_initial = "0"b;
+	cobol_prog$info.is_recursive = "0"b;
+	cobol_prog$info.is_main = (p_prog_idx = 1);
+	cobol_prog$info.decimal_comma = "0"b;
+	cobol_prog$info.currency_ch = "$";
+	cobol_prog$info.using_cnt = 0;
+	cobol_prog$info.returning_dd = 0;
+	cobol_prog$info.has_out_perform = "0"b;
+
+	cobol_files$count = 0;
+	cobol_dd$count = 0;
+	cobol_cond88$count = 0;
+
+	/* 1. IDENTIFICATION DIVISION */
+	if is_rw (RW_IDENTIFICATION) then do;
+	     call adv;
+	     if is_rw (RW_DIVISION) then call adv;
+	     call eat_period;
+	end;
+	call parse_id_div;
+
+	/* 2. ENVIRONMENT DIVISION (optional) */
+	if is_rw (RW_ENVIRONMENT) then do;
+	     call adv;
+	     if is_rw (RW_DIVISION) then call adv;
+	     call eat_period;
+	     call parse_env_div;
+	end;
+
+	/* 3. DATA DIVISION (optional) */
+	if is_rw (RW_DATA) then do;
+	     call adv;
+	     if is_rw (RW_DIVISION) then call adv;
+	     call eat_period;
+	     call parse_data_div;
+	end;
+
+	/* 4. Allocate layout, resolve REDEFINES / RENAMES / FD / DEPENDING ON */
+	call dd_allocate_all;
+	return;
+
+/* ========================================================================= */
+/* Resolve Possibly-Qualified Data Name (A OF B IN C)                        */
+/* ========================================================================= */
+
+resolve_dd:
+     entry (p_name, p_nquals, p_quals) returns (fixed bin (31));
+dcl	p_name			char (*) varying;
+dcl	p_nquals		fixed bin (31);
+dcl	p_quals (8)		char (32) varying;
+dcl	di			fixed bin (31);
+dcl	nl			fixed bin (31);
+dcl	qi			fixed bin (31);
+dcl	anc			fixed bin (31);
+dcl	matched			bit (1) aligned;
+dcl	qn			char (32) varying;
+dcl	ql			fixed bin (31);
+
+	nl = length (p_name);
+	do di = 1 to cobol_dd$count;
+	     if cobol_dd$items (di).name_len = nl then do;
+		if substr (cobol_dd$items (di).name, 1, nl) = p_name then do;
+		     if p_nquals = 0 then return (di);
+		     /* Verify every qualifier appears as an ancestor in order */
+		     anc = cobol_dd$items (di).parent;
+		     matched = "1"b;
+		     do qi = 1 to p_nquals;
+			qn = p_quals (qi);
+			ql = length (qn);
+			do while (anc > 0);
+			     if cobol_dd$items (anc).name_len = ql then do;
+				if substr (cobol_dd$items (anc).name, 1, ql) = qn then
+				     go to rd_q_ok;
+			     end;
+			     anc = cobol_dd$items (anc).parent;
+			end;
+			matched = "0"b;
+			go to rd_q_done;
+rd_q_ok:
+			anc = cobol_dd$items (anc).parent;
+		     end;
+rd_q_done:
+		     if matched then return (di);
+		end;
+	     end;
+	end;
+	return (0);
+
+/* ========================================================================= */
+/* Parse Scaled Decimal Numeric Literal                                      */
+/* ========================================================================= */
+
+parse_num_lit:
+     entry (p_str, p_val, p_scale, p_neg);
+dcl	p_str			char (*) varying;
+dcl	p_val			fixed bin (63);
+dcl	p_scale			fixed bin (31);
+dcl	p_neg			bit (1) aligned;
+
+	call parse_num_lit_int (p_str, p_val, p_scale, p_neg);
+	return;
+
+pow10:
+     entry (p_exp) returns (fixed bin (63));
+dcl	p_exp			fixed bin (31);
+dcl	pr			fixed bin (63);
+	pr = pow10_int (p_exp);
+	return (pr);
+
+/* ========================================================================= */
+/* IDENTIFICATION DIVISION Parser                                            */
+/* ========================================================================= */
+
+parse_id_div:
+     proc;
+dcl	nm			char (256) varying;
+dcl	k			fixed bin (31);
+
+	do while (^is_eof ());
+	     if is_rw (RW_ENVIRONMENT) | is_rw (RW_DATA) | is_rw (RW_PROCEDURE) then
+		return;
+	     if is_rw (RW_PROGRAM_ID) then do;
+		call adv;
+		call eat_period;
+		if cur_kind () = TOK_USERWORD | cur_kind () = TOK_ALPHALIT | cur_kind () = TOK_RESWD then do;
+		     nm = cobol_lex$get_text (cobol_toks$pos);
+		     if length (nm) > 64 then nm = substr (nm, 1, 64);
+		     cobol_prog$info.prog_name = nm;
+		     cobol_prog$info.prog_name_len = length (nm);
+		     call adv;
+		end;
+		/* Optional IS INITIAL / RECURSIVE / COMMON [PROGRAM] */
+		do while (^is_eof () & ^is_period ());
+		     if is_rw (RW_INITIAL) then cobol_prog$info.is_initial = "1"b;
+		     else if is_rw (RW_RECURSIVE) then cobol_prog$info.is_recursive = "1"b;
+		     else if is_rw (RW_ENVIRONMENT) | is_rw (RW_DATA) | is_rw (RW_PROCEDURE) then
+			return;
+		     call adv;
+		end;
+		call eat_period;
+	     end;
+	     else do;
+		call adv;
+	     end;
+	end;
+     end parse_id_div;
+
+/* ========================================================================= */
+/* ENVIRONMENT DIVISION Parser                                               */
+/* ========================================================================= */
+
+parse_env_div:
+     proc;
+dcl	fid			fixed bin (31);
+dcl	nm			char (256) varying;
+dcl	off			fixed bin (31);
+dcl	tl			fixed bin (31);
+
+	do while (^is_eof ());
+	     if is_rw (RW_DATA) | is_rw (RW_PROCEDURE) then return;
+
+	     if is_rw (RW_DECIMAL_POINT) then do;
+		call adv;
+		if is_rw (RW_IS) then call adv;
+		if is_rw (RW_COMMA) then do;
+		     cobol_prog$info.decimal_comma = "1"b;
+		     call adv;
+		end;
+	     end;
+	     else if is_rw (RW_CURRENCY) then do;
+		call adv;
+		if is_rw (RW_SIGN) then call adv;
+		if is_rw (RW_IS) then call adv;
+		if cur_kind () = TOK_ALPHALIT then do;
+		     nm = cobol_lex$get_text (cobol_toks$pos);
+		     if length (nm) >= 1 then
+			cobol_prog$info.currency_ch = substr (nm, 1, 1);
+		     call adv;
+		end;
+	     end;
+	     else if is_rw (RW_SELECT) then do;
+		call adv;
+		fid = cobol_files$count + 1;
+		if fid <= MAX_FILES then do;
+		     cobol_files$count = fid;
+		     cobol_files$f (fid).name = "";
+		     cobol_files$f (fid).name_len = 0;
+		     cobol_files$f (fid).assign_off = 0;
+		     cobol_files$f (fid).assign_len = 0;
+		     cobol_files$f (fid).assign_is_dd = "0"b;
+		     cobol_files$f (fid).assign_dd = 0;
+		     cobol_files$f (fid).org = ORG_SEQ;
+		     cobol_files$f (fid).status_dd = 0;
+		     cobol_files$f (fid).status_name = "";
+		     cobol_files$f (fid).status_name_len = 0;
+		     cobol_files$f (fid).rec_dd = 0;
+		     cobol_files$f (fid).rec_size = 0;
+
+		     if cur_kind () = TOK_USERWORD then do;
+			nm = cobol_lex$get_text (cobol_toks$pos);
+			if length (nm) > 32 then nm = substr (nm, 1, 32);
+			cobol_files$f (fid).name = nm;
+			cobol_files$f (fid).name_len = length (nm);
+			call adv;
+		     end;
+		     do while (^is_eof () & ^is_period ());
+			if is_rw (RW_DATA) | is_rw (RW_PROCEDURE) then return;
+			if is_rw (RW_ASSIGN) then do;
+			     call adv;
+			     if is_rw (RW_TO) then call adv;
+			     if is_rw (RW_EXTERNAL) | is_rw (RW_DYNAMIC) then call adv;
+			     if cur_kind () = TOK_ALPHALIT then do;
+				cobol_files$f (fid).assign_off = cobol_toks$t (cobol_toks$pos).text_off;
+				cobol_files$f (fid).assign_len = cobol_toks$t (cobol_toks$pos).text_len;
+				cobol_files$f (fid).assign_is_dd = "0"b;
+				call adv;
+			     end;
+			     else if cur_kind () = TOK_USERWORD then do;
+				/* Could be literal-like filename or WS data item; resolved in dd_allocate_all */
+				cobol_files$f (fid).assign_off = cobol_toks$t (cobol_toks$pos).text_off;
+				cobol_files$f (fid).assign_len = cobol_toks$t (cobol_toks$pos).text_len;
+				cobol_files$f (fid).assign_is_dd = "1"b;
+				call adv;
+			     end;
+			end;
+			else if is_rw (RW_ORGANIZATION) then do;
+			     call adv;
+			     if is_rw (RW_IS) then call adv;
+			     if is_rw (RW_LINE) then do;
+				call adv;
+				if is_rw (RW_SEQUENTIAL) then call adv;
+				cobol_files$f (fid).org = ORG_LINE_SEQ;
+			     end;
+			     else if is_rw (RW_SEQUENTIAL) then do;
+				call adv;
+				cobol_files$f (fid).org = ORG_SEQ;
+			     end;
+			     else if is_rw (RW_RELATIVE) then do;
+				call adv;
+				cobol_files$f (fid).org = ORG_REL;
+			     end;
+			     else if is_rw (RW_INDEXED) then do;
+				call adv;
+				cobol_files$f (fid).org = ORG_IDX;
+			     end;
+			end;
+			else if is_rw (RW_LINE) then do;
+			     call adv;
+			     if is_rw (RW_SEQUENTIAL) then do;
+				call adv;
+				cobol_files$f (fid).org = ORG_LINE_SEQ;
+			     end;
+			end;
+			else if is_rw (RW_STATUS) then do;
+			     call adv;
+			     if is_rw (RW_IS) then call adv;
+			     if cur_kind () = TOK_USERWORD then do;
+				nm = cobol_lex$get_text (cobol_toks$pos);
+				if length (nm) > 32 then nm = substr (nm, 1, 32);
+				cobol_files$f (fid).status_name = nm;
+				cobol_files$f (fid).status_name_len = length (nm);
+				call adv;
+			     end;
+			end;
+			else
+			     call adv;
+		     end;
+		     call eat_period;
+		end;
+		else
+		     call skip_to_period;
+	     end;
+	     else
+		call adv;
+	end;
+     end parse_env_div;
+
+/* ========================================================================= */
+/* DATA DIVISION Parser                                                      */
+/* ========================================================================= */
+
+parse_data_div:
+     proc;
+dcl	nm			char (256) varying;
+dcl	lvl			fixed bin (31);
+
+	g_cur_sec = SEC_WS;
+	g_cur_file = 0;
+
+	do while (^is_eof ());
+	     if is_rw (RW_PROCEDURE) | is_rw (RW_IDENTIFICATION) then return;
+	     if is_rw (RW_END) then do;
+		if peek_rw (1) = RW_PROGRAM then return;
+	     end;
+
+	     if is_rw (RW_FILE) & peek_rw (1) = RW_SECTION then do;
+		g_cur_sec = SEC_FILE;
+		g_cur_file = 0;
+		call adv; call adv; call eat_period;
+	     end;
+	     else if is_rw (RW_WORKING_STORAGE) then do;
+		g_cur_sec = SEC_WS;
+		g_cur_file = 0;
+		call adv;
+		if is_rw (RW_SECTION) then call adv;
+		call eat_period;
+	     end;
+	     else if is_rw (RW_LOCAL_STORAGE) then do;
+		g_cur_sec = SEC_LS;
+		g_cur_file = 0;
+		call adv;
+		if is_rw (RW_SECTION) then call adv;
+		call eat_period;
+	     end;
+	     else if is_rw (RW_LINKAGE) then do;
+		g_cur_sec = SEC_LINK;
+		g_cur_file = 0;
+		call adv;
+		if is_rw (RW_SECTION) then call adv;
+		call eat_period;
+	     end;
+	     else if is_rw (RW_FD) | is_rw (RW_SD) then do;
+		call adv;
+		if cur_kind () = TOK_USERWORD then do;
+		     nm = cobol_lex$get_text (cobol_toks$pos);
+		     g_cur_file = find_file_by_name (nm);
+		     call adv;
+		end;
+		call skip_to_period;
+	     end;
+	     else if cur_kind () = TOK_NUMLIT then do;
+		lvl = parse_int_small (cobol_lex$get_text (cobol_toks$pos));
+		if (lvl >= 1 & lvl <= 49) | lvl = 66 | lvl = 77 | lvl = 88 then
+		     call parse_dd_entry (lvl);
+		else
+		     call adv;
+	     end;
+	     else
+		call adv;
+	end;
+     end parse_data_div;
+
+/* ========================================================================= */
+/* Parse Single Data Description Entry (01..49, 66, 77, 88)                  */
+/* ========================================================================= */
+
+parse_dd_entry:
+     proc (lvl);
+dcl	lvl			fixed bin (31);
+dcl	id			fixed bin (31);
+dcl	nm			char (256) varying;
+dcl	redef_nm		char (256) varying;
+dcl	n1			fixed bin (31);
+dcl	n2			fixed bin (31);
+dcl	idx_id			fixed bin (31);
+dcl	val_s			char (256) varying;
+dcl	vnum			fixed bin (63);
+dcl	vsc			fixed bin (31);
+dcl	vneg			bit (1) aligned;
+dcl	cid			fixed bin (31);
+dcl	cfirst			fixed bin (31);
+dcl	ccnt			fixed bin (31);
+dcl	ren1			char (256) varying;
+dcl	ren2			char (256) varying;
+
+	call adv; /* consume level number */
+	id = alloc_dd_slot ();
+	if id = 0 then do;
+	     call skip_to_period;
+	     return;
+	end;
+
+	cobol_dd$items (id).level = lvl;
+	cobol_dd$items (id).section = g_cur_sec;
+	cobol_dd$items (id).file_id = g_cur_file;
+
+	/* Optional data-name or FILLER */
+	if cur_kind () = TOK_USERWORD then do;
+	     nm = cobol_lex$get_text (cobol_toks$pos);
+	     if length (nm) > 32 then nm = substr (nm, 1, 32);
+	     cobol_dd$items (id).name = nm;
+	     cobol_dd$items (id).name_len = length (nm);
+	     call adv;
+	end;
+	else if is_rw (RW_FILLER) then do;
+	     cobol_dd$items (id).name = "filler";
+	     cobol_dd$items (id).name_len = 6;
+	     call adv;
+	end;
+	else do;
+	     cobol_dd$items (id).name = "filler";
+	     cobol_dd$items (id).name_len = 6;
+	end;
+
+	if lvl = 88 then
+	     cobol_dd$items (id).cat = CAT_COND;
+
+	/* Parse clauses until period */
+	do while (^is_eof () & ^is_period ());
+	     if is_rw (RW_PROCEDURE) | is_rw (RW_DATA) | is_rw (RW_IDENTIFICATION) then return;
+
+	     if is_rw (RW_REDEFINES) then do;
+		call adv;
+		if cur_kind () = TOK_USERWORD then do;
+		     redef_nm = cobol_lex$get_text (cobol_toks$pos);
+		     cobol_dd$items (id).redefines_dd = find_prev_dd (id - 1, redef_nm);
+		     call adv;
+		end;
+	     end;
+	     else if is_rw (RW_RENAMES) then do;
+		call adv;
+		if cur_kind () = TOK_USERWORD then do;
+		     ren1 = cobol_lex$get_text (cobol_toks$pos);
+		     cobol_dd$items (id).renames_from = find_prev_dd (id - 1, ren1);
+		     call adv;
+		     call skip_qualifiers;
+		end;
+		if is_rw (RW_THRU) then do;
+		     call adv;
+		     if cur_kind () = TOK_USERWORD then do;
+			ren2 = cobol_lex$get_text (cobol_toks$pos);
+			cobol_dd$items (id).renames_thru = find_prev_dd (id - 1, ren2);
+			call adv;
+			call skip_qualifiers;
+		     end;
+		end;
+	     end;
+	     else if is_rw (RW_PIC) then do;
+		call adv;
+		if is_rw (RW_IS) then call adv;
+		if cur_kind () = TOK_PIC then do;
+		     cobol_dd$items (id).pic_off = cobol_toks$t (cobol_toks$pos).text_off;
+		     cobol_dd$items (id).pic_len = cobol_toks$t (cobol_toks$pos).text_len;
+		     call adv;
+		end;
+	     end;
+	     else if is_rw (RW_USAGE) then do;
+		call adv;
+		if is_rw (RW_IS) then call adv;
+		call parse_usage_kw (id);
+	     end;
+	     else if is_usage_start () then do;
+		call parse_usage_kw (id);
+	     end;
+	     else if is_rw (RW_SIGN) then do;
+		call adv;
+		if is_rw (RW_IS) then call adv;
+		if is_rw (RW_LEADING) then do;
+		     cobol_dd$items (id).sign_lead = "1"b;
+		     call adv;
+		end;
+		else if is_rw (RW_TRAILING) then do;
+		     cobol_dd$items (id).sign_lead = "0"b;
+		     call adv;
+		end;
+		if is_rw (RW_SEPARATE) then do;
+		     cobol_dd$items (id).sign_sep = "1"b;
+		     call adv;
+		     if is_rw (RW_CHARACTER) then call adv;
+		end;
+	     end;
+	     else if is_rw (RW_OCCURS) then do;
+		call adv;
+		n1 = 1;
+		if cur_kind () = TOK_NUMLIT then do;
+		     n1 = parse_int_small (cobol_lex$get_text (cobol_toks$pos));
+		     call adv;
+		end;
+		n2 = n1;
+		if is_rw (RW_TO) then do;
+		     call adv;
+		     if cur_kind () = TOK_NUMLIT then do;
+			n2 = parse_int_small (cobol_lex$get_text (cobol_toks$pos));
+			call adv;
+		     end;
+		end;
+		if is_rw (RW_TIMES) then call adv;
+		cobol_dd$items (id).occurs_min = n1;
+		cobol_dd$items (id).occurs_max = max (1, n2);
+		if is_rw (RW_DEPENDING) then do;
+		     call adv;
+		     if is_rw (RW_ON) then call adv;
+		     if cur_kind () = TOK_USERWORD then do;
+			nm = cobol_lex$get_text (cobol_toks$pos);
+			if length (nm) > 32 then nm = substr (nm, 1, 32);
+			cobol_dd$items (id).occurs_dep_name = nm;
+			cobol_dd$items (id).occurs_dep_nlen = length (nm);
+			call adv;
+			call skip_qualifiers;
+		     end;
+		end;
+		/* Optional ASCENDING/DESCENDING KEY clauses */
+		do while (is_rw (RW_ASCENDING) | is_rw (RW_DESCENDING));
+		     call adv;
+		     if is_rw (RW_KEY) then call adv;
+		     if is_rw (RW_IS) then call adv;
+		     do while (cur_kind () = TOK_USERWORD);
+			call adv;
+		     end;
+		end;
+		/* Optional INDEXED BY idx1 idx2 ... */
+		if is_rw (RW_INDEXED) then do;
+		     call adv;
+		     if is_rw (RW_BY) then call adv;
+		     do while (cur_kind () = TOK_USERWORD);
+			nm = cobol_lex$get_text (cobol_toks$pos);
+			call adv;
+			/* Create hidden 77-level INDEX data item */
+			idx_id = alloc_dd_slot ();
+			if idx_id > 0 then do;
+			     if length (nm) > 32 then nm = substr (nm, 1, 32);
+			     cobol_dd$items (idx_id).name = nm;
+			     cobol_dd$items (idx_id).name_len = length (nm);
+			     cobol_dd$items (idx_id).level = 77;
+			     cobol_dd$items (idx_id).section = SEC_WS;
+			     cobol_dd$items (idx_id).cat = CAT_NUM_BIN;
+			     cobol_dd$items (idx_id).usage = USG_INDEX;
+			     cobol_dd$items (idx_id).digits = 9;
+			     cobol_dd$items (idx_id).is_signed = "1"b;
+			     cobol_dd$items (idx_id).byte_size = 4;
+			     cobol_dd$items (idx_id).total_size = 4;
+			     cobol_dd$items (idx_id).val_kind = VAL_NUM;
+			     cobol_dd$items (idx_id).val_num = 1;
+			end;
+		     end;
+		end;
+	     end;
+	     else if is_rw (RW_JUSTIFIED) then do;
+		cobol_dd$items (id).just_right = "1"b;
+		call adv;
+		if is_rw (RW_RIGHT) then call adv;
+	     end;
+	     else if is_rw (RW_BLANK) then do;
+		cobol_dd$items (id).blank_zero = "1"b;
+		call adv;
+		if is_rw (RW_WHEN) then call adv;
+		if is_rw (RW_ZERO) then call adv;
+	     end;
+	     else if is_rw (RW_SYNCHRONIZED) then do;
+		call adv;
+		if is_rw (RW_LEFT) | is_rw (RW_RIGHT) then call adv;
+	     end;
+	     else if is_rw (RW_GLOBAL) | is_rw (RW_EXTERNAL) then do;
+		call adv;
+	     end;
+	     else if is_rw (RW_VALUE) | is_rw (RW_VALUES) then do;
+		call adv;
+		if is_rw (RW_IS) | is_rw (RW_ARE) then call adv;
+		if lvl = 88 then do;
+		     cfirst = cobol_cond88$count + 1;
+		     ccnt = 0;
+		     do while (^is_eof () & ^is_period ());
+			if cobol_cond88$count >= MAX_COND88 then go to pdd_c88_done;
+			cid = cobol_cond88$count + 1;
+			cobol_cond88$count = cid;
+			ccnt = ccnt + 1;
+			cobol_cond88$v (cid).has_thru = "0"b;
+			cobol_cond88$v (cid).lo_kind = VAL_NONE;
+			cobol_cond88$v (cid).lo_num = 0;
+			cobol_cond88$v (cid).lo_scale = 0;
+			cobol_cond88$v (cid).lo_off = 0;
+			cobol_cond88$v (cid).lo_len = 0;
+			cobol_cond88$v (cid).hi_num = 0;
+			cobol_cond88$v (cid).hi_scale = 0;
+			cobol_cond88$v (cid).hi_off = 0;
+			cobol_cond88$v (cid).hi_len = 0;
+			call parse_cond88_atom (cid, "0"b);
+			if is_rw (RW_THRU) then do;
+			     call adv;
+			     cobol_cond88$v (cid).has_thru = "1"b;
+			     call parse_cond88_atom (cid, "1"b);
+			end;
+		     end;
+pdd_c88_done:
+		     cobol_dd$items (id).cond_first = cfirst;
+		     cobol_dd$items (id).cond_count = ccnt;
+		end;
+		else do;
+		     call parse_single_value (id);
+		end;
+	     end;
+	     else
+		call adv;
+	end;
+	call eat_period;
+     end parse_dd_entry;
+
+/* ========================================================================= */
+/* Value & Usage Helpers                                                     */
+/* ========================================================================= */
+
+is_usage_start:
+     proc returns (bit (1) aligned);
+dcl	k			fixed bin (31);
+	if cur_kind () ^= TOK_RESWD then return ("0"b);
+	k = cobol_toks$t (cobol_toks$pos).sub;
+	return (k = RW_DISPLAY | k = RW_BINARY | k = RW_PACKED_DECIMAL |
+		k = RW_INDEX | k = RW_POINTER | (k >= RW_COMP & k <= RW_COMP_8));
+     end is_usage_start;
+
+parse_usage_kw:
+     proc (id);
+dcl	id			fixed bin (31);
+dcl	k			fixed bin (31);
+	if cur_kind () ^= TOK_RESWD then return;
+	k = cobol_toks$t (cobol_toks$pos).sub;
+	if k = RW_DISPLAY then cobol_dd$items (id).usage = USG_DISPLAY;
+	else if k = RW_COMP | k = RW_BINARY | k = RW_COMP_4 |
+		k = RW_COMP_6 | k = RW_COMP_7 | k = RW_COMP_8 then
+	     cobol_dd$items (id).usage = USG_COMP;
+	else if k = RW_COMP_5 then cobol_dd$items (id).usage = USG_COMP5;
+	else if k = RW_COMP_1 then cobol_dd$items (id).usage = USG_COMP1;
+	else if k = RW_COMP_2 then cobol_dd$items (id).usage = USG_COMP2;
+	else if k = RW_COMP_3 | k = RW_PACKED_DECIMAL then
+	     cobol_dd$items (id).usage = USG_COMP3;
+	else if k = RW_INDEX then cobol_dd$items (id).usage = USG_INDEX;
+	else if k = RW_POINTER then cobol_dd$items (id).usage = USG_POINTER;
+	else return;
+	call adv;
+     end parse_usage_kw;
+
+parse_single_value:
+     proc (id);
+dcl	id			fixed bin (31);
+dcl	s			char (256) varying;
+dcl	vn			fixed bin (63);
+dcl	vs			fixed bin (31);
+dcl	vg			bit (1) aligned;
+dcl	neg_op			bit (1) aligned;
+
+	neg_op = "0"b;
+	if cur_kind () = TOK_OP & cobol_toks$t (cobol_toks$pos).sub = OP_MINUS then do;
+	     neg_op = "1"b;
+	     call adv;
+	end;
+	else if cur_kind () = TOK_OP & cobol_toks$t (cobol_toks$pos).sub = OP_PLUS then
+	     call adv;
+
+	if cur_kind () = TOK_NUMLIT then do;
+	     s = cobol_lex$get_text (cobol_toks$pos);
+	     if neg_op then s = "-" || s;
+	     call parse_num_lit_int (s, vn, vs, vg);
+	     cobol_dd$items (id).val_kind = VAL_NUM;
+	     cobol_dd$items (id).val_off = cobol_toks$t (cobol_toks$pos).text_off;
+	     cobol_dd$items (id).val_len = cobol_toks$t (cobol_toks$pos).text_len;
+	     /* Store raw numeric string (with possible leading '-') for exact scaling in dd_allocate_all */
+	     call cobol_lex$alloc_pool (s, cobol_dd$items (id).val_off, cobol_dd$items (id).val_len);
+	     cobol_dd$items (id).val_num = vn;
+	     call adv;
+	end;
+	else if cur_kind () = TOK_ALPHALIT then do;
+	     cobol_dd$items (id).val_kind = VAL_ALPHA;
+	     cobol_dd$items (id).val_off = cobol_toks$t (cobol_toks$pos).text_off;
+	     cobol_dd$items (id).val_len = cobol_toks$t (cobol_toks$pos).text_len;
+	     call adv;
+	end;
+	else if is_rw (RW_ZERO) then do;
+	     cobol_dd$items (id).val_kind = VAL_ZERO;
+	     call adv;
+	end;
+	else if is_rw (RW_SPACE) then do;
+	     cobol_dd$items (id).val_kind = VAL_SPACE;
+	     call adv;
+	end;
+	else if is_rw (RW_HIGH_VALUE) then do;
+	     cobol_dd$items (id).val_kind = VAL_HIGH;
+	     call adv;
+	end;
+	else if is_rw (RW_LOW_VALUE) then do;
+	     cobol_dd$items (id).val_kind = VAL_LOW;
+	     call adv;
+	end;
+	else if is_rw (RW_QUOTE) then do;
+	     cobol_dd$items (id).val_kind = VAL_QUOTE;
+	     call adv;
+	end;
+	else if is_rw (RW_ALL) then do;
+	     call adv;
+	     cobol_dd$items (id).val_kind = VAL_ALL;
+	     if cur_kind () = TOK_ALPHALIT then do;
+		cobol_dd$items (id).val_off = cobol_toks$t (cobol_toks$pos).text_off;
+		cobol_dd$items (id).val_len = cobol_toks$t (cobol_toks$pos).text_len;
+		call adv;
+	     end;
+	     else if is_rw (RW_ZERO) then do;
+		cobol_dd$items (id).val_kind = VAL_ZERO;
+		call adv;
+	     end;
+	     else if is_rw (RW_SPACE) then do;
+		cobol_dd$items (id).val_kind = VAL_SPACE;
+		call adv;
+	     end;
+	end;
+     end parse_single_value;
+
+parse_cond88_atom:
+     proc (cid, is_hi);
+dcl	cid			fixed bin (31);
+dcl	is_hi			bit (1) aligned;
+dcl	s			char (256) varying;
+dcl	vn			fixed bin (63);
+dcl	vs			fixed bin (31);
+dcl	vg			bit (1) aligned;
+dcl	vk			fixed bin (31);
+dcl	off			fixed bin (31);
+dcl	tl			fixed bin (31);
+
+	vk = VAL_NONE;
+	vn = 0; vs = 0; off = 0; tl = 0;
+	if cur_kind () = TOK_NUMLIT then do;
+	     s = cobol_lex$get_text (cobol_toks$pos);
+	     call parse_num_lit_int (s, vn, vs, vg);
+	     vk = VAL_NUM;
+	     call adv;
+	end;
+	else if cur_kind () = TOK_ALPHALIT then do;
+	     vk = VAL_ALPHA;
+	     off = cobol_toks$t (cobol_toks$pos).text_off;
+	     tl = cobol_toks$t (cobol_toks$pos).text_len;
+	     call adv;
+	end;
+	else if is_rw (RW_ZERO) then do;
+	     vk = VAL_ZERO; vn = 0; vs = 0; call adv;
+	end;
+	else if is_rw (RW_SPACE) then do;
+	     vk = VAL_SPACE; call adv;
+	end;
+	else if is_rw (RW_HIGH_VALUE) then do;
+	     vk = VAL_HIGH; call adv;
+	end;
+	else if is_rw (RW_LOW_VALUE) then do;
+	     vk = VAL_LOW; call adv;
+	end;
+	else
+	     call adv;
+
+	if ^is_hi then do;
+	     cobol_cond88$v (cid).lo_kind = vk;
+	     cobol_cond88$v (cid).lo_num = vn;
+	     cobol_cond88$v (cid).lo_scale = vs;
+	     cobol_cond88$v (cid).lo_off = off;
+	     cobol_cond88$v (cid).lo_len = tl;
+	end;
+	else do;
+	     cobol_cond88$v (cid).hi_num = vn;
+	     cobol_cond88$v (cid).hi_scale = vs;
+	     cobol_cond88$v (cid).hi_off = off;
+	     cobol_cond88$v (cid).hi_len = tl;
+	end;
+     end parse_cond88_atom;
+
+/* ========================================================================= */
+/* Data Division Allocation & Hierarchy Builder (cobol_ddalloc)              */
+/* ========================================================================= */
+
+dd_allocate_all:
+     proc;
+dcl	i			fixed bin (31);
+dcl	stk (1:64)		fixed bin (31);
+dcl	sp			fixed bin (31);
+dcl	lvl			fixed bin (31);
+dcl	par			fixed bin (31);
+dcl	last_ch (1:2048)	fixed bin (31);
+dcl	last_real_dd		fixed bin (31);
+dcl	fi			fixed bin (31);
+dcl	fid			fixed bin (31);
+dcl	fnm			char (32) varying;
+dcl	dummy_q (8)		char (32) varying;
+dcl	r_id			fixed bin (31);
+dcl	sz			fixed bin (31);
+dcl	p_usg			fixed bin (31);
+dcl	fd_first_rec (1:32)	fixed bin (31);
+
+	do i = 1 to cobol_dd$count;
+	     last_ch (i) = 0;
+	end;
+	do fi = 1 to 32;
+	     fd_first_rec (fi) = 0;
+	end;
+
+	/* Step 1: Build parent / first_child / next_sib hierarchy */
+	sp = 0;
+	last_real_dd = 0;
+	do i = 1 to cobol_dd$count;
+	     lvl = cobol_dd$items (i).level;
+	     if lvl = 88 then do;
+		/* Attach level 88 to immediately preceding non-88 item */
+		cobol_dd$items (i).parent = last_real_dd;
+		go to da_h_next;
+	     end;
+	     if lvl = 66 then do;
+		/* Attach level 66 to current level 01 root */
+		if sp >= 1 then cobol_dd$items (i).parent = stk (1);
+		go to da_h_next;
+	     end;
+	     if cobol_dd$items (i).usage = USG_INDEX & lvl = 77 then do;
+		/* Auto-generated INDEXED BY slot: standalone root without disturbing level stack */
+		cobol_dd$items (i).parent = 0;
+		cobol_dd$items (i).root_dd = i;
+		go to da_h_next;
+	     end;
+
+	     last_real_dd = i;
+	     if lvl = 1 | lvl = 77 then do;
+		sp = 0;
+		cobol_dd$items (i).parent = 0;
+		cobol_dd$items (i).root_dd = i;
+		if lvl = 1 then do;
+		     sp = 1;
+		     stk (1) = i;
+		     /* Multiple 01 records under the same FD share the FD record buffer */
+		     fid = cobol_dd$items (i).file_id;
+		     if cobol_dd$items (i).section = SEC_FILE & fid >= 1 & fid <= 32 then do;
+			if fd_first_rec (fid) = 0 then do;
+			     fd_first_rec (fid) = i;
+			     cobol_files$f (fid).rec_dd = i;
+			end;
+			else do;
+			     cobol_dd$items (i).redefines_dd = fd_first_rec (fid);
+			     cobol_dd$items (fd_first_rec (fid)).is_redefined = "1"b;
+			end;
+		     end;
+		end;
+	     end;
+	     else do;
+		/* Pop stack until top has level < lvl */
+		do while (sp > 0);
+		     if cobol_dd$items (stk (sp)).level < lvl then go to da_found_par;
+		     sp = sp - 1;
+		end;
+da_found_par:
+		if sp > 0 then do;
+		     par = stk (sp);
+		     cobol_dd$items (i).parent = par;
+		     cobol_dd$items (i).root_dd = cobol_dd$items (par).root_dd;
+		     cobol_dd$items (par).is_group = "1"b;
+		     if last_ch (par) = 0 then
+			cobol_dd$items (par).first_child = i;
+		     else
+			cobol_dd$items (last_ch (par)).next_sib = i;
+		     last_ch (par) = i;
+		end;
+		else do;
+		     cobol_dd$items (i).parent = 0;
+		     cobol_dd$items (i).root_dd = i;
+		end;
+		if sp < 64 then do;
+		     sp = sp + 1;
+		     stk (sp) = i;
+		end;
+	     end;
+da_h_next:
+	end;
+
+	/* Step 2: Propagate group USAGE, parse PIC, mark REDEFINES targets */
+	do i = 1 to cobol_dd$count;
+	     if cobol_dd$items (i).level = 88 then go to da_p_next;
+	     if cobol_dd$items (i).redefines_dd > 0 then
+		cobol_dd$items (cobol_dd$items (i).redefines_dd).is_redefined = "1"b;
+
+	     if cobol_dd$items (i).parent > 0 & cobol_dd$items (i).usage = 0 then do;
+		p_usg = cobol_dd$items (cobol_dd$items (i).parent).usage;
+		if p_usg > 0 then cobol_dd$items (i).usage = p_usg;
+	     end;
+	     if cobol_dd$items (i).usage = 0 then
+		cobol_dd$items (i).usage = USG_DISPLAY;
+
+	     if cobol_dd$items (i).is_group then do;
+		cobol_dd$items (i).cat = CAT_GROUP;
+	     end;
+	     else if cobol_dd$items (i).level = 66 then do;
+		cobol_dd$items (i).cat = CAT_ALPHA;
+	     end;
+	     else do;
+		call classify_elementary (i);
+	     end;
+da_p_next:
+	end;
+
+	/* Step 3: Compute byte offsets & sizes top-down for every root item */
+	do i = 1 to cobol_dd$count;
+	     if cobol_dd$items (i).parent = 0 &
+		cobol_dd$items (i).level ^= 88 &
+		cobol_dd$items (i).level ^= 66 then do;
+		if cobol_dd$items (i).redefines_dd > 0 then
+		     cobol_dd$items (i).root_dd = cobol_dd$items (cobol_dd$items (i).redefines_dd).root_dd;
+		sz = layout_subtree (i, 0, cobol_dd$items (i).root_dd);
+	     end;
+	end;
+
+	/* Step 4: Resolve level 66 RENAMES offsets & sizes */
+	do i = 1 to cobol_dd$count;
+	     if cobol_dd$items (i).level = 66 then do;
+		r_id = cobol_dd$items (i).renames_from;
+		if r_id > 0 then do;
+		     cobol_dd$items (i).root_dd = cobol_dd$items (r_id).root_dd;
+		     cobol_dd$items (i).byte_offset = cobol_dd$items (r_id).byte_offset;
+		     if cobol_dd$items (i).renames_thru > 0 then do;
+			sz = (cobol_dd$items (cobol_dd$items (i).renames_thru).byte_offset +
+			      cobol_dd$items (cobol_dd$items (i).renames_thru).total_size) -
+			     cobol_dd$items (r_id).byte_offset;
+			if sz < 1 then sz = 1;
+			cobol_dd$items (i).byte_size = sz;
+			cobol_dd$items (i).total_size = sz;
+		     end;
+		     else do;
+			cobol_dd$items (i).byte_size = cobol_dd$items (r_id).total_size;
+			cobol_dd$items (i).total_size = cobol_dd$items (r_id).total_size;
+		     end;
+		end;
+	     end;
+	end;
+
+	/* Step 5: Compute max root storage size for REDEFINES chains */
+	do i = 1 to cobol_dd$count;
+	     if cobol_dd$items (i).parent = 0 & cobol_dd$items (i).redefines_dd > 0 then do;
+		r_id = cobol_dd$items (i).root_dd;
+		if cobol_dd$items (i).total_size > cobol_dd$items (r_id).total_size then
+		     cobol_dd$items (r_id).total_size = cobol_dd$items (i).total_size;
+	     end;
+	end;
+
+	/* Step 6: Resolve FD record sizes, FILE STATUS, ASSIGN TO dd, OCCURS DEPENDING ON */
+	do fi = 1 to cobol_files$count;
+	     r_id = cobol_files$f (fi).rec_dd;
+	     if r_id > 0 then
+		cobol_files$f (fi).rec_size = cobol_dd$items (r_id).total_size;
+	     if cobol_files$f (fi).status_name_len > 0 then do;
+		fnm = substr (cobol_files$f (fi).status_name, 1, cobol_files$f (fi).status_name_len);
+		cobol_files$f (fi).status_dd = cobol_ddsyntax$resolve_dd (fnm, 0, dummy_q);
+	     end;
+	     if cobol_files$f (fi).assign_is_dd then do;
+		fnm = cobol_lex$get_pool_str (cobol_files$f (fi).assign_off, cobol_files$f (fi).assign_len);
+		r_id = cobol_ddsyntax$resolve_dd (fnm, 0, dummy_q);
+		if r_id > 0 then
+		     cobol_files$f (fi).assign_dd = r_id;
+		else
+		     cobol_files$f (fi).assign_is_dd = "0"b;
+	     end;
+	end;
+
+	do i = 1 to cobol_dd$count;
+	     if cobol_dd$items (i).occurs_dep_nlen > 0 then do;
+		fnm = substr (cobol_dd$items (i).occurs_dep_name, 1, cobol_dd$items (i).occurs_dep_nlen);
+		cobol_dd$items (i).occurs_dep_dd = cobol_ddsyntax$resolve_dd (fnm, 0, dummy_q);
+	     end;
+	end;
+
+	/* Step 7: Rescale initial VALUEs for numeric items & set scalar_fast eligibility */
+	do i = 1 to cobol_dd$count;
+	     if cobol_dd$items (i).level = 88 | cobol_dd$items (i).level = 66 then go to da_v_next;
+	     call finalize_init_val (i);
+	     call determine_scalar_fast (i);
+da_v_next:
+	end;
+     end dd_allocate_all;
+
+/* ========================================================================= */
+/* PICTURE Analyzer (cobol_pic_val_comp)                                     */
+/* ========================================================================= */
+
+classify_elementary:
+     proc (id);
+dcl	id			fixed bin (31);
+dcl	usg			fixed bin (31);
+dcl	pic			char (256) varying;
+dcl	plen			fixed bin (31);
+dcl	pi			fixed bin (31);
+dcl	ch			char (1);
+dcl	rep			fixed bin (31);
+dcl	n9			fixed bin (31);
+dcl	nscale			fixed bin (31);
+dcl	na			fixed bin (31);
+dcl	nx			fixed bin (31);
+dcl	nedit			fixed bin (31);
+dcl	tot_ch			fixed bin (31);
+dcl	in_frac			bit (1) aligned;
+dcl	has_s			bit (1) aligned;
+dcl	has_z			bit (1) aligned;
+dcl	has_dot			bit (1) aligned;
+dcl	j			fixed bin (31);
+dcl	c2			char (1);
+
+	usg = cobol_dd$items (id).usage;
+	if usg = USG_COMP1 then do;
+	     cobol_dd$items (id).cat = CAT_NUM_FLOAT;
+	     cobol_dd$items (id).is_signed = "1"b;
+	     cobol_dd$items (id).byte_size = 4;
+	     return;
+	end;
+	if usg = USG_COMP2 then do;
+	     cobol_dd$items (id).cat = CAT_NUM_FLOAT;
+	     cobol_dd$items (id).is_signed = "1"b;
+	     cobol_dd$items (id).byte_size = 8;
+	     return;
+	end;
+	if usg = USG_INDEX then do;
+	     cobol_dd$items (id).cat = CAT_NUM_BIN;
+	     cobol_dd$items (id).digits = 9;
+	     cobol_dd$items (id).is_signed = "1"b;
+	     cobol_dd$items (id).byte_size = 4;
+	     return;
+	end;
+	if usg = USG_POINTER then do;
+	     cobol_dd$items (id).cat = CAT_PTR;
+	     cobol_dd$items (id).byte_size = g_ptr_bytes;
+	     return;
+	end;
+
+	pic = cobol_lex$get_pool_str (cobol_dd$items (id).pic_off, cobol_dd$items (id).pic_len);
+	plen = length (pic);
+	if plen = 0 then do;
+	     /* No PIC clause: default 1-byte alpha or 4-byte comp */
+	     if usg = USG_COMP | usg = USG_COMP5 then do;
+		cobol_dd$items (id).cat = CAT_NUM_BIN;
+		cobol_dd$items (id).digits = 9;
+		cobol_dd$items (id).is_signed = "1"b;
+		cobol_dd$items (id).byte_size = 4;
+	     end;
+	     else do;
+		cobol_dd$items (id).cat = CAT_ALPHA;
+		cobol_dd$items (id).byte_size = 1;
+	     end;
+	     return;
+	end;
+
+	n9 = 0; nscale = 0; na = 0; nx = 0; nedit = 0; tot_ch = 0;
+	in_frac = "0"b; has_s = "0"b; has_z = "0"b; has_dot = "0"b;
+
+	pi = 1;
+	do while (pi <= plen);
+	     ch = substr (pic, pi, 1);
+	     pi = pi + 1;
+	     /* Check two-character CR / DB */
+	     if (ch = "C" & pi <= plen & substr (pic, pi, 1) = "R") |
+		(ch = "D" & pi <= plen & substr (pic, pi, 1) = "B") then do;
+		pi = pi + 1;
+		nedit = nedit + 2;
+		tot_ch = tot_ch + 2;
+		has_s = "1"b;
+		go to ce_next;
+	     end;
+	     /* Check repeat count (n) */
+	     rep = 1;
+	     if pi <= plen then do;
+		if substr (pic, pi, 1) = "(" then do;
+		     pi = pi + 1;
+		     rep = 0;
+		     do while (pi <= plen);
+			c2 = substr (pic, pi, 1);
+			pi = pi + 1;
+			if c2 = ")" then go to ce_rep_done;
+			if c2 >= "0" & c2 <= "9" then
+			     rep = rep * 10 + (index ("0123456789", c2) - 1);
+		     end;
+ce_rep_done:
+		     if rep < 1 then rep = 1;
+		end;
+	     end;
+
+	     if ch = "S" then do;
+		has_s = "1"b;
+	     end;
+	     else if ch = "V" then do;
+		in_frac = "1"b;
+	     end;
+	     else if ch = "9" then do;
+		n9 = n9 + rep;
+		if in_frac then nscale = nscale + rep;
+		tot_ch = tot_ch + rep;
+	     end;
+	     else if ch = "X" then do;
+		nx = nx + rep;
+		tot_ch = tot_ch + rep;
+	     end;
+	     else if ch = "A" then do;
+		na = na + rep;
+		tot_ch = tot_ch + rep;
+	     end;
+	     else if ch = "Z" | ch = "*" then do;
+		nedit = nedit + rep;
+		has_z = "1"b;
+		if in_frac then nscale = nscale + rep;
+		tot_ch = tot_ch + rep;
+	     end;
+	     else if ch = "." & ^cobol_prog$info.decimal_comma then do;
+		nedit = nedit + rep;
+		has_dot = "1"b;
+		in_frac = "1"b;
+		tot_ch = tot_ch + rep;
+	     end;
+	     else if ch = "," & cobol_prog$info.decimal_comma then do;
+		nedit = nedit + rep;
+		has_dot = "1"b;
+		in_frac = "1"b;
+		tot_ch = tot_ch + rep;
+	     end;
+	     else if ch = "+" | ch = "-" then do;
+		nedit = nedit + rep;
+		has_s = "1"b;
+		tot_ch = tot_ch + rep;
+	     end;
+	     else if ch = "$" | ch = cobol_prog$info.currency_ch |
+		     ch = "," | ch = "." | ch = "B" | ch = "0" | ch = "/" then do;
+		nedit = nedit + rep;
+		tot_ch = tot_ch + rep;
+	     end;
+	     else if ch = "P" then do;
+		n9 = n9 + rep;
+		if in_frac then nscale = nscale + rep;
+	     end;
+ce_next:
+	end;
+
+	cobol_dd$items (id).digits = n9;
+	cobol_dd$items (id).scale = nscale;
+	cobol_dd$items (id).is_signed = has_s;
+
+	if nx > 0 | na > 0 then do;
+	     if nedit > 0 then cobol_dd$items (id).cat = CAT_ALPHA_EDIT;
+	     else cobol_dd$items (id).cat = CAT_ALPHA;
+	     cobol_dd$items (id).byte_size = max (1, tot_ch);
+	end;
+	else if nedit > 0 then do;
+	     cobol_dd$items (id).cat = CAT_NUM_EDIT;
+	     cobol_dd$items (id).byte_size = max (1, tot_ch);
+	end;
+	else do;
+	     /* Pure numeric item */
+	     if usg = USG_COMP | usg = USG_COMP5 then do;
+		cobol_dd$items (id).cat = CAT_NUM_BIN;
+		if n9 <= 4 then cobol_dd$items (id).byte_size = 2;
+		else if n9 <= 9 then cobol_dd$items (id).byte_size = 4;
+		else cobol_dd$items (id).byte_size = 8;
+	     end;
+	     else if usg = USG_COMP3 then do;
+		cobol_dd$items (id).cat = CAT_NUM_PACKED;
+		cobol_dd$items (id).byte_size = divide (n9 + 2, 2, 31, 0);
+	     end;
+	     else do;
+		cobol_dd$items (id).cat = CAT_NUM_DISP;
+		if cobol_dd$items (id).sign_sep then
+		     cobol_dd$items (id).byte_size = n9 + 1;
+		else
+		     cobol_dd$items (id).byte_size = max (1, n9);
+	     end;
+	end;
+     end classify_elementary;
+
+/* ========================================================================= */
+/* Recursive Group Layout Allocator                                          */
+/* ========================================================================= */
+
+layout_subtree:
+     proc (id, base_off, root_id) returns (fixed bin (31));
+dcl	id			fixed bin (31);
+dcl	base_off		fixed bin (31);
+dcl	root_id			fixed bin (31);
+dcl	ch			fixed bin (31);
+dcl	cur_off			fixed bin (31);
+dcl	max_end			fixed bin (31);
+dcl	c_off			fixed bin (31);
+dcl	c_tot			fixed bin (31);
+dcl	redef			fixed bin (31);
+
+	cobol_dd$items (id).root_dd = root_id;
+	cobol_dd$items (id).byte_offset = base_off;
+
+	if ^cobol_dd$items (id).is_group then do;
+	     cobol_dd$items (id).total_size = cobol_dd$items (id).byte_size * cobol_dd$items (id).occurs_max;
+	     return (cobol_dd$items (id).total_size);
+	end;
+
+	cur_off = base_off;
+	max_end = base_off;
+	ch = cobol_dd$items (id).first_child;
+	do while (ch > 0);
+	     redef = cobol_dd$items (ch).redefines_dd;
+	     if redef > 0 then do;
+		c_off = cobol_dd$items (redef).byte_offset;
+		c_tot = layout_subtree (ch, c_off, root_id);
+		if c_off + c_tot > max_end then max_end = c_off + c_tot;
+	     end;
+	     else do;
+		c_off = cur_off;
+		c_tot = layout_subtree (ch, c_off, root_id);
+		cur_off = c_off + c_tot;
+		if cur_off > max_end then max_end = cur_off;
+	     end;
+	     ch = cobol_dd$items (ch).next_sib;
+	end;
+
+	cobol_dd$items (id).byte_size = max (1, max_end - base_off);
+	cobol_dd$items (id).total_size = cobol_dd$items (id).byte_size * cobol_dd$items (id).occurs_max;
+	return (cobol_dd$items (id).total_size);
+     end layout_subtree;
+
+/* ========================================================================= */
+/* Rescale Initial VALUE & Compute Scalar Fast-Path Eligibility              */
+/* ========================================================================= */
+
+finalize_init_val:
+     proc (id);
+dcl	id			fixed bin (31);
+dcl	cat			fixed bin (31);
+dcl	vk			fixed bin (31);
+dcl	s			char (256) varying;
+dcl	vn			fixed bin (63);
+dcl	vs			fixed bin (31);
+dcl	vg			bit (1) aligned;
+dcl	dscale			fixed bin (31);
+dcl	diff			fixed bin (31);
+dcl	tmp_s			char (256);
+
+	vk = cobol_dd$items (id).val_kind;
+	cat = cobol_dd$items (id).cat;
+
+	if vk = VAL_NUM & (cat = CAT_NUM_BIN | cat = CAT_NUM_DISP | cat = CAT_NUM_PACKED | cat = CAT_NUM_EDIT) then do;
+	     s = cobol_lex$get_pool_str (cobol_dd$items (id).val_off, cobol_dd$items (id).val_len);
+	     call parse_num_lit_int (s, vn, vs, vg);
+	     dscale = cobol_dd$items (id).scale;
+	     if dscale > vs then
+		vn = vn * pow10_int (dscale - vs);
+	     else if vs > dscale then
+		vn = divide (vn, pow10_int (vs - dscale), 63, 0);
+	     if ^cobol_dd$items (id).is_signed & vn < 0 then vn = -vn;
+	     cobol_dd$items (id).val_num = vn;
+	end;
+	else if vk = VAL_NUM & cat = CAT_NUM_FLOAT then do;
+	     s = cobol_lex$get_pool_str (cobol_dd$items (id).val_off, cobol_dd$items (id).val_len);
+	     if length (s) > 0 then do;
+		tmp_s = s;
+		cobol_dd$items (id).val_flt = pl1rt_char_to_f64 (addr (tmp_s), length (s));
+	     end;
+	end;
+	else if vk = VAL_ZERO then do;
+	     cobol_dd$items (id).val_num = 0;
+	     cobol_dd$items (id).val_flt = 0.0e0;
+	end;
+     end finalize_init_val;
+
+determine_scalar_fast:
+     proc (id);
+dcl	id			fixed bin (31);
+dcl	cat			fixed bin (31);
+dcl	sec			fixed bin (31);
+
+	cobol_dd$items (id).is_scalar_fast = "0"b;
+	cobol_dd$items (id).is_static_ws = "0"b;
+
+	sec = cobol_dd$items (id).section;
+	cat = cobol_dd$items (id).cat;
+
+	/* Persistent static WS for non-main, non-INITIAL, non-RECURSIVE subprograms */
+	if sec = SEC_WS & cobol_dd$items (id).parent = 0 &
+	   ^cobol_prog$info.is_main & ^cobol_prog$info.is_initial & ^cobol_prog$info.is_recursive then
+	     cobol_dd$items (id).is_static_ws = "1"b;
+
+	/* Standalone elementary binary/float root items ALWAYS use native typed storage */
+	if cobol_dd$items (id).parent = 0 & ^cobol_dd$items (id).is_group &
+	   cobol_dd$items (id).occurs_max = 1 & ^cobol_dd$items (id).is_redefined &
+	   cobol_dd$items (id).redefines_dd = 0 & sec ^= SEC_FILE then do;
+	     if cat = CAT_NUM_BIN | cat = CAT_NUM_FLOAT | cat = CAT_PTR then
+		cobol_dd$items (id).is_scalar_fast = "1"b;
+	     /* Standalone DISPLAY numeric in WS/LS (not LINKAGE, not static WS) can be promoted if not addr_taken */
+	     else if cat = CAT_NUM_DISP & (sec = SEC_WS | sec = SEC_LS) &
+		     ^cobol_dd$items (id).is_static_ws then
+		cobol_dd$items (id).is_scalar_fast = "1"b;
+	end;
+     end determine_scalar_fast;
+
+/* ========================================================================= */
+/* Low-Level Token & Numeric Helpers                                         */
+/* ========================================================================= */
+
+alloc_dd_slot:
+     proc returns (fixed bin (31));
+dcl	id			fixed bin (31);
+	if cobol_dd$count >= MAX_DD then return (0);
+	id = cobol_dd$count + 1;
+	cobol_dd$count = id;
+	cobol_dd$items (id).name = "";
+	cobol_dd$items (id).name_len = 0;
+	cobol_dd$items (id).level = 0;
+	cobol_dd$items (id).section = SEC_WS;
+	cobol_dd$items (id).file_id = 0;
+	cobol_dd$items (id).parent = 0;
+	cobol_dd$items (id).first_child = 0;
+	cobol_dd$items (id).next_sib = 0;
+	cobol_dd$items (id).root_dd = id;
+	cobol_dd$items (id).cat = CAT_ALPHA;
+	cobol_dd$items (id).usage = 0;
+	cobol_dd$items (id).digits = 0;
+	cobol_dd$items (id).scale = 0;
+	cobol_dd$items (id).byte_size = 1;
+	cobol_dd$items (id).total_size = 1;
+	cobol_dd$items (id).byte_offset = 0;
+	cobol_dd$items (id).occurs_max = 1;
+	cobol_dd$items (id).occurs_min = 1;
+	cobol_dd$items (id).occurs_dep_dd = 0;
+	cobol_dd$items (id).occurs_dep_name = "";
+	cobol_dd$items (id).occurs_dep_nlen = 0;
+	cobol_dd$items (id).redefines_dd = 0;
+	cobol_dd$items (id).renames_from = 0;
+	cobol_dd$items (id).renames_thru = 0;
+	cobol_dd$items (id).link_param_idx = 0;
+	cobol_dd$items (id).pic_off = 0;
+	cobol_dd$items (id).pic_len = 0;
+	cobol_dd$items (id).val_kind = VAL_NONE;
+	cobol_dd$items (id).val_off = 0;
+	cobol_dd$items (id).val_len = 0;
+	cobol_dd$items (id).val_num = 0;
+	cobol_dd$items (id).val_flt = 0.0e0;
+	cobol_dd$items (id).cond_first = 0;
+	cobol_dd$items (id).cond_count = 0;
+	cobol_dd$items (id).is_group = "0"b;
+	cobol_dd$items (id).is_signed = "0"b;
+	cobol_dd$items (id).sign_sep = "0"b;
+	cobol_dd$items (id).sign_lead = "0"b;
+	cobol_dd$items (id).just_right = "0"b;
+	cobol_dd$items (id).blank_zero = "0"b;
+	cobol_dd$items (id).is_redefined = "0"b;
+	cobol_dd$items (id).is_scalar_fast = "0"b;
+	cobol_dd$items (id).addr_taken = "0"b;
+	cobol_dd$items (id).is_static_ws = "0"b;
+	return (id);
+     end alloc_dd_slot;
+
+find_prev_dd:
+     proc (max_id, nm) returns (fixed bin (31));
+dcl	max_id			fixed bin (31);
+dcl	nm			char (*) varying;
+dcl	k			fixed bin (31);
+dcl	nl			fixed bin (31);
+
+	nl = length (nm);
+	do k = max_id to 1 by -1;
+	     if cobol_dd$items (k).name_len = nl then do;
+		if substr (cobol_dd$items (k).name, 1, nl) = nm then
+		     return (k);
+	     end;
+	end;
+	return (0);
+     end find_prev_dd;
+
+find_file_by_name:
+     proc (nm) returns (fixed bin (31));
+dcl	nm			char (*) varying;
+dcl	k			fixed bin (31);
+dcl	nl			fixed bin (31);
+
+	nl = length (nm);
+	do k = 1 to cobol_files$count;
+	     if cobol_files$f (k).name_len = nl then do;
+		if substr (cobol_files$f (k).name, 1, nl) = nm then
+		     return (k);
+	     end;
+	end;
+	return (0);
+     end find_file_by_name;
+
+skip_qualifiers:
+     proc;
+	do while (is_rw (RW_OF) | is_rw (RW_IN));
+	     call adv;
+	     if cur_kind () = TOK_USERWORD then call adv;
+	end;
+     end skip_qualifiers;
+
+cur_kind:
+     proc returns (fixed bin (31));
+	if cobol_toks$pos > cobol_toks$count then return (TOK_EOF);
+	return (cobol_toks$t (cobol_toks$pos).kind);
+     end cur_kind;
+
+is_eof:
+     proc returns (bit (1) aligned);
+	return (cur_kind () = TOK_EOF);
+     end is_eof;
+
+is_rw:
+     proc (k) returns (bit (1) aligned);
+dcl	k			fixed bin (31);
+	if cur_kind () ^= TOK_RESWD then return ("0"b);
+	return (cobol_toks$t (cobol_toks$pos).sub = k);
+     end is_rw;
+
+peek_rw:
+     proc (delta) returns (fixed bin (31));
+dcl	delta			fixed bin (31);
+dcl	idx			fixed bin (31);
+	idx = cobol_toks$pos + delta;
+	if idx > cobol_toks$count then return (0);
+	if cobol_toks$t (idx).kind ^= TOK_RESWD then return (0);
+	return (cobol_toks$t (idx).sub);
+     end peek_rw;
+
+is_period:
+     proc returns (bit (1) aligned);
+	return (cur_kind () = TOK_PUNCT & cobol_toks$t (cobol_toks$pos).sub = PUNC_PERIOD);
+     end is_period;
+
+adv:
+     proc;
+	if cobol_toks$pos <= cobol_toks$count then
+	     cobol_toks$pos = cobol_toks$pos + 1;
+     end adv;
+
+eat_period:
+     proc;
+	if is_period () then call adv;
+     end eat_period;
+
+skip_to_period:
+     proc;
+	do while (^is_eof () & ^is_period ());
+	     call adv;
+	end;
+	call eat_period;
+     end skip_to_period;
+
+parse_int_small:
+     proc (s) returns (fixed bin (31));
+dcl	s			char (*) varying;
+dcl	i			fixed bin (31);
+dcl	n			fixed bin (31);
+dcl	v			fixed bin (31);
+dcl	c			char (1);
+	v = 0;
+	n = length (s);
+	do i = 1 to n;
+	     c = substr (s, i, 1);
+	     if c >= "0" & c <= "9" then
+		v = v * 10 + (index ("0123456789", c) - 1);
+	end;
+	return (v);
+     end parse_int_small;
+
+parse_num_lit_int:
+     proc (s, out_val, out_scale, out_neg);
+dcl	s			char (*) varying;
+dcl	out_val			fixed bin (63);
+dcl	out_scale		fixed bin (31);
+dcl	out_neg			bit (1) aligned;
+dcl	i			fixed bin (31);
+dcl	n			fixed bin (31);
+dcl	c			char (1);
+dcl	v			fixed bin (63);
+dcl	sc			fixed bin (31);
+dcl	in_f			bit (1) aligned;
+
+	v = 0; sc = 0; in_f = "0"b; out_neg = "0"b;
+	n = length (s);
+	i = 1;
+	if i <= n then do;
+	     c = substr (s, i, 1);
+	     if c = "-" then do; out_neg = "1"b; i = i + 1; end;
+	     else if c = "+" then i = i + 1;
+	end;
+	do while (i <= n);
+	     c = substr (s, i, 1);
+	     if c >= "0" & c <= "9" then do;
+		v = v * 10 + (index ("0123456789", c) - 1);
+		if in_f then sc = sc + 1;
+	     end;
+	     else if c = "." | c = "," then
+		in_f = "1"b;
+	     i = i + 1;
+	end;
+	if out_neg then v = -v;
+	out_val = v;
+	out_scale = sc;
+     end parse_num_lit_int;
+
+pow10_int:
+     proc (e) returns (fixed bin (63));
+dcl	e			fixed bin (31);
+dcl	r			fixed bin (63);
+dcl	k			fixed bin (31);
+	if e <= 0 then return (1);
+	if e > 18 then e = 18;
+	r = 1;
+	do k = 1 to e;
+	     r = r * 10;
+	end;
+	return (r);
+     end pow10_int;
+
+     end cobol_ddsyntax;

@@ -106,7 +106,7 @@ TEST_M0_SAN := $(BUILD_DIR)/test_m0_ir_san
 TEST_M1     := $(BUILD_DIR)/test_m1_cfg_dom
 TEST_M1_SAN := $(BUILD_DIR)/test_m1_cfg_dom_san
 
-.PHONY: all suite release release-macos-arm64 release-linux-x64 release-musl-x64 release-checksums clean pirld pirld-san test-ld test test-m0 test-m1 test-m0-san test-m1-san test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-debug test-rv32 test-rv32ec test-rv64 test-ppc32 test-ppc64 test-ppc64be test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-arm-variants test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-z80 test-stm8 test-mos65 test-i8086 test-pic24 test-windows test-uefi test-freebsd test-openbsd test-direct-obj test-target-matrix test-frontend-qemu-matrix test-embedded-frontends test-portability test-portability-arch test-san test-san-core test-roundtrip test-verifier-neg bench cc-pir f77-pir test-f77 bootstrap test-c99 test-c17 ada-pir test-ada test-acvc83 bench-ada selfhost-ada zig-pir test-zig blaise-pir test-blaise fpc-pir test-fpc hare-pir test-hare c2-pir test-c2 c3-pir test-c3 nim-pir test-nim v-pir test-v m2-pir test-m2 o7-pir test-o7 p5-pir test-p5 a68-pir test-a68 pl1-pir test-pl1 basic-pir test-basic dmd-pir test-dmd fbc-pir test-fbc pirboot pirboot-san test-pirboot
+.PHONY: all suite release release-macos-arm64 release-linux-x64 release-musl-x64 release-checksums clean pirld pirld-san test-ld test test-m0 test-m1 test-m0-san test-m1-san test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-debug test-rv32 test-rv32ec test-rv64 test-ppc32 test-ppc64 test-ppc64be test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-arm-variants test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-z80 test-stm8 test-mos65 test-i8086 test-pic24 test-windows test-uefi test-freebsd test-openbsd test-direct-obj test-target-matrix test-frontend-qemu-matrix test-embedded-frontends test-portability test-portability-arch test-san test-san-core test-roundtrip test-verifier-neg bench cc-pir f77-pir test-f77 bootstrap test-c99 test-c17 ada-pir test-ada test-acvc83 bench-ada selfhost-ada zig-pir test-zig blaise-pir test-blaise fpc-pir test-fpc hare-pir test-hare c2-pir test-c2 c3-pir test-c3 nim-pir test-nim v-pir test-v m2-pir test-m2 o7-pir test-o7 p5-pir test-p5 a68-pir test-a68 pl1-pir test-pl1 basic-pir test-basic cobol-pir test-cobol dmd-pir test-dmd fbc-pir test-fbc pirboot pirboot-san test-pirboot
 
 all: $(BIN) $(LD_BIN)
 
@@ -554,6 +554,13 @@ basic-pir: $(BIN) pl1-pir
 test-basic: $(BIN_SAN) basic-pir
 	PIRC=./$(BIN_SAN) bash tests/basic/run_basic_tests.sh
 
+# Multics COBOL (bound_cobol_front_) -> PIR frontend (adapted PL/I compiled by self-hosted pl1-pir)
+cobol-pir: $(BIN) pl1-pir
+	$(MAKE) -C frontends/cobol-pir all
+
+test-cobol: $(BIN_SAN) cobol-pir
+	PIRC=./$(BIN_SAN) bash tests/cobol/run_cobol_tests.sh
+
 # D2 (DMD v2.114.0) -> PIR frontend (zero-upstream-edits, zero-binary pirboot self-hosted bootstrap)
 dmd-pir: $(BIN) $(BOOT_BIN)
 	$(MAKE) -C frontends/dmd-pir all
@@ -591,7 +598,7 @@ test-f77: $(BIN_SAN) f77-pir
 	PIRC=./$(BIN_SAN) bash tests/f77/run_f77_tests.sh
 
 # Build entire compiler suite (only Make, a bootstrap C compiler, linker/ar, and POSIX sh needed)
-suite: $(BIN) $(LD_BIN) $(BOOT_BIN) cc-pir f77-pir ada-pir blaise-pir fpc-pir hare-pir c2-pir c3-pir nim-pir v-pir zig-pir m2-pir o7-pir p5-pir a68-pir pl1-pir basic-pir dmd-pir fbc-pir
+suite: $(BIN) $(LD_BIN) $(BOOT_BIN) cc-pir f77-pir ada-pir blaise-pir fpc-pir hare-pir c2-pir c3-pir nim-pir v-pir zig-pir m2-pir o7-pir p5-pir a68-pir pl1-pir basic-pir cobol-pir dmd-pir fbc-pir
 
 # Package prebuilt self-hosted (-O3) core + full toolchain tarballs + SHA256SUMS.txt for GitHub Releases.
 # - `make release` builds both aarch64-apple-darwin (on macOS)
@@ -928,6 +935,7 @@ clean:
 	$(MAKE) -C frontends/a68-pir clean
 	$(MAKE) -C frontends/pl1-pir clean
 	$(MAKE) -C frontends/basic-pir clean
+	$(MAKE) -C frontends/cobol-pir clean
 	$(MAKE) -C tests/tools clean
 	$(MAKE) -C tests/c99_conformance clean
 	$(MAKE) -C tests/c17_conformance clean
