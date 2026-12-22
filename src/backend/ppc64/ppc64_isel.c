@@ -1835,11 +1835,34 @@ static bool lower_inst(P64Isel *is, uint32_t cur_blk, uint32_t inst_idx, const P
         }
 
         case PIR_OP_FMA: {
-            MVReg fa = mat_op(is, &inst->operands[0], inst->ty);
-            MVReg fb = mat_op(is, &inst->operands[1], inst->ty);
-            MVReg fc = mat_op(is, &inst->operands[2], inst->ty);
-            emit(is, minst_make_4(MI_T2_FMADD, w, is->cur_loc,
-                mop_vreg_def(dst), mop_vreg_use(fa), mop_vreg_use(fb), mop_vreg_use(fc)));
+            const PirOperand *opa = &inst->operands[0];
+            const PirOperand *opb = &inst->operands[1];
+            const PirOperand *opc = &inst->operands[2];
+            bool neg_prod = false, neg_c = false;
+            for (uint32_t fk = 0u; fk < 3u; ++fk) {
+                const PirOperand *op = (fk == 0u) ? opa : (fk == 1u) ? opb : opc;
+                if (op->kind == PIR_OPER_VAL) {
+                    PirValueId fv = p64_canon_val(is, op->u.val);
+                    uint32_t di = is->val_def_inst[fv];
+                    if (di != PIR_INVALID_ID && is->inst_fused[di] &&
+                        is->fn->insts.data[di].op == PIR_OP_FNEG) {
+                        const PirOperand *inner = &is->fn->insts.data[di].operands[0];
+                        if (fk == 0u)      { opa = inner; neg_prod = !neg_prod; }
+                        else if (fk == 1u) { opb = inner; neg_prod = !neg_prod; }
+                        else               { opc = inner; neg_c    = !neg_c; }
+                    }
+                }
+            }
+            MVReg fa = mat_op(is, opa, inst->ty);
+            MVReg fb = mat_op(is, opb, inst->ty);
+            MVReg fc = mat_op(is, opc, inst->ty);
+            /* PowerPC FMA sign convention:
+             *   0=fmadd  +(a*b)+c, 1=fmsub  +(a*b)-c,
+             *   2=fnmadd -(a*b)-c, 3=fnmsub -(a*b)+c. */
+            MInst fm = minst_make_4(MI_T2_FMADD, w, is->cur_loc,
+                mop_vreg_def(dst), mop_vreg_use(fa), mop_vreg_use(fb), mop_vreg_use(fc));
+            fm.aux_id = neg_prod ? (neg_c ? 2u : 3u) : (neg_c ? 1u : 0u);
+            emit(is, fm);
             return true;
         }
 
@@ -2649,6 +2672,19 @@ bool pir_ppc64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
                                 }
                             }
                         }
+                    }
+                }
+            }
+            /* Fuse single-use same-block FNEG into scalar FMA -> fmsub/fnmadd/fnmsub. */
+            if (in->op == PIR_OP_FMA && in->ty.kind == PIR_TYPE_SCALAR && in->operand_count == 3u) {
+                for (uint32_t fk = 0u; fk < 3u; ++fk) {
+                    if (in->operands[fk].kind != PIR_OPER_VAL) continue;
+                    PirValueId fv = p64_canon_val(&is, in->operands[fk].u.val);
+                    uint32_t di = is.val_def_inst[fv];
+                    if (di != PIR_INVALID_ID && is.val_def_blk[fv] == b &&
+                        is.val_uses[fv] == 1u && !is.inst_fused[di] &&
+                        fn->insts.data[di].op == PIR_OP_FNEG) {
+                        is.inst_fused[di] = 1u;
                     }
                 }
             }

@@ -1113,6 +1113,7 @@ void platform_init_cc1(void);
 void platform_stdinc_paths(StringArray *paths);
 void platform_search_dirs(StringArray *paths);
 void run_assembler(const char *input, const char *output);
+void run_assembler_multi(StringArray *inputs, const char *output);
 void run_host_assembler(const char *input, const char *output, bool preprocess,
                         StringArray *extra_args);
 void run_linker(StringArray *paths, StringArray *args, const char *output);

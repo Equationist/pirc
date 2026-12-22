@@ -1024,6 +1024,7 @@ typedef enum {
     MI_X64_ALU_MI,      /* aux_id=ADD/SUB/AND/OR/XOR_RI: op <qual> [base+disp], imm32 */
     MI_X64_TEST_RR,
     MI_X64_TEST_RI,
+    MI_X64_BT_RR,       /* bt bit_base(r32/64), bit_idx(r32/64) -> sets CF */
     MI_X64_SETCC,       /* set<cc> dst8; movzx dst32, dst8 */
     MI_X64_CMOVCC,      /* cmov<cc> dst, src */
 
@@ -1077,8 +1078,9 @@ typedef enum {
     MI_X64_VPMULLD,
     MI_X64_VPMULLQ,     /* vpmullq zmm, zmm, zmm (AVX-512DQ) */
     MI_X64_VPBROADCAST,
-    MI_X64_VFMADD213,   /* vfmadd213{ss,sd,ps,pd} dst, src1, src2 (width=4/8/16/32/64, aux_width=4/8) */
-    MI_X64_VFMADD213_RM,/* vfmadd213{ss,sd,ps,pd} dst, src1, [base+disp] (or MOP_SLOT pre-frame) */
+    MI_X64_VFMADD213,       /* vfm{add,sub,nmadd,nsub}{213,231,132}{ss,sd,ps,pd} dst, src1, src2 (aux_id=(form<<2)|sign) */
+    MI_X64_VFMADD213_RM,    /* FMA3 with [base+disp] or [rip+sym+disp] or MOP_SLOT (aux_id=(form<<2)|sign) */
+    MI_X64_VFMADD213_RM_IDX,/* FMA3 with [base+idx*scale+disp] (aux_width=eb, aux_lane2=scale, aux_id=(form<<2)|sign) */
     MI_X64_VPSLLV,      /* vpsllv{d,q} dst, src, cnt (width=16/32/64, aux_width=4/8) */
     MI_X64_VPSRLV,      /* vpsrlv{d,q} dst, src, cnt (width=16/32/64, aux_width=4/8) */
     MI_X64_VPSRAV,      /* vpsrav{d,q} dst, src, cnt (width=16/32/64, aux_width=4/8) */
@@ -1728,6 +1730,18 @@ static inline MInst minst_make_4(MOpcode op, uint8_t width, uint32_t loc,
     mi.ops[1]   = o1;
     mi.ops[2]   = o2;
     mi.ops[3]   = o3;
+    return mi;
+}
+
+static inline MInst minst_make_5(MOpcode op, uint8_t width, uint32_t loc,
+                                 MOperand o0, MOperand o1, MOperand o2, MOperand o3, MOperand o4) {
+    MInst mi = minst_make(op, width, loc);
+    mi.op_count = 5u;
+    mi.ops[0]   = o0;
+    mi.ops[1]   = o1;
+    mi.ops[2]   = o2;
+    mi.ops[3]   = o3;
+    mi.ops[4]   = o4;
     return mi;
 }
 

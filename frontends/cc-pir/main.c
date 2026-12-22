@@ -53,6 +53,7 @@ static bool opt_MG;
 static bool opt_MP;
 static bool opt_S;
 static bool opt_c;
+static bool opt_flto;
 static bool opt_verbose;
 static bool opt_verbose_noop;
 static bool nofork;
@@ -1236,6 +1237,15 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
       continue;
     }
 
+    if (!strcmp(argv[i], "-flto") || startswith(argv[i], &arg, "-flto=")) {
+      opt_flto = true;
+      continue;
+    }
+    if (!strcmp(argv[i], "-fno-lto")) {
+      opt_flto = false;
+      continue;
+    }
+
     if (startswith(argv[i], &arg, "-ffp-contract=")) {
       opt_fp_contract = (strcmp(arg, "off") != 0);
       continue;
@@ -1248,7 +1258,6 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
         startswith(argv[i], &arg, "-miphoneos-version-min=") ||
         startswith(argv[i], &arg, "-mbranch-protection=") ||
         startswith(argv[i], &arg, "-mcmodel=") ||
-        startswith(argv[i], &arg, "-flto") ||
         startswith(argv[i], &arg, "-fdiagnostics-color") ||
         startswith(argv[i], &arg, "-fstack-protector") ||
         startswith(argv[i], &arg, "-ffp-contract=") ||
@@ -1285,7 +1294,6 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
         !strcmp(argv[i], "-fbuiltin") ||
         !strcmp(argv[i], "-fno-builtin") ||
         !strcmp(argv[i], "-fno-fast-math") ||
-        !strcmp(argv[i], "-fno-lto") ||
         !strcmp(argv[i], "-funwind-tables") ||
         !strcmp(argv[i], "-fno-unwind-tables") ||
         !strcmp(argv[i], "-fasynchronous-unwind-tables") ||
@@ -1779,6 +1787,57 @@ bool file_exists(const char *path) {
   return !stat(path, &st);
 }
 
+static bool file_is_pir_text(const char *path) {
+  FILE *fp = fopen(path, "rb");
+  if (!fp)
+    return false;
+  unsigned char buf[4096];
+  size_t n = fread(buf, 1, sizeof(buf), fp);
+  fclose(fp);
+  if (n == 0)
+    return false;
+  /* Binary objects (Mach-O, ELF, COFF, ar archives) contain NUL bytes or non-ASCII magic. */
+  for (size_t i = 0; i < n; i++) {
+    if (buf[i] == 0)
+      return false;
+  }
+  size_t pos = 0;
+  while (pos < n) {
+    while (pos < n && (buf[pos] == ' ' || buf[pos] == '\t' || buf[pos] == '\r' || buf[pos] == '\n'))
+      pos++;
+    if (pos < n && buf[pos] == ';') {
+      while (pos < n && buf[pos] != '\n')
+        pos++;
+      continue;
+    }
+    break;
+  }
+  if (pos >= n)
+    return false;
+  const char *p = (const char *)(buf + pos);
+  size_t rem = n - pos;
+  static const char *const prefixes[] = {
+    ".target ", ".target\t",
+    ".file ",   ".file\t",
+    ".type ",   ".type\t",
+    ".sig ",    ".sig\t",
+    ".rodata ", ".rodata\t",
+    ".data ",   ".data\t",
+    ".tls ",    ".tls\t",
+    ".proc ",   ".proc\t",
+    ".alias ",  ".alias\t",
+    ".asm ",    ".asm\t",
+    ".dbg_",
+    "pir ",
+  };
+  for (size_t k = 0; k < sizeof(prefixes) / sizeof(prefixes[0]); k++) {
+    size_t plen = strlen(prefixes[k]);
+    if (rem >= plen && memcmp(p, prefixes[k], plen) == 0)
+      return true;
+  }
+  return false;
+}
+
 static FileType get_file_type(const char *filename) {
   const char *p = strrchr(filename, '.');
   if (p && p[1] && !p[2]) {
@@ -1821,6 +1880,8 @@ int main(int argc, char **argv) {
     nofork = true;
 
   StringArray ld_args = {0};
+  StringArray lto_pir_inputs = {0};
+  int lto_ld_insert_pos = -1;
   FileType opt_x = FILE_NONE;
   for (int i = 0; i < input_args.len; i++) {
     const char *input = input_args.data[i];
@@ -1871,7 +1932,13 @@ int main(int argc, char **argv) {
         }
         continue;
       }
-      strarray_push(&ld_args, input);
+      if (file_is_pir_text(input)) {
+        if (lto_ld_insert_pos < 0)
+          lto_ld_insert_pos = ld_args.len;
+        strarray_push(&lto_pir_inputs, input);
+      } else {
+        strarray_push(&ld_args, input);
+      }
       continue;
     }
 
@@ -1915,13 +1982,37 @@ int main(int argc, char **argv) {
       continue;
     }
     if (opt_c) {
-      run_cc1_as(input, (opt_o ? opt_o : replace_extn(input, ".o")));
+      if (opt_flto)
+        run_cc1(input, (opt_o ? opt_o : replace_extn(input, ".o")));
+      else
+        run_cc1_as(input, (opt_o ? opt_o : replace_extn(input, ".o")));
+      continue;
+    }
+    if (opt_flto) {
+      char *tmp = create_tmpfile();
+      run_cc1(input, tmp);
+      if (lto_ld_insert_pos < 0)
+        lto_ld_insert_pos = ld_args.len;
+      strarray_push(&lto_pir_inputs, tmp);
       continue;
     }
     char *tmp = create_tmpfile();
     run_cc1_as(input, tmp);
     strarray_push(&ld_args, tmp);
     continue;
+  }
+
+  if (lto_pir_inputs.len > 0) {
+    char *lto_obj = create_tmpfile();
+    run_assembler_multi(&lto_pir_inputs, lto_obj);
+    StringArray merged_ld_args = {0};
+    int ins = (lto_ld_insert_pos >= 0 && lto_ld_insert_pos <= ld_args.len) ? lto_ld_insert_pos : 0;
+    for (int i = 0; i < ins; i++)
+      strarray_push(&merged_ld_args, ld_args.data[i]);
+    strarray_push(&merged_ld_args, lto_obj);
+    for (int i = ins; i < ld_args.len; i++)
+      strarray_push(&merged_ld_args, ld_args.data[i]);
+    ld_args = merged_ld_args;
   }
 
   if (ld_args.len)

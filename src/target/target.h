@@ -120,6 +120,11 @@ static inline bool pir_arm_has_ldrex_subword(const PirTargetSpec *target) {
     return pir_arm_has_mls(target);
 }
 
+/* Native hardware strided vector load/store support (RVV vlse/vsse). */
+static inline bool pir_target_has_hw_strided_vec_mem(const PirTargetSpec *target) {
+    return target != NULL && target->arch == PIR_ARCH_RV64 && target->caps.max_simd_bits >= 128u;
+}
+
 static inline bool pir_arm_has_blx(const PirTargetSpec *target) {
     PirArmIsa isa = pir_arm_effective_isa(target);
     return isa == PIR_ARM_ISA_V5TE || isa == PIR_ARM_ISA_V6 || isa == PIR_ARM_ISA_V7A ||

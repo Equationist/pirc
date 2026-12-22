@@ -152,7 +152,7 @@ static const char *host_default_triple(void) {
 
 static void print_usage(void) {
     fprintf(stderr,
-            "Usage: pirc [options] <input.pir>\n"
+            "Usage: pirc [options] <input.pir> [input2.pir ...]\n"
             "       pirc link [pirld-options] <inputs...> -o <output>\n"
             "  --version           Print version\n"
             "  --print-target-info Print canonical key=value metadata for --target (or host)\n"
@@ -517,7 +517,7 @@ int main(int argc, char **argv) {
     const char *caps_profile    = NULL;
     const char *unwind_model    = NULL;
     const char *output_path     = NULL;
-    const char *input_path      = NULL;
+    PIR_VEC(const char *) input_paths = {0};
 
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
@@ -611,12 +611,7 @@ int main(int argc, char **argv) {
             print_usage();
             return 1;
         } else {
-            if (input_path) {
-                fprintf(stderr, "pirc: multiple input files specified ('%s' and '%s')\n",
-                        input_path, arg);
-                return 1;
-            }
-            input_path = arg;
+            PIR_VEC_PUSH(&input_paths, arg);
         }
     }
 
@@ -689,14 +684,17 @@ int main(int argc, char **argv) {
     }
     mode = want_lir ? PIR_VERIFY_LIR : PIR_VERIFY_HIR;
 
-    if (!input_path) {
+    if (input_paths.len == 0u) {
+        PIR_VEC_FREE(&input_paths);
         print_usage();
         return 1;
     }
 
+    const char *input_path = input_paths.data[0];
     size_t src_len = 0u;
     char *src = read_entire_file(input_path, &src_len);
     if (!src) {
+        PIR_VEC_FREE(&input_paths);
         return 1;
     }
 
@@ -709,6 +707,32 @@ int main(int argc, char **argv) {
     if (!pir_parse_module_with_target(src, src_len, input_path, target_override, &mod, &diag)) {
         rc = 1;
         goto cleanup;
+    }
+
+    /* Multi-TU PIR LTO merging: parse and merge TUs 1..N-1 into `mod`. */
+    for (uint32_t tu = 1u; tu < input_paths.len; ++tu) {
+        const char *tu_path = input_paths.data[tu];
+        size_t tu_len = 0u;
+        char *tu_src = read_entire_file(tu_path, &tu_len);
+        if (!tu_src) {
+            rc = 1;
+            goto cleanup;
+        }
+        PirModule src_mod;
+        pir_module_init(&src_mod);
+        PirDiag tu_diag;
+        pir_diag_init(&tu_diag, tu_path);
+        bool ok_tu = pir_parse_module_with_target(tu_src, tu_len, tu_path, target_override,
+                                                  &src_mod, &tu_diag);
+        free(tu_src);
+        if (ok_tu) {
+            ok_tu = pir_module_merge(&mod, &src_mod, tu, &tu_diag);
+        }
+        pir_module_destroy(&src_mod);
+        if (!ok_tu) {
+            rc = 1;
+            goto cleanup;
+        }
     }
 
     PirTargetSpec tspec;
@@ -918,5 +942,6 @@ int main(int argc, char **argv) {
 cleanup:
     pir_module_destroy(&mod);
     free(src);
+    PIR_VEC_FREE(&input_paths);
     return rc;
 }

@@ -337,7 +337,7 @@ if [ "$CAN_RUN_X64" -eq 1 ]; then
         done
 
         # Live execution of AVX2 + FMA3 + BMI2 (--caps=x86-64-v3) & 256-bit auto-vectorization
-        for pf in tests/hir_exec/42_x64_avx512_fma_bmi2.pir tests/opt/46_loopvec_avx2_avx512_fma.pir; do
+        for pf in tests/hir_exec/42_x64_avx512_fma_bmi2.pir tests/opt/46_loopvec_avx2_avx512_fma.pir tests/opt/opt_phase7d_stencil_vec_and_bitmask.pir tests/opt/opt_phase7d_x64_v3_vex_fma3.pir; do
             pb="$(basename "$pf" .pir)"
             for opt in -O0 -O2 -O3; do
                 "$BIN" --target="$X64_TARGET" --caps=x86-64-v3 "$opt" -c "$pf" -o "$TMP_DIR/${pb}_v3_${opt#-}.o"
@@ -351,6 +351,21 @@ if [ "$CAN_RUN_X64" -eq 1 ]; then
             done
             echo "  x86-64-v3 (AVX2+FMA+BMI2) live $pb PASS (exit=0)"
         done
+        # Verify Phase 7D x86-64-v3 codegen: 3-op VEX, all 4 FMA3 signs, 231, mem-fold, bt
+        "$BIN" --target="$X64_TARGET" --caps=x86-64-v3 -O3 -S tests/opt/opt_phase7d_x64_v3_vex_fma3.pir -o "$TMP_DIR/p7d_v3.s"
+        if grep -q 'vaddpd ymm[0-9]*, ymm[0-9]*, ymm[0-9]*' "$TMP_DIR/p7d_v3.s" && \
+           grep -q 'vfmadd231' "$TMP_DIR/p7d_v3.s" && \
+           grep -q 'vfmsub231' "$TMP_DIR/p7d_v3.s" && \
+           grep -q 'vfnmadd231' "$TMP_DIR/p7d_v3.s" && \
+           grep -q 'vfnmsub231' "$TMP_DIR/p7d_v3.s" && \
+           grep -q 'vfmadd231pd ymm.*ymmword ptr \[' "$TMP_DIR/p7d_v3.s" && \
+           grep -q '^\tbt ' "$TMP_DIR/p7d_v3.s"; then
+            echo "  Phase 7D x86-64-v3 3-op VEX + FMA3 all-4 + 231 + mem-fold + bt PASS"
+            PASS=$((PASS + 1))
+        else
+            echo "FAIL: Phase 7D x86-64-v3 asm missing expected VEX/FMA3/bt patterns"
+            FAIL=$((FAIL + 1))
+        fi
     fi
 
     # Verify AVX-512 + FMA + BMI2 (--caps=avx512) assembly, auto-vectorizer, and zero legacy SSE

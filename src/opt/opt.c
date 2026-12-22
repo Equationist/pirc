@@ -5056,6 +5056,7 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
         int max_urounds     = o3 ? 3 : 1;
         uint32_t max_utrips = o3 ? 32u : 8u;
         uint32_t max_uinsts = o3 ? (wide_regs ? 420u : 320u) : 96u;
+        bool any_unroll_ever = false;
         for (int uround = 0; uround < max_urounds; ++uround) {
             bool any_unroll = false;
             for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
@@ -5067,6 +5068,7 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
                 }
             }
             if (!any_unroll) break;
+            any_unroll_ever = true;
             pipe.ir_epoch++;
             if (!verify_after_pass(mod, opt_target, diag, true)) return false;
             if (!run_simplify_cfg(&pipe, true))   return false;
@@ -5082,6 +5084,14 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
                 if (uround == 0 && opt_target && opt_target->ptr_bytes == 8u &&
                     opt_target->caps.max_simd_bits >= 128u) {
                     if (!run_target(&pipe, pir_opt_licm, NULL)) return false;
+                    bool did_u0 = false;
+                    if (!run_target(&pipe, pir_opt_loop_unswitch, &did_u0)) return false;
+                    if (did_u0) {
+                        if (!run_simplify_cfg(&pipe, true)) return false;
+                        if (!run_gvn(&pipe, true, true))    return false;
+                        if (!run_dce(&pipe))                return false;
+                        if (!run_target(&pipe, pir_opt_licm, NULL)) return false;
+                    }
                     bool any_pvec = false;
                     for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
                         if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm == NULL) {
@@ -5101,6 +5111,33 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
                 if (!run_simplify_cfg(&pipe, true)) return false;
                 if (!run_gvn(&pipe, true, true))    return false;
                 if (!run_simplify_cfg(&pipe, true)) return false;
+            }
+        }
+        if (o3 && any_unroll_ever && opt_target && opt_target->ptr_bytes == 8u &&
+            opt_target->caps.max_simd_bits >= 128u) {
+            if (!run_target(&pipe, pir_opt_licm, NULL)) return false;
+            bool did_unsw2 = false;
+            if (!run_target(&pipe, pir_opt_loop_unswitch, &did_unsw2)) return false;
+            if (did_unsw2) {
+                if (!run_simplify_cfg(&pipe, true)) return false;
+                if (!run_gvn(&pipe, true, true))    return false;
+                if (!run_dce(&pipe))                return false;
+                if (!run_target(&pipe, pir_opt_licm, NULL)) return false;
+            }
+            bool any_vec2 = false;
+            for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
+                if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm == NULL) {
+                    if (pir_opt_loop_vec_ex(mod, &mod->funcs.data[fi], opt_target, true)) {
+                        any_vec2 = true;
+                    }
+                }
+            }
+            if (any_vec2) {
+                pipe.ir_epoch++;
+                if (!verify_after_pass(mod, opt_target, diag, true)) return false;
+                if (!run_simplify_cfg(&pipe, true)) return false;
+                if (!run_gvn(&pipe, true, true))    return false;
+                if (!run_dce(&pipe))                return false;
             }
         }
         if (o3) {
@@ -5128,6 +5165,12 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
         if (!run_nounwind_and_dead_setjmp(&pipe, o3)) return false;
         if (!run_target(&pipe, pir_opt_reassoc_fast_accum_chains, NULL)) return false;
         if (!run_dce(&pipe)) return false;
+        if (o3) {
+            if (!run_simplify_cfg(&pipe, true))     return false;
+            if (!run_gvn(&pipe, true, true))        return false;
+            if (!run_dce(&pipe))                    return false;
+            if (!run_simplify_cfg(&pipe, true))     return false;
+        }
         if (opt_target && opt_target->ptr_bytes == 8u && opt_target->caps.max_simd_bits >= 128u) {
             bool any_slp = false;
             for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {

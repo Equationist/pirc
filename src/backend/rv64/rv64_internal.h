@@ -60,6 +60,24 @@ static inline bool rv64_vstate_need_emit(Rv64VState *st, uint32_t vl, uint32_t s
 static inline void rv64_vec_ldst_cfg(const MInst *ins, uint32_t *out_vl,
                                      uint32_t *out_sew, bool *out_mf2,
                                      uint32_t *out_width_f3) {
+    if (ins->op_count >= 4u) {
+        /* Strided vector load/store (vlse/vsse): EEW == element size, vl == lane count. */
+        uint8_t eb  = pir_isel_vec_arr_elem_bytes(ins->arr);
+        uint32_t vl = pir_isel_vec_arr_lanes(ins->arr);
+        if (eb == 0u) eb = 1u;
+        if (vl == 0u) vl = 1u;
+        *out_vl       = vl;
+        if (ins->op == MI_VEC_LD && eb == 1u && vl == 8u) {
+            /* EEW=8 with SEW=16, LMUL=m1 => EMUL=mf2 (legal RVV 1.0), matching subsequent vsext.vf2! */
+            *out_sew  = 16u;
+            *out_mf2  = false;
+        } else {
+            *out_sew  = (uint32_t)eb * 8u;
+            *out_mf2  = ((uint32_t)eb * vl == 8u);
+        }
+        *out_width_f3 = (eb == 1u) ? 0u : (eb == 2u) ? 5u : (eb == 4u) ? 6u : 7u;
+        return;
+    }
     uint8_t aw = ins->aux_width;
     if ((aw == 2u || aw == 4u || aw == 8u) &&
         pir_isel_vec_arr_elem_bytes(ins->arr) == aw &&
@@ -175,7 +193,15 @@ static inline void rv64_vstate_step_inst(const MInst *ins, Rv64VState *st) {
             }
             return;
         case MI_VEC_SELECT:
-            rv64_vstate_reset(st);
+            if (ins->aux_id >= 1u && ins->aux_id <= 5u) {
+                uint32_t vl  = pir_isel_vec_arr_lanes(ins->arr);
+                uint32_t eb  = pir_isel_vec_arr_elem_bytes(ins->arr);
+                uint32_t sew = eb * 8u;
+                bool mf2     = (eb * vl == 8u);
+                (void)rv64_vstate_need_emit(st, vl, sew, mf2, false);
+            } else {
+                rv64_vstate_reset(st);
+            }
             return;
         default:
             return;
@@ -554,14 +580,16 @@ static inline uint32_t rv64_max_inst_words(const MInst *ins) {
         case MI_RV32_TLS_ADDR:
         case MI_RV32_CALL:
             return 3u;
+        case MI_RV32_MV:
+            return (ins->op_count == 5u) ? 9u : 1u;
         case MI_RV32_BCC:
             return 2u;
         case MI_VEC_LD:
         case MI_VEC_ST: {
             int64_t d = ins->ops[2].u.imm;
-            if (d == 0) return 3u;
-            if (d >= -2048 && d <= 2047) return 4u;
-            return 12u;
+            uint32_t base_w = (d == 0) ? 3u : (d >= -2048 && d <= 2047) ? 4u : 12u;
+            if (ins->op_count >= 4u) base_w += 9u; /* li64 stride */
+            return base_w;
         }
         case MI_VEC_SHUFFLE:
             return 28u;
@@ -573,12 +601,12 @@ static inline uint32_t rv64_max_inst_words(const MInst *ins) {
             return 8u;
         case MI_VEC_CMP:
         case MI_VEC_SELECT:
-            return 5u;
+            return 6u;
         case MI_VEC_CVT:
         case MI_VEC_WMACC:
         case MI_VEC_FROM_GP:
         case MI_VEC_TO_GP:
-            return 4u;
+            return 5u;
         case MI_VEC_ZERO:
         case MI_VEC_SPLAT:
         case MI_VEC_ADD:  case MI_VEC_SUB:  case MI_VEC_MUL:  case MI_VEC_NEG:

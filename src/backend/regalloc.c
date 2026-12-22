@@ -4308,6 +4308,7 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                     MInst fma_m = minst_make_4(MI_X64_VFMADD213_RM, ins.width, ins.loc_idx,
                         mop_preg_defuse(f0), mop_preg_use(f1), mop_slot(c_slot), mop_imm(0));
                     fma_m.aux_width = ins.aux_width;
+                    fma_m.aux_id    = ins.aux_id;
                     PIR_VEC_PUSH(&out, fma_m);
                     PIR_VEC_PUSH(&out, minst_make_2(MI_STORE_SLOT, mf->vregs.data[v0].byte_size,
                         ins.loc_idx, mop_preg_use(f0), mop_slot((uint32_t)mf->vregs.data[v0].spill_slot)));

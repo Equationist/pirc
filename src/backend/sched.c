@@ -1312,120 +1312,82 @@ static uint64_t sched_step_gp_live_back(const MInst *ins, const PirTargetSpec *t
     return (live & ~def) | use;
 }
 
-/* Compute conservative live-out GP mask for block b directly from its post-frame
- * instructions (MOP_BLOCK / MOP_JTABLE targets, RET exits, and fallthrough) so
- * liveness remains 100% exact even after shrink-wrapping shifts block indices
- * without rewriting MBlock::succs. */
-static uint64_t sched_block_live_out(const MFunc *mf, const SchedArchDesc *desc,
-                                     uint32_t b, const uint64_t *live_in) {
+/* Live GP registers required by control-flow targets of instruction `ins`
+ * (branch target blocks, jump-table targets, or function return values). */
+static uint64_t sched_inst_branch_live_out(const MFunc *mf, const SchedArchDesc *desc,
+                                           const MInst *ins, const uint64_t *live_in) {
     uint32_t nb = mf->blocks.len;
-    const MBlock *blk = &mf->blocks.data[b];
     uint64_t lo = 0u;
-    MOpcode last_op = MI_NOP;
-    bool has_ret = false;
-
-    for (uint32_t k = 0u; k < blk->insts.len; ++k) {
-        const MInst *ins = &blk->insts.data[k];
-        if (ins->op == MI_NOP) continue;
-        last_op = ins->op;
-        if (ins->op == MI_RV32_RET || ins->op == MI_PPC_RET || ins->op == MI_T2_RET) {
-            has_ret = true;
-        }
-        for (uint8_t m = 0u; m < ins->op_count; ++m) {
-            if (ins->ops[m].kind == MOP_BLOCK) {
-                uint32_t s = ins->ops[m].u.block_id;
-                if (s < nb) lo |= live_in[s];
-            } else if (ins->ops[m].kind == MOP_JTABLE) {
-                uint32_t jid = ins->ops[m].u.jtable_id;
-                if (jid < mf->jtables.len) {
-                    const MJTable *jt = &mf->jtables.data[jid];
-                    if (jt->default_blk < nb) lo |= live_in[jt->default_blk];
-                    for (uint32_t e = 0u; e < jt->num_entries; ++e) {
-                        if (jt->targets[e] < nb) lo |= live_in[jt->targets[e]];
-                    }
+    if (ins->op == MI_RV32_RET || ins->op == MI_PPC_RET || ins->op == MI_T2_RET) {
+        lo |= (desc->ret_gp_mask & desc->rename_gp_mask);
+    }
+    for (uint8_t m = 0u; m < ins->op_count; ++m) {
+        if (ins->ops[m].kind == MOP_BLOCK) {
+            uint32_t s = ins->ops[m].u.block_id;
+            if (s < nb) lo |= live_in[s];
+        } else if (ins->ops[m].kind == MOP_JTABLE) {
+            uint32_t jid = ins->ops[m].u.jtable_id;
+            if (jid < mf->jtables.len) {
+                const MJTable *jt = &mf->jtables.data[jid];
+                if (jt->default_blk < nb) lo |= live_in[jt->default_blk];
+                for (uint32_t e = 0u; e < jt->num_entries; ++e) {
+                    if (jt->targets[e] < nb) lo |= live_in[jt->targets[e]];
                 }
             }
         }
     }
+    return lo;
+}
 
-    if (has_ret) {
-        lo |= (desc->ret_gp_mask & desc->rename_gp_mask);
+/* Fallthrough GP liveness at the end of block b (0 if block ends in an unconditional
+ * terminator; otherwise live_in[b + 1]). */
+static uint64_t sched_block_fallthrough_live_out(const MFunc *mf, uint32_t b,
+                                                 const uint64_t *live_in) {
+    uint32_t nb = mf->blocks.len;
+    if (b + 1u >= nb) return 0u;
+    const MBlock *blk = &mf->blocks.data[b];
+    MOpcode last_op = MI_NOP;
+    for (uint32_t k = blk->insts.len; k-- > 0u; ) {
+        if (blk->insts.data[k].op != MI_NOP) {
+            last_op = blk->insts.data[k].op;
+            break;
+        }
     }
-
     bool no_fallthrough = (last_op == MI_RV32_J || last_op == MI_RV32_RET ||
                            last_op == MI_RV32_UNIMP || last_op == MI_RV32_SWITCH_TBL ||
                            last_op == MI_PPC_B || last_op == MI_PPC_RET ||
                            last_op == MI_PPC_TRAP || last_op == MI_PPC_SWITCH_TBL ||
                            last_op == MI_T2_B || last_op == MI_T2_RET ||
                            last_op == MI_T2_TRAP || last_op == MI_T2_SWITCH_TBL);
-    if (!no_fallthrough && b + 1u < nb) {
-        lo |= live_in[b + 1u];
-    }
-    return lo;
+    return no_fallthrough ? 0u : live_in[b + 1u];
 }
 
-/* Exact conservative backward dataflow for GP liveness across MFunc blocks.
- * Fills out_live_out[b] for every block b in [0, mf->blocks.len). */
+/* Exact conservative backward dataflow for GP liveness across MFunc blocks,
+ * honoring mid-block conditional branches (e.g. post-RA switch tail-duplication)
+ * directly at their instruction position so subsequent defs cannot kill live branch-out regs. */
 static void sched_compute_gp_liveness(const MFunc *mf, const SchedArchDesc *desc,
-                                      uint64_t *out_live_out) {
+                                      uint64_t *out_live_in) {
     uint32_t nb = mf->blocks.len;
     if (nb == 0u) return;
-
-    uint64_t *blk_use = (uint64_t *)calloc(nb, sizeof(uint64_t));
-    uint64_t *blk_def = (uint64_t *)calloc(nb, sizeof(uint64_t));
-    uint64_t *live_in = (uint64_t *)calloc(nb, sizeof(uint64_t));
-    if (!blk_use || !blk_def || !live_in) abort();
-
-    for (uint32_t b = 0u; b < nb; ++b) {
-        const MBlock *blk = &mf->blocks.data[b];
-        uint64_t gen = 0u, kill = 0u;
-        for (uint32_t k = blk->insts.len; k-- > 0u; ) {
-            const MInst *ins = &blk->insts.data[k];
-            uint64_t u = 0u, d = 0u;
-            SchedNode nd;
-            if (desc->analyze(ins, mf->target, &nd)) {
-                u = nd.use_mask & desc->rename_gp_mask;
-                d = nd.def_mask & desc->rename_gp_mask;
-            } else {
-                for (uint8_t m = 0u; m < ins->op_count; ++m) {
-                    if (ins->ops[m].kind != MOP_PREG) continue;
-                    MPReg r = ins->ops[m].u.preg;
-                    if (r >= 64u) continue;
-                    uint64_t bbit = UINT64_C(1) << r;
-                    if ((bbit & desc->rename_gp_mask) == 0u) continue;
-                    if (ins->ops[m].is_use) u |= bbit;
-                }
-                if (ins->is_call) {
-                    d |= desc->call_clobber_gp_mask & desc->rename_gp_mask;
-                    u |= desc->call_arg_gp_mask & desc->rename_gp_mask;
-                }
-            }
-            gen  = (gen & ~d) | u;
-            kill = (kill | d) & ~u;
-        }
-        blk_use[b] = gen;
-        blk_def[b] = kill;
-        out_live_out[b] = 0u;
-        live_in[b]      = blk_use[b];
-    }
 
     bool changed = true;
     while (changed) {
         changed = false;
         for (uint32_t b = nb; b-- > 0u; ) {
-            uint64_t lo = sched_block_live_out(mf, desc, b, live_in);
-            uint64_t li = blk_use[b] | (lo & ~blk_def[b]);
-            if (lo != out_live_out[b] || li != live_in[b]) {
-                out_live_out[b] = lo;
-                live_in[b]      = li;
+            const MBlock *blk = &mf->blocks.data[b];
+            uint64_t live = sched_block_fallthrough_live_out(mf, b, out_live_in);
+            for (uint32_t k = blk->insts.len; k-- > 0u; ) {
+                const MInst *ins = &blk->insts.data[k];
+                if (ins->op == MI_NOP) continue;
+                live |= sched_inst_branch_live_out(mf, desc, ins, out_live_in);
+                live  = sched_step_gp_live_back(ins, mf->target, desc, live);
+            }
+            if (live != out_live_in[b]) {
+                out_live_in[b] = live;
                 changed = true;
             }
         }
     }
-
-    free(blk_use);
-    free(blk_def);
-    free(live_in);
 }
 
 /* Post-RA intra-region anti-dependency (WAR/WAW) renaming using any caller/window-saved
@@ -1612,11 +1574,11 @@ void pir_sched_run(MFunc *mf) {
     uint32_t nb = mf->blocks.len;
     if (nb == 0u) return;
 
-    uint64_t *live_out = NULL;
+    uint64_t *live_in = NULL;
     if (desc->rename_cand_mask != 0u) {
-        live_out = (uint64_t *)calloc(nb, sizeof(uint64_t));
-        if (!live_out) abort();
-        sched_compute_gp_liveness(mf, desc, live_out);
+        live_in = (uint64_t *)calloc(nb, sizeof(uint64_t));
+        if (!live_in) abort();
+        sched_compute_gp_liveness(mf, desc, live_in);
     }
 
     for (uint32_t b = 0u; b < nb; ++b) {
@@ -1634,11 +1596,13 @@ void pir_sched_run(MFunc *mf) {
                 rlen++;
             }
             if (rlen >= 3u) {
-                if (live_out) {
-                    uint64_t live_after = live_out[b];
+                if (live_in) {
+                    uint64_t live_after = sched_block_fallthrough_live_out(mf, b, live_in);
                     for (uint32_t k = ninst; k-- > i + rlen; ) {
-                        live_after = sched_step_gp_live_back(&blk->insts.data[k],
-                                                             mf->target, desc, live_after);
+                        const MInst *ins = &blk->insts.data[k];
+                        if (ins->op == MI_NOP) continue;
+                        live_after |= sched_inst_branch_live_out(mf, desc, ins, live_in);
+                        live_after  = sched_step_gp_live_back(ins, mf->target, desc, live_after);
                     }
                     sched_rename_anti_deps(&blk->insts.data[i], nodes, rlen,
                                            desc, mf->target, live_after);
@@ -1649,5 +1613,5 @@ void pir_sched_run(MFunc *mf) {
         }
     }
 
-    free(live_out);
+    free(live_in);
 }

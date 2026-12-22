@@ -20,7 +20,7 @@ DEPFLAGS    := -MMD -MP
 COMMON_SRCS   := src/common/arena.c src/common/diag.c
 TARGET_SRCS   := src/target/target.c src/target/abi_sysv_x64.c src/target/abi_aapcs64.c src/target/abi_win64.c src/target/abi_rv32.c src/target/abi_rv64.c src/target/abi_ppc32.c src/target/abi_ppc64.c src/target/abi_avr.c src/target/abi_m68k.c src/target/abi_sparc32.c src/target/abi_sparc64.c src/target/abi_mips32.c src/target/abi_mips64.c src/target/abi_s390x.c src/target/abi_arm32.c src/target/abi_i386.c src/target/abi_xtensa.c
 ANALYSIS_SRCS := src/analysis/cfg.c src/analysis/dom.c src/analysis/loops.c src/analysis/alias.c
-IR_SRCS       := src/ir/lexer.c src/ir/parser.c src/ir/printer.c src/ir/verify.c
+IR_SRCS       := src/ir/lexer.c src/ir/parser.c src/ir/printer.c src/ir/verify.c src/ir/merge.c
 LOWER_SRCS    := src/lower/lower.c src/lower/exceptions.c src/lower/varargs.c src/lower/cabi.c \
                  src/lower/aggregates.c src/lower/wide_int.c src/lower/soft_float.c src/lower/simd.c src/lower/legalize.c
 OPT_SRCS      := src/opt/opt.c src/opt/inline.c src/opt/simplify_cfg.c src/opt/mem2reg.c src/opt/gvn.c \
@@ -106,7 +106,7 @@ TEST_M0_SAN := $(BUILD_DIR)/test_m0_ir_san
 TEST_M1     := $(BUILD_DIR)/test_m1_cfg_dom
 TEST_M1_SAN := $(BUILD_DIR)/test_m1_cfg_dom_san
 
-.PHONY: all suite release release-macos-arm64 release-linux-x64 release-musl-x64 release-checksums clean pirld pirld-san test-ld test test-m0 test-m1 test-m0-san test-m1-san test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-debug test-rv32 test-rv32ec test-rv64 test-ppc32 test-ppc64 test-ppc64be test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-arm-variants test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-z80 test-stm8 test-mos65 test-i8086 test-pic24 test-windows test-uefi test-freebsd test-openbsd test-direct-obj test-target-matrix test-frontend-qemu-matrix test-embedded-frontends test-portability test-portability-arch test-san test-san-core test-roundtrip test-verifier-neg bench cc-pir f77-pir test-f77 bootstrap test-c99 test-c17 ada-pir test-ada test-acvc83 bench-ada selfhost-ada zig-pir test-zig blaise-pir test-blaise fpc-pir test-fpc hare-pir test-hare c2-pir test-c2 c3-pir test-c3 nim-pir test-nim v-pir test-v m2-pir test-m2 o7-pir test-o7 p5-pir test-p5 a68-pir test-a68 pl1-pir test-pl1 basic-pir test-basic cobol-pir test-cobol dmd-pir test-dmd fbc-pir test-fbc pirboot pirboot-san test-pirboot
+.PHONY: all suite release release-macos-arm64 release-linux-x64 release-musl-x64 release-checksums clean pirld pirld-san test-ld test test-m0 test-m1 test-m0-san test-m1-san test-interp test-m3 test-m4 test-m5 test-lto test-m6 test-m7 test-m8 test-debug test-rv32 test-rv32ec test-rv64 test-ppc32 test-ppc64 test-ppc64be test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-arm-variants test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-z80 test-stm8 test-mos65 test-i8086 test-pic24 test-windows test-uefi test-freebsd test-openbsd test-direct-obj test-target-matrix test-frontend-qemu-matrix test-embedded-frontends test-portability test-portability-arch test-san test-san-core test-roundtrip test-verifier-neg bench cc-pir f77-pir test-f77 bootstrap test-c99 test-c17 ada-pir test-ada test-acvc83 bench-ada selfhost-ada zig-pir test-zig blaise-pir test-blaise fpc-pir test-fpc hare-pir test-hare c2-pir test-c2 c3-pir test-c3 nim-pir test-nim v-pir test-v m2-pir test-m2 o7-pir test-o7 p5-pir test-p5 a68-pir test-a68 pl1-pir test-pl1 basic-pir test-basic cobol-pir test-cobol dmd-pir test-dmd fbc-pir test-fbc pirboot pirboot-san test-pirboot
 
 all: $(BIN) $(LD_BIN)
 
@@ -197,6 +197,9 @@ test-m4: $(BIN_SAN)
 
 test-m5: $(BIN_SAN)
 	sh tests/run_m5_tests.sh ./$(BIN_SAN)
+
+test-lto: $(BIN_SAN)
+	sh tests/run_lto_tests.sh ./$(BIN_SAN)
 
 test-m6: $(BIN_SAN)
 	sh tests/run_m6_tests.sh ./$(BIN_SAN)
@@ -318,7 +321,7 @@ test-m0-san: $(TEST_M0_SAN)
 test-m1-san: $(TEST_M1_SAN)
 	./$(TEST_M1_SAN)
 
-SAN_CORE_TARGETS := test-m0-san test-m1-san test-roundtrip test-verifier-neg test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-debug test-ld
+SAN_CORE_TARGETS := test-m0-san test-m1-san test-roundtrip test-verifier-neg test-interp test-m3 test-m4 test-m5 test-lto test-m6 test-m7 test-m8 test-debug test-ld
 SAN_ARCH_TARGETS := test-rv32 test-rv32ec test-rv64 test-ppc32 test-ppc64 test-ppc64be test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-arm-variants test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-z80 test-stm8 test-mos65 test-i8086 test-pic24 test-windows test-uefi test-freebsd test-openbsd
 
 test-san-core: $(BIN_SAN) $(SAN_CORE_TARGETS)
@@ -350,6 +353,7 @@ test: $(BIN) $(LD_BIN) test-m0 test-m1
 	sh tests/run_m3_tests.sh ./$(BIN)
 	sh tests/run_m4_tests.sh ./$(BIN)
 	sh tests/run_m5_tests.sh ./$(BIN)
+	sh tests/run_lto_tests.sh ./$(BIN)
 	sh tests/run_m6_tests.sh ./$(BIN)
 	PIRC=./$(BIN) bash tests/c_abi_conformance/run_c_abi.sh
 	sh tests/run_m8_tests.sh ./$(BIN)

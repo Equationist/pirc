@@ -297,7 +297,7 @@ static void pir_common_init_cc1(const char *host_default) {
   init_ty_for_target();
 }
 
-void run_assembler(const char *input, const char *output) {
+void run_assembler_multi(StringArray *inputs, const char *output) {
   StringArray arr = {0};
   strarray_push(&arr, resolve_pirc());
   if (opt_pir_target && opt_pir_target[0] && strcmp(opt_pir_target, "generic") != 0) {
@@ -310,11 +310,18 @@ void run_assembler(const char *input, const char *output) {
   }
   strarray_push(&arr, opt_pir_opt_level == 0 ? "-O0" : opt_pir_opt_level == 1 ? "-O1" : opt_pir_opt_level == 2 ? "-O2" : "-O3");
   strarray_push(&arr, "-c");
-  strarray_push(&arr, input);
+  for (int i = 0; i < inputs->len; i++)
+    strarray_push(&arr, inputs->data[i]);
   strarray_push(&arr, "-o");
   strarray_push(&arr, output);
   strarray_push(&arr, NULL);
   run_subprocess(arr.data);
+}
+
+void run_assembler(const char *input, const char *output) {
+  StringArray one = {0};
+  strarray_push(&one, input);
+  run_assembler_multi(&one, output);
 }
 
 #endif

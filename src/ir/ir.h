@@ -11,6 +11,7 @@
 #include <stdint.h>
 
 #include "common/arena.h"
+#include "common/diag.h"
 #include "common/vec.h"
 
 /* =========================================================================
@@ -1094,6 +1095,10 @@ static inline void pir_module_destroy(PirModule *m) {
     PIR_VEC_FREE(&m->dbg_recs);
     pir_arena_destroy(&m->arena);
 }
+
+/* Merge translation unit `src` (with index `tu_index >= 1`) into `dst` (PIR-level LTO). */
+bool pir_module_merge(PirModule *dst, const PirModule *src,
+                      uint32_t tu_index, PirDiag *diag);
 
 /* =========================================================================
  * 8. Compact Type & Opcode Predicates

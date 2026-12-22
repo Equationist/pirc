@@ -1405,10 +1405,25 @@ static void isel_inst(S390xISelCtx *c, PirInstId iid, const PirInst *inst) {
             MVReg dst = c->val_vreg[inst->results[0]];
             MVReg a   = mat_op(c, &inst->operands[0], loc);
             MVReg b   = mat_op(c, &inst->operands[1], loc);
-            MVReg cv  = mat_op(c, &inst->operands[2], loc);
+            const PirOperand *opc = &inst->operands[2];
+            uint32_t fma_sub = 0u;
+            if (opc->kind == PIR_OPER_VAL && opc->u.val < c->fn->values.len) {
+                PirValueId fv = s390_canon(c, opc->u.val);
+                const PirInst *nd = c->val_def[fv];
+                if (nd && nd->op == PIR_OP_FNEG) {
+                    PirInstId nid = (PirInstId)(nd - c->fn->insts.data);
+                    if (c->skip_inst[nid]) {
+                        opc = &nd->operands[0];
+                        fma_sub = 1u;
+                    }
+                }
+            }
+            MVReg cv  = mat_op(c, opc, loc);
             emit(c, minst_make_2(MI_COPY, w, loc, mop_vreg_def(dst), mop_vreg_use(cv)));
-            emit(c, minst_make_3(MI_T2_FMADD, w, loc,
-                mop_vreg_defuse(dst), mop_vreg_use(a), mop_vreg_use(b)));
+            MInst fm = minst_make_3(MI_T2_FMADD, w, loc,
+                mop_vreg_defuse(dst), mop_vreg_use(a), mop_vreg_use(b));
+            fm.aux_id = fma_sub;
+            emit(c, fm);
             break;
         }
 
@@ -1901,7 +1916,7 @@ static void s390_prescan_fusion(S390xISelCtx *c) {
         }
     }
 
-    /* Mark PTR_ADD whose uses are strictly LOAD/STORE. */
+    /* Mark PTR_ADD whose uses are strictly LOAD/STORE, and fuse FNEG(c) into FMA -> msdbr/msebr. */
     bool *used_by_ptradd = (bool *)calloc(nv, sizeof(bool));
     if (!used_by_ptradd) abort();
     for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
@@ -1910,6 +1925,19 @@ static void s390_prescan_fusion(S390xISelCtx *c) {
             uint32_t idx = blk->insts.data[j];
             if (c->ia.inst_fused && c->ia.inst_fused[idx]) continue;
             const PirInst *ins = &fn->insts.data[idx];
+            if (ins->op == PIR_OP_FMA && ins->ty.kind == PIR_TYPE_SCALAR &&
+                ins->operand_count == 3u && ins->operands[2].kind == PIR_OPER_VAL &&
+                ins->operands[2].u.val < nv) {
+                PirValueId fv = s390_canon(c, ins->operands[2].u.val);
+                const PirInst *nd = c->val_def[fv];
+                if (nd && nd->op == PIR_OP_FNEG && c->val_def_blk[fv] == b &&
+                    c->use_count[fv] == 1u) {
+                    PirInstId nid = (PirInstId)(nd - fn->insts.data);
+                    if (!(c->ia.inst_fused && c->ia.inst_fused[nid])) {
+                        c->skip_inst[nid] = true;
+                    }
+                }
+            }
             if (ins->op == PIR_OP_PTR_ADD && ins->operands[0].kind == PIR_OPER_VAL &&
                 ins->operands[0].u.val < nv) {
                 used_by_ptradd[s390_canon(c, ins->operands[0].u.val)] = true;

@@ -240,13 +240,16 @@ if [ -n "$RVCC" ]; then
         FAIL=$((FAIL + 1))
     fi
 
-    # RVV 1.0 (128-bit rvv, 256-bit rvv256, 512-bit rvv512) + vector FMA live QEMU verification
-    echo "[RV64 gate] Checking RVV 128/256/512-bit (--caps=rvv/rvv256/rvv512) & FMA..."
-    for vf in tests/hir_exec/42_x64_avx512_fma_bmi2.pir tests/opt/46_loopvec_avx2_avx512_fma.pir tests/opt/53_stride2_interleave_and_f77_vec.pir; do
+    # RVV 1.0 (128-bit rvv, 256-bit rvv256, 512-bit rvv512) + vector FMA + Phase 7C strided/vwmacc/min-max live QEMU verification
+    echo "[RV64 gate] Checking RVV 128/256/512-bit (--caps=rvv/rvv256/rvv512) & FMA/strided/vwmacc..."
+    for vf in tests/hir_exec/42_x64_avx512_fma_bmi2.pir tests/opt/46_loopvec_avx2_avx512_fma.pir tests/opt/53_stride2_interleave_and_f77_vec.pir tests/opt/opt_phase7c_rvv_strided_wmacc_select.pir tests/opt/opt_phase7c_wide256_slp_and_stride2.pir; do
         [ -f "$vf" ] || continue
         vbase="$(basename "$vf" .pir)"
         for cap in rvv rvv256 rvv512; do
-            for opt in -O0 -O2; do
+            for opt in -O0 -O2 -O3; do
+                if [ "$opt" = "-O3" ] && [ "$vbase" != "opt_phase7c_rvv_strided_wmacc_select" ] && [ "$vbase" != "opt_phase7c_wide256_slp_and_stride2" ]; then
+                    continue
+                fi
                 vasm="$TMP_DIR/${vbase}_${cap}_${opt#-}.s"
                 vobj="$TMP_DIR/${vbase}_${cap}_${opt#-}_s.o"
                 velf="$TMP_DIR/${vbase}_${cap}_${opt#-}_s.elf"
@@ -295,6 +298,17 @@ if [ -n "$RVCC" ]; then
         PASS=$((PASS + 1))
     else
         echo "FAIL: RV64 --caps=rvv512 -O2 did not emit expected 512-bit RVV vfmacc.vv / vsetvli"
+        FAIL=$((FAIL + 1))
+    fi
+    if grep -q 'vlse8\.v' "$TMP_DIR/opt_phase7c_rvv_strided_wmacc_select_rvv_O3.s" && \
+       grep -q 'vwmacc\.vx' "$TMP_DIR/opt_phase7c_rvv_strided_wmacc_select_rvv_O3.s" && \
+       grep -q 'vmin\.vv' "$TMP_DIR/opt_phase7c_rvv_strided_wmacc_select_rvv_O3.s" && \
+       grep -q 'vmax\.vv' "$TMP_DIR/opt_phase7c_rvv_strided_wmacc_select_rvv_O3.s" && \
+       grep -q 'CMOV' "$TMP_DIR/opt_phase7c_rvv_strided_wmacc_select_rvv_O3.s"; then
+        echo "  RVV Phase 7C (vlse8.v / vwmacc.vx / vmin.vv / vmax.vv / CMOV) PASS"
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL: RV64 --caps=rvv -O3 missing expected Phase 7C RVV instructions"
         FAIL=$((FAIL + 1))
     fi
 fi

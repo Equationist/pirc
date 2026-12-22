@@ -15,6 +15,8 @@
 # Env knobs:
 #   ARCH=aarch64|x86_64   Target architecture (default: host arch)
 #   OPT=-O2|-O3           Optimization level (default: -O3)
+#   CAPS=...              Optional PIRC --caps profile (e.g., x86-64-v3)
+#   LTO=0|1               Enable PIR cross-TU LTO merging for pirc (default: 0)
 #   BENCHES=all|...       Space-separated subset (default: all)
 
 set -euo pipefail
@@ -29,6 +31,8 @@ PIRC="${PIRC:-$ROOT/build/pirc}"
 F77_PIR="${F77_PIR:-$ROOT/frontends/f77-pir/f77-pir}"
 F77_RT="${F77_RT:-$ROOT/frontends/f77-pir/build/libf77rt.a}"
 OPT="${OPT:--O3}"
+CAPS="${CAPS:-}"
+LTO="${LTO:-0}"
 BENCHES="${BENCHES:-all}"
 UP="$SUITE_DIR/.upstream"
 
@@ -124,27 +128,44 @@ compile_f77_bench() {
 
     case "$cname" in
         pirc)
-            for s in "${srcs[@]}"; do
-                idx=$((idx + 1))
-                local pir="$odir/f_${idx}.pir"
-                local obj="$odir/f_${idx}.o"
-                "$F77_PIR" "$s" -o "$pir" 2>"$TMPB/cerr.txt" || return 1
-                "$PIRC" --target="$TARGET" "$OPT" -c "$pir" -o "$obj" 2>"$TMPB/cerr.txt" || return 1
+            if [ "$LTO" = "1" ]; then
+                local pirs=()
+                for s in "${srcs[@]}"; do
+                    idx=$((idx + 1))
+                    local pir="$odir/f_${idx}.pir"
+                    "$F77_PIR" "$s" -o "$pir" 2>"$TMPB/cerr.txt" || return 1
+                    pirs+=("$pir")
+                done
+                local obj="$odir/merged_lto.o"
+                "$PIRC" --target="$TARGET" ${CAPS:+--caps="$CAPS"} "$OPT" -c "${pirs[@]}" -o "$obj" 2>"$TMPB/cerr.txt" || return 1
                 objs+=("$obj")
-            done
+            else
+                for s in "${srcs[@]}"; do
+                    idx=$((idx + 1))
+                    local pir="$odir/f_${idx}.pir"
+                    local obj="$odir/f_${idx}.o"
+                    "$F77_PIR" "$s" -o "$pir" 2>"$TMPB/cerr.txt" || return 1
+                    "$PIRC" --target="$TARGET" ${CAPS:+--caps="$CAPS"} "$OPT" -c "$pir" -o "$obj" 2>"$TMPB/cerr.txt" || return 1
+                    objs+=("$obj")
+                done
+            fi
             cc ${CC_ARCH_FLAGS[@]+"${CC_ARCH_FLAGS[@]}"} "${objs[@]}" "$TMPB/f77_timer.o" "$F77_RT_LINK" -lm -o "$out_bin" 2>"$TMPB/cerr.txt" || return 1
             ;;
         flang)
-            "$FLANG" "$OPT" -ffixed-form "${srcs[@]}" "$TMPB/f77_timer.o" -lm -o "$out_bin" 2>"$TMPB/cerr.txt" || return 1
+            local extra=()
+            if [ "$CAPS" = "x86-64-v3" ] && [ "$ARCH" = "x86_64" ]; then extra=(-march=x86-64-v3); fi
+            "$FLANG" ${extra[@]+"${extra[@]}"} "$OPT" -ffixed-form "${srcs[@]}" "$TMPB/f77_timer.o" -lm -o "$out_bin" 2>"$TMPB/cerr.txt" || return 1
             ;;
         gfortran)
-            "$GFORTRAN" "$OPT" -std=legacy -ffixed-form -fallow-argument-mismatch -w \
+            local extra=()
+            if [ "$CAPS" = "x86-64-v3" ] && [ "$ARCH" = "x86_64" ]; then extra=(-march=x86-64-v3); fi
+            "$GFORTRAN" ${extra[@]+"${extra[@]}"} "$OPT" -std=legacy -ffixed-form -fallow-argument-mismatch -w \
                 "${srcs[@]}" "$TMPB/f77_timer.o" -lm -o "$out_bin" 2>"$TMPB/cerr.txt" || return 1
             ;;
     esac
 }
 
-echo "=== Mainframe Fortran 77 Benchmark Suite (arch=${ARCH}, opt=${OPT}) ==="
+echo "=== Mainframe Fortran 77 Benchmark Suite (arch=${ARCH}, opt=${OPT}, caps=${CAPS:-default}, lto=${LTO}) ==="
 echo "  pirc    : $("$PIRC" --version)"
 echo "  flang   : ${FLANG:-none}"
 echo "  gfortran: ${GFORTRAN:-none}"

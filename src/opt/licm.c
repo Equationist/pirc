@@ -3675,7 +3675,7 @@ static bool unsw_try_one_loop(PirModule *mod, PirFunction *fn, const PirTargetSp
         UNSW_MAX_ARMS      = 7u,
         UNSW_MAX_LIVE_OUTS = 16u,
         UNSW_MAX_SW_TOTAL  = 260u,
-        UNSW_MAX_FN_INSTS  = 1800u
+        UNSW_MAX_FN_INSTS  = 8192u
     };
 
     PirLoop *lp = &li->loops.data[lidx];
@@ -3715,7 +3715,8 @@ static bool unsw_try_one_loop(PirModule *mod, PirFunction *fn, const PirTargetSp
 
     bool tight_gpr = (target != NULL && target->caps.alloc_gpr > 0u &&
                       target->caps.alloc_gpr <= 8u);
-    uint32_t max_br_insts = tight_gpr ? 45u : 80u;
+    bool has_simd  = (target != NULL && target->caps.max_simd_bits >= 128u);
+    uint32_t max_br_insts = tight_gpr ? 45u : (has_simd ? 180u : 80u);
     uint32_t max_sw_insts = tight_gpr ? 45u : 80u;
     bool allow_switch = (target != NULL && target->ptr_bytes >= 4u && target->caps.has_switch);
 
@@ -4261,10 +4262,10 @@ static bool unsw_try_one_loop(PirModule *mod, PirFunction *fn, const PirTargetSp
 }
 
 bool pir_opt_loop_unswitch(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) {
-    if (!fn || fn->blocks.len < 2u || fn->insts.len > 1500u) return false;
+    if (!fn || fn->blocks.len < 2u || fn->insts.len > 4096u) return false;
     bool overall_changed = false;
 
-    for (uint32_t unsw_cnt = 0u; unsw_cnt < 4u && fn->insts.len <= 1500u; ++unsw_cnt) {
+    for (uint32_t unsw_cnt = 0u; unsw_cnt < 8u && fn->insts.len <= 8192u; ++unsw_cnt) {
         PirCfg cfg;
         PirDom dom;
         PirLoopInfo li;

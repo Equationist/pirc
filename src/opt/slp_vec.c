@@ -25,7 +25,7 @@
 
 #include "lower/lower.h"
 
-#define SLP_MAX_VF    4u
+#define SLP_MAX_VF    8u
 #define SLP_MAX_NODES 64u
 #define SLP_MAX_DEPTH 12u
 
@@ -83,9 +83,27 @@ typedef struct {
     bool                *pos_replaced;
 } SlpCtx;
 
-static bool slp_vec_for_scalar(const PirTargetSpec *target, PirType ty,
-                               uint32_t *out_vf, uint32_t *out_eb, PirVecType *out_vt) {
+static bool slp_vec_for_scalar_bits(const PirTargetSpec *target, PirType ty,
+                                    uint32_t vec_bits, uint32_t *out_vf,
+                                    uint32_t *out_eb, PirVecType *out_vt) {
     if (ty.kind != PIR_TYPE_SCALAR) return false;
+    if (vec_bits == 256u) {
+        if (!target || target->caps.max_simd_bits < 256u) return false;
+        if (ty.u.scalar == PIR_SCALAR_F64) { *out_vf = 4u; *out_eb = 8u; *out_vt = PIR_VEC_V4F64; return true; }
+        if (ty.u.scalar == PIR_SCALAR_F32) {
+            if (!target->caps.has_hw_vec_f32) return false;
+            *out_vf = 8u; *out_eb = 4u; *out_vt = PIR_VEC_V8F32; return true;
+        }
+        if (ty.u.scalar == PIR_SCALAR_I32) { *out_vf = 8u; *out_eb = 4u; *out_vt = PIR_VEC_V8I32; return true; }
+        if (ty.u.scalar == PIR_SCALAR_I64) { *out_vf = 4u; *out_eb = 8u; *out_vt = PIR_VEC_V4I64; return true; }
+        return false;
+    }
+    if (vec_bits == 64u) {
+        if (ty.u.scalar == PIR_SCALAR_F32 && target && target->caps.has_hw_vec_f32) {
+            *out_vf = 2u; *out_eb = 4u; *out_vt = PIR_VEC_V2F32; return true;
+        }
+        return false;
+    }
     if (ty.u.scalar == PIR_SCALAR_F64) {
         *out_vf = 2u; *out_eb = 8u; *out_vt = PIR_VEC_V2F64; return true;
     }
@@ -185,7 +203,7 @@ static bool slp_op_is_legal(const PirTargetSpec *target, const PirInst *ins,
                (op == PIR_OP_FMA && target && target->caps.has_hw_vec_fma);
     }
     if (op == PIR_OP_MUL) {
-        if (vt == PIR_VEC_V2I64 && target && !target->caps.has_hw_vec_i64_mul) return false;
+        if ((vt == PIR_VEC_V2I64 || vt == PIR_VEC_V4I64) && target && !target->caps.has_hw_vec_i64_mul) return false;
         return true;
     }
     return op == PIR_OP_ADD || op == PIR_OP_SUB ||
@@ -1163,7 +1181,7 @@ static bool slp_commit_block(SlpCtx *ctx, const int32_t *root_ids, uint32_t nroo
     return true;
 }
 
-static bool slp_try_store_seeds_width(SlpCtx *ctx, bool allow_v2f32) {
+static bool slp_try_store_seeds_width(SlpCtx *ctx, uint32_t vec_bits) {
     const PirBlock *blk = &ctx->fn->blocks.data[ctx->bid];
 
     for (uint32_t p0 = 0u; p0 < ctx->ninst; ++p0) {
@@ -1174,15 +1192,7 @@ static bool slp_try_store_seeds_width(SlpCtx *ctx, bool allow_v2f32) {
         }
         uint32_t vf = 0u, eb = 0u;
         PirVecType vt = PIR_VEC_NONE;
-        if (allow_v2f32) {
-            if (s0->ty.kind != PIR_TYPE_SCALAR || s0->ty.u.scalar != PIR_SCALAR_F32 ||
-                !ctx->target || !ctx->target->caps.has_hw_vec_f32) {
-                continue;
-            }
-            vf = 2u; eb = 4u; vt = PIR_VEC_V2F32;
-        } else {
-            if (!slp_vec_for_scalar(ctx->target, s0->ty, &vf, &eb, &vt)) continue;
-        }
+        if (!slp_vec_for_scalar_bits(ctx->target, s0->ty, vec_bits, &vf, &eb, &vt)) continue;
 
         SlpAddr a0;
         if (!slp_decompose_addr(ctx->mod, ctx->fn, s0->operands[1], &a0)) continue;
@@ -1280,8 +1290,11 @@ static bool slp_try_store_seeds_width(SlpCtx *ctx, bool allow_v2f32) {
 }
 
 static bool slp_try_store_seeds(SlpCtx *ctx) {
-    if (slp_try_store_seeds_width(ctx, false)) return true;
-    return slp_try_store_seeds_width(ctx, true);
+    if (ctx->target && ctx->target->caps.max_simd_bits >= 256u) {
+        if (slp_try_store_seeds_width(ctx, 256u)) return true;
+    }
+    if (slp_try_store_seeds_width(ctx, 128u)) return true;
+    return slp_try_store_seeds_width(ctx, 64u);
 }
 
 /* Collect leaves of an associative ADD / FADD [fast] tree rooted at `val` inside block `bid`.
@@ -1335,7 +1348,10 @@ static bool slp_try_reduction_seeds(SlpCtx *ctx) {
 
         uint32_t vf = 0u, eb = 0u;
         PirVecType vt = PIR_VEC_NONE;
-        if (!slp_vec_for_scalar(ctx->target, ins->ty, &vf, &eb, &vt)) continue;
+        uint32_t try_bits[2] = { 256u, 128u };
+        uint32_t bstart = (ctx->target && ctx->target->caps.max_simd_bits >= 256u) ? 0u : 1u;
+        for (uint32_t bi = bstart; bi < 2u; ++bi) {
+        if (!slp_vec_for_scalar_bits(ctx->target, ins->ty, try_bits[bi], &vf, &eb, &vt)) continue;
 
         PirOperand leaves[32];
         uint32_t   nleaves = 0u;
@@ -1390,6 +1406,7 @@ static bool slp_try_reduction_seeds(SlpCtx *ctx) {
             memset(&dummy_ptr, 0, sizeof(dummy_ptr));
             return slp_commit_block(ctx, root_ids, ngroups, (uint32_t)p, lane_ext, false,
                                     dummy_ptr, 0u, ins->results[0], ins->op, rflags);
+        }
         }
     }
     return false;

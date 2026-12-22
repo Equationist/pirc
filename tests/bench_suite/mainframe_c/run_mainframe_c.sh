@@ -12,6 +12,7 @@
 #   ARCH=aarch64|x86_64   Target architecture (default: host arch)
 #   OPT=-O2|-O3           Optimization level (default: -O3)
 #   CAPS=...              Optional PIRC --caps profile (e.g., x86-64-v3)
+#   LTO=0|1               Enable -flto for cc-pir, clang, and gcc (default: 0)
 #   BENCHES=all|...       Space-separated subset (default: all)
 #   OUT_TSV=path          Output TSV file (default: tests/bench_suite/results/mainframe_c_<arch>.tsv)
 
@@ -27,6 +28,7 @@ PIRC="${PIRC:-$ROOT/build/pirc}"
 CC_PIR="${CC_PIR:-$ROOT/frontends/cc-pir/cc-pir}"
 OPT="${OPT:--O3}"
 CAPS="${CAPS:-}"
+LTO="${LTO:-0}"
 BENCHES="${BENCHES:-all}"
 UP="$SUITE_DIR/.upstream"
 
@@ -214,43 +216,51 @@ compile_and_link() {
     local idx=0
     local odir="$TMPB/obj_${cname}_$(basename "$out_bin")"
     mkdir -p "$odir"
+    local lto_flag=()
+    if [ "$LTO" = "1" ]; then lto_flag=(-flto); fi
     for s in "${srcs[@]}"; do
         idx=$((idx + 1))
         local obj="$odir/f_${idx}.o"
         case "$cname" in
             pirc)
                 "$CC_PIR" ${CC_PIR_ARCH_FLAGS[@]+"${CC_PIR_ARCH_FLAGS[@]}"} \
-                    --pirc="$PIRC" "$OPT" ${CAPS:+--caps="$CAPS"} ${cflags[@]+"${cflags[@]}"} -c "$s" -o "$obj" 2>"$TMPB/cerr.txt" || return 1
+                    --pirc="$PIRC" "$OPT" ${CAPS:+--caps="$CAPS"} ${lto_flag[@]+"${lto_flag[@]}"} \
+                    ${cflags[@]+"${cflags[@]}"} -c "$s" -o "$obj" 2>"$TMPB/cerr.txt" || return 1
                 ;;
             clang)
                 local extra=()
                 if [ "$CAPS" = "x86-64-v3" ] && [ "$ARCH" = "x86_64" ]; then extra=(-march=x86-64-v3); fi
                 "$CLANG" ${CLANG_ARCH_FLAGS[@]+"${CLANG_ARCH_FLAGS[@]}"} ${extra[@]+"${extra[@]}"} \
-                    "$OPT" ${cflags[@]+"${cflags[@]}"} -c "$s" -o "$obj" 2>"$TMPB/cerr.txt" || return 1
+                    "$OPT" ${lto_flag[@]+"${lto_flag[@]}"} ${cflags[@]+"${cflags[@]}"} -c "$s" -o "$obj" 2>"$TMPB/cerr.txt" || return 1
                 ;;
             gcc)
                 local extra=()
                 if [ "$CAPS" = "x86-64-v3" ] && [ "$ARCH" = "x86_64" ]; then extra=(-march=x86-64-v3); fi
                 "$GCC" ${GCC_ARCH_FLAGS[@]+"${GCC_ARCH_FLAGS[@]}"} ${extra[@]+"${extra[@]}"} \
-                    "$OPT" ${cflags[@]+"${cflags[@]}"} -c "$s" -o "$obj" 2>"$TMPB/cerr.txt" || return 1
+                    "$OPT" ${lto_flag[@]+"${lto_flag[@]}"} ${cflags[@]+"${cflags[@]}"} -c "$s" -o "$obj" 2>"$TMPB/cerr.txt" || return 1
                 ;;
         esac
         objs+=("$obj")
     done
 
-    # Link with native system C compiler driver
+    # Link with native system C compiler driver (or cc-pir driver when LTO=1 merges PIR objects)
     local linker="${CLANG:-cc}"
     if [ "$cname" = "gcc" ] && [ -n "$GCC" ]; then linker="$GCC"; fi
     if [ "$cname" = "pirc" ]; then
-        "$linker" ${CLANG_ARCH_FLAGS[@]+"${CLANG_ARCH_FLAGS[@]}"} "${objs[@]}" -lm -o "$out_bin" 2>"$TMPB/cerr.txt" || return 1
+        if [ "$LTO" = "1" ]; then
+            "$CC_PIR" ${CC_PIR_ARCH_FLAGS[@]+"${CC_PIR_ARCH_FLAGS[@]}"} \
+                --pirc="$PIRC" "$OPT" ${CAPS:+--caps="$CAPS"} -flto "${objs[@]}" -lm -o "$out_bin" 2>"$TMPB/cerr.txt" || return 1
+        else
+            "$linker" ${CLANG_ARCH_FLAGS[@]+"${CLANG_ARCH_FLAGS[@]}"} "${objs[@]}" -lm -o "$out_bin" 2>"$TMPB/cerr.txt" || return 1
+        fi
     elif [ "$cname" = "clang" ]; then
-        "$CLANG" ${CLANG_ARCH_FLAGS[@]+"${CLANG_ARCH_FLAGS[@]}"} "${objs[@]}" -lm -o "$out_bin" 2>"$TMPB/cerr.txt" || return 1
+        "$CLANG" ${CLANG_ARCH_FLAGS[@]+"${CLANG_ARCH_FLAGS[@]}"} ${lto_flag[@]+"${lto_flag[@]}"} "${objs[@]}" -lm -o "$out_bin" 2>"$TMPB/cerr.txt" || return 1
     else
-        "$GCC" ${GCC_ARCH_FLAGS[@]+"${GCC_ARCH_FLAGS[@]}"} "${objs[@]}" -lm -o "$out_bin" 2>"$TMPB/cerr.txt" || return 1
+        "$GCC" ${GCC_ARCH_FLAGS[@]+"${GCC_ARCH_FLAGS[@]}"} ${lto_flag[@]+"${lto_flag[@]}"} "${objs[@]}" -lm -o "$out_bin" 2>"$TMPB/cerr.txt" || return 1
     fi
 }
 
-echo "=== Mainframe C Benchmark Suite (arch=${ARCH}, opt=${OPT}, caps=${CAPS:-default}) ==="
+echo "=== Mainframe C Benchmark Suite (arch=${ARCH}, opt=${OPT}, caps=${CAPS:-default}, lto=${LTO}) ==="
 echo "  pirc : $("$PIRC" --version)"
 echo "  clang: ${CLANG:-none}"
 echo "  gcc  : ${GCC:-none}"

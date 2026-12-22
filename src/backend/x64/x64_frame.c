@@ -212,7 +212,7 @@ static bool x64_flags_dead_after_in_blk(const MInst *insts, uint32_t len, uint32
             case MI_X64_CMP_RR: case MI_X64_CMP_RI:
             case MI_X64_CMP_RM: case MI_X64_CMP_RM_IDX:
             case MI_X64_CMP_MI: case MI_X64_CMP_MI_IDX:
-            case MI_X64_TEST_RR: case MI_X64_TEST_RI:
+            case MI_X64_TEST_RR: case MI_X64_TEST_RI: case MI_X64_BT_RR:
             case MI_X64_ADD_RR: case MI_X64_ADD_RI: case MI_X64_SUB_RR: case MI_X64_SUB_RI:
             case MI_X64_AND_RR: case MI_X64_AND_RI: case MI_X64_OR_RR:  case MI_X64_OR_RI:
             case MI_X64_XOR_RR: case MI_X64_XOR_RI:
@@ -584,10 +584,9 @@ static void x64_cisc_fold_block(MBlock *blk) {
                 }
             }
 
-            /* B4. FP load + arithmetic/compare folding. */
+            /* B4. FP load + arithmetic/compare folding (2-op SSE2 and 3-op VEX/FMA3). */
             if ((ld->op == MI_X64_MOVX_RM || ld->op == MI_X64_MOVX_RM_IDX) &&
-                (ld->width == 4u || ld->width == 8u) && ld->aux_lane2 == 0u &&
-                ld->ops[0].kind == MOP_PREG &&
+                ld->aux_lane2 == 0u && ld->ops[0].kind == MOP_PREG &&
                 ((ld->op == MI_X64_MOVX_RM &&
                   (ld->ops[1].kind == MOP_PREG || ld->ops[1].kind == MOP_SYM) &&
                   ld->ops[2].kind == MOP_IMM) ||
@@ -595,7 +594,9 @@ static void x64_cisc_fold_block(MBlock *blk) {
                   ld->ops[2].kind == MOP_PREG && ld->ops[3].kind == MOP_IMM))) {
                 MPReg x_s = ld->ops[0].u.preg;
                 bool is_idx = (ld->op == MI_X64_MOVX_RM_IDX);
-                if (x64_is_foldable_fp_rr(nx->op, ld->width) &&
+                if ((ld->width == 4u || ld->width == 8u) &&
+                    x64_is_foldable_fp_rr(nx->op, ld->width) &&
+                    nx->op_count == 2u &&
                     nx->ops[0].kind == MOP_PREG && nx->ops[1].kind == MOP_PREG &&
                     nx->ops[1].u.preg == x_s && nx->ops[0].u.preg != x_s &&
                     x64_xmm_dead_after_in_blk(insts, len, j + 1u, x_s)) {
@@ -606,6 +607,48 @@ static void x64_cisc_fold_block(MBlock *blk) {
                             nx->ops[0], ld->ops[1], ld->ops[2]);
                     fm.aux_id    = (uint32_t)nx->op;
                     fm.aux_width = ld->aux_width;
+                    *ld = fm;
+                    nx->op = MI_NOP; nx->op_count = 0u;
+                    changed = true;
+                    j++;
+                    continue;
+                }
+                if ((ld->width == 4u || ld->width == 8u) &&
+                    x64_is_foldable_fp_rr(nx->op, ld->width) &&
+                    nx->op_count == 3u &&
+                    nx->ops[0].kind == MOP_PREG && nx->ops[1].kind == MOP_PREG &&
+                    nx->ops[2].kind == MOP_PREG &&
+                    nx->ops[2].u.preg == x_s && nx->ops[1].u.preg != x_s &&
+                    (nx->ops[0].u.preg == x_s ||
+                     x64_xmm_dead_after_in_blk(insts, len, j + 1u, x_s))) {
+                    MInst fm = is_idx
+                        ? minst_make_5(MI_X64_FP_RM_IDX, ld->width, nx->loc_idx,
+                            nx->ops[0], nx->ops[1], ld->ops[1], ld->ops[2], ld->ops[3])
+                        : minst_make_4(MI_X64_FP_RM, ld->width, nx->loc_idx,
+                            nx->ops[0], nx->ops[1], ld->ops[1], ld->ops[2]);
+                    fm.aux_id    = (uint32_t)nx->op;
+                    fm.aux_width = ld->aux_width;
+                    *ld = fm;
+                    nx->op = MI_NOP; nx->op_count = 0u;
+                    changed = true;
+                    j++;
+                    continue;
+                }
+                if (nx->op == MI_X64_VFMADD213 && nx->op_count == 3u &&
+                    nx->width == ld->width &&
+                    nx->ops[0].kind == MOP_PREG && nx->ops[1].kind == MOP_PREG &&
+                    nx->ops[2].kind == MOP_PREG &&
+                    nx->ops[2].u.preg == x_s && nx->ops[0].u.preg != x_s &&
+                    nx->ops[1].u.preg != x_s &&
+                    x64_xmm_dead_after_in_blk(insts, len, j + 1u, x_s)) {
+                    MInst fm = is_idx
+                        ? minst_make_5(MI_X64_VFMADD213_RM_IDX, nx->width, nx->loc_idx,
+                            nx->ops[0], nx->ops[1], ld->ops[1], ld->ops[2], ld->ops[3])
+                        : minst_make_4(MI_X64_VFMADD213_RM, nx->width, nx->loc_idx,
+                            nx->ops[0], nx->ops[1], ld->ops[1], ld->ops[2]);
+                    fm.aux_id    = nx->aux_id;
+                    fm.aux_width = nx->aux_width;
+                    fm.aux_lane2 = is_idx ? ld->aux_width : 0u;
                     *ld = fm;
                     nx->op = MI_NOP; nx->op_count = 0u;
                     changed = true;
@@ -713,6 +756,7 @@ static bool x64_sw_inst_allowed(const MInst *ins, bool allow_branch) {
         case MI_X64_CMP_RI:
         case MI_X64_TEST_RR:
         case MI_X64_TEST_RI:
+        case MI_X64_BT_RR:
         case MI_X64_SETCC:
         case MI_X64_CMOVCC:
         case MI_X64_MOVX_RR:
@@ -1129,11 +1173,94 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                               &prologue_blk, &first_early_blk);
     mf->x64_prologue_blk = prologue_blk;
 
+    /* Compute exact forward dataflow of upper-YMM/ZMM dirtiness so `vzeroupper` is ONLY
+     * emitted before calls/exits reachable from a wide (>16B) vector instruction, and never
+     * redundantly emitted after a call that already cleared upper YMM bits. */
+    bool *ymm_dirty_in = NULL;
+    if (mf->x64_uses_wide_vec && mf->blocks.len > 0u) {
+        uint32_t nb = mf->blocks.len;
+        ymm_dirty_in = (bool *)calloc(nb, sizeof(bool));
+        if (!ymm_dirty_in) abort();
+        if (mf->pir_fn) {
+            for (uint32_t pi = 0u; pi < mf->pir_fn->param_count; ++pi) {
+                PirType pty = mf->pir_fn->params[pi].type;
+                if (pty.kind == PIR_TYPE_VECTOR && pir_vec_bits(pty.u.vec) > 128u) {
+                    ymm_dirty_in[0] = true;
+                    break;
+                }
+            }
+        }
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (uint32_t bi = 0u; bi < nb; ++bi) {
+                bool dirty = ymm_dirty_in[bi];
+                const MBlock *mb = &mf->blocks.data[bi];
+                bool ended_uncond = false;
+                for (uint32_t ji = 0u; ji < mb->insts.len; ++ji) {
+                    const MInst *mi = &mb->insts.data[ji];
+                    if (mi->op == MI_NOP) continue;
+                    if (mi->op == MI_X64_VZEROUPPER) {
+                        dirty = false;
+                        continue;
+                    }
+                    if (mi->op == MI_X64_CALL || mi->op == MI_X64_CALL_IND ||
+                        (is_darwin && mi->op == MI_X64_TLS_ADDR)) {
+                        dirty = (mi->aux_width != 0u);
+                        continue;
+                    }
+                    if (mi->width >= 32u) {
+                        dirty = true;
+                    }
+                    if (mi->op == MI_X64_JMP && mi->op_count >= 1u && mi->ops[0].kind == MOP_BLOCK) {
+                        uint32_t tb = mi->ops[0].u.block_id;
+                        if (dirty && tb < nb && !ymm_dirty_in[tb]) {
+                            ymm_dirty_in[tb] = true;
+                            changed = true;
+                        }
+                        ended_uncond = true;
+                    } else if (mi->op == MI_X64_JCC && mi->op_count >= 2u && mi->ops[1].kind == MOP_BLOCK) {
+                        uint32_t tb = mi->ops[1].u.block_id;
+                        if (dirty && tb < nb && !ymm_dirty_in[tb]) {
+                            ymm_dirty_in[tb] = true;
+                            changed = true;
+                        }
+                    } else if (mi->op == MI_X64_SWITCH_TBL && mi->op_count >= 2u &&
+                               mi->ops[1].kind == MOP_JTABLE) {
+                        const MJTable *jt = &mf->jtables.data[mi->ops[1].u.jtable_id];
+                        if (dirty) {
+                            if (jt->default_blk < nb && !ymm_dirty_in[jt->default_blk]) {
+                                ymm_dirty_in[jt->default_blk] = true;
+                                changed = true;
+                            }
+                            for (uint32_t e = 0u; e < jt->num_entries; ++e) {
+                                uint32_t tb = jt->targets[e];
+                                if (tb < nb && !ymm_dirty_in[tb]) {
+                                    ymm_dirty_in[tb] = true;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        ended_uncond = true;
+                    } else if (mi->op == MI_X64_RET || mi->op == MI_X64_TAIL_JMP ||
+                               mi->op == MI_X64_TAIL_JMP_IND || mi->op == MI_X64_UD2) {
+                        ended_uncond = true;
+                    }
+                }
+                if (dirty && !ended_uncond && bi + 1u < nb && !ymm_dirty_in[bi + 1u]) {
+                    ymm_dirty_in[bi + 1u] = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+
     /* 3. Rewrite every block: prepend prologue in prologue_blk, expand pseudo-ops,
      *    expand epilogue before RET (except in early_ret blocks). */
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
         MBlock *blk = &mf->blocks.data[b];
         MInstVec out = {0};
+        bool blk_ymm_dirty = ymm_dirty_in ? ymm_dirty_in[b] : false;
 
         if (b == prologue_blk) {
             uint32_t ploc = 0u;
@@ -1239,6 +1366,11 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
 
             if (ins.op == MI_NOP) {
                 continue;
+            }
+            if (ins.op == MI_X64_VZEROUPPER) {
+                blk_ymm_dirty = false;
+            } else if (ins.width >= 32u) {
+                blk_ymm_dirty = true;
             }
             if (ins.op == MI_COPY) {
                 MPReg d = ins.ops[0].u.preg;
@@ -1346,7 +1478,8 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                 }
                 continue;
             }
-            if (ins.op == MI_X64_VFMADD213_RM && ins.op_count >= 4u && ins.ops[2].kind == MOP_SLOT) {
+            if ((ins.op == MI_X64_VFMADD213_RM || ins.op == MI_X64_FP_RM) &&
+                ins.op_count >= 4u && ins.ops[2].kind == MOP_SLOT) {
                 uint32_t sid = ins.ops[2].u.slot_id;
                 int64_t off = mf->slots.data[sid].fp_offset + ins.ops[3].u.imm;
                 bool is_al_slot = (need_stack_realign && mf->slots.data[sid].align > 16u);
@@ -1373,6 +1506,7 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                         PIR_VEC_PUSH(&out, ins);
                     }
                 }
+                if (ins.width >= 32u) blk_ymm_dirty = true;
                 continue;
             }
             if ((ins.op == MI_X64_ALU_RM || ins.op == MI_X64_CMP_RM ||
@@ -1526,8 +1660,11 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
             }
             if ((ins.op == MI_X64_CALL || ins.op == MI_X64_CALL_IND ||
                  (is_darwin && ins.op == MI_X64_TLS_ADDR)) &&
-                mf->x64_uses_wide_vec && ins.aux_width == 0u) {
-                PIR_VEC_PUSH(&out, minst_make(MI_X64_VZEROUPPER, 0u, loc));
+                mf->x64_uses_wide_vec) {
+                if (blk_ymm_dirty && ins.aux_width == 0u) {
+                    PIR_VEC_PUSH(&out, minst_make(MI_X64_VZEROUPPER, 0u, loc));
+                }
+                blk_ymm_dirty = (ins.aux_width != 0u);
             }
             if (ins.op == MI_X64_RET || ins.op == MI_X64_TAIL_JMP || ins.op == MI_X64_TAIL_JMP_IND) {
                 if (b >= first_early_blk && b < prologue_blk && ins.op == MI_X64_RET) {
@@ -1535,7 +1672,7 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                     continue;
                 }
                 bool keep_wide = (ins.op == MI_X64_RET) ? mf->x64_ret_wide_vec : (ins.aux_width != 0u);
-                if (mf->x64_uses_wide_vec && !keep_wide) {
+                if (mf->x64_uses_wide_vec && blk_ymm_dirty && !keep_wide) {
                     PIR_VEC_PUSH(&out, minst_make(MI_X64_VZEROUPPER, 0u, loc));
                 }
                 if (omit_fp) {
@@ -1591,6 +1728,7 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
         blk->insts = out;
         x64_cisc_fold_block(blk);
     }
+    free(ymm_dirty_in);
 
     /* Generalized post-RA switch dispatch tail-duplication (BTB specialization). */
     static const PirMirTailDupOps X64_TAIL_DUP_OPS = {

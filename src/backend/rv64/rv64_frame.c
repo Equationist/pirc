@@ -507,7 +507,8 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
             if (ins->op == MI_NOP) continue;
 
             /* Eliminate self-MV / self-FMV / self-COPY. */
-            if ((ins->op == MI_RV32_MV || ins->op == MI_RV32_FMV_RR || ins->op == MI_COPY) && ins->op_count >= 2u &&
+            if (((ins->op == MI_RV32_MV && ins->op_count == 2u) ||
+                 ins->op == MI_RV32_FMV_RR || ins->op == MI_COPY) && ins->op_count >= 2u &&
                 ins->ops[0].kind == MOP_PREG && ins->ops[1].kind == MOP_PREG &&
                 ins->ops[0].u.preg == ins->ops[1].u.preg) {
                 ins->op = MI_NOP;
@@ -638,11 +639,20 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                             }
                             break;
                         case MI_RV32_MV:
-                            if (ins->ops[1].kind == MOP_PREG && !rv32_is_fp_preg(ins->ops[1].u.preg)) {
+                            if (ins->op_count == 2u && ins->ops[1].kind == MOP_PREG &&
+                                !rv32_is_fp_preg(ins->ops[1].u.preg)) {
                                 uint32_t snum = rv32_reg_num(ins->ops[1].u.preg) & 31u;
                                 new_sext = sext32_known[snum];
                                 new_c    = const_known[snum];
                                 new_v    = const_val[snum];
+                            } else if (ins->op_count == 5u && sext32_known[dnum]) {
+                                if (ins->ops[1].kind == MOP_IMM) {
+                                    int64_t iv = ins->ops[1].u.imm;
+                                    new_sext = (iv >= INT32_MIN && iv <= INT32_MAX);
+                                } else if (ins->ops[1].kind == MOP_PREG &&
+                                           !rv32_is_fp_preg(ins->ops[1].u.preg)) {
+                                    new_sext = sext32_known[rv32_reg_num(ins->ops[1].u.preg) & 31u];
+                                }
                             }
                             break;
                         case MI_RV32_ADD: case MI_RV32_ADDI: case MI_RV32_SUB:
@@ -696,7 +706,7 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
         /* Pass B: Immediate single-use MV forwarding (e.g. mv t4, sp; add a5, t4, a5 -> add a5, sp, a5). */
         for (uint32_t j = 0u; j + 1u < blk->insts.len; ++j) {
             MInst *m0 = &blk->insts.data[j];
-            if (m0->op != MI_RV32_MV || m0->op_count < 2u ||
+            if (m0->op != MI_RV32_MV || m0->op_count != 2u ||
                 m0->ops[0].kind != MOP_PREG || m0->ops[1].kind != MOP_PREG) continue;
             MPReg rd = m0->ops[0].u.preg;
             MPReg rs = m0->ops[1].u.preg;
@@ -772,7 +782,8 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
         /* Pass C: Eliminate pure defs whose destination preg is overwritten before any read in this block. */
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             MInst *ins = &blk->insts.data[j];
-            if (ins->op != MI_RV32_LI && ins->op != MI_RV32_MV && ins->op != MI_RV32_FMV_RR &&
+            if (ins->op != MI_RV32_LI && !(ins->op == MI_RV32_MV && ins->op_count == 2u) &&
+                ins->op != MI_RV32_FMV_RR &&
                 ins->op != MI_RV32_ADDI && ins->op != MI_RV32_ADD && ins->op != MI_RV32_SUB &&
                 ins->op != MI_RV32_SLLI && ins->op != MI_RV32_SRLI && ins->op != MI_RV32_SRAI &&
                 ins->op != MI_RV32_ANDI && ins->op != MI_RV32_ORI && ins->op != MI_RV32_XORI &&

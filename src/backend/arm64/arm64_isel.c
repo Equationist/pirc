@@ -2099,7 +2099,7 @@ static bool try_match_mem_addr(ISelCtx *c, const PirOperand *ptr_op, uint8_t wid
 static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
     if (c->inst_fused[iid]) return true;
     const PirInst *inst = &c->fn->insts.data[iid];
-    if (inst->op != PIR_OP_SELECT) {
+    if (inst->op != PIR_OP_SELECT && inst->op != PIR_OP_BR) {
         c->last_flags_cmp_id = PIR_INVALID_ID;
     }
     uint32_t loc = inst->loc_idx;
@@ -2999,6 +2999,7 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
             emit_scalar_int_cmp_flags(c, inst, loc);
             emit(c, minst_make_2(MI_A64_CSET, 4u, loc,
                 mop_vreg_def(dst0), mop_cond(pir_isel_icmp_to_mcond(inst->op))));
+            c->last_flags_cmp_id = iid;
             return true;
         }
 
@@ -3017,6 +3018,7 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
             MCond sc;
             if (fcmp_single_cond(inst->op, &sc)) {
                 emit(c, minst_make_2(MI_A64_CSET, 4u, loc, mop_vreg_def(dst0), mop_cond(sc)));
+                c->last_flags_cmp_id = iid;
             } else if (inst->op == PIR_OP_FCMP_ONE) {
                 /* Ordered AND not equal: (mi || gt) */
                 MVReg t1 = new_gp(c, 4u), t2 = new_gp(c, 4u);
@@ -4031,17 +4033,19 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
             uint32_t true_mblk  = prepare_branch_edge(c, &inst->targets[0], loc);
             uint32_t false_mblk = prepare_branch_edge(c, &inst->targets[1], loc);
 
-            /* Check if condition came from a fused cmp_* / fcmp_* in the same block! */
+            /* Check if condition came from a fused or live-flags cmp_* / fcmp_* in the same block! */
             bool fused = false;
             if (inst->operands[0].kind == PIR_OPER_VAL) {
                 PirValueId cv = inst->operands[0].u.val;
                 const PirValueDef *vd = &c->fn->values.data[cv];
+                bool live_flags = (vd->def_inst != PIR_INVALID_ID &&
+                                   vd->def_inst == c->last_flags_cmp_id);
                 if (vd->def_inst != PIR_INVALID_ID && vd->def_block == cur_pir_blk &&
-                    c->inst_fused[vd->def_inst]) {
+                    (c->inst_fused[vd->def_inst] || live_flags)) {
                     const PirInst *ci = &c->fn->insts.data[vd->def_inst];
                     if (ci->op >= PIR_OP_CMP_EQ && ci->op <= PIR_OP_CMP_GE_U) {
                         bool emitted_cbz = false;
-                        if ((ci->op == PIR_OP_CMP_EQ || ci->op == PIR_OP_CMP_NE) &&
+                        if (!live_flags && (ci->op == PIR_OP_CMP_EQ || ci->op == PIR_OP_CMP_NE) &&
                             ci->ty.kind == PIR_TYPE_SCALAR && ci->operand_count == 2u) {
                             uint32_t cbits = pir_scalar_bits(ci->ty.u.scalar, 8u);
                             bool is_ptr = (ci->ty.u.scalar == PIR_SCALAR_PTR);
@@ -4063,12 +4067,12 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                             }
                         }
                         if (!emitted_cbz) {
-                            emit_scalar_int_cmp_flags(c, ci, loc);
+                            if (!live_flags) emit_scalar_int_cmp_flags(c, ci, loc);
                             emit(c, minst_make_2(MI_A64_BCOND, 4u, loc,
                                 mop_cond(pir_isel_icmp_to_mcond(ci->op)), mop_block(true_mblk)));
                         }
                         fused = true;
-                    } else if (ci->op >= PIR_OP_ADD_OVF_S && ci->op <= PIR_OP_MUL_OVF_U) {
+                    } else if (!live_flags && ci->op >= PIR_OP_ADD_OVF_S && ci->op <= PIR_OP_MUL_OVF_U) {
                         MVReg dv = (ci->results[0] != PIR_INVALID_ID) ? c->val_vreg[ci->results[0]] : new_gp(c, pir_type_vreg_bytes(ci->ty));
                         MCond ov_cond = emit_scalar_ovf_core(c, ci->op, ci->ty, &ci->operands[0], &ci->operands[1], dv, 0u, loc, false);
                         emit(c, minst_make_2(MI_A64_BCOND, 4u, loc, mop_cond(ov_cond), mop_block(true_mblk)));
@@ -4076,10 +4080,12 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                     } else if (ci->op >= PIR_OP_FCMP_OEQ && ci->op <= PIR_OP_FCMP_UGE) {
                         MCond fc_cond;
                         if (fcmp_single_cond(ci->op, &fc_cond)) {
-                            MVReg fa = mat_op(c, &ci->operands[0], loc);
-                            MVReg fb = mat_op(c, &ci->operands[1], loc);
-                            emit(c, minst_make_2(MI_A64_FCMP, pir_type_vreg_bytes(ci->ty), loc,
-                                mop_vreg_use(fa), mop_vreg_use(fb)));
+                            if (!live_flags) {
+                                MVReg fa = mat_op(c, &ci->operands[0], loc);
+                                MVReg fb = mat_op(c, &ci->operands[1], loc);
+                                emit(c, minst_make_2(MI_A64_FCMP, pir_type_vreg_bytes(ci->ty), loc,
+                                    mop_vreg_use(fa), mop_vreg_use(fb)));
+                            }
                             emit(c, minst_make_2(MI_A64_BCOND, 4u, loc,
                                 mop_cond(fc_cond), mop_block(true_mblk)));
                             fused = true;
