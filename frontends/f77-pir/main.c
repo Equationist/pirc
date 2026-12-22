@@ -78,7 +78,7 @@ static int uselongints = NO;	/* YES => tyint = TYLONG */
 int uselonglong = NO;		/* YES => tyint = TYLONG; adjust typesizes for 64-bit ints */
 int addftnsrc = NO;		/* Include ftn source in output */
 int usedefsforcommon = NO;	/* Use #defines for common reference */
-int forcedouble = YES;		/* force real functions to double */
+int forcedouble = -1;		/* force real functions to double (-1 = target default) */
 int dneg = NO;			/* f77 treatment of unary minus */
 int Ansi = YES;
 int def_equivs = YES;
@@ -282,6 +282,8 @@ set_externs(Void)
 
     pir_init_target_info();
     pir_sync_target_typesizes();
+    if (forcedouble < 0)
+	forcedouble = pir_target_default_forcedouble();
     if (wordalign)
 	typealign[TYDREAL] = typealign[TYDCOMPLEX] = typealign[TYREAL];
     szleng = typesize[TYLONG];
@@ -431,9 +433,9 @@ show_help(char *progname)
 	       "  -o <file.pir>      Write PIR output to <file.pir>\n"
 	       "  --target=<triple>  Emit .target \"<triple>\" directive\n"
 	       "  --no-noalias       Disable Fortran noalias parameter attributes\n"
-	       "  --fast-fp          Emit [fast] FP flags (enables FMA contraction & FP vector reductions)\n"
-	       "  --strict-fp        Disable [fast] FP contraction/reassociation (default)\n"
-	       "  -R                 Return REAL functions as f32 (default: f64)\n"
+	       "  --fast-fp          Emit [fast] FP flags (default; enables FMA & FP vector reductions)\n"
+	       "  --strict-fp        Disable [fast] FP contraction/reassociation\n"
+	       "  -R / -!R           Return REAL functions as f32 (-R) vs f64 (-!R; auto per target)\n"
 	       "  -r8                Promote REAL to DOUBLE PRECISION\n"
 	       "  -u                 Implicit none (undeclared variables are errors)\n"
 	       "  -a / -!a           Automatic (stack, default) vs static local variables\n"

@@ -16,6 +16,7 @@
  */
 
 #include "backend/mir.h"
+#include "target/target.h"
 
 #include <stdlib.h>
 
@@ -452,6 +453,56 @@ static inline uint64_t arm32_cond_cmp_clobber_mask(const MInst *ins) {
         }
     }
     return 0u;
+}
+
+/* Match adjacent 32-bit 8-byte-aligned even-register pair for ARM32 LDRD / STRD (ARMv5TE+):
+ *   - Rt must be even (r0, r2, r4, r6, r8, r10), Rt2 == Rt + 1 (ARMv5TE/v6/v7 A32 requirement)
+ *   - offset in [-255, +255]
+ *   - proven 8-byte alignment (SP-relative with off % 8 == 0, or aux_width >= 8 && off % 8 == 0)
+ *   - for LDRD: Rn != Rt && Rn != Rt2 (safe across ARMv5TE, ARMv6, and ARMv7-A) */
+static inline bool arm32_match_ldrd_strd(const PirTargetSpec *target,
+                                         const MInst *a, const MInst *b,
+                                         bool *out_is_ld, MPReg *out_rt,
+                                         MPReg *out_rn, int64_t *out_off) {
+    if (!pir_arm_has_ldrd(target)) return false;
+    if ((a->op != MI_T2_LD && a->op != MI_T2_ST) || a->op != b->op) return false;
+    if (a->width != 4u || b->width != 4u || a->is_volatile || b->is_volatile) return false;
+    if (a->op_count < 3u || b->op_count < 3u) return false;
+    if (a->ops[0].kind != MOP_PREG || a->ops[1].kind != MOP_PREG || a->ops[2].kind != MOP_IMM ||
+        b->ops[0].kind != MOP_PREG || b->ops[1].kind != MOP_PREG || b->ops[2].kind != MOP_IMM) {
+        return false;
+    }
+    MPReg rn = a->ops[1].u.preg;
+    if (rn != b->ops[1].u.preg || rn == T2_PC) return false;
+
+    int64_t o1 = a->ops[2].u.imm;
+    int64_t o2 = b->ops[2].u.imm;
+    const MInst *lo_i = NULL, *hi_i = NULL;
+    if (o2 == o1 + 4) {
+        lo_i = a; hi_i = b;
+    } else if (o1 == o2 + 4) {
+        lo_i = b; hi_i = a;
+    } else {
+        return false;
+    }
+
+    int64_t off = lo_i->ops[2].u.imm;
+    if (off < -255 || off > 255 || (off & 7) != 0) return false;
+    if (rn != T2_SP && lo_i->aux_width < 8u) return false;
+
+    MPReg rt  = lo_i->ops[0].u.preg;
+    MPReg rt2 = hi_i->ops[0].u.preg;
+    uint32_t rtn = t2_reg_num(rt), rt2n = t2_reg_num(rt2);
+    if ((rtn & 1u) != 0u || rtn > 10u || rt2n != rtn + 1u) return false;
+
+    bool is_ld = (a->op == MI_T2_LD);
+    if (is_ld && (rn == rt || rn == rt2)) return false;
+
+    *out_is_ld = is_ld;
+    *out_rt    = rt;
+    *out_rn    = rn;
+    *out_off   = off;
+    return true;
 }
 
 #endif /* PIR_BACKEND_ARM32_COMMON_H */

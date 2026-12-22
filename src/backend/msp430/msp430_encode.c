@@ -766,10 +766,12 @@ static void encode_inst(MspEncCtx *ctx, const MFunc *mf, const MInst *ins) {
                     return;
                 }
             }
+            bool hi_zero = (ins->op == MI_AVR_SHRI && ins->aux_id == 1u);
             if (ins->op == MI_AVR_SHRI && s >= 8u) {
                 emit_f2_r(ctx, MSP_OP2_SWPB, false, d);
                 emit_f1_rr(ctx, MSP_OP_MOV, true, d, d);
                 s -= 8u;
+                hi_zero = true;
             } else if (ins->op == MI_AVR_SHLI && s >= 8u) {
                 emit_f2_r(ctx, MSP_OP2_SWPB, false, d);
                 emit_f1_ir(ctx, MSP_OP_AND, false, 0xFF00u, d);
@@ -778,6 +780,21 @@ static void encode_inst(MspEncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 emit_f2_r(ctx, MSP_OP2_SWPB, false, d);
                 emit_f2_r(ctx, MSP_OP2_SXT, false, d);
                 s -= 8u;
+            }
+            if (hi_zero && s == 7u) {
+                /* u8 >> 7: rla.b (add.b d, d) -> C=bit7; clr d; adc d (3 cyc vs 14!). */
+                emit_f1_rr(ctx, MSP_OP_ADD, true, d, d);
+                emit_clr(ctx, d);
+                emit_adc(ctx, d);
+                return;
+            }
+            if (hi_zero && s >= 4u && s <= 6u) {
+                for (uint32_t k = 0u; k < (8u - s); ++k) {
+                    emit_rla(ctx, d);
+                }
+                emit_f2_r(ctx, MSP_OP2_SWPB, false, d);
+                emit_f1_rr(ctx, MSP_OP_MOV, true, d, d);
+                return;
             }
             for (uint32_t k = 0u; k < s; ++k) {
                 if (ins->op == MI_AVR_SHLI) {

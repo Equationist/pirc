@@ -18,6 +18,7 @@
  */
 
 #include "backend/backend.h"
+#include "backend/asm_common.h"
 #include "backend/isel_common.h"
 #include "backend/mips64/mips64_common.h"
 
@@ -169,6 +170,24 @@ static void mips64_opt_divrem_hilo(MFunc *mf) {
             }
         }
     }
+}
+
+static bool mips64_td_forbid_disp(const MInst *ins) {
+    return ins->op == MI_RV32_CALL || ins->op == MI_RV32_CALL_IND ||
+           ins->op == MI_RV32_RET || ins->op == MI_RV32_UNIMP ||
+           ins->op == MI_T2_BCI || ins->op == MI_T2_FBC;
+}
+
+static bool mips64_td_is_cond_br(const MInst *ins, uint32_t *tgt_op_idx) {
+    if (ins->op == MI_RV32_BCC && ins->op_count >= 4u && ins->ops[3].kind == MOP_BLOCK) {
+        if (tgt_op_idx) *tgt_op_idx = 3u;
+        return true;
+    }
+    return false;
+}
+
+static void mips64_td_invert_cond_br(MInst *ins) {
+    ins->ops[0].u.cond = pir_asm_invert_cond(ins->ops[0].u.cond);
 }
 
 bool pir_mips64_frame_lower(MFunc *mf, PirDiag *diag) {
@@ -404,5 +423,21 @@ bool pir_mips64_frame_lower(MFunc *mf, PirDiag *diag) {
 
     pir_mir_post_ra_opt(mf, &MIPS64_POST_RA_OPS);
     mips64_opt_divrem_hilo(mf);
+
+    static const PirMirTailDupOps MIPS64_TAIL_DUP_OPS = {
+        .op_jmp                = MI_RV32_J,
+        .op_switch_tbl         = MI_RV32_SWITCH_TBL,
+        .is_forbidden_disp     = mips64_td_forbid_disp,
+        .is_forbidden_guard    = mips64_td_forbid_disp,
+        .is_cond_br            = mips64_td_is_cond_br,
+        .invert_cond_br        = mips64_td_invert_cond_br,
+        .max_disp_insts        = 16u,
+        .max_guard_insts       = 6u,
+        .max_func_cloned_insts = 2400u,
+        .allow_cond_br_dup     = true,
+        .allow_two_guards      = false,
+    };
+    pir_mir_tail_dup_switches(mf, &MIPS64_TAIL_DUP_OPS);
+
     return true;
 }

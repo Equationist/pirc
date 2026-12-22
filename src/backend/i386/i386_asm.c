@@ -622,17 +622,12 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             const char *idx = gp32(ins->ops[0].u.preg);
             uint32_t jtid   = ins->ops[1].u.jtable_id;
             const MJTable *jt = &mf->jtables.data[jtid];
-            uint32_t def_b  = redir_blk(ctx, jt->default_blk);
-            fprintf(out, "\tcmp %s, %u\n", idx, jt->num_entries);
-            fprintf(out, "\tjae %sF%u_B%u\n", lp, mf->fn_index, def_b);
-            fprintf(out, "\tjmp dword ptr [%sF%u_JT%u + %s*4]\n", lp, mf->fn_index, jtid, idx);
-            fprintf(out, "\t.section .rodata\n\t.p2align 2\n");
-            fprintf(out, "%sF%u_JT%u:\n", lp, mf->fn_index, jtid);
-            for (uint32_t k = 0u; k < jt->num_entries; ++k) {
-                fprintf(out, "\t.long %sF%u_B%u\n", lp, mf->fn_index, redir_blk(ctx, jt->targets[k]));
+            if (!jt->skip_bounds_check) {
+                uint32_t def_b = redir_blk(ctx, jt->default_blk);
+                fprintf(out, "\tcmp %s, %u\n", idx, jt->num_entries);
+                fprintf(out, "\tjae %sF%u_B%u\n", lp, mf->fn_index, def_b);
             }
-            pir_asm_emit_section_directive(out, NULL, target, mf->pir_fn->section,
-                                           PIR_GSEG_DATA, false, false, true);
+            fprintf(out, "\tjmp dword ptr [%sF%u_JT%u + %s*4]\n", lp, mf->fn_index, jtid, idx);
             return;
         }
 
@@ -982,6 +977,19 @@ static bool i386_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
     pir_asm_emit_func_prologue(out, mod, target, mf, 4u, "@", pir_asm_x86_needs_sym_quote);
     i386_emit_blocks(ctx, mod, mf, blk_redir, blk_skip);
     pir_asm_emit_func_epilogue(out, mod, target, mf, pir_asm_x86_needs_sym_quote);
+    if (mf->jtables.len > 0u) {
+        const char *lp = pir_asm_lbl_pfx(target);
+        fprintf(out, "\t.section .rodata\n");
+        for (uint32_t j = 0u; j < mf->jtables.len; ++j) {
+            const MJTable *jt = &mf->jtables.data[j];
+            fprintf(out, "\t.p2align 2\n%sF%u_JT%u:\n", lp, mf->fn_index, j);
+            for (uint32_t k = 0u; k < jt->num_entries; ++k) {
+                fprintf(out, "\t.long %sF%u_B%u\n", lp, mf->fn_index, redir_blk(ctx, jt->targets[k]));
+            }
+        }
+        pir_asm_emit_section_directive(out, mod, target, mf->pir_fn->section,
+                                       PIR_GSEG_DATA, false, false, true);
+    }
     pir_asm_emit_const_pool(out, target, mf->fn_index, &ctx->fp_pool, "FC", NULL);
     pir_const_pool_free(&ctx->fp_pool);
 

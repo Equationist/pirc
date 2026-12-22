@@ -443,7 +443,7 @@ exit:
     ret %dst
 .endproc
 
-.proc export @memset (%dst: ptr, %c: i32, %n: i16) : ptr, cc "c", nounwind
+.proc export @memset (%dst: ptr, %c: i16, %n: i16) : ptr, cc "c", nounwind
 entry:
     %cb = trunc.i8 %c
     jmp loop(0)

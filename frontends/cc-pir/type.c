@@ -1619,6 +1619,7 @@ void _add_type(Node *node) {
   case ND_ROTR:
   case ND_FMIN:
   case ND_FMAX:
+  case ND_COPYSIGN:
     add_type(node->m.lhs);
     add_type(node->m.rhs);
     if (!node->ty)

@@ -2316,30 +2316,93 @@ package body Cg_Stmt is
                      end if;
                   end;
                else
-                  -- Wrap-safe loop when bound is dynamic or equals Type'Last / Type'First!
+                  -- For dynamic loops bounded by a live array object (A'Range / A'First..A'Last)
+                  -- on <=32-bit targets, use a canonical 2-block 0-based trip counter `k in 0 .. Len-1`
+                  -- with `Cur = Lo + k` (or `Hi - k` for reverse). This is 100% wrap-safe even at
+                  -- Type'Last / Type'First AND lets pirc GVN/BCE/unroll prove exact bounds & unroll!
                   declare
-                     Gt_Op : constant String := A83_Strings.Sel_Str (Is_Uns, "cmp_gt_u.", "cmp_gt_s.");
+                     Use_Zero_Based : constant Boolean :=
+                       Target_Ptr_Bytes (Ctx) <= 4
+                       and then not Is_Uns
+                       and then (To_String (PT) = "i32" or else To_String (PT) = "i16")
+                       and then VInfo.Lo_Arr_Key /= 0
+                       and then VInfo.Lo_Arr_Key = VInfo.Hi_Arr_Key
+                       and then VInfo.Lo_Arr_Dim = VInfo.Hi_Arr_Dim;
                   begin
-                     Emit_Inst (Ctx.E, Empty_C & " = " & Gt_Op & To_String (PT) & " " & To_String (Lo_R) & ", " & To_String (Hi_R));
-                     Emit_Term (Ctx.E, "br " & Empty_C & ", " & L_End & ", " & L_Body & "(" & To_String (Start_R) & ")");
+                     if Use_Zero_Based then
+                        declare
+                           PT_S  : constant String := To_String (PT);
+                           Ge_C  : constant String := Next_Reg (Ctx.E, "fge");
+                           Dif   : constant String := Next_Reg (Ctx.E, "fdif");
+                           Cnt1  : constant String := Next_Reg (Ctx.E, "fc1");
+                           Len_R : constant String := Next_Reg (Ctx.E, "flen");
+                           L_Hdr : constant String := Next_Label (Ctx.E, "for_h");
+                           K_Reg : constant String := Next_Reg (Ctx.E, "fk");
+                           Cmp_C : constant String := Next_Reg (Ctx.E, "fcmp");
+                        begin
+                           Emit_Inst (Ctx.E, Ge_C  & " = cmp_ge_s." & PT_S & " " & To_String (Hi_R) & ", " & To_String (Lo_R));
+                           Emit_Inst (Ctx.E, Dif   & " = sub." & PT_S & " " & To_String (Hi_R) & ", " & To_String (Lo_R));
+                           Emit_Inst (Ctx.E, Cnt1  & " = add." & PT_S & " " & Dif & ", 1");
+                           Emit_Inst (Ctx.E, Len_R & " = select." & PT_S & " " & Ge_C & ", " & Cnt1 & ", 0");
+                           Emit_Term (Ctx.E, "jmp " & L_Hdr & "(0)");
+                           Emit_Label (Ctx.E, L_Hdr, K_Reg & ": " & PT_S);
+                           Emit_Inst (Ctx.E, Cmp_C & " = cmp_lt_s." & PT_S & " " & K_Reg & ", " & Len_R);
+                           Emit_Term (Ctx.E, "br " & Cmp_C & ", " & L_Body & ", " & L_End);
+                           Emit_Label (Ctx.E, L_Body);
+                           if Is_Rev then
+                              Emit_Inst (Ctx.E, Cur_V & " = sub." & PT_S & " " & To_String (Hi_R) & ", " & K_Reg & " [unsafe_s]");
+                           else
+                              Emit_Inst (Ctx.E, Cur_V & " = add." & PT_S & " " & To_String (Lo_R) & ", " & K_Reg & " [unsafe_s]");
+                           end if;
+                           declare
+                              Enc_I : constant String := Emit_Mem_Encode_Scalar (Ctx, Cur_V, PT_S, Ada_T);
+                           begin
+                              Emit_Inst (Ctx.E, "store." & PT_S & " " & Enc_I & ", " & Var_Reg & ", align " & Img (Iter_Al));
+                           end;
+                           Emit_Body_With_SS;
+                           if not Is_Terminated (Ctx.E) then
+                              Emit_Inst (Ctx.E, Next_V & " = add." & PT_S & " " & K_Reg & ", 1 [unsafe_s]");
+                              Emit_Term (Ctx.E, "jmp " & L_Hdr & "(" & Next_V & ")");
+                           end if;
+                        end;
+                     else
+                        -- Wrap-safe loop when bound is dynamic or equals Type'Last / Type'First!
+                        declare
+                           Gt_Op : constant String := A83_Strings.Sel_Str (Is_Uns, "cmp_gt_u.", "cmp_gt_s.");
+                        begin
+                           Emit_Inst (Ctx.E, Empty_C & " = " & Gt_Op & To_String (PT) & " " & To_String (Lo_R) & ", " & To_String (Hi_R));
+                           Emit_Term (Ctx.E, "br " & Empty_C & ", " & L_End & ", " & L_Body & "(" & To_String (Start_R) & ")");
 
-                     Emit_Label (Ctx.E, L_Body, Cur_V & ": " & To_String (PT));
-                     declare
-                        Enc_I : constant String := Emit_Mem_Encode_Scalar (Ctx, Cur_V, To_String (PT), Ada_T);
-                     begin
-                        Emit_Inst (Ctx.E, "store." & To_String (PT) & " " & Enc_I & ", " & Var_Reg & ", align " & Img (Iter_Al));
-                     end;
-                     Emit_Body_With_SS;
-                     if not Is_Terminated (Ctx.E) then
-                        Emit_Inst (Ctx.E, Done_C & " = cmp_eq." & To_String (PT) & " " & Cur_V & ", " & To_String (Stop_R));
-                        Emit_Term (Ctx.E, "br " & Done_C & ", " & L_End & ", " & L_Step);
-                        Emit_Label (Ctx.E, L_Step);
-                        if Is_Rev then
-                           Emit_Inst (Ctx.E, Next_V & " = sub." & To_String (PT) & " " & Cur_V & ", 1" & Step_Fl);
-                        else
-                           Emit_Inst (Ctx.E, Next_V & " = add." & To_String (PT) & " " & Cur_V & ", 1" & Step_Fl);
-                        end if;
-                        Emit_Term (Ctx.E, "jmp " & L_Body & "(" & Next_V & ")");
+                           Emit_Label (Ctx.E, L_Body, Cur_V & ": " & To_String (PT));
+                           declare
+                              Enc_I : constant String := Emit_Mem_Encode_Scalar (Ctx, Cur_V, To_String (PT), Ada_T);
+                           begin
+                              Emit_Inst (Ctx.E, "store." & To_String (PT) & " " & Enc_I & ", " & Var_Reg & ", align " & Img (Iter_Al));
+                           end;
+                           Emit_Body_With_SS;
+                           if not Is_Terminated (Ctx.E) then
+                              -- Use ordered continuation check (Cur < Stop / Cur > Stop) instead of cmp_eq
+                              -- so wrap-safety at Type'Last/Type'First is preserved AND pirc GVN/BCE/unroll
+                              -- can prove exact inductive [Lo, Hi] bounds on the loop variable!
+                              declare
+                                 Cont_Op : constant String :=
+                                   A83_Strings.Sel_Str
+                                     (Is_Uns,
+                                      A83_Strings.Sel_Str (Is_Rev, "cmp_gt_u.", "cmp_lt_u."),
+                                      A83_Strings.Sel_Str (Is_Rev, "cmp_gt_s.", "cmp_lt_s."));
+                              begin
+                                 Emit_Inst (Ctx.E, Done_C & " = " & Cont_Op & To_String (PT) & " " & Cur_V & ", " & To_String (Stop_R));
+                                 Emit_Term (Ctx.E, "br " & Done_C & ", " & L_Step & ", " & L_End);
+                              end;
+                              Emit_Label (Ctx.E, L_Step);
+                              if Is_Rev then
+                                 Emit_Inst (Ctx.E, Next_V & " = sub." & To_String (PT) & " " & Cur_V & ", 1" & Step_Fl);
+                              else
+                                 Emit_Inst (Ctx.E, Next_V & " = add." & To_String (PT) & " " & Cur_V & ", 1" & Step_Fl);
+                              end if;
+                              Emit_Term (Ctx.E, "jmp " & L_Body & "(" & Next_V & ")");
+                           end if;
+                        end;
                      end if;
                   end;
                end if;

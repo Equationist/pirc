@@ -2272,6 +2272,7 @@ static Token *has_builtin_macro(Token *start) {
     error_tok(arg->next, "expected ')'");
 
   bool has_it = equal(arg, "__builtin_alloca") ||
+                equal(arg, "__builtin_complex") ||
                 equal(arg, "__builtin_constant_p") ||
                 equal(arg, "__builtin_expect") ||
                 equal(arg, "__builtin_expect_with_probability") ||
@@ -2288,7 +2289,9 @@ static Token *has_builtin_macro(Token *start) {
                 equal(arg, "__builtin_va_arg");
 
   if (!has_it && !is_strict_iso_std()) {
-    has_it = equal(arg, "__builtin_clz") ||
+    has_it = equal(arg, "__builtin_assume") ||
+             equal(arg, "__builtin_unpredictable") ||
+             equal(arg, "__builtin_clz") ||
              equal(arg, "__builtin_clzl") ||
              equal(arg, "__builtin_clzll") ||
              equal(arg, "__builtin_ctz") ||
@@ -2337,28 +2340,43 @@ static Token *has_builtin_macro(Token *start) {
              equal(arg, "__builtin_llabs") ||
              equal(arg, "__builtin_fabs") ||
              equal(arg, "__builtin_fabsf") ||
+             equal(arg, "__builtin_fabsl") ||
              equal(arg, "__builtin_sqrt") ||
              equal(arg, "__builtin_sqrtf") ||
+             equal(arg, "__builtin_sqrtl") ||
              equal(arg, "__builtin_floor") ||
              equal(arg, "__builtin_floorf") ||
+             equal(arg, "__builtin_floorl") ||
              equal(arg, "__builtin_ceil") ||
              equal(arg, "__builtin_ceilf") ||
+             equal(arg, "__builtin_ceill") ||
              equal(arg, "__builtin_trunc") ||
              equal(arg, "__builtin_truncf") ||
+             equal(arg, "__builtin_truncl") ||
              equal(arg, "__builtin_round") ||
              equal(arg, "__builtin_roundf") ||
+             equal(arg, "__builtin_roundl") ||
              equal(arg, "__builtin_fmin") ||
              equal(arg, "__builtin_fminf") ||
+             equal(arg, "__builtin_fminl") ||
              equal(arg, "__builtin_fmax") ||
              equal(arg, "__builtin_fmaxf") ||
+             equal(arg, "__builtin_fmaxl") ||
              equal(arg, "__builtin_fma") ||
              equal(arg, "__builtin_fmaf") ||
+             equal(arg, "__builtin_fmal") ||
+             equal(arg, "__builtin_copysign") ||
+             equal(arg, "__builtin_copysignf") ||
+             equal(arg, "__builtin_copysignl") ||
              equal(arg, "__builtin_inf") ||
              equal(arg, "__builtin_inff") ||
+             equal(arg, "__builtin_infl") ||
              equal(arg, "__builtin_huge_val") ||
              equal(arg, "__builtin_huge_valf") ||
+             equal(arg, "__builtin_huge_vall") ||
              equal(arg, "__builtin_nan") ||
              equal(arg, "__builtin_nanf") ||
+             equal(arg, "__builtin_nanl") ||
              equal(arg, "__atomic_load_n") ||
              equal(arg, "__atomic_load") ||
              equal(arg, "__atomic_store_n") ||
@@ -2681,6 +2699,7 @@ void init_macros(void) {
   add_builtin("__has_c_attribute", has_c_attribute_macro, true);
   add_builtin("__has_builtin", has_builtin_macro, true);
   add_builtin("__has_extension", has_extension_macro, true);
+  add_builtin("__has_feature", has_extension_macro, true);
   add_builtin("__has_include", has_include_macro, true);
   add_builtin("__has_include_next", has_include_next_macro, true);
   add_builtin("__has_embed", has_embed_macro, true);

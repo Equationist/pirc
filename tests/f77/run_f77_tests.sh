@@ -717,6 +717,41 @@ else
     FAIL=$((FAIL + 1))
 fi
 
+# Check single-precision REAL stays f32 on f32-only/embedded targets (e.g. riscv32imafc, thumbv7em)
+echo "  CHECK [27_embedded_f32_no_f64_promo]: verifying f32-only targets avoid K&R f64 promotion..."
+cat > "$TMP_DIR/27_real_sp.f" <<'FEOF'
+      REAL FUNCTION SADDSQ(X, Y)
+      REAL X, Y
+      SADDSQ = ABS(X) + AMIN1(X, Y) * 2.0
+      END
+FEOF
+F32_OK=1
+for etgt in "riscv32imafc-unknown-elf" "thumbv7em-none-eabihf"; do
+    epir="$TMP_DIR/27_${etgt}.pir"
+    if ! "$F77_PIR" --target="$etgt" -o "$epir" "$TMP_DIR/27_real_sp.f" >/dev/null 2>"$TMP_DIR/27.err" \
+       || ! "$PIRC" --verify-hir "$epir" >/dev/null 2>>"$TMP_DIR/27.err" \
+       || ! grep -q "saddsq_.*: f32," "$epir" \
+       || ! grep -q "fabs\.f32 " "$epir" \
+       || grep -qE "fpext\.f64|fabs\.f64|fadd\.f64|fmin\.f64" "$epir"; then
+        echo "  FAIL [27_embedded_f32_no_f64_promo]: unexpected f64 promotion on $etgt"
+        cat "$TMP_DIR/27.err"
+        F32_OK=0
+    fi
+done
+# Verify explicit -!R still forces f64 when requested
+epir_fr="$TMP_DIR/27_rv32_forceR.pir"
+if ! "$F77_PIR" -!R --target="riscv32imafc-unknown-elf" -o "$epir_fr" "$TMP_DIR/27_real_sp.f" >/dev/null 2>"$TMP_DIR/27.err" \
+   || ! grep -q "saddsq_.*: f64," "$epir_fr"; then
+    echo "  FAIL [27_embedded_f32_no_f64_promo]: explicit -!R override failed"
+    F32_OK=0
+fi
+if [ "$F32_OK" -eq 1 ]; then
+    echo "  PASS [27_embedded_f32_no_f64_promo] (riscv32imafc/thumbv7em stay f32; -!R override works)"
+    PASS=$((PASS + 1))
+else
+    FAIL=$((FAIL + 1))
+fi
+
 echo ""
 echo "[f77-pir] Summary: $PASS passed, $FAIL failed."
 [ "$FAIL" -eq 0 ]

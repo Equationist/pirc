@@ -362,5 +362,51 @@ check "6e. Aligned LE & BE (s390x) bitfields + zero-width/mixed safety (--interp
   "$1" --target=s390x-unknown-linux-gnu --interp -O2 "$3"
 ' _ "$PIRC" "$TMPD/t6_bf_le.pir" "$TMPD/t6_bf_be.pir"
 
+cat > "$TMPD/t6_builtins_ext.c" <<'EOF'
+#if !defined(__has_feature) || !__has_feature(c_static_assert)
+#error "expected __has_feature(c_static_assert)"
+#endif
+#if __has_feature(nonexistent_feature_xyz)
+#error "unexpected unknown feature"
+#endif
+#if !__has_builtin(__builtin_fabsl) || !__has_builtin(__builtin_floorl) || \
+    !__has_builtin(__builtin_ceill) || !__has_builtin(__builtin_truncl) || \
+    !__has_builtin(__builtin_roundl) || !__has_builtin(__builtin_fminl) || \
+    !__has_builtin(__builtin_fmaxl) || !__has_builtin(__builtin_fmal) || \
+    !__has_builtin(__builtin_infl) || !__has_builtin(__builtin_huge_vall) || \
+    !__has_builtin(__builtin_nanl) || !__has_builtin(__builtin_copysign) || \
+    !__has_builtin(__builtin_assume) || !__has_builtin(__builtin_unpredictable) || \
+    !__has_builtin(__builtin_complex)
+#error "missing expected builtin in __has_builtin"
+#endif
+
+int main(void) {
+  long double x = -3.75L;
+  if (__builtin_fabsl(x) != 3.75L) return 1;
+  if (__builtin_floorl(x) != -4.0L) return 2;
+  if (__builtin_ceill(x) != -3.0L) return 3;
+  if (__builtin_truncl(x) != -3.0L) return 4;
+  if (__builtin_roundl(2.5L) != 3.0L) return 5;
+  if (__builtin_fminl(2.0L, -5.0L) != -5.0L) return 6;
+  if (__builtin_fmaxl(2.0L, -5.0L) != 2.0L) return 7;
+  if (__builtin_fmal(2.0L, 3.0L, 4.0L) != 10.0L) return 8;
+  if (!(__builtin_infl() > 1e100L)) return 9;
+  if (!(__builtin_huge_vall() > 1e100L)) return 10;
+  long double n = __builtin_nanl("");
+  if (n == n) return 11;
+  int side = 0;
+  __builtin_assume(++side > 0);
+  if (side != 0) return 12;
+  if (__builtin_unpredictable(42) != 42L) return 13;
+  if (__builtin_copysign(3.5, -1.0) != -3.5) return 14;
+  if (__builtin_copysignf(-2.5f, 1.0f) != 2.5f) return 15;
+  if (__builtin_copysignl(4.5L, -1.0L) != -4.5L) return 16;
+  return 0;
+}
+EOF
+"$SLIMCC" -O2 -fno-math-errno --emit-pir "$TMPD/t6_builtins_ext.c" -o "$TMPD/t6_builtins_ext.pir"
+check "6f. __has_feature, long-double/copysign/assume/unpredictable builtins (--interp -O2)" \
+  "$PIRC" --interp -O2 "$TMPD/t6_builtins_ext.pir"
+
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

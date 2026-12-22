@@ -684,6 +684,118 @@ package body Cg_Stmt_Generics is
    function Tree_Uses_SS_Rec (Ctx : Context; Node : TREE; Gen_Depth : Natural) return Boolean is
       K : NODE_NAME;
 
+      function Static_Bool_Arr_Fits_Stack (EN : TREE; Depth : Natural := 0) return Boolean is
+         U : TREE := EN;
+      begin
+         if Is_Void_Tree (U) or else Depth > 8 then
+            return False;
+         end if;
+         while not Is_Void_Tree (U) and then KIND (U) = DN_PARENTHESIZED loop
+            U := D (AS_EXP, U);
+         end loop;
+         if Is_Void_Tree (U) or else KIND (U) not in CLASS_EXP then
+            return False;
+         end if;
+         declare
+            ET_U : constant TREE := Subst_Tree (Ctx, D (SM_EXP_TYPE, U));
+         begin
+            if not Is_Void_Tree (ET_U) and then Is_Array_Type (ET_U) then
+               declare
+                  ETI2 : constant Type_Info := Get_Type_Info (Ctx, ET_U);
+               begin
+                  if ETI2.Kind = TK_Constrained_Array and then not ETI2.Is_Dynamic
+                    and then ETI2.NDims = 1 and then ETI2.Dims (1).Is_Static
+                    and then ETI2.Byte_Size <= Array_Stack_Buf_Limit (Ctx)
+                  then
+                     return True;
+                  end if;
+               end;
+            end if;
+         end;
+         if KIND (U) = DN_FUNCTION_CALL then
+            declare
+               FN : TREE := D (AS_NAME, U);
+            begin
+               if not Is_Void_Tree (FN) then
+                  if KIND (FN) = DN_SELECTED then
+                     FN := D (AS_DESIGNATOR, FN);
+                  end if;
+                  if KIND (FN) = DN_USED_OP then
+                     declare
+                        Def : constant TREE := Canonical_Def (Subst_Tree (Ctx, D (SM_DEFN, FN)));
+                     begin
+                        if not Is_Void_Tree (Def) and then KIND (Def) = DN_BLTN_OPERATOR_ID
+                          and then DI (SM_OPERATOR, Def) in 0 .. 3
+                        then
+                           declare
+                              PS : TREE;
+                              AL : SEQ_TYPE;
+                              A  : TREE;
+                           begin
+                              if not Is_Void_Tree (D (SM_NORMALIZED_PARAM_S, U)) then
+                                 PS := D (SM_NORMALIZED_PARAM_S, U);
+                              else
+                                 PS := D (AS_GENERAL_ASSOC_S, U);
+                              end if;
+                              if not Is_Void_Tree (PS) then
+                                 AL := LIST (PS);
+                                 while not IS_EMPTY (AL) loop
+                                    POP (AL, A);
+                                    if KIND (A) = DN_ASSOC or else KIND (A) = DN_NAMED then
+                                       A := D (AS_EXP, A);
+                                    end if;
+                                    if Static_Bool_Arr_Fits_Stack (A, Depth + 1) then
+                                       return True;
+                                    end if;
+                                 end loop;
+                              end if;
+                           end;
+                        end if;
+                     end;
+                  end if;
+               end if;
+            end;
+         end if;
+         return False;
+      end Static_Bool_Arr_Fits_Stack;
+
+      function Agg_All_Dims_Others (AN : TREE; Rem_D : Natural) return Boolean is
+         U     : TREE := AN;
+         Found : Boolean := False;
+         AL    : SEQ_TYPE;
+         IT    : TREE;
+      begin
+         while not Is_Void_Tree (U) and then KIND (U) = DN_PARENTHESIZED loop
+            U := D (AS_EXP, U);
+         end loop;
+         if Is_Void_Tree (U) or else KIND (U) /= DN_AGGREGATE then
+            return False;
+         end if;
+         AL := LIST (D (AS_GENERAL_ASSOC_S, U));
+         while not IS_EMPTY (AL) loop
+            POP (AL, IT);
+            if KIND (IT) = DN_ASSOC or else KIND (IT) = DN_NAMED then
+               declare
+                  CS : SEQ_TYPE := LIST (D (AS_CHOICE_S, IT));
+                  Ch : TREE;
+               begin
+                  while not IS_EMPTY (CS) loop
+                     POP (CS, Ch);
+                     if KIND (Ch) = DN_CHOICE_OTHERS then
+                        Found := True;
+                     end if;
+                  end loop;
+               end;
+               if Rem_D > 1 and then not Agg_All_Dims_Others (D (AS_EXP, IT), Rem_D - 1) then
+                  return False;
+               end if;
+            elsif Rem_D > 1 and then not Agg_All_Dims_Others (IT, Rem_D - 1) then
+               return False;
+            end if;
+         end loop;
+         return Found;
+      end Agg_All_Dims_Others;
+
       function In_Place_Agg_Uses_SS (AN : TREE; Rem_D : Natural) return Boolean is
          AL : SEQ_TYPE;
          IT : TREE;
@@ -722,19 +834,9 @@ package body Cg_Stmt_Generics is
 
       if K = DN_FUNCTION_CALL or else K = DN_NULLARY_CALL then
          declare
-            ET : constant TREE := Subst_Tree (Ctx, D (SM_EXP_TYPE, Node));
+            ET        : constant TREE := Subst_Tree (Ctx, D (SM_EXP_TYPE, Node));
+            Stack_BOp : Boolean := False;
          begin
-            if not Is_Void_Tree (ET) then
-               declare
-                  TI : constant Type_Info := Get_Type_Info (Ctx, ET);
-               begin
-                  if TI.Kind = TK_Unconstrained_Array
-                    or else (TI.Kind = TK_Constrained_Array and then TI.Is_Dynamic)
-                  then
-                     return True;
-                  end if;
-               end;
-            end if;
             declare
                NN : TREE := D (AS_NAME, Node);
             begin
@@ -743,12 +845,9 @@ package body Cg_Stmt_Generics is
                      NN := D (AS_DESIGNATOR, NN);
                   end if;
                   if KIND (NN) = DN_USED_OP then
-                     if not Is_Void_Tree (ET) and then Is_Array_Type (ET) then
-                        -- P6-W7.5: Any array operator (builtin, renamed, or generic formal) may allocate on SS!
-                        return True;
-                     end if;
                      declare
-                        Def : constant TREE := Canonical_Def (Subst_Tree (Ctx, D (SM_DEFN, NN)));
+                        Def       : constant TREE := Canonical_Def (Subst_Tree (Ctx, D (SM_DEFN, NN)));
+                        No_SS_Op  : Boolean := False;
                      begin
                         if not Is_Void_Tree (Def) and then KIND (Def) = DN_BLTN_OPERATOR_ID then
                            declare
@@ -757,7 +856,23 @@ package body Cg_Stmt_Generics is
                               if Op_C = 19 then
                                  return True;
                               end if;
+                              if Op_C in 0 .. 3 and then not Is_Void_Tree (ET) and then Is_Array_Type (ET) then
+                                 if Static_Bool_Arr_Fits_Stack (Node) then
+                                    No_SS_Op  := True;
+                                    Stack_BOp := True;
+                                 end if;
+                              end if;
                            end;
+                        elsif not Is_Void_Tree (Def) and then KIND (Def) = DN_OPERATOR_ID
+                          and then (Is_Void_Tree (D (SM_UNIT_DESC, Def))
+                                    or else KIND (D (SM_UNIT_DESC, Def)) /= DN_RENAMES_UNIT)
+                        then
+                           -- User-defined operator returning a static constrained array uses caller retbuf, not SS.
+                           No_SS_Op := True;
+                        end if;
+                        if not No_SS_Op and then not Is_Void_Tree (ET) and then Is_Array_Type (ET) then
+                           -- P6-W7.5: Any other array operator (concat, renamed builtin, or large/dynamic) may allocate on SS!
+                           return True;
                         end if;
                      end;
                   elsif not Is_Void_Tree (ET) and then Is_Array_Type (ET)
@@ -787,6 +902,17 @@ package body Cg_Stmt_Generics is
                   end if;
                end if;
             end;
+            if not Stack_BOp and then not Is_Void_Tree (ET) then
+               declare
+                  TI : constant Type_Info := Get_Type_Info (Ctx, ET);
+               begin
+                  if TI.Kind = TK_Unconstrained_Array
+                    or else (TI.Kind = TK_Constrained_Array and then TI.Is_Dynamic)
+                  then
+                     return True;
+                  end if;
+               end;
+            end if;
          end;
          if K = DN_FUNCTION_CALL and then not Is_Void_Tree (D (SM_NORMALIZED_PARAM_S, Node)) then
             if Tree_Uses_SS_Rec (Ctx, D (SM_NORMALIZED_PARAM_S, Node), Gen_Depth) then
@@ -806,6 +932,17 @@ package body Cg_Stmt_Generics is
             ET : constant TREE := Subst_Resolve_Type (Ctx, D (SM_EXP_TYPE, Node));
          begin
             if not Is_Record_Type (ET) then
+               declare
+                  ATI : constant Type_Info := Get_Type_Info (Ctx, ET);
+                  ND  : constant Natural := Max_Nat (1, Min_Nat (ATI.NDims, Max_Array_Dims));
+               begin
+                  if ATI.Kind = TK_Constrained_Array and then not ATI.Is_Dynamic
+                    and then ATI.Byte_Size <= Array_Stack_Buf_Limit (Ctx)
+                    and then Agg_All_Dims_Others (Node, ND)
+                  then
+                     return In_Place_Agg_Uses_SS (Node, ND);
+                  end if;
+               end;
                return True;
             end if;
          end;
@@ -890,11 +1027,15 @@ package body Cg_Stmt_Generics is
                   OT : constant TREE := Subst_Tree (Ctx, D (SM_OBJ_TYPE, ID));
                   TI : constant Type_Info := Get_Type_Info (Ctx, OT);
                begin
-                  if TI.Kind = TK_Unconstrained_Array
-                    or else (TI.Kind = TK_Constrained_Array and then TI.Is_Dynamic)
-                  then
-                     return True;
+                  if TI.Kind = TK_Unconstrained_Array then
+                     -- Constant string literal unconstrained object points directly to .rodata (no SS alloc!)
+                     if not Is_Void_Tree (IE)
+                       and then not (K = DN_CONSTANT_DECL and then KIND (IE) = DN_STRING_LITERAL)
+                     then
+                        return True;
+                     end if;
                   end if;
+                  -- Note: dynamic constrained array locals use alloca_dyn (not SS); fall through to scan IE/bounds.
                   if TI.Kind = TK_Constrained_Array
                     and then not Is_Void_Tree (IE) and then KIND (IE) = DN_AGGREGATE
                   then

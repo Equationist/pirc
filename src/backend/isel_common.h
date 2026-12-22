@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "analysis/cfg.h"
 #include "backend/mir.h"
 #include "ir/ir.h"
 #include "target/target.h"
@@ -163,6 +164,8 @@ typedef struct {
     uint32_t  blk_order_len;
     uint32_t  rpo_len;
 } PirIselFuncMaps;
+
+void pir_isel_reorder_cfg_hot_cold(const PirModule *mod, const PirFunction *fn, PirCfg *cfg);
 
 void pir_isel_init_func_maps(MFunc *mf, const PirFunction *fn,
                              PirIselVregSpecFn vreg_spec, bool use_rpo,
@@ -506,5 +509,141 @@ bool pir_isel_try_match_vec_u8_sad(const PirFunction *fn, const uint32_t *val_us
                                    PirInstId *out_sub_id, PirInstId *out_za_id,
                                    PirInstId *out_zb_id, PirOperand *out_a8,
                                    PirOperand *out_b8);
+
+/* =========================================================================
+ * Shared Cross-Block Constant ptr_add Chain Decomposition
+ * ========================================================================= */
+
+#define PIR_ISEL_PTR_CHAIN_MAX 8u
+
+typedef struct {
+    PirValueId base_val;                        /* Root SSA pointer value after peeling */
+    int64_t    disp;                            /* Accumulated constant byte displacement */
+    uint32_t   steps;                           /* Number of const ptr_add instructions peeled */
+    PirInstId  chain_iids[PIR_ISEL_PTR_CHAIN_MAX]; /* Peeled ptr_add IDs, outermost [0] to innermost */
+} PirIselConstPtrChain;
+
+typedef bool (*PirIselPtrStopFn)(PirValueId v, void *user);
+typedef bool (*PirIselDispFitsFn)(int64_t disp, void *user);
+
+/* Evaluate PIR_OP_PTR_ADD constant immediate offset with PIR sign-extension semantics. */
+int64_t pir_isel_eval_ptr_add_imm(const PirInst *pa);
+
+/* Trace a chain of dominating `ptr_add(val, const_imm)` instructions across blocks,
+ * finding the deepest prefix whose accumulated displacement satisfies [min_disp, max_disp]
+ * (and optional `fits_fn`) and whose root `base_val` is safe to reference.
+ * Optional `val_alias` canonicalizes aliased values; optional `val_def_inst` overrides
+ * `fn->values.data[v].def_inst`; optional `stop_at` stops peeling before `v`. */
+void pir_isel_trace_const_ptr_chain(const PirFunction *fn,
+                                    const PirValueId *val_alias,
+                                    const PirInstId *val_def_inst,
+                                    PirValueId ptr_val,
+                                    int64_t min_disp, int64_t max_disp,
+                                    PirIselPtrStopFn stop_at,
+                                    PirIselDispFitsFn fits_fn,
+                                    void *user,
+                                    PirIselConstPtrChain *out);
+
+/* =========================================================================
+ * Shared Shifted-Operand & Bitwise-Complement ALU Fusion Matchers
+ * (Used by Thumb-2, ARM32, ARM64, LoongArch64, etc.)
+ * ========================================================================= */
+
+typedef enum {
+    PIR_ISEL_SHIFT_NONE = 0,
+    PIR_ISEL_SHIFT_LSL  = 1,
+    PIR_ISEL_SHIFT_LSR  = 2,
+    PIR_ISEL_SHIFT_ASR  = 3,
+    PIR_ISEL_SHIFT_ROR  = 4
+} PirIselShiftKind;
+
+enum {
+    PIR_ISEL_SH_LSL = 1u << 1,
+    PIR_ISEL_SH_LSR = 1u << 2,
+    PIR_ISEL_SH_ASR = 1u << 3,
+    PIR_ISEL_SH_ROR = 1u << 4
+};
+
+typedef struct {
+    PirIselShiftKind kind;
+    uint8_t          amount;
+    PirInstId        shift_iid;
+    PirOperand       src_op;
+} PirIselShiftMatch;
+
+typedef struct {
+    PirInstId  or_iid;
+    PirInstId  shr_iid;
+    PirInstId  shl_iid;
+    PirOperand shr_src;
+    PirOperand shl_src;
+    uint8_t    shr_amt;
+    uint8_t    shl_amt;
+} PirIselDisjointOrMatch;
+
+/* Match single-use same-block bitwise complement: `xor(y, -1)` or `not(y)`.
+ * Optional `inst_fused`/`is_fusion_root` (as uint8_t or bool via byte arrays)
+ * enforce single-owner fusion when `check_fused == false`, or verify committed
+ * fusion when `check_fused == true`. */
+bool pir_isel_match_bitnot_operand(const PirFunction *fn,
+                                   const uint32_t *val_uses,
+                                   const uint8_t *inst_fused,
+                                   const uint8_t *is_fusion_root,
+                                   bool check_fused,
+                                   PirBlockId bid,
+                                   const PirOperand *op,
+                                   PirType expected_ty,
+                                   PirInstId *out_not_iid,
+                                   PirOperand *out_src);
+
+/* Match same-block constant shift/rotate (`shl`/`shr`/`sar`/`rotr`/`rotl`, normalizing
+ * `rotl(x, k)` to `ROR(bits - k)`) with shift amount in `[1, bits - 1]`. */
+bool pir_isel_match_const_shift_operand(const PirFunction *fn,
+                                        const uint32_t *val_uses,
+                                        const uint8_t *inst_fused,
+                                        const uint8_t *is_fusion_root,
+                                        bool check_fused,
+                                        PirBlockId bid,
+                                        const PirOperand *op,
+                                        PirType expected_ty,
+                                        uint32_t max_uses,
+                                        uint32_t allowed_mask,
+                                        PirIselShiftMatch *out);
+
+/* Match single-use same-block disjoint shift-OR: `or(shr(u, k), shl(v, m))` where
+ * `1 <= k < bits`, `1 <= m < bits`, `k + m >= bits` (bits are strictly disjoint, so
+ * `z ^ (shr(u, k) | shl(v, m)) == (z ^ shr(u, k)) ^ shl(v, m)`). */
+bool pir_isel_match_disjoint_shift_or(const PirFunction *fn,
+                                      const uint32_t *val_uses,
+                                      const uint8_t *inst_fused,
+                                      const uint8_t *is_fusion_root,
+                                      bool check_fused,
+                                      PirBlockId bid,
+                                      const PirOperand *op,
+                                      PirType expected_ty,
+                                      PirIselDisjointOrMatch *out);
+
+/* =========================================================================
+ * Generalized Post-RA Machine Switch Dispatch Tail-Duplication
+ * ========================================================================= */
+
+typedef struct {
+    MOpcode  op_jmp;        /* Unconditional branch with ops[0] = MOP_BLOCK */
+    MOpcode  op_switch_tbl; /* Jump-table indirect dispatch opcode */
+    bool     (*is_forbidden_disp)(const MInst *ins);
+    bool     (*is_forbidden_guard)(const MInst *ins);
+    bool     (*is_cond_br)(const MInst *ins, uint32_t *tgt_op_idx);
+    void     (*invert_cond_br)(MInst *ins);
+    uint32_t max_disp_insts;        /* Default 16 if 0 */
+    uint32_t max_guard_insts;       /* Default 6 if 0 */
+    uint32_t max_func_cloned_insts; /* Default 2400 (64-bit) / 1024 (32-bit) if 0 */
+    bool     allow_cond_br_dup;     /* Also invert `cond_br target [; jmp other]` into fallthrough dup */
+    bool     allow_two_guards;      /* Also recognize 2-guard chains G1 -> G2 -> D */
+} PirMirTailDupOps;
+
+/* Tail-duplicate small straight-line switch-table dispatch blocks (optionally
+ * preceded by 1 or 2 tiny guard blocks) into unconditional `jmp` and optional
+ * conditional-branch predecessors on out-of-line shared-jtable backends. */
+void pir_mir_tail_dup_switches(MFunc *mf, const PirMirTailDupOps *ops);
 
 #endif /* PIR_BACKEND_ISEL_COMMON_H */

@@ -2534,6 +2534,24 @@ static bool arm32_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, co
                 }
             }
 
+            /* 5b. Adjacent 8-byte-aligned even-register pair -> ARMv5TE+ LDRD / STRD. */
+            if (j + 1u < ninst && !skip[j + 1u] &&
+                (ins->op == MI_T2_LD || ins->op == MI_T2_ST)) {
+                bool is_ld = false;
+                MPReg rt = 0u, rn = 0u;
+                int64_t off = 0;
+                if (arm32_match_ldrd_strd(ctx->target, ins, &insts[j + 1u],
+                                          &is_ld, &rt, &rn, &off)) {
+                    uint32_t U = (off >= 0) ? 1u : 0u;
+                    uint32_t imm8 = (uint32_t)(off >= 0 ? off : -off) & 0xFFu;
+                    uint32_t op = is_ld ? 0x000000D0u : 0x000000F0u;
+                    emit32(ctx, 0xE1400000u | (U << 23u) | (gp_num(rn) << 16u) | (gp_num(rt) << 12u)
+                              | ((imm8 & 0xF0u) << 4u) | op | (imm8 & 0xFu));
+                    skip[j + 1u] = 1u;
+                    goto next_inst;
+                }
+            }
+
             /* 6. Predicated ALU over MI_T2_CMP_SELECT. */
             if (j + 1u < ninst && !skip[j + 1u] && insts[j + 1u].op == MI_T2_CMP_SELECT) {
                 if (arm32_try_emit_pred_alu_select(ctx, ins, &insts[j + 1u], live_after[j + 1u])) {

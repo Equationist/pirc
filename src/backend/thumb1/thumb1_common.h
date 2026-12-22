@@ -382,6 +382,35 @@ static inline bool t1_can_subst_hi_def(const MInst *ins, MPReg hi) {
     return true;
 }
 
+static inline bool t1_is_hi_gp(MPReg r) {
+    uint32_t rn = t2_reg_num(r);
+    return rn >= 8u && rn <= 12u;
+}
+
+static inline bool t1_can_subst_hi_rmw(const MInst *ins, MPReg hi) {
+    if ((ins->op == MI_T2_ADD || ins->op == MI_T2_SUB) && ins->aux_id != 0u) return false;
+    switch ((unsigned)ins->op) {
+        case MI_T2_ADD: case MI_T2_SUB: case MI_T2_MUL:
+        case MI_T2_AND: case MI_T2_OR:  case MI_T2_XOR:
+        case MI_T2_SHL: case MI_T2_LSR: case MI_T2_ASR:
+        case MI_T2_ADDI: case MI_T2_ANDI: case MI_T2_ORI: case MI_T2_XORI:
+        case MI_T2_SHLI: case MI_T2_LSRI: case MI_T2_ASRI:
+        case MI_T2_EXT: case MI_T2_NEG:
+            break;
+        default:
+            return false;
+    }
+    if (ins->op_count < 2u || ins->ops[0].kind != MOP_PREG || !ins->ops[0].is_def ||
+        ins->ops[0].u.preg != hi) {
+        return false;
+    }
+    bool has_use = false;
+    for (uint8_t k = 1u; k < ins->op_count; ++k) {
+        if (ins->ops[k].kind == MOP_PREG && ins->ops[k].u.preg == hi) has_use = true;
+    }
+    return has_use;
+}
+
 static inline MInst t1_replace_reg(const MInst *ins, MPReg old_r, MPReg new_r,
                                    bool defs, bool uses) {
     MInst copy = *ins;

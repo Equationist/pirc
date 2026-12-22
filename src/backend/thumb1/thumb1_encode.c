@@ -927,6 +927,7 @@ static void emit_ld_lo(T1EncCtx *ctx, MPReg dst_lo, MPReg base_lo, int64_t disp,
     } else if (is_signed && width == 2u) {
         emit16(ctx, t1_sxth(d, d));
     }
+    inv_cache_reg(ctx, dst_lo);
     if (ctx->last_z_reg == dst_lo) inv_flags(ctx);
 }
 
@@ -3759,6 +3760,120 @@ static bool t1_emit_function_pass(T1EncCtx *ctx, const MFunc *mf,
                         }
                         emit_pop_mask(ctx, reg_bit(pt));
                         inv_flags(ctx);
+                        maybe_flush_ltorg(ctx, false);
+                        continue;
+                    }
+                }
+                /* 6f. Secondary spill-reg RMW folding:
+                 *     `MOV hi_tmp, hi_v` + `OP hi_tmp, hi_tmp, ...` + `MOV hi_v, hi_tmp`
+                 *     (hi_tmp dead after j+2) ==> `OP hi_v, hi_v, ...`! */
+                if (j + 2u < ninst && !skip[j + 2u] &&
+                    ins->op == MI_T2_MOV && t1_is_hi_gp(ins->ops[0].u.preg) &&
+                    t1_is_hi_gp(ins->ops[1].u.preg) && ins->ops[0].u.preg != ins->ops[1].u.preg) {
+                    MPReg hi_tmp = ins->ops[0].u.preg;
+                    MPReg hi_v   = ins->ops[1].u.preg;
+                    const MInst *st_mv = &blk->insts.data[j + 2u];
+                    if (st_mv->op == MI_T2_MOV &&
+                        st_mv->ops[0].u.preg == hi_v && st_mv->ops[1].u.preg == hi_tmp &&
+                        (live_after[j + 2u] & reg_bit(hi_tmp)) == 0u &&
+                        t1_can_subst_hi_rmw(nxt, hi_tmp) &&
+                        (t1_inst_all_regs(nxt) & reg_bit(hi_v)) == 0u) {
+                        MInst f_mid = t1_replace_reg(nxt, hi_tmp, hi_v, true, true);
+                        ctx->cur_live_after = live_after[j + 2u];
+                        ok = encode_inst(ctx, mf, &f_mid);
+                        skip[j + 1u] = skip[j + 2u] = 1u;
+                        maybe_flush_ltorg(ctx, false);
+                        continue;
+                    }
+                }
+
+                /* 6g. Secondary spill-reg reload forwarding (2-move and 1-move):
+                 *     `MOV h1, s1; [MOV h2, s2;] OP(..., h1 [, h2])` (h1/h2 dead after OP)
+                 *     ==> `OP(..., s1 [, s2])`! */
+                if (ins->op == MI_T2_MOV && t1_is_hi_gp(ins->ops[0].u.preg) &&
+                    t1_is_hi_gp(ins->ops[1].u.preg) && ins->ops[0].u.preg != ins->ops[1].u.preg) {
+                    MPReg h1 = ins->ops[0].u.preg, s1 = ins->ops[1].u.preg;
+                    if (j + 2u < ninst && !skip[j + 2u] &&
+                        nxt->op == MI_T2_MOV && t1_is_hi_gp(nxt->ops[0].u.preg) &&
+                        t1_is_hi_gp(nxt->ops[1].u.preg) && nxt->ops[0].u.preg != nxt->ops[1].u.preg) {
+                        MPReg h2 = nxt->ops[0].u.preg, s2 = nxt->ops[1].u.preg;
+                        const MInst *cons = &blk->insts.data[j + 2u];
+                        if (h1 != h2 && s2 != h1 &&
+                            (live_after[j + 2u] & (reg_bit(h1) | reg_bit(h2))) == 0u &&
+                            !((cons->op == MI_T2_ADD || cons->op == MI_T2_SUB) && cons->aux_id == 8u) &&
+                            t1_can_subst_hi_use(cons, h1) && t1_can_subst_hi_use(cons, h2) &&
+                            (t1_inst_all_regs(cons) & (reg_bit(s1) | reg_bit(s2))) == 0u) {
+                            MInst f_cons = t1_replace_reg(cons, h1, s1, false, true);
+                            f_cons       = t1_replace_reg(&f_cons, h2, s2, false, true);
+                            ctx->cur_live_after = live_after[j + 2u];
+                            uint8_t btgt = 0u;
+                            if (t1_is_cond_br(f_cons.op, &btgt) && j + 3u < ninst && !skip[j + 3u] &&
+                                blk->insts.data[j + 3u].op == MI_T2_B && j + 4u == ninst) {
+                                uint32_t t_true  = redir_blk(ctx, f_cons.ops[btgt].u.block_id);
+                                uint32_t t_false = redir_blk(ctx, blk->insts.data[j + 3u].ops[0].u.block_id);
+                                MCond cc = MCOND_EQ;
+                                emit_cond_cmp(ctx, &f_cons, &cc);
+                                if (t_true == next_live || (t_false <= b && t_true > b)) {
+                                    emit_cond_branch_blk(ctx, pir_asm_invert_cond(cc), t_false);
+                                    if (t_true != next_live) emit_branch_blk(ctx, t_true);
+                                } else {
+                                    emit_cond_branch_blk(ctx, cc, t_true);
+                                    if (t_false != next_live) emit_branch_blk(ctx, t_false);
+                                }
+                                skip[j + 1u] = skip[j + 2u] = skip[j + 3u] = 1u;
+                                continue;
+                            }
+                            ok = encode_inst(ctx, mf, &f_cons);
+                            skip[j + 1u] = skip[j + 2u] = 1u;
+                            maybe_flush_ltorg(ctx, false);
+                            continue;
+                        }
+                    }
+                    if ((live_after[j + 1u] & reg_bit(h1)) == 0u &&
+                        !((nxt->op == MI_T2_ADD || nxt->op == MI_T2_SUB) && nxt->aux_id == 8u) &&
+                        t1_can_subst_hi_use(nxt, h1) &&
+                        (t1_inst_all_regs(nxt) & reg_bit(s1)) == 0u) {
+                        MInst f_nxt = t1_replace_reg(nxt, h1, s1, false, true);
+                        ctx->cur_live_after = live_after[j + 1u];
+                        uint8_t btgt = 0u;
+                        if (t1_is_cond_br(f_nxt.op, &btgt) && j + 2u < ninst && !skip[j + 2u] &&
+                            blk->insts.data[j + 2u].op == MI_T2_B && j + 3u == ninst) {
+                            uint32_t t_true  = redir_blk(ctx, f_nxt.ops[btgt].u.block_id);
+                            uint32_t t_false = redir_blk(ctx, blk->insts.data[j + 2u].ops[0].u.block_id);
+                            MCond cc = MCOND_EQ;
+                            emit_cond_cmp(ctx, &f_nxt, &cc);
+                            if (t_true == next_live || (t_false <= b && t_true > b)) {
+                                emit_cond_branch_blk(ctx, pir_asm_invert_cond(cc), t_false);
+                                if (t_true != next_live) emit_branch_blk(ctx, t_true);
+                            } else {
+                                emit_cond_branch_blk(ctx, cc, t_true);
+                                if (t_false != next_live) emit_branch_blk(ctx, t_false);
+                            }
+                            skip[j + 1u] = skip[j + 2u] = 1u;
+                            continue;
+                        }
+                        ok = encode_inst(ctx, mf, &f_nxt);
+                        skip[j + 1u] = 1u;
+                        maybe_flush_ltorg(ctx, false);
+                        continue;
+                    }
+                }
+
+                /* 6h. Secondary spill-reg store forwarding:
+                 *     `OP hi_tmp, ...` + `MOV hi_dst, hi_tmp` (hi_tmp dead after j+1)
+                 *     ==> `OP hi_dst, ...`! */
+                if (nxt->op == MI_T2_MOV && t1_is_hi_gp(nxt->ops[0].u.preg) &&
+                    t1_is_hi_gp(nxt->ops[1].u.preg) && nxt->ops[0].u.preg != nxt->ops[1].u.preg) {
+                    MPReg hi_dst = nxt->ops[0].u.preg;
+                    MPReg hi_tmp = nxt->ops[1].u.preg;
+                    if ((live_after[j + 1u] & reg_bit(hi_tmp)) == 0u &&
+                        !((ins->op == MI_T2_ADD || ins->op == MI_T2_SUB) && ins->aux_id == 8u) &&
+                        t1_can_subst_hi_def(ins, hi_tmp) &&
+                        (t1_inst_all_regs(ins) & reg_bit(hi_dst)) == 0u) {
+                        MInst f_ins = t1_replace_reg(ins, hi_tmp, hi_dst, true, false);
+                        ctx->cur_live_after = live_after[j + 1u];
+                        ok = encode_inst(ctx, mf, &f_ins);
+                        skip[j + 1u] = 1u;
                         maybe_flush_ltorg(ctx, false);
                         continue;
                     }

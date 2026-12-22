@@ -278,6 +278,44 @@ static void pir_fallback_target_info(const char *triple, PirCommonTargetInfo *ou
         out->ptr_bytes = 4;
         out->ptr_align = 4;
     }
+    if (triple) {
+        if (strstr(triple, "-elf") != NULL || strstr(triple, "-none-") != NULL) {
+            snprintf(out->os, sizeof(out->os), "baremetal");
+            snprintf(out->pal, sizeof(out->pal), "baremetal");
+        }
+        if (strstr(triple, "eabihf") != NULL) {
+            snprintf(out->abi, sizeof(out->abi), "eabihf");
+        } else if (strstr(triple, "eabi") != NULL) {
+            snprintf(out->abi, sizeof(out->abi), "eabi");
+        }
+    }
+}
+
+/* Return 0 (disable K&R C REAL->f64 promotion) on targets without hardware f64:
+ * single-precision-only FPUs (e.g., riscv32imafc), Cortex-M/Thumb MCUs,
+ * soft-float ABIs, bare-metal embedded targets, and 16-bit targets.
+ * On desktop/workstation targets (aarch64, x86_64, etc.), preserve the
+ * historical f2c default (1) unless -R is explicitly passed. */
+int pir_target_default_forcedouble(void) {
+    if (!pir_tinfo_ready) pir_init_target_info();
+    if (pir_tinfo.ptr_bytes <= 2) return 0;
+    if (strcmp(pir_tinfo.os, "baremetal") == 0 ||
+        strcmp(pir_tinfo.pal, "baremetal") == 0)
+        return 0;
+    if (strncmp(pir_tinfo.arch, "riscv32imafc", 12) == 0 ||
+        strncmp(pir_tinfo.arch, "rv32imafc", 9) == 0 ||
+        strncmp(pir_tinfo.arch, "riscv32imac", 11) == 0 ||
+        strncmp(pir_tinfo.arch, "rv32imac", 8) == 0 ||
+        strncmp(pir_tinfo.arch, "riscv32ec", 9) == 0 ||
+        strncmp(pir_tinfo.arch, "rv32ec", 6) == 0 ||
+        strncmp(pir_tinfo.arch, "thumb", 5) == 0 ||
+        strcmp(pir_tinfo.arch, "xtensa") == 0)
+        return 0;
+    if (strcmp(pir_tinfo.abi, "eabi") == 0 ||
+        strcmp(pir_tinfo.abi, "gnueabi") == 0 ||
+        strcmp(pir_tinfo.abi, "musleabi") == 0)
+        return 0;
+    return 1;
 }
 
 void pir_init_target_info(void) {
@@ -2533,7 +2571,9 @@ static PirVal emit_call_expr(Exprp e) {
         }
 
         /* If expression result is TYREAL and callee returned f64, keep f64 if forcedouble,
-           otherwise convert if needed on consumer side */
+           otherwise truncate to f32 so single-precision expressions do not promote to f64. */
+        if (ftype == TYREAL && !forcedouble && strcmp(res.ty, "f64") == 0)
+            res = emit_cast(res, "f32");
         return res;
     }
 }

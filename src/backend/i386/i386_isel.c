@@ -355,6 +355,13 @@ static bool i386_resolve_sib_addr(const I386ISelCtx *c, const PirOperand *ptr_op
     return true;
 }
 
+static bool i386_ptr_stop_sr(PirValueId v, void *user) {
+    const I386ISelCtx *c = (const I386ISelCtx *)user;
+    if (c->alloca_slot[v] != UINT32_MAX) return true;
+    uint32_t di = c->val_def_inst[v];
+    return di != PIR_INVALID_ID && c->inst_sr_ptr && c->inst_sr_ptr[di] != 0u;
+}
+
 static bool i386_resolve_mem_addr(const I386ISelCtx *c, const PirOperand *ptr_op,
                                   uint32_t cur_blk, bool *out_is_slot, uint32_t *out_sid,
                                   MVReg *out_base, int64_t *out_disp) {
@@ -382,20 +389,30 @@ static bool i386_resolve_mem_addr(const I386ISelCtx *c, const PirOperand *ptr_op
             return true;
         }
     }
-    const PirInst *d = &c->fn->insts.data[di];
-    if (d->op == PIR_OP_PTR_ADD && d->operands[1].kind == PIR_OPER_IMM_INT &&
-        d->operands[0].kind == PIR_OPER_VAL) {
-        int64_t off = (int64_t)(int32_t)pir_isel_eval_imm_u32(&d->operands[1]);
-        PirValueId bvid = d->operands[0].u.val;
+    PirIselConstPtrChain chain;
+    pir_isel_trace_const_ptr_chain(c->fn, NULL, c->val_def_inst, vid,
+                                   INT32_MIN, INT32_MAX, i386_ptr_stop_sr, NULL, (void *)c, &chain);
+    if (chain.steps > 0u) {
+        PirValueId bvid = chain.base_val;
         if (c->alloca_slot[bvid] != UINT32_MAX) {
             *out_is_slot = true;
             *out_sid = c->alloca_slot[bvid];
-            *out_disp = off;
+            *out_disp = chain.disp;
             return true;
+        }
+        uint32_t bdi = c->val_def_inst[bvid];
+        if (bdi != PIR_INVALID_ID && c->inst_sr_ptr && c->inst_sr_ptr[bdi] != 0u && c->blk_sr) {
+            uint32_t db = c->val_def_blk[bvid];
+            if (db < c->fn->blocks.len && c->blk_sr[db].active) {
+                uint32_t pi = (uint32_t)c->inst_sr_ptr[bdi] - 1u;
+                *out_base = c->blk_sr[db].ptrs[pi].ptr_vreg;
+                *out_disp = chain.disp;
+                return true;
+            }
         }
         /* Fold base + const_disp even across multiple uses / blocks (SSA base dominates!). */
         *out_base = c->val_vreg[bvid];
-        *out_disp = off;
+        *out_disp = chain.disp;
         return true;
     }
     return false;
@@ -2966,11 +2983,12 @@ bool pir_i386_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn
     ctx.cmp_test_x      = (PirValueId *)malloc(((size_t)ninsts + 1u) * sizeof(PirValueId));
     ctx.cmp_test_mask   = (uint32_t *)calloc((size_t)ninsts + 1u, sizeof(uint32_t));
     ctx.div_pair_iid    = (PirInstId *)malloc(((size_t)ninsts + 1u) * sizeof(PirInstId));
-    uint32_t *ptr_folded = (uint32_t *)calloc((size_t)ninsts + 1u, sizeof(uint32_t));
+    uint32_t *ptr_folded  = (uint32_t *)calloc((size_t)ninsts + 1u, sizeof(uint32_t));
+    uint8_t  *val_is_base = (uint8_t *)calloc((size_t)nvals + 1u, sizeof(uint8_t));
     if (!ctx.val_def_inst || !ctx.val_def_blk || !ctx.val_uses ||
         !ctx.inst_fused || !ctx.load_signed_ext || !ctx.or_rotr_sh || !ctx.or_rotr_src ||
         !ctx.cmp_is_test_ri || !ctx.cmp_test_x || !ctx.cmp_test_mask ||
-        !ctx.div_pair_iid || !ptr_folded) abort();
+        !ctx.div_pair_iid || !ptr_folded || !val_is_base) abort();
     for (uint32_t v = 0u; v < nvals; ++v) {
         ctx.val_def_inst[v] = PIR_INVALID_ID;
         ctx.val_def_blk[v]  = PIR_INVALID_ID;
@@ -3039,11 +3057,19 @@ bool pir_i386_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn
                     uint32_t di = ctx.val_def_inst[pv];
                     if (di != PIR_INVALID_ID) {
                         const PirInst *pa = &fn->insts.data[di];
-                        if (pa->op == PIR_OP_PTR_ADD && pa->operands[1].kind == PIR_OPER_IMM_INT &&
-                            pa->operands[0].kind == PIR_OPER_VAL) {
+                        if (pa->op == PIR_OP_ALLOCA_PTR && ctx.alloca_slot[pv] != UINT32_MAX) {
                             ptr_folded[di]++;
-                        } else if (pa->op == PIR_OP_ALLOCA_PTR && ctx.alloca_slot[pv] != UINT32_MAX) {
-                            ptr_folded[di]++;
+                        } else {
+                            PirIselConstPtrChain chain;
+                            pir_isel_trace_const_ptr_chain(fn, NULL, ctx.val_def_inst, pv,
+                                                           INT32_MIN, INT32_MAX,
+                                                           i386_ptr_stop_sr, NULL, &ctx, &chain);
+                            if (chain.steps > 0u) {
+                                ptr_folded[di]++;
+                                if (chain.base_val < nvals && ctx.alloca_slot[chain.base_val] == UINT32_MAX) {
+                                    val_is_base[chain.base_val] = 1u;
+                                }
+                            }
                         }
                     }
                 }
@@ -3137,30 +3163,43 @@ bool pir_i386_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn
             }
         }
     }
-    /* Suppress PTR_ADD / ALLOCA_PTR whose every use folded into LOAD/STORE. */
-    for (uint32_t ii = 0u; ii < ninsts; ++ii) {
-        const PirInst *pa = &fn->insts.data[ii];
-        if (pa->op == PIR_OP_PTR_ADD && pa->results[0] != PIR_INVALID_ID &&
-            ctx.val_uses[pa->results[0]] > 0u &&
-            ptr_folded[ii] == ctx.val_uses[pa->results[0]]) {
-            ctx.inst_fused[ii] = 1u;
-            if (pa->operands[0].kind == PIR_OPER_VAL) {
-                PirValueId bvid = pa->operands[0].u.val;
-                if (ctx.alloca_slot[bvid] != UINT32_MAX && ctx.val_def_inst[bvid] != PIR_INVALID_ID) {
-                    ptr_folded[ctx.val_def_inst[bvid]]++;
+    /* Suppress PTR_ADD chain / ALLOCA_PTR whose every use folded into LOAD/STORE. */
+    for (uint32_t pass = 0u; pass < 8u; ++pass) {
+        bool prog = false;
+        for (uint32_t ii = 0u; ii < ninsts; ++ii) {
+            if (ctx.inst_fused[ii]) continue;
+            const PirInst *pa = &fn->insts.data[ii];
+            if (pa->op == PIR_OP_PTR_ADD && pa->results[0] != PIR_INVALID_ID &&
+                !val_is_base[pa->results[0]] &&
+                ctx.val_uses[pa->results[0]] > 0u &&
+                ptr_folded[ii] == ctx.val_uses[pa->results[0]]) {
+                ctx.inst_fused[ii] = 1u;
+                prog = true;
+                if (pa->operands[0].kind == PIR_OPER_VAL &&
+                    pa->operands[1].kind == PIR_OPER_IMM_INT) {
+                    PirValueId bvid = pa->operands[0].u.val;
+                    uint32_t bi = ctx.val_def_inst[bvid];
+                    if (bi != PIR_INVALID_ID &&
+                        (ctx.alloca_slot[bvid] != UINT32_MAX ||
+                         fn->insts.data[bi].op == PIR_OP_PTR_ADD)) {
+                        ptr_folded[bi]++;
+                    }
                 }
             }
         }
+        if (!prog) break;
     }
     for (uint32_t ii = 0u; ii < ninsts; ++ii) {
         const PirInst *pa = &fn->insts.data[ii];
         if (pa->op == PIR_OP_ALLOCA_PTR && pa->results[0] != PIR_INVALID_ID &&
+            !val_is_base[pa->results[0]] &&
             ctx.val_uses[pa->results[0]] > 0u &&
             ptr_folded[ii] == ctx.val_uses[pa->results[0]]) {
             ctx.inst_fused[ii] = 1u;
         }
     }
     free(ptr_folded);
+    free(val_is_base);
 
     i386_analyze_demand_and_ranges(&ctx);
     i386_analyze_loop_sr(&ctx);

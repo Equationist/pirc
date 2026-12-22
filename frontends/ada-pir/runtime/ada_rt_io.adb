@@ -15,7 +15,7 @@ package body Ada_Rt_Io is
    ADA_PATH_CAP  : constant := 1024;
    ADA_FORM_CAP  : constant := 256;
    RBUF_CAP      : constant := 1024;
-   WBUF_CAP      : constant := 256;
+   WBUF_CAP      : constant := 4096;
    EOF_CHAR      : constant := -1;
 
    ADA_FK_NONE : constant := 0;
@@ -1298,7 +1298,9 @@ package body Ada_Rt_Io is
       G_Files (Slot).Wrote_Any   := 1;
       G_Files (Slot).Last_Was_Nl := 0;
       G_Files (Slot).Last_Was_Ff := 1;
-      Io_Flush_Write (Slot);
+      if G_Files (Slot).Is_Std /= 0 then
+         Io_Flush_Write (Slot);
+      end if;
    end Tio_New_Page_Locked;
 
    procedure Tio_New_Line (F_Ptr : Long_Integer; Spacing : Integer) is
@@ -1311,7 +1313,9 @@ package body Ada_Rt_Io is
       for I in 1 .. Spacing loop
          Tio_Write_Nl (Slot);
       end loop;
-      Io_Flush_Write (Slot);
+      if G_Files (Slot).Is_Std /= 0 then
+         Io_Flush_Write (Slot);
+      end if;
       Release_Open_File (Slot);
    end Tio_New_Line;
 
@@ -1497,7 +1501,9 @@ package body Ada_Rt_Io is
             G_Files (Slot).Last_Was_Nl := 0;
             G_Files (Slot).Last_Was_Ff := 0;
          end loop;
-         Io_Flush_Write (Slot);
+         if G_Files (Slot).Is_Std /= 0 then
+            Io_Flush_Write (Slot);
+         end if;
       else
          loop
             exit when G_Files (Slot).Col = Long_Integer (To) and then Tio_End_Of_Line_Locked (Slot) = 0;
@@ -1532,7 +1538,9 @@ package body Ada_Rt_Io is
          while G_Files (Slot).Line < Long_Integer (To) loop
             Tio_Write_Nl (Slot);
          end loop;
-         Io_Flush_Write (Slot);
+         if G_Files (Slot).Is_Std /= 0 then
+            Io_Flush_Write (Slot);
+         end if;
       else
          while G_Files (Slot).Line /= Long_Integer (To) loop
             Tio_Skip_Line_Locked (Slot, 1);
@@ -1561,7 +1569,9 @@ package body Ada_Rt_Io is
       Slot : constant Integer := Acquire_Text_Out (F_Ptr);
    begin
       Tio_Put_One (Slot, Integer (C));
-      Io_Flush_Write (Slot);
+      if G_Files (Slot).Is_Std /= 0 then
+         Io_Flush_Write (Slot);
+      end if;
       Release_Open_File (Slot);
    end Tio_Put_Char;
 
@@ -1576,7 +1586,9 @@ package body Ada_Rt_Io is
       if Add_Nl then
          Tio_Write_Nl (Slot);
       end if;
-      Io_Flush_Write (Slot);
+      if G_Files (Slot).Is_Std /= 0 then
+         Io_Flush_Write (Slot);
+      end if;
       Release_Open_File (Slot);
    end Tio_Put_Str_Common;
 
@@ -1727,7 +1739,9 @@ package body Ada_Rt_Io is
       if Heap_To_Free /= 0 then
          Pir_Os_Free (Heap_To_Free);
       end if;
-      Io_Flush_Write (Slot);
+      if G_Files (Slot).Is_Std /= 0 then
+         Io_Flush_Write (Slot);
+      end if;
    end Tio_Put_Field_Locked;
 
    procedure Tio_Put_I64 (F_Ptr : Long_Integer; Val : Long_Integer; Width : Integer; Base : Integer) is

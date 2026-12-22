@@ -1330,6 +1330,27 @@ package body Cg_Expr_Composite is
       end if;
       if DTI.Is_Bit_Packed or else (Src.Is_Bit_Packed and then Length (Src.Bit_Idx_Reg) > 0) or else Dst_Bit_Off'Length > 0 then
          declare
+            PW_B : constant Natural := Small_Packed_Word_Bytes (Ctx, DTI);
+         begin
+            if PW_B > 0 and then St_Ok and then St_Tot = Integer_64 (PW_B * 8)
+              and then Dst_Bit_Off'Length = 0 and then Length (Src.Bit_Idx_Reg) = 0
+            then
+               declare
+                  WT    : constant String :=
+                    Sel_Str (PW_B = 1, "i8",
+                      Sel_Str (PW_B = 2, "i16",
+                        Sel_Str (PW_B = 4, "i32", "i64")));
+                  S_Al  : constant Natural := Min_Nat (Target_Scalar_Align (Ctx, PW_B), Max_Nat (1, Src_Al));
+                  D_Al  : constant Natural := Min_Nat (Target_Scalar_Align (Ctx, PW_B), Max_Nat (1, Min_Nat (Max_Nat (1, DTI.Align), Max_Align)));
+                  Tmp_W : constant String := Next_Reg (Ctx.E, "pbcw");
+               begin
+                  Emit_Inst (Ctx.E, Tmp_W & " = load." & WT & " " & To_String (Src.Reg) & ", align " & Img (S_Al));
+                  Emit_Inst (Ctx.E, "store." & WT & " " & Tmp_W & ", " & Dst_Ptr & ", align " & Img (D_Al));
+                  return;
+               end;
+            end if;
+         end;
+         declare
             ND     : constant Natural := Max_Nat (1, Min_Nat (Natural (Sel_Int (DTI.NDims > 0, Integer (DTI.NDims), 1)), Max_Array_Dims));
             SF, SL : Str_Array_4;
             Tot64  : Unbounded_String;
@@ -2022,7 +2043,45 @@ package body Cg_Expr_Composite is
                         end;
                      end if;
                      if not Is_Void_Tree (Others_Exp) then
-                        if Check_Only then
+                        declare
+                           Skip_Zero_Bit_Loop : Boolean := False;
+                        begin
+                           if DTI.Is_Bit_Packed and then not Check_Only and then Dim = ND_Tot
+                             and then Pos_Cnt = 0 and then Span_Vecs.Is_Empty (Spans) and then not Has_Dyn_Ch
+                           then
+                              declare
+                                 OE : TREE := Others_Exp;
+                                 SV : TREE;
+                              begin
+                                 while not Is_Void_Tree (OE) and then KIND (OE) = DN_PARENTHESIZED loop
+                                    OE := D (AS_EXP, OE);
+                                 end loop;
+                                 if not Is_Void_Tree (OE)
+                                   and then (KIND (OE) = DN_USED_OBJECT_ID or else KIND (OE) = DN_USED_CHAR
+                                             or else KIND (OE) = DN_NUMERIC_LITERAL)
+                                 then
+                                    SV := Safe_SM_Value (OE);
+                                    if Has_Static_Val (SV) and then Eval_Int64 (SV) = 0 then
+                                       if not Ctx.Enable_Checks or else Is_Void_Tree (DTI.Elem_Type) then
+                                          Skip_Zero_Bit_Loop := True;
+                                       else
+                                          declare
+                                             CS     : Boolean;
+                                             CF, CL : Integer_64;
+                                          begin
+                                             Get_Discrete_Bounds_Ctx (Ctx, DTI.Elem_Type, CS, CF, CL);
+                                             if CS and then CF <= 0 and then CL >= 0 then
+                                                Skip_Zero_Bit_Loop := True;
+                                             end if;
+                                          end;
+                                       end if;
+                                    end if;
+                                 end if;
+                              end;
+                           end if;
+                        if Skip_Zero_Bit_Loop then
+                           null; -- Buffer already zero-initialized before Emit_Init_Array_Dim!
+                        elsif Check_Only then
                            Check_Subagg_Bounds (Others_Exp);
                         elsif Target_Ptr_Bytes (Ctx) <= 4
                           and then Dim = ND_Tot
@@ -2137,6 +2196,7 @@ package body Cg_Expr_Composite is
                            Emit_Label (Ctx.E, L_Done);
                         end;
                         end if;
+                        end;
                      end if;
                      -- Check positional element count against dimension length when no OTHERS (c48009e, c48009f)
                      if Ctx.Enable_Checks and then Is_Void_Tree (Others_Exp)
@@ -2388,14 +2448,30 @@ package body Cg_Expr_Composite is
                if DTI.Is_Bit_Packed then
                   -- Zero-initialize packed buffer so unused padding bits in the tail byte are always 0
                   declare
-                     Fs_Z, Ls_Z   : Str_Array_4;
-                     Tot_Z, Byt_Z : Unbounded_String;
+                     PW_B : constant Natural := Small_Packed_Word_Bytes (Ctx, DTI);
                   begin
-                     for D_I in 1 .. ND_Tot loop
-                        Get_Dim_Lo_Hi (D_I, Fs_Z (D_I), Ls_Z (D_I));
-                     end loop;
-                     Emit_Array_Byte_Size_I64 (Ctx, Fs_Z, Ls_Z, ND_Tot, 1, Tot_Z, Byt_Z, Is_Bit_Packed => True);
-                     Emit_Inst (Ctx.E, "memset " & Dst_Ptr & ", 0, " & To_String (Byt_Z) & ", align 1");
+                     if PW_B > 0 and then Length (Dst_Firsts (1)) = 0 then
+                        declare
+                           WT   : constant String :=
+                             Sel_Str (PW_B = 1, "i8",
+                               Sel_Str (PW_B = 2, "i16",
+                                 Sel_Str (PW_B = 4, "i32", "i64")));
+                           D_Al : constant Natural := Min_Nat (Target_Scalar_Align (Ctx, PW_B), Max_Nat (1, Min_Nat (Max_Nat (1, DTI.Align), Max_Align)));
+                        begin
+                           Emit_Inst (Ctx.E, "store." & WT & " 0, " & Dst_Ptr & ", align " & Img (D_Al));
+                        end;
+                     else
+                        declare
+                           Fs_Z, Ls_Z   : Str_Array_4;
+                           Tot_Z, Byt_Z : Unbounded_String;
+                        begin
+                           for D_I in 1 .. ND_Tot loop
+                              Get_Dim_Lo_Hi (D_I, Fs_Z (D_I), Ls_Z (D_I));
+                           end loop;
+                           Emit_Array_Byte_Size_I64 (Ctx, Fs_Z, Ls_Z, ND_Tot, 1, Tot_Z, Byt_Z, Is_Bit_Packed => True);
+                           Emit_Inst (Ctx.E, "memset " & Dst_Ptr & ", 0, " & To_String (Byt_Z) & ", align 1");
+                        end;
+                     end if;
                   end;
                end if;
                Emit_Init_Array_Dim (Dst_Ptr, Init_Node, 1);

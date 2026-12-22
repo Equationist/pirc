@@ -120,6 +120,41 @@ package body Cg_Expr_Ops is
       return Max_Nat (1, Min_Nat (B, V));
    end Effective_Align;
 
+   -- Format compile-time trailing-bit mask for a B-byte (1, 2, 4, 8) bit-packed Boolean array
+   -- with SLen < 8 * B valid bits (LSB-first within each byte, endian-aware across bytes).
+   function Format_Packed_Word_Mask
+     (Ctx  : Context;
+      B    : Natural;
+      SLen : Integer_64) return String
+   is
+      Bits : constant Natural := Natural (SLen);
+      RemB : constant Natural := Bits mod 8;
+      Tail : constant Unsigned_64 := Shift_Left (U64_One, RemB) - U64_One;
+      M    : Unsigned_64 := U64_Zero;
+   begin
+      if not Target_Is_Big_Endian (Ctx) or else B = 1 then
+         M := Shift_Left (U64_One, Bits) - U64_One;
+         return Img (Long_Integer (To_I64 (M)));
+      end if;
+      for K in 1 .. B - 1 loop
+         M := Bit_Or (Shift_Left (M, 8), To_U64 (255));
+      end loop;
+      M := Bit_Or (Shift_Left (M, 8), Tail);
+      declare
+         Hex : constant String := "0123456789abcdef";
+         Res : String (1 .. 2 + 2 * B);
+         V   : Unsigned_64 := M;
+      begin
+         Res (1) := '0';
+         Res (2) := 'x';
+         for P in reverse 3 .. Res'Last loop
+            Res (P) := Hex (Integer (To_I64 (Bit_And (V, To_U64 (15)))) + 1);
+            V := Shift_Right (V, 4);
+         end loop;
+         return Res;
+      end;
+   end Format_Packed_Word_Mask;
+
    -- 1D Boolean array logical ops (AND=0, OR=1, XOR=2, unary NOT=3)
    function Emit_Bool_Array_Logic_Op
      (Ctx      : Context;
@@ -129,18 +164,73 @@ package body Cg_Expr_Ops is
       Is_Unary : Boolean;
       Res_Type : TREE) return Expr_Val
    is
-      Res      : Expr_Val;
-      F1, L1   : Unbounded_String;
-      Buf      : Unbounded_String;
-      BT       : constant TREE := Subst_Base_Type (Ctx, L.Ada_Type);
-      LTI      : constant Type_Info := Get_Type_Info (Ctx, L.Ada_Type);
-      RTI_B    : constant Type_Info := Get_Type_Info (Ctx, Res_Type);
-      Is_Bit_P : constant Boolean := LTI.Is_Bit_Packed or else RTI_B.Is_Bit_Packed;
-      CompT    : TREE := CONST_VOID;
-      ETI      : Type_Info;
-      EP_U     : Unbounded_String := To_Unbounded_String ("i8");
-      EAl      : Natural := 1;
-      ESz      : Natural := 1;
+      Res            : Expr_Val;
+      F1, L1         : Unbounded_String;
+      Buf            : Unbounded_String;
+      BT             : constant TREE := Subst_Base_Type (Ctx, L.Ada_Type);
+      LTI            : constant Type_Info := Get_Type_Info (Ctx, L.Ada_Type);
+      RTI_B          : constant Type_Info := Get_Type_Info (Ctx, Res_Type);
+      Is_Bit_P       : constant Boolean := LTI.Is_Bit_Packed or else RTI_B.Is_Bit_Packed;
+      Word_Bytes     : constant Natural := Target_Ptr_Bytes (Ctx);
+      CompT          : TREE := CONST_VOID;
+      ETI            : Type_Info;
+      EP_U           : Unbounded_String := To_Unbounded_String ("i8");
+      EAl            : Natural := 1;
+      ESz            : Natural := 1;
+      Comp_Full_Bool : Boolean := False;
+
+      function Word_Pir_Ty (B : Natural) return String is
+      begin
+         if B = 1 then
+            return "i8";
+         elsif B = 2 then
+            return "i16";
+         elsif B = 4 then
+            return "i32";
+         else
+            return "i64";
+         end if;
+      end Word_Pir_Ty;
+
+      procedure Emit_Word_Logic_At
+        (WT    : String;
+         LPtr  : String;
+         RPtr  : String;
+         DPtr  : String;
+         LAl   : Natural;
+         RAl   : Natural;
+         DAl   : Natural;
+         MaskS : String := "")
+      is
+         B1 : constant String := Next_Reg (Ctx.E, "blv1");
+         BO : constant String := Next_Reg (Ctx.E, "blbo");
+         Fin : Unbounded_String;
+      begin
+         Emit_Inst (Ctx.E, B1 & " = load." & WT & " " & LPtr & ", align " & Img (LAl));
+         if Is_Unary then
+            Emit_Inst (Ctx.E, BO & " = xor." & WT & " " & B1 & ", -1");
+         else
+            declare
+               B2   : constant String := Next_Reg (Ctx.E, "blv2");
+               BOpc : constant String :=
+                 Sel_Str (Op_Pos = 0, "and." & WT, Sel_Str (Op_Pos = 1, "or." & WT, "xor." & WT));
+            begin
+               Emit_Inst (Ctx.E, B2 & " = load." & WT & " " & RPtr & ", align " & Img (RAl));
+               Emit_Inst (Ctx.E, BO & " = " & BOpc & " " & B1 & ", " & B2);
+            end;
+         end if;
+         if MaskS'Length > 0 then
+            declare
+               BM : constant String := Next_Reg (Ctx.E, "blmk");
+            begin
+               Emit_Inst (Ctx.E, BM & " = and." & WT & " " & BO & ", " & MaskS);
+               Fin := To_Unbounded_String (BM);
+            end;
+         else
+            Fin := To_Unbounded_String (BO);
+         end if;
+         Emit_Inst (Ctx.E, "store." & WT & " " & To_String (Fin) & ", " & DPtr & ", align " & Img (DAl));
+      end Emit_Word_Logic_At;
 
       procedure Logic_Iter (C : Context; IR : String) is
          BO : constant String := Next_Reg (C.E, "abo");
@@ -161,21 +251,33 @@ package body Cg_Expr_Ops is
                      Emit_Inst (C.E, BO & " = " & BOpc & " " & LV_B & ", " & RV_B);
                   end;
                end if;
-               if not Is_Void_Tree (CompT) then
+               if not Comp_Full_Bool and then not Is_Void_Tree (CompT) then
                   Emit_Range_Check (C, BO, "i8", CompT);
                end if;
                Emit_Bit_Store (C, To_String (Buf), IR, BO);
             end;
          else
             declare
-               Off64 : constant String := Next_Reg (C.E, "aof");
+               Idx_P : Unbounded_String;
+               Off_P : constant String := Next_Reg (C.E, "aof");
                Q1    : constant String := Next_Reg (C.E, "aq1");
                QD    : constant String := Next_Reg (C.E, "aqd");
                B1    : constant String := Next_Reg (C.E, "ab1");
+               PTy   : constant String := Sel_Str (Target_Ptr_Bytes (C) <= 4, "iptr", "i64");
             begin
-               Emit_Inst (C.E, Off64 & " = mul.i64 " & IR & ", " & Img (ESz));
-               Emit_Inst (C.E, Q1 & " = ptr_add.i64 " & To_String (L.Reg) & ", " & Off64 & " [inbounds]");
-               Emit_Inst (C.E, QD & " = ptr_add.i64 " & To_String (Buf) & ", " & Off64 & " [inbounds]");
+               if PTy = "iptr" then
+                  declare
+                     IP : constant String := Next_Reg (C.E, "aip");
+                  begin
+                     Emit_Inst (C.E, IP & " = icvt_u.iptr " & IR);
+                     Idx_P := To_Unbounded_String (IP);
+                  end;
+               else
+                  Idx_P := To_Unbounded_String (IR);
+               end if;
+               Emit_Inst (C.E, Off_P & " = mul." & PTy & " " & To_String (Idx_P) & ", " & Img (ESz));
+               Emit_Inst (C.E, Q1 & " = ptr_add." & PTy & " " & To_String (L.Reg) & ", " & Off_P & " [inbounds]");
+               Emit_Inst (C.E, QD & " = ptr_add." & PTy & " " & To_String (Buf) & ", " & Off_P & " [inbounds]");
                Emit_Inst (C.E, B1 & " = load." & EP & " " & Q1 & ", align " & Img (Effective_Align (EAl, L.Align)));
                declare
                   D1 : constant String := Emit_Mem_Decode_Scalar (C, B1, EP, CompT);
@@ -190,14 +292,14 @@ package body Cg_Expr_Ops is
                         BOpc : constant String :=
                           Sel_Str (Op_Pos = 0, "and." & EP, Sel_Str (Op_Pos = 1, "or." & EP, "xor." & EP));
                      begin
-                        Emit_Inst (C.E, Q2 & " = ptr_add.i64 " & To_String (R_V.Reg) & ", " & Off64 & " [inbounds]");
+                        Emit_Inst (C.E, Q2 & " = ptr_add." & PTy & " " & To_String (R_V.Reg) & ", " & Off_P & " [inbounds]");
                         Emit_Inst (C.E, B2 & " = load." & EP & " " & Q2 & ", align " & Img (Effective_Align (EAl, R_V.Align)));
                         D2 := To_Unbounded_String (Emit_Mem_Decode_Scalar (C, B2, EP, CompT));
                         Emit_Inst (C.E, BO & " = " & BOpc & " " & D1 & ", " & To_String (D2));
                      end;
                   end if;
                end;
-               if not Is_Void_Tree (CompT) then
+               if not Comp_Full_Bool and then not Is_Void_Tree (CompT) then
                   Emit_Range_Check (C, BO, EP, CompT);
                end if;
                declare
@@ -224,8 +326,136 @@ package body Cg_Expr_Ops is
       end if;
       Get_Array_Dim_Bounds (Ctx, L, 1, F1, L1);
       declare
-         Len1 : constant String := Emit_Dim_Len_I64 (Ctx, To_String (F1), To_String (L1));
+         Len1           : constant String := Emit_Dim_Len_I64 (Ctx, To_String (F1), To_String (L1));
+         Byte_Aligned   : Boolean := False;
+         Use_Stack_Buf  : Boolean := False;
+         Has_Static_Len : Boolean := False;
+         SLen           : Integer_64 := 0;
+         Static_Bytes   : Natural := 0;
+         Buf_Al         : Natural := EAl;
+         PByt_U         : Unbounded_String;
       begin
+         Comp_Full_Bool := not Ctx.Enable_Checks or else Is_Void_Tree (CompT);
+         if not Comp_Full_Bool then
+            declare
+               CS     : Boolean;
+               CF, CL : Integer_64;
+            begin
+               Get_Discrete_Bounds_Ctx (Ctx, CompT, CS, CF, CL);
+               if CS and then CF = 0 and then CL = 1
+                 and then (Is_Bit_P or else Is_Void_Tree (Cg_Expr_Composite.Find_Enum_Rep_Type (Ctx, CompT)))
+               then
+                  Comp_Full_Bool := True;
+               end if;
+            end;
+         end if;
+         Byte_Aligned :=
+           Is_Bit_P and then Comp_Full_Bool
+           and then Length (L.Bit_Idx_Reg) = 0
+           and then (Is_Unary or else Length (R_V.Bit_Idx_Reg) = 0);
+         declare
+            Ok1, Ok2 : Boolean := False;
+            FV, LV   : Integer_64 := 0;
+
+            procedure Parse_Const_I64 (S : String; Ok : out Boolean; Val : out Integer_64) is
+               Neg : Boolean := False;
+               Idx : Integer := S'First;
+               Acc : Integer_64 := 0;
+            begin
+               Ok  := False;
+               Val := 0;
+               if S'Length = 0 then
+                  return;
+               end if;
+               if S (Idx) = '-' then
+                  Neg := True;
+                  Idx := Idx + 1;
+                  if Idx > S'Last then
+                     return;
+                  end if;
+               end if;
+               if S'Last - Idx + 1 > 15 then
+                  return;
+               end if;
+               for K in Idx .. S'Last loop
+                  if S (K) < '0' or else S (K) > '9' then
+                     return;
+                  end if;
+                  Acc := Acc * 10 + Integer_64 (Character'Pos (S (K)) - Character'Pos ('0'));
+               end loop;
+               if Neg then
+                  Val := -Acc;
+               else
+                  Val := Acc;
+               end if;
+               Ok := True;
+            end Parse_Const_I64;
+         begin
+            if L.Has_Static_Len1 then
+               Has_Static_Len := True;
+               SLen := L.Static_Len1;
+            elsif LTI.Kind = TK_Constrained_Array and then not LTI.Is_Dynamic
+              and then LTI.NDims = 1 and then LTI.Dims (1).Is_Static
+            then
+               Has_Static_Len := True;
+               if LTI.Dims (1).Last >= LTI.Dims (1).First then
+                  SLen := LTI.Dims (1).Last - LTI.Dims (1).First + 1;
+               end if;
+            elsif not Is_Unary and then R_V.Has_Static_Len1 then
+               Has_Static_Len := True;
+               SLen := R_V.Static_Len1;
+            elsif RTI_B.Kind = TK_Constrained_Array and then not RTI_B.Is_Dynamic
+              and then RTI_B.NDims = 1 and then RTI_B.Dims (1).Is_Static
+            then
+               Has_Static_Len := True;
+               if RTI_B.Dims (1).Last >= RTI_B.Dims (1).First then
+                  SLen := RTI_B.Dims (1).Last - RTI_B.Dims (1).First + 1;
+               end if;
+            else
+               if not Is_Unary then
+                  declare
+                     R_TI : constant Type_Info := Get_Type_Info (Ctx, R_V.Ada_Type);
+                  begin
+                     if R_TI.Kind = TK_Constrained_Array and then not R_TI.Is_Dynamic
+                       and then R_TI.NDims = 1 and then R_TI.Dims (1).Is_Static
+                     then
+                        Has_Static_Len := True;
+                        if R_TI.Dims (1).Last >= R_TI.Dims (1).First then
+                           SLen := R_TI.Dims (1).Last - R_TI.Dims (1).First + 1;
+                        end if;
+                     end if;
+                  end;
+               end if;
+               if not Has_Static_Len then
+                  Parse_Const_I64 (To_String (F1), Ok1, FV);
+                  Parse_Const_I64 (To_String (L1), Ok2, LV);
+                  if Ok1 and then Ok2 then
+                     Has_Static_Len := True;
+                     if LV >= FV then
+                        SLen := LV - FV + 1;
+                     end if;
+                  end if;
+               end if;
+            end if;
+            if Has_Static_Len then
+               declare
+                  SB : Integer_64 := 0;
+               begin
+                  if Is_Bit_P then
+                     SB := (SLen + 7) / 8;
+                  else
+                     SB := SLen * Integer_64 (ESz);
+                  end if;
+                  if SB <= 0 then
+                     SB := 1;
+                  end if;
+                  if SB <= Integer_64 (Array_Stack_Buf_Limit (Ctx)) then
+                     Use_Stack_Buf := True;
+                     Static_Bytes  := Natural (SB);
+                  end if;
+               end;
+            end if;
+         end;
          if not Is_Unary then
             declare
                F2, L2 : Unbounded_String;
@@ -245,29 +475,250 @@ package body Cg_Expr_Ops is
          if Is_Bit_P then
             declare
                PByt : constant String := Emit_Packed_Byte_Size (Ctx, Len1);
-               AlB  : constant String := Emit_Clamp_Alloc_Size_I64 (Ctx, PByt, 1, "abp");
             begin
-               Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", AlB & ", 1", "ptr", Buf);
-               Emit_Inst (Ctx.E, "memset " & To_String (Buf) & ", 0, " & AlB & ", align 1");
+               PByt_U := To_Unbounded_String (PByt);
+               if Use_Stack_Buf then
+                  Buf := To_Unbounded_String (Next_Reg (Ctx.E, "abuf"));
+                  if Byte_Aligned and then Has_Static_Len and then SLen > 0
+                    and then (Static_Bytes = 1
+                              or else (Static_Bytes = 2 and then Word_Bytes >= 2)
+                              or else (Static_Bytes = 4 and then Word_Bytes >= 4)
+                              or else (Static_Bytes = 8 and then Word_Bytes >= 8))
+                  then
+                     Buf_Al := Target_Scalar_Align (Ctx, Static_Bytes);
+                     Emit_Entry_Alloca
+                       (Ctx.E, To_String (Buf) & " = alloca " & Word_Pir_Ty (Static_Bytes) & ", align " & Img (Buf_Al));
+                  else
+                     if Byte_Aligned and then Static_Bytes >= Word_Bytes then
+                        Buf_Al := Target_Scalar_Align (Ctx, Word_Bytes);
+                     else
+                        Buf_Al := 1;
+                     end if;
+                     Emit_Entry_Alloca
+                       (Ctx.E, To_String (Buf) & " = alloca array(" & Img (Static_Bytes) & ", i8), align " & Img (Buf_Al));
+                  end if;
+                  if not Byte_Aligned then
+                     Emit_Inst (Ctx.E, "memset " & To_String (Buf) & ", 0, " & Img (Static_Bytes) & ", align 1");
+                  end if;
+               else
+                  declare
+                     AlB : constant String := Emit_Clamp_Alloc_Size_I64 (Ctx, PByt, 1, "abp");
+                  begin
+                     Buf_Al := 1;
+                     Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", AlB & ", 1", "ptr", Buf);
+                     if not Byte_Aligned then
+                        Emit_Inst (Ctx.E, "memset " & To_String (Buf) & ", 0, " & AlB & ", align 1");
+                     end if;
+                  end;
+               end if;
             end;
          else
-            declare
-               B_R : constant String := Next_Reg (Ctx.E, "aby");
-            begin
-               Emit_Inst (Ctx.E, B_R & " = mul.i64 " & Len1 & ", " & Img (ESz));
-               Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", B_R & ", " & Img (EAl), "ptr", Buf);
-            end;
+            if Use_Stack_Buf then
+               Buf := To_Unbounded_String (Next_Reg (Ctx.E, "abuf"));
+               Emit_Entry_Alloca
+                 (Ctx.E, To_String (Buf) & " = alloca array(" & Img (Static_Bytes) & ", i8), align " & Img (EAl));
+            else
+               declare
+                  B_R : constant String := Next_Reg (Ctx.E, "aby");
+               begin
+                  Emit_Inst (Ctx.E, B_R & " = mul.i64 " & Len1 & ", " & Img (ESz));
+                  Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", B_R & ", " & Img (EAl), "ptr", Buf);
+               end;
+            end if;
          end if;
-         Run_Logic_Loop (Ctx, Len1, "al");
-         Res.Kind           := EK_Slice;
-         Res.Reg            := Buf;
-         Res.Pir_Type       := To_Unbounded_String ("ptr");
-         Res.Ada_Type       := Res_Type;
-         Res.Align          := EAl;
-         Res.NDims          := 1;
-         Res.First_Regs (1) := F1;
-         Res.Last_Regs (1)  := L1;
-         Res.Is_Bit_Packed  := Is_Bit_P;
+         if Byte_Aligned then
+            if Has_Static_Len and then SLen = 0 then
+               null;
+            elsif Has_Static_Len
+              and then (Static_Bytes = 1
+                        or else (Static_Bytes = 2 and then Word_Bytes >= 2)
+                        or else (Static_Bytes = 4 and then Word_Bytes >= 4)
+                        or else (Static_Bytes = 8 and then Word_Bytes >= 8))
+            then
+               -- Fast path: single target-width word load/op/store (i8/i16/i32/i64 <= ptr_bytes)
+               declare
+                  B    : constant Natural := Static_Bytes;
+                  WT   : constant String := Word_Pir_Ty (B);
+                  LAl  : constant Natural := Min_Nat (Target_Scalar_Align (Ctx, B), Max_Nat (1, L.Align));
+                  RAl  : constant Natural := Min_Nat (Target_Scalar_Align (Ctx, B), Max_Nat (1, R_V.Align));
+                  DAl  : constant Natural := Min_Nat (Target_Scalar_Align (Ctx, B), Max_Nat (1, Buf_Al));
+                  RPtr : constant String := Sel_Str (Is_Unary, "", To_String (R_V.Reg));
+               begin
+                  if SLen < Integer_64 (B * 8) then
+                     Emit_Word_Logic_At (WT, To_String (L.Reg), RPtr, To_String (Buf), LAl, RAl, DAl,
+                       MaskS => Format_Packed_Word_Mask (Ctx, B, SLen));
+                  else
+                     Emit_Word_Logic_At (WT, To_String (L.Reg), RPtr, To_String (Buf), LAl, RAl, DAl);
+                  end if;
+               end;
+            else
+               -- General word-chunked loop (Word_Bytes = 2/4/8) + byte tail + exact trailing-bit mask
+               declare
+                  W        : constant Natural := Max_Nat (1, Min_Nat (Word_Bytes, 8));
+                  WT       : constant String := Word_Pir_Ty (W);
+                  LAl      : constant Natural := Min_Nat (Target_Scalar_Align (Ctx, W), Max_Nat (1, L.Align));
+                  RAl      : constant Natural := Min_Nat (Target_Scalar_Align (Ctx, W), Max_Nat (1, R_V.Align));
+                  DAl      : constant Natural := Min_Nat (Target_Scalar_Align (Ctx, W), Max_Nat (1, Buf_Al));
+                  Tot_P    : Unbounded_String;
+                  Lim_P    : Unbounded_String;
+                  Need_W   : Boolean := True;
+                  Need_T   : Boolean := True;
+               begin
+                  if Has_Static_Len then
+                     declare
+                        SB : constant Natural := Natural ((SLen + 7) / 8);
+                        WL : constant Natural := (SB / W) * W;
+                     begin
+                        Tot_P  := To_Unbounded_String (Img (SB));
+                        Lim_P  := To_Unbounded_String (Img (WL));
+                        Need_W := WL > 0;
+                        Need_T := (SB mod W) /= 0;
+                     end;
+                  else
+                     declare
+                        TP : constant String := Next_Reg (Ctx.E, "bltp");
+                        LP : constant String := Next_Reg (Ctx.E, "bllp");
+                     begin
+                        Emit_Inst (Ctx.E, TP & " = icvt_u.iptr " & To_String (PByt_U));
+                        Emit_Inst (Ctx.E, LP & " = and.iptr " & TP & ", " & Img (-Integer (W)));
+                        Tot_P := To_Unbounded_String (TP);
+                        Lim_P := To_Unbounded_String (LP);
+                     end;
+                  end if;
+
+                  if Need_W then
+                     declare
+                        LH  : constant String := Next_Label (Ctx.E, "blw_h");
+                        LB  : constant String := Next_Label (Ctx.E, "blw_b");
+                        LE  : constant String := Next_Label (Ctx.E, "blw_e");
+                        Off : constant String := Next_Reg (Ctx.E, "blwo");
+                        Cnd : constant String := Next_Reg (Ctx.E, "blwc");
+                        Nx  : constant String := Next_Reg (Ctx.E, "blwn");
+                        Q1  : constant String := Next_Reg (Ctx.E, "blwq1");
+                        QD  : constant String := Next_Reg (Ctx.E, "blwqd");
+                        Q2  : Unbounded_String;
+                     begin
+                        Emit_Term (Ctx.E, "jmp " & LH & "(0)");
+                        Emit_Label (Ctx.E, LH, Off & ": iptr");
+                        Emit_Inst (Ctx.E, Cnd & " = cmp_lt_u.iptr " & Off & ", " & To_String (Lim_P));
+                        Emit_Term (Ctx.E, "br " & Cnd & ", " & LB & ", " & LE);
+                        Emit_Label (Ctx.E, LB);
+                        Emit_Inst (Ctx.E, Q1 & " = ptr_add.iptr " & To_String (L.Reg) & ", " & Off & " [inbounds]");
+                        Emit_Inst (Ctx.E, QD & " = ptr_add.iptr " & To_String (Buf) & ", " & Off & " [inbounds]");
+                        if not Is_Unary then
+                           declare
+                              R2 : constant String := Next_Reg (Ctx.E, "blwq2");
+                           begin
+                              Emit_Inst (Ctx.E, R2 & " = ptr_add.iptr " & To_String (R_V.Reg) & ", " & Off & " [inbounds]");
+                              Q2 := To_Unbounded_String (R2);
+                           end;
+                        end if;
+                        Emit_Word_Logic_At (WT, Q1, To_String (Q2), QD, LAl, RAl, DAl);
+                        Emit_Inst (Ctx.E, Nx & " = add.iptr " & Off & ", " & Img (W));
+                        Emit_Term (Ctx.E, "jmp " & LH & "(" & Nx & ")");
+                        Emit_Label (Ctx.E, LE);
+                     end;
+                  end if;
+
+                  if Need_T then
+                     declare
+                        LH  : constant String := Next_Label (Ctx.E, "blb_h");
+                        LB  : constant String := Next_Label (Ctx.E, "blb_b");
+                        LE  : constant String := Next_Label (Ctx.E, "blb_e");
+                        Off : constant String := Next_Reg (Ctx.E, "blbo");
+                        Cnd : constant String := Next_Reg (Ctx.E, "blbc");
+                        Nx  : constant String := Next_Reg (Ctx.E, "blbn");
+                        Q1  : constant String := Next_Reg (Ctx.E, "blbq1");
+                        QD  : constant String := Next_Reg (Ctx.E, "blbqd");
+                        Q2  : Unbounded_String;
+                     begin
+                        Emit_Term (Ctx.E, "jmp " & LH & "(" & To_String (Lim_P) & ")");
+                        Emit_Label (Ctx.E, LH, Off & ": iptr");
+                        Emit_Inst (Ctx.E, Cnd & " = cmp_lt_u.iptr " & Off & ", " & To_String (Tot_P));
+                        Emit_Term (Ctx.E, "br " & Cnd & ", " & LB & ", " & LE);
+                        Emit_Label (Ctx.E, LB);
+                        Emit_Inst (Ctx.E, Q1 & " = ptr_add.iptr " & To_String (L.Reg) & ", " & Off & " [inbounds]");
+                        Emit_Inst (Ctx.E, QD & " = ptr_add.iptr " & To_String (Buf) & ", " & Off & " [inbounds]");
+                        if not Is_Unary then
+                           declare
+                              R2 : constant String := Next_Reg (Ctx.E, "blbq2");
+                           begin
+                              Emit_Inst (Ctx.E, R2 & " = ptr_add.iptr " & To_String (R_V.Reg) & ", " & Off & " [inbounds]");
+                              Q2 := To_Unbounded_String (R2);
+                           end;
+                        end if;
+                        Emit_Word_Logic_At ("i8", Q1, To_String (Q2), QD, 1, 1, 1);
+                        Emit_Inst (Ctx.E, Nx & " = add.iptr " & Off & ", 1");
+                        Emit_Term (Ctx.E, "jmp " & LH & "(" & Nx & ")");
+                        Emit_Label (Ctx.E, LE);
+                     end;
+                  end if;
+
+                  if Has_Static_Len then
+                     if (SLen mod 8) /= 0 then
+                        declare
+                           SB   : constant Natural := Natural ((SLen + 7) / 8);
+                           RemB : constant Natural := Natural (SLen mod 8);
+                           Msk  : constant Natural := Natural (To_I64 (Shift_Left (U64_One, RemB) - U64_One));
+                           LP   : constant String := Next_Reg (Ctx.E, "bllp");
+                           LV   : constant String := Next_Reg (Ctx.E, "bllv");
+                           MV   : constant String := Next_Reg (Ctx.E, "blmv");
+                        begin
+                           Emit_Inst (Ctx.E, LP & " = ptr_add.iptr " & To_String (Buf) & ", " & Img (SB - 1) & " [inbounds]");
+                           Emit_Inst (Ctx.E, LV & " = load.i8 " & LP & ", align 1");
+                           Emit_Inst (Ctx.E, MV & " = and.i8 " & LV & ", " & Img (Msk));
+                           Emit_Inst (Ctx.E, "store.i8 " & MV & ", " & LP & ", align 1");
+                        end;
+                     end if;
+                  else
+                     declare
+                        RemB : constant String := Next_Reg (Ctx.E, "blrm");
+                        HasT : constant String := Next_Reg (Ctx.E, "blht");
+                        LT   : constant String := Next_Label (Ctx.E, "blt");
+                        LE   : constant String := Next_Label (Ctx.E, "ble");
+                     begin
+                        Emit_Inst (Ctx.E, RemB & " = and.i64 " & Len1 & ", 7");
+                        Emit_Inst (Ctx.E, HasT & " = cmp_ne.i64 " & RemB & ", 0");
+                        Emit_Term (Ctx.E, "br " & HasT & ", " & LT & ", " & LE);
+                        Emit_Label (Ctx.E, LT);
+                        declare
+                           LI  : constant String := Next_Reg (Ctx.E, "blli");
+                           LP  : constant String := Next_Reg (Ctx.E, "bllp");
+                           LV  : constant String := Next_Reg (Ctx.E, "bllv");
+                           R8  : constant String := Next_Reg (Ctx.E, "blr8");
+                           S1  : constant String := Next_Reg (Ctx.E, "bls1");
+                           Mk  : constant String := Next_Reg (Ctx.E, "blmk");
+                           MV  : constant String := Next_Reg (Ctx.E, "blmv");
+                        begin
+                           Emit_Inst (Ctx.E, LI & " = sub.iptr " & To_String (Tot_P) & ", 1");
+                           Emit_Inst (Ctx.E, LP & " = ptr_add.iptr " & To_String (Buf) & ", " & LI & " [inbounds]");
+                           Emit_Inst (Ctx.E, LV & " = load.i8 " & LP & ", align 1");
+                           Emit_Inst (Ctx.E, R8 & " = trunc.i8 " & RemB);
+                           Emit_Inst (Ctx.E, S1 & " = shl.i8 1, " & R8);
+                           Emit_Inst (Ctx.E, Mk & " = sub.i8 " & S1 & ", 1");
+                           Emit_Inst (Ctx.E, MV & " = and.i8 " & LV & ", " & Mk);
+                           Emit_Inst (Ctx.E, "store.i8 " & MV & ", " & LP & ", align 1");
+                        end;
+                        Emit_Term (Ctx.E, "jmp " & LE);
+                        Emit_Label (Ctx.E, LE);
+                     end;
+                  end if;
+               end;
+            end if;
+         else
+            Run_Logic_Loop (Ctx, Len1, "al");
+         end if;
+         Res.Kind            := EK_Slice;
+         Res.Reg             := Buf;
+         Res.Pir_Type        := To_Unbounded_String ("ptr");
+         Res.Ada_Type        := Res_Type;
+         Res.Align           := Buf_Al;
+         Res.NDims           := 1;
+         Res.First_Regs (1)  := F1;
+         Res.Last_Regs (1)   := L1;
+         Res.Is_Bit_Packed   := Is_Bit_P;
+         Res.Has_Static_Len1 := Has_Static_Len;
+         Res.Static_Len1     := SLen;
          return Res;
       end;
    end Emit_Bool_Array_Logic_Op;
@@ -1609,7 +2060,7 @@ package body Cg_Expr_Ops is
                         end if;
                      end;
                   end if;
-                  -- 2 ** E with statically bounded 0 <= E <= Bits - 2 -> exact shift left (no overflow/call!)
+                  -- 2 ** E -> exact shift left with inline range check (no @__ada_ipow call/setjmp!)
                   if not Is_Real and then not Is_Void_Tree (A1_N) and then not Is_Void_Tree (A2_N) then
                      declare
                         BVal   : Integer_64 := 0;
@@ -1622,18 +2073,45 @@ package body Cg_Expr_Ops is
                         Eval_Static_Int_Ctx (Ctx, A1_N, BVal, BOk);
                         if BOk and then BVal = 2 and then Bits >= 8 then
                            Infer_Static_Int_Range (Ctx, A2_N, E_Has, E_Lo, E_Hi);
-                           if E_Has and then E_Lo >= 0 and then E_Hi <= Integer_64 (Bits - 2) then
+                           if (E_Has and then E_Lo >= 0 and then E_Hi <= Integer_64 (Bits - 2))
+                             or else Ctx.Enable_Checks
+                           then
                               declare
-                                 R_PT  : constant String := To_String (R_V.Pir_Type);
-                                 E_Use : constant String :=
-                                   Emit_Int_Convert (Ctx, To_String (R_V.Reg), R_PT, Use_PT,
-                                     Is_Unsigned => Is_Unsigned_Scalar (R_V.Ada_Type, R_PT));
-                                 One_R : constant String := Emit_Int_Const (Ctx, 1, Use_PT, "p2");
+                                 R_PT   : constant String := To_String (R_V.Pir_Type);
+                                 R_Uns  : constant Boolean := Is_Unsigned_Scalar (R_V.Ada_Type, R_PT);
+                                 Max_Sh : constant String := Img (Bits - 2);
                               begin
-                                 Emit_Inst (Ctx.E, Out_R & " = shl." & Use_PT & " " & One_R & ", " & E_Use);
-                                 Res.Reg      := To_Unbounded_String (Out_R);
-                                 Res.Pir_Type := Op_PT;
-                                 return Res;
+                                 if not (E_Has and then E_Lo >= 0 and then E_Hi <= Integer_64 (Bits - 2)) then
+                                    if R_Uns then
+                                       declare
+                                          HiB : constant String := Next_Reg (Ctx.E, "p2h");
+                                       begin
+                                          Emit_Inst (Ctx.E, HiB & " = cmp_gt_u." & R_PT & " " & To_String (R_V.Reg) & ", " & Max_Sh);
+                                          Emit_Check_Fail_If (Ctx, HiB);
+                                       end;
+                                    else
+                                       declare
+                                          LoB : constant String := Next_Reg (Ctx.E, "p2l");
+                                          HiB : constant String := Next_Reg (Ctx.E, "p2h");
+                                          Bad : constant String := Next_Reg (Ctx.E, "p2b");
+                                       begin
+                                          Emit_Inst (Ctx.E, LoB & " = cmp_lt_s." & R_PT & " " & To_String (R_V.Reg) & ", 0");
+                                          Emit_Inst (Ctx.E, HiB & " = cmp_gt_s." & R_PT & " " & To_String (R_V.Reg) & ", " & Max_Sh);
+                                          Emit_Inst (Ctx.E, Bad & " = or.i8 " & LoB & ", " & HiB);
+                                          Emit_Check_Fail_If (Ctx, Bad);
+                                       end;
+                                    end if;
+                                 end if;
+                                 declare
+                                    E_Use : constant String :=
+                                      Emit_Int_Convert (Ctx, To_String (R_V.Reg), R_PT, Use_PT, Is_Unsigned => R_Uns);
+                                    One_R : constant String := Emit_Int_Const (Ctx, 1, Use_PT, "p2");
+                                 begin
+                                    Emit_Inst (Ctx.E, Out_R & " = shl." & Use_PT & " " & One_R & ", " & E_Use);
+                                    Res.Reg      := To_Unbounded_String (Out_R);
+                                    Res.Pir_Type := Op_PT;
+                                    return Res;
+                                 end;
                               end;
                            end if;
                         end if;
@@ -1651,6 +2129,81 @@ package body Cg_Expr_Ops is
                      E32 := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (R_V.Reg), R_PT, "i32",
                        Is_Unsigned => Is_Unsigned_Scalar (R_V.Ada_Type, R_PT)));
                      if Is_Real then
+                        -- Fast inline IEEE-754 path for 2.0 ** E in normal exponent range (no call/setjmp!)
+                        declare
+                           Base_N : TREE := A1_N;
+                           Is_Two : Boolean := False;
+                        begin
+                           while not Is_Void_Tree (Base_N)
+                             and then (KIND (Base_N) = DN_PARENTHESIZED
+                                       or else KIND (Base_N) = DN_CONVERSION
+                                       or else KIND (Base_N) = DN_QUALIFIED)
+                           loop
+                              Base_N := D (AS_EXP, Base_N);
+                           end loop;
+                           if not Is_Void_Tree (Base_N) and then KIND (Base_N) = DN_NUMERIC_LITERAL
+                             and then not Is_Void_Tree (D (SM_VALUE, Base_N))
+                           then
+                              if Eval_Float64 (D (SM_VALUE, Base_N)) = 2.0 then
+                                 Is_Two := True;
+                              end if;
+                           end if;
+                           if Is_Two and then (Use_PT = "f32" or else Use_PT = "f64") then
+                              declare
+                                 ELo   : constant String := Sel_Str (Use_PT = "f32", "-126", "-1022");
+                                 EHi   : constant String := Sel_Str (Use_PT = "f32", "127", "1023");
+                                 C1    : constant String := Next_Reg (Ctx.E, "fp2l");
+                                 C2    : constant String := Next_Reg (Ctx.E, "fp2h");
+                                 OkC   : constant String := Next_Reg (Ctx.E, "fp2k");
+                                 LF    : constant String := Next_Label (Ctx.E, "fp2f");
+                                 LS    : constant String := Next_Label (Ctx.E, "fp2s");
+                                 LD    : constant String := Next_Label (Ctx.E, "fp2d");
+                                 ResR  : constant String := Next_Reg (Ctx.E, "fp2r");
+                              begin
+                                 Emit_Inst (Ctx.E, C1 & " = cmp_ge_s.i32 " & To_String (E32) & ", " & ELo);
+                                 Emit_Inst (Ctx.E, C2 & " = cmp_le_s.i32 " & To_String (E32) & ", " & EHi);
+                                 Emit_Inst (Ctx.E, OkC & " = and.i8 " & C1 & ", " & C2);
+                                 Emit_Term (Ctx.E, "br " & OkC & ", " & LF & ", " & LS);
+                                 Emit_Label (Ctx.E, LF);
+                                 if Use_PT = "f32" then
+                                    declare
+                                       EB : constant String := Next_Reg (Ctx.E, "fp2b");
+                                       ES : constant String := Next_Reg (Ctx.E, "fp2sh");
+                                       FV : constant String := Next_Reg (Ctx.E, "fp2v");
+                                    begin
+                                       Emit_Inst (Ctx.E, EB & " = add.i32 " & To_String (E32) & ", 127");
+                                       Emit_Inst (Ctx.E, ES & " = shl.i32 " & EB & ", 23");
+                                       Emit_Inst (Ctx.E, FV & " = bitcast.f32 " & ES);
+                                       Emit_Term (Ctx.E, "jmp " & LD & "(" & FV & ")");
+                                    end;
+                                 else
+                                    declare
+                                       EB  : constant String := Next_Reg (Ctx.E, "fp2b");
+                                       EB6 : constant String := Next_Reg (Ctx.E, "fp2e");
+                                       ES  : constant String := Next_Reg (Ctx.E, "fp2sh");
+                                       FV  : constant String := Next_Reg (Ctx.E, "fp2v");
+                                    begin
+                                       Emit_Inst (Ctx.E, EB & " = add.i32 " & To_String (E32) & ", 1023");
+                                       Emit_Inst (Ctx.E, EB6 & " = zext.i64 " & EB);
+                                       Emit_Inst (Ctx.E, ES & " = shl.i64 " & EB6 & ", 52");
+                                       Emit_Inst (Ctx.E, FV & " = bitcast.f64 " & ES);
+                                       Emit_Term (Ctx.E, "jmp " & LD & "(" & FV & ")");
+                                    end;
+                                 end if;
+                                 Emit_Label (Ctx.E, LS);
+                                 if Use_PT = "f32" then
+                                    Emit_Call_Or_Invoke (Ctx, "@__ada_fpow_f32", Use_L & ", " & To_String (E32), "f32", RV);
+                                 else
+                                    Emit_Call_Or_Invoke (Ctx, "@__ada_fpow_f64", Use_L & ", " & To_String (E32), "f64", RV);
+                                 end if;
+                                 Emit_Term (Ctx.E, "jmp " & LD & "(" & To_String (RV) & ")");
+                                 Emit_Label (Ctx.E, LD, ResR & ": " & Use_PT);
+                                 Res.Reg      := To_Unbounded_String (ResR);
+                                 Res.Pir_Type := Op_PT;
+                                 return Res;
+                              end;
+                           end if;
+                        end;
                         if Use_PT = "f32" then
                            Emit_Call_Or_Invoke (Ctx, "@__ada_fpow_f32", Use_L & ", " & To_String (E32), "f32", RV);
                         else

@@ -156,6 +156,16 @@ package body Cg_State is
       end if;
       Ctx.Ptr_Bytes := PB;
       Ctx.Ptr_Align := PA;
+      Ctx.Is_Big_Endian :=
+        (Has_Pfx_CI (Target_Triple, "powerpc") and then not Has_Pfx_CI (Target_Triple, "powerpc64le"))
+        or else (Has_Pfx_CI (Target_Triple, "ppc") and then not Has_Pfx_CI (Target_Triple, "ppc64le"))
+        or else Has_Pfx_CI (Target_Triple, "sparc")
+        or else Has_Pfx_CI (Target_Triple, "s390x")
+        or else Has_Pfx_CI (Target_Triple, "m68k")
+        or else (Has_Pfx_CI (Target_Triple, "mips")
+                 and then not Has_Pfx_CI (Target_Triple, "mipsel")
+                 and then not Has_Pfx_CI (Target_Triple, "mips64el"))
+        or else Has_Pfx_CI (Target_Triple, "stm8");
       Ctx.Has_Hw_Fma :=
         Has_Pfx_CI (Target_Triple, "aarch64")
         or else Has_Pfx_CI (Target_Triple, "arm64")
@@ -194,6 +204,70 @@ package body Cg_State is
    begin
       return Max_Nat (1, Ctx.Ptr_Align);
    end Target_Ptr_Align;
+
+   function Target_Is_Big_Endian (Ctx : Context) return Boolean is
+   begin
+      return Ctx.Is_Big_Endian;
+   end Target_Is_Big_Endian;
+
+   function Array_Stack_Buf_Limit (Ctx : Context) return Natural is
+   begin
+      if Target_Ptr_Bytes (Ctx) <= 2 then
+         return 64;
+      end if;
+      return 256;
+   end Array_Stack_Buf_Limit;
+
+   function Small_Packed_Word_Bytes (Ctx : Context; TI : Type_Info) return Natural is
+      WB   : constant Natural := Target_Ptr_Bytes (Ctx);
+      SLen : Integer_64;
+      B    : Integer_64;
+   begin
+      if not TI.Is_Bit_Packed or else Ctx.Is_Big_Endian
+        or else TI.Kind /= TK_Constrained_Array or else TI.Is_Dynamic
+        or else TI.NDims /= 1 or else not TI.Dims (1).Is_Static
+      then
+         return 0;
+      end if;
+      if TI.Dims (1).Last < TI.Dims (1).First then
+         return 0;
+      end if;
+      SLen := TI.Dims (1).Last - TI.Dims (1).First + 1;
+      if SLen <= 0 or else SLen > 64 then
+         return 0;
+      end if;
+      B := (SLen + 7) / 8;
+      if B = 1 or else (B = 2 and then WB >= 2)
+        or else (B = 4 and then WB >= 4)
+        or else (B = 8 and then WB >= 8)
+      then
+         return Natural (B);
+      end if;
+      return 0;
+   end Small_Packed_Word_Bytes;
+
+   function Has_Inline_Attr (ID : TREE) return Boolean is
+      Can : TREE;
+   begin
+      if Is_Void_Tree (ID) then
+         return False;
+      end if;
+      if (KIND (ID) = DN_PROCEDURE_ID or else KIND (ID) = DN_FUNCTION_ID
+          or else KIND (ID) = DN_OPERATOR_ID or else KIND (ID) = DN_GENERIC_ID)
+        and then DB (SM_IS_INLINE, ID)
+      then
+         return True;
+      end if;
+      Can := Canonical_Def (ID);
+      if not Is_Void_Tree (Can) and then Can /= ID
+        and then (KIND (Can) = DN_PROCEDURE_ID or else KIND (Can) = DN_FUNCTION_ID
+                  or else KIND (Can) = DN_OPERATOR_ID or else KIND (Can) = DN_GENERIC_ID)
+        and then DB (SM_IS_INLINE, Can)
+      then
+         return True;
+      end if;
+      return False;
+   end Has_Inline_Attr;
 
    function Target_Scalar_Align (Ctx : Context; Nat_Bytes : Natural) return Natural is
    begin

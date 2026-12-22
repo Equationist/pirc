@@ -1743,6 +1743,35 @@ bool pir_lower_module_ex(PirModule *mod, const PirTargetSpec *target, int opt_le
     if (!maybe_verify(mod, PIR_VERIFY_MID, target, diag)) return false;
 #endif
 
+    /* Pre-i64 optimization on 32-bit targets at -O2/-O3: promote i64 allocas and fold
+     * 64-bit array bounds/range checks (e.g. Ada/Algol 68 descriptors and counted loop IVs)
+     * BEFORE pir_legalize_i64 splits every i64 value into (lo, hi) i32 pairs. */
+    if (opt_level >= 2 && target->caps.max_int_bits == 32u) {
+        PirTargetSpec pre_i64_t = *target;
+        pre_i64_t.caps.max_int_bits = 64u;
+        pre_i64_t.caps.has_ovf_ops  = true;
+        /* Prevent GVN from re-synthesizing optional ops already lowered by pir_legalize_optional_ops. */
+        pre_i64_t.caps.has_hw_rot      = false;
+        pre_i64_t.caps.has_bitops      = false;
+        pre_i64_t.caps.has_hw_bitrev   = false;
+        pre_i64_t.caps.has_hw_popcnt64 = false;
+        pre_i64_t.caps.has_mul_wide    = false;
+        bool o3 = (opt_level >= 3);
+        for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
+            PirFunction *fn = &mod->funcs.data[fi];
+            if (!fn->is_defined || fn->naked_asm != NULL) continue;
+            pir_opt_simplify_cfg_ex(mod, fn, &pre_i64_t, true);
+            pir_opt_mem2reg_ex(mod, fn, &pre_i64_t, o3);
+            pir_opt_gvn_ex(mod, fn, &pre_i64_t, true, o3, false);
+            pir_opt_dce_ex(mod, fn);
+            pir_opt_simplify_cfg_ex(mod, fn, &pre_i64_t, true);
+        }
+        pir_sanitize_dbg_insts(mod);
+#ifdef PIR_VERIFY_ALL
+        if (!maybe_verify(mod, PIR_VERIFY_MID, target, diag)) return false;
+#endif
+    }
+
     if (!pir_legalize_i64(mod, target, diag))          return false;
     if (!target->caps.has_trap_arith && !pir_legalize_optional_ops(mod, target, diag)) return false;
     pir_sanitize_dbg_insts(mod);

@@ -1211,6 +1211,181 @@ PROC p_store_mode = (INT iddtp, INT md) INT:
     ELSE md
     FI;
 
+PROC p_skip_rout_idx = (INT start_i) INT:
+BEGIN
+    INT j := start_i + 1;
+    INT dep := 1;
+    WHILE j <= p_nops ANDTH dep > 0 DO
+        INT tg = tag OF p_ops[j];
+        IF tg = rec_rout THEN dep +:= 1
+        ELIF tg = rec_ctl ANDTH a OF p_ops[j] = ctl_routinend THEN dep -:= 1
+        FI;
+        j +:= 1
+    OD;
+    j - 1
+END;
+
+PROC p_skip_encl_idx = (INT start_i) INT:
+BEGIN
+    INT j := start_i + 1;
+    INT dep := 1;
+    WHILE j <= p_nops ANDTH dep > 0 DO
+        INT tg = tag OF p_ops[j];
+        IF tg = rec_rout THEN
+            j := p_skip_rout_idx(j)
+        ELIF tg = rec_ctl THEN
+            INT fn = a OF p_ops[j];
+            IF fn = ctl_begin OREL fn = ctl_if OREL fn = ctl_case OREL fn = ctl_caseu OREL
+               fn = ctl_coll OREL fn = ctl_for OREL fn = ctl_forall OREL fn = ctl_decs THEN
+                dep +:= 1
+            ELIF fn = ctl_end OREL fn = ctl_fi OREL fn = ctl_esac OREL fn = ctl_esacu OREL
+                 fn = ctl_endcoll OREL fn = ctl_od OREL fn = ctl_finish THEN
+                dep -:= 1
+            FI
+        FI;
+        j +:= 1
+    OD;
+    j - 1
+END;
+
+PROC p_skip_optbool_idx = (INT start_i) INT:
+BEGIN
+    INT j := start_i + 1;
+    INT dep := 1;
+    WHILE j <= p_nops ANDTH dep > 0 DO
+        INT tg = tag OF p_ops[j];
+        IF tg = rec_rout THEN
+            j := p_skip_rout_idx(j)
+        ELIF tg = rec_ctl THEN
+            INT fn = a OF p_ops[j];
+            IF fn = ctl_begin OREL fn = ctl_if OREL fn = ctl_case OREL fn = ctl_caseu OREL
+               fn = ctl_coll OREL fn = ctl_for OREL fn = ctl_forall OREL fn = ctl_decs THEN
+                j := p_skip_encl_idx(j)
+            ELSE
+                j := p_nops + 1; dep := 0
+            FI
+        ELIF tg = rec_warn ANDTH (a OF p_ops[j] = 2 OREL a OF p_ops[j] = 3) THEN
+            dep +:= 1
+        ELIF tg = rec_oper ANDTH a OF p_ops[j] = op_dyop THEN
+            INT opnum = (c OF p_ops[j]) OVER 16, ver = (c OF p_ops[j]) MOD 16;
+            IF (opnum = 4 OREL opnum = 5) ANDTH ver = 1 THEN
+                dep -:= 1
+            FI
+        FI;
+        j +:= 1
+    OD;
+    j - 1
+END;
+
+{ Conservative check: returns TRUE iff the routine value pushed at p_ops[start_i]
+  is guaranteed to be consumed strictly as the direct callee of an op_call
+  (never passed as an argument, assigned, returned, or stored in memory). }
+PROC p_is_dircall_at = (INT start_i) BOOL:
+BEGIN
+    VECTOR[128]BOOL stk_pack;
+    INT h := 0;
+    INT j := start_i + 1;
+    BOOL res := FALSE;
+    BOOL done := FALSE;
+    WHILE NOT done ANDTH j <= p_nops DO
+        PREC r = p_ops[j];
+        INT tg = tag OF r;
+        IF tg = rec_oper THEN
+            INT fn = a OF r, prm = c OF r;
+            IF fn = op_call THEN
+                IF h = 0 THEN
+                    res := TRUE; done := TRUE
+                ELIF h = 1 ANDTH stk_pack[1] THEN
+                    res := TRUE; done := TRUE
+                ELIF h >= 2 ANDTH (stk_pack[h] OREL stk_pack[h - 1]) THEN
+                    h -:= 1; stk_pack[h] := FALSE
+                ELIF h >= 1 THEN
+                    stk_pack[h] := FALSE
+                ELSE
+                    done := TRUE
+                FI
+            ELIF fn = op_dyop ANDTH ((prm OVER 16 = 4 OREL prm OVER 16 = 5) ANDTH prm MOD 16 = 1) THEN
+                done := TRUE
+            ELSE
+                INT npop := 1, npush := 1;
+                BOOL ispk := FALSE;
+                IF fn = op_defaultbd THEN
+                    npop := 1; npush := 2
+                ELIF fn = op_dyngrab OREL fn = op_dyop OREL fn = op_assign OREL
+                     fn = op_straight OREL fn = op_strindex THEN
+                    npop := 2; npush := 1
+                ELIF fn = op_parampack THEN
+                    npop := prm; npush := 1; ispk := TRUE
+                ELIF fn = op_bdpack OREL fn = op_trim THEN
+                    npop := prm; npush := 1
+                ELIF fn = op_simpleindex OREL fn = op_trimindex THEN
+                    npop := prm + 1; npush := 1
+                FI;
+                IF npop < 0 OREL npop > h OREL h - npop + npush > 128 THEN
+                    done := TRUE
+                ELSE
+                    h := h - npop;
+                    FOR k TO npush DO
+                        h +:= 1;
+                        stk_pack[h] := ispk
+                    OD
+                FI
+            FI
+        ELIF tg = rec_bool OREL tg = rec_id OREL tg = rec_lab OREL tg = rec_nse OREL
+             tg = rec_gen OREL tg = rec_str OREL tg = rec_num OREL
+             tg = rec_alien OREL tg = rec_code OREL tg = rec_fmt THEN
+            IF h >= 128 THEN done := TRUE
+            ELSE h +:= 1; stk_pack[h] := FALSE
+            FI
+        ELIF tg = rec_chars OREL tg = rec_labdec THEN
+            SKIP
+        ELIF tg = rec_iddec THEN
+            INT tp = a OF r;
+            IF tp = idd_id OREL tp = idd_ivar THEN
+                IF h < 1 THEN done := TRUE ELSE h -:= 1 FI
+            FI
+        ELIF tg = rec_rout THEN
+            BOOL is_gs = ABS (BIN (c OF r) AND BIN 32) /= 0;
+            BOOL is_vl = ABS (BIN (c OF r) AND BIN 8) /= 0;
+            j := p_skip_rout_idx(j);
+            IF NOT is_gs ANDTH is_vl THEN
+                IF h >= 128 THEN done := TRUE
+                ELSE h +:= 1; stk_pack[h] := FALSE
+                FI
+            FI
+        ELIF tg = rec_warn THEN
+            IF a OF r = 2 OREL a OF r = 3 THEN
+                IF h < 1 THEN
+                    done := TRUE
+                ELSE
+                    j := p_skip_optbool_idx(j);
+                    IF j >= p_nops THEN done := TRUE
+                    ELSE stk_pack[h] := FALSE
+                    FI
+                FI
+            FI
+        ELIF tg = rec_ctl THEN
+            INT fn = a OF r;
+            IF fn = ctl_begin OREL fn = ctl_if OREL fn = ctl_case OREL
+               fn = ctl_caseu OREL fn = ctl_coll THEN
+                INT rm = p_mcanon(ABS (d OF r));
+                j := p_skip_encl_idx(j);
+                IF NOT p_mvoid(rm) THEN
+                    IF h >= 128 THEN done := TRUE
+                    ELSE h +:= 1; stk_pack[h] := FALSE
+                    FI
+                FI
+            ELSE
+                done := TRUE
+            FI
+        ELSE
+            done := TRUE
+        FI;
+        j +:= 1
+    OD;
+    res
+END;
+
 PROC p_prescan = VOID:
 BEGIN
     { Routine 1 = module top-level body (1-based index!) }
@@ -1328,14 +1503,6 @@ BEGIN
             parentr OF ri := par;
             depth OF ri := depth OF p_routs[par] + 1;
             name OF ri := nm OF r;
-            IF par > 1 ANDTH ABS (BIN (c OF r) AND BIN 8) /= 0 ANDTH
-               ABS (BIN (c OF r) AND BIN 32768) = 0 THEN
-                INT anc := par;
-                WHILE anc > 1 DO
-                    heapfr OF p_routs[anc] := TRUE;
-                    anc := parentr OF p_routs[anc]
-                OD
-            FI;
             p_ensure_rden(rdn);
             p_rden2r[rdn + 1] := ridx;
             IF rsp < 256 THEN rsp +:= 1; rstk[rsp] := ridx FI;
@@ -1503,6 +1670,29 @@ BEGIN
         IF tag OF r = rec_rout THEN
             INT rdn = a OF r;
             INT ridx = IF rdn >= 0 ANDTH rdn < p_maxrden THEN p_rden2r[rdn + 1] ELSE 1 FI;
+            IF ridx > 1 THEN
+                BOOL is_gs = ABS (BIN (c OF r) AND BIN 32) /= 0;
+                BOOL is_vl = ABS (BIN (c OF r) AND BIN 8) /= 0;
+                BOOL is_gn = ABS (BIN (c OF r) AND BIN 32768) /= 0;
+                IF NOT is_gs ANDTH is_vl THEN
+                    INT end_i = p_skip_rout_idx(i);
+                    IF p_is_dircall_at(end_i) THEN
+                        e OF p_ops[i] := 1
+                    ELSE
+                        e OF p_ops[i] := 0;
+                        INT pr = parentr OF p_routs[ridx];
+                        IF NOT is_gn ANDTH pr > 1 THEN
+                            INT anc := pr;
+                            WHILE anc > 1 DO
+                                heapfr OF p_routs[anc] := TRUE;
+                                anc := parentr OF p_routs[anc]
+                            OD
+                        FI
+                    FI
+                ELSE
+                    e OF p_ops[i] := 0
+                FI
+            FI;
             IF rsp < 256 THEN rsp +:= 1; rstk[rsp] := IF ridx > 0 THEN ridx ELSE 1 FI FI
         ELIF tag OF r = rec_ctl ANDTH a OF r = ctl_routinend THEN
             IF rsp > 1 THEN rsp -:= 1 FI
@@ -1548,14 +1738,19 @@ BEGIN
             ELIF b OF p_ops[i] < 0 THEN
                 INT tr = -b OF p_ops[i];
                 INT pr = parentr OF p_routs[tr];
-                BOOL dircall = i < p_nops ANDTH tag OF p_ops[i + 1] = rec_oper ANDTH a OF p_ops[i + 1] = op_call;
+                BOOL dircall = p_is_dircall_at(i);
                 BOOL isgen = ABS (BIN (props OF p_routs[tr]) AND BIN 32768) /= 0;
-                IF NOT dircall ANDTH NOT isgen ANDTH pr > 1 THEN
-                    INT anc := pr;
-                    WHILE anc > 1 DO
-                        heapfr OF p_routs[anc] := TRUE;
-                        anc := parentr OF p_routs[anc]
-                    OD
+                IF dircall THEN
+                    c OF p_ops[i] := 1
+                ELSE
+                    c OF p_ops[i] := 0;
+                    IF NOT isgen ANDTH pr > 1 THEN
+                        INT anc := pr;
+                        WHILE anc > 1 DO
+                            heapfr OF p_routs[anc] := TRUE;
+                            anc := parentr OF p_routs[anc]
+                        OD
+                    FI
                 FI
             FI
         FI
@@ -2360,6 +2555,9 @@ BEGIN
     b_nl(b_body);
     (vk_ssa, mode OF ri, dst, 0, ridx, -1, NIL, 0, FALSE, 0, -1, 0)
 END;
+
+PROC p_mkdircall = (INT ridx) PVAL:
+    (vk_ssa, mode OF p_routs[ridx], -1, 0, ridx, -1, NIL, 0, FALSE, 0, -1, 0);
 
 PROC p_load_id = (INT uid) PVAL:
 IF uid < 0 THEN
@@ -5916,28 +6114,31 @@ BEGIN
             IF ridx > 1 THEN
                 { Emit nested routine body into b_procs (saving/restoring current routine state) }
                 p_rout1(ridx, rpos);
-                { Only push closure if not a globscope helper (strproc/assignment) or non-val generator }
+                { Only push closure for value-producing routine denotations (valbit, non-globscope) }
                 BOOL is_globsc = ABS (BIN (c OF r) AND BIN 32) /= 0;
-                BOOL is_gen = ABS (BIN (c OF r) AND BIN 32768) /= 0;
                 BOOL is_val = ABS (BIN (c OF r) AND BIN 8) /= 0;
-                IF NOT is_globsc ANDTH (NOT is_gen OREL is_val) THEN
-                    { Push closure struct { fn_ptr, env_ptr } for this routine }
-                    INT cl = p_alloca_ty("@a68_fn", p_ptral), f0 = p_newv, f1 = p_newv, fp = p_newv;
-                    b_puts(b_body, "    %v"); b_puti(b_body, fp); b_puts(b_body, " = addr @"); p_put_rout_sym(b_body, ridx); b_nl(b_body);
-                    INT env = IF p_curr > 1 ANDTH p_frptr >= 0 THEN p_frptr ELSE p_cnull FI;
-                    b_puts(b_body, "    %v"); b_puti(b_body, f0); b_puts(b_body, " = field_ptr @a68_fn, %v");
-                    b_puti(b_body, cl); b_putl(b_body, ", 0");
-                    b_puts(b_body, "    %v"); b_puti(b_body, f1); b_puts(b_body, " = field_ptr @a68_fn, %v");
-                    b_puti(b_body, cl); b_putl(b_body, ", 1");
-                    b_puts(b_body, "    store.ptr %v"); b_puti(b_body, fp);
-                    b_puts(b_body, ", %v"); b_puti(b_body, f0); b_puts(b_body, ", align ");
-                    b_puti(b_body, p_ptral); b_nl(b_body);
-                    b_puts(b_body, "    store.ptr %v"); b_puti(b_body, env);
-                    b_puts(b_body, ", %v"); b_puti(b_body, f1); b_puts(b_body, ", align ");
-                    b_puti(b_body, p_ptral); b_nl(b_body);
-                    PVAL cv := p_mkssa(b OF r, cl);
-                    krden OF cv := ridx;
-                    p_vpush(cv)
+                IF NOT is_globsc ANDTH is_val THEN
+                    IF e OF r = 1 THEN
+                        p_vpush(p_mkdircall(ridx))
+                    ELSE
+                        { Push closure struct { fn_ptr, env_ptr } for this routine }
+                        INT cl = p_alloca_ty("@a68_fn", p_ptral), f0 = p_newv, f1 = p_newv, fp = p_newv;
+                        b_puts(b_body, "    %v"); b_puti(b_body, fp); b_puts(b_body, " = addr @"); p_put_rout_sym(b_body, ridx); b_nl(b_body);
+                        INT env = IF p_curr > 1 ANDTH p_frptr >= 0 THEN p_frptr ELSE p_cnull FI;
+                        b_puts(b_body, "    %v"); b_puti(b_body, f0); b_puts(b_body, " = field_ptr @a68_fn, %v");
+                        b_puti(b_body, cl); b_putl(b_body, ", 0");
+                        b_puts(b_body, "    %v"); b_puti(b_body, f1); b_puts(b_body, " = field_ptr @a68_fn, %v");
+                        b_puti(b_body, cl); b_putl(b_body, ", 1");
+                        b_puts(b_body, "    store.ptr %v"); b_puti(b_body, fp);
+                        b_puts(b_body, ", %v"); b_puti(b_body, f0); b_puts(b_body, ", align ");
+                        b_puti(b_body, p_ptral); b_nl(b_body);
+                        b_puts(b_body, "    store.ptr %v"); b_puti(b_body, env);
+                        b_puts(b_body, ", %v"); b_puti(b_body, f1); b_puts(b_body, ", align ");
+                        b_puti(b_body, p_ptral); b_nl(b_body);
+                        PVAL cv := p_mkssa(b OF r, cl);
+                        krden OF cv := ridx;
+                        p_vpush(cv)
+                    FI
                 FI
             FI
         ELIF tg = rec_iddec THEN
@@ -5954,7 +6155,11 @@ BEGIN
             p_vpush(p_mkconst(pm_bool, p_ci8(a OF r), a OF r))
         ELIF tg = rec_id THEN
             p_next;
-            p_vpush(p_load_id(b OF r))
+            IF b OF r < 0 ANDTH c OF r = 1 THEN
+                p_vpush(p_mkdircall(-b OF r))
+            ELSE
+                p_vpush(p_load_id(b OF r))
+            FI
         ELIF tg = rec_lab THEN
             p_next;
             PVAL lv; kind OF lv := vk_lab; mode OF lv := pm_goto; vreg OF lv := -1;

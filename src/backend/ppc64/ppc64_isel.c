@@ -514,6 +514,7 @@ static int64_t p64_eval_ptr_add_imm(const PirInst *pa) {
 static bool p64_resolve_mem_addr(const P64Isel *is, const PirOperand *ptr_op,
                                  uint32_t cur_blk, bool *out_is_slot, uint32_t *out_sid,
                                  MVReg *out_base, int64_t *out_disp) {
+    (void)cur_blk;
     *out_is_slot = false;
     *out_sid = UINT32_MAX;
     *out_base = MVREG_NONE;
@@ -526,25 +527,19 @@ static bool p64_resolve_mem_addr(const P64Isel *is, const PirOperand *ptr_op,
         *out_disp = 0;
         return true;
     }
-    uint32_t di = is->val_def_inst[vid];
-    if (di == PIR_INVALID_ID) return false;
-    const PirInst *d = &is->fn->insts.data[di];
-    if (d->op == PIR_OP_PTR_ADD && d->operands[1].kind == PIR_OPER_IMM_INT &&
-        d->operands[0].kind == PIR_OPER_VAL) {
-        int64_t off = p64_eval_ptr_add_imm(d);
-        PirValueId bvid = p64_canon_val(is, d->operands[0].u.val);
-        if (is->alloca_slot[bvid] != UINT32_MAX && off >= -32768 && off <= 32767) {
+    PirIselConstPtrChain chain;
+    pir_isel_trace_const_ptr_chain(is->fn, is->ia.val_alias, is->val_def_inst, vid,
+                                   -32768, 32767, NULL, NULL, NULL, &chain);
+    if (chain.steps > 0u) {
+        if (is->alloca_slot[chain.base_val] != UINT32_MAX) {
             *out_is_slot = true;
-            *out_sid = is->alloca_slot[bvid];
-            *out_disp = off;
+            *out_sid = is->alloca_slot[chain.base_val];
+            *out_disp = chain.disp;
             return true;
         }
-        if (is->val_def_blk[vid] == cur_blk && is->val_uses[vid] == 1u &&
-            off >= -32768 && off <= 32767) {
-            *out_base = is->val_vreg[bvid];
-            *out_disp = off;
-            return true;
-        }
+        *out_base = is->val_vreg[chain.base_val];
+        *out_disp = chain.disp;
+        return true;
     }
     return false;
 }
@@ -2625,6 +2620,9 @@ bool pir_ppc64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
             }
         }
     }
+    uint32_t *ptr_folded  = (uint32_t *)calloc((size_t)ninsts + 1u, sizeof(uint32_t));
+    uint8_t  *val_is_base = (uint8_t *)calloc((size_t)nvals + 1u, sizeof(uint8_t));
+    if (!ptr_folded || !val_is_base) abort();
     for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
         const PirBlock *pb = &fn->blocks.data[b];
         for (uint32_t j = 0u; j < pb->insts.len; ++j) {
@@ -2636,21 +2634,20 @@ bool pir_ppc64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
                 if (po->kind == PIR_OPER_VAL) {
                     PirValueId pv = p64_canon_val(&is, po->u.val);
                     uint32_t di = is.val_def_inst[pv];
-                    if (di != PIR_INVALID_ID && is.val_def_blk[pv] == b && is.val_uses[pv] == 1u) {
+                    if (di != PIR_INVALID_ID) {
                         const PirInst *pa = &fn->insts.data[di];
-                        if (pa->op == PIR_OP_PTR_ADD && pa->operands[1].kind == PIR_OPER_IMM_INT &&
-                            pa->operands[0].kind == PIR_OPER_VAL) {
-                            int64_t off = p64_eval_ptr_add_imm(pa);
-                            if (off >= -32768 && off <= 32767) {
-                                is.inst_fused[di] = 1u;
-                                PirValueId bvid = p64_canon_val(&is, pa->operands[0].u.val);
-                                if (is.alloca_slot[bvid] != UINT32_MAX && is.val_uses[bvid] == 1u &&
-                                    is.val_def_inst[bvid] != PIR_INVALID_ID) {
-                                    is.inst_fused[is.val_def_inst[bvid]] = 1u;
+                        if (pa->op == PIR_OP_ALLOCA_PTR && is.alloca_slot[pv] != UINT32_MAX) {
+                            ptr_folded[di]++;
+                        } else {
+                            PirIselConstPtrChain chain;
+                            pir_isel_trace_const_ptr_chain(fn, is.ia.val_alias, is.val_def_inst, pv,
+                                                           -32768, 32767, NULL, NULL, NULL, &chain);
+                            if (chain.steps > 0u) {
+                                ptr_folded[di]++;
+                                if (chain.base_val < nvals && is.alloca_slot[chain.base_val] == UINT32_MAX) {
+                                    val_is_base[chain.base_val] = 1u;
                                 }
                             }
-                        } else if (pa->op == PIR_OP_ALLOCA_PTR && is.alloca_slot[pv] != UINT32_MAX) {
-                            is.inst_fused[di] = 1u;
                         }
                     }
                 }
@@ -2722,6 +2719,43 @@ bool pir_ppc64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
             }
         }
     }
+    for (uint32_t pass = 0u; pass < 8u; ++pass) {
+        bool prog = false;
+        for (uint32_t ii = 0u; ii < ninsts; ++ii) {
+            if (is.inst_fused[ii]) continue;
+            const PirInst *pa = &fn->insts.data[ii];
+            if (pa->op == PIR_OP_PTR_ADD && pa->results[0] != PIR_INVALID_ID) {
+                PirValueId rv = p64_canon_val(&is, pa->results[0]);
+                if (!val_is_base[rv] && is.val_uses[rv] > 0u && ptr_folded[ii] == is.val_uses[rv]) {
+                    is.inst_fused[ii] = 1u;
+                    prog = true;
+                    if (pa->operands[0].kind == PIR_OPER_VAL &&
+                        pa->operands[1].kind == PIR_OPER_IMM_INT) {
+                        PirValueId bvid = p64_canon_val(&is, pa->operands[0].u.val);
+                        uint32_t bi = is.val_def_inst[bvid];
+                        if (bi != PIR_INVALID_ID &&
+                            (is.alloca_slot[bvid] != UINT32_MAX ||
+                             fn->insts.data[bi].op == PIR_OP_PTR_ADD)) {
+                            ptr_folded[bi]++;
+                        }
+                    }
+                }
+            }
+        }
+        if (!prog) break;
+    }
+    for (uint32_t ii = 0u; ii < ninsts; ++ii) {
+        if (is.inst_fused[ii]) continue;
+        const PirInst *pa = &fn->insts.data[ii];
+        if (pa->op == PIR_OP_ALLOCA_PTR && pa->results[0] != PIR_INVALID_ID) {
+            PirValueId rv = p64_canon_val(&is, pa->results[0]);
+            if (!val_is_base[rv] && is.val_uses[rv] > 0u && ptr_folded[ii] == is.val_uses[rv]) {
+                is.inst_fused[ii] = 1u;
+            }
+        }
+    }
+    free(ptr_folded);
+    free(val_is_base);
 
     /* Entry block: bind incoming ELFv2 parameters */
     is.cur_mblk = is.block_map[0];

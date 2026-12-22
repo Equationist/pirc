@@ -2522,3 +2522,49 @@ PirSwitchPlan pir_target_plan_switch(const PirTargetSpec *target, const PirInst 
     }
     return plan;
 }
+
+bool pir_target_has_shared_jtable(const PirTargetSpec *target) {
+    if (!target) return false;
+    switch (target->arch) {
+        /* Backends emitting out-of-line labeled jump tables once per MJTable
+         * in BOTH assembly and direct object emission (safe to share jtable_id
+         * across multiple MI_*_SWITCH_TBL sites in the same MFunc). */
+        case PIR_ARCH_ARM64:
+        case PIR_ARCH_X86_64:
+        case PIR_ARCH_RV64:
+        case PIR_ARCH_RV32:
+        case PIR_ARCH_RV32EC:
+        case PIR_ARCH_LOONGARCH64:
+        case PIR_ARCH_PPC64:
+        case PIR_ARCH_PPC32:
+        case PIR_ARCH_MIPS32:
+        case PIR_ARCH_MIPS64:
+        case PIR_ARCH_S390X:
+        case PIR_ARCH_SPARC32:
+        case PIR_ARCH_SPARC64:
+        case PIR_ARCH_M68K:
+        case PIR_ARCH_I386:
+        case PIR_ARCH_AVR:
+        case PIR_ARCH_STM8:
+        case PIR_ARCH_Z80:
+        case PIR_ARCH_I8086:
+        case PIR_ARCH_PIC18:
+            return true;
+        /* Backends emitting inline jump tables immediately after the dispatch
+         * branch instruction (cannot share a single jtable_id label). */
+        case PIR_ARCH_ARM32:
+        case PIR_ARCH_THUMB2:
+        case PIR_ARCH_THUMB1:
+        case PIR_ARCH_XTENSA:
+        case PIR_ARCH_MSP430:
+        case PIR_ARCH_MOS6502:
+        case PIR_ARCH_MOS65C02:
+        case PIR_ARCH_MOS65816:
+        case PIR_ARCH_I8051:
+        case PIR_ARCH_PIC16:
+        case PIR_ARCH_PIC24:
+        case PIR_ARCH_UNKNOWN:
+            return false;
+    }
+    return false;
+}

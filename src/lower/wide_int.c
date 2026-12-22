@@ -1098,6 +1098,87 @@ static void emit_shift_wide(WideCtx *ctx, const PirInst *copy,
     }
 }
 
+static void emit_rot_wide(WideCtx *ctx, const PirInst *copy,
+                          PirValueId rlo, PirValueId rhi) {
+    PirType th = ctx->thalf;
+    PirType t8 = ctx->t8;
+    uint32_t wb = ctx->spec->wide_bits;
+    uint32_t hb = ctx->spec->half_bits;
+    bool is_rotl = (copy->op == PIR_OP_ROTL);
+    PirOperand alo, ahi, slo, shi;
+    operand_to_pair(ctx->spec, &copy->operands[0], ctx->map, &alo, &ahi);
+    operand_to_pair(ctx->spec, &copy->operands[1], ctx->map, &slo, &shi);
+    (void)shi;
+
+    bool rot_is_const = false;
+    uint64_t rot_cv = 0u;
+    if (slo.kind == PIR_OPER_IMM_INT) {
+        rot_is_const = true;
+        rot_cv = slo.u.imm_int.is_negative ? (UINT64_C(0) - slo.u.imm_int.lo) : slo.u.imm_int.lo;
+    } else if (ctx->spec->kind != WIDE_KIND_I128) {
+        uint8_t rot_inf = query_operand_info(ctx, &copy->operands[1], &rot_cv);
+        if ((rot_inf & WIDE_INFO_CONST) != 0u) rot_is_const = true;
+    }
+
+    if (rot_is_const) {
+        uint32_t k = (uint32_t)(rot_cv & (uint64_t)(wb - 1u));
+        if (is_rotl && k != 0u) k = wb - k; /* normalize rotl(x, k) -> rotr(x, wb - k) */
+        if (k == 0u) {
+            w_alias_or_const(ctx, rlo, alo, th);
+            w_alias_or_const(ctx, rhi, ahi, th);
+            return;
+        }
+        if (k == hb) {
+            /* Half-width rotate (e.g. rotr.i64 by 32): zero-instruction word swap! */
+            w_alias_or_const(ctx, rlo, ahi, th);
+            w_alias_or_const(ctx, rhi, alo, th);
+            return;
+        }
+        PirOperand xlo = alo, xhi = ahi;
+        uint32_t s = k;
+        if (k > hb) {
+            xlo = ahi;
+            xhi = alo;
+            s   = k - hb;
+        }
+        /* Rotate right (xlo, xhi) by s in [1, hb - 1]:
+         *   rlo = (xlo >> s) | (xhi << (hb - s))
+         *   rhi = (xhi >> s) | (xlo << (hb - s)) */
+        PirValueId lo_r = w_bin(ctx, PIR_OP_SHR, th, 0u, xlo, pir_op_imm_i(s, false, th), PIR_INVALID_ID);
+        PirValueId hi_l = w_bin(ctx, PIR_OP_SHL, th, 0u, xhi, pir_op_imm_i(hb - s, false, th), PIR_INVALID_ID);
+        w_bin(ctx, PIR_OP_OR, th, 0u, pir_op_val(lo_r, th), pir_op_val(hi_l, th), rlo);
+        PirValueId hi_r = w_bin(ctx, PIR_OP_SHR, th, 0u, xhi, pir_op_imm_i(s, false, th), PIR_INVALID_ID);
+        PirValueId lo_l = w_bin(ctx, PIR_OP_SHL, th, 0u, xlo, pir_op_imm_i(hb - s, false, th), PIR_INVALID_ID);
+        w_bin(ctx, PIR_OP_OR, th, 0u, pir_op_val(hi_r, th), pir_op_val(lo_l, th), rhi);
+        return;
+    }
+
+    /* Variable rotate: normalize rotl(x, k) -> rotr(x, -k mod wb), rotate by sh = sw & (hb-1),
+     * then swap halves if sw >= hb. Note ((x << 1) << (hb-1-sh)) is 0 when sh == 0. */
+    PirOperand rk = slo;
+    if (is_rotl) {
+        PirValueId nk = w_bin(ctx, PIR_OP_SUB, th, 0u, pir_op_imm_i(0u, false, th), slo, PIR_INVALID_ID);
+        rk = pir_op_val(nk, th);
+    }
+    PirValueId sw   = w_bin(ctx, PIR_OP_AND, th, 0u, rk, pir_op_imm_i(wb - 1u, false, th), PIR_INVALID_ID);
+    PirValueId sh   = w_bin(ctx, PIR_OP_AND, th, 0u, pir_op_val(sw, th), pir_op_imm_i(hb - 1u, false, th), PIR_INVALID_ID);
+    PirValueId ge_h = w_bin(ctx, PIR_OP_CMP_GE_U, th, 0u, pir_op_val(sw, th), pir_op_imm_i(hb, false, th), PIR_INVALID_ID);
+    PirValueId inv  = w_bin(ctx, PIR_OP_SUB, th, 0u, pir_op_imm_i(hb - 1u, false, th), pir_op_val(sh, th), PIR_INVALID_ID);
+
+    PirValueId lo_r = w_bin(ctx, PIR_OP_SHR, th, 0u, alo, pir_op_val(sh, th), PIR_INVALID_ID);
+    PirValueId hi1  = w_bin(ctx, PIR_OP_SHL, th, 0u, ahi, pir_op_imm_i(1u, false, th), PIR_INVALID_ID);
+    PirValueId hi_l = w_bin(ctx, PIR_OP_SHL, th, 0u, pir_op_val(hi1, th), pir_op_val(inv, th), PIR_INVALID_ID);
+    PirValueId lo0  = w_bin(ctx, PIR_OP_OR,  th, 0u, pir_op_val(lo_r, th), pir_op_val(hi_l, th), PIR_INVALID_ID);
+
+    PirValueId hi_r = w_bin(ctx, PIR_OP_SHR, th, 0u, ahi, pir_op_val(sh, th), PIR_INVALID_ID);
+    PirValueId lo1  = w_bin(ctx, PIR_OP_SHL, th, 0u, alo, pir_op_imm_i(1u, false, th), PIR_INVALID_ID);
+    PirValueId lo_l = w_bin(ctx, PIR_OP_SHL, th, 0u, pir_op_val(lo1, th), pir_op_val(inv, th), PIR_INVALID_ID);
+    PirValueId hi0  = w_bin(ctx, PIR_OP_OR,  th, 0u, pir_op_val(hi_r, th), pir_op_val(lo_l, th), PIR_INVALID_ID);
+
+    w_sel(ctx, th, pir_op_val(ge_h, t8), pir_op_val(hi0, th), pir_op_val(lo0, th), rlo);
+    w_sel(ctx, th, pir_op_val(ge_h, t8), pir_op_val(lo0, th), pir_op_val(hi0, th), rhi);
+}
+
 static void emit_cmp_wide(WideCtx *ctx, const PirInst *copy) {
     PirType th = ctx->thalf;
     PirType t8 = ctx->t8;
@@ -2405,6 +2486,8 @@ static bool legalize_wide_func(PirModule *mod, const PirTargetSpec *target,
                 w_bin(&ctx, copy.op, thalf, 0u, ahi, bhi, rhi);
             } else if (copy.op == PIR_OP_SHL || copy.op == PIR_OP_SHR || copy.op == PIR_OP_SAR) {
                 emit_shift_wide(&ctx, &copy, rlo, rhi);
+            } else if (copy.op == PIR_OP_ROTL || copy.op == PIR_OP_ROTR) {
+                emit_rot_wide(&ctx, &copy, rlo, rhi);
             } else if (copy.op >= PIR_OP_CMP_EQ && copy.op <= PIR_OP_CMP_GE_U) {
                 emit_cmp_wide(&ctx, &copy);
             } else if (copy.op == PIR_OP_SELECT) {

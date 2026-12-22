@@ -46,6 +46,12 @@ package Cg_Expr_Arrays is
       First_64 : String;
       Last_64  : String) return String;
 
+   function Emit_Dim_Len_Iptr
+     (Ctx            : Context;
+      First_64       : String;
+      Last_64        : String;
+      Bounds_Fit_I32 : Boolean := False) return String;
+
    function Emit_Dim_Len_Checked_I64
      (Ctx      : Context;
       First_64 : String;
@@ -93,28 +99,36 @@ package Cg_Expr_Arrays is
       Start_Dim : Positive := 1);
 
    function Emit_Bit_Load
-     (Ctx         : Context;
-      Base_Ptr    : String;
-      Bit_Idx_I64 : String) return String;
+     (Ctx           : Context;
+      Base_Ptr      : String;
+      Bit_Idx_I64   : String;
+      Packed_Word_B : Natural := 0;
+      Align         : Natural := 1) return String;
 
    function Emit_Bit_Load_Typed
-     (Ctx         : Context;
-      Base_Ptr    : String;
-      Bit_Idx_I64 : String;
-      Dst_Pir     : String) return String;
+     (Ctx           : Context;
+      Base_Ptr      : String;
+      Bit_Idx_I64   : String;
+      Dst_Pir       : String;
+      Packed_Word_B : Natural := 0;
+      Align         : Natural := 1) return String;
 
    procedure Emit_Bit_Store
-     (Ctx         : Context;
-      Base_Ptr    : String;
-      Bit_Idx_I64 : String;
-      Val_I8      : String);
+     (Ctx           : Context;
+      Base_Ptr      : String;
+      Bit_Idx_I64   : String;
+      Val_I8        : String;
+      Packed_Word_B : Natural := 0;
+      Align         : Natural := 1);
 
    procedure Emit_Bit_Store_Typed
-     (Ctx         : Context;
-      Base_Ptr    : String;
-      Bit_Idx_I64 : String;
-      Val_Reg     : String;
-      Val_Pir     : String);
+     (Ctx           : Context;
+      Base_Ptr      : String;
+      Bit_Idx_I64   : String;
+      Val_Reg       : String;
+      Val_Pir       : String;
+      Packed_Word_B : Natural := 0;
+      Align         : Natural := 1);
 
    function Emit_Bit_Load_At
      (Ctx     : Context;

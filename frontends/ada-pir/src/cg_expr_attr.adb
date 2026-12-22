@@ -157,9 +157,10 @@ package body Cg_Expr_Attr is
             Base_T : TREE;
             BTI    : Type_Info;
             V      : Expr_Val;
-            R64    : constant String := Next_Reg (Ctx.E, "sp64");
             Op     : constant String := A83_Strings.Sel_Str (AName = "SUCC", "add", "sub");
             OutR   : Unbounded_String;
+            St_B   : Boolean := False;
+            BLo, BHi : Integer_64 := 0;
          begin
             if not Is_Void_Tree (Pfx_T) then
                Base_T := Subst_Base_Type (Ctx, Pfx_T);
@@ -168,23 +169,60 @@ package body Cg_Expr_Attr is
             end if;
             BTI := Get_Type_Info (Ctx, Base_T);
             V   := Emit_Expr (Ctx, Arg_N, Base_T);
+            Get_Discrete_Bounds (Base_T, St_B, BLo, BHi);
             declare
-               V64 : constant String := Emit_Widen_To_I64 (Ctx, To_String (V.Reg), To_String (V.Pir_Type), V.Ada_Type);
+               BT_PT : constant String := To_String (BTI.Pir_Type);
+               V_PT  : constant String := To_String (V.Pir_Type);
+               V_Uns : constant Boolean := Is_Unsigned_Scalar (V.Ada_Type, V_PT);
+               Nat_I32 : constant Boolean :=
+                 St_B and then BT_PT = "i32" and then not Is_Unsigned_Scalar (Base_T, "i32")
+                 and then BLo = -2147483648 and then BHi = 2147483647
+                 and then (V_PT = "i8" or else V_PT = "i16" or else (V_PT = "i32" and then not V_Uns));
+               Nat_I16 : constant Boolean :=
+                 Target_Ptr_Bytes (Ctx) <= 2 and then St_B and then BT_PT = "i16"
+                 and then not Is_Unsigned_Scalar (Base_T, "i16")
+                 and then BLo = -32768 and then BHi = 32767
+                 and then (V_PT = "i8" or else (V_PT = "i16" and then not V_Uns));
             begin
-               -- Perform +/- 1 in canonical signed i64 so unsigned i8/i16/i32, mismatched widths, and i64 overflow are all exact
-               if Ctx.Enable_Checks then
+               if Nat_I32 or else Nat_I16 then
                   declare
-                     Ovf : constant String := Next_Reg (Ctx.E, "ov");
+                     NPT : constant String := A83_Strings.Sel_Str (Nat_I16, "i16", "i32");
+                     VN  : constant String := Emit_Int_Convert (Ctx, To_String (V.Reg), V_PT, NPT, Is_Unsigned => V_Uns);
+                     RN  : constant String := Next_Reg (Ctx.E, "spn");
                   begin
-                     Emit_Inst (Ctx.E, R64 & ", " & Ovf & " = " & Op & "_ovf_s.i64 " & V64 & ", 1");
-                     Emit_Check_Fail_If (Ctx, Ovf);
+                     if Ctx.Enable_Checks then
+                        declare
+                           Ovf : constant String := Next_Reg (Ctx.E, "ov");
+                        begin
+                           Emit_Inst (Ctx.E, RN & ", " & Ovf & " = " & Op & "_ovf_s." & NPT & " " & VN & ", 1");
+                           Emit_Check_Fail_If (Ctx, Ovf);
+                        end;
+                     else
+                        Emit_Inst (Ctx.E, RN & " = " & Op & "." & NPT & " " & VN & ", 1 [unsafe_s]");
+                     end if;
+                     OutR := To_Unbounded_String (RN);
                   end;
-                  Emit_Range_Check (Ctx, R64, "i64", Base_T);
                else
-                  Emit_Inst (Ctx.E, R64 & " = " & Op & ".i64 " & V64 & ", 1");
+                  declare
+                     R64 : constant String := Next_Reg (Ctx.E, "sp64");
+                     V64 : constant String := Emit_Widen_To_I64 (Ctx, To_String (V.Reg), V_PT, V.Ada_Type);
+                  begin
+                     -- Perform +/- 1 in canonical signed i64 so unsigned i8/i16/i32, mismatched widths, and i64 overflow are all exact
+                     if Ctx.Enable_Checks then
+                        declare
+                           Ovf : constant String := Next_Reg (Ctx.E, "ov");
+                        begin
+                           Emit_Inst (Ctx.E, R64 & ", " & Ovf & " = " & Op & "_ovf_s.i64 " & V64 & ", 1");
+                           Emit_Check_Fail_If (Ctx, Ovf);
+                        end;
+                        Emit_Range_Check (Ctx, R64, "i64", Base_T);
+                     else
+                        Emit_Inst (Ctx.E, R64 & " = " & Op & ".i64 " & V64 & ", 1");
+                     end if;
+                     OutR := To_Unbounded_String (Emit_Int_Convert (Ctx, R64, "i64", BT_PT));
+                  end;
                end if;
             end;
-            OutR := To_Unbounded_String (Emit_Int_Convert (Ctx, R64, "i64", To_String (BTI.Pir_Type)));
             Res.Kind := EK_Scalar; Res.Reg := OutR;
             Res.Pir_Type := BTI.Pir_Type; Res.Ada_Type := Base_T; Res.Align := BTI.Align;
             return Res;

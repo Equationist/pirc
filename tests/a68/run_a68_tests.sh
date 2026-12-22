@@ -376,6 +376,38 @@ else
     FAIL=$((FAIL + 1))
 fi
 
+# Test 26: Stack-allocated frames for non-escaping nested PROCs with arguments vs heap frames for escaping closures
+cat > "$TMP_DIR/26_stack_frame.a68" <<'A68EOF'
+PROGRAM t26 CONTEXT VOID USE standard
+BEGIN
+    PROC compute = (INT n) INT:
+    BEGIN
+        INT acc := 0;
+        PROC add_step = (INT a, INT b) VOID:
+            acc +:= a * 3 + b;
+        PROC get_acc = INT: acc;
+        FOR i TO n DO
+            add_step(i, IF i MOD 2 = 0 THEN 1 ELSE 2 FI)
+        OD;
+        get_acc
+    END;
+    print_int(compute(5)); newline
+END
+FINISH
+A68EOF
+run_single_test "26_stack_frame_exec" "$TMP_DIR/26_stack_frame.a68" "53"
+sed -n '/\.proc @__a68_t26_r2001_compute/,/\.endproc/p' "$TMP_DIR/26_stack_frame_exec.pir" > "$TMP_DIR/26_compute.pir"
+if grep -q "alloca @__a68_fr_" "$TMP_DIR/26_compute.pir" \
+   && ! grep -q "call @__a68_alloc_zero" "$TMP_DIR/26_compute.pir" \
+   && ! grep -q "alloca @a68_fn" "$TMP_DIR/26_compute.pir" \
+   && grep -q "call @__a68_alloc_zero" "$TMP_DIR/06_procs_manorboy.pir"; then
+    echo "  PASS [26b_stack_vs_heap_frame] (non-escaping nested PROC uses stack alloca; escaping closure uses heap)"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [26b_stack_vs_heap_frame]: expected stack frame on 26_stack_frame and heap frame on 06_procs_manorboy"
+    FAIL=$((FAIL + 1))
+fi
+
 echo "========================================"
 echo "[a68-pir] Results: $PASS passed, $FAIL failed"
 echo "========================================"

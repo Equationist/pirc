@@ -64,6 +64,8 @@ typedef struct {
     La64Fixup           *fixups;
     uint32_t             fix_len;
     uint32_t             fix_cap;
+    uint32_t            *jt_syms;
+    uint32_t             jt_count;
 } La64EncCtx;
 
 /* Map RV32 physical slot indices onto LoongArch64 LP64D architectural register numbers */
@@ -324,7 +326,18 @@ static bool encode_inst(La64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                                  fp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg), (int32_t)ins->ops[2].u.imm));
             return true;
 
-        case MI_RV32_ADD:   emit32(ctx, la_3r((ins->width == 4u) ? 0x00100000u : 0x00108000u, gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg), gp_num(ins->ops[2].u.preg))); return true;
+        case MI_RV32_ADD:
+            if (ins->aux_id == 1u && ins->aux_width >= 1u && ins->aux_width <= 4u) {
+                uint32_t op  = (ins->width == 4u) ? 0x00040000u : 0x002C0000u;
+                uint32_t sa2 = (uint32_t)(ins->aux_width - 1u) & 3u;
+                emit32(ctx, op | (sa2 << 15u) | (gp_num(ins->ops[2].u.preg) << 10u)
+                          | (gp_num(ins->ops[1].u.preg) << 5u) | gp_num(ins->ops[0].u.preg));
+            } else {
+                emit32(ctx, la_3r((ins->width == 4u) ? 0x00100000u : 0x00108000u,
+                                  gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg),
+                                  gp_num(ins->ops[2].u.preg)));
+            }
+            return true;
         case MI_RV32_ADDI:  emit32(ctx, la_2ri12((ins->width == 4u) ? 0x02800000u : 0x02C00000u, gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg), (int32_t)ins->ops[2].u.imm)); return true;
         case MI_RV32_SUB:   emit32(ctx, la_3r((ins->width == 4u) ? 0x00110000u : 0x00118000u, gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg), gp_num(ins->ops[2].u.preg))); return true;
         case MI_RV32_MUL:   emit32(ctx, la_3r((ins->width == 4u) ? 0x001C0000u : 0x001D8000u, gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg), gp_num(ins->ops[2].u.preg))); return true;
@@ -687,25 +700,31 @@ static bool encode_inst(La64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t idx = gp_num(ins->ops[0].u.preg);
             uint32_t jtid = ins->ops[1].u.jtable_id;
             const MJTable *jt = &mf->jtables.data[jtid];
-            uint32_t def_b = redir_blk(ctx, jt->default_blk);
-            enc_li_d(ctx, LA_T7, (int64_t)jt->num_entries);
-            emit32(ctx, la_b16(0x68000000u, idx, LA_T7, 8)); /* bltu idx, $t7, +8 */
-            uint64_t def_pos = cur_pos(ctx);
-            emit32(ctx, la_b26(0x50000000u, 0));
-            add_fixup(ctx, LA64_FIX_B26, ctx->cur_sec, def_pos, def_b, 0u);
+            if (!jt->skip_bounds_check) {
+                uint32_t def_b = redir_blk(ctx, jt->default_blk);
+                enc_li_d(ctx, LA_T7, (int64_t)jt->num_entries);
+                emit32(ctx, la_b16(0x68000000u, idx, LA_T7, 8)); /* bltu idx, $t7, +8 */
+                uint64_t def_pos = cur_pos(ctx);
+                emit32(ctx, la_b26(0x50000000u, 0));
+                add_fixup(ctx, LA64_FIX_B26, ctx->cur_sec, def_pos, def_b, 0u);
+            }
 
-            uint32_t ro = pir_obj_get_section(ctx->obj, PIR_SEC_RODATA, NULL);
-            pir_obj_sec_align(ctx->obj, ro, 4u);
-            uint64_t jt_off = ctx->obj->secs[ro].len;
-            char jt_name[64];
-            snprintf(jt_name, sizeof(jt_name), ".LJT_%u_%u", ctx->cur_fn_idx, jtid);
-            uint32_t jt_sym = pir_obj_define_sym(ctx->obj, jt_name, true, ro, jt_off,
-                                                 (uint64_t)jt->num_entries * 4u,
-                                                 PIR_SYM_LOCAL, PIR_SYM_OBJECT);
-            for (uint32_t k = 0u; k < jt->num_entries; ++k) {
-                uint64_t ep = ctx->obj->secs[ro].len;
-                pir_obj_emit_u32_le(ctx->obj, ro, 0u);
-                add_fixup(ctx, LA64_FIX_JT_REL32, ro, ep, redir_blk(ctx, jt->targets[k]), jt_sym);
+            uint32_t jt_sym = (jtid < ctx->jt_count) ? ctx->jt_syms[jtid] : UINT32_MAX;
+            if (jt_sym == UINT32_MAX) {
+                uint32_t ro = pir_obj_get_section(ctx->obj, PIR_SEC_RODATA, NULL);
+                pir_obj_sec_align(ctx->obj, ro, 4u);
+                uint64_t jt_off = ctx->obj->secs[ro].len;
+                char jt_name[64];
+                snprintf(jt_name, sizeof(jt_name), ".LJT_%u_%u", ctx->cur_fn_idx, jtid);
+                jt_sym = pir_obj_define_sym(ctx->obj, jt_name, true, ro, jt_off,
+                                            (uint64_t)jt->num_entries * 4u,
+                                            PIR_SYM_LOCAL, PIR_SYM_OBJECT);
+                for (uint32_t k = 0u; k < jt->num_entries; ++k) {
+                    uint64_t ep = ctx->obj->secs[ro].len;
+                    pir_obj_emit_u32_le(ctx->obj, ro, 0u);
+                    add_fixup(ctx, LA64_FIX_JT_REL32, ro, ep, redir_blk(ctx, jt->targets[k]), jt_sym);
+                }
+                if (jtid < ctx->jt_count) ctx->jt_syms[jtid] = jt_sym;
             }
 
             emit32(ctx, 0x00410000u | (2u << 10u) | (idx << 5u) | LA_T7); /* slli.d $t7, idx, 2 */
@@ -1108,6 +1127,9 @@ static bool la64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, con
 
     uint64_t *blk_off = (uint64_t *)calloc(mf->blocks.len + 1u, sizeof(uint64_t));
     if (!blk_off) abort();
+    ctx->jt_count = mf->jtables.len;
+    ctx->jt_syms  = ctx->jt_count ? (uint32_t *)malloc((size_t)ctx->jt_count * sizeof(uint32_t)) : NULL;
+    if (ctx->jt_count && !ctx->jt_syms) abort();
 
     bool ok = true;
     for (int attempt = 0; attempt < 2; ++attempt) {
@@ -1128,6 +1150,7 @@ static bool la64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, con
             }
             ctx->need_branch_relax = true;
         }
+        for (uint32_t j = 0u; j < ctx->jt_count; ++j) ctx->jt_syms[j] = UINT32_MAX;
         ctx->fix_len = 0u;
         ok = true;
 
@@ -1208,6 +1231,9 @@ static bool la64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, con
     ctx->fixups    = NULL;
     ctx->fix_len   = 0u;
     ctx->fix_cap   = 0u;
+    free(ctx->jt_syms);
+    ctx->jt_syms  = NULL;
+    ctx->jt_count = 0u;
     free(blk_off);
     ctx->mod       = NULL;
     ctx->blk_redir = NULL;

@@ -7780,31 +7780,47 @@ static Node *gnu_builtin_functions(Token **rest, Token *tok) {
     return new_cast(call, ty_void);
   }
 
+  if (equal(tok, "__builtin_assume")) {
+    tok = skip_tk(tok->next, TK_LPAREN);
+    (void)assign(&tok, tok);
+    *rest = skip_tk(tok, TK_RPAREN);
+    return new_cast(new_num(0, start), ty_void);
+  }
+
+  if (equal(tok, "__builtin_unpredictable")) {
+    tok = skip_tk(tok->next, TK_LPAREN);
+    Node *node = new_cast(assign(&tok, tok), ty_long);
+    *rest = skip_tk(tok, TK_RPAREN);
+    return node;
+  }
+
   // Math constant builtins
   if (equal(tok, "__builtin_inf") || equal(tok, "__builtin_huge_val") ||
-      equal(tok, "__builtin_inff") || equal(tok, "__builtin_huge_valf")) {
+      equal(tok, "__builtin_inff") || equal(tok, "__builtin_huge_valf") ||
+      equal(tok, "__builtin_infl") || equal(tok, "__builtin_huge_vall")) {
     bool is_f = equal(tok, "__builtin_inff") || equal(tok, "__builtin_huge_valf");
+    bool is_l = equal(tok, "__builtin_infl") || equal(tok, "__builtin_huge_vall");
     tok = skip_tk(tok->next, TK_LPAREN);
     *rest = skip_tk(tok, TK_RPAREN);
     Node *n = new_node(ND_NUM, start);
     n->num.constant = MATH_CONSTANT_INFF;
-    n->ty = is_f ? ty_float : ty_double;
-    if (!is_f) {
-      n->ty = ty_float;
-      return new_cast(n, ty_double);
-    }
-    return n;
+    n->ty = ty_float;
+    if (is_f)
+      return n;
+    return new_cast(n, is_l ? ty_ldouble : ty_double);
   }
 
-  if (equal(tok, "__builtin_nan") || equal(tok, "__builtin_nanf")) {
+  if (equal(tok, "__builtin_nan") || equal(tok, "__builtin_nanf") ||
+      equal(tok, "__builtin_nanl")) {
     bool is_f = equal(tok, "__builtin_nanf");
+    bool is_l = equal(tok, "__builtin_nanl");
     tok = skip_tk(tok->next, TK_LPAREN);
     assign(&tok, tok);
     *rest = skip_tk(tok, TK_RPAREN);
     Node *n = new_node(ND_NUM, start);
     n->num.constant = MATH_CONSTANT_NANF;
     n->ty = ty_float;
-    return is_f ? n : new_cast(n, ty_double);
+    return is_f ? n : new_cast(n, is_l ? ty_ldouble : ty_double);
   }
 
   // Libc forwarding builtins
@@ -7868,14 +7884,18 @@ static Node *gnu_builtin_functions(Token **rest, Token *tok) {
       n->ty = aty;
       return n;
     }
-    if (equal(tok, "__builtin_fabs") || equal(tok, "__builtin_fabsf") ||
-        equal(tok, "__builtin_floor") || equal(tok, "__builtin_floorf") ||
-        equal(tok, "__builtin_ceil") || equal(tok, "__builtin_ceilf") ||
-        equal(tok, "__builtin_trunc") || equal(tok, "__builtin_truncf") ||
-        equal(tok, "__builtin_round") || equal(tok, "__builtin_roundf") ||
-        ((equal(tok, "__builtin_sqrt") || equal(tok, "__builtin_sqrtf")) && !opt_math_errno)) {
+    if (equal(tok, "__builtin_fabs") || equal(tok, "__builtin_fabsf") || equal(tok, "__builtin_fabsl") ||
+        equal(tok, "__builtin_floor") || equal(tok, "__builtin_floorf") || equal(tok, "__builtin_floorl") ||
+        equal(tok, "__builtin_ceil") || equal(tok, "__builtin_ceilf") || equal(tok, "__builtin_ceill") ||
+        equal(tok, "__builtin_trunc") || equal(tok, "__builtin_truncf") || equal(tok, "__builtin_truncl") ||
+        equal(tok, "__builtin_round") || equal(tok, "__builtin_roundf") || equal(tok, "__builtin_roundl") ||
+        ((equal(tok, "__builtin_sqrt") || equal(tok, "__builtin_sqrtf") || equal(tok, "__builtin_sqrtl")) &&
+         !opt_math_errno)) {
       bool is_f = (tok->loc[tok->len - 1] == 'f');
-      Type *aty = is_f ? ty_float : ty_double;
+      bool is_l = equal(tok, "__builtin_fabsl") || equal(tok, "__builtin_floorl") ||
+                  equal(tok, "__builtin_ceill") || equal(tok, "__builtin_truncl") ||
+                  equal(tok, "__builtin_roundl") || equal(tok, "__builtin_sqrtl");
+      Type *aty = is_f ? ty_float : is_l ? ty_ldouble : ty_double;
       NodeKind nk = !strncmp(tok->loc, "__builtin_fabs", 14) ? ND_FABS
                   : !strncmp(tok->loc, "__builtin_floor", 15) ? ND_FLOOR
                   : !strncmp(tok->loc, "__builtin_ceil", 14) ? ND_CEIL
@@ -7888,10 +7908,11 @@ static Node *gnu_builtin_functions(Token **rest, Token *tok) {
       n->ty = aty;
       return n;
     }
-    if (equal(tok, "__builtin_fmin") || equal(tok, "__builtin_fminf") ||
-        equal(tok, "__builtin_fmax") || equal(tok, "__builtin_fmaxf")) {
+    if (equal(tok, "__builtin_fmin") || equal(tok, "__builtin_fminf") || equal(tok, "__builtin_fminl") ||
+        equal(tok, "__builtin_fmax") || equal(tok, "__builtin_fmaxf") || equal(tok, "__builtin_fmaxl")) {
       bool is_f = (tok->loc[tok->len - 1] == 'f');
-      Type *aty = is_f ? ty_float : ty_double;
+      bool is_l = (tok->loc[tok->len - 1] == 'l');
+      Type *aty = is_f ? ty_float : is_l ? ty_ldouble : ty_double;
       NodeKind nk = !strncmp(tok->loc, "__builtin_fmin", 14) ? ND_FMIN : ND_FMAX;
       tok = skip_tk(tok->next, TK_LPAREN);
       Node *a1 = new_cast(assign(&tok, tok), aty);
@@ -7902,12 +7923,16 @@ static Node *gnu_builtin_functions(Token **rest, Token *tok) {
       n->ty = aty;
       return n;
     }
-    if (equal(tok, "__builtin_fma") || equal(tok, "__builtin_fmaf")) {
+    if (equal(tok, "__builtin_fma") || equal(tok, "__builtin_fmaf") || equal(tok, "__builtin_fmal")) {
       bool is_f = (tok->loc[tok->len - 1] == 'f');
-      Type *aty = is_f ? ty_float : ty_double;
+      bool is_l = (tok->loc[tok->len - 1] == 'l');
+      Type *aty = is_f ? ty_float : is_l ? ty_ldouble : ty_double;
       if (opt_math_errno) {
-        Type *a[] = {aty, aty, aty};
-        return gnu_libc_builtin_call(rest, tok, is_f ? "fmaf" : "fma", aty, 3, a);
+        /* PIR aliases long double to f64; call double fma to stay ABI-safe on x86_64. */
+        Type *cty = is_f ? ty_float : ty_double;
+        Type *a[] = {cty, cty, cty};
+        Node *call = gnu_libc_builtin_call(rest, tok, is_f ? "fmaf" : "fma", cty, 3, a);
+        return is_l ? new_cast(call, ty_ldouble) : call;
       }
       tok = skip_tk(tok->next, TK_LPAREN);
       Node *a1 = new_cast(assign(&tok, tok), aty);
@@ -7923,9 +7948,25 @@ static Node *gnu_builtin_functions(Token **rest, Token *tok) {
       n->ty = aty;
       return n;
     }
-    if (equal(tok, "__builtin_sqrt")) {
+    if (equal(tok, "__builtin_copysign") || equal(tok, "__builtin_copysignf") ||
+        equal(tok, "__builtin_copysignl")) {
+      bool is_f = (tok->loc[tok->len - 1] == 'f');
+      bool is_l = (tok->loc[tok->len - 1] == 'l');
+      Type *aty = is_f ? ty_float : is_l ? ty_ldouble : ty_double;
+      tok = skip_tk(tok->next, TK_LPAREN);
+      Node *a1 = new_cast(assign(&tok, tok), aty);
+      tok = skip_tk(tok, TK_COMMA);
+      Node *a2 = new_cast(assign(&tok, tok), aty);
+      *rest = skip_tk(tok, TK_RPAREN);
+      Node *n = new_binary(ND_COPYSIGN, a1, a2, start);
+      n->ty = aty;
+      return n;
+    }
+    if (equal(tok, "__builtin_sqrt") || equal(tok, "__builtin_sqrtl")) {
+      bool is_l = equal(tok, "__builtin_sqrtl");
       Type *a[] = {ty_double};
-      return gnu_libc_builtin_call(rest, tok, "sqrt", ty_double, 1, a);
+      Node *call = gnu_libc_builtin_call(rest, tok, "sqrt", ty_double, 1, a);
+      return is_l ? new_cast(call, ty_ldouble) : call;
     }
     if (equal(tok, "__builtin_sqrtf")) {
       Type *a[] = {ty_float};

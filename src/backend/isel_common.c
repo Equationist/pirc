@@ -11,6 +11,8 @@
 #include <string.h>
 
 #include "analysis/cfg.h"
+#include "analysis/dom.h"
+#include "analysis/loops.h"
 
 /* =========================================================================
  * Immediate Evaluation
@@ -187,6 +189,242 @@ void pir_isel_collect_call_sig(const PirModule *mod, const PirInst *inst,
     }
 }
 
+static bool isel_sym_is_cold_trap(const char *name) {
+    if (!name) return false;
+    if (pir_sym_is_raw(name)) name++;
+    if (strncmp(name, "__a68_trap_", 11u) == 0 ||
+        strncmp(name, "__pir_trap_", 11u) == 0 ||
+        strncmp(name, "__gnat_rcheck_", 14u) == 0 ||
+        strncmp(name, "__ada_raise", 11u) == 0) {
+        return true;
+    }
+    return strcmp(name, "abort") == 0 ||
+           strcmp(name, "exit") == 0 ||
+           strcmp(name, "_exit") == 0 ||
+           strcmp(name, "_Exit") == 0 ||
+           strcmp(name, "__assert_fail") == 0 ||
+           strcmp(name, "__assert_rtn") == 0 ||
+           strcmp(name, "__stack_chk_fail") == 0 ||
+           strcmp(name, "__pir_unwind_resume") == 0 ||
+           strcmp(name, "longjmp") == 0 ||
+           strcmp(name, "_longjmp") == 0 ||
+           strcmp(name, "siglongjmp") == 0;
+}
+
+static bool isel_sym_is_soft_cold(const char *name) {
+    if (!name) return false;
+    if (pir_sym_is_raw(name)) name++;
+    return strcmp(name, "fprintf") == 0 ||
+           strcmp(name, "vfprintf") == 0 ||
+           strcmp(name, "perror") == 0;
+}
+
+void pir_isel_reorder_cfg_hot_cold(const PirModule *mod, const PirFunction *fn, PirCfg *cfg) {
+    if (!fn || !cfg || cfg->rpo_len <= 2u || fn->blocks.len <= 2u) return;
+    uint32_t nb = fn->blocks.len;
+    uint32_t rlen = cfg->rpo_len;
+
+    uint8_t *must_cold = (uint8_t *)calloc(nb, sizeof(uint8_t));
+    uint8_t *is_cold   = (uint8_t *)calloc(nb, sizeof(uint8_t));
+    if (!must_cold || !is_cold) abort();
+
+    bool any_cold = false;
+    for (uint32_t ri = 0u; ri < rlen; ++ri) {
+        PirBlockId b = cfg->rpo[ri];
+        if (b == 0u || b >= nb) continue;
+        const PirBlock *blk = &fn->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+            if (ins->op == PIR_OP_TRAP || ins->op == PIR_OP_UNREACHABLE) {
+                must_cold[b] = 1u;
+                is_cold[b]   = 1u;
+                any_cold     = true;
+                break;
+            }
+            if ((ins->op == PIR_OP_CALL || ins->op == PIR_OP_TAILCALL) &&
+                ins->operand_count >= 1u && ins->operands[0].kind == PIR_OPER_SYM) {
+                const char *cname = ins->operands[0].u.sym.name;
+                bool is_nr = isel_sym_is_cold_trap(cname);
+                if (!is_nr && mod != NULL) {
+                    uint32_t fid = ins->operands[0].u.sym.is_func
+                                   ? ins->operands[0].u.sym.id : PIR_INVALID_ID;
+                    if (fid < mod->funcs.len &&
+                        (mod->funcs.data[fid].attrs & PIR_FATTR_NORETURN) != 0u) {
+                        is_nr = true;
+                    }
+                }
+                if (is_nr) {
+                    must_cold[b] = 1u;
+                    is_cold[b]   = 1u;
+                    any_cold     = true;
+                    break;
+                }
+                if (isel_sym_is_soft_cold(cname)) {
+                    is_cold[b] = 1u;
+                    any_cold   = true;
+                }
+            }
+        }
+    }
+
+    if (any_cold) {
+        for (uint32_t it = 0u; it < 32u; ++it) {
+            bool prop = false;
+            for (uint32_t ri = rlen; ri > 0u; --ri) {
+                PirBlockId b = cfg->rpo[ri - 1u];
+                if (b == 0u || b >= nb || must_cold[b]) continue;
+                uint32_t ns = cfg->succs[b].len;
+                if (ns == 0u) continue;
+                bool all_mc = true;
+                for (uint32_t s = 0u; s < ns; ++s) {
+                    PirBlockId sb = cfg->succs[b].data[s];
+                    if (sb >= nb || !must_cold[sb]) {
+                        all_mc = false;
+                        break;
+                    }
+                }
+                if (all_mc) {
+                    must_cold[b] = 1u;
+                    is_cold[b]   = 1u;
+                    prop         = true;
+                }
+            }
+            if (!prop) break;
+        }
+    }
+
+    /* Compute natural-loop nesting depth to keep loop bodies contiguous and sink exits/cold blocks. */
+    PirDom dom;
+    pir_dom_build(&dom, cfg);
+    PirLoopInfo loops;
+    pir_loops_build(&loops, cfg, &dom);
+
+    bool has_loops = (loops.loops.len > 0u);
+    if (!any_cold && !has_loops) {
+        pir_loops_destroy(&loops);
+        pir_dom_destroy(&dom);
+        free(must_cold);
+        free(is_cold);
+        return;
+    }
+
+    uint16_t *ldepth = (uint16_t *)calloc(nb, sizeof(uint16_t));
+    if (!ldepth) abort();
+    for (uint32_t li = 0u; li < loops.loops.len; ++li) {
+        const PirLoop *lp = &loops.loops.data[li];
+        for (uint32_t k = 0u; k < lp->blocks.len; ++k) {
+            PirBlockId lb = lp->blocks.data[k];
+            if (lb < nb && ldepth[lb] < 65535u) ldepth[lb]++;
+        }
+    }
+    pir_loops_destroy(&loops);
+    pir_dom_destroy(&dom);
+
+    /* Build flat bucketed successor table (O(V+E)):
+     *   bucket 0 (visited FIRST -> sunk to END of RPO): cold blocks
+     *   bucket 1 (visited SECOND -> placed after loop): hot loop-exit blocks
+     *   bucket 2 (visited LAST -> placed immediately after pred in RPO): hot in-loop / same-depth */
+    uint32_t total_edges = 0u;
+    for (uint32_t ri = 0u; ri < rlen; ++ri) {
+        PirBlockId b = cfg->rpo[ri];
+        if (b < nb) total_edges += cfg->succs[b].len;
+    }
+    uint32_t   *succ_off  = (uint32_t *)calloc(nb, sizeof(uint32_t));
+    PirBlockId *ord_succs = total_edges ? (PirBlockId *)malloc(total_edges * sizeof(PirBlockId)) : NULL;
+    if (!succ_off || (total_edges && !ord_succs)) abort();
+
+    uint32_t cursor = 0u;
+    for (uint32_t ri = 0u; ri < rlen; ++ri) {
+        PirBlockId b = cfg->rpo[ri];
+        if (b >= nb) continue;
+        succ_off[b] = cursor;
+        uint32_t ns = cfg->succs[b].len;
+        uint16_t bd = ldepth[b];
+        for (uint32_t bucket = 0u; bucket < 3u; ++bucket) {
+            for (uint32_t s = 0u; s < ns; ++s) {
+                PirBlockId sb = cfg->succs[b].data[s];
+                uint32_t sb_bkt;
+                if (sb < nb && is_cold[sb]) {
+                    sb_bkt = 0u;
+                } else if (sb < nb && ldepth[sb] < bd) {
+                    sb_bkt = 1u;
+                } else {
+                    sb_bkt = 2u;
+                }
+                if (sb_bkt == bucket) {
+                    ord_succs[cursor++] = sb;
+                }
+            }
+        }
+    }
+
+    /* Iterative post-order DFS from entry block 0 using hot-cold successor order. */
+    uint8_t    *vis       = (uint8_t *)calloc(nb, sizeof(uint8_t));
+    PirBlockId *stack_blk = (PirBlockId *)malloc(nb * sizeof(PirBlockId));
+    uint32_t   *stack_idx = (uint32_t *)malloc(nb * sizeof(uint32_t));
+    PirBlockId *postorder = (PirBlockId *)malloc(nb * sizeof(PirBlockId));
+    PirBlockId *new_rpo   = (PirBlockId *)malloc(nb * sizeof(PirBlockId));
+    if (!vis || !stack_blk || !stack_idx || !postorder || !new_rpo) abort();
+
+    uint32_t sp = 0u, po_len = 0u;
+    vis[0]        = 1u;
+    stack_blk[sp] = 0u;
+    stack_idx[sp] = 0u;
+    sp++;
+
+    while (sp > 0u) {
+        PirBlockId cur = stack_blk[sp - 1u];
+        uint32_t   si  = stack_idx[sp - 1u];
+        uint32_t   ns  = cfg->succs[cur].len;
+        if (si < ns) {
+            stack_idx[sp - 1u] = si + 1u;
+            PirBlockId nxt = ord_succs[succ_off[cur] + si];
+            if (nxt < nb && !vis[nxt]) {
+                vis[nxt]      = 1u;
+                stack_blk[sp] = nxt;
+                stack_idx[sp] = 0u;
+                sp++;
+            }
+        } else {
+            sp--;
+            postorder[po_len++] = cur;
+        }
+    }
+
+    if (po_len == rlen) {
+        for (uint32_t i = 0u; i < po_len; ++i) {
+            new_rpo[i] = postorder[po_len - 1u - i];
+        }
+        /* Stable-partition must_cold blocks to the very end: since no path leaves a must_cold
+         * block to a non-cold block, all dominance and natural-loop header invariants hold. */
+        uint32_t out_i = 0u;
+        for (uint32_t i = 0u; i < po_len; ++i) {
+            if (!must_cold[new_rpo[i]]) {
+                cfg->rpo[out_i++] = new_rpo[i];
+            }
+        }
+        for (uint32_t i = 0u; i < po_len; ++i) {
+            if (must_cold[new_rpo[i]]) {
+                cfg->rpo[out_i++] = new_rpo[i];
+            }
+        }
+        for (uint32_t i = 0u; i < po_len; ++i) {
+            cfg->rpo_num[cfg->rpo[i]] = i;
+        }
+    }
+
+    free(new_rpo);
+    free(postorder);
+    free(stack_idx);
+    free(stack_blk);
+    free(vis);
+    free(ord_succs);
+    free(succ_off);
+    free(ldepth);
+    free(is_cold);
+    free(must_cold);
+}
+
 void pir_isel_init_func_maps(MFunc *mf, const PirFunction *fn,
                              PirIselVregSpecFn vreg_spec, bool use_rpo,
                              PirIselAllocaMode alloca_mode, uint32_t default_alloca_align,
@@ -211,6 +449,7 @@ void pir_isel_init_func_maps(MFunc *mf, const PirFunction *fn,
     if (use_rpo && nb > 0u) {
         PirCfg cfg;
         pir_cfg_build(&cfg, fn);
+        pir_isel_reorder_cfg_hot_cold(NULL, fn, &cfg);
         bool *seen = (bool *)calloc(nb, sizeof(bool));
         if (!seen) abort();
         uint32_t ord = 0u;
@@ -774,6 +1013,135 @@ int64_t pir_isel_switch_case_s64(const PirSwitchCase *sc, PirType ty) {
     return pir_switch_case_s64(sc, ty);
 }
 
+static uint64_t isel_scalar_int_mask(PirType ty, uint32_t *bits_out) {
+    uint32_t bits = 0u;
+    if (ty.kind == PIR_TYPE_SCALAR) {
+        switch (ty.u.scalar) {
+            case PIR_SCALAR_I8:  bits = 8u;  break;
+            case PIR_SCALAR_I16: bits = 16u; break;
+            case PIR_SCALAR_I32: bits = 32u; break;
+            case PIR_SCALAR_I64: bits = 64u; break;
+            case PIR_SCALAR_VOID:
+            case PIR_SCALAR_I128:
+            case PIR_SCALAR_F16:
+            case PIR_SCALAR_F32:
+            case PIR_SCALAR_F64:
+            case PIR_SCALAR_PTR:
+            case PIR_SCALAR_IPTR:
+            case PIR_SCALAR_VALIST:
+                bits = 0u;
+                break;
+        }
+    }
+    if (bits_out) *bits_out = bits;
+    if (bits == 0u) return UINT64_MAX;
+    if (bits >= 64u) return UINT64_MAX;
+    return (UINT64_C(1) << bits) - 1u;
+}
+
+static bool isel_op_imm_u64(const PirFunction *fn, PirOperand op, uint64_t mask, uint64_t *out) {
+    if (op.kind == PIR_OPER_IMM_INT) {
+        uint64_t v = op.u.imm_int.is_negative ? (UINT64_C(0) - op.u.imm_int.lo) : op.u.imm_int.lo;
+        *out = v & mask;
+        return true;
+    }
+    if (fn && op.kind == PIR_OPER_VAL && op.u.val < fn->values.len) {
+        PirInstId did = fn->values.data[op.u.val].def_inst;
+        if (did != PIR_INVALID_ID && did < fn->insts.len) {
+            const PirInst *d = &fn->insts.data[did];
+            if (d->op == PIR_OP_CONST && d->operand_count >= 1u &&
+                d->operands[0].kind == PIR_OPER_IMM_INT) {
+                uint64_t v = d->operands[0].u.imm_int.is_negative
+                           ? (UINT64_C(0) - d->operands[0].u.imm_int.lo)
+                           : d->operands[0].u.imm_int.lo;
+                *out = v & mask;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool isel_switch_can_skip_bounds_check(const PirFunction *fn, const PirInst *inst,
+                                              const PirSwitchPlan *plan) {
+    if (!inst || !plan || plan->min_val != 0 || plan->span == 0u || inst->operand_count < 1u) {
+        return false;
+    }
+    uint32_t bits = 0u;
+    uint64_t mask = isel_scalar_int_mask(inst->ty, &bits);
+    if (bits == 0u) return false;
+
+    uint64_t max_u = mask;
+    PirOperand cur = inst->operands[0];
+    uint32_t cur_bits = bits;
+    uint64_t cur_mask = mask;
+
+    for (uint32_t depth = 0u; depth < 4u; ++depth) {
+        uint64_t cv = 0u;
+        if (isel_op_imm_u64(fn, cur, cur_mask, &cv)) {
+            if (cv < max_u) max_u = cv;
+            break;
+        }
+        if (!fn || cur.kind != PIR_OPER_VAL || cur.u.val >= fn->values.len) break;
+        PirInstId did = fn->values.data[cur.u.val].def_inst;
+        if (did == PIR_INVALID_ID || did >= fn->insts.len) break;
+        const PirInst *d = &fn->insts.data[did];
+        if (d->op == PIR_OP_COPY && d->operand_count >= 1u) {
+            cur = d->operands[0];
+            continue;
+        }
+        if (d->op == PIR_OP_ZEXT && d->operand_count >= 1u) {
+            PirType sty = (d->operands[0].kind == PIR_OPER_VAL &&
+                           d->operands[0].u.val < fn->values.len)
+                          ? fn->values.data[d->operands[0].u.val].type
+                          : d->operands[0].type;
+            uint32_t sbits = 0u;
+            uint64_t smask = isel_scalar_int_mask(sty, &sbits);
+            if (sbits == 0u || sbits >= cur_bits) break;
+            if (smask < max_u) max_u = smask;
+            cur = d->operands[0];
+            cur_bits = sbits;
+            cur_mask = smask;
+            continue;
+        }
+        if (d->op == PIR_OP_AND && d->operand_count == 2u) {
+            uint64_t m0 = 0u, m1 = 0u;
+            bool c0 = isel_op_imm_u64(fn, d->operands[0], cur_mask, &m0);
+            bool c1 = isel_op_imm_u64(fn, d->operands[1], cur_mask, &m1);
+            if (c0 && m0 < max_u) max_u = m0;
+            if (c1 && m1 < max_u) max_u = m1;
+            if (c1 && !c0) { cur = d->operands[0]; continue; }
+            if (c0 && !c1) { cur = d->operands[1]; continue; }
+            break;
+        }
+        if (d->op == PIR_OP_SHR && d->operand_count == 2u) {
+            uint64_t sh = 0u;
+            if (isel_op_imm_u64(fn, d->operands[1], cur_mask, &sh) && sh > 0u && sh < cur_bits) {
+                uint64_t sm = (UINT64_C(1) << (cur_bits - (uint32_t)sh)) - 1u;
+                if (sm < max_u) max_u = sm;
+            }
+            break;
+        }
+        if (d->op == PIR_OP_REM_U && d->operand_count == 2u) {
+            uint64_t dv = 0u;
+            if (isel_op_imm_u64(fn, d->operands[1], cur_mask, &dv) && dv > 0u) {
+                if (dv - 1u < max_u) max_u = dv - 1u;
+            }
+            break;
+        }
+        break;
+    }
+
+    if (max_u >= (uint64_t)plan->span) return false;
+    /* When plan->use_signed is true, ISel sign-extends the switch value from `bits`
+     * to register width; require the sign bit of `bits` to be provably 0 so sign-
+     * extension and zero-extension produce the identical value in [0, max_u]. */
+    if (plan->use_signed && (bits <= 1u || max_u >= (UINT64_C(1) << (bits - 1u)))) {
+        return false;
+    }
+    return true;
+}
+
 uint32_t pir_isel_build_jtable(MFunc *mf, const PirInst *inst, const PirSwitchPlan *plan,
                                uint32_t def_mblk, const uint32_t *case_mblks) {
     uint32_t *targs = (uint32_t *)malloc((size_t)plan->span * sizeof(uint32_t));
@@ -793,7 +1161,23 @@ uint32_t pir_isel_build_jtable(MFunc *mf, const PirInst *inst, const PirSwitchPl
             targs[idx] = case_mblks[k];
         }
     }
+    bool skip_bc = isel_switch_can_skip_bounds_check(mf->pir_fn, inst, plan);
+    if (mf->target && pir_target_has_shared_jtable(mf->target)) {
+        for (uint32_t j = 0u; j < mf->jtables.len; ++j) {
+            const MJTable *ex = &mf->jtables.data[j];
+            if (ex->min_val == plan->min_val &&
+                ex->num_entries == plan->span &&
+                ex->default_blk == def_mblk &&
+                ex->skip_bounds_check == skip_bc &&
+                (plan->span == 0u ||
+                 memcmp(ex->targets, targs, (size_t)plan->span * sizeof(uint32_t)) == 0)) {
+                free(targs);
+                return j;
+            }
+        }
+    }
     uint32_t jtid = mfunc_add_jtable(mf, plan->min_val, plan->span, targs, def_mblk);
+    mf->jtables.data[jtid].skip_bounds_check = skip_bc;
     free(targs);
     return jtid;
 }
@@ -4325,4 +4709,675 @@ bool pir_isel_try_match_vec_u8_sad(const PirFunction *fn, const uint32_t *val_us
     *out_a8     = za->operands[0];
     *out_b8     = zb->operands[0];
     return true;
+}
+
+/* =========================================================================
+ * Shared Cross-Block Constant ptr_add Chain Decomposition
+ * ========================================================================= */
+
+int64_t pir_isel_eval_ptr_add_imm(const PirInst *pa) {
+    uint64_t raw = pir_isel_eval_imm_u64(&pa->operands[1]);
+    if (pa->ty.kind == PIR_TYPE_SCALAR) {
+        if (pa->ty.u.scalar == PIR_SCALAR_I16) {
+            return (int64_t)(int16_t)(uint16_t)raw;
+        }
+        if (pa->ty.u.scalar == PIR_SCALAR_I32) {
+            return (int64_t)(int32_t)(uint32_t)raw;
+        }
+    }
+    return (int64_t)raw;
+}
+
+void pir_isel_trace_const_ptr_chain(const PirFunction *fn,
+                                    const PirValueId *val_alias,
+                                    const PirInstId *val_def_inst,
+                                    PirValueId ptr_val,
+                                    int64_t min_disp, int64_t max_disp,
+                                    PirIselPtrStopFn stop_at,
+                                    PirIselDispFitsFn fits_fn,
+                                    void *user,
+                                    PirIselConstPtrChain *out) {
+    memset(out, 0, sizeof(*out));
+    uint32_t nv = fn->values.len;
+    PirValueId cur = isel_canon_val(val_alias, nv, ptr_val);
+    out->base_val = cur;
+    out->disp     = 0;
+    out->steps    = 0u;
+
+    PirInstId raw_iids[PIR_ISEL_PTR_CHAIN_MAX];
+    int64_t   acc = 0;
+    uint32_t  n   = 0u;
+
+    while (n < PIR_ISEL_PTR_CHAIN_MAX && cur < nv) {
+        if (stop_at && stop_at(cur, user)) break;
+        PirInstId did = val_def_inst ? val_def_inst[cur] : fn->values.data[cur].def_inst;
+        if (did == PIR_INVALID_ID || did >= fn->insts.len) break;
+        const PirInst *pa = &fn->insts.data[did];
+        if (pa->op != PIR_OP_PTR_ADD || pa->operand_count != 2u ||
+            pa->operands[0].kind != PIR_OPER_VAL ||
+            pa->operands[1].kind != PIR_OPER_IMM_INT) {
+            break;
+        }
+        int64_t off = pir_isel_eval_ptr_add_imm(pa);
+        if ((off > 0 && acc > INT64_MAX - off) || (off < 0 && acc < INT64_MIN - off)) {
+            break;
+        }
+        int64_t next_disp = acc + off;
+        PirValueId next_base = isel_canon_val(val_alias, nv, pa->operands[0].u.val);
+        if (next_base >= nv || next_base == cur) break;
+
+        raw_iids[n++] = did;
+        acc = next_disp;
+        cur = next_base;
+
+        if (acc >= min_disp && acc <= max_disp && (!fits_fn || fits_fn(acc, user))) {
+            out->base_val = cur;
+            out->disp     = acc;
+            out->steps    = n;
+            for (uint32_t k = 0u; k < n; ++k) {
+                out->chain_iids[k] = raw_iids[k];
+            }
+        }
+    }
+}
+
+/* =========================================================================
+ * Shared Shifted-Operand & Bitwise-Complement ALU Fusion Matchers
+ * ========================================================================= */
+
+static bool isel_fusion_state_ok(PirInstId iid, const uint8_t *inst_fused,
+                                 const uint8_t *is_fusion_root, bool check_fused) {
+    if (check_fused) {
+        return !inst_fused || inst_fused[iid] != 0u;
+    }
+    if (inst_fused && inst_fused[iid] != 0u) return false;
+    if (is_fusion_root && is_fusion_root[iid] != 0u) return false;
+    return true;
+}
+
+bool pir_isel_match_bitnot_operand(const PirFunction *fn,
+                                   const uint32_t *val_uses,
+                                   const uint8_t *inst_fused,
+                                   const uint8_t *is_fusion_root,
+                                   bool check_fused,
+                                   PirBlockId bid,
+                                   const PirOperand *op,
+                                   PirType expected_ty,
+                                   PirInstId *out_not_iid,
+                                   PirOperand *out_src) {
+    if (!fn || !op || op->kind != PIR_OPER_VAL || op->u.val >= fn->values.len) return false;
+    PirValueId v = op->u.val;
+    if (val_uses && val_uses[v] != 1u) return false;
+    const PirValueDef *vd = &fn->values.data[v];
+    if (vd->def_inst == PIR_INVALID_ID || vd->def_block != bid) return false;
+    PirInstId nid = vd->def_inst;
+    if (!isel_fusion_state_ok(nid, inst_fused, is_fusion_root, check_fused)) return false;
+
+    const PirInst *ins = &fn->insts.data[nid];
+    if (!pir_type_eq(ins->ty, expected_ty) || ins->ty.kind != PIR_TYPE_SCALAR) return false;
+    uint8_t wb = isel_scalar_bytes(ins->ty, 0u);
+    if (wb != 1u && wb != 2u && wb != 4u && wb != 8u) return false;
+    uint64_t mask = (wb == 8u) ? UINT64_MAX : ((UINT64_C(1) << (wb * 8u)) - 1u);
+
+    if (ins->op == PIR_OP_NOT && ins->operand_count == 1u &&
+        ins->operands[0].kind == PIR_OPER_VAL) {
+        if (out_not_iid) *out_not_iid = nid;
+        if (out_src)     *out_src     = ins->operands[0];
+        return true;
+    }
+    if (ins->op == PIR_OP_XOR && ins->operand_count == 2u) {
+        uint64_t kv = 0u;
+        if (ins->operands[0].kind == PIR_OPER_VAL &&
+            isel_eval_const_u64_fn(fn, NULL, &ins->operands[1], &kv) &&
+            (kv & mask) == mask) {
+            if (out_not_iid) *out_not_iid = nid;
+            if (out_src)     *out_src     = ins->operands[0];
+            return true;
+        }
+        if (ins->operands[1].kind == PIR_OPER_VAL &&
+            isel_eval_const_u64_fn(fn, NULL, &ins->operands[0], &kv) &&
+            (kv & mask) == mask) {
+            if (out_not_iid) *out_not_iid = nid;
+            if (out_src)     *out_src     = ins->operands[1];
+            return true;
+        }
+    }
+    return false;
+}
+
+bool pir_isel_match_const_shift_operand(const PirFunction *fn,
+                                        const uint32_t *val_uses,
+                                        const uint8_t *inst_fused,
+                                        const uint8_t *is_fusion_root,
+                                        bool check_fused,
+                                        PirBlockId bid,
+                                        const PirOperand *op,
+                                        PirType expected_ty,
+                                        uint32_t max_uses,
+                                        uint32_t allowed_mask,
+                                        PirIselShiftMatch *out) {
+    if (!fn || !op || op->kind != PIR_OPER_VAL || op->u.val >= fn->values.len) return false;
+    PirValueId v = op->u.val;
+    if (val_uses && (val_uses[v] == 0u || val_uses[v] > max_uses)) return false;
+    const PirValueDef *vd = &fn->values.data[v];
+    if (vd->def_inst == PIR_INVALID_ID || vd->def_block != bid) return false;
+    PirInstId sid = vd->def_inst;
+    if (!isel_fusion_state_ok(sid, inst_fused, is_fusion_root, check_fused)) return false;
+
+    const PirInst *sh = &fn->insts.data[sid];
+    if (!pir_type_eq(sh->ty, expected_ty) || sh->ty.kind != PIR_TYPE_SCALAR) return false;
+    if ((sh->flags & PIR_FLAG_TRAP) != 0u || sh->operand_count != 2u) return false;
+    if (sh->operands[0].kind != PIR_OPER_VAL) return false;
+
+    uint8_t wb = isel_scalar_bytes(sh->ty, 0u);
+    if (wb != 1u && wb != 2u && wb != 4u && wb != 8u) return false;
+    uint32_t bits = (uint32_t)wb * 8u;
+
+    uint64_t raw_amt = 0u;
+    if (!isel_eval_const_u64_fn(fn, NULL, &sh->operands[1], &raw_amt)) return false;
+    uint32_t amt = (uint32_t)(raw_amt & (uint64_t)(bits - 1u));
+
+    PirIselShiftKind kind = PIR_ISEL_SHIFT_NONE;
+    switch ((unsigned)sh->op) {
+        case PIR_OP_SHL:
+            if ((allowed_mask & PIR_ISEL_SH_LSL) != 0u) kind = PIR_ISEL_SHIFT_LSL;
+            break;
+        case PIR_OP_SHR:
+            if ((allowed_mask & PIR_ISEL_SH_LSR) != 0u) kind = PIR_ISEL_SHIFT_LSR;
+            break;
+        case PIR_OP_SAR:
+            if ((allowed_mask & PIR_ISEL_SH_ASR) != 0u) kind = PIR_ISEL_SHIFT_ASR;
+            break;
+        case PIR_OP_ROTR:
+            if ((allowed_mask & PIR_ISEL_SH_ROR) != 0u) kind = PIR_ISEL_SHIFT_ROR;
+            break;
+        case PIR_OP_ROTL:
+            if ((allowed_mask & PIR_ISEL_SH_ROR) != 0u) {
+                kind = PIR_ISEL_SHIFT_ROR;
+                amt = (bits - amt) & (bits - 1u);
+            }
+            break;
+        default:
+            return false;
+    }
+    if (kind == PIR_ISEL_SHIFT_NONE || amt < 1u || amt >= bits) return false;
+
+    if (out) {
+        out->kind      = kind;
+        out->amount    = (uint8_t)amt;
+        out->shift_iid = sid;
+        out->src_op    = sh->operands[0];
+    }
+    return true;
+}
+
+bool pir_isel_match_disjoint_shift_or(const PirFunction *fn,
+                                      const uint32_t *val_uses,
+                                      const uint8_t *inst_fused,
+                                      const uint8_t *is_fusion_root,
+                                      bool check_fused,
+                                      PirBlockId bid,
+                                      const PirOperand *op,
+                                      PirType expected_ty,
+                                      PirIselDisjointOrMatch *out) {
+    if (!fn || !op || op->kind != PIR_OPER_VAL || op->u.val >= fn->values.len) return false;
+    PirValueId ov = op->u.val;
+    if (val_uses && val_uses[ov] != 1u) return false;
+    const PirValueDef *ovd = &fn->values.data[ov];
+    if (ovd->def_inst == PIR_INVALID_ID || ovd->def_block != bid) return false;
+    PirInstId oid = ovd->def_inst;
+    if (!isel_fusion_state_ok(oid, inst_fused, is_fusion_root, check_fused)) return false;
+
+    const PirInst *oi = &fn->insts.data[oid];
+    if (oi->op != PIR_OP_OR || oi->operand_count != 2u || !pir_type_eq(oi->ty, expected_ty) ||
+        oi->ty.kind != PIR_TYPE_SCALAR) {
+        return false;
+    }
+    uint8_t wb = isel_scalar_bytes(oi->ty, 0u);
+    if (wb != 4u && wb != 8u) return false;
+    uint32_t bits = (uint32_t)wb * 8u;
+
+    PirIselShiftMatch m0, m1;
+    bool ok_rl = pir_isel_match_const_shift_operand(fn, val_uses, inst_fused, is_fusion_root,
+                                                    check_fused, bid, &oi->operands[0], expected_ty,
+                                                    1u, PIR_ISEL_SH_LSR, &m0) &&
+                 pir_isel_match_const_shift_operand(fn, val_uses, inst_fused, is_fusion_root,
+                                                    check_fused, bid, &oi->operands[1], expected_ty,
+                                                    1u, PIR_ISEL_SH_LSL, &m1);
+    if (!ok_rl) {
+        bool ok_lr = pir_isel_match_const_shift_operand(fn, val_uses, inst_fused, is_fusion_root,
+                                                        check_fused, bid, &oi->operands[0], expected_ty,
+                                                        1u, PIR_ISEL_SH_LSL, &m1) &&
+                     pir_isel_match_const_shift_operand(fn, val_uses, inst_fused, is_fusion_root,
+                                                        check_fused, bid, &oi->operands[1], expected_ty,
+                                                        1u, PIR_ISEL_SH_LSR, &m0);
+        if (!ok_lr) return false;
+    }
+    if (m0.shift_iid == m1.shift_iid) return false;
+    /* Disjoint bit ranges: shr(u, k) occupies [0, bits-1-k] and shl(v, m) occupies [m, bits-1],
+     * disjoint iff m > bits-1-k <=> k + m >= bits. */
+    if ((uint32_t)m0.amount + (uint32_t)m1.amount < bits) return false;
+
+    if (out) {
+        out->or_iid  = oid;
+        out->shr_iid = m0.shift_iid;
+        out->shl_iid = m1.shift_iid;
+        out->shr_src = m0.src_op;
+        out->shl_src = m1.src_op;
+        out->shr_amt = m0.amount;
+        out->shl_amt = m1.amount;
+    }
+    return true;
+}
+
+/* =========================================================================
+ * Generalized Post-RA Machine Switch Dispatch Tail-Duplication
+ * ========================================================================= */
+
+typedef struct {
+    uint32_t bid;
+    uint32_t br_idx;
+    uint32_t br_tgt_op;
+    uint32_t slow_b;
+    uint32_t n_insts;
+    bool     invert;
+} MirGuardStep;
+
+static bool mir_parse_guard_block(const MFunc *mf, const PirMirTailDupOps *ops,
+                                  const uint32_t *redir, uint32_t gb_id,
+                                  uint32_t max_guard_insts,
+                                  uint32_t *out_br_idx, uint32_t *out_tgt_op,
+                                  uint32_t *out_r_br, uint32_t *out_r_fall,
+                                  uint32_t *out_n_insts) {
+    uint32_t nb = mf->blocks.len;
+    if (gb_id == 0u || gb_id >= nb) return false;
+    const MBlock *gb = &mf->blocks.data[gb_id];
+    uint32_t non_nop[8];
+    uint32_t nc = 0u;
+    uint32_t lim = (max_guard_insts > 0u && max_guard_insts <= 6u) ? max_guard_insts : 6u;
+
+    for (uint32_t j = 0u; j < gb->insts.len; ++j) {
+        const MInst *ins = &gb->insts.data[j];
+        if (ins->op == MI_NOP) continue;
+        if (nc >= lim + 1u) return false;
+        if (ins->is_call || ins->op == ops->op_switch_tbl) return false;
+        if (ops->is_forbidden_guard && ops->is_forbidden_guard(ins)) return false;
+        non_nop[nc++] = j;
+    }
+    if (nc == 0u || nc > lim + 1u) return false;
+
+    uint32_t br_pos = nc - 1u;
+    uint32_t fall_b = (gb_id + 1u < nb) ? (gb_id + 1u) : UINT32_MAX;
+    if (nc >= 2u && gb->insts.data[non_nop[nc - 1u]].op == ops->op_jmp &&
+        gb->insts.data[non_nop[nc - 1u]].op_count >= 1u &&
+        gb->insts.data[non_nop[nc - 1u]].ops[0].kind == MOP_BLOCK) {
+        fall_b = gb->insts.data[non_nop[nc - 1u]].ops[0].u.block_id;
+        br_pos = nc - 2u;
+    }
+    if (br_pos + 1u > lim || fall_b >= nb) return false;
+
+    for (uint32_t pi = 0u; pi < br_pos; ++pi) {
+        const MInst *pins = &gb->insts.data[non_nop[pi]];
+        uint32_t dummy = 0u;
+        if (pins->op == ops->op_jmp) return false;
+        if (ops->is_cond_br && ops->is_cond_br(pins, &dummy)) return false;
+        if (ops->is_forbidden_disp && ops->is_forbidden_disp(pins)) return false;
+    }
+
+    const MInst *br = &gb->insts.data[non_nop[br_pos]];
+    uint32_t tgt_op = 0u;
+    if (!ops->is_cond_br || !ops->is_cond_br(br, &tgt_op)) return false;
+    if (tgt_op >= br->op_count || br->ops[tgt_op].kind != MOP_BLOCK) return false;
+    uint32_t br_tgt = br->ops[tgt_op].u.block_id;
+    if (br_tgt >= nb) return false;
+
+    *out_br_idx  = non_nop[br_pos];
+    *out_tgt_op  = tgt_op;
+    *out_r_br    = redir[br_tgt];
+    *out_r_fall  = redir[fall_b];
+    *out_n_insts = br_pos + 1u;
+    return true;
+}
+
+static void mir_append_disp_chain(MFunc *mf, const PirMirTailDupOps *ops,
+                                  uint32_t p, const MirGuardStep *guards,
+                                  uint32_t n_guards, uint32_t disp_b) {
+    MBlock *pb = &mf->blocks.data[p];
+    for (uint32_t gi = 0u; gi < n_guards; ++gi) {
+        const MBlock *gb = &mf->blocks.data[guards[gi].bid];
+        for (uint32_t j = 0u; j < guards[gi].br_idx; ++j) {
+            if (gb->insts.data[j].op != MI_NOP) {
+                PIR_VEC_PUSH(&pb->insts, gb->insts.data[j]);
+            }
+        }
+        MInst br_copy = gb->insts.data[guards[gi].br_idx];
+        if (guards[gi].invert && ops->invert_cond_br) {
+            ops->invert_cond_br(&br_copy);
+        }
+        br_copy.ops[guards[gi].br_tgt_op] = mop_block(guards[gi].slow_b);
+        PIR_VEC_PUSH(&pb->insts, br_copy);
+    }
+    const MBlock *db = &mf->blocks.data[disp_b];
+    for (uint32_t j = 0u; j < db->insts.len; ++j) {
+        if (db->insts.data[j].op != MI_NOP) {
+            PIR_VEC_PUSH(&pb->insts, db->insts.data[j]);
+        }
+    }
+}
+
+void pir_mir_tail_dup_switches(MFunc *mf, const PirMirTailDupOps *ops) {
+    if (!mf || !ops || mf->jtables.len == 0u || mf->blocks.len < 3u) return;
+    if (!mf->target || !pir_target_has_shared_jtable(mf->target)) return;
+
+    uint32_t nb = mf->blocks.len;
+    uint32_t max_disp  = ops->max_disp_insts  ? ops->max_disp_insts  : 16u;
+    uint32_t max_guard = ops->max_guard_insts ? ops->max_guard_insts : 6u;
+    uint32_t max_func  = ops->max_func_cloned_insts
+                       ? ops->max_func_cloned_insts
+                       : ((mf->target->ptr_bytes >= 8u) ? 2400u : 1024u);
+
+    bool     *is_disp  = (bool *)calloc(nb, sizeof(bool));
+    uint32_t *disp_cnt = (uint32_t *)calloc(nb, sizeof(uint32_t));
+    uint32_t *disp_jt  = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint32_t *redir    = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint32_t *jt_refs  = (uint32_t *)calloc(mf->jtables.len, sizeof(uint32_t));
+    /* blk_jt_owner[b]: UINT32_MAX if not a direct jump-table target, jid if targeted
+     * only by jtable jid, or UINT32_MAX-1 if targeted by multiple distinct jtables. */
+    uint32_t *blk_jt_owner = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    if (!is_disp || !disp_cnt || !disp_jt || !redir || !jt_refs || !blk_jt_owner) abort();
+    for (uint32_t b = 0u; b < nb; ++b) {
+        disp_jt[b]      = UINT32_MAX;
+        blk_jt_owner[b] = UINT32_MAX;
+    }
+
+    /* Resolve empty fallthrough & single-jump trampoline blocks (up to 4 hops). */
+    for (uint32_t b = 0u; b < nb; ++b) {
+        uint32_t rb = b;
+        for (uint32_t hop = 0u; hop < 4u && rb < nb; ++hop) {
+            const MBlock *mb = &mf->blocks.data[rb];
+            uint32_t nn = 0u;
+            const MInst *only = NULL;
+            for (uint32_t j = 0u; j < mb->insts.len; ++j) {
+                if (mb->insts.data[j].op != MI_NOP) { nn++; only = &mb->insts.data[j]; }
+            }
+            if (nn == 0u && rb + 1u < nb) { rb = rb + 1u; continue; }
+            if (nn == 1u && only->op == ops->op_jmp && only->op_count >= 1u &&
+                only->ops[0].kind == MOP_BLOCK) {
+                rb = only->ops[0].u.block_id;
+                continue;
+            }
+            break;
+        }
+        redir[b] = rb;
+    }
+
+    for (uint32_t j = 0u; j < mf->jtables.len; ++j) {
+        const MJTable *jt = &mf->jtables.data[j];
+        for (uint32_t e = 0u; e < jt->num_entries; ++e) {
+            uint32_t tb = jt->targets[e];
+            if (tb < nb) {
+                if (blk_jt_owner[tb] == UINT32_MAX) blk_jt_owner[tb] = j;
+                else if (blk_jt_owner[tb] != j)     blk_jt_owner[tb] = UINT32_MAX - 1u;
+            }
+        }
+    }
+
+    for (uint32_t d = 0u; d < nb; ++d) {
+        const MBlock *db = &mf->blocks.data[d];
+        uint32_t cnt = 0u;
+        bool ok = (d > 0u);
+        MOpcode last_op = MI_NOP;
+        uint32_t sw_jtid = UINT32_MAX;
+        for (uint32_t j = 0u; j < db->insts.len; ++j) {
+            const MInst *ins = &db->insts.data[j];
+            if (ins->op == MI_NOP) continue;
+            if (ins->op == ops->op_switch_tbl) {
+                for (uint8_t k = 0u; k < ins->op_count; ++k) {
+                    if (ins->ops[k].kind == MOP_JTABLE && ins->ops[k].u.jtable_id < mf->jtables.len) {
+                        sw_jtid = ins->ops[k].u.jtable_id;
+                        jt_refs[sw_jtid]++;
+                        break;
+                    }
+                }
+            }
+            if (!ok) continue;
+            cnt++;
+            last_op = ins->op;
+            uint32_t dummy = 0u;
+            if (ins->is_call || ins->op == ops->op_jmp ||
+                (ops->is_cond_br && ops->is_cond_br(ins, &dummy)) ||
+                (ops->is_forbidden_disp && ops->is_forbidden_disp(ins))) {
+                ok = false;
+                continue;
+            }
+            if (ins->op == ops->op_switch_tbl) {
+                for (uint32_t t = j + 1u; t < db->insts.len; ++t) {
+                    if (db->insts.data[t].op != MI_NOP) { ok = false; break; }
+                }
+            }
+        }
+        if (ok && cnt >= 1u && cnt <= max_disp && last_op == ops->op_switch_tbl &&
+            sw_jtid < mf->jtables.len) {
+            is_disp[d]  = true;
+            disp_cnt[d] = cnt;
+            disp_jt[d]  = sw_jtid;
+        }
+    }
+
+    uint32_t func_cloned = 0u;
+
+    for (uint32_t target_b = 1u; target_b < nb && func_cloned < max_func; ++target_b) {
+        uint32_t disp_b = UINT32_MAX;
+        MirGuardStep guards[2];
+        uint32_t n_guards = 0u;
+
+        if (is_disp[target_b]) {
+            disp_b = target_b;
+        } else {
+            uint32_t br1 = 0u, op1 = 0u, rb1 = 0u, rf1 = 0u, ni1 = 0u;
+            if (mir_parse_guard_block(mf, ops, redir, target_b, max_guard,
+                                      &br1, &op1, &rb1, &rf1, &ni1)) {
+                if (rb1 < nb && is_disp[rb1] && rf1 != target_b && rf1 != rb1) {
+                    disp_b = rb1;
+                    guards[0].bid       = target_b;
+                    guards[0].br_idx    = br1;
+                    guards[0].br_tgt_op = op1;
+                    guards[0].slow_b    = rf1;
+                    guards[0].n_insts   = ni1;
+                    guards[0].invert    = true;
+                    n_guards            = 1u;
+                } else if (rf1 < nb && is_disp[rf1] && rb1 < nb &&
+                           rb1 != target_b && rb1 != rf1) {
+                    disp_b = rf1;
+                    guards[0].bid       = target_b;
+                    guards[0].br_idx    = br1;
+                    guards[0].br_tgt_op = op1;
+                    guards[0].slow_b    = rb1;
+                    guards[0].n_insts   = ni1;
+                    guards[0].invert    = false;
+                    n_guards            = 1u;
+                } else if (ops->allow_two_guards) {
+                    for (int arm = 0; arm < 2 && disp_b == UINT32_MAX; ++arm) {
+                        uint32_t g2    = (arm == 0) ? rf1 : rb1;
+                        uint32_t slow1 = (arm == 0) ? rb1 : rf1;
+                        if (g2 >= nb || g2 == target_b || slow1 >= nb ||
+                            slow1 == target_b || slow1 == g2) {
+                            continue;
+                        }
+                        uint32_t br2 = 0u, op2 = 0u, rb2 = 0u, rf2 = 0u, ni2 = 0u;
+                        if (!mir_parse_guard_block(mf, ops, redir, g2, max_guard,
+                                                   &br2, &op2, &rb2, &rf2, &ni2)) {
+                            continue;
+                        }
+                        uint32_t cand_d = UINT32_MAX, slow2 = UINT32_MAX;
+                        bool inv2 = false;
+                        if (rb2 < nb && is_disp[rb2] && rf2 != g2 && rf2 != target_b && rf2 != rb2) {
+                            cand_d = rb2; slow2 = rf2; inv2 = true;
+                        } else if (rf2 < nb && is_disp[rf2] && rb2 < nb &&
+                                   rb2 != g2 && rb2 != target_b && rb2 != rf2) {
+                            cand_d = rf2; slow2 = rb2; inv2 = false;
+                        }
+                        if (cand_d != UINT32_MAX && ni1 + ni2 + disp_cnt[cand_d] <= max_disp + 4u) {
+                            disp_b = cand_d;
+                            guards[0].bid       = target_b;
+                            guards[0].br_idx    = br1;
+                            guards[0].br_tgt_op = op1;
+                            guards[0].slow_b    = slow1;
+                            guards[0].n_insts   = ni1;
+                            guards[0].invert    = (arm == 1);
+                            guards[1].bid       = g2;
+                            guards[1].br_idx    = br2;
+                            guards[1].br_tgt_op = op2;
+                            guards[1].slow_b    = slow2;
+                            guards[1].n_insts   = ni2;
+                            guards[1].invert    = inv2;
+                            n_guards            = 2u;
+                        }
+                    }
+                }
+            }
+        }
+        if (disp_b == UINT32_MAX) continue;
+        uint32_t sw_jt = disp_jt[disp_b];
+        if (sw_jt < mf->jtables.len && jt_refs[sw_jt] >= 2u) continue;
+
+        uint32_t chain_cost = disp_cnt[disp_b];
+        for (uint32_t gi = 0u; gi < n_guards; ++gi) chain_cost += guards[gi].n_insts;
+        if (chain_cost == 0u) chain_cost = 1u;
+
+        /* Count unconditional + eligible conditional predecessors targeting target_b. */
+        uint32_t n_preds = 0u;
+        for (uint32_t p = 0u; p < nb; ++p) {
+            if (p == target_b || p == disp_b || redir[p] == target_b || is_disp[p]) continue;
+            if (n_guards >= 2u && p == guards[1].bid) continue;
+            if (blk_jt_owner[p] != UINT32_MAX && blk_jt_owner[p] != sw_jt) continue;
+            const MBlock *pb = &mf->blocks.data[p];
+            uint32_t last_idx = pb->insts.len;
+            while (last_idx > 0u && pb->insts.data[last_idx - 1u].op == MI_NOP) last_idx--;
+            if (last_idx == 0u) continue;
+            const MInst *last = &pb->insts.data[last_idx - 1u];
+            if (last->op == ops->op_jmp && last->op_count >= 1u &&
+                last->ops[0].kind == MOP_BLOCK && last->ops[0].u.block_id < nb &&
+                redir[last->ops[0].u.block_id] == target_b) {
+                n_preds++;
+                continue;
+            }
+            if (ops->allow_cond_br_dup && ops->is_cond_br && ops->invert_cond_br) {
+                uint32_t tgt_op = 0u;
+                if (ops->is_cond_br(last, &tgt_op) && tgt_op < last->op_count &&
+                    last->ops[tgt_op].kind == MOP_BLOCK &&
+                    last->ops[tgt_op].u.block_id < nb &&
+                    redir[last->ops[tgt_op].u.block_id] == target_b &&
+                    p + 1u < nb && redir[p + 1u] != target_b) {
+                    n_preds++;
+                    continue;
+                }
+                if (last->op == ops->op_jmp && last->op_count >= 1u &&
+                    last->ops[0].kind == MOP_BLOCK && last_idx >= 2u) {
+                    uint32_t prev_idx = last_idx - 1u;
+                    while (prev_idx > 0u && pb->insts.data[prev_idx - 1u].op == MI_NOP) prev_idx--;
+                    if (prev_idx > 0u) {
+                        const MInst *br = &pb->insts.data[prev_idx - 1u];
+                        if (ops->is_cond_br(br, &tgt_op) && tgt_op < br->op_count &&
+                            br->ops[tgt_op].kind == MOP_BLOCK &&
+                            br->ops[tgt_op].u.block_id < nb &&
+                            redir[br->ops[tgt_op].u.block_id] == target_b) {
+                            uint32_t other = last->ops[0].u.block_id;
+                            if (other < nb && redir[other] != target_b && other != p) {
+                                n_preds++;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (n_preds < 2u) continue;
+
+        uint32_t dup_cnt = 0u;
+        const uint32_t MAX_SITES_PER_SWITCH = 256u;
+
+        /* Pass 1: Duplicate into unconditional `jmp target_b` predecessors first. */
+        for (uint32_t p = 0u; p < nb && dup_cnt < MAX_SITES_PER_SWITCH &&
+                             func_cloned + chain_cost <= max_func; ++p) {
+            if (p == target_b || p == disp_b || redir[p] == target_b || is_disp[p]) continue;
+            if (n_guards >= 2u && p == guards[1].bid) continue;
+            if (blk_jt_owner[p] != UINT32_MAX && blk_jt_owner[p] != sw_jt) continue;
+            MBlock *pb = &mf->blocks.data[p];
+            uint32_t last_idx = pb->insts.len;
+            while (last_idx > 0u && pb->insts.data[last_idx - 1u].op == MI_NOP) last_idx--;
+            if (last_idx == 0u) continue;
+            const MInst *last = &pb->insts.data[last_idx - 1u];
+            if (last->op != ops->op_jmp || last->op_count < 1u ||
+                last->ops[0].kind != MOP_BLOCK || last->ops[0].u.block_id >= nb ||
+                redir[last->ops[0].u.block_id] != target_b) {
+                continue;
+            }
+            pb->insts.len = last_idx - 1u;
+            mir_append_disp_chain(mf, ops, p, guards, n_guards, disp_b);
+            dup_cnt++;
+            func_cloned += chain_cost;
+        }
+
+        /* Pass 2: Invert `cond_br target_b [; jmp other]` into `cond_br_inv other; <dispatch>`
+         * so fast-path conditional returns to the dispatcher fall through with 0 extra blocks. */
+        if (ops->allow_cond_br_dup && ops->is_cond_br && ops->invert_cond_br) {
+            for (uint32_t p = 0u; p < nb && dup_cnt < MAX_SITES_PER_SWITCH &&
+                                 func_cloned + chain_cost <= max_func; ++p) {
+                if (p == target_b || p == disp_b || redir[p] == target_b || is_disp[p]) continue;
+                if (n_guards >= 2u && p == guards[1].bid) continue;
+                if (blk_jt_owner[p] != UINT32_MAX && blk_jt_owner[p] != sw_jt) continue;
+                MBlock *pb = &mf->blocks.data[p];
+                uint32_t last_idx = pb->insts.len;
+                while (last_idx > 0u && pb->insts.data[last_idx - 1u].op == MI_NOP) last_idx--;
+                if (last_idx == 0u) continue;
+
+                uint32_t br_idx = UINT32_MAX;
+                uint32_t tgt_op = 0u;
+                uint32_t other  = UINT32_MAX;
+                const MInst *last = &pb->insts.data[last_idx - 1u];
+                if (ops->is_cond_br(last, &tgt_op) && tgt_op < last->op_count &&
+                    last->ops[tgt_op].kind == MOP_BLOCK &&
+                    last->ops[tgt_op].u.block_id < nb &&
+                    redir[last->ops[tgt_op].u.block_id] == target_b &&
+                    p + 1u < nb && redir[p + 1u] != target_b) {
+                    br_idx = last_idx - 1u;
+                    other  = p + 1u;
+                } else if (last->op == ops->op_jmp && last->op_count >= 1u &&
+                           last->ops[0].kind == MOP_BLOCK && last_idx >= 2u) {
+                    uint32_t prev_idx = last_idx - 1u;
+                    while (prev_idx > 0u && pb->insts.data[prev_idx - 1u].op == MI_NOP) prev_idx--;
+                    if (prev_idx > 0u) {
+                        const MInst *br = &pb->insts.data[prev_idx - 1u];
+                        if (ops->is_cond_br(br, &tgt_op) && tgt_op < br->op_count &&
+                            br->ops[tgt_op].kind == MOP_BLOCK &&
+                            br->ops[tgt_op].u.block_id < nb &&
+                            redir[br->ops[tgt_op].u.block_id] == target_b) {
+                            uint32_t o = last->ops[0].u.block_id;
+                            if (o < nb && redir[o] != target_b && o != p) {
+                                br_idx = prev_idx - 1u;
+                                other  = o;
+                            }
+                        }
+                    }
+                }
+                if (br_idx == UINT32_MAX || other >= nb) continue;
+
+                MInst br_inv = pb->insts.data[br_idx];
+                ops->invert_cond_br(&br_inv);
+                br_inv.ops[tgt_op] = mop_block(other);
+                pb->insts.len = br_idx;
+                PIR_VEC_PUSH(&pb->insts, br_inv);
+                mir_append_disp_chain(mf, ops, p, guards, n_guards, disp_b);
+                dup_cnt++;
+                func_cloned += chain_cost;
+            }
+        }
+    }
+
+    free(blk_jt_owner);
+    free(jt_refs);
+    free(redir);
+    free(disp_jt);
+    free(disp_cnt);
+    free(is_disp);
 }

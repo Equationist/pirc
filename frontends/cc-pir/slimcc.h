@@ -663,6 +663,7 @@ typedef enum {
   ND_ROUND,
   ND_FMIN,
   ND_FMAX,
+  ND_COPYSIGN,
   ND_FMA,
   ND_COMPLEX,
   ND_REAL,

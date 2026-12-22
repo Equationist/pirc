@@ -1957,6 +1957,28 @@ static bool arm32_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
                 }
             }
 
+            /* 5b. Adjacent 8-byte-aligned even-register pair -> ARMv5TE+ LDRD / STRD. */
+            if (j + 1u < ninst && !skip[j + 1u] &&
+                (ins->op == MI_T2_LD || ins->op == MI_T2_ST)) {
+                bool is_ld = false;
+                MPReg rt = 0u, rn = 0u;
+                int64_t off = 0;
+                if (arm32_match_ldrd_strd(ctx->base.target, ins, &insts[j + 1u],
+                                          &is_ld, &rt, &rn, &off)) {
+                    MPReg rt2 = T2_GP(t2_reg_num(rt) + 1u);
+                    pir_asm_emit_dwarf_loc(out, mod, mf->pir_fn, &loc_st, ins->loc_idx);
+                    if (off == 0) {
+                        fprintf(out, "\t%s %s, %s, [%s]\n",
+                                is_ld ? "ldrd" : "strd", gp_name(rt), gp_name(rt2), gp_name(rn));
+                    } else {
+                        fprintf(out, "\t%s %s, %s, [%s, #%" PRId64 "]\n",
+                                is_ld ? "ldrd" : "strd", gp_name(rt), gp_name(rt2), gp_name(rn), off);
+                    }
+                    skip[j + 1u] = 1u;
+                    goto next_inst;
+                }
+            }
+
             /* 6. Zero-overhead ARM32 predicated ALU over MI_T2_CMP_SELECT (`crc16_ccitt`, etc.). */
             if (j + 1u < ninst && !skip[j + 1u] && insts[j + 1u].op == MI_T2_CMP_SELECT) {
                 if (arm32_try_emit_pred_alu_select(ctx, ins, &insts[j + 1u], live_after[j + 1u])) {

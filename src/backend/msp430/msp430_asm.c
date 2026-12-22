@@ -544,15 +544,30 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                     return;
                 }
             }
+            bool hi_zero = (ins->op == MI_AVR_SHRI && ins->aux_id == 1u);
             if (ins->op == MI_AVR_SHRI && s >= 8u) {
                 fprintf(out, "\tswpb %s\n\tmov.b %s, %s\n", rname(d), rname(d), rname(d));
                 s -= 8u;
+                hi_zero = true;
             } else if (ins->op == MI_AVR_SHLI && s >= 8u) {
                 fprintf(out, "\tswpb %s\n\tand #65280, %s\n", rname(d), rname(d));
                 s -= 8u;
             } else if (ins->op == MI_AVR_SARI && s >= 8u) {
                 fprintf(out, "\tswpb %s\n\tsxt %s\n", rname(d), rname(d));
                 s -= 8u;
+            }
+            if (hi_zero && s == 7u) {
+                /* u8 >> 7: rla.b -> C=bit7; clr d (preserves C); adc d -> C (3 cyc vs 14!). */
+                fprintf(out, "\trla.b %s\n\tclr %s\n\tadc %s\n", rname(d), rname(d), rname(d));
+                return;
+            }
+            if (hi_zero && s >= 4u && s <= 6u) {
+                /* u8 >> s (s in 4..6): shift left by (8-s) into high byte, swpb, zero high byte. */
+                for (uint32_t k = 0u; k < (8u - s); ++k) {
+                    fprintf(out, "\trla %s\n", rname(d));
+                }
+                fprintf(out, "\tswpb %s\n\tmov.b %s, %s\n", rname(d), rname(d), rname(d));
+                return;
             }
             for (uint32_t k = 0u; k < s; ++k) {
                 if (ins->op == MI_AVR_SHLI)      fprintf(out, "\trla %s\n", rname(d));

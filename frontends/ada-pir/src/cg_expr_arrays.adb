@@ -484,8 +484,25 @@ package body Cg_Expr_Arrays is
                      ITI  : constant Type_Info := Get_Type_Info (Ctx, IT);
                   begin
                      Get_Array_Dim_Bounds (Ctx, Arr, CDim, F32, L32);
-                     -- Keep signed i64 bounds when index type is narrower so null-slice bounds (e.g. 0..-1 on U8) never wrap!
-                     if Int_Bits_Of_Pir (To_String (ITI.Pir_Type)) < 64 then
+                     -- On <=32-bit targets, signed i32 (Integer/Positive/Natural) and signed i16
+                     -- (on 16-bit targets) hold all valid Ada array bounds (including null ranges)
+                     -- losslessly without widening loop IVs to i64! Keep signed i64 for unsigned
+                     -- narrow index types (so 0..-1 on U8/U16 never wraps) and on 64-bit targets.
+                     if Target_Ptr_Bytes (Ctx) <= 4
+                       and then To_String (ITI.Pir_Type) = "i32"
+                       and then not Is_Unsigned_Scalar (IT, "i32")
+                     then
+                        L_PT := To_Unbounded_String ("i32");
+                        L_Lo := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (F32), "i64", "i32"));
+                        L_Hi := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (L32), "i64", "i32"));
+                     elsif Target_Ptr_Bytes (Ctx) <= 2
+                       and then To_String (ITI.Pir_Type) = "i16"
+                       and then not Is_Unsigned_Scalar (IT, "i16")
+                     then
+                        L_PT := To_Unbounded_String ("i16");
+                        L_Lo := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (F32), "i64", "i16"));
+                        L_Hi := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (L32), "i64", "i16"));
+                     elsif Int_Bits_Of_Pir (To_String (ITI.Pir_Type)) < 64 then
                         L_PT := To_Unbounded_String ("i64");
                         L_Lo := F32;
                         L_Hi := L32;
@@ -583,6 +600,42 @@ package body Cg_Expr_Arrays is
       Emit_Inst (Ctx.E, Res & " = select.i64 " & Ge & ", " & C64 & ", 0");
       return Res;
    end Emit_Dim_Len_I64;
+
+   function Emit_Dim_Len_Iptr
+     (Ctx            : Context;
+      First_64       : String;
+      Last_64        : String;
+      Bounds_Fit_I32 : Boolean := False) return String
+   is
+   begin
+      if Target_Ptr_Bytes (Ctx) <= 4 and then Bounds_Fit_I32 then
+         declare
+            F32 : constant String := Next_Reg (Ctx.E, "dlpf");
+            L32 : constant String := Next_Reg (Ctx.E, "dlpl");
+            Ge  : constant String := Next_Reg (Ctx.E, "dlpg");
+            D32 : constant String := Next_Reg (Ctx.E, "dlpd");
+            N32 : constant String := Next_Reg (Ctx.E, "dlpn");
+            R32 : constant String := Next_Reg (Ctx.E, "dlpr");
+            RP  : constant String := Next_Reg (Ctx.E, "dlpp");
+         begin
+            Emit_Inst (Ctx.E, F32 & " = trunc.i32 " & First_64);
+            Emit_Inst (Ctx.E, L32 & " = trunc.i32 " & Last_64);
+            Emit_Inst (Ctx.E, Ge  & " = cmp_ge_s.i32 " & L32 & ", " & F32);
+            Emit_Inst (Ctx.E, D32 & " = sub.i32 " & L32 & ", " & F32);
+            Emit_Inst (Ctx.E, N32 & " = add.i32 " & D32 & ", 1");
+            Emit_Inst (Ctx.E, R32 & " = select.i32 " & Ge & ", " & N32 & ", 0");
+            Emit_Inst (Ctx.E, RP  & " = icvt_u.iptr " & R32);
+            return RP;
+         end;
+      end if;
+      declare
+         L64 : constant String := Emit_Dim_Len_I64 (Ctx, First_64, Last_64);
+         RP  : constant String := Next_Reg (Ctx.E, "dlpp");
+      begin
+         Emit_Inst (Ctx.E, RP & " = icvt_u.iptr " & L64);
+         return RP;
+      end;
+   end Emit_Dim_Len_Iptr;
 
    function Emit_Dim_Len_Checked_I64
      (Ctx      : Context;
@@ -1085,35 +1138,80 @@ package body Cg_Expr_Arrays is
    end Emit_Array_Byte_Size_I64;
 
    function Emit_Bit_Load
-     (Ctx         : Context;
-      Base_Ptr    : String;
-      Bit_Idx_I64 : String) return String
+     (Ctx           : Context;
+      Base_Ptr      : String;
+      Bit_Idx_I64   : String;
+      Packed_Word_B : Natural := 0;
+      Align         : Natural := 1) return String
    is
-      Byte_Off : constant String := Next_Reg (Ctx.E, "bbo");
-      Bit_Off  : constant String := Next_Reg (Ctx.E, "bto");
-      Bit_S8   : constant String := Next_Reg (Ctx.E, "bts");
-      BP       : constant String := Next_Reg (Ctx.E, "bbp");
-      BV       : constant String := Next_Reg (Ctx.E, "bbv");
-      Sh       : constant String := Next_Reg (Ctx.E, "bsh");
-      Res      : constant String := Next_Reg (Ctx.E, "bit");
    begin
-      Emit_Inst (Ctx.E, Byte_Off & " = shr.i64 " & Bit_Idx_I64 & ", 3");
-      Emit_Inst (Ctx.E, Bit_Off  & " = and.i64 " & Bit_Idx_I64 & ", 7");
-      Emit_Inst (Ctx.E, Bit_S8   & " = trunc.i8 " & Bit_Off);
-      Emit_Inst (Ctx.E, BP       & " = ptr_add.i64 " & Base_Ptr & ", " & Byte_Off);
-      Emit_Inst (Ctx.E, BV       & " = load.i8 " & BP & ", align 1");
-      Emit_Inst (Ctx.E, Sh       & " = shr.i8 " & BV & ", " & Bit_S8);
-      Emit_Inst (Ctx.E, Res      & " = and.i8 " & Sh & ", 1");
-      return Res;
+      if Packed_Word_B = 1 or else Packed_Word_B = 2
+        or else Packed_Word_B = 4 or else Packed_Word_B = 8
+      then
+         declare
+            WT     : constant String :=
+              Sel_Str (Packed_Word_B = 1, "i8",
+                Sel_Str (Packed_Word_B = 2, "i16",
+                  Sel_Str (Packed_Word_B = 4, "i32", "i64")));
+            Eff_Al : constant Natural := Max_Nat (1, Min_Nat (Align, Target_Scalar_Align (Ctx, Packed_Word_B)));
+            Sh_Idx : constant String := Emit_Int_Convert (Ctx, Bit_Idx_I64, "i64", WT);
+            WV     : constant String := Next_Reg (Ctx.E, "bwv");
+            Sh     : constant String := Next_Reg (Ctx.E, "bws");
+            Res    : constant String := Next_Reg (Ctx.E, "bit");
+         begin
+            Emit_Inst (Ctx.E, WV & " = load." & WT & " " & Base_Ptr & ", align " & Img (Eff_Al));
+            Emit_Inst (Ctx.E, Sh & " = shr." & WT & " " & WV & ", " & Sh_Idx);
+            if WT = "i8" then
+               Emit_Inst (Ctx.E, Res & " = and.i8 " & Sh & ", 1");
+            else
+               declare
+                  T8 : constant String := Next_Reg (Ctx.E, "bwt");
+               begin
+                  Emit_Inst (Ctx.E, T8  & " = trunc.i8 " & Sh);
+                  Emit_Inst (Ctx.E, Res & " = and.i8 " & T8 & ", 1");
+               end;
+            end if;
+            return Res;
+         end;
+      end if;
+      declare
+         Byte_Off : constant String := Next_Reg (Ctx.E, "bbo");
+         Bit_Off  : constant String := Next_Reg (Ctx.E, "bto");
+         Bit_S8   : constant String := Next_Reg (Ctx.E, "bts");
+         BP       : constant String := Next_Reg (Ctx.E, "bbp");
+         BV       : constant String := Next_Reg (Ctx.E, "bbv");
+         Sh       : constant String := Next_Reg (Ctx.E, "bsh");
+         Res      : constant String := Next_Reg (Ctx.E, "bit");
+      begin
+         Emit_Inst (Ctx.E, Byte_Off & " = shr.i64 " & Bit_Idx_I64 & ", 3");
+         Emit_Inst (Ctx.E, Bit_Off  & " = and.i64 " & Bit_Idx_I64 & ", 7");
+         Emit_Inst (Ctx.E, Bit_S8   & " = trunc.i8 " & Bit_Off);
+         if Target_Ptr_Bytes (Ctx) <= 4 then
+            declare
+               BO_P : constant String := Next_Reg (Ctx.E, "bbop");
+            begin
+               Emit_Inst (Ctx.E, BO_P & " = icvt_u.iptr " & Byte_Off);
+               Emit_Inst (Ctx.E, BP   & " = ptr_add.iptr " & Base_Ptr & ", " & BO_P);
+            end;
+         else
+            Emit_Inst (Ctx.E, BP & " = ptr_add.i64 " & Base_Ptr & ", " & Byte_Off);
+         end if;
+         Emit_Inst (Ctx.E, BV  & " = load.i8 " & BP & ", align 1");
+         Emit_Inst (Ctx.E, Sh  & " = shr.i8 " & BV & ", " & Bit_S8);
+         Emit_Inst (Ctx.E, Res & " = and.i8 " & Sh & ", 1");
+         return Res;
+      end;
    end Emit_Bit_Load;
 
    function Emit_Bit_Load_Typed
-     (Ctx         : Context;
-      Base_Ptr    : String;
-      Bit_Idx_I64 : String;
-      Dst_Pir     : String) return String
+     (Ctx           : Context;
+      Base_Ptr      : String;
+      Bit_Idx_I64   : String;
+      Dst_Pir       : String;
+      Packed_Word_B : Natural := 0;
+      Align         : Natural := 1) return String
    is
-      B8 : constant String := Emit_Bit_Load (Ctx, Base_Ptr, Bit_Idx_I64);
+      B8 : constant String := Emit_Bit_Load (Ctx, Base_Ptr, Bit_Idx_I64, Packed_Word_B, Align);
    begin
       if Dst_Pir = "i8" or else Dst_Pir = "" then
          return B8;
@@ -1122,49 +1220,105 @@ package body Cg_Expr_Arrays is
    end Emit_Bit_Load_Typed;
 
    procedure Emit_Bit_Store
-     (Ctx         : Context;
-      Base_Ptr    : String;
-      Bit_Idx_I64 : String;
-      Val_I8      : String)
+     (Ctx           : Context;
+      Base_Ptr      : String;
+      Bit_Idx_I64   : String;
+      Val_I8        : String;
+      Packed_Word_B : Natural := 0;
+      Align         : Natural := 1)
    is
-      Byte_Off : constant String := Next_Reg (Ctx.E, "sbo");
-      Bit_Off  : constant String := Next_Reg (Ctx.E, "sto");
-      Bit_S8   : constant String := Next_Reg (Ctx.E, "sts");
-      BP       : constant String := Next_Reg (Ctx.E, "sbp");
-      Old_V    : constant String := Next_Reg (Ctx.E, "sov");
-      Mask     : constant String := Next_Reg (Ctx.E, "smk");
-      NMask    : constant String := Next_Reg (Ctx.E, "snm");
-      Clrd     : constant String := Next_Reg (Ctx.E, "scl");
-      B1       : constant String := Next_Reg (Ctx.E, "sb1");
-      Set_B    : constant String := Next_Reg (Ctx.E, "ssb");
-      New_V    : constant String := Next_Reg (Ctx.E, "snv");
    begin
-      Emit_Inst (Ctx.E, Byte_Off & " = shr.i64 " & Bit_Idx_I64 & ", 3");
-      Emit_Inst (Ctx.E, Bit_Off  & " = and.i64 " & Bit_Idx_I64 & ", 7");
-      Emit_Inst (Ctx.E, Bit_S8   & " = trunc.i8 " & Bit_Off);
-      Emit_Inst (Ctx.E, BP       & " = ptr_add.i64 " & Base_Ptr & ", " & Byte_Off);
-      Emit_Inst (Ctx.E, Old_V    & " = load.i8 " & BP & ", align 1");
-      Emit_Inst (Ctx.E, Mask     & " = shl.i8 1, " & Bit_S8);
-      Emit_Inst (Ctx.E, NMask    & " = xor.i8 " & Mask & ", -1");
-      Emit_Inst (Ctx.E, Clrd     & " = and.i8 " & Old_V & ", " & NMask);
-      Emit_Inst (Ctx.E, B1       & " = and.i8 " & Val_I8 & ", 1");
-      Emit_Inst (Ctx.E, Set_B    & " = shl.i8 " & B1 & ", " & Bit_S8);
-      Emit_Inst (Ctx.E, New_V    & " = or.i8 " & Clrd & ", " & Set_B);
-      Emit_Inst (Ctx.E, "store.i8 " & New_V & ", " & BP & ", align 1");
+      if Packed_Word_B = 1 or else Packed_Word_B = 2
+        or else Packed_Word_B = 4 or else Packed_Word_B = 8
+      then
+         declare
+            WT     : constant String :=
+              Sel_Str (Packed_Word_B = 1, "i8",
+                Sel_Str (Packed_Word_B = 2, "i16",
+                  Sel_Str (Packed_Word_B = 4, "i32", "i64")));
+            Eff_Al : constant Natural := Max_Nat (1, Min_Nat (Align, Target_Scalar_Align (Ctx, Packed_Word_B)));
+            Sh_Idx : constant String := Emit_Int_Convert (Ctx, Bit_Idx_I64, "i64", WT);
+            Old_V  : constant String := Next_Reg (Ctx.E, "swov");
+            Mask   : constant String := Next_Reg (Ctx.E, "swmk");
+            NMask  : constant String := Next_Reg (Ctx.E, "swnm");
+            Clrd   : constant String := Next_Reg (Ctx.E, "swcl");
+            B1     : constant String := Next_Reg (Ctx.E, "swb1");
+            BW_U   : Unbounded_String;
+            Set_B  : constant String := Next_Reg (Ctx.E, "swsb");
+            New_V  : constant String := Next_Reg (Ctx.E, "swnv");
+         begin
+            Emit_Inst (Ctx.E, Old_V & " = load." & WT & " " & Base_Ptr & ", align " & Img (Eff_Al));
+            Emit_Inst (Ctx.E, Mask  & " = shl." & WT & " 1, " & Sh_Idx);
+            Emit_Inst (Ctx.E, NMask & " = xor." & WT & " " & Mask & ", -1");
+            Emit_Inst (Ctx.E, Clrd  & " = and." & WT & " " & Old_V & ", " & NMask);
+            Emit_Inst (Ctx.E, B1    & " = and.i8 " & Val_I8 & ", 1");
+            if WT = "i8" then
+               BW_U := To_Unbounded_String (B1);
+            else
+               declare
+                  Z : constant String := Next_Reg (Ctx.E, "swz");
+               begin
+                  Emit_Inst (Ctx.E, Z & " = zext." & WT & " " & B1);
+                  BW_U := To_Unbounded_String (Z);
+               end;
+            end if;
+            Emit_Inst (Ctx.E, Set_B & " = shl." & WT & " " & To_String (BW_U) & ", " & Sh_Idx);
+            Emit_Inst (Ctx.E, New_V & " = or." & WT & " " & Clrd & ", " & Set_B);
+            Emit_Inst (Ctx.E, "store." & WT & " " & New_V & ", " & Base_Ptr & ", align " & Img (Eff_Al));
+            return;
+         end;
+      end if;
+      declare
+         Byte_Off : constant String := Next_Reg (Ctx.E, "sbo");
+         Bit_Off  : constant String := Next_Reg (Ctx.E, "sto");
+         Bit_S8   : constant String := Next_Reg (Ctx.E, "sts");
+         BP       : constant String := Next_Reg (Ctx.E, "sbp");
+         Old_V    : constant String := Next_Reg (Ctx.E, "sov");
+         Mask     : constant String := Next_Reg (Ctx.E, "smk");
+         NMask    : constant String := Next_Reg (Ctx.E, "snm");
+         Clrd     : constant String := Next_Reg (Ctx.E, "scl");
+         B1       : constant String := Next_Reg (Ctx.E, "sb1");
+         Set_B    : constant String := Next_Reg (Ctx.E, "ssb");
+         New_V    : constant String := Next_Reg (Ctx.E, "snv");
+      begin
+         Emit_Inst (Ctx.E, Byte_Off & " = shr.i64 " & Bit_Idx_I64 & ", 3");
+         Emit_Inst (Ctx.E, Bit_Off  & " = and.i64 " & Bit_Idx_I64 & ", 7");
+         Emit_Inst (Ctx.E, Bit_S8   & " = trunc.i8 " & Bit_Off);
+         if Target_Ptr_Bytes (Ctx) <= 4 then
+            declare
+               BO_P : constant String := Next_Reg (Ctx.E, "sbop");
+            begin
+               Emit_Inst (Ctx.E, BO_P & " = icvt_u.iptr " & Byte_Off);
+               Emit_Inst (Ctx.E, BP   & " = ptr_add.iptr " & Base_Ptr & ", " & BO_P);
+            end;
+         else
+            Emit_Inst (Ctx.E, BP & " = ptr_add.i64 " & Base_Ptr & ", " & Byte_Off);
+         end if;
+         Emit_Inst (Ctx.E, Old_V    & " = load.i8 " & BP & ", align 1");
+         Emit_Inst (Ctx.E, Mask     & " = shl.i8 1, " & Bit_S8);
+         Emit_Inst (Ctx.E, NMask    & " = xor.i8 " & Mask & ", -1");
+         Emit_Inst (Ctx.E, Clrd     & " = and.i8 " & Old_V & ", " & NMask);
+         Emit_Inst (Ctx.E, B1       & " = and.i8 " & Val_I8 & ", 1");
+         Emit_Inst (Ctx.E, Set_B    & " = shl.i8 " & B1 & ", " & Bit_S8);
+         Emit_Inst (Ctx.E, New_V    & " = or.i8 " & Clrd & ", " & Set_B);
+         Emit_Inst (Ctx.E, "store.i8 " & New_V & ", " & BP & ", align 1");
+      end;
    end Emit_Bit_Store;
 
    procedure Emit_Bit_Store_Typed
-     (Ctx         : Context;
-      Base_Ptr    : String;
-      Bit_Idx_I64 : String;
-      Val_Reg     : String;
-      Val_Pir     : String)
+     (Ctx           : Context;
+      Base_Ptr      : String;
+      Bit_Idx_I64   : String;
+      Val_Reg       : String;
+      Val_Pir       : String;
+      Packed_Word_B : Natural := 0;
+      Align         : Natural := 1)
    is
    begin
       if Val_Pir = "i8" or else Val_Pir = "" then
-         Emit_Bit_Store (Ctx, Base_Ptr, Bit_Idx_I64, Val_Reg);
+         Emit_Bit_Store (Ctx, Base_Ptr, Bit_Idx_I64, Val_Reg, Packed_Word_B, Align);
       else
-         Emit_Bit_Store (Ctx, Base_Ptr, Bit_Idx_I64, Emit_Int_Convert (Ctx, Val_Reg, Val_Pir, "i8"));
+         Emit_Bit_Store (Ctx, Base_Ptr, Bit_Idx_I64, Emit_Int_Convert (Ctx, Val_Reg, Val_Pir, "i8"), Packed_Word_B, Align);
       end if;
    end Emit_Bit_Store_Typed;
 

@@ -86,9 +86,10 @@ uint32_t mfunc_add_jtable(MFunc *mf, int64_t min_val, uint32_t num_entries,
                           const uint32_t *targets, uint32_t default_blk) {
     uint32_t id = mf->jtables.len;
     MJTable jt;
-    jt.min_val     = min_val;
-    jt.num_entries = num_entries;
-    jt.default_blk = default_blk;
+    jt.min_val           = min_val;
+    jt.num_entries       = num_entries;
+    jt.default_blk       = default_blk;
+    jt.skip_bounds_check = false;
     if (num_entries > 0u) {
         jt.targets = PIR_ARENA_NEW_ARRAY(&mf->arena, uint32_t, num_entries);
         memcpy(jt.targets, targets, (size_t)num_entries * sizeof(uint32_t));

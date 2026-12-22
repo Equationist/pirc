@@ -311,22 +311,19 @@ static bool s390_resolve_addr(S390xISelCtx *c, const PirOperand *op,
             *out_slot = c->alloca_slot[v];
             return true;
         }
-        const PirInst *def = c->val_def ? c->val_def[v] : NULL;
-        if (def && def->op == PIR_OP_PTR_ADD && def->operands[1].kind == PIR_OPER_IMM_INT) {
-            int64_t off = s390_ptr_add_imm(def);
-            if (def->operands[0].kind == PIR_OPER_VAL && c->alloca_slot) {
-                PirValueId bv = s390_canon(c, def->operands[0].u.val);
-                if (c->alloca_slot[bv] != UINT32_MAX && s390_fits_s20(off)) {
-                    *out_slot = c->alloca_slot[bv];
-                    *out_off  = off;
-                    return true;
-                }
-            }
-            if (c->val_def_blk[v] == c->cur_pblk && c->use_count[v] == 1u && s390_fits_s20(off)) {
-                *out_base = mat_op(c, &def->operands[0], loc);
-                *out_off  = off;
+        PirIselConstPtrChain chain;
+        pir_isel_trace_const_ptr_chain(c->fn, c->ia.val_alias, NULL, v,
+                                       -524288, 524287, NULL, NULL, NULL, &chain);
+        if (chain.steps > 0u) {
+            if (c->alloca_slot && c->alloca_slot[chain.base_val] != UINT32_MAX) {
+                *out_slot = c->alloca_slot[chain.base_val];
+                *out_off  = chain.disp;
                 return true;
             }
+            const PirOperand *bop = &c->fn->insts.data[chain.chain_iids[chain.steps - 1u]].operands[0];
+            *out_base = mat_op(c, bop, loc);
+            *out_off  = chain.disp;
+            return true;
         }
     }
     *out_base = mat_op(c, op, loc);
@@ -1920,6 +1917,9 @@ static void s390_prescan_fusion(S390xISelCtx *c) {
         }
     }
 
+    uint32_t *ptr_folded  = (uint32_t *)calloc(ni, sizeof(uint32_t));
+    uint8_t  *val_is_base = (uint8_t *)calloc(nv, sizeof(uint8_t));
+    if (!ptr_folded || !val_is_base) abort();
     for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
         const PirBlock *blk = &fn->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
@@ -1952,11 +1952,15 @@ static void s390_prescan_fusion(S390xISelCtx *c) {
                     if (idx_p2 != PIR_INVALID_ID) c->skip_inst[idx_p2] = true;
                 } else if (pop->kind == PIR_OPER_VAL && pop->u.val < nv) {
                     PirValueId pv = s390_canon(c, pop->u.val);
-                    const PirInst *pdef = c->val_def[pv];
-                    if (pdef && pdef->op == PIR_OP_PTR_ADD && pdef->operands[1].kind == PIR_OPER_IMM_INT &&
-                        c->val_def_blk[pv] == b && c->use_count[pv] == 1u &&
-                        s390_fits_s20(s390_ptr_add_imm(pdef))) {
-                        c->skip_inst[(uint32_t)(pdef - fn->insts.data)] = true;
+                    PirIselConstPtrChain chain;
+                    pir_isel_trace_const_ptr_chain(fn, c->ia.val_alias, NULL, pv,
+                                                   -524288, 524287, NULL, NULL, NULL, &chain);
+                    if (chain.steps > 0u) {
+                        PirInstId piid = chain.chain_iids[0];
+                        ptr_folded[piid]++;
+                        if (chain.base_val < nv && (!c->alloca_slot || c->alloca_slot[chain.base_val] == UINT32_MAX)) {
+                            val_is_base[chain.base_val] = 1u;
+                        }
                     }
                 }
             }
@@ -2078,6 +2082,32 @@ static void s390_prescan_fusion(S390xISelCtx *c) {
         }
     }
 
+    for (uint32_t pass = 0u; pass < 8u; ++pass) {
+        bool prog = false;
+        for (uint32_t idx = 0u; idx < ni; ++idx) {
+            if (c->skip_inst[idx]) continue;
+            const PirInst *ins = &fn->insts.data[idx];
+            if (ins->op == PIR_OP_PTR_ADD && ins->results[0] != PIR_INVALID_ID && ins->results[0] < nv) {
+                PirValueId rv = s390_canon(c, ins->results[0]);
+                if (!val_is_base[rv] && c->use_count[rv] > 0u && ptr_folded[idx] == c->use_count[rv]) {
+                    c->skip_inst[idx] = true;
+                    prog = true;
+                    if (ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < nv &&
+                        ins->operands[1].kind == PIR_OPER_IMM_INT) {
+                        PirValueId bv = s390_canon(c, ins->operands[0].u.val);
+                        if (c->val_def[bv] && c->val_def[bv]->op == PIR_OP_PTR_ADD) {
+                            uint32_t bi = (uint32_t)(c->val_def[bv] - fn->insts.data);
+                            ptr_folded[bi]++;
+                        }
+                    }
+                }
+            }
+        }
+        if (!prog) break;
+    }
+
+    free(ptr_folded);
+    free(val_is_base);
     free(used_by_ptradd);
     free(addr_taken);
     free(val_def_pos);

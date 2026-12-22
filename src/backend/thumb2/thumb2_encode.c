@@ -2802,6 +2802,26 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                 }
             }
 
+            /* Peephole B2: Fuse adjacent aligned 32-bit load/store pair into Thumb-2 LDRD / STRD! */
+            if (elide_br_idx == UINT32_MAX && nxt < ninst &&
+                (ins->op == MI_T2_LD || ins->op == MI_T2_ST)) {
+                bool is_ld = false;
+                MPReg rt = 0u, rt2 = 0u, rn = 0u;
+                int64_t off = 0;
+                if (t2_common_match_ldrd_strd(ins, &blk->insts.data[nxt],
+                                              &is_ld, &rt, &rt2, &rn, &off)) {
+                    uint32_t U = (off >= 0) ? 1u : 0u;
+                    uint32_t imm8 = (uint32_t)((off >= 0 ? off : -off) >> 2) & 0xFFu;
+                    uint32_t L = is_ld ? 1u : 0u;
+                    uint16_t hw1 = (uint16_t)(0xE940u | (U << 7u) | (L << 4u) | gnum(rn));
+                    uint16_t hw2 = (uint16_t)((gnum(rt) << 12u) | (gnum(rt2) << 8u) | imm8);
+                    emit32_t2(ctx, hw1, hw2);
+                    if (is_ld && (rt == T2_R12 || rt2 == T2_R12)) ctx->r12_valid = false;
+                    skip[nxt] = 1u;
+                    continue;
+                }
+            }
+
             /* Peephole C2: Overflow ALU (aux_id==8) or CMP_SET/CMPI_SET whose boolean dst is only
              * consumed by BR_Z/BR_NZ (dead after branch) -> elide ite + mov #1/#0 + cmp #0! */
             if (elide_br_idx == UINT32_MAX && nxt < ninst &&

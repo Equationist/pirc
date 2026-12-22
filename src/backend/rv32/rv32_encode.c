@@ -795,7 +795,6 @@ static bool encode_inst(Rv32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t jt_id = ins->ops[1].u.jtable_id;
             const MJTable *jt = &mf->jtables.data[jt_id];
             uint32_t rv = rnum(ins->ops[0].u.preg);
-            uint32_t def_b = redir_blk(ctx, ins->ops[2].u.block_id);
             uint32_t tmp1 = is_rv32e ? 6u : 30u; /* t1 on RV32EC, t5 on RV32 */
             uint32_t tmp2 = is_rv32e ? 7u : 31u; /* t2 on RV32EC, t6 on RV32 */
             uint32_t idx_r = rv;
@@ -808,8 +807,11 @@ static bool encode_inst(Rv32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                     emit32(ctx, rv_r(0x20u, tmp2, rv, 0u, tmp1, 0x33u));
                 }
             }
-            enc_li32(ctx, tmp2, (int64_t)jt->num_entries);
-            enc_bcc_block(ctx, idx_r, tmp2, MCOND_CS, def_b);
+            if (!jt->skip_bounds_check) {
+                uint32_t def_b = redir_blk(ctx, ins->ops[2].u.block_id);
+                enc_li32(ctx, tmp2, (int64_t)jt->num_entries);
+                enc_bcc_block(ctx, idx_r, tmp2, MCOND_CS, def_b);
+            }
             uint64_t ap = cur_pos(ctx);
             uint32_t anc = make_pcrel_anchor(ctx, ap);
             emit32(ctx, rv_u(0u, tmp2, 0x17u));

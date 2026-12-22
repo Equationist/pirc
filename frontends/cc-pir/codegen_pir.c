@@ -3139,6 +3139,29 @@ static PirVal gen_expr(Node *node) {
     return (PirVal){r, lv.ty};
   }
 
+  case ND_COPYSIGN: {
+    PirVal lv = gen_expr(node->m.lhs);
+    PirVal rv = gen_expr(node->m.rhs);
+    ensure_open_block();
+    bool is_f32 = (strcmp(lv.ty, "f32") == 0);
+    const char *ity = is_f32 ? "i32" : "i64";
+    const char *mag_mask = is_f32 ? "0x7fffffff" : "0x7fffffffffffffff";
+    const char *sgn_mask = is_f32 ? "0x80000000" : "0x8000000000000000";
+    int li = new_tid();
+    int ri = new_tid();
+    int mag = new_tid();
+    int sgn = new_tid();
+    int comb = new_tid();
+    int r = new_tid();
+    sb_printf(&fc->body_sb, "    %%t%d = bitcast.%s %%t%d\n", li, ity, lv.id);
+    sb_printf(&fc->body_sb, "    %%t%d = bitcast.%s %%t%d\n", ri, ity, rv.id);
+    sb_printf(&fc->body_sb, "    %%t%d = and.%s %%t%d, %s\n", mag, ity, li, mag_mask);
+    sb_printf(&fc->body_sb, "    %%t%d = and.%s %%t%d, %s\n", sgn, ity, ri, sgn_mask);
+    sb_printf(&fc->body_sb, "    %%t%d = or.%s %%t%d, %%t%d\n", comb, ity, mag, sgn);
+    sb_printf(&fc->body_sb, "    %%t%d = bitcast.%s %%t%d\n", r, lv.ty, comb);
+    return (PirVal){r, lv.ty};
+  }
+
   case ND_FMA: {
     PirVal av = gen_expr(node->m.lhs);
     PirVal bv = gen_expr(node->m.rhs);

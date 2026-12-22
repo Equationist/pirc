@@ -526,7 +526,6 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             uint32_t jt_id = ins->ops[1].u.jtable_id;
             const MJTable *jt = &mf->jtables.data[jt_id];
             const char *rv = gp_name(ins->ops[0].u.preg);
-            uint32_t def_b = redir_blk(ctx, ins->ops[2].u.block_id);
             const char *tmp1 = is_rv32e ? "t1" : "t5";
             const char *tmp2 = is_rv32e ? "t2" : "t6";
             const char *idx_r = rv;
@@ -539,8 +538,11 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                     fprintf(out, "\tsub %s, %s, %s\n", tmp1, rv, tmp2);
                 }
             }
-            fprintf(out, "\tli %s, %u\n", tmp2, jt->num_entries);
-            emit_bcc(ctx, mf, MCOND_CS, idx_r, tmp2, def_b);
+            if (!jt->skip_bounds_check) {
+                uint32_t def_b = redir_blk(ctx, ins->ops[2].u.block_id);
+                fprintf(out, "\tli %s, %u\n", tmp2, jt->num_entries);
+                emit_bcc(ctx, mf, MCOND_CS, idx_r, tmp2, def_b);
+            }
             fprintf(out, "\tlla %s, %sJT%u_%u\n", tmp2, lp, mf->fn_index, jt_id);
             fprintf(out, "\tslli %s, %s, 2\n", tmp1, idx_r);
             fprintf(out, "\tadd %s, %s, %s\n", tmp1, tmp2, tmp1);

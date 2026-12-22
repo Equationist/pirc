@@ -523,4 +523,59 @@ static inline bool t2_common_preserves_r12(const MInst *ins) {
     }
 }
 
+/* Match adjacent 32-bit aligned load/store pair for Thumb-2 LDRD / STRD (Encoding T1):
+ *   - offset multiple of 4 in [-1020, +1020]
+ *   - proven 4-byte alignment (SP-relative or aux_width >= 4) so unaligned pointers never fault
+ *   - Thumb-2 allows any distinct Rt, Rt2 not in {SP, PC} (no even-register restriction) */
+static inline bool t2_common_match_ldrd_strd(const MInst *a, const MInst *b,
+                                             bool *out_is_ld, MPReg *out_rt, MPReg *out_rt2,
+                                             MPReg *out_rn, int64_t *out_off) {
+    if ((a->op != MI_T2_LD && a->op != MI_T2_ST) || a->op != b->op) return false;
+    if (a->width != 4u || b->width != 4u || a->is_volatile || b->is_volatile) return false;
+    if (a->op_count < 3u || b->op_count < 3u) return false;
+    if (a->ops[0].kind != MOP_PREG || a->ops[1].kind != MOP_PREG || a->ops[2].kind != MOP_IMM ||
+        b->ops[0].kind != MOP_PREG || b->ops[1].kind != MOP_PREG || b->ops[2].kind != MOP_IMM) {
+        return false;
+    }
+    MPReg rn = a->ops[1].u.preg;
+    if (rn != b->ops[1].u.preg || rn == T2_PC) return false;
+
+    int64_t o1 = a->ops[2].u.imm;
+    int64_t o2 = b->ops[2].u.imm;
+    const MInst *lo_i = NULL, *hi_i = NULL;
+    bool swapped = false;
+    if (o2 == o1 + 4) {
+        lo_i = a; hi_i = b;
+    } else if (o1 == o2 + 4) {
+        lo_i = b; hi_i = a;
+        swapped = true;
+    } else {
+        return false;
+    }
+
+    int64_t off = lo_i->ops[2].u.imm;
+    if ((off & 3) != 0 || off < -1020 || off > 1020) return false;
+    if (rn != T2_SP && lo_i->aux_width < 4u) return false;
+
+    MPReg rt  = lo_i->ops[0].u.preg;
+    MPReg rt2 = hi_i->ops[0].u.preg;
+    if (rt == T2_SP || rt == T2_PC || rt2 == T2_SP || rt2 == T2_PC) return false;
+
+    bool is_ld = (a->op == MI_T2_LD);
+    if (is_ld) {
+        if (rt == rt2) return false;
+        /* First load must not overwrite rn (else second load read the new rn).
+         * Also reject rt == rn on swapped pairs so neither word depends on clobbered rn. */
+        if (a->ops[0].u.preg == rn) return false;
+        if (swapped && (rt == rn || rt2 == rn)) return false;
+    }
+
+    *out_is_ld = is_ld;
+    *out_rt    = rt;
+    *out_rt2   = rt2;
+    *out_rn    = rn;
+    *out_off   = off;
+    return true;
+}
+
 #endif /* PIR_BACKEND_THUMB2_COMMON_H */

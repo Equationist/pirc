@@ -273,6 +273,11 @@ static bool xt_is_already_sext_subword(const XtISelCtx *c, const PirOperand *op,
     return false;
 }
 
+static bool xt_ptr_disp_fits_cb(int64_t disp, void *user) {
+    uint8_t w = *(const uint8_t *)user;
+    return disp >= 0 && disp <= 1020 && xt_mem_disp_fits((int32_t)disp, w);
+}
+
 static bool xt_resolve_mem_addr(const XtISelCtx *c, const PirOperand *ptr_op, uint8_t w,
                                 uint32_t *out_slot, const PirOperand **out_base_op,
                                 int64_t *out_disp) {
@@ -288,21 +293,20 @@ static bool xt_resolve_mem_addr(const XtISelCtx *c, const PirOperand *ptr_op, ui
         *out_disp = 0;
         return true;
     }
-    if (d->op == PIR_OP_PTR_ADD && d->operands[0].kind == PIR_OPER_VAL &&
-        d->operands[1].kind == PIR_OPER_IMM_INT) {
-        int32_t imm = (int32_t)pir_isel_eval_imm_u32(&d->operands[1]);
-        if (xt_mem_disp_fits(imm, w)) {
-            PirInstId biid = c->val_def_inst[d->operands[0].u.val];
-            if (biid != PIR_INVALID_ID && c->fn->insts.data[biid].op == PIR_OP_ALLOCA_PTR &&
-                c->alloca_slot && c->alloca_slot[biid] != UINT32_MAX) {
-                *out_slot = c->alloca_slot[biid];
-                *out_disp = (int64_t)imm;
-                return true;
-            }
-            *out_base_op = &d->operands[0];
-            *out_disp    = (int64_t)imm;
+    PirIselConstPtrChain chain;
+    pir_isel_trace_const_ptr_chain(c->fn, NULL, c->val_def_inst, ptr_op->u.val,
+                                   0, 1020, NULL, xt_ptr_disp_fits_cb, &w, &chain);
+    if (chain.steps > 0u) {
+        PirInstId biid = c->val_def_inst[chain.base_val];
+        if (biid != PIR_INVALID_ID && c->fn->insts.data[biid].op == PIR_OP_ALLOCA_PTR &&
+            c->alloca_slot && c->alloca_slot[biid] != UINT32_MAX) {
+            *out_slot = c->alloca_slot[biid];
+            *out_disp = chain.disp;
             return true;
         }
+        *out_base_op = &c->fn->insts.data[chain.chain_iids[chain.steps - 1u]].operands[0];
+        *out_disp    = chain.disp;
+        return true;
     }
     return false;
 }
@@ -794,11 +798,12 @@ static void xt_analyze_fusion(XtISelCtx *c) {
     c->sel_cmp_w       = (uint8_t *)calloc((size_t)ni + 1u, sizeof(uint8_t));
     c->sel_cmp_inv     = (uint8_t *)calloc((size_t)ni + 1u, sizeof(uint8_t));
     c->sel_cmp_op      = (PirOperand *)calloc((size_t)ni + 1u, sizeof(PirOperand));
-    uint32_t *ptr_folded = (uint32_t *)calloc((size_t)ni + 1u, sizeof(uint32_t));
+    uint32_t *ptr_folded  = (uint32_t *)calloc((size_t)ni + 1u, sizeof(uint32_t));
+    uint8_t  *val_is_base = (uint8_t *)calloc((size_t)nv + 1u, sizeof(uint8_t));
     if (!c->val_def_inst || !c->val_def_blk || !c->val_uses ||
         !c->inst_fused || !c->is_fusion_root || !c->load_signed_ext ||
         !c->or_rotr_sh || !c->or_rotr_src || !c->sel_cmp_w || !c->sel_cmp_inv ||
-        !c->sel_cmp_op || !ptr_folded) abort();
+        !c->sel_cmp_op || !ptr_folded || !val_is_base) abort();
 
     for (uint32_t v = 0u; v <= nv; ++v) {
         c->val_def_inst[v] = PIR_INVALID_ID;
@@ -894,9 +899,16 @@ static void xt_analyze_fusion(XtISelCtx *c) {
                             } else if (pi->op == PIR_OP_PTR_ADD &&
                                        pi->operands[0].kind == PIR_OPER_VAL &&
                                        pi->operands[1].kind == PIR_OPER_IMM_INT) {
-                                int32_t disp = (int32_t)pir_isel_eval_imm_u32(&pi->operands[1]);
-                                if (xt_mem_disp_fits(disp, mw)) {
+                                PirIselConstPtrChain chain;
+                                pir_isel_trace_const_ptr_chain(fn, NULL, c->val_def_inst, pop->u.val,
+                                                               0, 1020, NULL, xt_ptr_disp_fits_cb, &mw, &chain);
+                                if (chain.steps > 0u) {
                                     ptr_folded[piid]++;
+                                    PirInstId biid = c->val_def_inst[chain.base_val];
+                                    bool is_al = (biid != PIR_INVALID_ID &&
+                                                  fn->insts.data[biid].op == PIR_OP_ALLOCA_PTR &&
+                                                  c->alloca_slot && c->alloca_slot[biid] != UINT32_MAX);
+                                    if (!is_al && chain.base_val < nv) val_is_base[chain.base_val] = 1u;
                                 }
                             }
                         }
@@ -973,20 +985,30 @@ static void xt_analyze_fusion(XtISelCtx *c) {
         }
     }
 
-    /* Pass 2b: suppress PTR_ADD whose every use folded into LOAD/STORE, then ALLOCA_PTR. */
-    for (uint32_t iid = 0u; iid < ni; ++iid) {
-        const PirInst *inst = &fn->insts.data[iid];
-        if (inst->op == PIR_OP_PTR_ADD && inst->results[0] != PIR_INVALID_ID &&
-            c->val_uses[inst->results[0]] > 0u &&
-            ptr_folded[iid] == c->val_uses[inst->results[0]]) {
-            c->inst_fused[iid] = 1u;
-            if (inst->operands[0].kind == PIR_OPER_VAL) {
-                PirInstId biid = c->val_def_inst[inst->operands[0].u.val];
-                if (biid != PIR_INVALID_ID && fn->insts.data[biid].op == PIR_OP_ALLOCA_PTR) {
-                    ptr_folded[biid]++;
+    /* Pass 2b: suppress PTR_ADD chain whose every use folded into LOAD/STORE, then ALLOCA_PTR. */
+    for (uint32_t pass = 0u; pass < 8u; ++pass) {
+        bool prog = false;
+        for (uint32_t iid = 0u; iid < ni; ++iid) {
+            if (c->inst_fused[iid]) continue;
+            const PirInst *inst = &fn->insts.data[iid];
+            if (inst->op == PIR_OP_PTR_ADD && inst->results[0] != PIR_INVALID_ID &&
+                !val_is_base[inst->results[0]] &&
+                c->val_uses[inst->results[0]] > 0u &&
+                ptr_folded[iid] == c->val_uses[inst->results[0]]) {
+                c->inst_fused[iid] = 1u;
+                prog = true;
+                if (inst->operands[0].kind == PIR_OPER_VAL &&
+                    inst->operands[1].kind == PIR_OPER_IMM_INT) {
+                    PirInstId biid = c->val_def_inst[inst->operands[0].u.val];
+                    if (biid != PIR_INVALID_ID &&
+                        (fn->insts.data[biid].op == PIR_OP_ALLOCA_PTR ||
+                         fn->insts.data[biid].op == PIR_OP_PTR_ADD)) {
+                        ptr_folded[biid]++;
+                    }
                 }
             }
         }
+        if (!prog) break;
     }
     for (uint32_t iid = 0u; iid < ni; ++iid) {
         const PirInst *inst = &fn->insts.data[iid];
@@ -998,6 +1020,7 @@ static void xt_analyze_fusion(XtISelCtx *c) {
     }
 
     free(ptr_folded);
+    free(val_is_base);
 
     /* Pass 3: demand-width & range analysis, then self-loop IV strength reduction. */
     xt_analyze_demand_and_ranges(c);

@@ -41,6 +41,9 @@ typedef enum {
     SLP_NODE_SPLAT = 0,
     SLP_NODE_LOAD,
     SLP_NODE_OP,
+    SLP_NODE_ALTOP,        /* mixed fadd/fsub lanes -> fneg + shuffle + fadd */
+    SLP_NODE_PARTIAL_FNEG, /* mixed fneg(x)/x lanes -> fneg + shuffle */
+    SLP_NODE_SHUF,         /* permutation/broadcast of an existing SLP node */
     SLP_NODE_GATHER
 } SlpNodeKind;
 
@@ -57,6 +60,7 @@ typedef struct {
     PirOperand  lanes[SLP_MAX_VF];
     PirInstId   insts[SLP_MAX_VF];
     uint32_t    pos[SLP_MAX_VF];
+    uint8_t     lane_mask[SLP_MAX_VF]; /* ALTOP/PARTIAL_FNEG: 1=sub/neg; SHUF: src lane */
     int32_t     children[3];
     uint32_t    load_align;
     uint32_t    emit_pos;
@@ -291,6 +295,76 @@ static int32_t slp_find_existing_node(const SlpCtx *ctx, const PirOperand *ops,
     return -1;
 }
 
+static bool slp_node_has_insts(SlpNodeKind k) {
+    return k == SLP_NODE_LOAD || k == SLP_NODE_OP || k == SLP_NODE_ALTOP;
+}
+
+/* Check if all `vf` lanes in `ops` already exist as lanes of a previously built
+ * vector node (in any order or with duplication, e.g. [b.i, b.r] or [a.r, a.r]). */
+static int32_t slp_find_perm_node(SlpCtx *ctx, const PirOperand *ops, uint32_t vf,
+                                  PirType scalar_ty, PirType vty, bool is_mask) {
+    if (is_mask || ctx->nnodes >= SLP_MAX_NODES) return -1;
+    for (uint32_t i = 0u; i < ctx->nnodes; ++i) {
+        const SlpNode *src = &ctx->nodes[i];
+        if (src->vf != vf || src->is_mask) continue;
+        if (src->kind != SLP_NODE_LOAD && src->kind != SLP_NODE_OP &&
+            src->kind != SLP_NODE_ALTOP && src->kind != SLP_NODE_PARTIAL_FNEG) {
+            continue;
+        }
+        uint8_t perm[SLP_MAX_VF];
+        bool ok = true;
+        for (uint32_t k = 0u; k < vf; ++k) {
+            bool found = false;
+            for (uint32_t m = 0u; m < vf; ++m) {
+                if (pir_operand_eq_exact(ops[k], src->lanes[m])) {
+                    perm[k] = (uint8_t)m;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) { ok = false; break; }
+        }
+        if (ok) {
+            uint32_t nid = ctx->nnodes++;
+            SlpNode *n = &ctx->nodes[nid];
+            memset(n, 0, sizeof(*n));
+            n->kind        = SLP_NODE_SHUF;
+            n->is_mask     = false;
+            n->scalar_ty   = scalar_ty;
+            n->vec_ty      = vty;
+            n->res_vec_ty  = vty;
+            n->op          = PIR_OP_SHUFFLE;
+            n->vf          = vf;
+            n->op_count    = 1u;
+            n->children[0] = (int32_t)i;
+            n->children[1] = n->children[2] = -1;
+            for (uint32_t k = 0u; k < vf; ++k) {
+                n->lanes[k]     = ops[k];
+                n->lane_mask[k] = perm[k];
+            }
+            return (int32_t)nid;
+        }
+    }
+    return -1;
+}
+
+static void slp_rollback_nodes(SlpCtx *ctx, uint32_t saved_nnodes) {
+    for (uint32_t r = saved_nnodes; r < ctx->nnodes; ++r) {
+        if (slp_node_has_insts(ctx->nodes[r].kind)) {
+            for (uint32_t k = 0u; k < ctx->nodes[r].vf; ++k) {
+                ctx->pos_in_tree[ctx->nodes[r].pos[k]] = false;
+            }
+        } else if (ctx->nodes[r].kind == SLP_NODE_PARTIAL_FNEG) {
+            for (uint32_t k = 0u; k < ctx->nodes[r].vf; ++k) {
+                if (ctx->nodes[r].lane_mask[k]) {
+                    ctx->pos_in_tree[ctx->nodes[r].pos[k]] = false;
+                }
+            }
+        }
+    }
+    ctx->nnodes = saved_nnodes;
+}
+
 static int32_t slp_build_node(SlpCtx *ctx, const PirOperand *ops, uint32_t vf,
                               uint32_t eb, PirType scalar_ty, PirVecType vt,
                               bool is_mask, uint32_t depth) {
@@ -300,6 +374,10 @@ static int32_t slp_build_node(SlpCtx *ctx, const PirOperand *ops, uint32_t vf,
 
     PirType vty = pir_type_vec(vt);
     PirType res_vty = is_mask ? pir_type_vec(pir_vec_mask_type(vt)) : vty;
+
+    /* 0. Permutation/broadcast of an already-built vector node (e.g. [b.i, b.r] or [a.r, a.r]). */
+    int32_t perm_id = slp_find_perm_node(ctx, ops, vf, scalar_ty, vty, is_mask);
+    if (perm_id >= 0) return perm_id;
 
     /* 1. All identical -> SPLAT (not valid for i8 mask ops unless we splat scalar). */
     bool all_same = !is_mask;
@@ -343,13 +421,14 @@ static int32_t slp_build_node(SlpCtx *ctx, const PirOperand *ops, uint32_t vf,
         lane_iids[k] = ctx->fn->blocks.data[ctx->bid].insts.data[dp];
     }
 
-    /* 2. Contiguous loads -> VEC_LOAD. */
+    /* 2. Contiguous loads (in-order or permuted) -> VEC_LOAD [+ SHUF]. */
     if (all_local_insts && !is_mask) {
         bool all_ld = true;
         SlpAddr addrs[SLP_MAX_VF];
         PirOperand ptrs[SLP_MAX_VF];
         uint32_t min_p = lane_pos[0], max_p = lane_pos[0];
         uint32_t min_al = eb;
+        int64_t  min_off = 0;
         for (uint32_t k = 0u; k < vf; ++k) {
             const PirInst *li = &ctx->fn->insts.data[lane_iids[k]];
             if (li->op != PIR_OP_LOAD || (li->flags & PIR_FLAG_VOLATILE) != 0u ||
@@ -360,38 +439,76 @@ static int32_t slp_build_node(SlpCtx *ctx, const PirOperand *ops, uint32_t vf,
             if (!slp_decompose_addr(ctx->mod, ctx->fn, ptrs[k], &addrs[k])) {
                 all_ld = false; break;
             }
-            if (k > 0u) {
-                if (!slp_same_base(&addrs[0], &addrs[k]) ||
-                    addrs[k].offset <= addrs[0].offset ||
-                    (uint64_t)addrs[k].offset - (uint64_t)addrs[0].offset != (uint64_t)k * (uint64_t)eb) {
-                    all_ld = false; break;
-                }
+            if (k == 0u) {
+                min_off = addrs[0].offset;
+            } else {
+                if (!slp_same_base(&addrs[0], &addrs[k])) { all_ld = false; break; }
+                if (addrs[k].offset < min_off) min_off = addrs[k].offset;
             }
             if (lane_pos[k] < min_p) min_p = lane_pos[k];
             if (lane_pos[k] > max_p) max_p = lane_pos[k];
             uint32_t al = pir_clamp_vec_align(li->align, eb);
             if (al < min_al) min_al = al;
         }
-        if (all_ld && slp_mem_range_no_write_alias(ctx, min_p, max_p, ptrs, lane_pos, vf, eb)) {
-            uint32_t nid = ctx->nnodes++;
-            SlpNode *n = &ctx->nodes[nid];
-            memset(n, 0, sizeof(*n));
-            n->kind       = SLP_NODE_LOAD;
-            n->is_mask    = false;
-            n->scalar_ty  = scalar_ty;
-            n->vec_ty     = vty;
-            n->res_vec_ty = vty;
-            n->op         = PIR_OP_LOAD;
-            n->vf         = vf;
-            n->load_align = min_al;
-            n->children[0] = n->children[1] = n->children[2] = -1;
+        if (all_ld) {
+            uint32_t seen_mask = 0u;
+            uint8_t  perm[SLP_MAX_VF];
+            uint32_t ord_idx[SLP_MAX_VF];
+            bool is_identity = true;
             for (uint32_t k = 0u; k < vf; ++k) {
-                n->lanes[k] = ops[k];
-                n->insts[k] = lane_iids[k];
-                n->pos[k]   = lane_pos[k];
-                ctx->pos_in_tree[lane_pos[k]] = true;
+                uint64_t diff = (uint64_t)addrs[k].offset - (uint64_t)min_off;
+                if ((diff % (uint64_t)eb) != 0u) { all_ld = false; break; }
+                uint64_t slot = diff / (uint64_t)eb;
+                if (slot >= (uint64_t)vf || (seen_mask & (1u << slot)) != 0u) {
+                    all_ld = false; break;
+                }
+                seen_mask |= (1u << slot);
+                perm[k] = (uint8_t)slot;
+                ord_idx[slot] = k;
+                if (slot != k) is_identity = false;
             }
-            return (int32_t)nid;
+            if (all_ld && seen_mask == ((1u << vf) - 1u) &&
+                slp_mem_range_no_write_alias(ctx, min_p, max_p, ptrs, lane_pos, vf, eb) &&
+                (is_identity || ctx->nnodes + 2u <= SLP_MAX_NODES)) {
+                uint32_t ld_nid = ctx->nnodes++;
+                SlpNode *n = &ctx->nodes[ld_nid];
+                memset(n, 0, sizeof(*n));
+                n->kind       = SLP_NODE_LOAD;
+                n->is_mask    = false;
+                n->scalar_ty  = scalar_ty;
+                n->vec_ty     = vty;
+                n->res_vec_ty = vty;
+                n->op         = PIR_OP_LOAD;
+                n->vf         = vf;
+                n->load_align = min_al;
+                n->children[0] = n->children[1] = n->children[2] = -1;
+                for (uint32_t s = 0u; s < vf; ++s) {
+                    uint32_t k = ord_idx[s];
+                    n->lanes[s] = ops[k];
+                    n->insts[s] = lane_iids[k];
+                    n->pos[s]   = lane_pos[k];
+                    ctx->pos_in_tree[lane_pos[k]] = true;
+                }
+                if (is_identity) return (int32_t)ld_nid;
+                uint32_t sh_nid = ctx->nnodes++;
+                SlpNode *sn = &ctx->nodes[sh_nid];
+                memset(sn, 0, sizeof(*sn));
+                sn->kind        = SLP_NODE_SHUF;
+                sn->is_mask     = false;
+                sn->scalar_ty   = scalar_ty;
+                sn->vec_ty      = vty;
+                sn->res_vec_ty  = vty;
+                sn->op          = PIR_OP_SHUFFLE;
+                sn->vf          = vf;
+                sn->op_count    = 1u;
+                sn->children[0] = (int32_t)ld_nid;
+                sn->children[1] = sn->children[2] = -1;
+                for (uint32_t k = 0u; k < vf; ++k) {
+                    sn->lanes[k]     = ops[k];
+                    sn->lane_mask[k] = perm[k];
+                }
+                return (int32_t)sh_nid;
+            }
         }
     }
 
@@ -480,15 +597,124 @@ static int32_t slp_build_node(SlpCtx *ctx, const PirOperand *ops, uint32_t vf,
             }
             if (ok_children) return (int32_t)nid;
 
-            /* Roll back this node and any children created during this call. */
-            for (uint32_t r = saved_nnodes; r < ctx->nnodes; ++r) {
-                if (ctx->nodes[r].kind == SLP_NODE_OP || ctx->nodes[r].kind == SLP_NODE_LOAD) {
-                    for (uint32_t k = 0u; k < ctx->nodes[r].vf; ++k) {
-                        ctx->pos_in_tree[ctx->nodes[r].pos[k]] = false;
+            slp_rollback_nodes(ctx, saved_nnodes);
+        }
+    }
+
+    /* 3b. Alternating FP fadd / fsub lanes (e.g. complex butterflies / complex mul) -> ALTOP. */
+    if (all_local_insts && !is_mask && pir_type_is_float(scalar_ty)) {
+        const PirInst *i0 = &ctx->fn->insts.data[lane_iids[0]];
+        bool alt_ok = (i0->op == PIR_OP_FADD || i0->op == PIR_OP_FSUB) &&
+                      i0->operand_count == 2u && pir_type_eq(i0->ty, scalar_ty);
+        uint32_t shared_flags = slp_vec_flags(i0->op, i0->flags);
+        uint32_t n_add = 0u, n_sub = 0u;
+        uint8_t  sub_mask[SLP_MAX_VF] = { 0 };
+        for (uint32_t k = 0u; k < vf && alt_ok; ++k) {
+            const PirInst *ik = &ctx->fn->insts.data[lane_iids[k]];
+            if ((ik->op != PIR_OP_FADD && ik->op != PIR_OP_FSUB) ||
+                ik->operand_count != 2u || !pir_type_eq(ik->ty, scalar_ty) ||
+                slp_vec_flags(ik->op, ik->flags) != shared_flags) {
+                alt_ok = false;
+                break;
+            }
+            if (ik->op == PIR_OP_FSUB) { sub_mask[k] = 1u; n_sub++; }
+            else                       { sub_mask[k] = 0u; n_add++; }
+        }
+        if (alt_ok && n_add > 0u && n_sub > 0u) {
+            uint32_t saved_nnodes = ctx->nnodes;
+            uint32_t nid = ctx->nnodes++;
+            SlpNode *n = &ctx->nodes[nid];
+            memset(n, 0, sizeof(*n));
+            n->kind       = SLP_NODE_ALTOP;
+            n->is_mask    = false;
+            n->scalar_ty  = scalar_ty;
+            n->vec_ty     = vty;
+            n->res_vec_ty = vty;
+            n->op         = PIR_OP_FADD;
+            n->flags      = shared_flags;
+            n->vf         = vf;
+            n->op_count   = 2u;
+            n->children[0] = n->children[1] = n->children[2] = -1;
+            PirOperand child_ops[2][SLP_MAX_VF];
+            for (uint32_t k = 0u; k < vf; ++k) {
+                n->lanes[k]     = ops[k];
+                n->insts[k]     = lane_iids[k];
+                n->pos[k]       = lane_pos[k];
+                n->lane_mask[k] = sub_mask[k];
+                ctx->pos_in_tree[lane_pos[k]] = true;
+                child_ops[0][k] = ctx->fn->insts.data[lane_iids[k]].operands[0];
+                child_ops[1][k] = ctx->fn->insts.data[lane_iids[k]].operands[1];
+            }
+            int32_t c0 = slp_build_node(ctx, child_ops[0], vf, eb, scalar_ty, vt, false, depth + 1u);
+            int32_t c1 = (c0 >= 0) ? slp_build_node(ctx, child_ops[1], vf, eb, scalar_ty, vt, false, depth + 1u) : -1;
+            if (c0 >= 0 && c1 >= 0) {
+                ctx->nodes[nid].children[0] = c0;
+                ctx->nodes[nid].children[1] = c1;
+                return (int32_t)nid;
+            }
+            slp_rollback_nodes(ctx, saved_nnodes);
+        }
+    }
+
+    /* 3c. Partial fneg lanes (e.g. [fneg(a.i*b.i), a.i*b.r] feeding complex fma) -> PARTIAL_FNEG. */
+    if (!is_mask && pir_type_is_float(scalar_ty) && depth < SLP_MAX_DEPTH) {
+        uint8_t    neg_mask[SLP_MAX_VF] = { 0 };
+        PirInstId  neg_iids[SLP_MAX_VF] = { 0 };
+        uint32_t   neg_pos[SLP_MAX_VF]  = { 0 };
+        PirOperand inner_ops[SLP_MAX_VF];
+        uint32_t   n_neg = 0u;
+        bool       dup_neg = false;
+        for (uint32_t k = 0u; k < vf; ++k) {
+            inner_ops[k] = ops[k];
+            if (ops[k].kind == PIR_OPER_VAL && ops[k].u.val < ctx->nvals) {
+                int32_t dp = ctx->val_def_pos[ops[k].u.val];
+                if (dp >= 0 && !ctx->pos_in_tree[dp]) {
+                    PirInstId iid = ctx->fn->blocks.data[ctx->bid].insts.data[dp];
+                    const PirInst *ins = &ctx->fn->insts.data[iid];
+                    if (ins->op == PIR_OP_FNEG && ins->operand_count == 1u &&
+                        pir_type_eq(ins->ty, scalar_ty)) {
+                        for (uint32_t p = 0u; p < k; ++p) {
+                            if (neg_mask[p] && neg_pos[p] == (uint32_t)dp) dup_neg = true;
+                        }
+                        neg_mask[k]  = 1u;
+                        neg_iids[k]  = iid;
+                        neg_pos[k]   = (uint32_t)dp;
+                        inner_ops[k] = ins->operands[0];
+                        n_neg++;
                     }
                 }
             }
-            ctx->nnodes = saved_nnodes;
+        }
+        if (!dup_neg && n_neg > 0u && n_neg < vf) {
+            uint32_t saved_nnodes = ctx->nnodes;
+            uint32_t nid = ctx->nnodes++;
+            SlpNode *n = &ctx->nodes[nid];
+            memset(n, 0, sizeof(*n));
+            n->kind       = SLP_NODE_PARTIAL_FNEG;
+            n->is_mask    = false;
+            n->scalar_ty  = scalar_ty;
+            n->vec_ty     = vty;
+            n->res_vec_ty = vty;
+            n->op         = PIR_OP_FNEG;
+            n->vf         = vf;
+            n->op_count   = 1u;
+            n->children[0] = n->children[1] = n->children[2] = -1;
+            for (uint32_t k = 0u; k < vf; ++k) {
+                n->lanes[k]     = ops[k];
+                n->lane_mask[k] = neg_mask[k];
+                if (neg_mask[k]) {
+                    n->insts[k] = neg_iids[k];
+                    n->pos[k]   = neg_pos[k];
+                    ctx->pos_in_tree[neg_pos[k]] = true;
+                }
+            }
+            int32_t cid = slp_build_node(ctx, inner_ops, vf, eb, scalar_ty, vt, false, depth + 1u);
+            if (cid >= 0 && ctx->nodes[cid].kind != SLP_NODE_GATHER &&
+                ctx->nodes[cid].kind != SLP_NODE_SPLAT) {
+                ctx->nodes[nid].children[0] = cid;
+                return (int32_t)nid;
+            }
+            slp_rollback_nodes(ctx, saved_nnodes);
         }
     }
 
@@ -518,10 +744,28 @@ static bool slp_compute_schedule_and_cost(SlpCtx *ctx, const int32_t *root_ids, 
     for (uint32_t i = 0u; i < ctx->nnodes; ++i) {
         SlpNode *n = &ctx->nodes[i];
         uint32_t ep = 0u;
-        if (n->kind == SLP_NODE_LOAD || n->kind == SLP_NODE_OP) {
+        if (n->kind == SLP_NODE_LOAD) {
+            uint32_t min_p = n->pos[0];
+            for (uint32_t k = 1u; k < n->vf; ++k) {
+                if (n->pos[k] < min_p) min_p = n->pos[k];
+            }
+            ep = min_p;
+            const PirInst *ld0 = &ctx->fn->insts.data[n->insts[0]];
+            if (ld0->operand_count >= 1u && ld0->operands[0].kind == PIR_OPER_VAL &&
+                ld0->operands[0].u.val < ctx->nvals) {
+                int32_t pdp = ctx->val_def_pos[ld0->operands[0].u.val];
+                if (pdp >= 0 && (uint32_t)pdp > ep) ep = (uint32_t)pdp;
+            }
+        } else if (slp_node_has_insts(n->kind)) {
             for (uint32_t k = 0u; k < n->vf; ++k) {
                 if (n->pos[k] > ep) ep = n->pos[k];
             }
+        } else if (n->kind == SLP_NODE_PARTIAL_FNEG) {
+            for (uint32_t k = 0u; k < n->vf; ++k) {
+                if (n->lane_mask[k] && n->pos[k] > ep) ep = n->pos[k];
+            }
+        } else if (n->kind == SLP_NODE_SHUF) {
+            ep = 0u; /* derived from child emit_pos in fixpoint loop */
         } else {
             for (uint32_t k = 0u; k < n->vf; ++k) {
                 if (n->lanes[k].kind == PIR_OPER_VAL && n->lanes[k].u.val < ctx->nvals) {
@@ -571,6 +815,19 @@ static bool slp_compute_schedule_and_cost(SlpCtx *ctx, const int32_t *root_ids, 
             sc_cost += n->vf * w;
             vc_cost += w;
             vec_work_nodes++;
+        } else if (n->kind == SLP_NODE_ALTOP) {
+            sc_cost += n->vf;
+            vc_cost += 2u; /* fneg + shuffle + fadd (fast bitwise sign flip) */
+            vec_work_nodes++;
+        } else if (n->kind == SLP_NODE_PARTIAL_FNEG) {
+            uint32_t nneg = 0u;
+            for (uint32_t k = 0u; k < n->vf; ++k) {
+                if (n->lane_mask[k]) nneg++;
+            }
+            sc_cost += nneg;
+            vc_cost += 2u; /* fneg + shuffle */
+        } else if (n->kind == SLP_NODE_SHUF) {
+            vc_cost += 1u;
         }
 
         if (n->kind == SLP_NODE_SPLAT || n->kind == SLP_NODE_GATHER) {
@@ -584,8 +841,9 @@ static bool slp_compute_schedule_and_cost(SlpCtx *ctx, const int32_t *root_ids, 
             }
             continue;
         }
-        if (n->kind != SLP_NODE_OP && n->kind != SLP_NODE_LOAD) continue;
+        if (!slp_node_has_insts(n->kind) && n->kind != SLP_NODE_PARTIAL_FNEG) continue;
         for (uint32_t k = 0u; k < n->vf; ++k) {
+            if (n->kind == SLP_NODE_PARTIAL_FNEG && !n->lane_mask[k]) continue;
             PirValueId lv = ctx->fn->insts.data[n->insts[k]].results[0];
             /* Count how many uses of lv are inside replaced/in-tree instructions. */
             uint32_t in_uses = 0u;
@@ -671,6 +929,74 @@ static PirValueId slp_emit_node_rec(SlpCtx *ctx, int32_t nid, PirInstIdVec *out,
         vld.operands[0]   = p0;
         vld.results[0]    = vv;
         pir_fn_append_inst(ctx->fn, out, vld);
+    } else if (n->kind == SLP_NODE_SHUF) {
+        vv = pir_fn_new_val(ctx->mod, ctx->fn, "slp_sh", n->vec_ty, ctx->bid, PIR_INVALID_ID, 0u);
+        PirInst sh = pir_make_inst(PIR_OP_SHUFFLE, n->vec_ty, sline, sloc);
+        sh.operand_count = 2u;
+        sh.operands      = pir_alloc_ops(ctx->mod, 2u);
+        sh.operands[0]   = pir_op_val(cvals[0], n->vec_ty);
+        sh.operands[1]   = pir_op_val(cvals[0], n->vec_ty);
+        sh.shuffle_len   = (uint8_t)n->vf;
+        sh.shuffle_mask  = (uint8_t *)pir_arena_alloc(&ctx->mod->arena, n->vf);
+        for (uint32_t k = 0u; k < n->vf; ++k) sh.shuffle_mask[k] = n->lane_mask[k];
+        sh.results[0]    = vv;
+        pir_fn_append_inst(ctx->fn, out, sh);
+    } else if (n->kind == SLP_NODE_PARTIAL_FNEG) {
+        PirValueId vneg = pir_fn_new_val(ctx->mod, ctx->fn, "slp_ng", n->vec_ty, ctx->bid, PIR_INVALID_ID, 0u);
+        PirInst ng = pir_make_inst(PIR_OP_FNEG, n->vec_ty, sline, sloc);
+        ng.operand_count = 1u;
+        ng.operands      = pir_alloc_ops(ctx->mod, 1u);
+        ng.operands[0]   = pir_op_val(cvals[0], n->vec_ty);
+        ng.results[0]    = vneg;
+        pir_fn_append_inst(ctx->fn, out, ng);
+
+        vv = pir_fn_new_val(ctx->mod, ctx->fn, "slp_pn", n->vec_ty, ctx->bid, PIR_INVALID_ID, 0u);
+        PirInst sh = pir_make_inst(PIR_OP_SHUFFLE, n->vec_ty, sline, sloc);
+        sh.operand_count = 2u;
+        sh.operands      = pir_alloc_ops(ctx->mod, 2u);
+        sh.operands[0]   = pir_op_val(cvals[0], n->vec_ty);
+        sh.operands[1]   = pir_op_val(vneg, n->vec_ty);
+        sh.shuffle_len   = (uint8_t)n->vf;
+        sh.shuffle_mask  = (uint8_t *)pir_arena_alloc(&ctx->mod->arena, n->vf);
+        for (uint32_t k = 0u; k < n->vf; ++k) {
+            sh.shuffle_mask[k] = (uint8_t)(n->lane_mask[k] ? (n->vf + k) : k);
+        }
+        sh.results[0] = vv;
+        pir_fn_append_inst(ctx->fn, out, sh);
+    } else if (n->kind == SLP_NODE_ALTOP) {
+        uint32_t aln = ctx->fn->insts.data[n->insts[0]].src_line;
+        uint32_t alc = ctx->fn->insts.data[n->insts[0]].loc_idx;
+        PirValueId vneg = pir_fn_new_val(ctx->mod, ctx->fn, "slp_ng", n->vec_ty, ctx->bid, PIR_INVALID_ID, 0u);
+        PirInst ng = pir_make_inst(PIR_OP_FNEG, n->vec_ty, aln, alc);
+        ng.operand_count = 1u;
+        ng.operands      = pir_alloc_ops(ctx->mod, 1u);
+        ng.operands[0]   = pir_op_val(cvals[1], n->vec_ty);
+        ng.results[0]    = vneg;
+        pir_fn_append_inst(ctx->fn, out, ng);
+
+        PirValueId vrhs = pir_fn_new_val(ctx->mod, ctx->fn, "slp_as", n->vec_ty, ctx->bid, PIR_INVALID_ID, 0u);
+        PirInst sh = pir_make_inst(PIR_OP_SHUFFLE, n->vec_ty, aln, alc);
+        sh.operand_count = 2u;
+        sh.operands      = pir_alloc_ops(ctx->mod, 2u);
+        sh.operands[0]   = pir_op_val(cvals[1], n->vec_ty);
+        sh.operands[1]   = pir_op_val(vneg, n->vec_ty);
+        sh.shuffle_len   = (uint8_t)n->vf;
+        sh.shuffle_mask  = (uint8_t *)pir_arena_alloc(&ctx->mod->arena, n->vf);
+        for (uint32_t k = 0u; k < n->vf; ++k) {
+            sh.shuffle_mask[k] = (uint8_t)(n->lane_mask[k] ? (n->vf + k) : k);
+        }
+        sh.results[0] = vrhs;
+        pir_fn_append_inst(ctx->fn, out, sh);
+
+        vv = pir_fn_new_val(ctx->mod, ctx->fn, "slp_ao", n->res_vec_ty, ctx->bid, PIR_INVALID_ID, 0u);
+        PirInst vi = pir_make_inst(PIR_OP_FADD, n->vec_ty, aln, alc);
+        vi.flags         = n->flags;
+        vi.operand_count = 2u;
+        vi.operands      = pir_alloc_ops(ctx->mod, 2u);
+        vi.operands[0]   = pir_op_val(cvals[0], n->vec_ty);
+        vi.operands[1]   = pir_op_val(vrhs, n->vec_ty);
+        vi.results[0]    = vv;
+        pir_fn_append_inst(ctx->fn, out, vi);
     } else {
         const PirInst *i0 = &ctx->fn->insts.data[n->insts[0]];
         vv = pir_fn_new_val(ctx->mod, ctx->fn, "slp_op", n->res_vec_ty, ctx->bid, PIR_INVALID_ID, 0u);
@@ -689,8 +1015,9 @@ static PirValueId slp_emit_node_rec(SlpCtx *ctx, int32_t nid, PirInstIdVec *out,
     n->vec_val = vv;
     n->emitted = true;
 
-    if (n->kind == SLP_NODE_OP || n->kind == SLP_NODE_LOAD) {
+    if (slp_node_has_insts(n->kind) || n->kind == SLP_NODE_PARTIAL_FNEG) {
         for (uint32_t k = 0u; k < n->vf; ++k) {
+            if (n->kind == SLP_NODE_PARTIAL_FNEG && !n->lane_mask[k]) continue;
             if (lane_ext[(uint32_t)nid * SLP_MAX_VF + k]) {
                 PirValueId old_v = ctx->fn->insts.data[n->insts[k]].results[0];
                 PirValueId ev = pir_fn_new_val(ctx->mod, ctx->fn, "slp_ex", n->scalar_ty,
@@ -836,7 +1163,7 @@ static bool slp_commit_block(SlpCtx *ctx, const int32_t *root_ids, uint32_t nroo
     return true;
 }
 
-static bool slp_try_store_seeds(SlpCtx *ctx) {
+static bool slp_try_store_seeds_width(SlpCtx *ctx, bool allow_v2f32) {
     const PirBlock *blk = &ctx->fn->blocks.data[ctx->bid];
 
     for (uint32_t p0 = 0u; p0 < ctx->ninst; ++p0) {
@@ -847,7 +1174,15 @@ static bool slp_try_store_seeds(SlpCtx *ctx) {
         }
         uint32_t vf = 0u, eb = 0u;
         PirVecType vt = PIR_VEC_NONE;
-        if (!slp_vec_for_scalar(ctx->target, s0->ty, &vf, &eb, &vt)) continue;
+        if (allow_v2f32) {
+            if (s0->ty.kind != PIR_TYPE_SCALAR || s0->ty.u.scalar != PIR_SCALAR_F32 ||
+                !ctx->target || !ctx->target->caps.has_hw_vec_f32) {
+                continue;
+            }
+            vf = 2u; eb = 4u; vt = PIR_VEC_V2F32;
+        } else {
+            if (!slp_vec_for_scalar(ctx->target, s0->ty, &vf, &eb, &vt)) continue;
+        }
 
         SlpAddr a0;
         if (!slp_decompose_addr(ctx->mod, ctx->fn, s0->operands[1], &a0)) continue;
@@ -942,6 +1277,11 @@ static bool slp_try_store_seeds(SlpCtx *ctx) {
                                 sptrs[0], min_al, PIR_INVALID_ID, PIR_OP_ADD, PIR_FLAG_NONE);
     }
     return false;
+}
+
+static bool slp_try_store_seeds(SlpCtx *ctx) {
+    if (slp_try_store_seeds_width(ctx, false)) return true;
+    return slp_try_store_seeds_width(ctx, true);
 }
 
 /* Collect leaves of an associative ADD / FADD [fast] tree rooted at `val` inside block `bid`.

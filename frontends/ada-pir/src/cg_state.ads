@@ -456,6 +456,7 @@ package Cg_State is
       Ptr_Bytes        : Natural := 8;
       Ptr_Align        : Natural := 8;
       Max_Scalar_Align : Natural := 8;
+      Is_Big_Endian    : Boolean := False;
       Has_Hw_Fma       : Boolean := False;
       Enable_Checks    : Boolean := True;
       Emit_Main     : Boolean := True;
@@ -554,6 +555,10 @@ package Cg_State is
    -- Target layout & alignment helpers (matching pirc target ABI rules)
    function Target_Ptr_Bytes (Ctx : Context) return Natural;
    function Target_Ptr_Align (Ctx : Context) return Natural;
+   function Target_Is_Big_Endian (Ctx : Context) return Boolean;
+   function Array_Stack_Buf_Limit (Ctx : Context) return Natural;
+   function Small_Packed_Word_Bytes (Ctx : Context; TI : Type_Info) return Natural;
+   function Has_Inline_Attr (ID : TREE) return Boolean;
    function Target_Scalar_Align (Ctx : Context; Nat_Bytes : Natural) return Natural;
    function Target_Align_For_Type (Ctx : Context; Pir_Type : String) return Natural;
    function Target_Arr_Desc_Size (Ctx : Context) return Natural;

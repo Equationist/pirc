@@ -1432,12 +1432,23 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
         }
 
+        case MI_X64_PSLLW_I:
+        case MI_X64_PSLLD_I:
+        case MI_X64_PSLLQ_I:
+        case MI_X64_PSRLW_I:
+        case MI_X64_PSRLD_I:
+        case MI_X64_PSRLQ_I:
         case MI_X64_PSRAW_I:
         case MI_X64_PSRAD_I: {
             uint32_t d = rnum(ins->ops[0].u.preg);
-            uint8_t op = (ins->op == MI_X64_PSRAW_I) ? 0x71u : 0x72u;
+            bool is_w = (ins->op == MI_X64_PSLLW_I || ins->op == MI_X64_PSRLW_I || ins->op == MI_X64_PSRAW_I);
+            bool is_q = (ins->op == MI_X64_PSLLQ_I || ins->op == MI_X64_PSRLQ_I);
+            uint8_t op = is_w ? 0x71u : (is_q ? 0x73u : 0x72u);
+            uint32_t ext = (ins->op == MI_X64_PSLLW_I || ins->op == MI_X64_PSLLD_I || ins->op == MI_X64_PSLLQ_I) ? 6u
+                         : (ins->op == MI_X64_PSRLW_I || ins->op == MI_X64_PSRLD_I || ins->op == MI_X64_PSRLQ_I) ? 2u
+                         : 4u;
             if (w == 64u) {
-                emit_evex(ctx, 1u, 1u, 2u, false, 0u, d, 0u, d);
+                emit_evex(ctx, 1u, 1u, 2u, is_q, 0u, d, 0u, d);
             } else if (w == 32u || use_vex) {
                 emit_vex3(ctx, 1u, 1u, w == 32u, false, 0u, d, 0u, d);
             } else {
@@ -1446,7 +1457,7 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 b1(ctx, 0x0Fu);
             }
             b1(ctx, op);
-            emit_modrm_reg(ctx, 4u, d);
+            emit_modrm_reg(ctx, ext, d);
             b1(ctx, ins->aux_width);
             return true;
         }
@@ -1701,8 +1712,10 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 enc_mov_rr(ctx, 8u, 10u, vr);
                 enc_alu_rr(ctx, 0x28u, 0x29u, 8u, 10u, 11u);
             }
-            enc_alu_ri(ctx, 7u, 8u, idx_r, (int64_t)(jt->num_entries - 1u));
-            enc_jcc_block(ctx, MCOND_HI, x64_redir(ctx, jt->default_blk));
+            if (!jt->skip_bounds_check) {
+                enc_alu_ri(ctx, 7u, 8u, idx_r, (int64_t)(jt->num_entries - 1u));
+                enc_jcc_block(ctx, MCOND_HI, x64_redir(ctx, jt->default_blk));
+            }
             /* lea r11, [rip + JT_jtid] (resolved in-section via X64_FIX_JT_RIP!) */
             emit_rex(ctx, true, 11u, 0u, 0u, false);
             b1(ctx, 0x8Du); b1(ctx, (uint8_t)(((11u & 7u) << 3u) | 5u));

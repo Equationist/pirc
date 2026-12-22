@@ -1064,9 +1064,21 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             return;
         }
 
+        case MI_X64_PSLLW_I:
+        case MI_X64_PSLLD_I:
+        case MI_X64_PSLLQ_I:
+        case MI_X64_PSRLW_I:
+        case MI_X64_PSRLD_I:
+        case MI_X64_PSRLQ_I:
         case MI_X64_PSRAW_I:
         case MI_X64_PSRAD_I: {
-            const char *m = (ins->op == MI_X64_PSRAW_I) ? "psraw" : "psrad";
+            const char *m = (ins->op == MI_X64_PSLLW_I) ? "psllw"
+                          : (ins->op == MI_X64_PSLLD_I) ? "pslld"
+                          : (ins->op == MI_X64_PSLLQ_I) ? "psllq"
+                          : (ins->op == MI_X64_PSRLW_I) ? "psrlw"
+                          : (ins->op == MI_X64_PSRLD_I) ? "psrld"
+                          : (ins->op == MI_X64_PSRLQ_I) ? "psrlq"
+                          : (ins->op == MI_X64_PSRAW_I) ? "psraw" : "psrad";
             fmt_vec_reg(x0, sizeof(x0), ins->ops[0].u.preg, ins->width);
             if (ins->width == 64u || ins->width == 32u || use_vex) {
                 fprintf(out, "\tv%s %s, %s, %u\n", m, x0, x0, (unsigned)ins->aux_width);
@@ -1332,8 +1344,10 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                 fprintf(out, "\tmov r10, %s\n", vr);
                 fprintf(out, "\tsub r10, r11\n");
             }
-            fprintf(out, "\tcmp %s, %u\n", idx_r, jt->num_entries - 1u);
-            fprintf(out, "\tja %sBB%u_%u\n", lp, mf->fn_index, redir_blk(ctx, jt->default_blk));
+            if (!jt->skip_bounds_check) {
+                fprintf(out, "\tcmp %s, %u\n", idx_r, jt->num_entries - 1u);
+                fprintf(out, "\tja %sBB%u_%u\n", lp, mf->fn_index, redir_blk(ctx, jt->default_blk));
+            }
             fprintf(out, "\tlea r11, [rip + %sJT%u_%u]\n", lp, mf->fn_index, jtid);
             fprintf(out, "\tmovsxd r10, dword ptr [r11 + %s*4]\n", idx_r);
             fprintf(out, "\tadd r10, r11\n");
@@ -1387,9 +1401,11 @@ static bool x64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
 
     ctx->fp_pool.len = 0u;
     PirDwarfLocState loc_st = { 0u, false };
-    bool emit_cfi = (!mf->omit_fp && pir_asm_obj_format(target) != PIR_OBJ_COFF);
+    bool emit_cfi = (pir_asm_obj_format(target) != PIR_OBJ_COFF);
     bool cfi_push_emitted = false;
     bool cfi_fp_emitted   = false;
+    uint64_t cfi_cfa_off  = 8u;
+    bool cfi_pro_active   = mf->omit_fp;
     for (uint32_t b = 0u; b < nblks; ++b) {
         if (blk_skip[b]) continue;
         const MBlock *blk = &mf->blocks.data[b];
@@ -1430,18 +1446,35 @@ static bool x64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
             pir_asm_emit_dwarf_loc(out, mod, fn, &loc_st, ins->loc_idx);
             emit_inst(ctx, mf, ins);
             if (emit_cfi) {
-                if (!cfi_push_emitted && ins->op == MI_X64_PUSH &&
-                    ins->op_count >= 1u && ins->ops[0].kind == MOP_PREG &&
-                    ins->ops[0].u.preg == X64_RBP) {
-                    fputs("\t.cfi_def_cfa_offset 16\n", out);
-                    fputs("\t.cfi_offset rbp, -16\n", out);
-                    cfi_push_emitted = true;
-                } else if (cfi_push_emitted && !cfi_fp_emitted &&
-                           ins->op == MI_X64_MOV_RSP && ins->aux_id == 0u &&
-                           ins->op_count >= 1u && ins->ops[0].kind == MOP_PREG &&
-                           ins->ops[0].u.preg == X64_RBP) {
-                    fputs("\t.cfi_def_cfa_register rbp\n", out);
-                    cfi_fp_emitted = true;
+                if (!mf->omit_fp) {
+                    if (!cfi_push_emitted && ins->op == MI_X64_PUSH &&
+                        ins->op_count >= 1u && ins->ops[0].kind == MOP_PREG &&
+                        ins->ops[0].u.preg == X64_RBP) {
+                        fputs("\t.cfi_def_cfa_offset 16\n", out);
+                        fputs("\t.cfi_offset rbp, -16\n", out);
+                        cfi_push_emitted = true;
+                    } else if (cfi_push_emitted && !cfi_fp_emitted &&
+                               ins->op == MI_X64_MOV_RSP && ins->aux_id == 0u &&
+                               ins->op_count >= 1u && ins->ops[0].kind == MOP_PREG &&
+                               ins->ops[0].u.preg == X64_RBP) {
+                        fputs("\t.cfi_def_cfa_register rbp\n", out);
+                        cfi_fp_emitted = true;
+                    }
+                } else if (cfi_pro_active && b == mf->x64_prologue_blk) {
+                    if (ins->op == MI_X64_PUSH && ins->op_count >= 1u &&
+                        ins->ops[0].kind == MOP_PREG) {
+                        cfi_cfa_off += 8u;
+                        fprintf(out, "\t.cfi_def_cfa_offset %" PRIu64 "\n", cfi_cfa_off);
+                        fprintf(out, "\t.cfi_offset %s, -%" PRIu64 "\n",
+                                gp_name(ins->ops[0].u.preg, 8u), cfi_cfa_off);
+                    } else if (ins->op == MI_X64_SUB_RI && ins->op_count >= 2u &&
+                               ins->ops[0].kind == MOP_PREG && ins->ops[0].u.preg == X64_RSP &&
+                               ins->ops[1].kind == MOP_IMM && ins->ops[1].u.imm > 0) {
+                        cfi_cfa_off += (uint64_t)ins->ops[1].u.imm;
+                        fprintf(out, "\t.cfi_def_cfa_offset %" PRIu64 "\n", cfi_cfa_off);
+                    } else if (ins->op != MI_NOP) {
+                        cfi_pro_active = false;
+                    }
                 }
             }
         }

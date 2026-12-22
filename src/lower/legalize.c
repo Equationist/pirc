@@ -1308,6 +1308,12 @@ static bool op_is_native_scalar(const PirTargetSpec *target, PirOpcode op, PirTy
     const PirBackendCaps *c = &target->caps;
     uint8_t max_int = (c->max_int_bits > 0u) ? c->max_int_bits : 64u;
     if (op == PIR_OP_ROTL || op == PIR_OP_ROTR) {
+        /* Wide rotates (ty_bits > max_int_bits, e.g. i64 on 32-bit or i32 on 16-bit) are
+         * lowered directly by wide_int.c into compact half-width shift/or/swap sequences. */
+        if ((ty.u.scalar == PIR_SCALAR_I64 && max_int < 64u) ||
+            (ty.u.scalar == PIR_SCALAR_I32 && max_int < 32u)) {
+            return true;
+        }
         return c->has_hw_rot &&
                (((ty.u.scalar == PIR_SCALAR_I8 || ty.u.scalar == PIR_SCALAR_I16) && max_int == 16u) ||
                 (ty.u.scalar == PIR_SCALAR_I32 && max_int >= 32u) ||

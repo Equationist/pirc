@@ -24,10 +24,13 @@ package Cg_Expr is
       NDims         : Natural := 0;
       First_Regs    : Str_Array_4;
       Last_Regs     : Str_Array_4;
-      Is_Bit_Packed : Boolean := False;
-      Bit_Idx_Reg   : Unbounded_String;
-      Rec_Ptr       : Unbounded_String;
-      Rec_Type      : TREE := (0, 0, 0);
+      Is_Bit_Packed   : Boolean := False;
+      Bit_Idx_Reg     : Unbounded_String;
+      Packed_Word_B   : Natural := 0;
+      Has_Static_Len1 : Boolean := False;
+      Static_Len1     : Integer_64 := 0;
+      Rec_Ptr         : Unbounded_String;
+      Rec_Type        : TREE := (0, 0, 0);
    end record;
 
    -- Evaluate an expression (produces a scalar value, composite pointer, or slice descriptor)
@@ -259,28 +262,36 @@ package Cg_Expr is
 
    -- Canonical bit-packed pragma Pack Boolean array helpers (LSB-first, 1 bit per element)
    function Emit_Bit_Load
-     (Ctx         : Context;
-      Base_Ptr    : String;
-      Bit_Idx_I64 : String) return String;
+     (Ctx           : Context;
+      Base_Ptr      : String;
+      Bit_Idx_I64   : String;
+      Packed_Word_B : Natural := 0;
+      Align         : Natural := 1) return String;
 
    function Emit_Bit_Load_Typed
-     (Ctx         : Context;
-      Base_Ptr    : String;
-      Bit_Idx_I64 : String;
-      Dst_Pir     : String) return String;
+     (Ctx           : Context;
+      Base_Ptr      : String;
+      Bit_Idx_I64   : String;
+      Dst_Pir       : String;
+      Packed_Word_B : Natural := 0;
+      Align         : Natural := 1) return String;
 
    procedure Emit_Bit_Store
-     (Ctx         : Context;
-      Base_Ptr    : String;
-      Bit_Idx_I64 : String;
-      Val_I8      : String);
+     (Ctx           : Context;
+      Base_Ptr      : String;
+      Bit_Idx_I64   : String;
+      Val_I8        : String;
+      Packed_Word_B : Natural := 0;
+      Align         : Natural := 1);
 
    procedure Emit_Bit_Store_Typed
-     (Ctx         : Context;
-      Base_Ptr    : String;
-      Bit_Idx_I64 : String;
-      Val_Reg     : String;
-      Val_Pir     : String);
+     (Ctx           : Context;
+      Base_Ptr      : String;
+      Bit_Idx_I64   : String;
+      Val_Reg       : String;
+      Val_Pir       : String;
+      Packed_Word_B : Natural := 0;
+      Align         : Natural := 1);
 
    function Emit_Packed_Byte_Size
      (Ctx            : Context;
@@ -356,9 +367,10 @@ package Cg_Expr is
    -- Unified scalar writable target (DN_CONVERSION chains, bitfields, SM_REP enums, variant checks, pragma Shared)
    type Tree_Arr_8 is array (1 .. 8) of TREE;
    type Scalar_Target is record
-      Is_BF       : Boolean := False;
-      Is_Bit_Elem : Boolean := False;
-      Is_Shared   : Boolean := False;
+      Is_BF         : Boolean := False;
+      Is_Bit_Elem   : Boolean := False;
+      Packed_Word_B : Natural := 0;
+      Is_Shared     : Boolean := False;
       Dst_Ptr     : Unbounded_String;
       Bit_Idx_Reg : Unbounded_String;
       BF_FE       : Field_Entry;

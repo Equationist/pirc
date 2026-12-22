@@ -366,20 +366,19 @@ static void mips32_resolve_addr(Mips32ISelCtx *c, const PirOperand *op,
             *out_slot = c->alloca_slot[v];
             return;
         }
-        const PirInst *def = c->val_def ? c->val_def[v] : NULL;
-        if (def && def->op == PIR_OP_PTR_ADD && def->operands[1].kind == PIR_OPER_IMM_INT) {
-            int32_t off = (int32_t)pir_isel_eval_imm_u32(&def->operands[1]);
-            if (def->operands[0].kind == PIR_OPER_VAL && c->alloca_slot &&
-                c->alloca_slot[def->operands[0].u.val] != UINT32_MAX && fits_simm16(off)) {
-                *out_slot = c->alloca_slot[def->operands[0].u.val];
-                *out_off  = (int64_t)off;
+        PirIselConstPtrChain chain;
+        pir_isel_trace_const_ptr_chain(c->fn, NULL, NULL, v,
+                                       -32768, 32767, NULL, NULL, NULL, &chain);
+        if (chain.steps > 0u) {
+            if (c->alloca_slot && c->alloca_slot[chain.base_val] != UINT32_MAX) {
+                *out_slot = c->alloca_slot[chain.base_val];
+                *out_off  = chain.disp;
                 return;
             }
-            if (def->operands[0].kind == PIR_OPER_VAL && fits_simm16(off)) {
-                *out_base = mat_op(c, &def->operands[0], loc);
-                *out_off  = (int64_t)off;
-                return;
-            }
+            const PirOperand *bop = &c->fn->insts.data[chain.chain_iids[chain.steps - 1u]].operands[0];
+            *out_base = mat_op(c, bop, loc);
+            *out_off  = chain.disp;
+            return;
         }
     }
     *out_base = mat_op(c, op, loc);
@@ -2123,12 +2122,13 @@ static void mips32_prescan_fusion(Mips32ISelCtx *c) {
     c->val_u16_bounded = (uint8_t *)calloc(nv, sizeof(uint8_t));
     bool *addr_taken     = (bool *)calloc(nv, sizeof(bool));
     bool *used_by_ptradd = (bool *)calloc(nv, sizeof(bool));
-    uint32_t *ptr_folded = (uint32_t *)calloc(ni, sizeof(uint32_t));
+    uint32_t *ptr_folded  = (uint32_t *)calloc(ni, sizeof(uint32_t));
+    uint8_t  *val_is_base = (uint8_t *)calloc(nv, sizeof(uint8_t));
     uint32_t *val_def_pos = (uint32_t *)calloc(nv, sizeof(uint32_t));
-    PirValueId *alias    = (PirValueId *)malloc(nv * sizeof(PirValueId));
+    PirValueId *alias     = (PirValueId *)malloc(nv * sizeof(PirValueId));
     if (!c->val_def || !c->val_def_blk || !c->use_count || !c->skip_inst ||
         !c->load_signed_ext || !c->val_demanded || !c->ext_elided || !c->val_u16_bounded ||
-        !addr_taken || !used_by_ptradd || !ptr_folded || !val_def_pos || !alias) abort();
+        !addr_taken || !used_by_ptradd || !ptr_folded || !val_is_base || !val_def_pos || !alias) abort();
 
     for (uint32_t v = 0u; v < nv; ++v) {
         alias[v] = (c->ia.val_alias && v < c->ia.nv) ? c->ia.val_alias[v] : v;
@@ -2540,11 +2540,15 @@ static void mips32_prescan_fusion(Mips32ISelCtx *c) {
                 const PirOperand *pop = (ins->op == PIR_OP_LOAD) ? &ins->operands[0] : &ins->operands[1];
                 if (pop->kind == PIR_OPER_VAL && pop->u.val < nv) {
                     PirValueId pv = mips32_canon_val(alias, pop->u.val);
-                    const PirInst *pdef = c->val_def[pv];
-                    if (pdef && pdef->op == PIR_OP_PTR_ADD && pdef->operands[0].kind == PIR_OPER_VAL &&
-                        pdef->operands[1].kind == PIR_OPER_IMM_INT &&
-                        fits_simm16((int32_t)pir_isel_eval_imm_u32(&pdef->operands[1]))) {
-                        ptr_folded[(uint32_t)(pdef - fn->insts.data)]++;
+                    PirIselConstPtrChain chain;
+                    pir_isel_trace_const_ptr_chain(fn, alias, NULL, pv,
+                                                   -32768, 32767, NULL, NULL, NULL, &chain);
+                    if (chain.steps > 0u) {
+                        PirInstId piid = chain.chain_iids[0];
+                        ptr_folded[piid]++;
+                        if (chain.base_val < nv && (!c->alloca_slot || c->alloca_slot[chain.base_val] == UINT32_MAX)) {
+                            val_is_base[chain.base_val] = 1u;
+                        }
                     }
                 }
             }
@@ -2586,14 +2590,28 @@ static void mips32_prescan_fusion(Mips32ISelCtx *c) {
         }
     }
 
-    /* Suppress PTR_ADD whose every use folded into aligned LOAD/STORE (including multi-use!). */
-    for (uint32_t idx = 0u; idx < ni; ++idx) {
-        if (c->skip_inst[idx]) continue;
-        const PirInst *ins = &fn->insts.data[idx];
-        if (ins->op == PIR_OP_PTR_ADD && ins->results[0] != PIR_INVALID_ID && ins->results[0] < nv &&
-            c->use_count[ins->results[0]] > 0u && ptr_folded[idx] == c->use_count[ins->results[0]]) {
-            c->skip_inst[idx] = true;
+    /* Suppress PTR_ADD chain whose every use folded into aligned LOAD/STORE (including multi-use!). */
+    for (uint32_t pass = 0u; pass < 8u; ++pass) {
+        bool prog = false;
+        for (uint32_t idx = 0u; idx < ni; ++idx) {
+            if (c->skip_inst[idx]) continue;
+            const PirInst *ins = &fn->insts.data[idx];
+            if (ins->op == PIR_OP_PTR_ADD && ins->results[0] != PIR_INVALID_ID && ins->results[0] < nv &&
+                !val_is_base[ins->results[0]] &&
+                c->use_count[ins->results[0]] > 0u && ptr_folded[idx] == c->use_count[ins->results[0]]) {
+                c->skip_inst[idx] = true;
+                prog = true;
+                if (ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < nv &&
+                    ins->operands[1].kind == PIR_OPER_IMM_INT) {
+                    PirValueId bv = mips32_canon_val(alias, ins->operands[0].u.val);
+                    if (c->val_def[bv] && c->val_def[bv]->op == PIR_OP_PTR_ADD) {
+                        uint32_t bi = (uint32_t)(c->val_def[bv] - fn->insts.data);
+                        ptr_folded[bi]++;
+                    }
+                }
+            }
         }
+        if (!prog) break;
     }
 
     /* Suppress dead PIR_OP_CONST whose uses were all folded away. */
@@ -2610,6 +2628,7 @@ static void mips32_prescan_fusion(Mips32ISelCtx *c) {
     free(addr_taken);
     free(used_by_ptradd);
     free(ptr_folded);
+    free(val_is_base);
     free(val_def_pos);
     free(alias);
 }

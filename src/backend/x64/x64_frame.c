@@ -653,7 +653,9 @@ static void x64_cisc_fold_block(MBlock *blk) {
 static bool x64_sw_is_cs_gp(MPReg p, const void *ctx) {
     bool is_win64 = *(const bool *)ctx;
     if (x64_is_fp_preg(p)) return false;
-    if (p == X64_RBX || p == X64_R12 || p == X64_R13 || p == X64_R14 || p == X64_R15) return true;
+    if (p == X64_RBX || p == X64_RBP || p == X64_R12 || p == X64_R13 || p == X64_R14 || p == X64_R15) {
+        return true;
+    }
     if (is_win64 && (p == X64_RSI || p == X64_RDI)) return true;
     return false;
 }
@@ -748,12 +750,12 @@ static bool x64_sw_reject_func_inst(const MInst *ins) {
             strncmp(ins->ops[1].u.sym.name, "__pir_lsda_", 11) == 0);
 }
 
-static bool x64_try_shrink_wrap(MFunc *mf, bool omit_fp, bool has_dbg, bool is_win64,
-                                bool need_stack_realign, int probe_mode,
+static bool x64_try_shrink_wrap(MFunc *mf, bool use_red_zone, bool has_prologue, bool has_dbg,
+                                bool is_win64, bool need_stack_realign, int probe_mode,
                                 uint32_t *out_prologue_blk, uint32_t *out_first_early_blk) {
     *out_prologue_blk    = 0u;
     *out_first_early_blk = UINT32_MAX;
-    if (omit_fp || has_dbg || mf->dbg_vars.len > 0u || need_stack_realign ||
+    if (use_red_zone || !has_prologue || has_dbg || mf->dbg_vars.len > 0u || need_stack_realign ||
         probe_mode != 0 || mf->is_variadic || mf->has_alloca_dyn ||
         mf->has_returns_twice_call || mf->x64_uses_wide_vec || mf->x64_ret_wide_vec ||
         mf->max_out_args_align > 16u || mf->blocks.len < 2u) {
@@ -789,6 +791,63 @@ static bool x64_try_shrink_wrap(MFunc *mf, bool omit_fp, bool has_dbg, bool is_w
     return pir_frame_try_shrink_wrap(mf, &spec, out_prologue_blk, out_first_early_blk);
 }
 
+bool pir_x64_can_omit_fp(const MFunc *mf) {
+    if (!mf || !mf->target || mf->target->arch != PIR_ARCH_X86_64) return false;
+    if (mf->target->caps.unwind_model == PIR_UNWIND_TABLE) return false;
+    if (mf->has_alloca_dyn || mf->is_variadic || mf->has_returns_twice_call) return false;
+    if (mf->pir_fn && (mf->pir_fn->attrs & PIR_FATTR_RETURNS_TWICE) != 0u) return false;
+    if (mf->pir_fn && mf->pir_fn->dbg_id != PIR_INVALID_ID) return false;
+    if (mf->dbg_vars.len > 0u) return false;
+    if (mf->max_out_args_align > 16u || mf->x64_uses_wide_vec || mf->x64_ret_wide_vec) return false;
+    for (uint32_t i = 0u; i < mf->slots.len; ++i) {
+        if (mf->slots.data[i].align > 16u) return false;
+    }
+    for (uint32_t v = 0u; v < mf->vregs.len; ++v) {
+        if (mf->vregs.data[v].byte_size > 16u) return false;
+    }
+    for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
+        const MBlock *blk = &mf->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const MInst *ins = &blk->insts.data[j];
+            if (ins->op == MI_X64_MOV_RSP || ins->op == MI_VA_START) return false;
+            if ((ins->op == MI_X64_CALL || ins->op == MI_X64_CALL_IND) && ins->aux_id != 0u) {
+                return false;
+            }
+            if (ins->op == MI_X64_SYM_ADDR && ins->op_count >= 2u &&
+                ins->ops[1].kind == MOP_SYM && ins->ops[1].u.sym.name &&
+                strncmp(ins->ops[1].u.sym.name, "__pir_lsda_", 11) == 0) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool x64_td_forbid_disp(const MInst *ins) {
+    return ins->op == MI_X64_CALL || ins->op == MI_X64_CALL_IND ||
+           ins->op == MI_X64_RET || ins->op == MI_X64_TAIL_JMP ||
+           ins->op == MI_X64_TAIL_JMP_IND || ins->op == MI_X64_UD2 ||
+           ins->op == MI_X64_TLS_ADDR;
+}
+
+static bool x64_td_forbid_guard(const MInst *ins) {
+    return x64_td_forbid_disp(ins) ||
+           ins->op == MI_X64_UCOMISS || ins->op == MI_X64_UCOMISD ||
+           ins->op == MI_X64_FP_RM || ins->op == MI_X64_FP_RM_IDX;
+}
+
+static bool x64_td_is_cond_br(const MInst *ins, uint32_t *tgt_op_idx) {
+    if (ins->op == MI_X64_JCC && ins->op_count == 2u && ins->ops[1].kind == MOP_BLOCK) {
+        if (tgt_op_idx) *tgt_op_idx = 1u;
+        return true;
+    }
+    return false;
+}
+
+static void x64_td_invert_cond_br(MInst *ins) {
+    ins->ops[0] = mop_cond(pir_asm_invert_cond(ins->ops[0].u.cond));
+}
+
 bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
     (void)diag;
     bool is_darwin      = (mf->target->os == PIR_OS_MACOS);
@@ -801,12 +860,14 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                             strstr(mf->target->triple, "gnu") != NULL));
     const char *win_chkstk_sym = is_mingw ? "___chkstk_ms" : "__chkstk";
 
-    /* 1. Collect used callee-saved GP registers (SysV: rbx,r12..r15; Win64: +rsi,rdi)
+    /* 1. Collect used callee-saved GP registers (SysV: rbx,rbp,r12..r15; Win64: +rsi,rdi)
      *    and Win64 callee-saved 128-bit XMM registers (xmm6..xmm15). */
-    static const MPReg CS_SYSV[5]  = { X64_RBX, X64_R12, X64_R13, X64_R14, X64_R15 };
-    static const MPReg CS_WIN64[7] = { X64_RBX, X64_RSI, X64_RDI, X64_R12, X64_R13, X64_R14, X64_R15 };
+    static const MPReg CS_SYSV[6]  = { X64_RBX, X64_RBP, X64_R12, X64_R13, X64_R14, X64_R15 };
+    static const MPReg CS_WIN64[8] = {
+        X64_RBX, X64_RBP, X64_RSI, X64_RDI, X64_R12, X64_R13, X64_R14, X64_R15
+    };
     const MPReg *cs_cand = is_win64 ? CS_WIN64 : CS_SYSV;
-    uint32_t     n_cand  = is_win64 ? 7u : 5u;
+    uint32_t     n_cand  = is_win64 ? 8u : 6u;
     MPReg cs_gp[8];
     uint32_t n_cs_gp = 0u;
     for (uint32_t i = 0u; i < n_cand; ++i) {
@@ -824,8 +885,8 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
         }
     }
 
-    /* 2. Check if this is a clean leaf function eligible for frame-pointer omission
-     *    (zero-frame leaf, or SysV AMD64 128-byte Red Zone leaf). */
+    /* 2. Check if this is a clean leaf function eligible for zero-frame / Red Zone omission,
+     *    or a fixed-frame function eligible for general frameless mode (rbp reclaimed). */
     bool is_leaf = (!mf->has_calls && !mf->has_alloca_dyn && !mf->is_variadic &&
                     n_cs_fp == 0u && mf->max_out_args_bytes == 0u &&
                     mf->max_out_args_align <= 16u);
@@ -851,10 +912,11 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
     }
 
     bool has_dbg = (mf->pir_fn && mf->pir_fn->dbg_id != PIR_INVALID_ID);
-    bool omit_fp = false;
+    bool can_omit_fp = pir_x64_can_omit_fp(mf);
+    bool use_red_zone = false;
     if (!has_dbg && is_leaf && max_slot_al <= 16u) {
         if (mf->slots.len == 0u) {
-            omit_fp = true;
+            use_red_zone = true;
             mf->local_frame_size = 0u;
         } else if (!is_win64) {
             /* Try SysV AMD64 128-byte Red Zone below RSP (after pushing n_cs_gp regs).
@@ -863,11 +925,12 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
             uint64_t rz_cur = (uint64_t)rz_bias;
             pir_frame_layout_slots_neg(mf, &rz_cur, rz_bias, 1u, 0u, 64u);
             if ((rz_cur - (uint64_t)rz_bias) <= 128u) {
-                omit_fp = true;
+                use_red_zone = true;
                 mf->local_frame_size = 0u;
             }
         }
     }
+    bool omit_fp = use_red_zone || can_omit_fp;
     mf->omit_fp = omit_fp;
 
     int64_t cs_gp_off[8];
@@ -884,7 +947,47 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
     uint64_t push_bytes = (uint64_t)n_cs_gp * 8u;
     uint64_t sub_bytes = 0u;
 
-    if (!omit_fp) {
+    if (omit_fp && !use_red_zone) {
+        /* General frameless RSP-relative layout (rbp reclaimed as callee-saved GPR):
+         *   [rsp + 0 .. out_area)             : fixed outgoing stack args (Win64 >= 32B)
+         *   [rsp + out_area .. )              : small slots (<= 64B) for disp8, then large slots
+         *   [rsp + cs_fp_off[i]]              : Win64 callee-saved 128-bit XMM6..XMM15
+         *   [rsp + sub_bytes .. +push_bytes)  : pushed callee-saved GP regs (cs_gp[])
+         *   [rsp + sub_bytes + push_bytes]    : return address (8B)
+         *   [rsp + 8 + push_bytes + sub_bytes]: incoming stack args
+         * Alignment: (8 + push_bytes + sub_bytes) % 16 == 0 so RSP is 16B-aligned in body. */
+        if (is_win64 && mf->has_calls && mf->max_out_args_bytes < 32u) {
+            mf->max_out_args_bytes = 32u;
+        }
+        uint64_t cur = 0u;
+        if (mf->max_out_args_bytes > 0u) {
+            cur = pir_frame_align_up_u64(mf->max_out_args_bytes, 16u);
+        }
+        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+            for (uint32_t i = 0u; i < mf->slots.len; ++i) {
+                MStackSlot *sl = &mf->slots.data[i];
+                uint64_t sz = sl->size > 0u ? sl->size : 1u;
+                if ((pass == 0u) != (sz <= 64u)) continue;
+                uint64_t al = sl->align > 0u ? (uint64_t)sl->align : 1u;
+                cur = pir_frame_align_up_u64(cur, al);
+                sl->fp_offset = (int64_t)cur;
+                cur += sz;
+            }
+        }
+        if (n_cs_fp > 0u) {
+            cur = pir_frame_align_up_u64(cur, 16u);
+            for (uint32_t i = 0u; i < n_cs_fp; ++i) {
+                cs_fp_off[i] = (int64_t)cur;
+                cur += 16u;
+            }
+        }
+        uint64_t total_drop = pir_frame_align_up_u64(8u + push_bytes + cur, 16u);
+        sub_bytes = total_drop - (8u + push_bytes);
+        mf->local_frame_size = sub_bytes;
+        probe_mode = is_darwin      ? ((sub_bytes >= 4096u) ? 1 : 0)
+                   : use_win_chkstk ? ((sub_bytes >= 4096u) ? 3 : 0)
+                                    : ((sub_bytes >= 4096u) ? 2 : 0);
+    } else if (!omit_fp) {
         /* Lay out fixed negative offsets below rbp (rbp is 16-byte aligned after `push rbp; mov rbp, rsp`):
          *    - Callee-saved GP regs (8B each)
          *    - [Win64 only: callee-saved 128-bit XMM6..XMM15 (16B each, 16B aligned)]
@@ -1017,12 +1120,14 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
 
     MPReg frame_base = omit_fp ? X64_RSP : X64_RBP;
     bool slot_base_via_spill = (need_stack_realign && mf->has_alloca_dyn);
-    int64_t inarg_base_off = omit_fp ? (8 + (int64_t)push_bytes) : 16;
+    int64_t inarg_base_off = omit_fp ? (8 + (int64_t)push_bytes + (int64_t)sub_bytes) : 16;
 
+    bool has_prologue = (!omit_fp) || (n_cs_gp > 0u) || (sub_bytes > 0u);
     uint32_t prologue_blk = 0u, first_early_blk = UINT32_MAX;
-    (void)x64_try_shrink_wrap(mf, omit_fp, has_dbg, is_win64,
+    (void)x64_try_shrink_wrap(mf, use_red_zone, has_prologue, has_dbg, is_win64,
                               need_stack_realign, probe_mode,
                               &prologue_blk, &first_early_blk);
+    mf->x64_prologue_blk = prologue_blk;
 
     /* 3. Rewrite every block: prepend prologue in prologue_blk, expand pseudo-ops,
      *    expand epilogue before RET (except in early_ret blocks). */
@@ -1036,6 +1141,19 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
             if (omit_fp) {
                 for (uint32_t i = 0u; i < n_cs_gp; ++i) {
                     PIR_VEC_PUSH(&out, minst_make_1(MI_X64_PUSH, 8u, ploc, mop_preg_use(cs_gp[i])));
+                }
+                if (sub_bytes > 0u) {
+                    if (probe_mode != 0 && (n_cs_gp & 1u) == 0u) {
+                        /* Ensure RSP is 16B-aligned before calling ___chkstk_darwin / __chkstk. */
+                        emit_x64_sp_adjust(&out, true, 8u, 0, win_chkstk_sym, ploc);
+                        emit_x64_sp_adjust(&out, true, sub_bytes - 8u, probe_mode, win_chkstk_sym, ploc);
+                    } else {
+                        emit_x64_sp_adjust(&out, true, sub_bytes, probe_mode, win_chkstk_sym, ploc);
+                    }
+                }
+                for (uint32_t i = 0u; i < n_cs_fp; ++i) {
+                    emit_x64_mem(&out, false, cs_fp[i], X64_RSP, cs_fp_off[i],
+                                 16u, false, X64_SCRATCH_GP0, ploc);
                 }
             } else {
                 /* push rbp; mov rbp, rsp (establishes 16B-aligned frame pointer chain) */
@@ -1421,6 +1539,13 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                     PIR_VEC_PUSH(&out, minst_make(MI_X64_VZEROUPPER, 0u, loc));
                 }
                 if (omit_fp) {
+                    for (uint32_t i = n_cs_fp; i-- > 0u; ) {
+                        emit_x64_mem(&out, true, cs_fp[i], X64_RSP, cs_fp_off[i],
+                                     16u, false, X64_SCRATCH_GP0, loc);
+                    }
+                    if (sub_bytes > 0u) {
+                        emit_x64_sp_adjust(&out, false, sub_bytes, 0, win_chkstk_sym, loc);
+                    }
                     for (uint32_t i = n_cs_gp; i-- > 0u; ) {
                         PIR_VEC_PUSH(&out, minst_make_1(MI_X64_POP, 8u, loc, mop_preg_def(cs_gp[i])));
                     }
@@ -1467,187 +1592,21 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
         x64_cisc_fold_block(blk);
     }
 
-    /* Post-RA switch dispatch tail-duplication (threaded indirect-branch BTB specialization):
-     * Mirrors ARM64: duplicates small straight-line switch-table dispatch blocks D (<= 12 insts,
-     * ending in MI_X64_SWITCH_TBL), optionally preceded by a tiny 1-guard wrapper block G -> D
-     * (e.g., Lua VM hook check `test r13d, r13d; je D`), into up to 96 `jmp D`/`jmp G` blocks. */
-    if (mf->jtables.len > 0u && mf->blocks.len >= 3u) {
-        uint32_t nb = mf->blocks.len;
-        bool *is_disp = (bool *)calloc(nb, sizeof(bool));
-        uint32_t *redir = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
-        if (!is_disp || !redir) abort();
-
-        for (uint32_t b = 0u; b < nb; ++b) {
-            uint32_t rb = b;
-            for (uint32_t hop = 0u; hop < 4u && rb < nb; ++hop) {
-                const MBlock *mb = &mf->blocks.data[rb];
-                uint32_t nn = 0u;
-                const MInst *only = NULL;
-                for (uint32_t j = 0u; j < mb->insts.len; ++j) {
-                    if (mb->insts.data[j].op != MI_NOP) { nn++; only = &mb->insts.data[j]; }
-                }
-                if (nn == 0u && rb + 1u < nb) { rb = rb + 1u; continue; }
-                if (nn == 1u && only->op == MI_X64_JMP && only->op_count == 1u &&
-                    only->ops[0].kind == MOP_BLOCK) {
-                    rb = only->ops[0].u.block_id;
-                    continue;
-                }
-                break;
-            }
-            redir[b] = rb;
-        }
-
-        for (uint32_t d = 1u; d < nb; ++d) {
-            const MBlock *db = &mf->blocks.data[d];
-            uint32_t cnt = 0u;
-            bool ok = true;
-            MOpcode last_op = MI_NOP;
-            for (uint32_t j = 0u; j < db->insts.len; ++j) {
-                const MInst *ins = &db->insts.data[j];
-                if (ins->op == MI_NOP) continue;
-                cnt++;
-                last_op = ins->op;
-                if (ins->is_call || ins->op == MI_X64_CALL || ins->op == MI_X64_CALL_IND ||
-                    ins->op == MI_X64_JMP || ins->op == MI_X64_JCC ||
-                    ins->op == MI_X64_RET || ins->op == MI_X64_TAIL_JMP ||
-                    ins->op == MI_X64_TAIL_JMP_IND || ins->op == MI_X64_UD2 ||
-                    ins->op == MI_X64_TLS_ADDR) {
-                    ok = false;
-                    break;
-                }
-                if (ins->op == MI_X64_SWITCH_TBL && j + 1u < db->insts.len) {
-                    for (uint32_t t = j + 1u; t < db->insts.len; ++t) {
-                        if (db->insts.data[t].op != MI_NOP) { ok = false; break; }
-                    }
-                    if (!ok) break;
-                }
-            }
-            if (ok && cnt >= 1u && cnt <= 12u && last_op == MI_X64_SWITCH_TBL) {
-                is_disp[d] = true;
-            }
-        }
-
-        for (uint32_t target_b = 1u; target_b < nb; ++target_b) {
-            uint32_t disp_b = UINT32_MAX;
-            uint32_t guard_b = UINT32_MAX;
-            uint32_t guard_br_idx = 0u;
-            uint32_t slow_b = UINT32_MAX;
-            bool invert_guard = false;
-
-            if (is_disp[target_b]) {
-                disp_b = target_b;
-            } else {
-                const MBlock *gb = &mf->blocks.data[target_b];
-                uint32_t non_nop[6];
-                uint32_t nc = 0u;
-                bool ok = true;
-                for (uint32_t j = 0u; j < gb->insts.len; ++j) {
-                    const MInst *ins = &gb->insts.data[j];
-                    if (ins->op == MI_NOP) continue;
-                    if (nc >= 5u || ins->is_call || ins->op == MI_X64_CALL ||
-                        ins->op == MI_X64_CALL_IND || ins->op == MI_X64_UCOMISS ||
-                        ins->op == MI_X64_UCOMISD || ins->op == MI_X64_FP_RM ||
-                        ins->op == MI_X64_FP_RM_IDX || ins->op == MI_X64_RET ||
-                        ins->op == MI_X64_TAIL_JMP || ins->op == MI_X64_TAIL_JMP_IND ||
-                        ins->op == MI_X64_SWITCH_TBL || ins->op == MI_X64_TLS_ADDR) {
-                        ok = false;
-                        break;
-                    }
-                    non_nop[nc++] = j;
-                }
-                if (ok && nc >= 1u && nc <= 4u) {
-                    uint32_t br_pos = nc - 1u;
-                    uint32_t fall_b = (target_b + 1u < nb) ? (target_b + 1u) : UINT32_MAX;
-                    if (nc >= 2u && gb->insts.data[non_nop[nc - 1u]].op == MI_X64_JMP &&
-                        gb->insts.data[non_nop[nc - 1u]].ops[0].kind == MOP_BLOCK) {
-                        fall_b = gb->insts.data[non_nop[nc - 1u]].ops[0].u.block_id;
-                        br_pos = nc - 2u;
-                    }
-                    bool prefix_ok = true;
-                    for (uint32_t pi = 0u; pi < br_pos; ++pi) {
-                        MOpcode pop = gb->insts.data[non_nop[pi]].op;
-                        if (pop == MI_X64_JMP || pop == MI_X64_JCC) {
-                            prefix_ok = false;
-                            break;
-                        }
-                    }
-                    const MInst *br = &gb->insts.data[non_nop[br_pos]];
-                    if (prefix_ok && br->op == MI_X64_JCC && br->op_count == 2u &&
-                        br->ops[1].kind == MOP_BLOCK && fall_b < nb) {
-                        uint32_t br_tgt = br->ops[1].u.block_id;
-                        uint32_t r_br   = (br_tgt < nb) ? redir[br_tgt] : UINT32_MAX;
-                        uint32_t r_fall = redir[fall_b];
-                        if (r_br < nb && is_disp[r_br] && r_fall != target_b && r_fall != r_br) {
-                            disp_b = r_br;
-                            guard_b = target_b;
-                            guard_br_idx = non_nop[br_pos];
-                            slow_b = r_fall;
-                            invert_guard = true;
-                        } else if (r_fall < nb && is_disp[r_fall] && r_br < nb &&
-                                   r_br != target_b && r_br != r_fall) {
-                            disp_b = r_fall;
-                            guard_b = target_b;
-                            guard_br_idx = non_nop[br_pos];
-                            slow_b = r_br;
-                            invert_guard = false;
-                        }
-                    }
-                }
-            }
-            if (disp_b == UINT32_MAX) continue;
-
-            uint32_t n_preds = 0u;
-            for (uint32_t p = 0u; p < nb; ++p) {
-                if (p == target_b || p == disp_b || redir[p] == target_b) continue;
-                const MBlock *pb = &mf->blocks.data[p];
-                if (pb->insts.len == 0u) continue;
-                const MInst *last = &pb->insts.data[pb->insts.len - 1u];
-                if (last->op == MI_X64_JMP && last->op_count == 1u &&
-                    last->ops[0].kind == MOP_BLOCK && last->ops[0].u.block_id < nb &&
-                    redir[last->ops[0].u.block_id] == target_b) {
-                    n_preds++;
-                }
-            }
-            if (n_preds < 2u) continue;
-
-            uint32_t dup_cnt = 0u;
-            for (uint32_t p = 0u; p < nb && dup_cnt < 96u; ++p) {
-                if (p == target_b || p == disp_b || redir[p] == target_b) continue;
-                MBlock *pb = &mf->blocks.data[p];
-                if (pb->insts.len == 0u) continue;
-                MInst *last = &pb->insts.data[pb->insts.len - 1u];
-                if (last->op != MI_X64_JMP || last->op_count != 1u ||
-                    last->ops[0].kind != MOP_BLOCK || last->ops[0].u.block_id >= nb ||
-                    redir[last->ops[0].u.block_id] != target_b) {
-                    continue;
-                }
-                pb->insts.len--;
-                if (guard_b != UINT32_MAX) {
-                    const MBlock *gb = &mf->blocks.data[guard_b];
-                    for (uint32_t j = 0u; j < guard_br_idx; ++j) {
-                        if (gb->insts.data[j].op != MI_NOP) {
-                            PIR_VEC_PUSH(&pb->insts, gb->insts.data[j]);
-                        }
-                    }
-                    MInst br_copy = gb->insts.data[guard_br_idx];
-                    if (invert_guard) {
-                        br_copy.ops[0] = mop_cond(pir_asm_invert_cond(br_copy.ops[0].u.cond));
-                    }
-                    br_copy.ops[1] = mop_block(slow_b);
-                    PIR_VEC_PUSH(&pb->insts, br_copy);
-                }
-                const MBlock *db = &mf->blocks.data[disp_b];
-                for (uint32_t j = 0u; j < db->insts.len; ++j) {
-                    if (db->insts.data[j].op != MI_NOP) {
-                        PIR_VEC_PUSH(&pb->insts, db->insts.data[j]);
-                    }
-                }
-                dup_cnt++;
-            }
-        }
-        free(redir);
-        free(is_disp);
-    }
+    /* Generalized post-RA switch dispatch tail-duplication (BTB specialization). */
+    static const PirMirTailDupOps X64_TAIL_DUP_OPS = {
+        .op_jmp                = MI_X64_JMP,
+        .op_switch_tbl         = MI_X64_SWITCH_TBL,
+        .is_forbidden_disp     = x64_td_forbid_disp,
+        .is_forbidden_guard    = x64_td_forbid_guard,
+        .is_cond_br            = x64_td_is_cond_br,
+        .invert_cond_br        = x64_td_invert_cond_br,
+        .max_disp_insts        = 16u,
+        .max_guard_insts       = 6u,
+        .max_func_cloned_insts = 2400u,
+        .allow_cond_br_dup     = true,
+        .allow_two_guards      = false,
+    };
+    pir_mir_tail_dup_switches(mf, &X64_TAIL_DUP_OPS);
 
     return true;
 }

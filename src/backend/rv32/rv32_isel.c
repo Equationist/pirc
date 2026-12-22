@@ -413,21 +413,20 @@ static bool rv32_resolve_mem_addr(const Rv32ISelCtx *c, const PirOperand *ptr_op
         *out_disp = 0;
         return true;
     }
-    if (d->op == PIR_OP_PTR_ADD && d->operands[0].kind == PIR_OPER_VAL &&
-        d->operands[1].kind == PIR_OPER_IMM_INT) {
-        int32_t imm = (int32_t)pir_isel_eval_imm_u32(&d->operands[1]);
-        if (fits_simm12(imm)) {
-            PirInstId biid = c->val_def_inst[d->operands[0].u.val];
-            if (biid != PIR_INVALID_ID && c->fn->insts.data[biid].op == PIR_OP_ALLOCA_PTR &&
-                c->alloca_slot && c->alloca_slot[biid] != UINT32_MAX) {
-                *out_slot = c->alloca_slot[biid];
-                *out_disp = (int64_t)imm;
-                return true;
-            }
-            *out_base_op = &d->operands[0];
-            *out_disp    = (int64_t)imm;
+    PirIselConstPtrChain chain;
+    pir_isel_trace_const_ptr_chain(c->fn, NULL, c->val_def_inst, ptr_op->u.val,
+                                   -2048, 2047, NULL, NULL, NULL, &chain);
+    if (chain.steps > 0u) {
+        PirInstId biid = c->val_def_inst[chain.base_val];
+        if (biid != PIR_INVALID_ID && c->fn->insts.data[biid].op == PIR_OP_ALLOCA_PTR &&
+            c->alloca_slot && c->alloca_slot[biid] != UINT32_MAX) {
+            *out_slot = c->alloca_slot[biid];
+            *out_disp = chain.disp;
             return true;
         }
+        *out_base_op = &c->fn->insts.data[chain.chain_iids[chain.steps - 1u]].operands[0];
+        *out_disp    = chain.disp;
+        return true;
     }
     return false;
 }
@@ -989,13 +988,14 @@ static void rv32_analyze_fusion(Rv32ISelCtx *c) {
     c->fma_kind        = (uint8_t *)calloc((size_t)ni + 1u, sizeof(uint8_t));
     c->fma_mul_iid     = (PirInstId *)malloc(((size_t)ni + 1u) * sizeof(PirInstId));
     c->fma_mul_side    = (uint8_t *)calloc((size_t)ni + 1u, sizeof(uint8_t));
-    uint32_t *ptr_folded = (uint32_t *)calloc((size_t)ni + 1u, sizeof(uint32_t));
-    PirValueId *alias    = (PirValueId *)malloc(((size_t)nv + 1u) * sizeof(PirValueId));
+    uint32_t *ptr_folded  = (uint32_t *)calloc((size_t)ni + 1u, sizeof(uint32_t));
+    uint8_t  *val_is_base = (uint8_t *)calloc((size_t)nv + 1u, sizeof(uint8_t));
+    PirValueId *alias     = (PirValueId *)malloc(((size_t)nv + 1u) * sizeof(PirValueId));
     if (!c->val_def_inst || !c->val_def_blk || !c->val_uses ||
         !c->inst_fused || !c->is_fusion_root || !c->load_signed_ext ||
         !c->val_demanded || !c->ext_elided || !c->val_u16_bounded || !c->div_for_rem ||
         !c->fma_kind || !c->fma_mul_iid || !c->fma_mul_side ||
-        !ptr_folded || !alias) abort();
+        !ptr_folded || !val_is_base || !alias) abort();
 
     for (uint32_t v = 0u; v <= nv; ++v) {
         c->val_def_inst[v] = PIR_INVALID_ID;
@@ -1565,10 +1565,18 @@ static void rv32_analyze_fusion(Rv32ISelCtx *c) {
                         if (pi->op == PIR_OP_ALLOCA_PTR && c->alloca_slot &&
                             c->alloca_slot[piid] != UINT32_MAX) {
                             ptr_folded[piid]++;
-                        } else if (pi->op == PIR_OP_PTR_ADD && pi->operands[0].kind == PIR_OPER_VAL &&
-                                   pi->operands[1].kind == PIR_OPER_IMM_INT &&
-                                   fits_simm12((int32_t)pir_isel_eval_imm_u32(&pi->operands[1]))) {
-                            ptr_folded[piid]++;
+                        } else {
+                            PirIselConstPtrChain chain;
+                            pir_isel_trace_const_ptr_chain(fn, NULL, c->val_def_inst, pop->u.val,
+                                                           -2048, 2047, NULL, NULL, NULL, &chain);
+                            if (chain.steps > 0u) {
+                                ptr_folded[piid]++;
+                                PirInstId biid = c->val_def_inst[chain.base_val];
+                                bool is_al = (biid != PIR_INVALID_ID &&
+                                              fn->insts.data[biid].op == PIR_OP_ALLOCA_PTR &&
+                                              c->alloca_slot && c->alloca_slot[biid] != UINT32_MAX);
+                                if (!is_al && chain.base_val < nv) val_is_base[chain.base_val] = 1u;
+                            }
                         }
                     }
                 }
@@ -1735,20 +1743,30 @@ static void rv32_analyze_fusion(Rv32ISelCtx *c) {
         }
     }
 
-    /* Pass 2b: suppress PTR_ADD whose every use folded into LOAD/STORE, then ALLOCA_PTR. */
-    for (uint32_t iid = 0u; iid < ni; ++iid) {
-        const PirInst *inst = &fn->insts.data[iid];
-        if (inst->op == PIR_OP_PTR_ADD && inst->results[0] != PIR_INVALID_ID &&
-            c->val_uses[inst->results[0]] > 0u &&
-            ptr_folded[iid] == c->val_uses[inst->results[0]]) {
-            c->inst_fused[iid] = 1u;
-            if (inst->operands[0].kind == PIR_OPER_VAL) {
-                PirInstId biid = c->val_def_inst[inst->operands[0].u.val];
-                if (biid != PIR_INVALID_ID && fn->insts.data[biid].op == PIR_OP_ALLOCA_PTR) {
-                    ptr_folded[biid]++;
+    /* Pass 2b: suppress PTR_ADD chain whose every use folded into LOAD/STORE, then ALLOCA_PTR. */
+    for (uint32_t pass = 0u; pass < 8u; ++pass) {
+        bool prog = false;
+        for (uint32_t iid = 0u; iid < ni; ++iid) {
+            if (c->inst_fused[iid]) continue;
+            const PirInst *inst = &fn->insts.data[iid];
+            if (inst->op == PIR_OP_PTR_ADD && inst->results[0] != PIR_INVALID_ID &&
+                !val_is_base[inst->results[0]] &&
+                c->val_uses[inst->results[0]] > 0u &&
+                ptr_folded[iid] == c->val_uses[inst->results[0]]) {
+                c->inst_fused[iid] = 1u;
+                prog = true;
+                if (inst->operands[0].kind == PIR_OPER_VAL &&
+                    inst->operands[1].kind == PIR_OPER_IMM_INT) {
+                    PirInstId biid = c->val_def_inst[inst->operands[0].u.val];
+                    if (biid != PIR_INVALID_ID &&
+                        (fn->insts.data[biid].op == PIR_OP_ALLOCA_PTR ||
+                         fn->insts.data[biid].op == PIR_OP_PTR_ADD)) {
+                        ptr_folded[biid]++;
+                    }
                 }
             }
         }
+        if (!prog) break;
     }
     for (uint32_t iid = 0u; iid < ni; ++iid) {
         const PirInst *inst = &fn->insts.data[iid];
@@ -1789,6 +1807,7 @@ static void rv32_analyze_fusion(Rv32ISelCtx *c) {
     }
 
     free(ptr_folded);
+    free(val_is_base);
     free(alias);
 }
 

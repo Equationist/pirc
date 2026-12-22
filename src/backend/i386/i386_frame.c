@@ -15,6 +15,7 @@
  */
 
 #include "backend/backend.h"
+#include "backend/asm_common.h"
 #include "backend/isel_common.h"
 
 #include <limits.h>
@@ -924,6 +925,29 @@ static void i386_cisc_fold_block(MBlock *blk, bool edi_promoted) {
     blk->insts.len = w;
 }
 
+static bool i386_td_forbid_disp(const MInst *ins) {
+    return ins->op == MI_X64_CALL || ins->op == MI_X64_CALL_IND ||
+           ins->op == MI_X64_RET || ins->op == MI_X64_UD2 ||
+           ins->op == MI_X64_TLS_ADDR;
+}
+
+static bool i386_td_forbid_guard(const MInst *ins) {
+    return i386_td_forbid_disp(ins) ||
+           ins->op == MI_X64_UCOMISS || ins->op == MI_X64_UCOMISD;
+}
+
+static bool i386_td_is_cond_br(const MInst *ins, uint32_t *tgt_op_idx) {
+    if (ins->op == MI_X64_JCC && ins->op_count == 2u && ins->ops[1].kind == MOP_BLOCK) {
+        if (tgt_op_idx) *tgt_op_idx = 1u;
+        return true;
+    }
+    return false;
+}
+
+static void i386_td_invert_cond_br(MInst *ins) {
+    ins->ops[0].u.cond = pir_asm_invert_cond(ins->ops[0].u.cond);
+}
+
 bool pir_i386_frame_lower(MFunc *mf, PirDiag *diag) {
     (void)diag;
 
@@ -1411,6 +1435,21 @@ bool pir_i386_frame_lower(MFunc *mf, PirDiag *diag) {
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
         i386_cisc_fold_block(&mf->blocks.data[b], edi_promoted);
     }
+
+    static const PirMirTailDupOps I386_TAIL_DUP_OPS = {
+        .op_jmp                = MI_X64_JMP,
+        .op_switch_tbl         = MI_X64_SWITCH_TBL,
+        .is_forbidden_disp     = i386_td_forbid_disp,
+        .is_forbidden_guard    = i386_td_forbid_guard,
+        .is_cond_br            = i386_td_is_cond_br,
+        .invert_cond_br        = i386_td_invert_cond_br,
+        .max_disp_insts        = 14u,
+        .max_guard_insts       = 5u,
+        .max_func_cloned_insts = 1024u,
+        .allow_cond_br_dup     = true,
+        .allow_two_guards      = false,
+    };
+    pir_mir_tail_dup_switches(mf, &I386_TAIL_DUP_OPS);
 
     return true;
 }

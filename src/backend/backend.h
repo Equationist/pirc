@@ -54,6 +54,7 @@ void pir_arm64_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTarget
 static inline bool pir_x64_use_vex(const PirTargetSpec *target) {
     return target && (target->caps.max_simd_bits >= 256u || target->caps.has_hw_fma);
 }
+bool pir_x64_can_omit_fp(const MFunc *mf);
 bool pir_x64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
                        const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
 bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag);

@@ -42,6 +42,8 @@ typedef struct {
     I386Fixup           *fixups;
     uint32_t             fix_len;
     uint32_t             fix_cap;
+    uint32_t            *jt_syms;
+    uint32_t             jt_count;
 } I386EncCtx;
 
 /* x64_reg_num returns 0=eax,1=ecx,2=edx,3=ebx,4=esp,5=ebp,6=esi,7=edi */
@@ -650,22 +652,28 @@ static bool encode_inst(I386EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t idx = rnum(ins->ops[0].u.preg);
             uint32_t jtid = ins->ops[1].u.jtable_id;
             const MJTable *jt = &mf->jtables.data[jtid];
-            uint32_t def_b = redir_blk(ctx, jt->default_blk);
-            enc_alu_ri(ctx, 7u, idx, (int32_t)jt->num_entries);
-            enc_jcc_block(ctx, MCOND_CS, def_b);
+            if (!jt->skip_bounds_check) {
+                uint32_t def_b = redir_blk(ctx, jt->default_blk);
+                enc_alu_ri(ctx, 7u, idx, (int32_t)jt->num_entries);
+                enc_jcc_block(ctx, MCOND_CS, def_b);
+            }
 
-            uint32_t ro = pir_obj_get_section(ctx->obj, PIR_SEC_RODATA, NULL);
-            pir_obj_sec_align(ctx->obj, ro, 4u);
-            uint64_t jt_off = ctx->obj->secs[ro].len;
-            char jt_name[64];
-            snprintf(jt_name, sizeof(jt_name), ".LJT_%u_%u", ctx->cur_fn_idx, jtid);
-            uint32_t jt_sym = pir_obj_define_sym(ctx->obj, jt_name, true, ro, jt_off,
-                                                 (uint64_t)jt->num_entries * 4u,
-                                                 PIR_SYM_LOCAL, PIR_SYM_OBJECT);
-            for (uint32_t k = 0u; k < jt->num_entries; ++k) {
-                uint64_t ep = ctx->obj->secs[ro].len;
-                pir_obj_emit_u32_le(ctx->obj, ro, 0u);
-                add_fixup(ctx, I386_FIX_JT_ABS32, ro, ep, redir_blk(ctx, jt->targets[k]));
+            uint32_t jt_sym = (jtid < ctx->jt_count) ? ctx->jt_syms[jtid] : UINT32_MAX;
+            if (jt_sym == UINT32_MAX) {
+                uint32_t ro = pir_obj_get_section(ctx->obj, PIR_SEC_RODATA, NULL);
+                pir_obj_sec_align(ctx->obj, ro, 4u);
+                uint64_t jt_off = ctx->obj->secs[ro].len;
+                char jt_name[64];
+                snprintf(jt_name, sizeof(jt_name), ".LJT_%u_%u", ctx->cur_fn_idx, jtid);
+                jt_sym = pir_obj_define_sym(ctx->obj, jt_name, true, ro, jt_off,
+                                            (uint64_t)jt->num_entries * 4u,
+                                            PIR_SYM_LOCAL, PIR_SYM_OBJECT);
+                for (uint32_t k = 0u; k < jt->num_entries; ++k) {
+                    uint64_t ep = ctx->obj->secs[ro].len;
+                    pir_obj_emit_u32_le(ctx->obj, ro, 0u);
+                    add_fixup(ctx, I386_FIX_JT_ABS32, ro, ep, redir_blk(ctx, jt->targets[k]));
+                }
+                if (jtid < ctx->jt_count) ctx->jt_syms[jtid] = jt_sym;
             }
             /* jmp dword ptr [jt_sym + idx*4] */
             b1(ctx, 0xFFu); b1(ctx, 0x24u);
@@ -744,6 +752,10 @@ static bool i386_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, con
 
     uint64_t *blk_off = (uint64_t *)calloc(mf->blocks.len + 1u, sizeof(uint64_t));
     if (!blk_off) abort();
+    ctx->jt_count = mf->jtables.len;
+    ctx->jt_syms  = ctx->jt_count ? (uint32_t *)malloc((size_t)ctx->jt_count * sizeof(uint32_t)) : NULL;
+    if (ctx->jt_count && !ctx->jt_syms) abort();
+    for (uint32_t j = 0u; j < ctx->jt_count; ++j) ctx->jt_syms[j] = UINT32_MAX;
 
     bool ok = true;
     for (uint32_t b = 0u; b < mf->blocks.len && ok; ++b) {
@@ -785,6 +797,9 @@ static bool i386_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, con
 
     pir_obj_set_sym_size(ctx->obj, fn_sym, cur_pos(ctx) - fn_start);
 
+    free(ctx->jt_syms);
+    ctx->jt_syms  = NULL;
+    ctx->jt_count = 0u;
     free(blk_off);
     ctx->blk_redir = NULL;
     free(blk_redir);

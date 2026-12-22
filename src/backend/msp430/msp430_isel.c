@@ -1115,10 +1115,11 @@ static void msp_analyze_fusion(MspISelCtx *c) {
     c->is_fusion_root = (uint8_t *)calloc((size_t)ni + 1u, sizeof(uint8_t));
     c->ro_pinned_val  = (uint8_t *)calloc((size_t)nv + 1u, sizeof(uint8_t));
     c->inst_synth     = (MspSynthInfo *)calloc((size_t)ni + 1u, sizeof(MspSynthInfo));
-    uint32_t *ptr_folded = (uint32_t *)calloc((size_t)ni + 1u, sizeof(uint32_t));
+    uint32_t *ptr_folded  = (uint32_t *)calloc((size_t)ni + 1u, sizeof(uint32_t));
+    uint8_t  *val_is_base = (uint8_t *)calloc((size_t)nv + 1u, sizeof(uint8_t));
     if (!c->val_def_inst || !c->val_def_blk || !c->val_uses ||
         !c->inst_fused || !c->is_fusion_root || !c->ro_pinned_val ||
-        !c->inst_synth || !ptr_folded) abort();
+        !c->inst_synth || !ptr_folded || !val_is_base) abort();
 
     for (uint32_t v = 0u; v <= nv; ++v) {
         c->val_def_inst[v] = PIR_INVALID_ID;
@@ -1379,7 +1380,17 @@ static void msp_analyze_fusion(MspISelCtx *c) {
                         } else if (pi->op == PIR_OP_PTR_ADD &&
                                    pi->operands[0].kind == PIR_OPER_VAL &&
                                    pi->operands[1].kind == PIR_OPER_IMM_INT) {
-                            ptr_folded[piid]++;
+                            PirIselConstPtrChain chain;
+                            pir_isel_trace_const_ptr_chain(fn, NULL, c->val_def_inst, pv,
+                                                           -32768, 32767, NULL, NULL, NULL, &chain);
+                            if (chain.steps > 0u) {
+                                ptr_folded[piid]++;
+                                PirInstId biid = c->val_def_inst[chain.base_val];
+                                bool is_al = (biid != PIR_INVALID_ID &&
+                                              fn->insts.data[biid].op == PIR_OP_ALLOCA_PTR &&
+                                              c->alloca_slot && c->alloca_slot[chain.base_val] != UINT32_MAX);
+                                if (!is_al && chain.base_val < nv) val_is_base[chain.base_val] = 1u;
+                            }
                         }
                     }
                 }
@@ -1401,11 +1412,34 @@ static void msp_analyze_fusion(MspISelCtx *c) {
         }
     }
 
-    /* Pass 2b: suppress PTR_ADD & ALLOCA_PTR whose every use folded into mem ops / FRAME_ADDR. */
+    /* Pass 2b: suppress PTR_ADD chain & ALLOCA_PTR whose every use folded into mem ops / FRAME_ADDR. */
+    for (uint32_t pass = 0u; pass < 8u; ++pass) {
+        bool prog = false;
+        for (uint32_t iid = 0u; iid < ni; ++iid) {
+            if (c->inst_fused[iid]) continue;
+            const PirInst *inst = &fn->insts.data[iid];
+            if (inst->op == PIR_OP_PTR_ADD &&
+                inst->results[0] != PIR_INVALID_ID &&
+                !val_is_base[inst->results[0]] &&
+                c->val_uses[inst->results[0]] > 0u &&
+                ptr_folded[iid] == c->val_uses[inst->results[0]]) {
+                c->inst_fused[iid] = 1u;
+                prog = true;
+                if (inst->operands[0].kind == PIR_OPER_VAL &&
+                    inst->operands[1].kind == PIR_OPER_IMM_INT) {
+                    PirInstId biid = c->val_def_inst[inst->operands[0].u.val];
+                    if (biid != PIR_INVALID_ID && fn->insts.data[biid].op == PIR_OP_PTR_ADD) {
+                        ptr_folded[biid]++;
+                    }
+                }
+            }
+        }
+        if (!prog) break;
+    }
     for (uint32_t iid = 0u; iid < ni; ++iid) {
         if (c->inst_fused[iid]) continue;
         const PirInst *inst = &fn->insts.data[iid];
-        if ((inst->op == PIR_OP_PTR_ADD || inst->op == PIR_OP_ALLOCA_PTR) &&
+        if (inst->op == PIR_OP_ALLOCA_PTR &&
             inst->results[0] != PIR_INVALID_ID &&
             c->val_uses[inst->results[0]] > 0u &&
             ptr_folded[iid] == c->val_uses[inst->results[0]]) {
@@ -1458,15 +1492,28 @@ static void msp_analyze_fusion(MspISelCtx *c) {
                         rem_uses[inst->operands[k].u.val]++;
                     }
                 }
-                /* If LOAD/STORE folded a PTR_ADD, keep the PTR_ADD's base operand alive. */
+                /* If LOAD/STORE folded a PTR_ADD chain, keep the chain's root base operand alive. */
                 if (inst->op == PIR_OP_LOAD || inst->op == PIR_OP_STORE) {
                     const PirOperand *pop = (inst->op == PIR_OP_LOAD) ? &inst->operands[0] : &inst->operands[1];
                     if (pop->kind == PIR_OPER_VAL) {
                         PirInstId piid = c->val_def_inst[pop->u.val];
                         if (piid != PIR_INVALID_ID && c->inst_fused[piid] &&
                             fn->insts.data[piid].op == PIR_OP_PTR_ADD &&
-                            fn->insts.data[piid].operands[0].kind == PIR_OPER_VAL) {
-                            rem_uses[fn->insts.data[piid].operands[0].u.val]++;
+                            fn->insts.data[piid].operands[0].kind == PIR_OPER_VAL &&
+                            fn->insts.data[piid].operands[1].kind == PIR_OPER_IMM_INT) {
+                            PirIselConstPtrChain chain;
+                            pir_isel_trace_const_ptr_chain(fn, NULL, c->val_def_inst, pop->u.val,
+                                                           -32768, 32767, NULL, NULL, NULL, &chain);
+                            if (chain.steps > 0u) {
+                                PirInstId biid = c->val_def_inst[chain.base_val];
+                                bool is_al = (biid != PIR_INVALID_ID &&
+                                              fn->insts.data[biid].op == PIR_OP_ALLOCA_PTR &&
+                                              c->alloca_slot &&
+                                              c->alloca_slot[chain.base_val] != UINT32_MAX);
+                                if (!is_al && chain.base_val < nv) {
+                                    rem_uses[chain.base_val]++;
+                                }
+                            }
                         }
                     }
                 }
@@ -1492,7 +1539,7 @@ static void msp_analyze_fusion(MspISelCtx *c) {
         }
     }
     for (uint32_t v = 0u; v < nv; ++v) {
-        if (c->ro_pinned_val[v]) rem_uses[v]++;
+        if (c->ro_pinned_val[v] || val_is_base[v]) rem_uses[v]++;
     }
     bool dce_changed = true;
     while (dce_changed) {
@@ -1532,6 +1579,7 @@ static void msp_analyze_fusion(MspISelCtx *c) {
     }
     free(rem_uses);
     free(ptr_folded);
+    free(val_is_base);
 }
 
 static MVReg mat_op_cb(void *ctx, const PirOperand *op, uint32_t loc) {
@@ -2145,24 +2193,29 @@ static void isel_inst(MspISelCtx *c, PirInstId iid, const PirInst *inst) {
                     }
                     if (pi->op == PIR_OP_PTR_ADD && pi->operands[0].kind == PIR_OPER_VAL &&
                         pi->operands[1].kind == PIR_OPER_IMM_INT) {
-                        int16_t off = (int16_t)pir_isel_eval_imm_u16(&pi->operands[1]);
-                        PirValueId bv = pi->operands[0].u.val;
-                        PirInstId biid = c->val_def_inst[bv];
-                        if (biid != PIR_INVALID_ID &&
-                            c->fn->insts.data[biid].op == PIR_OP_ALLOCA_PTR &&
-                            c->alloca_slot && c->alloca_slot[bv] != UINT32_MAX) {
-                            MInst ld = minst_make_3(MI_LOAD_SLOT, w, loc,
-                                mop_vreg_def(dst), mop_slot(c->alloca_slot[bv]), mop_imm((int64_t)off));
+                        PirIselConstPtrChain chain;
+                        pir_isel_trace_const_ptr_chain(c->fn, NULL, c->val_def_inst, pv,
+                                                       -32768, 32767, NULL, NULL, NULL, &chain);
+                        if (chain.steps > 0u) {
+                            PirValueId bv = chain.base_val;
+                            PirInstId biid = c->val_def_inst[bv];
+                            if (biid != PIR_INVALID_ID &&
+                                c->fn->insts.data[biid].op == PIR_OP_ALLOCA_PTR &&
+                                c->alloca_slot && c->alloca_slot[bv] != UINT32_MAX) {
+                                MInst ld = minst_make_3(MI_LOAD_SLOT, w, loc,
+                                    mop_vreg_def(dst), mop_slot(c->alloca_slot[bv]), mop_imm(chain.disp));
+                                ld.aux_width = aw;
+                                emit(c, ld);
+                                return;
+                            }
+                            const PirOperand *bop = &c->fn->insts.data[chain.chain_iids[chain.steps - 1u]].operands[0];
+                            MVReg base = mat_op(c, bop, loc);
+                            MInst ld = minst_make_3(MI_AVR_LD, w, loc,
+                                mop_vreg_def(dst), mop_vreg_use(base), mop_imm(chain.disp));
                             ld.aux_width = aw;
                             emit(c, ld);
                             return;
                         }
-                        MVReg base = mat_op(c, &pi->operands[0], loc);
-                        MInst ld = minst_make_3(MI_AVR_LD, w, loc,
-                            mop_vreg_def(dst), mop_vreg_use(base), mop_imm((int64_t)off));
-                        ld.aux_width = aw;
-                        emit(c, ld);
-                        return;
                     }
                 }
             }
@@ -2192,24 +2245,29 @@ static void isel_inst(MspISelCtx *c, PirInstId iid, const PirInst *inst) {
                     }
                     if (pi->op == PIR_OP_PTR_ADD && pi->operands[0].kind == PIR_OPER_VAL &&
                         pi->operands[1].kind == PIR_OPER_IMM_INT) {
-                        int16_t off = (int16_t)pir_isel_eval_imm_u16(&pi->operands[1]);
-                        PirValueId bv = pi->operands[0].u.val;
-                        PirInstId biid = c->val_def_inst[bv];
-                        if (biid != PIR_INVALID_ID &&
-                            c->fn->insts.data[biid].op == PIR_OP_ALLOCA_PTR &&
-                            c->alloca_slot && c->alloca_slot[bv] != UINT32_MAX) {
-                            MInst st = minst_make_3(MI_STORE_SLOT, w, loc,
-                                mop_vreg_use(val), mop_slot(c->alloca_slot[bv]), mop_imm((int64_t)off));
+                        PirIselConstPtrChain chain;
+                        pir_isel_trace_const_ptr_chain(c->fn, NULL, c->val_def_inst, pv,
+                                                       -32768, 32767, NULL, NULL, NULL, &chain);
+                        if (chain.steps > 0u) {
+                            PirValueId bv = chain.base_val;
+                            PirInstId biid = c->val_def_inst[bv];
+                            if (biid != PIR_INVALID_ID &&
+                                c->fn->insts.data[biid].op == PIR_OP_ALLOCA_PTR &&
+                                c->alloca_slot && c->alloca_slot[bv] != UINT32_MAX) {
+                                MInst st = minst_make_3(MI_STORE_SLOT, w, loc,
+                                    mop_vreg_use(val), mop_slot(c->alloca_slot[bv]), mop_imm(chain.disp));
+                                st.aux_width = aw;
+                                emit(c, st);
+                                return;
+                            }
+                            const PirOperand *bop = &c->fn->insts.data[chain.chain_iids[chain.steps - 1u]].operands[0];
+                            MVReg base = mat_op(c, bop, loc);
+                            MInst st = minst_make_3(MI_AVR_ST, w, loc,
+                                mop_vreg_use(val), mop_vreg_use(base), mop_imm(chain.disp));
                             st.aux_width = aw;
                             emit(c, st);
                             return;
                         }
-                        MVReg base = mat_op(c, &pi->operands[0], loc);
-                        MInst st = minst_make_3(MI_AVR_ST, w, loc,
-                            mop_vreg_use(val), mop_vreg_use(base), mop_imm((int64_t)off));
-                        st.aux_width = aw;
-                        emit(c, st);
-                        return;
                     }
                 }
             }
@@ -2482,8 +2540,15 @@ static void isel_inst(MspISelCtx *c, PirInstId iid, const PirInst *inst) {
                 } else {
                     MOpcode op = (inst->op == PIR_OP_SHL) ? MI_AVR_SHLI
                                : (inst->op == PIR_OP_SHR) ? MI_AVR_SHRI : MI_AVR_SARI;
-                    emit(c, minst_make_3(op, 2u, loc,
-                        mop_vreg_def(dst), mop_vreg_use(lhs), mop_imm((int64_t)s)));
+                    /* For i8 SAR by 7, lhs is already sign-extended to 16 bits, so >>s 7 == >>s 15
+                     * (3-cycle sign broadcast). For i8 SHR, mark aux_id=1 (high byte known 0). */
+                    uint16_t eff_s = (op == MI_AVR_SARI && w == 1u && s == 7u) ? 15u : s;
+                    MInst mi = minst_make_3(op, 2u, loc,
+                        mop_vreg_def(dst), mop_vreg_use(lhs), mop_imm((int64_t)eff_s));
+                    if (op == MI_AVR_SHRI && w == 1u) {
+                        mi.aux_id = 1u;
+                    }
+                    emit(c, mi);
                 }
             } else {
                 MVReg amt = mat_ext16(c, &inst->operands[1], w, false, loc);

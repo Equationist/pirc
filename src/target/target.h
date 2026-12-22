@@ -63,6 +63,7 @@ uint64_t      pir_switch_case_u64(const PirSwitchCase *sc, PirType ty);
 int64_t       pir_switch_case_s64(const PirSwitchCase *sc, PirType ty);
 bool          pir_branch_target_equal(const PirBranchTarget *a, const PirBranchTarget *b);
 PirSwitchPlan pir_target_plan_switch(const PirTargetSpec *target, const PirInst *inst);
+bool          pir_target_has_shared_jtable(const PirTargetSpec *target);
 
 /* ARM ISA sub-architecture feature predicates (derived from arm_isa & arch). */
 static inline PirArmIsa pir_arm_effective_isa(const PirTargetSpec *target) {
@@ -133,6 +134,12 @@ static inline bool pir_arm_has_lda_stl(const PirTargetSpec *target) {
 
 static inline bool pir_arm_has_unaligned(const PirTargetSpec *target) {
     return pir_arm_has_mls(target);
+}
+
+static inline bool pir_arm_has_ldrd(const PirTargetSpec *target) {
+    PirArmIsa isa = pir_arm_effective_isa(target);
+    return isa == PIR_ARM_ISA_V5TE || isa == PIR_ARM_ISA_V6 || isa == PIR_ARM_ISA_V7A ||
+           isa == PIR_ARM_ISA_V7M || isa == PIR_ARM_ISA_V7EM || isa == PIR_ARM_ISA_V8M_MAIN;
 }
 
 #endif /* PIR_TARGET_TARGET_H */

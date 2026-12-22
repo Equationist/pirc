@@ -23,6 +23,7 @@ void pir_sync_target_typesizes Argdcl((void));
 int pir_ptr_size Argdcl((void));
 int pir_ptr_align Argdcl((void));
 int pir_block_align Argdcl((void));
+int pir_target_default_forcedouble Argdcl((void));
 
 /* Intermediate declaration file (collects per-proc private globals) */
 extern FILE *pir_decls_file;

@@ -25,6 +25,7 @@ bool pir_opt_specialize_fn_ptrs(PirModule *mod, const PirTargetSpec *target, boo
 bool pir_opt_ipa_params(PirModule *mod, const PirTargetSpec *target);
 void pir_opt_simplify_cfg(PirModule *mod, PirFunction *fn, const PirTargetSpec *target, bool aggressive);
 bool pir_opt_simplify_cfg_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *target, bool aggressive);
+bool pir_opt_switch_tail_dup(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 bool pir_opt_loop_unroll_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *target,
                             uint32_t max_trips, uint32_t max_insts, bool allow_multiblock);
 bool pir_opt_crc_loops(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);

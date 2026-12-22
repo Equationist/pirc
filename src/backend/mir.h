@@ -1124,6 +1124,12 @@ typedef enum {
     MI_X64_CVTTPS2DQ,
     MI_X64_PMAXUB,      /* [v]pmaxub dst, src (width=16/32/64) */
     MI_X64_PMINUB,      /* [v]pminub dst, src (width=16/32/64) */
+    MI_X64_PSLLW_I,     /* [v]psllw dst, imm8 (aux_width=imm8, width=16/32/64) */
+    MI_X64_PSLLD_I,     /* [v]pslld dst, imm8 (aux_width=imm8, width=16/32/64) */
+    MI_X64_PSLLQ_I,     /* [v]psllq dst, imm8 (aux_width=imm8, width=16/32/64) */
+    MI_X64_PSRLW_I,     /* [v]psrlw dst, imm8 (aux_width=imm8, width=16/32/64) */
+    MI_X64_PSRLD_I,     /* [v]psrld dst, imm8 (aux_width=imm8, width=16/32/64) */
+    MI_X64_PSRLQ_I,     /* [v]psrlq dst, imm8 (aux_width=imm8, width=16/32/64) */
     MI_X64_PSRAW_I,     /* [v]psraw dst, imm8 (aux_width=imm8, width=16/32/64) */
     MI_X64_PSRAD_I,     /* [v]psrad dst, imm8 (aux_width=imm8, width=16/32/64) */
     MI_X64_VZEROUPPER,  /* vzeroupper (clears upper YMM/ZMM bits before SSE/ABI transitions) */
@@ -1572,6 +1578,7 @@ typedef struct {
     uint32_t   num_entries;
     uint32_t  *targets;      /* Array of MBlock IDs */
     uint32_t   default_blk;
+    bool       skip_bounds_check; /* True when switch index is provably in [0, num_entries-1] */
 } MJTable;
 
 typedef struct {
@@ -1645,6 +1652,7 @@ typedef struct {
 
     /* Filled by arm64_frame / x64_frame */
     uint64_t              local_frame_size;     /* 16-byte aligned sub sp size */
+    uint32_t              x64_prologue_blk;     /* Block holding x64 prologue (0 or shrink-wrapped) */
     int64_t               linux_gr_top_off;     /* Negative fp offset for Linux ARM64 va_start */
     int64_t               linux_vr_top_off;
     int64_t               x64_reg_save_off;     /* Negative rbp offset for SysV x64 va_start */

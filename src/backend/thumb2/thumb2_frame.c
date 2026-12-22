@@ -50,6 +50,9 @@ static void emit_slot_load(MInstVec *out, MPReg dst, MPReg base, int64_t off,
         MInst ld = minst_make_3(MI_T2_LD, (w <= 4u && w > 0u) ? w : 4u, loc,
             mop_preg_def(dst), mop_preg_use(base), mop_imm(off));
         ld.is_signed = is_signed;
+        if (ld.width == 4u && (base == T2_SP || base == T2_FP_REG)) {
+            ld.aux_width = ((off & 7) == 0) ? 8u : ((off & 3) == 0) ? 4u : 1u;
+        }
         PIR_VEC_PUSH(out, ld);
     }
 }
@@ -59,8 +62,12 @@ static void emit_slot_store(MInstVec *out, MPReg src, MPReg base, int64_t off, u
         PIR_VEC_PUSH(out, minst_make_3(MI_T2_VST, (w == 8u) ? 8u : 4u, loc,
             mop_preg_use(src), mop_preg_use(base), mop_imm(off)));
     } else {
-        PIR_VEC_PUSH(out, minst_make_3(MI_T2_ST, (w <= 4u && w > 0u) ? w : 4u, loc,
-            mop_preg_use(src), mop_preg_use(base), mop_imm(off)));
+        MInst st = minst_make_3(MI_T2_ST, (w <= 4u && w > 0u) ? w : 4u, loc,
+            mop_preg_use(src), mop_preg_use(base), mop_imm(off));
+        if (st.width == 4u && (base == T2_SP || base == T2_FP_REG)) {
+            st.aux_width = ((off & 7) == 0) ? 8u : ((off & 3) == 0) ? 4u : 1u;
+        }
+        PIR_VEC_PUSH(out, st);
     }
 }
 

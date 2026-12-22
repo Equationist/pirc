@@ -28,6 +28,7 @@
  */
 
 #include "backend/backend.h"
+#include "backend/asm_common.h"
 #include "backend/isel_common.h"
 
 #include <stdlib.h>
@@ -208,6 +209,23 @@ static uint64_t ppc64_layout_frame_slots(MFunc *mf, bool save_fp,
         }
     }
     return cur_neg;
+}
+
+static bool ppc64_td_forbid_disp(const MInst *ins) {
+    return ins->op == MI_PPC_CALL || ins->op == MI_PPC_CALL_IND ||
+           ins->op == MI_PPC_RET || ins->op == MI_PPC_TRAP;
+}
+
+static bool ppc64_td_is_cond_br(const MInst *ins, uint32_t *tgt_op_idx) {
+    if (ins->op == MI_PPC_BC && ins->op_count == 2u && ins->ops[1].kind == MOP_BLOCK) {
+        if (tgt_op_idx) *tgt_op_idx = 1u;
+        return true;
+    }
+    return false;
+}
+
+static void ppc64_td_invert_cond_br(MInst *ins) {
+    ins->ops[0].u.cond = pir_asm_invert_cond(ins->ops[0].u.cond);
 }
 
 bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
@@ -656,5 +674,21 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
             j = nj;
         }
     }
+
+    static const PirMirTailDupOps PPC64_TAIL_DUP_OPS = {
+        .op_jmp                = MI_PPC_B,
+        .op_switch_tbl         = MI_PPC_SWITCH_TBL,
+        .is_forbidden_disp     = ppc64_td_forbid_disp,
+        .is_forbidden_guard    = ppc64_td_forbid_disp,
+        .is_cond_br            = ppc64_td_is_cond_br,
+        .invert_cond_br        = ppc64_td_invert_cond_br,
+        .max_disp_insts        = 16u,
+        .max_guard_insts       = 6u,
+        .max_func_cloned_insts = 2400u,
+        .allow_cond_br_dup     = true,
+        .allow_two_guards      = false,
+    };
+    pir_mir_tail_dup_switches(mf, &PPC64_TAIL_DUP_OPS);
+
     return true;
 }

@@ -110,6 +110,8 @@ typedef struct {
     Sp64PoolEntry       *pool;
     uint32_t             pool_len;
     uint32_t             pool_cap;
+    uint32_t            *jt_syms;
+    uint32_t             jt_count;
 } Sparc64EncCtx;
 
 void pir_sparc64_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
@@ -1279,18 +1281,22 @@ static bool encode_inst(Sparc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t       idx    = gp_num(ins->ops[0].u.preg);
             uint32_t       jtid   = ins->ops[1].u.jtable_id;
             const MJTable *jt     = &mf->jtables.data[jtid];
-            uint32_t       ro_sec = pir_obj_get_section(ctx->obj, PIR_SEC_RODATA, NULL);
-            pir_obj_sec_align(ctx->obj, ro_sec, 8u);
-            uint64_t jt_off = ctx->obj->secs[ro_sec].len;
-            char jt_name[64];
-            snprintf(jt_name, sizeof(jt_name), ".Ljt_%u_%u", ctx->cur_fn_idx, jtid);
-            uint32_t jt_sym = pir_obj_define_sym(ctx->obj, jt_name, true, ro_sec, jt_off,
-                                                 (uint64_t)jt->num_entries * 8u,
-                                                 PIR_SYM_LOCAL, PIR_SYM_OBJECT);
-            for (uint32_t e = 0u; e < jt->num_entries; ++e) {
-                uint64_t ep = ctx->obj->secs[ro_sec].len;
-                pir_obj_emit_u64_be(ctx->obj, ro_sec, 0u);
-                add_fixup(ctx, SP64_FIX_JT_ABS64, ro_sec, ep, redir_blk(ctx, jt->targets[e]));
+            uint32_t jt_sym = (jtid < ctx->jt_count) ? ctx->jt_syms[jtid] : UINT32_MAX;
+            if (jt_sym == UINT32_MAX) {
+                uint32_t ro_sec = pir_obj_get_section(ctx->obj, PIR_SEC_RODATA, NULL);
+                pir_obj_sec_align(ctx->obj, ro_sec, 8u);
+                uint64_t jt_off = ctx->obj->secs[ro_sec].len;
+                char jt_name[64];
+                snprintf(jt_name, sizeof(jt_name), ".Ljt_%u_%u", ctx->cur_fn_idx, jtid);
+                jt_sym = pir_obj_define_sym(ctx->obj, jt_name, true, ro_sec, jt_off,
+                                            (uint64_t)jt->num_entries * 8u,
+                                            PIR_SYM_LOCAL, PIR_SYM_OBJECT);
+                for (uint32_t e = 0u; e < jt->num_entries; ++e) {
+                    uint64_t ep = ctx->obj->secs[ro_sec].len;
+                    pir_obj_emit_u64_be(ctx->obj, ro_sec, 0u);
+                    add_fixup(ctx, SP64_FIX_JT_ABS64, ro_sec, ep, redir_blk(ctx, jt->targets[e]));
+                }
+                if (jtid < ctx->jt_count) ctx->jt_syms[jtid] = jt_sym;
             }
             enc_sym_addr(ctx, SP_G1, jt_sym, 0);
             emit32(ctx, sp_shift_i(SP_G2, 0x25u, idx, 3u, true));      /* sllx idx, 3, %g2 */
@@ -1651,6 +1657,9 @@ static bool sparc64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, 
 
     uint64_t *blk_off = (uint64_t *)calloc((size_t)mf->blocks.len + 1u, sizeof(uint64_t));
     if (!blk_off) abort();
+    ctx->jt_count = mf->jtables.len;
+    ctx->jt_syms  = ctx->jt_count ? (uint32_t *)malloc((size_t)ctx->jt_count * sizeof(uint32_t)) : NULL;
+    if (ctx->jt_count && !ctx->jt_syms) abort();
 
     bool ok = true;
     for (int attempt = 0; attempt < 2; ++attempt) {
@@ -1672,6 +1681,7 @@ static bool sparc64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, 
             ctx->pool_len          = 0u;
             ctx->need_branch_relax = true;
         }
+        for (uint32_t j = 0u; j < ctx->jt_count; ++j) ctx->jt_syms[j] = UINT32_MAX;
         ctx->fix_len = 0u;
         ok = true;
 
@@ -1729,6 +1739,9 @@ static bool sparc64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, 
 
     pir_obj_set_sym_size(ctx->obj, fn_sym, cur_pos(ctx) - fn_start);
 
+    free(ctx->jt_syms);
+    ctx->jt_syms  = NULL;
+    ctx->jt_count = 0u;
     free(blk_off);
     ctx->blk_redir = NULL;
     free(blk_redir);

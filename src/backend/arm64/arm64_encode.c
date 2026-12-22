@@ -483,8 +483,10 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 enc_addsub_ext(ctx, sf, is_sub, set_f, gp_num(d), gp_num(n), gp_num(m),
                                sf ? 3u : 2u, ins->aux_width);
             } else {
+                uint32_t sh_t = (ins->aux_lane2 == 4u) ? 1u /* LSR */
+                              : (ins->aux_lane2 == 5u) ? 2u /* ASR */ : 0u /* LSL */;
                 enc_addsub_reg(ctx, sf, is_sub, set_f, gp_num(d), gp_num(n), gp_num(m),
-                               0u, ins->aux_width);
+                               sh_t, ins->aux_width);
             }
             return true;
         }
@@ -530,10 +532,18 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_A64_AND_RR: case MI_A64_ORR_RR: case MI_A64_EOR_RR: {
-            uint32_t opc = (ins->op == MI_A64_AND_RR) ? 0u
-                         : (ins->op == MI_A64_ORR_RR) ? 1u : 2u;
+            uint32_t opc  = (ins->op == MI_A64_AND_RR) ? 0u
+                          : (ins->op == MI_A64_ORR_RR) ? 1u : 2u;
+            uint32_t neg  = (ins->aux_id == 2u) ? 1u : 0u; /* bic/orn/eon */
+            uint32_t sh_t = (ins->aux_width == 0u) ? 0u
+                          : (ins->aux_lane2 == 4u) ? 1u /* LSR */
+                          : (ins->aux_lane2 == 5u) ? 2u /* ASR */
+                          : (ins->aux_lane2 == 6u) ? 3u /* ROR */ : 0u /* LSL */;
+            uint32_t sh_a = (uint32_t)ins->aux_width & 63u;
             emit32(ctx, (sf << 31u) | (opc << 29u) | 0x0A000000u
+                      | (sh_t << 22u) | (neg << 21u)
                       | (gp_num(ins->ops[2].u.preg) << 16u)
+                      | (sh_a << 10u)
                       | (gp_num(ins->ops[1].u.preg) << 5u) | gp_num(ins->ops[0].u.preg));
             return true;
         }
@@ -1295,15 +1305,17 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 if (sw_sf != 0u && ((mv >> 48u) & 0xFFFFu)) enc_movk(ctx, 1u, 17u, (uint16_t)((mv >> 48u) & 0xFFFFu), 48u);
                 enc_addsub_reg(ctx, sw_sf, true, false, 16u, r0, 17u, 0u, 0u);
             }
-            uint32_t max_idx = jt->num_entries - 1u;
-            if (max_idx <= 4095u) {
-                enc_addsub_imm(ctx, sw_sf, true, true, 31u, idx_reg, (int64_t)max_idx);
-            } else {
-                enc_movz(ctx, sw_sf, 17u, (uint16_t)(max_idx & 0xFFFFu), 0u);
-                if (max_idx >> 16u) enc_movk(ctx, sw_sf, 17u, (uint16_t)(max_idx >> 16u), 16u);
-                enc_addsub_reg(ctx, sw_sf, true, true, 31u, idx_reg, 17u, 0u, 0u);
+            if (!jt->skip_bounds_check) {
+                uint32_t max_idx = jt->num_entries - 1u;
+                if (max_idx <= 4095u) {
+                    enc_addsub_imm(ctx, sw_sf, true, true, 31u, idx_reg, (int64_t)max_idx);
+                } else {
+                    enc_movz(ctx, sw_sf, 17u, (uint16_t)(max_idx & 0xFFFFu), 0u);
+                    if (max_idx >> 16u) enc_movk(ctx, sw_sf, 17u, (uint16_t)(max_idx >> 16u), 16u);
+                    enc_addsub_reg(ctx, sw_sf, true, true, 31u, idx_reg, 17u, 0u, 0u);
+                }
+                enc_bcond_block(ctx, MCOND_HI, a64_redir(ctx, jt->default_blk));
             }
-            enc_bcond_block(ctx, MCOND_HI, a64_redir(ctx, jt->default_blk));
 
             /* Load jump table address into x17 via ADRP + ADD.
              * On Mach-O, relocate against fn_sym + (jt_base - fn_start) so the jump table

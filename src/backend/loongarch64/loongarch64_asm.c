@@ -168,8 +168,15 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             return;
 
         case MI_RV32_ADD:
-            fprintf(out, "\t%s %s, %s, %s\n", (ins->width == 4u) ? "add.w" : "add.d",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
+            if (ins->aux_id == 1u && ins->aux_width >= 1u && ins->aux_width <= 4u) {
+                fprintf(out, "\t%s %s, %s, %s, %u\n", (ins->width == 4u) ? "alsl.w" : "alsl.d",
+                        gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg),
+                        gp_name(ins->ops[2].u.preg), (unsigned)ins->aux_width);
+            } else {
+                fprintf(out, "\t%s %s, %s, %s\n", (ins->width == 4u) ? "add.w" : "add.d",
+                        gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg),
+                        gp_name(ins->ops[2].u.preg));
+            }
             return;
 
         case MI_RV32_ADDI:
@@ -621,27 +628,20 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             const char *idx = gp_name(ins->ops[0].u.preg);
             uint32_t jtid   = ins->ops[1].u.jtable_id;
             const MJTable *jt = &mf->jtables.data[jtid];
-            uint32_t def_b  = redir_blk(ctx, jt->default_blk);
-            uint32_t seq    = ctx->local_lbl_seq++;
-            fprintf(out, "\tli.d $t7, %u\n", jt->num_entries);
-            fprintf(out, "\tbltu %s, $t7, %ssw_%u\n", idx, lp, seq);
-            fprintf(out, "\tb %sF%u_B%u\n", lp, mf->fn_index, def_b);
-            fprintf(out, "%ssw_%u:\n", lp, seq);
+            if (!jt->skip_bounds_check) {
+                uint32_t def_b = redir_blk(ctx, jt->default_blk);
+                uint32_t seq   = ctx->local_lbl_seq++;
+                fprintf(out, "\tli.d $t7, %u\n", jt->num_entries);
+                fprintf(out, "\tbltu %s, $t7, %ssw_%u\n", idx, lp, seq);
+                fprintf(out, "\tb %sF%u_B%u\n", lp, mf->fn_index, def_b);
+                fprintf(out, "%ssw_%u:\n", lp, seq);
+            }
             fprintf(out, "\tslli.d $t7, %s, 2\n", idx);
             fprintf(out, "\tla.local $t8, %sF%u_JT%u\n", lp, mf->fn_index, jtid);
             fprintf(out, "\tadd.d $t7, $t8, $t7\n");
             fprintf(out, "\tld.w $t7, $t7, 0\n");
             fprintf(out, "\tadd.d $t7, $t8, $t7\n");
             fprintf(out, "\tjr $t7\n");
-            fprintf(out, "\t.section .rodata\n\t.p2align 2\n");
-            fprintf(out, "%sF%u_JT%u:\n", lp, mf->fn_index, jtid);
-            for (uint32_t k = 0u; k < jt->num_entries; ++k) {
-                fprintf(out, "\t.word %sF%u_B%u - %sF%u_JT%u\n",
-                        lp, mf->fn_index, redir_blk(ctx, jt->targets[k]),
-                        lp, mf->fn_index, jtid);
-            }
-            pir_asm_emit_section_directive(out, ctx->mod, target, mf->pir_fn->section,
-                                           PIR_GSEG_DATA, false, false, true);
             return;
         }
 
@@ -966,6 +966,21 @@ static bool la64_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
     pir_asm_emit_func_prologue(out, mod, target, mf, 2u, "@", la64_needs_sym_quote);
     pir_asm_emit_blocks(out, mod, target, mf, blk_redir, blk_skip, MI_RV32_J, false, emit_inst, ctx);
     pir_asm_emit_func_epilogue(out, mod, target, mf, la64_needs_sym_quote);
+    if (mf->jtables.len > 0u) {
+        const char *lp = pir_asm_lbl_pfx(target);
+        fprintf(out, "\t.section .rodata\n");
+        for (uint32_t j = 0u; j < mf->jtables.len; ++j) {
+            const MJTable *jt = &mf->jtables.data[j];
+            fprintf(out, "\t.p2align 2\n%sF%u_JT%u:\n", lp, mf->fn_index, j);
+            for (uint32_t k = 0u; k < jt->num_entries; ++k) {
+                fprintf(out, "\t.word %sF%u_B%u - %sF%u_JT%u\n",
+                        lp, mf->fn_index, redir_blk(ctx, jt->targets[k]),
+                        lp, mf->fn_index, j);
+            }
+        }
+        pir_asm_emit_section_directive(out, mod, target, mf->pir_fn->section,
+                                       PIR_GSEG_DATA, false, false, true);
+    }
 
     ctx->mod       = NULL;
     ctx->blk_redir = NULL;

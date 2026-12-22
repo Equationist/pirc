@@ -1190,13 +1190,17 @@ package body Cg_Stmt_Subps is
                Ret_Attr_U := To_Unbounded_String (C_Ret_Ext_Attr (Ctx, SI.Ret_Type));
             end if;
             declare
+               Is_Inl  : constant Boolean :=
+                 Has_Inline_Attr (Subp_Id)
+                 or else Has_Inline_Attr (D (AS_SOURCE_NAME, Body_Node));
+               Inl_Att : constant String := A83_Strings.Sel_Str (Is_Inl, ", inline", "");
                Dbg_Att : constant String :=
                  Begin_Dbg_Proc (Ctx, Sym_Name (Subp_Id), To_String (SI.Pir_Name),
                    Body_Node, Spec_Node, SI.Is_Function, SI.Ret_Composite, SI.Ret_Type);
             begin
                Begin_Func (Ctx.E, Saved_Buf,
                  ".proc " & Link & To_String (SI.Pir_Name) & " (" & Params & ") : " &
-                 To_String (Ret_S_U) & ", cc " & CC_S & To_String (Ret_Attr_U) & Dbg_Att);
+                 To_String (Ret_S_U) & ", cc " & CC_S & To_String (Ret_Attr_U) & Inl_Att & Dbg_Att);
             end;
          end;
 

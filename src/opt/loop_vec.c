@@ -4065,10 +4065,113 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
         PirType v8i16_ty = pir_type_vec(PIR_VEC_V8I16);
         PirType v4i16_ty = pir_type_vec(PIR_VEC_V4I16);
 
+        /* Pre-scan split_i8_128 reduction DAG for exact widening i8*i8 -> i16 -> i32 multiplies:
+         * mul.i32(sext.i32(a: i8), sext.i32(b: i8)) == sext.i32(mul.i16(sext.i16(a), sext.i16(b)))
+         * (and identically for zext/u8*u8 -> u16 -> u32). Cuts register pressure & widens in half
+         * and lets RV64GCV/NEON lower directly to vwmul.vv/smull + vwadd.wv. */
+        uint8_t    *wmul8_kind = NULL;
+        PirOperand *wmul8_a    = NULL;
+        PirOperand *wmul8_b    = NULL;
+        bool       *skip_ext8  = NULL;
+        if (dag_has_split_i8 && nb > 0u) {
+            wmul8_kind = (uint8_t *)calloc(nb, sizeof(uint8_t));
+            wmul8_a    = (PirOperand *)calloc(nb, sizeof(PirOperand));
+            wmul8_b    = (PirOperand *)calloc(nb, sizeof(PirOperand));
+            skip_ext8  = (bool *)calloc(nb, sizeof(bool));
+            if (!wmul8_kind || !wmul8_a || !wmul8_b || !skip_ext8) abort();
+            for (uint32_t j = 0u; j < nb; ++j) {
+                if (!in_dag[j]) continue;
+                const PirInst *mi = &fn->insts.data[body_iids[j]];
+                if (mi->op != PIR_OP_MUL || mi->operand_count != 2u ||
+                    mi->ty.kind != PIR_TYPE_SCALAR || mi->ty.u.scalar != PIR_SCALAR_I32 ||
+                    (mi->flags & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) != 0u) {
+                    continue;
+                }
+                if (mi->operands[0].kind != PIR_OPER_VAL || mi->operands[1].kind != PIR_OPER_VAL ||
+                    mi->operands[0].u.val >= orig_nvals || mi->operands[1].u.val >= orig_nvals) {
+                    continue;
+                }
+                PirInstId d0 = fn->values.data[mi->operands[0].u.val].def_inst;
+                PirInstId d1 = fn->values.data[mi->operands[1].u.val].def_inst;
+                if (d0 == PIR_INVALID_ID || d1 == PIR_INVALID_ID) continue;
+                const PirInst *e0 = &fn->insts.data[d0];
+                const PirInst *e1 = &fn->insts.data[d1];
+                bool both_s = (e0->op == PIR_OP_SEXT && e1->op == PIR_OP_SEXT);
+                bool both_u = (e0->op == PIR_OP_ZEXT && e1->op == PIR_OP_ZEXT);
+                if (!both_s && !both_u) continue;
+                if (e0->operand_count != 1u || e1->operand_count != 1u) continue;
+                PirType t0 = lv_op_type(fn, e0->operands[0]);
+                PirType t1 = lv_op_type(fn, e1->operands[0]);
+                if (t0.kind != PIR_TYPE_SCALAR || t0.u.scalar != PIR_SCALAR_I8 ||
+                    t1.kind != PIR_TYPE_SCALAR || t1.u.scalar != PIR_SCALAR_I8) {
+                    continue;
+                }
+                wmul8_kind[j] = both_s ? 1u : 2u;
+                wmul8_a[j]    = e0->operands[0];
+                wmul8_b[j]    = e1->operands[0];
+            }
+            for (uint32_t j = 0u; j < nb; ++j) {
+                if (!in_dag[j]) continue;
+                const PirInst *ei = &fn->insts.data[body_iids[j]];
+                if ((ei->op != PIR_OP_SEXT && ei->op != PIR_OP_ZEXT) ||
+                    ei->ty.kind != PIR_TYPE_SCALAR || ei->ty.u.scalar != PIR_SCALAR_I32 ||
+                    ei->results[0] == PIR_INVALID_ID) {
+                    continue;
+                }
+                PirType st0 = lv_op_type(fn, ei->operands[0]);
+                if (st0.kind != PIR_TYPE_SCALAR || st0.u.scalar != PIR_SCALAR_I8) continue;
+                PirValueId ev = ei->results[0];
+                bool used_elsewhere = (red_rhs.kind == PIR_OPER_VAL && red_rhs.u.val == ev);
+                bool used_by_wmul   = false;
+                for (uint32_t k = 0u; k < nb && !used_elsewhere; ++k) {
+                    if (!in_dag[k]) continue;
+                    const PirInst *ui = &fn->insts.data[body_iids[k]];
+                    for (uint32_t oi = 0u; oi < ui->operand_count; ++oi) {
+                        if (ui->operands[oi].kind == PIR_OPER_VAL && ui->operands[oi].u.val == ev) {
+                            if (wmul8_kind[k] != 0u) used_by_wmul = true;
+                            else                     used_elsewhere = true;
+                        }
+                    }
+                }
+                if (used_by_wmul && !used_elsewhere) skip_ext8[j] = true;
+            }
+        }
+
         for (uint32_t j = 0u; j < nb; ++j) {
             if (!in_dag[j]) continue;
+            if (skip_ext8 && skip_ext8[j]) continue;
             PirInst orig = fn->insts.data[body_iids[j]];
             PirScalarType dsc = orig.ty.u.scalar;
+
+            if (wmul8_kind && wmul8_kind[j] != 0u) {
+                PirOpcode ext_op = (wmul8_kind[j] == 1u) ? PIR_OP_SEXT : PIR_OP_ZEXT;
+                PirOperand oa = wmul8_a[j];
+                PirOperand ob = wmul8_b[j];
+                PirValueId v8a = (oa.kind == PIR_OPER_VAL && oa.u.val < orig_nvals &&
+                                  vmap_i8[oa.u.val] != PIR_INVALID_ID)
+                               ? vmap_i8[oa.u.val]
+                               : get_or_emit_splat(mod, fn, vpre_bid, splats, &nsplats, 16u, oa, v8i8_ty, sline);
+                PirValueId v8b = (ob.kind == PIR_OPER_VAL && ob.u.val < orig_nvals &&
+                                  vmap_i8[ob.u.val] != PIR_INVALID_ID)
+                               ? vmap_i8[ob.u.val]
+                               : get_or_emit_splat(mod, fn, vpre_bid, splats, &nsplats, 16u, ob, v8i8_ty, sline);
+                PirValueId wa16 = lv_emit_un(mod, fn, vbody_bid, ext_op, v8i16_ty, v8i16_ty,
+                                             pir_op_val(v8a, v8i8_ty), "rv_wa16", orig.src_line);
+                PirValueId wb16 = lv_emit_un(mod, fn, vbody_bid, ext_op, v8i16_ty, v8i16_ty,
+                                             pir_op_val(v8b, v8i8_ty), "rv_wb16", orig.src_line);
+                PirValueId p16 = lv_emit_bin(mod, fn, vbody_bid, PIR_OP_MUL, v8i16_ty, v8i16_ty,
+                                             PIR_FLAG_NONE, pir_op_val(wa16, v8i16_ty),
+                                             pir_op_val(wb16, v8i16_ty), "rv_wp16", orig.src_line);
+                PirValueId h16[2];
+                lv_emit_split_v128_to_v64(mod, fn, vbody_bid, p16, v8i16_ty, v4i16_ty,
+                                          &h16[0], &h16[1], orig.src_line);
+                PirType v4i32_ty = pir_type_vec(PIR_VEC_V4I32);
+                vmap[0][orig.results[0]] = lv_emit_un(mod, fn, vbody_bid, ext_op, v4i32_ty, v4i32_ty,
+                                                      pir_op_val(h16[0], v4i16_ty), "rv_wp32", orig.src_line);
+                vmap[1][orig.results[0]] = lv_emit_un(mod, fn, vbody_bid, ext_op, v4i32_ty, v4i32_ty,
+                                                      pir_op_val(h16[1], v4i16_ty), "rv_wp32", orig.src_line);
+                continue;
+            }
 
             if (orig.op == PIR_OP_LOAD) {
                 uint32_t eb = load_eb[j];
@@ -4268,6 +4371,10 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
             }
         }
         for (uint32_t u = 0u; u < unroll; ++u) free(vmap[u]);
+        free(wmul8_kind);
+        free(wmul8_a);
+        free(wmul8_b);
+        free(skip_ext8);
         free(vmap_i8);
         free(body_iids);
 

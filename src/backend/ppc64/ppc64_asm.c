@@ -656,7 +656,6 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             uint32_t jt_id = ins->ops[1].u.jtable_id;
             const MJTable *jt = &mf->jtables.data[jt_id];
             unsigned rv = gp_num(ins->ops[0].u.preg);
-            uint32_t def_b = redir_blk(ctx, ins->ops[2].u.block_id);
             if (jt->min_val == 0) {
                 fprintf(out, "\tmr 11, %u\n", rv);
             } else if (jt->min_val >= -32767 && jt->min_val <= 32768) {
@@ -665,13 +664,16 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 emit_li64(out, 12u, jt->min_val);
                 fprintf(out, "\tsubf 11, 12, %u\n", rv);
             }
-            if (jt->num_entries <= 65535u) {
-                fprintf(out, "\tcmpldi 0, 11, %u\n", jt->num_entries);
-            } else {
-                emit_li64(out, 12u, (int64_t)jt->num_entries);
-                fputs("\tcmpld 0, 11, 12\n", out);
+            if (!jt->skip_bounds_check) {
+                uint32_t def_b = redir_blk(ctx, ins->ops[2].u.block_id);
+                if (jt->num_entries <= 65535u) {
+                    fprintf(out, "\tcmpldi 0, 11, %u\n", jt->num_entries);
+                } else {
+                    emit_li64(out, 12u, (int64_t)jt->num_entries);
+                    fputs("\tcmpld 0, 11, 12\n", out);
+                }
+                emit_bc(ctx, mf, MCOND_GE, def_b);
             }
-            emit_bc(ctx, mf, MCOND_GE, def_b);
             fprintf(out, "\taddis 12, 2, %sJT%u_%u@toc@ha\n", lp, mf->fn_index, jt_id);
             fprintf(out, "\taddi 12, 12, %sJT%u_%u@toc@l\n", lp, mf->fn_index, jt_id);
             fputs("\tsldi 11, 11, 2\n", out);

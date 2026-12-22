@@ -1044,11 +1044,14 @@ package body Cg_Expr_Scalar is
          TI : constant Type_Info := Get_Type_Info (Ctx, LV.Ada_Type);
       begin
          Tgt.Dst_Ptr     := LV.Reg;
-         Tgt.Is_Bit_Elem := LV.Is_Bit_Packed and then Length (LV.Bit_Idx_Reg) > 0;
-         Tgt.Bit_Idx_Reg := LV.Bit_Idx_Reg;
-         Tgt.Inner_T     := LV.Ada_Type;
-         Tgt.Inner_Pir   := TI.Pir_Type;
-         if LV.Is_Bit_Packed or else LV.Align < 1 then
+         Tgt.Is_Bit_Elem   := LV.Is_Bit_Packed and then Length (LV.Bit_Idx_Reg) > 0;
+         Tgt.Bit_Idx_Reg   := LV.Bit_Idx_Reg;
+         Tgt.Packed_Word_B := LV.Packed_Word_B;
+         Tgt.Inner_T       := LV.Ada_Type;
+         Tgt.Inner_Pir     := TI.Pir_Type;
+         if LV.Is_Bit_Packed and then LV.Packed_Word_B = 0 then
+            Tgt.Inner_Al := 1;
+         elsif LV.Align < 1 then
             Tgt.Inner_Al := 1;
          else
             Tgt.Inner_Al := LV.Align;
@@ -1085,7 +1088,9 @@ package body Cg_Expr_Scalar is
       if Tgt.Is_BF then
          Cur_R := To_Unbounded_String (Emit_Bitfield_Load (Ctx, To_String (Tgt.Dst_Ptr), Tgt.BF_FE, Tgt.Inner_T));
       elsif Tgt.Is_Bit_Elem then
-         Cur_R := To_Unbounded_String (Emit_Bit_Load_Typed (Ctx, To_String (Tgt.Dst_Ptr), To_String (Tgt.Bit_Idx_Reg), To_String (Tgt.Inner_Pir)));
+         Cur_R := To_Unbounded_String
+           (Emit_Bit_Load_Typed (Ctx, To_String (Tgt.Dst_Ptr), To_String (Tgt.Bit_Idx_Reg),
+              To_String (Tgt.Inner_Pir), Tgt.Packed_Word_B, Tgt.Inner_Al));
       else
          declare
             R  : constant String := Next_Reg (Ctx.E, "stld");
@@ -1184,7 +1189,9 @@ package body Cg_Expr_Scalar is
                Emit_Inst (Ctx.E, "fence [seq_cst]");
             end if;
          elsif Tgt.Is_Bit_Elem then
-            Emit_Bit_Store_Typed (Ctx, To_String (Tgt.Dst_Ptr), To_String (Tgt.Bit_Idx_Reg), To_String (Fin_R), To_String (Tgt.Inner_Pir));
+            Emit_Bit_Store_Typed
+              (Ctx, To_String (Tgt.Dst_Ptr), To_String (Tgt.Bit_Idx_Reg),
+               To_String (Fin_R), To_String (Tgt.Inner_Pir), Tgt.Packed_Word_B, Tgt.Inner_Al);
          else
             declare
                Enc_R : constant String := Emit_Mem_Encode_Scalar (Ctx, To_String (Fin_R), To_String (Tgt.Inner_Pir), Tgt.Inner_T);

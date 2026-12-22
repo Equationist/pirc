@@ -16,6 +16,257 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
+
+typedef struct {
+    bool     valid;
+    uint32_t vl;
+    uint32_t sew_bits;
+    bool     mf2;
+    bool     mu;
+} Rv64VState;
+
+static inline void rv64_vstate_reset(Rv64VState *st) {
+    st->valid    = false;
+    st->vl       = 0u;
+    st->sew_bits = 0u;
+    st->mf2      = false;
+    st->mu       = false;
+}
+
+static inline bool rv64_vstate_eq(const Rv64VState *a, const Rv64VState *b) {
+    return a->valid && b->valid &&
+           a->vl == b->vl && a->sew_bits == b->sew_bits &&
+           a->mf2 == b->mf2 && a->mu == b->mu;
+}
+
+static inline bool rv64_vstate_need_emit(Rv64VState *st, uint32_t vl, uint32_t sew_bits,
+                                         bool mf2, bool mu) {
+    if (st->valid && st->vl == vl && st->sew_bits == sew_bits &&
+        st->mf2 == mf2 && st->mu == mu) {
+        return false;
+    }
+    st->valid    = true;
+    st->vl       = vl;
+    st->sew_bits = sew_bits;
+    st->mf2      = mf2;
+    st->mu       = mu;
+    return true;
+}
+
+/* Shared element-width / vtype selection for MI_VEC_LD and MI_VEC_ST.
+ * When ins->aux_width in {2, 4, 8} (aligned to element size), use vle16/32/64.v
+ * so vtype matches subsequent arithmetic ops (zero vsetvli thrashing). */
+static inline void rv64_vec_ldst_cfg(const MInst *ins, uint32_t *out_vl,
+                                     uint32_t *out_sew, bool *out_mf2,
+                                     uint32_t *out_width_f3) {
+    uint8_t aw = ins->aux_width;
+    if ((aw == 2u || aw == 4u || aw == 8u) &&
+        pir_isel_vec_arr_elem_bytes(ins->arr) == aw &&
+        pir_isel_vec_arr_lanes(ins->arr) > 0u) {
+        uint32_t vl = pir_isel_vec_arr_lanes(ins->arr);
+        *out_vl       = vl;
+        *out_sew      = (uint32_t)aw * 8u;
+        *out_mf2      = (aw == 2u && vl == 4u); /* v4i16 matches vwmul/vwadd (e16, mf2) */
+        *out_width_f3 = (aw == 2u) ? 5u : (aw == 4u) ? 6u : 7u;
+        return;
+    }
+    uint8_t nbytes = (ins->width == 8u || ins->width == 16u ||
+                      ins->width == 32u || ins->width == 64u)
+                     ? ins->width : pir_isel_vec_arr_mem_bytes(ins->arr);
+    *out_vl       = (uint32_t)nbytes;
+    *out_sew      = 8u;
+    *out_mf2      = (nbytes == 8u && ins->arr == MARR_8B); /* v8i8 matches vwmul (e8, mf2) */
+    *out_width_f3 = 0u;
+}
+
+/* Simulate the final RVV vtype/vl state after emitting `ins`. Conservative on complex
+ * multi-step shuffles/selects so cross-block CSE is always 100% sound. */
+static inline void rv64_vstate_step_inst(const MInst *ins, Rv64VState *st) {
+    switch ((unsigned)ins->op) {
+        case MI_RV32_CALL:
+        case MI_RV32_CALL_IND:
+        case MI_RV32_FENCE:
+        case MI_RV32_ATOMIC_RMW:
+        case MI_RV32_ATOMIC_CAS:
+            rv64_vstate_reset(st);
+            return;
+        case MI_VEC_LD:
+        case MI_VEC_ST: {
+            uint32_t vl = 0u, sew = 0u, wf3 = 0u;
+            bool mf2 = false;
+            rv64_vec_ldst_cfg(ins, &vl, &sew, &mf2, &wf3);
+            (void)rv64_vstate_need_emit(st, vl, sew, mf2, false);
+            return;
+        }
+        case MI_VEC_ZERO:
+        case MI_VEC_AND:
+        case MI_VEC_OR:
+        case MI_VEC_XOR: {
+            uint32_t nb = (ins->width >= 16u) ? (uint32_t)ins->width : 16u;
+            (void)rv64_vstate_need_emit(st, nb, 8u, false, false);
+            return;
+        }
+        case MI_VEC_SPLAT:
+        case MI_VEC_EXTRACT:
+        case MI_VEC_INSERT:
+        case MI_VEC_FMA:
+        case MI_VEC_ADD:  case MI_VEC_SUB:  case MI_VEC_MUL:  case MI_VEC_NEG:
+        case MI_VEC_SHL:  case MI_VEC_SHR:  case MI_VEC_SAR:
+        case MI_VEC_FADD: case MI_VEC_FSUB: case MI_VEC_FMUL: case MI_VEC_FDIV:
+        case MI_VEC_FNEG: case MI_VEC_FABS: case MI_VEC_FSQRT:
+        case MI_VEC_CMP:  case MI_VEC_FCMP: {
+            uint32_t vl  = pir_isel_vec_arr_lanes(ins->arr);
+            uint32_t sew = (uint32_t)pir_isel_vec_arr_elem_bytes(ins->arr) * 8u;
+            (void)rv64_vstate_need_emit(st, vl, sew, false, false);
+            return;
+        }
+        case MI_VEC_WMACC: {
+            uint32_t vl  = pir_isel_vec_arr_lanes(ins->arr);
+            uint32_t sew = (uint32_t)pir_isel_vec_arr_elem_bytes(ins->arr) * 4u;
+            (void)rv64_vstate_need_emit(st, vl, sew, true, false);
+            return;
+        }
+        case MI_VEC_CVT: {
+            uint32_t vl = pir_isel_vec_arr_lanes(ins->arr);
+            PirVecCvtKind ck = (PirVecCvtKind)ins->aux_id;
+            switch (ck) {
+                case PIR_VCVT_NONE: return;
+                case PIR_VCVT_SEXT_B2H: case PIR_VCVT_ZEXT_B2H:
+                    (void)rv64_vstate_need_emit(st, vl, 16u, false, false); return;
+                case PIR_VCVT_SEXT_H2W: case PIR_VCVT_ZEXT_H2W:
+                case PIR_VCVT_SITOFP_W2S: case PIR_VCVT_UITOFP_W2S:
+                case PIR_VCVT_FPTOSI_S2W: case PIR_VCVT_FPTOUI_S2W:
+                    (void)rv64_vstate_need_emit(st, vl, 32u, false, false); return;
+                case PIR_VCVT_SEXT_W2D: case PIR_VCVT_ZEXT_W2D:
+                case PIR_VCVT_SITOFP_D2D: case PIR_VCVT_UITOFP_D2D:
+                case PIR_VCVT_FPTOSI_D2D: case PIR_VCVT_FPTOUI_D2D:
+                    (void)rv64_vstate_need_emit(st, vl, 64u, false, false); return;
+                case PIR_VCVT_TRUNC_H2B:
+                    (void)rv64_vstate_need_emit(st, vl, 8u, true, false); return;
+                case PIR_VCVT_TRUNC_W2H:
+                    (void)rv64_vstate_need_emit(st, vl, 16u, true, false); return;
+                case PIR_VCVT_TRUNC_D2W:
+                case PIR_VCVT_FPEXT_S2D:
+                case PIR_VCVT_FPTRUNC_D2S:
+                    (void)rv64_vstate_need_emit(st, vl, 32u, true, false); return;
+            }
+            rv64_vstate_reset(st);
+            return;
+        }
+        case MI_VEC_FROM_GP: {
+            uint32_t vl = (ins->op_count < 3u || ins->width == 8u) ? 1u : 2u;
+            (void)rv64_vstate_need_emit(st, vl, 64u, false, false);
+            return;
+        }
+        case MI_VEC_TO_GP: {
+            int64_t word = (ins->op_count >= 3u) ? ins->ops[2].u.imm : 0;
+            uint32_t vl = (word == 0) ? 1u : 2u;
+            (void)rv64_vstate_need_emit(st, vl, 64u, false, false);
+            return;
+        }
+        case MI_VEC_SHUFFLE:
+            if (ins->aux_width > 0u) {
+                uint32_t vl  = pir_isel_vec_arr_lanes(ins->arr);
+                uint32_t sew = (uint32_t)pir_isel_vec_arr_elem_bytes(ins->arr) * 8u;
+                (void)rv64_vstate_need_emit(st, vl, sew, false, false);
+            } else {
+                rv64_vstate_reset(st);
+            }
+            return;
+        case MI_VEC_SELECT:
+            rv64_vstate_reset(st);
+            return;
+        default:
+            return;
+    }
+}
+
+/* Compute uniform-predecessor RVV vtype/vl entry state for every block in `mf`.
+ * Shared verbatim by rv64_asm.c and rv64_encode.c so .s and .o stay 100% identical. */
+static inline Rv64VState *rv64_vstate_compute_entry(const MFunc *mf, const uint32_t *blk_redir) {
+    uint32_t nb = mf->blocks.len;
+    if (nb == 0u) return NULL;
+    Rv64VState *in_st  = (Rv64VState *)calloc(nb, sizeof(Rv64VState));
+    Rv64VState *out_st = (Rv64VState *)calloc(nb, sizeof(Rv64VState));
+    uint8_t    *in_init = (uint8_t *)calloc(nb, sizeof(uint8_t));
+    uint8_t    *pinned_bot = (uint8_t *)calloc(nb, sizeof(uint8_t));
+    if (!in_st || !out_st || !in_init || !pinned_bot) abort();
+
+    pinned_bot[0] = 1u;
+    in_init[0]    = 1u;
+    for (uint32_t j = 0u; j < mf->jtables.len; ++j) {
+        const MJTable *jt = &mf->jtables.data[j];
+        if (jt->default_blk < nb) {
+            uint32_t db = blk_redir ? blk_redir[jt->default_blk] : jt->default_blk;
+            if (db < nb) { pinned_bot[db] = 1u; in_init[db] = 1u; }
+        }
+        for (uint32_t e = 0u; e < jt->num_entries; ++e) {
+            uint32_t tb = jt->targets[e];
+            if (tb < nb) {
+                if (blk_redir) tb = blk_redir[tb];
+                if (tb < nb) { pinned_bot[tb] = 1u; in_init[tb] = 1u; }
+            }
+        }
+    }
+
+    for (uint32_t iter = 0u; iter < nb * 2u + 4u; ++iter) {
+        bool changed = false;
+        for (uint32_t b = 0u; b < nb; ++b) {
+            if (!in_init[b]) continue;
+            Rv64VState st = in_st[b];
+            const MBlock *blk = &mf->blocks.data[b];
+            bool fallthrough = true;
+            uint32_t succs[4];
+            uint32_t nsucc = 0u;
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                const MInst *ins = &blk->insts.data[j];
+                rv64_vstate_step_inst(ins, &st);
+                if (ins->op == MI_RV32_J) {
+                    uint32_t tb = ins->ops[0].u.block_id;
+                    if (blk_redir && tb < nb) tb = blk_redir[tb];
+                    if (tb < nb && nsucc < 4u) succs[nsucc++] = tb;
+                    fallthrough = false;
+                } else if (ins->op == MI_RV32_BCC) {
+                    uint32_t tb = ins->ops[3].u.block_id;
+                    if (blk_redir && tb < nb) tb = blk_redir[tb];
+                    if (tb < nb && nsucc < 4u) succs[nsucc++] = tb;
+                } else if (ins->op == MI_RV32_RET || ins->op == MI_RV32_UNIMP ||
+                           ins->op == MI_RV32_SWITCH_TBL) {
+                    fallthrough = false;
+                }
+            }
+            if (fallthrough && b + 1u < nb && nsucc < 4u) {
+                uint32_t fb = blk_redir ? blk_redir[b + 1u] : (b + 1u);
+                if (fb < nb) succs[nsucc++] = fb;
+            }
+            out_st[b] = st;
+            for (uint32_t s = 0u; s < nsucc; ++s) {
+                uint32_t tb = succs[s];
+                if (pinned_bot[tb]) continue;
+                if (!in_init[tb]) {
+                    in_init[tb] = 1u;
+                    in_st[tb]   = st;
+                    changed     = true;
+                } else if (in_st[tb].valid) {
+                    if (!rv64_vstate_eq(&in_st[tb], &st)) {
+                        rv64_vstate_reset(&in_st[tb]);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if (!changed) break;
+    }
+
+    for (uint32_t b = 0u; b < nb; ++b) {
+        if (!in_init[b] || pinned_bot[b]) rv64_vstate_reset(&in_st[b]);
+    }
+    free(out_st);
+    free(in_init);
+    free(pinned_bot);
+    return in_st;
+}
 
 #define RV64_BRANCH_RELAX_THRESHOLD 900u
 

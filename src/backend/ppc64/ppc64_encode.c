@@ -742,7 +742,6 @@ static bool encode_inst(Ppc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t jt_id = ins->ops[1].u.jtable_id;
             const MJTable *jt = &mf->jtables.data[jt_id];
             uint32_t rv = gp_num(ins->ops[0].u.preg);
-            uint32_t def_b = redir_blk(ctx, ins->ops[2].u.block_id);
             if (jt->min_val == 0) {
                 emit32(ctx, ppc_x(31u, rv, 11u, rv, 444u, 0u));
             } else if (jt->min_val >= -32767 && jt->min_val <= 32768) {
@@ -751,13 +750,16 @@ static bool encode_inst(Ppc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 enc_li64(ctx, 12u, jt->min_val);
                 emit32(ctx, ppc_x(31u, 11u, 12u, rv, 40u, 0u));
             }
-            if (jt->num_entries <= 65535u) {
-                emit32(ctx, ppc_d(10u, 1u, 11u, (int32_t)jt->num_entries)); /* cmpldi 0, 11, n */
-            } else {
-                enc_li64(ctx, 12u, (int64_t)jt->num_entries);
-                emit32(ctx, ppc_x(31u, 1u, 11u, 12u, 32u, 0u));
+            if (!jt->skip_bounds_check) {
+                uint32_t def_b = redir_blk(ctx, ins->ops[2].u.block_id);
+                if (jt->num_entries <= 65535u) {
+                    emit32(ctx, ppc_d(10u, 1u, 11u, (int32_t)jt->num_entries)); /* cmpldi 0, 11, n */
+                } else {
+                    enc_li64(ctx, 12u, (int64_t)jt->num_entries);
+                    emit32(ctx, ppc_x(31u, 1u, 11u, 12u, 32u, 0u));
+                }
+                enc_bc_block(ctx, MCOND_GE, def_b);
             }
-            enc_bc_block(ctx, MCOND_GE, def_b);
             enc_toc_addr(ctx, 12u, ctx->jt_syms[jt_id]);
             emit32(ctx, ppc_md(11u, 11u, 2u, 61u, 1u)); /* sldi 11, 11, 2 */
             emit32(ctx, ppc_x(31u, 11u, 12u, 11u, 341u, 0u)); /* lwax 11, 12, 11 */

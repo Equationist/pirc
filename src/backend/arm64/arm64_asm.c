@@ -308,9 +308,28 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                         fprintf(out, "\t%s %s, %s, %s, %s\n", m, r0, r1, r2, ext);
                     }
                 } else {
+                    const char *sh = (ins->aux_lane2 == 4u) ? "lsr"
+                                   : (ins->aux_lane2 == 5u) ? "asr" : "lsl";
                     fmt_gp(r2, sizeof(r2), ins->ops[2].u.preg, ins->width);
-                    fprintf(out, "\t%s %s, %s, %s, lsl #%u\n", m, r0, r1, r2,
+                    fprintf(out, "\t%s %s, %s, %s, %s #%u\n", m, r0, r1, r2, sh,
                             (unsigned)ins->aux_width);
+                }
+                return;
+            }
+            if ((ins->op == MI_A64_AND_RR || ins->op == MI_A64_ORR_RR || ins->op == MI_A64_EOR_RR) &&
+                (ins->aux_id == 2u || ins->aux_width != 0u)) {
+                const char *lm = (ins->aux_id == 2u)
+                    ? ((ins->op == MI_A64_AND_RR) ? "bic" : (ins->op == MI_A64_ORR_RR) ? "orn" : "eon")
+                    : m;
+                fmt_gp(r2, sizeof(r2), ins->ops[2].u.preg, ins->width);
+                if (ins->aux_width != 0u) {
+                    const char *sh = (ins->aux_lane2 == 4u) ? "lsr"
+                                   : (ins->aux_lane2 == 5u) ? "asr"
+                                   : (ins->aux_lane2 == 6u) ? "ror" : "lsl";
+                    fprintf(out, "\t%s %s, %s, %s, %s #%u\n", lm, r0, r1, r2, sh,
+                            (unsigned)ins->aux_width);
+                } else {
+                    fprintf(out, "\t%s %s, %s, %s\n", lm, r0, r1, r2);
                 }
                 return;
             }
@@ -1038,18 +1057,20 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                 if (!is32 && ((mv >> 48u) & 0xFFFFu)) fprintf(out, "\tmovk x17, #%u, lsl #48\n", (unsigned)((mv >> 48u) & 0xFFFFu));
                 fprintf(out, "\tsub %s, %s, %s\n", idx_reg, r0, tmp_reg);
             }
-            uint32_t max_idx = jt->num_entries - 1u;
-            if (max_idx <= 4095u) {
-                fprintf(out, "\tcmp %s, #%u\n", idx_reg, max_idx);
-            } else {
-                fprintf(out, "\tmovz %s, #%u\n", tmp_reg, max_idx & 0xFFFFu);
-                if (max_idx >> 16u) fprintf(out, "\tmovk %s, #%u, lsl #16\n", tmp_reg, max_idx >> 16u);
-                fprintf(out, "\tcmp %s, %s\n", idx_reg, tmp_reg);
-            }
-            if (ctx->need_branch_relax) {
-                fprintf(out, "\tb.ls .+8\n\tb %sBB%u_%u\n", lp, mf->fn_index, redir_blk(ctx, jt->default_blk));
-            } else {
-                fprintf(out, "\tb.hi %sBB%u_%u\n", lp, mf->fn_index, redir_blk(ctx, jt->default_blk));
+            if (!jt->skip_bounds_check) {
+                uint32_t max_idx = jt->num_entries - 1u;
+                if (max_idx <= 4095u) {
+                    fprintf(out, "\tcmp %s, #%u\n", idx_reg, max_idx);
+                } else {
+                    fprintf(out, "\tmovz %s, #%u\n", tmp_reg, max_idx & 0xFFFFu);
+                    if (max_idx >> 16u) fprintf(out, "\tmovk %s, #%u, lsl #16\n", tmp_reg, max_idx >> 16u);
+                    fprintf(out, "\tcmp %s, %s\n", idx_reg, tmp_reg);
+                }
+                if (ctx->need_branch_relax) {
+                    fprintf(out, "\tb.ls .+8\n\tb %sBB%u_%u\n", lp, mf->fn_index, redir_blk(ctx, jt->default_blk));
+                } else {
+                    fprintf(out, "\tb.hi %sBB%u_%u\n", lp, mf->fn_index, redir_blk(ctx, jt->default_blk));
+                }
             }
             if (pir_asm_is_macho(target)) {
                 fprintf(out, "\tadrp x17, %sJT%u_%u@PAGE\n", lp, mf->fn_index, jtid);
