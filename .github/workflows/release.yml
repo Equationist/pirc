@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version without leading v (e.g., 1.1.2)'
+        description: 'Release version without leading v (e.g., 1.2.0)'
         required: true
-        default: '1.1.2'
+        default: '1.2.0'
 
 permissions:
   contents: read
@@ -53,7 +53,7 @@ jobs:
           set -e
           test "$rc" -eq 42
 
-          # 2. Full tarball (read-only install + PATH invocation for all 7 adapted frontends)
+          # 2. Full tarball (read-only install + PATH invocation for all 10 adapted frontends)
           tar -xzf "build/release/pirc-${VER}-full-aarch64-apple-darwin.tar.gz" -C /tmp/smoke_full
           FULL="/tmp/smoke_full/pirc-${VER}-full-aarch64-apple-darwin"
           chmod -R a-w "$FULL"
@@ -97,6 +97,24 @@ jobs:
           pirc -O2 -c hello_a68.pir -o hello_a68.o
           cc hello_a68.o "$FULL/lib/a68-pir/liba68stdlib.a" "$FULL/lib/a68-pir/liba68rt.a" -o hello_a68 -lm -lpthread
           test "$(./hello_a68)" = "A68_OK=42"
+
+          printf 'hello: proc options(main);\n  put skip list("PL1_OK=", 6 * 7);\nend hello;\n' > hello.pl1
+          pl1-pir --target=aarch64-apple-darwin hello.pl1 -o hello_pl1.pir
+          pirc -O2 -c hello_pl1.pir -o hello_pl1.o
+          cc hello_pl1.o "$FULL/lib/pl1-pir/libpl1rt.a" -o hello_pl1 -lm -lpthread
+          ./hello_pl1 | grep -q "PL1_OK=.*42"
+
+          printf '10 PRINT "BAS_OK="; 6*7\n20 END\n' > hello.bas
+          basic-pir --target=aarch64-apple-darwin hello.bas -o hello_bas.pir
+          pirc -O2 -c hello_bas.pir -o hello_bas.o
+          cc hello_bas.o "$FULL/lib/basic-pir/libbasicrt.a" -o hello_bas -lm -lpthread
+          ./hello_bas | grep -q "BAS_OK=.*42"
+
+          printf 'IDENTIFICATION DIVISION.\nPROGRAM-ID. HELLO.\nPROCEDURE DIVISION.\n    DISPLAY "COB_OK=42".\n    STOP RUN.\n' > hello.cob
+          cobol-pir --target=aarch64-apple-darwin hello.cob -o hello_cob.pir
+          pirc -O2 -c hello_cob.pir -o hello_cob.o
+          cc hello_cob.o "$FULL/lib/cobol-pir/libcobolrt.a" -o hello_cob -lm -lpthread
+          test "$(./hello_cob)" = "COB_OK=42"
 
           chmod -R u+w "$FULL"
 
@@ -154,7 +172,7 @@ jobs:
           set -e
           test "$rc" -eq 42
 
-          # 2. Full tarball (verify static binaries + read-only install + PATH invocation for all 7 adapted frontends)
+          # 2. Full tarball (verify static binaries + read-only install + PATH invocation for all 10 adapted frontends)
           tar -xzf "build/release/pirc-${VER}-full-x86_64-unknown-linux-musl.tar.gz" -C /tmp/smoke_full
           FULL="/tmp/smoke_full/pirc-${VER}-full-x86_64-unknown-linux-musl"
           for bin in \
@@ -166,6 +184,9 @@ jobs:
             "$FULL/lib/p5-pir/bin/pcom" \
             "$FULL/lib/p5-pir/bin/p5_to_pir" \
             "$FULL/bin/a68-pir" \
+            "$FULL/bin/pl1-pir" \
+            "$FULL/bin/basic-pir" \
+            "$FULL/bin/cobol-pir" \
             "$FULL/lib/ada-pir/bin/diana2pir"; do
             file "$bin"
             file "$bin" | grep -q "statically linked"
@@ -212,6 +233,24 @@ jobs:
           pirc -O2 -c hello_a68.pir -o hello_a68.o
           cc hello_a68.o "$FULL/lib/a68-pir/liba68stdlib.a" "$FULL/lib/a68-pir/liba68rt.a" -o hello_a68 -lm -lpthread
           test "$(./hello_a68)" = "A68_OK=42"
+
+          printf 'hello: proc options(main);\n  put skip list("PL1_OK=", 6 * 7);\nend hello;\n' > hello.pl1
+          pl1-pir --target=x86_64-unknown-linux-gnu hello.pl1 -o hello_pl1.pir
+          pirc -O2 -c hello_pl1.pir -o hello_pl1.o
+          cc hello_pl1.o "$FULL/lib/pl1-pir/libpl1rt.a" -o hello_pl1 -lm -lpthread
+          ./hello_pl1 | grep -q "PL1_OK=.*42"
+
+          printf '10 PRINT "BAS_OK="; 6*7\n20 END\n' > hello.bas
+          basic-pir --target=x86_64-unknown-linux-gnu hello.bas -o hello_bas.pir
+          pirc -O2 -c hello_bas.pir -o hello_bas.o
+          cc hello_bas.o "$FULL/lib/basic-pir/libbasicrt.a" -o hello_bas -lm -lpthread
+          ./hello_bas | grep -q "BAS_OK=.*42"
+
+          printf 'IDENTIFICATION DIVISION.\nPROGRAM-ID. HELLO.\nPROCEDURE DIVISION.\n    DISPLAY "COB_OK=42".\n    STOP RUN.\n' > hello.cob
+          cobol-pir --target=x86_64-unknown-linux-gnu hello.cob -o hello_cob.pir
+          pirc -O2 -c hello_cob.pir -o hello_cob.o
+          cc hello_cob.o "$FULL/lib/cobol-pir/libcobolrt.a" -o hello_cob -lm -lpthread
+          test "$(./hello_cob)" = "COB_OK=42"
 
           chmod -R u+w "$FULL"
 

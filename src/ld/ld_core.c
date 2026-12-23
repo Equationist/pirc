@@ -1616,7 +1616,7 @@ int pir_ld_main_argv(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
         if (strcmp(arg, "--version") == 0 || strcmp(arg, "-V") == 0) {
-            printf("pirld 1.1.2 (PIR Universal Linker: ELF32/64, Mach-O 64, PE32+)\n");
+            printf("pirld 1.2.0 (PIR Universal Linker: ELF32/64, Mach-O 64, PE32+)\n");
             pir_ld_ctx_destroy(&ctx);
             return 0;
         } else if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) {

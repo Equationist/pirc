@@ -3,9 +3,10 @@
 # SPDX-License-Identifier: MIT
 #
 # Build and package standalone self-hosted (-O3) PIRC release tarballs containing:
-#   bin/   : pirc, pirld, pirboot, cc-pir, f77-pir, ada-pir, m2-pir, o7-pir, p5-pir, a68-pir
+#   bin/   : pirc, pirld, pirboot, cc-pir, f77-pir, ada-pir, m2-pir, o7-pir, p5-pir, a68-pir, pl1-pir, basic-pir, cobol-pir
 #   lib/   : cc-pir headers, f77-pir runtime, ada-pir DIANA/runtime/RTL,
-#            m2-pir & o7-pir stdlibs, p5-pir tools/runtime, a68-pir stdlib/runtime
+#            m2-pir & o7-pir stdlibs, p5-pir tools/runtime, a68-pir stdlib/runtime,
+#            pl1-pir, basic-pir, and cobol-pir runtimes
 #   runtime/, docs/, LICENSE, README.md
 #
 # Usage:
@@ -110,8 +111,8 @@ if [ "$MODE" = "macos-arm64" ]; then
     cp -R "$ROOT/frontends/cc-pir/slimcc_headers" "$STAGE/lib/cc-pir/"
 
     # Ensure host bootstrap compilers for self-hosted frontends exist (built via self-hosted pirc/pirboot)
-    echo "[release] Ensuring host ada-pir, m2-pir, o7-pir, p5-pir, a68-pir exist for self-hosted $OPT emission..."
-    "${MAKE:-make}" -C "$ROOT" PIRC="$PIRC_SELF" PIRBOOT="$PIRBOOT_SELF" ada-pir m2-pir o7-pir p5-pir a68-pir
+    echo "[release] Ensuring host ada-pir, m2-pir, o7-pir, p5-pir, a68-pir, pl1-pir exist for self-hosted $OPT emission..."
+    "${MAKE:-make}" -C "$ROOT" PIRC="$PIRC_SELF" PIRBOOT="$PIRBOOT_SELF" ada-pir m2-pir o7-pir p5-pir a68-pir pl1-pir
 
     # Copy Stage-2 self-hosted core + cc-pir + f77-pir + ada-pir driver
     cp "$PIRC_SELF" "$PIRLD_SELF" "$PIRBOOT_SELF" \
@@ -286,6 +287,81 @@ if [ "$MODE" = "macos-arm64" ]; then
     cp "$ADA_OUT/bin/"* "$ADA_LIB/bin/"
     chmod 755 "$ADA_LIB/bin/"* "$STAGE/bin/"*
 
+    # ---- 4. Build self-hosted ($OPT) macOS ARM64 pl1-pir + libpl1rt.a ----
+    echo "[release] Building self-hosted ($OPT) macOS ARM64 pl1-pir + runtime..."
+    PL1_W="$WORK/pl1"
+    mkdir -p "$PL1_W/pir" "$PL1_W/obj" "$STAGE/lib/pl1-pir/runtime"
+    PL1_DIR="$ROOT/frontends/pl1-pir"
+    PL1_HOST="$PL1_DIR/bin/pl1-pir"
+    PL1_INC="$PL1_DIR/multics/include"
+    "$CC_PIR_SELF" --pirc="$PIRC_SELF" $OPT \
+        -c "$PL1_DIR/runtime/pl1_pir_rt.c" -o "$PL1_W/pl1_pir_rt.o"
+    ar rcs "$STAGE/lib/pl1-pir/libpl1rt.a" \
+        "$PL1_W/pl1_pir_rt.o" "$RT_W/pir_rt.o" "$RT_W/pir_os.o"
+    cp "$PL1_DIR/runtime/pl1_pir_rt.c" "$STAGE/lib/pl1-pir/runtime/"
+    ( cd "$PL1_DIR" && \
+      for sub in "multics/p1:p1" "multics/p2:p2" "multics/p3:p3" "src/shims:shim" "src:src"; do
+          sdir="${sub%:*}"
+          spfx="${sub#*:}"
+          for f in "$sdir"/*.pl1; do
+              [ -f "$f" ] || continue
+              base="${spfx}_$(basename "$f" .pl1)"
+              dflags=""
+              case "$base" in
+                  src_pl1_stat_|src_pl1_nodes_template_|src_pl1_data) dflags="--define-globals" ;;
+              esac
+              "$PL1_HOST" --target="$TRIPLE" -I "$PL1_INC" $dflags "$f" -o "$PL1_W/pir/$base.pir"
+              "$PIRC_SELF" --target="$TRIPLE" $OPT -c "$PL1_W/pir/$base.pir" -o "$PL1_W/obj/$base.o"
+          done
+      done )
+    cc "$PL1_W"/obj/*.o "$PL1_W/pl1_pir_rt.o" "$RT_W/pir_rt.o" "$RT_W/pir_os.o" -lm -lpthread -o "$STAGE/bin/pl1-pir"
+
+    # ---- 5. Build self-hosted ($OPT) macOS ARM64 basic-pir + libbasicrt.a ----
+    echo "[release] Building self-hosted ($OPT) macOS ARM64 basic-pir + runtime..."
+    BAS_W="$WORK/basic"
+    mkdir -p "$BAS_W/pir" "$BAS_W/obj" "$STAGE/lib/basic-pir/runtime"
+    BAS_DIR="$ROOT/frontends/basic-pir"
+    COMMON_PL1="$ROOT/frontends/common/multics"
+    "$CC_PIR_SELF" --pirc="$PIRC_SELF" $OPT \
+        -c "$BAS_DIR/runtime/basic_pir_rt.c" -o "$BAS_W/basic_pir_rt.o"
+    ar rcs "$STAGE/lib/basic-pir/libbasicrt.a" \
+        "$BAS_W/basic_pir_rt.o" "$RT_W/pir_rt.o" "$RT_W/pir_os.o"
+    cp "$BAS_DIR/runtime/basic_pir_rt.c" "$STAGE/lib/basic-pir/runtime/"
+    ( cd "$BAS_DIR" && \
+      "$PL1_HOST" --target="$TRIPLE" -I multics/include -I "$COMMON_PL1" "$COMMON_PL1/pir_emit_util.pl1" -o "$BAS_W/pir/c_pir_emit_util.pir" && \
+      "$PIRC_SELF" --target="$TRIPLE" $OPT -c "$BAS_W/pir/c_pir_emit_util.pir" -o "$BAS_W/obj/c_pir_emit_util.o" && \
+      for f in multics/basic_data.pl1 multics/basic_next_line.pl1 multics/basic_.pl1 src/basic_pir_emit.pl1 src/basic_pir_main.pl1; do
+          base="$(basename "$f" .pl1)"
+          dflags=""
+          if [ "$base" = "basic_data" ]; then dflags="--define-globals"; fi
+          "$PL1_HOST" --target="$TRIPLE" -I multics/include -I "$COMMON_PL1" $dflags "$f" -o "$BAS_W/pir/$base.pir"
+          "$PIRC_SELF" --target="$TRIPLE" $OPT -c "$BAS_W/pir/$base.pir" -o "$BAS_W/obj/$base.o"
+      done )
+    cc "$BAS_W"/obj/*.o "$PL1_W/pl1_pir_rt.o" "$RT_W/pir_rt.o" "$RT_W/pir_os.o" -lm -lpthread -o "$STAGE/bin/basic-pir"
+
+    # ---- 6. Build self-hosted ($OPT) macOS ARM64 cobol-pir + libcobolrt.a ----
+    echo "[release] Building self-hosted ($OPT) macOS ARM64 cobol-pir + runtime..."
+    COB_W="$WORK/cobol"
+    mkdir -p "$COB_W/pir" "$COB_W/obj" "$STAGE/lib/cobol-pir/runtime"
+    COB_DIR="$ROOT/frontends/cobol-pir"
+    "$CC_PIR_SELF" --pirc="$PIRC_SELF" $OPT \
+        -c "$COB_DIR/runtime/cobol_pir_rt.c" -o "$COB_W/cobol_pir_rt.o"
+    ar rcs "$STAGE/lib/cobol-pir/libcobolrt.a" \
+        "$COB_W/cobol_pir_rt.o" "$RT_W/pir_rt.o" "$RT_W/pir_os.o"
+    cp "$COB_DIR/runtime/cobol_pir_rt.c" "$STAGE/lib/cobol-pir/runtime/"
+    ( cd "$COB_DIR" && \
+      "$PL1_HOST" --target="$TRIPLE" -I multics/include -I "$COMMON_PL1" "$COMMON_PL1/pir_emit_util.pl1" -o "$COB_W/pir/c_pir_emit_util.pir" && \
+      "$PIRC_SELF" --target="$TRIPLE" $OPT -c "$COB_W/pir/c_pir_emit_util.pir" -o "$COB_W/obj/c_pir_emit_util.o" && \
+      for f in multics/cobol_reswd_table.pl1 multics/cobol_lex.pl1 multics/cobol_ddsyntax.pl1 multics/cobol_pdstax.pl1 src/cobol_pir_emit.pl1 src/cobol_pir_main.pl1; do
+          base="$(basename "$f" .pl1)"
+          dflags=""
+          if [ "$base" = "cobol_reswd_table" ]; then dflags="--define-globals"; fi
+          "$PL1_HOST" --target="$TRIPLE" -I multics/include -I "$COMMON_PL1" $dflags "$f" -o "$COB_W/pir/$base.pir"
+          "$PIRC_SELF" --target="$TRIPLE" $OPT -c "$COB_W/pir/$base.pir" -o "$COB_W/obj/$base.o"
+      done )
+    cc "$COB_W"/obj/*.o "$PL1_W/pl1_pir_rt.o" "$RT_W/pir_rt.o" "$RT_W/pir_os.o" -lm -lpthread -o "$STAGE/bin/cobol-pir"
+    chmod 755 "$STAGE/bin/"*
+
     rm -rf "$WORK"
     package_tarball_named "$PKG" "$STAGE"
     exit 0
@@ -329,10 +405,10 @@ if [ "$MODE" = "linux-x64" ]; then
     mkdir -p "$STAGE/lib/cc-pir"
     cp -R "$ROOT/frontends/cc-pir/slimcc_headers" "$STAGE/lib/cc-pir/"
 
-    # Ensure host compilers for self-hosted frontends (ada-pir, m2-pir, o7-pir, p5-pir, a68-pir) exist
-    echo "[release] Ensuring host ada-pir, m2-pir, o7-pir, p5-pir, a68-pir are built for $OPT emission..."
+    # Ensure host compilers for self-hosted frontends (ada-pir, m2-pir, o7-pir, p5-pir, a68-pir, pl1-pir) exist
+    echo "[release] Ensuring host ada-pir, m2-pir, o7-pir, p5-pir, a68-pir, pl1-pir are built for $OPT emission..."
     "${MAKE:-make}" -C "$ROOT" PIRC="$PIRC_SELF" PIRBOOT="$PIRBOOT_SELF" \
-        build/pirc build/pirld build/pirboot ada-pir m2-pir o7-pir p5-pir a68-pir
+        build/pirc build/pirld build/pirboot ada-pir m2-pir o7-pir p5-pir a68-pir pl1-pir
 
     # Copy Stage-2 self-hosted static core + cc-pir + f77-pir binaries built by Makefile
     cp "$LX64_BIN/pirc" "$LX64_BIN/pirld" "$LX64_BIN/pirboot" \
@@ -601,6 +677,90 @@ EOF
        "$ADA_RT_MUSL/ada_rt_task.o" \
        "$ADA_LIB/rt/$SAFE_PIR_TRIPLE/"
     touch "$ADA_LIB/rt/$SAFE_PIR_TRIPLE/.ready"
+
+    # ---- 4. Build self-hosted static Linux x86_64 pl1-pir + libpl1rt.a at $OPT ----
+    echo "[release] Building self-hosted ($OPT) static Linux x86_64 pl1-pir + runtime..."
+    PL1_W="$WORK/pl1"
+    mkdir -p "$PL1_W/pir" "$PL1_W/obj" "$STAGE/lib/pl1-pir/runtime"
+    PL1_DIR="$ROOT/frontends/pl1-pir"
+    PL1_HOST="$PL1_DIR/bin/pl1-pir"
+    PL1_INC="$PL1_DIR/multics/include"
+    "$CC_PIR_SELF" --target="$PIR_TRIPLE" --pirc="$PIRC_SELF" $OPT \
+        -nostdinc -isystem "$SLIM_INC" -isystem "$MUSL_INC" \
+        -c "$PL1_DIR/runtime/pl1_pir_rt.c" -o "$PL1_W/pl1_pir_rt_static.o"
+    "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
+        -fno-stack-protector -fPIC -std=c99 $OPT \
+        -c "$PL1_DIR/runtime/pl1_pir_rt.c" -o "$PL1_W/pl1_pir_rt_pic.o"
+    make_elf_archive "$STAGE/lib/pl1-pir/libpl1rt.a" \
+        "$PL1_W/pl1_pir_rt_pic.o" "$RT_W/pir_rt_pic.o" "$RT_W/pir_os_pic.o"
+    cp "$PL1_DIR/runtime/pl1_pir_rt.c" "$STAGE/lib/pl1-pir/runtime/"
+    ( cd "$PL1_DIR" && \
+      for sub in "multics/p1:p1" "multics/p2:p2" "multics/p3:p3" "src/shims:shim" "src:src"; do
+          sdir="${sub%:*}"
+          spfx="${sub#*:}"
+          for f in "$sdir"/*.pl1; do
+              [ -f "$f" ] || continue
+              base="${spfx}_$(basename "$f" .pl1)"
+              dflags=""
+              case "$base" in
+                  src_pl1_stat_|src_pl1_nodes_template_|src_pl1_data) dflags="--define-globals" ;;
+              esac
+              "$PL1_HOST" --target="$PIR_TRIPLE" -I "$PL1_INC" $dflags "$f" -o "$PL1_W/pir/$base.pir"
+              "$PIRC_SELF" --target="$PIR_TRIPLE" $OPT -c "$PL1_W/pir/$base.pir" -o "$PL1_W/obj/$base.o"
+          done
+      done )
+    "$LINK_WRAP" "$PL1_W"/obj/*.o "$PL1_W/pl1_pir_rt_static.o" \
+        "$RT_W/pir_rt_static.o" "$RT_W/pir_os_static.o" -o "$STAGE/bin/pl1-pir"
+
+    # ---- 5. Build self-hosted static Linux x86_64 basic-pir + libbasicrt.a at $OPT ----
+    echo "[release] Building self-hosted ($OPT) static Linux x86_64 basic-pir + runtime..."
+    BAS_W="$WORK/basic"
+    mkdir -p "$BAS_W/pir" "$BAS_W/obj" "$STAGE/lib/basic-pir/runtime"
+    BAS_DIR="$ROOT/frontends/basic-pir"
+    COMMON_PL1="$ROOT/frontends/common/multics"
+    "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
+        -fno-stack-protector -fPIC -std=c99 $OPT \
+        -c "$BAS_DIR/runtime/basic_pir_rt.c" -o "$BAS_W/basic_pir_rt_pic.o"
+    make_elf_archive "$STAGE/lib/basic-pir/libbasicrt.a" \
+        "$BAS_W/basic_pir_rt_pic.o" "$RT_W/pir_rt_pic.o" "$RT_W/pir_os_pic.o"
+    cp "$BAS_DIR/runtime/basic_pir_rt.c" "$STAGE/lib/basic-pir/runtime/"
+    ( cd "$BAS_DIR" && \
+      "$PL1_HOST" --target="$PIR_TRIPLE" -I multics/include -I "$COMMON_PL1" "$COMMON_PL1/pir_emit_util.pl1" -o "$BAS_W/pir/c_pir_emit_util.pir" && \
+      "$PIRC_SELF" --target="$PIR_TRIPLE" $OPT -c "$BAS_W/pir/c_pir_emit_util.pir" -o "$BAS_W/obj/c_pir_emit_util.o" && \
+      for f in multics/basic_data.pl1 multics/basic_next_line.pl1 multics/basic_.pl1 src/basic_pir_emit.pl1 src/basic_pir_main.pl1; do
+          base="$(basename "$f" .pl1)"
+          dflags=""
+          if [ "$base" = "basic_data" ]; then dflags="--define-globals"; fi
+          "$PL1_HOST" --target="$PIR_TRIPLE" -I multics/include -I "$COMMON_PL1" $dflags "$f" -o "$BAS_W/pir/$base.pir"
+          "$PIRC_SELF" --target="$PIR_TRIPLE" $OPT -c "$BAS_W/pir/$base.pir" -o "$BAS_W/obj/$base.o"
+      done )
+    "$LINK_WRAP" "$BAS_W"/obj/*.o "$PL1_W/pl1_pir_rt_static.o" \
+        "$RT_W/pir_rt_static.o" "$RT_W/pir_os_static.o" -o "$STAGE/bin/basic-pir"
+
+    # ---- 6. Build self-hosted static Linux x86_64 cobol-pir + libcobolrt.a at $OPT ----
+    echo "[release] Building self-hosted ($OPT) static Linux x86_64 cobol-pir + runtime..."
+    COB_W="$WORK/cobol"
+    mkdir -p "$COB_W/pir" "$COB_W/obj" "$STAGE/lib/cobol-pir/runtime"
+    COB_DIR="$ROOT/frontends/cobol-pir"
+    "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
+        -fno-stack-protector -fPIC -std=c99 $OPT \
+        -c "$COB_DIR/runtime/cobol_pir_rt.c" -o "$COB_W/cobol_pir_rt_pic.o"
+    make_elf_archive "$STAGE/lib/cobol-pir/libcobolrt.a" \
+        "$COB_W/cobol_pir_rt_pic.o" "$RT_W/pir_rt_pic.o" "$RT_W/pir_os_pic.o"
+    cp "$COB_DIR/runtime/cobol_pir_rt.c" "$STAGE/lib/cobol-pir/runtime/"
+    ( cd "$COB_DIR" && \
+      "$PL1_HOST" --target="$PIR_TRIPLE" -I multics/include -I "$COMMON_PL1" "$COMMON_PL1/pir_emit_util.pl1" -o "$COB_W/pir/c_pir_emit_util.pir" && \
+      "$PIRC_SELF" --target="$PIR_TRIPLE" $OPT -c "$COB_W/pir/c_pir_emit_util.pir" -o "$COB_W/obj/c_pir_emit_util.o" && \
+      for f in multics/cobol_reswd_table.pl1 multics/cobol_lex.pl1 multics/cobol_ddsyntax.pl1 multics/cobol_pdstax.pl1 src/cobol_pir_emit.pl1 src/cobol_pir_main.pl1; do
+          base="$(basename "$f" .pl1)"
+          dflags=""
+          if [ "$base" = "cobol_reswd_table" ]; then dflags="--define-globals"; fi
+          "$PL1_HOST" --target="$PIR_TRIPLE" -I multics/include -I "$COMMON_PL1" $dflags "$f" -o "$COB_W/pir/$base.pir"
+          "$PIRC_SELF" --target="$PIR_TRIPLE" $OPT -c "$COB_W/pir/$base.pir" -o "$COB_W/obj/$base.o"
+      done )
+    "$LINK_WRAP" "$COB_W"/obj/*.o "$PL1_W/pl1_pir_rt_static.o" \
+        "$RT_W/pir_rt_static.o" "$RT_W/pir_os_static.o" -o "$STAGE/bin/cobol-pir"
+    chmod 755 "$STAGE/bin/"*
 
     rm -rf "$WORK"
     package_tarball_named "$PKG" "$STAGE"
