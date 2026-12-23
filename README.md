@@ -1,6 +1,6 @@
 # PIRC — Portable Intermediate Representation (PIR) Compiler
 
-PIRC is a permissively licensed optimizing compiler backend and linker built around the PIR intermediate representation ([`docs/PIR.md`](./docs/PIR.md)), supporting 31 target architectures (119 canonical target triples) and bundled with frontends for C, Ada 83, Fortran 77, Pascal (ISO 7185), Oberon-07, Modula-2, Algol 68RS, Multics PL/I, Multics BASIC, and COBOL-74 (Multics COBOL) (with separate source-only bridges for additional upstream compilers).
+PIRC is a permissively licensed optimizing compiler backend and linker built around the PIR intermediate representation ([`docs/PIR.md`](./docs/PIR.md)), supporting 31 target architectures (119 canonical target triples) and bundled with frontends for C, Ada 83, Fortran 77, Pascal, Oberon-07, Modula-2, Algol 68, PL/I, BASIC, and COBOL-74 (with separate source-only bridges for additional upstream compilers).
 
 ## Motivation
 
