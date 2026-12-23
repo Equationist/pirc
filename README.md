@@ -120,13 +120,13 @@ Relative C benchmark performance across compilers (normalized to Clang = 100%):
 | Rank | Compiler | Performance |
 |---:|---|---:|
 | 1 | Clang / LLVM | 100% |
-| 2 | GCC | 96% |
-| **3** | **cc-pir / PIRC** | **84%** |
-| 4 | cparser / libFirm | 56% |
-| 5 | cproc / QBE | 43% |
-| 6 | c2mir | 42% |
-| 7 | CompCert | 42% |
-| 8 | PCC | 31% |
+| 2 | GCC | 95% |
+| **3** | **cc-pir / PIRC** | **89%** |
+| 4 | cparser / libFirm | 60% |
+| 5 | c2mir | 46% |
+| 6 | cproc / QBE | 44% |
+| 7 | CompCert | 41% |
+| 8 | PCC | 32% |
 | 9 | TCC | 24% |
 
 These were benchmarked on an independent (i.e. not specifically optimized for by PIRC) benchmark suite consisting of Embench-IoT and PolyBench/C, on an x86_64 CPU.
