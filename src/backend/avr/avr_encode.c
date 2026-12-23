@@ -1636,17 +1636,6 @@ static bool encode_inst(AvrEncCtx *ctx, const MFunc *mf, const MInst *ins) {
  * CodeEmitter Vtable Implementation
  * ========================================================================= */
 
-static PirObjSymBind avr_bind(PirLinkage l) {
-    switch (l) {
-        case PIR_LINK_INTERNAL: return PIR_SYM_LOCAL;
-        case PIR_LINK_EXPORT:   return PIR_SYM_GLOBAL;
-        case PIR_LINK_WEAK:     return PIR_SYM_WEAK;
-        case PIR_LINK_HIDDEN:   return PIR_SYM_HIDDEN;
-        case PIR_LINK_EXTERN:   return PIR_SYM_GLOBAL;
-    }
-    return PIR_SYM_LOCAL;
-}
-
 static bool avr_obj_emit_header(PirCodeEmitter *em, const PirModule *mod,
                                 const PirTargetSpec *target) {
     (void)mod;
@@ -1674,29 +1663,12 @@ static bool avr_emit_blocks_pass(AvrEncCtx *ctx, const MFunc *mf,
         uint32_t n = blk->insts.len;
         if (n == 0u) continue;
 
-        uint32_t last_idx = UINT32_MAX, prev_idx = UINT32_MAX;
-        avr_find_tail_insts(blk, &last_idx, &prev_idx);
-
-        bool invert_br = false;
-        bool skip_last_jmp = false;
-        uint32_t inv_tgt_blk = UINT32_MAX;
-        if (last_idx != UINT32_MAX && blk->insts.data[last_idx].op == MI_AVR_JMP) {
-            uint32_t f_b = redir_blk(ctx, blk->insts.data[last_idx].ops[0].u.block_id);
-            if (f_b == next_b) {
-                skip_last_jmp = true;
-            } else if (prev_idx != UINT32_MAX) {
-                MOpcode pop = blk->insts.data[prev_idx].op;
-                if (pop == MI_AVR_BR_CMP || pop == MI_AVR_BR_NZ || pop == MI_AVR_BR_Z) {
-                    uint32_t t_op_idx = (pop == MI_AVR_BR_CMP) ? 3u : 1u;
-                    uint32_t t_b = redir_blk(ctx, blk->insts.data[prev_idx].ops[t_op_idx].u.block_id);
-                    if (t_b == next_b) {
-                        invert_br     = true;
-                        inv_tgt_blk   = f_b;
-                        skip_last_jmp = true;
-                    }
-                }
-            }
-        }
+        PirAsmTailPlan tp = pir_asm_plan_block_tail(blk, ctx->blk_redir, next_b, nb);
+        uint32_t last_idx      = tp.last_idx;
+        uint32_t prev_idx      = tp.prev_idx;
+        bool     invert_br     = tp.invert_br;
+        bool     skip_last_jmp = tp.skip_last_jmp;
+        uint32_t inv_tgt_blk   = tp.inv_tgt_blk;
 
         for (uint32_t j = 0u; j < n && ok; ++j) {
             const MInst *ins = &blk->insts.data[j];
@@ -1821,11 +1793,7 @@ static bool avr_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
     AvrEncCtx *ctx = (AvrEncCtx *)em->ctx;
     const PirFunction *fn = mf->pir_fn;
 
-    if (fn->section && fn->section[0] != '\0') {
-        ctx->cur_sec = pir_obj_get_custom_section(ctx->obj, fn->section, true, false, false, false);
-    } else {
-        ctx->cur_sec = pir_obj_get_section(ctx->obj, PIR_SEC_TEXT, NULL);
-    }
+    ctx->cur_sec       = pir_obj_begin_func_section(ctx->obj, fn, false, 2u);
     ctx->cur_fn_idx    = mf->fn_index;
     ctx->fix_len       = 0u;
     ctx->has_fn_anchor = false;
@@ -1868,10 +1836,9 @@ static bool avr_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
     ctx->jt_count = mf->jtables.len;
 
     /* Align function entry to 2 bytes (16-bit AVR instruction word alignment). */
-    pir_obj_sec_align(ctx->obj, ctx->cur_sec, 2u);
     uint64_t fn_start         = cur_pos(ctx);
     uint32_t fn_sym           = pir_obj_define_sym(ctx->obj, fn->name, false, ctx->cur_sec,
-                                                   fn_start, 0u, avr_bind(fn->linkage), PIR_SYM_FUNC);
+                                                   fn_start, 0u, pir_obj_bind_from_linkage(fn->linkage), PIR_SYM_FUNC);
     uint32_t sec_start_relocs = ctx->obj->secs[ctx->cur_sec].reloc_len;
 
     uint64_t *blk_off = (uint64_t *)calloc((size_t)nb + 1u, sizeof(uint64_t));

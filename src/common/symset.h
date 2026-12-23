@@ -157,8 +157,31 @@ static inline void pir_symmap_grow(PirSymMap *m) {
     m->cap  = ncap;
 }
 
+/* Inserts key->val if absent (returns true if inserted, false if already present or NULL). */
+static inline bool pir_symmap_try_put(PirSymMap *m, const char *key, uint32_t val) {
+    if (!key) return false;
+    if (m->cap == 0u || m->len >= m->cap / 2u) {
+        pir_symmap_grow(m);
+    }
+    uint32_t mask = m->cap - 1u;
+    uint32_t idx  = pir_fnv1a_str(key) & mask;
+    while (m->keys[idx]) {
+        if (strcmp(m->keys[idx], key) == 0) return false;
+        idx = (idx + 1u) & mask;
+    }
+    m->keys[idx] = key;
+    m->vals[idx] = val;
+    m->len++;
+    return true;
+}
+
 /* Inserts key->val if absent (first-wins, matching linear scans). */
 static inline void pir_symmap_put_if_absent(PirSymMap *m, const char *key, uint32_t val) {
+    (void)pir_symmap_try_put(m, key, val);
+}
+
+/* Upserts key->val (updates value if key exists, inserts otherwise). */
+static inline void pir_symmap_put(PirSymMap *m, const char *key, uint32_t val) {
     if (!key) return;
     if (m->cap == 0u || m->len >= m->cap / 2u) {
         pir_symmap_grow(m);
@@ -166,7 +189,10 @@ static inline void pir_symmap_put_if_absent(PirSymMap *m, const char *key, uint3
     uint32_t mask = m->cap - 1u;
     uint32_t idx  = pir_fnv1a_str(key) & mask;
     while (m->keys[idx]) {
-        if (strcmp(m->keys[idx], key) == 0) return;
+        if (strcmp(m->keys[idx], key) == 0) {
+            m->vals[idx] = val;
+            return;
+        }
         idx = (idx + 1u) & mask;
     }
     m->keys[idx] = key;

@@ -66,6 +66,10 @@ typedef struct {
 
 PirFptoiMode   pir_isel_fptoi_mode(uint32_t inst_flags);
 PirFptoiBounds pir_isel_fptoi_bounds(bool is_signed, uint8_t dst_width);
+/* Return exact IEEE-754 bounds in source FP format (f64 or f32). When src_is_f64 is false,
+ * lo_f64_bits/hi_f64_bits hold zero-extended f32 bit patterns and lo_use_lt is adjusted
+ * for f32->i32 (-2^31 exact). */
+PirFptoiBounds pir_isel_fptoi_bounds_for_src(bool is_signed, uint8_t dst_w, bool src_is_f64);
 
 /* =========================================================================
  * Comparison Opcode -> MCond Tables
@@ -235,6 +239,15 @@ static inline uint32_t pir_frame_popcount_u32(uint32_t x) {
 void pir_frame_layout_slots_neg(MFunc *mf, uint64_t *cur_depth, int64_t fp_bias,
                                 uint32_t default_align, uint32_t max_align,
                                 uint64_t small_first_bytes);
+
+/* Shared post-RA frame CFG helpers (trampoline resolution, dominators, loop block weights). */
+uint32_t pir_frame_resolve_tramp(const MFunc *mf, MOpcode op_jmp, uint32_t bid);
+bool     pir_frame_blk_dominates(const MFunc *mf, MOpcode op_jmp, MOpcode op_ret,
+                                 MOpcode op_trap, MOpcode op_switch,
+                                 uint32_t dom_b, uint32_t target_b);
+void     pir_frame_compute_blk_weights(const MFunc *mf, MOpcode op_jmp, MOpcode op_ret,
+                                       MOpcode op_trap, MOpcode op_switch,
+                                       uint32_t *weights);
 
 /* Shared RV/MIPS frame-offset address & load/store helpers (MI_RV32_* opcodes). */
 void pir_frame_emit_rv_add_off(MInstVec *out, uint8_t ptr_w, int64_t simm_min, int64_t simm_max,

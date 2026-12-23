@@ -785,17 +785,12 @@ static const char *path_basename(const char *p) {
     return s ? (s + 1) : p;
 }
 
-static uint32_t macho_encode_adrp(uint32_t base_insn, int64_t page_delta) {
-    uint32_t imm21 = (uint32_t)(page_delta >> 12) & 0x1FFFFFu;
-    return (base_insn & 0x9F00001Fu) | ((imm21 & 3u) << 29u) | (((imm21 >> 2u) & 0x7FFFFu) << 5u);
-}
-
 static bool macho_patch_adrp(PirLdCtx *ctx, const PirLdObj *o, uint8_t *loc,
                              uint64_t target, uint64_t P) {
     uint32_t insn = pir_buf_read_u32(loc, false);
     int64_t d = (int64_t)(target & ~UINT64_C(0xFFF)) - (int64_t)(P & ~UINT64_C(0xFFF));
     if (!pir_ld_check_srange(ctx, o, d, 33u, 0xFFFu)) return false;
-    pir_buf_patch_u32(loc, macho_encode_adrp(insn, d), false);
+    pir_buf_patch_u32(loc, pir_a64_encode_adrp(insn, d), false);
     return true;
 }
 
@@ -1158,25 +1153,12 @@ bool pir_ld_macho_link(PirLdCtx *ctx) {
         }
 
         if (rq->need_stub && o_stubs >= 0) {
-            uint64_t got_va = ctx->out_secs[o_got].vaddr + (uint64_t)rq->got_slot * 8u;
-            if (is_arm64) {
-                uint64_t stub_off = (uint64_t)rq->stub_slot * 12u;
-                uint64_t stub_va  = ctx->out_secs[o_stubs].vaddr + stub_off;
-                uint8_t *p = ctx->out_secs[o_stubs].buf + stub_off;
-                int64_t pdelta = (int64_t)(got_va & ~UINT64_C(0xFFF)) - (int64_t)(stub_va & ~UINT64_C(0xFFF));
-                uint32_t adrp  = macho_encode_adrp(0x90000010u, pdelta);
-                uint32_t ldr   = 0xF9400210u | ((uint32_t)((got_va & 0xFFFu) >> 3u) << 10u);
-                uint32_t br    = 0xD61F0200u;
-                pir_buf_patch_u32(p + 0u, adrp, false);
-                pir_buf_patch_u32(p + 4u, ldr,  false);
-                pir_buf_patch_u32(p + 8u, br,   false);
-            } else {
-                uint64_t stub_off = (uint64_t)rq->stub_slot * 6u;
-                uint64_t stub_va  = ctx->out_secs[o_stubs].vaddr + stub_off;
-                uint8_t *p = ctx->out_secs[o_stubs].buf + stub_off;
-                p[0] = 0xFFu; p[1] = 0x25u;
-                pir_buf_patch_u32(p + 2u, (uint32_t)((int64_t)got_va - (int64_t)(stub_va + 6u)), false);
-            }
+            uint64_t got_va   = ctx->out_secs[o_got].vaddr + (uint64_t)rq->got_slot * 8u;
+            uint64_t stub_off = (uint64_t)rq->stub_slot * (is_arm64 ? 12u : 6u);
+            uint64_t stub_va  = ctx->out_secs[o_stubs].vaddr + stub_off;
+            uint8_t *p        = ctx->out_secs[o_stubs].buf + stub_off;
+            if (is_arm64) pir_emit_ind_stub_a64(p, stub_va, got_va);
+            else          pir_emit_ind_stub_x64(p, stub_va, got_va);
         }
     }
 
@@ -1336,8 +1318,7 @@ bool pir_ld_macho_link(PirLdCtx *ctx) {
                             }
                             int64_t diff_b = (int64_t)target + br_add - (int64_t)P;
                             if (!pir_ld_check_srange(ctx, o, diff_b, 28u, 3u)) { ok = false; break; }
-                            int64_t diff = diff_b >> 2;
-                            pir_buf_patch_u32(loc, (insn & 0xFC000000u) | ((uint32_t)diff & 0x03FFFFFFu), false);
+                            pir_a64_patch_branch26(loc, diff_b);
                             break;
                         }
                         case ARM64_RELOC_PAGE21: {
@@ -1357,8 +1338,7 @@ bool pir_ld_macho_link(PirLdCtx *ctx) {
                                     shift = 4u;
                                 }
                             }
-                            uint32_t imm12 = (uint32_t)((target & 0xFFFu) >> shift);
-                            pir_buf_patch_u32(loc, (insn & ~(0xFFFu << 10u)) | (imm12 << 10u), false);
+                            pir_a64_patch_lo12(loc, target, shift);
                             break;
                         }
                         case ARM64_RELOC_TLVP_LOAD_PAGE21: {
@@ -1377,26 +1357,24 @@ bool pir_ld_macho_link(PirLdCtx *ctx) {
                             break;
                         }
                         case ARM64_RELOC_TLVP_LOAD_PAGEOFF12: {
-                            uint32_t insn = pir_buf_read_u32(loc, false);
                             if (is_dylib && gi < ctx->global_len && ctx->globals[gi].tlv_slot != UINT32_MAX) {
                                 uint64_t slot_va = ctx->out_secs[o_tlv_ptrs].vaddr + (uint64_t)ctx->globals[gi].tlv_slot * 8u;
-                                uint32_t imm12 = (uint32_t)((slot_va & 0xFFFu) >> 3u);
-                                pir_buf_patch_u32(loc, (insn & ~(0xFFFu << 10u)) | (imm12 << 10u), false);
+                                pir_a64_patch_lo12(loc, slot_va, 3u);
                             } else {
                                 /* Relax `ldr xD, [xN, #lo12]` -> `add xD, xN, #(S & 0xFFF)` for in-image TLV */
+                                uint32_t insn = pir_buf_read_u32(loc, false);
                                 uint32_t add_ins = 0x91000000u | (insn & 0x3FFu) | (((uint32_t)S & 0xFFFu) << 10u);
                                 pir_buf_patch_u32(loc, add_ins, false);
                             }
                             break;
                         }
                         case ARM64_RELOC_GOT_LOAD_PAGEOFF12: {
-                            uint32_t insn = pir_buf_read_u32(loc, false);
                             uint32_t gslot = macho_find_got_slot(reqs, req_len, oi, r->sym_idx, gi, false);
                             if (gslot != UINT32_MAX && o_got >= 0) {
                                 uint64_t slot_va = ctx->out_secs[o_got].vaddr + (uint64_t)gslot * 8u;
-                                uint32_t imm12 = (uint32_t)((slot_va & 0xFFFu) >> 3u);
-                                pir_buf_patch_u32(loc, (insn & ~(0xFFFu << 10u)) | (imm12 << 10u), false);
+                                pir_a64_patch_lo12(loc, slot_va, 3u);
                             } else {
+                                uint32_t insn = pir_buf_read_u32(loc, false);
                                 uint32_t add_ins = 0x91000000u | (insn & 0x3FFu) | (((uint32_t)S & 0xFFFu) << 10u);
                                 pir_buf_patch_u32(loc, add_ins, false);
                             }
@@ -1504,15 +1482,9 @@ bool pir_ld_macho_link(PirLdCtx *ctx) {
     if (!ok) goto done;
 
     /* Locate entry point (_main) */
-    const char *ename = ctx->entry_name ? ctx->entry_name : "_main";
-    uint32_t egi = pir_ld_global_find(ctx, ename);
-    if (egi == UINT32_MAX && ename[0] != '_') {
-        char tmp[128];
-        snprintf(tmp, sizeof(tmp), "_%s", ename);
-        egi = pir_ld_global_find(ctx, tmp);
-    }
-    if (egi == UINT32_MAX || ctx->globals[egi].state != LD_G_DEFINED) {
-        pir_ld_error(ctx, "undefined entry point '%s'", ename);
+    uint32_t egi = pir_ld_find_entry_global(ctx, true);
+    if (egi == UINT32_MAX) {
+        pir_ld_error(ctx, "undefined entry point '%s'", ctx->entry_name ? ctx->entry_name : "_main");
         ok = false;
         goto done;
     }

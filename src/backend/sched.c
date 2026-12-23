@@ -54,6 +54,51 @@ typedef struct {
 } SchedArchDesc;
 
 /* =========================================================================
+ * 0. Shared Analyzer Helpers
+ * ========================================================================= */
+
+typedef uint64_t (*SchedRegBitFn)(MPReg r, uint8_t op_idx, const MInst *ins, uint32_t flags);
+
+static bool sched_analyze_mem_imm(const MInst *ins, SchedNode *nd,
+                                  bool is_store, uint8_t lat, uint8_t default_w,
+                                  int64_t min_off, int64_t max_off,
+                                  uint64_t out_of_range_clobber) {
+    if (ins->op_count < 3u || ins->ops[1].kind != MOP_PREG || ins->ops[2].kind != MOP_IMM) {
+        return false;
+    }
+    if (is_store) nd->is_store = true;
+    else          nd->is_load  = true;
+    nd->lat          = lat;
+    nd->has_mem_addr = true;
+    nd->mem_base     = ins->ops[1].u.preg;
+    nd->mem_off      = ins->ops[2].u.imm;
+    nd->mem_w        = ins->width ? ins->width : default_w;
+    if (out_of_range_clobber != 0u && (nd->mem_off < min_off || nd->mem_off > max_off)) {
+        nd->def_mask |= out_of_range_clobber;
+    }
+    return true;
+}
+
+static bool sched_collect_preg_masks(const MInst *ins, SchedNode *nd,
+                                     uint32_t max_reg, MPReg zero_reg,
+                                     uint64_t forbid_def_mask,
+                                     SchedRegBitFn reg_bit_fn, uint32_t fn_flags) {
+    for (uint8_t k = 0u; k < ins->op_count; ++k) {
+        if (ins->ops[k].kind != MOP_PREG) continue;
+        MPReg r = ins->ops[k].u.preg;
+        if (r == zero_reg) continue;
+        if (ins->ops[k].is_def && r < 64u && (forbid_def_mask & (UINT64_C(1) << r)) != 0u) {
+            return false;
+        }
+        if (r >= max_reg) return false;
+        uint64_t b = reg_bit_fn ? reg_bit_fn(r, k, ins, fn_flags) : (UINT64_C(1) << r);
+        if (ins->ops[k].is_def) nd->def_mask |= b;
+        if (ins->ops[k].is_use) nd->use_mask |= b;
+    }
+    return true;
+}
+
+/* =========================================================================
  * 1. ARM Thumb-2 / ARM32 Analyzer
  * ========================================================================= */
 
@@ -69,6 +114,12 @@ static uint64_t sched_t2_reg_bit(MPReg r, bool wide_fp) {
     return 0u;
 }
 
+static uint64_t sched_t2_reg_bit_cb(MPReg r, uint8_t op_idx, const MInst *ins, uint32_t flags) {
+    (void)op_idx;
+    (void)ins;
+    return sched_t2_reg_bit(r, flags != 0u);
+}
+
 static bool sched_analyze_t2(const MInst *ins, const PirTargetSpec *target, SchedNode *nd) {
     PirArch arch = target->arch;
     memset(nd, 0, sizeof(*nd));
@@ -80,26 +131,21 @@ static bool sched_analyze_t2(const MInst *ins, const PirTargetSpec *target, Sche
     bool wide_fp = (ins->width == 8u);
 
     switch ((unsigned)ins->op) {
-        case MI_T2_LD:
-            if (ins->op_count < 3u || ins->ops[1].kind != MOP_PREG || ins->ops[2].kind != MOP_IMM) {
+        case MI_T2_LD: case MI_T2_ST: {
+            bool is_st = (ins->op == MI_T2_ST);
+            uint8_t lat = is_st ? 1u : ((arch == PIR_ARCH_THUMB2) ? 1u : 3u);
+            int64_t max_off = (arch == PIR_ARCH_THUMB2) ? 4095 : 255;
+            if (!sched_analyze_mem_imm(ins, nd, is_st, lat, 4u, -255, max_off, scratch)) {
                 return false;
             }
-            nd->is_load = true;
-            nd->lat = (arch == PIR_ARCH_THUMB2) ? 1u : 3u;
-            nd->has_mem_addr = true;
-            nd->mem_base = ins->ops[1].u.preg;
-            nd->mem_off  = ins->ops[2].u.imm;
-            nd->mem_w    = ins->width ? ins->width : 4u;
-            nd->addr_use_mask = sched_t2_reg_bit(ins->ops[1].u.preg, false);
-            if (arch == PIR_ARCH_THUMB2) {
-                if (nd->mem_off < -255 || nd->mem_off > 4095) nd->def_mask |= scratch;
-            } else {
-                if (nd->mem_off < -255 || nd->mem_off > 255) nd->def_mask |= scratch;
-            }
+            nd->addr_use_mask = sched_t2_reg_bit(nd->mem_base, false);
             break;
-        case MI_T2_LD_IDX:
-            nd->is_load = true;
-            nd->lat = (arch == PIR_ARCH_THUMB2) ? 1u : 3u;
+        }
+        case MI_T2_LD_IDX: case MI_T2_ST_IDX: {
+            bool is_st = (ins->op == MI_T2_ST_IDX);
+            if (is_st) nd->is_store = true;
+            else       nd->is_load  = true;
+            nd->lat = is_st ? 1u : ((arch == PIR_ARCH_THUMB2) ? 1u : 3u);
             if (ins->op_count >= 2u && ins->ops[1].kind == MOP_PREG) {
                 nd->addr_use_mask |= sched_t2_reg_bit(ins->ops[1].u.preg, false);
             }
@@ -107,69 +153,24 @@ static bool sched_analyze_t2(const MInst *ins, const PirTargetSpec *target, Sche
                 nd->addr_use_mask |= sched_t2_reg_bit(ins->ops[2].u.preg, false);
             }
             if (arch == PIR_ARCH_ARM32 && ins->op_count >= 4u && ins->ops[3].kind == MOP_IMM &&
-                ins->ops[3].u.imm != 0 && (ins->width == 2u || (ins->width == 1u && ins->is_signed))) {
+                ins->ops[3].u.imm != 0 &&
+                (ins->width == 2u || (!is_st && ins->width == 1u && ins->is_signed))) {
                 nd->def_mask |= scratch;
             }
             break;
-        case MI_T2_VLD:
-            if (ins->op_count < 3u || ins->ops[1].kind != MOP_PREG || ins->ops[2].kind != MOP_IMM) {
+        }
+        case MI_T2_VLD: case MI_T2_VST: {
+            bool is_st = (ins->op == MI_T2_VST);
+            uint8_t lat = is_st ? 1u : ((arch == PIR_ARCH_THUMB2) ? 2u : 3u);
+            if (!sched_analyze_mem_imm(ins, nd, is_st, lat, 4u, -1020, 1020, 0u)) {
                 return false;
             }
-            if (ins->ops[2].u.imm < -1020 || ins->ops[2].u.imm > 1020 ||
-                ((uint64_t)ins->ops[2].u.imm & 3u) != 0u) return false;
-            nd->is_load = true;
-            nd->lat = (arch == PIR_ARCH_THUMB2) ? 2u : 3u;
-            nd->has_mem_addr = true;
-            nd->mem_base = ins->ops[1].u.preg;
-            nd->mem_off  = ins->ops[2].u.imm;
-            nd->mem_w    = (ins->width == 8u) ? 8u : 4u;
-            nd->addr_use_mask = sched_t2_reg_bit(ins->ops[1].u.preg, false);
+            if (nd->mem_off < -1020 || nd->mem_off > 1020 ||
+                ((uint64_t)nd->mem_off & 3u) != 0u) return false;
+            nd->mem_w = (ins->width == 8u) ? 8u : 4u;
+            nd->addr_use_mask = sched_t2_reg_bit(nd->mem_base, false);
             break;
-        case MI_T2_ST:
-            if (ins->op_count < 3u || ins->ops[1].kind != MOP_PREG || ins->ops[2].kind != MOP_IMM) {
-                return false;
-            }
-            nd->is_store = true;
-            nd->lat = 1u;
-            nd->has_mem_addr = true;
-            nd->mem_base = ins->ops[1].u.preg;
-            nd->mem_off  = ins->ops[2].u.imm;
-            nd->mem_w    = ins->width ? ins->width : 4u;
-            nd->addr_use_mask = sched_t2_reg_bit(ins->ops[1].u.preg, false);
-            if (arch == PIR_ARCH_THUMB2) {
-                if (nd->mem_off < -255 || nd->mem_off > 4095) nd->def_mask |= scratch;
-            } else {
-                if (nd->mem_off < -255 || nd->mem_off > 255) nd->def_mask |= scratch;
-            }
-            break;
-        case MI_T2_ST_IDX:
-            nd->is_store = true;
-            nd->lat = 1u;
-            if (ins->op_count >= 2u && ins->ops[1].kind == MOP_PREG) {
-                nd->addr_use_mask |= sched_t2_reg_bit(ins->ops[1].u.preg, false);
-            }
-            if (ins->op_count >= 3u && ins->ops[2].kind == MOP_PREG) {
-                nd->addr_use_mask |= sched_t2_reg_bit(ins->ops[2].u.preg, false);
-            }
-            if (arch == PIR_ARCH_ARM32 && ins->op_count >= 4u && ins->ops[3].kind == MOP_IMM &&
-                ins->ops[3].u.imm != 0 && ins->width == 2u) {
-                nd->def_mask |= scratch;
-            }
-            break;
-        case MI_T2_VST:
-            if (ins->op_count < 3u || ins->ops[1].kind != MOP_PREG || ins->ops[2].kind != MOP_IMM) {
-                return false;
-            }
-            if (ins->ops[2].u.imm < -1020 || ins->ops[2].u.imm > 1020 ||
-                ((uint64_t)ins->ops[2].u.imm & 3u) != 0u) return false;
-            nd->is_store = true;
-            nd->lat = 1u;
-            nd->has_mem_addr = true;
-            nd->mem_base = ins->ops[1].u.preg;
-            nd->mem_off  = ins->ops[2].u.imm;
-            nd->mem_w    = (ins->width == 8u) ? 8u : 4u;
-            nd->addr_use_mask = sched_t2_reg_bit(ins->ops[1].u.preg, false);
-            break;
+        }
         case MI_T2_MUL:
             nd->lat = (arch == PIR_ARCH_THUMB2) ? 1u : 3u;
             if (arch == PIR_ARCH_ARM32 && ins->aux_id != 1u && !pir_arm_has_sxt_uxt(target) &&
@@ -288,15 +289,9 @@ static bool sched_analyze_t2(const MInst *ins, const PirTargetSpec *target, Sche
             return false;
     }
 
-    for (uint8_t k = 0u; k < ins->op_count; ++k) {
-        if (ins->ops[k].kind != MOP_PREG) continue;
-        MPReg r = ins->ops[k].u.preg;
-        if ((r == T2_SP || r == T2_PC) && ins->ops[k].is_def) return false;
-        uint64_t b = sched_t2_reg_bit(r, wide_fp);
-        if (ins->ops[k].is_def) nd->def_mask |= b;
-        if (ins->ops[k].is_use) nd->use_mask |= b;
-    }
-    return true;
+    return sched_collect_preg_masks(ins, nd, UINT32_MAX, MREG_NONE,
+                                    (UINT64_C(1) << T2_SP) | (UINT64_C(1) << T2_PC),
+                                    sched_t2_reg_bit_cb, wide_fp ? 1u : 0u);
 }
 
 /* =========================================================================
@@ -315,30 +310,15 @@ static bool sched_analyze_rv(const MInst *ins, const PirTargetSpec *target, Sche
                        : ((UINT64_C(1) << 29u) | (UINT64_C(1) << 30u) | (UINT64_C(1) << 31u));
 
     switch ((unsigned)ins->op) {
-        case MI_RV32_LD: case MI_RV32_FLD:
-            if (ins->op_count < 3u || ins->ops[1].kind != MOP_PREG || ins->ops[2].kind != MOP_IMM) {
+        case MI_RV32_LD: case MI_RV32_FLD: case MI_RV32_ST: case MI_RV32_FST: {
+            bool is_st = (ins->op == MI_RV32_ST || ins->op == MI_RV32_FST);
+            uint8_t lat = is_st ? 1u : ((ins->op == MI_RV32_FLD || is_64) ? 3u : 2u);
+            if (!sched_analyze_mem_imm(ins, nd, is_st, lat, is_64 ? 8u : 4u,
+                                       -2048, 2047, scratch)) {
                 return false;
             }
-            nd->is_load = true;
-            nd->lat = (ins->op == MI_RV32_FLD || is_64) ? 3u : 2u;
-            nd->has_mem_addr = true;
-            nd->mem_base = ins->ops[1].u.preg;
-            nd->mem_off  = ins->ops[2].u.imm;
-            nd->mem_w    = ins->width ? ins->width : (is_64 ? 8u : 4u);
-            if (nd->mem_off < -2048 || nd->mem_off > 2047) nd->def_mask |= scratch;
             break;
-        case MI_RV32_ST: case MI_RV32_FST:
-            if (ins->op_count < 3u || ins->ops[1].kind != MOP_PREG || ins->ops[2].kind != MOP_IMM) {
-                return false;
-            }
-            nd->is_store = true;
-            nd->lat = 1u;
-            nd->has_mem_addr = true;
-            nd->mem_base = ins->ops[1].u.preg;
-            nd->mem_off  = ins->ops[2].u.imm;
-            nd->mem_w    = ins->width ? ins->width : (is_64 ? 8u : 4u);
-            if (nd->mem_off < -2048 || nd->mem_off > 2047) nd->def_mask |= scratch;
-            break;
+        }
         case MI_RV32_MUL: case MI_RV32_MULH: case MI_RV32_MULHU:
             nd->lat = 3u;
             break;
@@ -408,28 +388,28 @@ static bool sched_analyze_rv(const MInst *ins, const PirTargetSpec *target, Sche
             return false;
     }
 
-    for (uint8_t k = 0u; k < ins->op_count; ++k) {
-        if (ins->ops[k].kind != MOP_PREG) continue;
-        MPReg r = ins->ops[k].u.preg;
-        if (r == RV32_ZERO) continue;
-        if (r == RV32_SP && ins->ops[k].is_def) return false;
-        if (r >= 64u) return false;
-        uint64_t b = UINT64_C(1) << r;
-        if (ins->ops[k].is_def) nd->def_mask |= b;
-        if (ins->ops[k].is_use) nd->use_mask |= b;
-    }
-    return true;
+    return sched_collect_preg_masks(ins, nd, 64u, RV32_ZERO,
+                                    UINT64_C(1) << RV32_SP, NULL, 0u);
 }
 
 /* =========================================================================
  * 3. MIPS32 (O32) & MIPS64 (N64) Analyzer
  * ========================================================================= */
 
-static uint64_t sched_mips_reg_bits(MPReg r, uint8_t width, bool is_64) {
+static uint64_t sched_mips_reg_bit_cb(MPReg r, uint8_t k, const MInst *ins, uint32_t flags) {
+    bool is_64 = (flags != 0u);
+    uint8_t w = ins->width;
+    if (ins->op == MI_RV32_FCVT_S_D) {
+        w = (k == 0u) ? 4u : 8u;
+    } else if (ins->op == MI_RV32_FCVT_D_S) {
+        w = (k == 0u) ? 8u : 4u;
+    } else if ((ins->op == MI_RV32_FMV_W_X || ins->op == MI_RV32_FMV_X_W) && !is_64) {
+        w = 4u;
+    }
     if (mips_is_fp_preg(r)) {
         uint32_t f = mips_reg_num(r) & 31u;
         uint64_t m = UINT64_C(1) << (32u + f);
-        if (!is_64 && width == 8u && f + 1u < 32u) {
+        if (!is_64 && w == 8u && f + 1u < 32u) {
             m |= UINT64_C(1) << (32u + f + 1u);
         }
         return m;
@@ -445,38 +425,19 @@ static bool sched_analyze_mips(const MInst *ins, const PirTargetSpec *target, Sc
     if (ins->is_call || ins->is_volatile) return false;
 
     switch ((unsigned)ins->op) {
-        case MI_RV32_LD: case MI_RV32_FLD:
-            if (ins->op_count < 3u || ins->ops[1].kind != MOP_PREG || ins->ops[2].kind != MOP_IMM) {
+        case MI_RV32_LD: case MI_RV32_FLD: case MI_RV32_ST: case MI_RV32_FST: {
+            if (ins->aux_width > 0u && ins->aux_width < ins->width) return false; /* unaligned */
+            bool is_st = (ins->op == MI_RV32_ST || ins->op == MI_RV32_FST);
+            bool is_fp = (ins->op == MI_RV32_FLD || ins->op == MI_RV32_FST);
+            uint8_t lat = is_st ? 1u : ((is_fp || is_64) ? 3u : 2u);
+            uint8_t def_w = is_64 ? 8u : 4u;
+            uint8_t mem_w = ins->width ? ins->width : def_w;
+            int64_t max_off = (!is_64 && is_fp && mem_w == 8u) ? 32763 : 32767;
+            if (!sched_analyze_mem_imm(ins, nd, is_st, lat, def_w, -32768, max_off, at_mask)) {
                 return false;
             }
-            if (ins->aux_width > 0u && ins->aux_width < ins->width) return false; /* unaligned */
-            nd->is_load = true;
-            nd->lat = (ins->op == MI_RV32_FLD || is_64) ? 3u : 2u;
-            nd->has_mem_addr = true;
-            nd->mem_base = ins->ops[1].u.preg;
-            nd->mem_off  = ins->ops[2].u.imm;
-            nd->mem_w    = ins->width ? ins->width : (is_64 ? 8u : 4u);
-            if (nd->mem_off < -32768 || nd->mem_off > 32767 ||
-                (!is_64 && ins->op == MI_RV32_FLD && nd->mem_w == 8u && nd->mem_off > 32763)) {
-                nd->def_mask |= at_mask;
-            }
             break;
-        case MI_RV32_ST: case MI_RV32_FST:
-            if (ins->op_count < 3u || ins->ops[1].kind != MOP_PREG || ins->ops[2].kind != MOP_IMM) {
-                return false;
-            }
-            if (ins->aux_width > 0u && ins->aux_width < ins->width) return false; /* unaligned */
-            nd->is_store = true;
-            nd->lat = 1u;
-            nd->has_mem_addr = true;
-            nd->mem_base = ins->ops[1].u.preg;
-            nd->mem_off  = ins->ops[2].u.imm;
-            nd->mem_w    = ins->width ? ins->width : (is_64 ? 8u : 4u);
-            if (nd->mem_off < -32768 || nd->mem_off > 32767 ||
-                (!is_64 && ins->op == MI_RV32_FST && nd->mem_w == 8u && nd->mem_off > 32763)) {
-                nd->def_mask |= at_mask;
-            }
-            break;
+        }
         case MI_RV32_MUL:
             if (is_64 && ins->width == 8u) return false; /* dmult+mflo touches HI/LO */
             nd->lat = 3u;
@@ -527,25 +488,9 @@ static bool sched_analyze_mips(const MInst *ins, const PirTargetSpec *target, Sc
             return false;
     }
 
-    for (uint8_t k = 0u; k < ins->op_count; ++k) {
-        if (ins->ops[k].kind != MOP_PREG) continue;
-        MPReg r = ins->ops[k].u.preg;
-        if (r == MIPS_ZERO) continue;
-        if ((r == MIPS_SP || r == MIPS_AT) && ins->ops[k].is_def) return false;
-        if (r >= 64u) return false;
-        uint8_t w = ins->width;
-        if (ins->op == MI_RV32_FCVT_S_D) {
-            w = (k == 0u) ? 4u : 8u;
-        } else if (ins->op == MI_RV32_FCVT_D_S) {
-            w = (k == 0u) ? 8u : 4u;
-        } else if ((ins->op == MI_RV32_FMV_W_X || ins->op == MI_RV32_FMV_X_W) && !is_64) {
-            w = 4u;
-        }
-        uint64_t b = sched_mips_reg_bits(r, w, is_64);
-        if (ins->ops[k].is_def) nd->def_mask |= b;
-        if (ins->ops[k].is_use) nd->use_mask |= b;
-    }
-    return true;
+    return sched_collect_preg_masks(ins, nd, 64u, MIPS_ZERO,
+                                    (UINT64_C(1) << MIPS_SP) | (UINT64_C(1) << MIPS_AT),
+                                    sched_mips_reg_bit_cb, is_64 ? 1u : 0u);
 }
 
 /* =========================================================================
@@ -559,40 +504,28 @@ static bool sched_analyze_ppc(const MInst *ins, const PirTargetSpec *target, Sch
     if (ins->is_call || ins->is_volatile) return false;
 
     switch ((unsigned)ins->op) {
-        case MI_PPC_LD: case MI_PPC_FLD:
+        case MI_PPC_LD: case MI_PPC_FLD: case MI_PPC_ST: case MI_PPC_FST: {
             if (ins->aux_id != 0u || ins->op_count < 3u || ins->ops[1].kind != MOP_PREG) {
-                return false; /* aux_id==2 is update-form lwzu */
+                return false; /* aux_id==2 is update-form lwzu/stwu */
             }
-            nd->is_load = true;
-            nd->lat = (ins->op == MI_PPC_FLD) ? 4u : 3u;
+            bool is_st = (ins->op == MI_PPC_ST || ins->op == MI_PPC_FST);
+            uint8_t lat = is_st ? 1u : ((ins->op == MI_PPC_FLD) ? 4u : 3u);
             if (ins->ops[2].kind == MOP_IMM) {
                 int64_t disp = ins->ops[2].u.imm;
                 if (disp < -32768 || disp > 32767) return false;
-                nd->has_mem_addr = true;
-                nd->mem_base = ins->ops[1].u.preg;
-                nd->mem_off  = disp;
-                nd->mem_w    = ins->width ? ins->width : (is_64 ? 8u : 4u);
-            } else if (ins->ops[2].kind != MOP_PREG) {
+                if (!sched_analyze_mem_imm(ins, nd, is_st, lat, is_64 ? 8u : 4u,
+                                           -32768, 32767, 0u)) {
+                    return false;
+                }
+            } else if (ins->ops[2].kind == MOP_PREG) {
+                if (is_st) nd->is_store = true;
+                else       nd->is_load  = true;
+                nd->lat = lat;
+            } else {
                 return false;
             }
             break;
-        case MI_PPC_ST: case MI_PPC_FST:
-            if (ins->aux_id != 0u || ins->op_count < 3u || ins->ops[1].kind != MOP_PREG) {
-                return false; /* aux_id==2 is update-form stwu */
-            }
-            nd->is_store = true;
-            nd->lat = 1u;
-            if (ins->ops[2].kind == MOP_IMM) {
-                int64_t disp = ins->ops[2].u.imm;
-                if (disp < -32768 || disp > 32767) return false;
-                nd->has_mem_addr = true;
-                nd->mem_base = ins->ops[1].u.preg;
-                nd->mem_off  = disp;
-                nd->mem_w    = ins->width ? ins->width : (is_64 ? 8u : 4u);
-            } else if (ins->ops[2].kind != MOP_PREG) {
-                return false;
-            }
-            break;
+        }
         case MI_PPC_MULLW: case MI_PPC_MULLI: case MI_PPC_MULHW: case MI_PPC_MULHWU:
             nd->lat = 4u;
             break;
@@ -654,26 +587,25 @@ static bool sched_analyze_ppc(const MInst *ins, const PirTargetSpec *target, Sch
             return false;
     }
 
-    for (uint8_t k = 0u; k < ins->op_count; ++k) {
-        if (ins->ops[k].kind != MOP_PREG) continue;
-        MPReg r = ins->ops[k].u.preg;
-        if ((r == PPC_SP || r == PPC_R0 || r == PPC_R2) && ins->ops[k].is_def) return false;
-        if (r >= 64u) return false;
-        uint64_t b = UINT64_C(1) << r;
-        if (ins->ops[k].is_def) nd->def_mask |= b;
-        if (ins->ops[k].is_use) nd->use_mask |= b;
-    }
-    return true;
+    return sched_collect_preg_masks(ins, nd, 64u, MREG_NONE,
+                                    (UINT64_C(1) << PPC_SP) | (UINT64_C(1) << PPC_R0) |
+                                    (UINT64_C(1) << PPC_R2),
+                                    NULL, 0u);
 }
 
 /* =========================================================================
  * 5. SPARCv8 (32-bit) & SPARCv9 (64-bit) Analyzer
  * ========================================================================= */
 
-static uint64_t sched_sparc_reg_bits(MPReg r, uint8_t width) {
+static uint64_t sched_sparc_reg_bit_cb(MPReg r, uint8_t k, const MInst *ins, uint32_t flags) {
+    (void)flags;
     if (r == SPARC_G0 || r >= 64u) return 0u;
+    uint8_t w = ins->width;
+    if (ins->op == MI_T2_FCVT_F2F && k == 1u) {
+        w = (ins->width == 8u) ? 4u : 8u;
+    }
     uint64_t m = UINT64_C(1) << r;
-    if (r >= 32u && width == 8u && r + 1u < 64u) {
+    if (r >= 32u && w == 8u && r + 1u < 64u) {
         m |= UINT64_C(1) << (r + 1u);
     }
     return m;
@@ -686,38 +618,19 @@ static bool sched_analyze_sparc(const MInst *ins, const PirTargetSpec *target, S
     if (ins->is_call || ins->is_volatile) return false;
 
     switch ((unsigned)ins->op) {
-        case MI_T2_LD: case MI_T2_VLD:
-            if (ins->op_count < 3u || ins->ops[1].kind != MOP_PREG || ins->ops[2].kind != MOP_IMM) {
+        case MI_T2_LD: case MI_T2_VLD: case MI_T2_ST: case MI_T2_VST: {
+            if (ins->aux_width > 0u && ins->aux_width < ins->width) return false; /* unaligned */
+            bool is_st = (ins->op == MI_T2_ST || ins->op == MI_T2_VST);
+            bool is_fp = (ins->op == MI_T2_VLD || ins->op == MI_T2_VST);
+            uint8_t lat = is_st ? 1u : ((is_fp || is_64) ? 3u : 2u);
+            uint8_t def_w = is_64 ? 8u : 4u;
+            uint8_t mem_w = ins->width ? ins->width : def_w;
+            int64_t max_off = (!is_64 && is_fp && mem_w == 8u) ? 4091 : 4095;
+            if (!sched_analyze_mem_imm(ins, nd, is_st, lat, def_w, -4096, max_off, gtmp)) {
                 return false;
             }
-            if (ins->aux_width > 0u && ins->aux_width < ins->width) return false; /* unaligned */
-            nd->is_load = true;
-            nd->lat = (ins->op == MI_T2_VLD || is_64) ? 3u : 2u;
-            nd->has_mem_addr = true;
-            nd->mem_base = ins->ops[1].u.preg;
-            nd->mem_off  = ins->ops[2].u.imm;
-            nd->mem_w    = ins->width ? ins->width : (is_64 ? 8u : 4u);
-            if (nd->mem_off < -4096 || nd->mem_off > 4095 ||
-                (!is_64 && ins->op == MI_T2_VLD && nd->mem_w == 8u && nd->mem_off > 4091)) {
-                nd->def_mask |= gtmp;
-            }
             break;
-        case MI_T2_ST: case MI_T2_VST:
-            if (ins->op_count < 3u || ins->ops[1].kind != MOP_PREG || ins->ops[2].kind != MOP_IMM) {
-                return false;
-            }
-            if (ins->aux_width > 0u && ins->aux_width < ins->width) return false; /* unaligned */
-            nd->is_store = true;
-            nd->lat = 1u;
-            nd->has_mem_addr = true;
-            nd->mem_base = ins->ops[1].u.preg;
-            nd->mem_off  = ins->ops[2].u.imm;
-            nd->mem_w    = ins->width ? ins->width : (is_64 ? 8u : 4u);
-            if (nd->mem_off < -4096 || nd->mem_off > 4095 ||
-                (!is_64 && ins->op == MI_T2_VST && nd->mem_w == 8u && nd->mem_off > 4091)) {
-                nd->def_mask |= gtmp;
-            }
-            break;
+        }
         case MI_T2_MUL:
             nd->lat = 3u;
             if (ins->op_count >= 3u && ins->ops[2].kind == MOP_IMM &&
@@ -764,24 +677,10 @@ static bool sched_analyze_sparc(const MInst *ins, const PirTargetSpec *target, S
             return false;
     }
 
-    for (uint8_t k = 0u; k < ins->op_count; ++k) {
-        if (ins->ops[k].kind != MOP_PREG) continue;
-        MPReg r = ins->ops[k].u.preg;
-        if (r == SPARC_G0) continue;
-        if ((r == SPARC_SP || r == SPARC_FP_REG || r == SPARC_O7 || r == SPARC_I7) &&
-            ins->ops[k].is_def) {
-            return false;
-        }
-        if (r >= 64u) return false;
-        uint8_t w = ins->width;
-        if (ins->op == MI_T2_FCVT_F2F && k == 1u) {
-            w = (ins->width == 8u) ? 4u : 8u;
-        }
-        uint64_t b = sched_sparc_reg_bits(r, w);
-        if (ins->ops[k].is_def) nd->def_mask |= b;
-        if (ins->ops[k].is_use) nd->use_mask |= b;
-    }
-    return true;
+    return sched_collect_preg_masks(ins, nd, 64u, SPARC_G0,
+                                    (UINT64_C(1) << SPARC_SP) | (UINT64_C(1) << SPARC_FP_REG) |
+                                    (UINT64_C(1) << SPARC_O7) | (UINT64_C(1) << SPARC_I7),
+                                    sched_sparc_reg_bit_cb, 0u);
 }
 
 /* =========================================================================
@@ -796,36 +695,20 @@ static bool sched_analyze_s390x(const MInst *ins, const PirTargetSpec *target, S
     if (ins->is_call || ins->is_volatile) return false;
 
     switch ((unsigned)ins->op) {
-        case MI_T2_LD: case MI_T2_VLD:
-            if (ins->op_count < 3u || ins->ops[1].kind != MOP_PREG || ins->ops[2].kind != MOP_IMM) {
+        case MI_T2_LD: case MI_T2_VLD: case MI_T2_ST: case MI_T2_VST: {
+            bool is_st = (ins->op == MI_T2_ST || ins->op == MI_T2_VST);
+            if (!sched_analyze_mem_imm(ins, nd, is_st, is_st ? 1u : 3u, 8u,
+                                       -524288, 524287, r1_mask)) {
                 return false;
             }
-            nd->is_load = true;
-            nd->lat = 3u;
-            nd->has_mem_addr = true;
-            nd->mem_base = ins->ops[1].u.preg;
-            nd->mem_off  = ins->ops[2].u.imm;
-            nd->mem_w    = ins->width ? ins->width : 8u;
-            if (nd->mem_off < -524288 || nd->mem_off > 524287) nd->def_mask |= r1_mask;
             break;
+        }
         case MI_T2_LD_IDX:
             if (ins->op_count < 4u || ins->ops[1].kind != MOP_PREG || ins->ops[2].kind != MOP_PREG) {
                 return false;
             }
             nd->is_load = true;
             nd->lat = 3u;
-            break;
-        case MI_T2_ST: case MI_T2_VST:
-            if (ins->op_count < 3u || ins->ops[1].kind != MOP_PREG || ins->ops[2].kind != MOP_IMM) {
-                return false;
-            }
-            nd->is_store = true;
-            nd->lat = 1u;
-            nd->has_mem_addr = true;
-            nd->mem_base = ins->ops[1].u.preg;
-            nd->mem_off  = ins->ops[2].u.imm;
-            nd->mem_w    = ins->width ? ins->width : 8u;
-            if (nd->mem_off < -524288 || nd->mem_off > 524287) nd->def_mask |= r1_mask;
             break;
         case MI_T2_MUL:
             if (ins->aux_id != 0u) return false; /* wide mlgr clobbers %r0:%r1 */
@@ -889,16 +772,10 @@ static bool sched_analyze_s390x(const MInst *ins, const PirTargetSpec *target, S
             return false;
     }
 
-    for (uint8_t k = 0u; k < ins->op_count; ++k) {
-        if (ins->ops[k].kind != MOP_PREG) continue;
-        MPReg r = ins->ops[k].u.preg;
-        if ((r == S390_SP || r == S390_R0 || r == S390_R1) && ins->ops[k].is_def) return false;
-        if (r >= 64u) return false;
-        uint64_t b = UINT64_C(1) << r;
-        if (ins->ops[k].is_def) nd->def_mask |= b;
-        if (ins->ops[k].is_use) nd->use_mask |= b;
-    }
-    return true;
+    return sched_collect_preg_masks(ins, nd, 64u, MREG_NONE,
+                                    (UINT64_C(1) << S390_SP) | (UINT64_C(1) << S390_R0) |
+                                    (UINT64_C(1) << S390_R1),
+                                    NULL, 0u);
 }
 
 /* =========================================================================
@@ -912,33 +789,11 @@ static bool sched_analyze_xtensa(const MInst *ins, const PirTargetSpec *target, 
     if (ins->is_call || ins->is_volatile) return false;
 
     switch ((unsigned)ins->op) {
-        case MI_RV32_LD: {
-            if (ins->op_count < 3u || ins->ops[1].kind != MOP_PREG || ins->ops[2].kind != MOP_IMM) {
+        case MI_RV32_LD: case MI_RV32_ST: {
+            bool is_st = (ins->op == MI_RV32_ST);
+            if (!sched_analyze_mem_imm(ins, nd, is_st, is_st ? 1u : 2u, 4u, 0, 0, 0u)) {
                 return false;
             }
-            nd->is_load = true;
-            nd->lat = 2u;
-            nd->has_mem_addr = true;
-            nd->mem_base = ins->ops[1].u.preg;
-            nd->mem_off  = ins->ops[2].u.imm;
-            nd->mem_w    = ins->width ? ins->width : 4u;
-            bool fits = (nd->mem_off >= 0) &&
-                        ((nd->mem_w == 4u && nd->mem_off <= 1020 && (nd->mem_off & 3) == 0) ||
-                         (nd->mem_w == 2u && nd->mem_off <= 510  && (nd->mem_off & 1) == 0) ||
-                         (nd->mem_w == 1u && nd->mem_off <= 255));
-            if (!fits) nd->def_mask |= a8_mask;
-            break;
-        }
-        case MI_RV32_ST: {
-            if (ins->op_count < 3u || ins->ops[1].kind != MOP_PREG || ins->ops[2].kind != MOP_IMM) {
-                return false;
-            }
-            nd->is_store = true;
-            nd->lat = 1u;
-            nd->has_mem_addr = true;
-            nd->mem_base = ins->ops[1].u.preg;
-            nd->mem_off  = ins->ops[2].u.imm;
-            nd->mem_w    = ins->width ? ins->width : 4u;
             bool fits = (nd->mem_off >= 0) &&
                         ((nd->mem_w == 4u && nd->mem_off <= 1020 && (nd->mem_off & 3) == 0) ||
                          (nd->mem_w == 2u && nd->mem_off <= 510  && (nd->mem_off & 1) == 0) ||
@@ -995,17 +850,10 @@ static bool sched_analyze_xtensa(const MInst *ins, const PirTargetSpec *target, 
             return false;
     }
 
-    for (uint8_t k = 0u; k < ins->op_count; ++k) {
-        if (ins->ops[k].kind != MOP_PREG) continue;
-        MPReg r = ins->ops[k].u.preg;
-        /* NOTE: a0 is XT_RA (return address), NOT a zero register! */
-        if ((r == XT_SP || r == XT_ASM_TMP) && ins->ops[k].is_def) return false;
-        if (r >= 16u) return false;
-        uint64_t b = UINT64_C(1) << r;
-        if (ins->ops[k].is_def) nd->def_mask |= b;
-        if (ins->ops[k].is_use) nd->use_mask |= b;
-    }
-    return true;
+    /* NOTE: a0 is XT_RA (return address), NOT a zero register! */
+    return sched_collect_preg_masks(ins, nd, 16u, MREG_NONE,
+                                    (UINT64_C(1) << XT_SP) | (UINT64_C(1) << XT_ASM_TMP),
+                                    NULL, 0u);
 }
 
 /* =========================================================================
@@ -1139,19 +987,18 @@ static const SchedArchDesc *sched_find_desc(PirArch arch) {
  * 9. Generic DAG List Scheduler & Anti-Dependency Renaming
  * ========================================================================= */
 
-static bool sched_mem_disjoint(const SchedNode *nodes, uint32_t i, uint32_t j) {
-    if (!nodes[i].has_mem_addr || !nodes[j].has_mem_addr) return false;
-    if (nodes[i].mem_base != nodes[j].mem_base) return false;
-    MPReg base = nodes[i].mem_base;
+static bool sched_mem_disjoint(const SchedNode *ni, const SchedNode *nj,
+                               uint64_t def_between) {
+    if (!ni->has_mem_addr || !nj->has_mem_addr) return false;
+    if (ni->mem_base != nj->mem_base) return false;
+    MPReg base = ni->mem_base;
     if (base >= 64u) return false;
     uint64_t base_bit = UINT64_C(1) << base;
-    for (uint32_t k = i; k < j; ++k) {
-        if ((nodes[k].def_mask & base_bit) != 0u) return false;
-    }
-    int64_t a0 = nodes[i].mem_off;
-    int64_t b0 = nodes[j].mem_off;
-    int64_t aw = (int64_t)nodes[i].mem_w;
-    int64_t bw = (int64_t)nodes[j].mem_w;
+    if ((def_between & base_bit) != 0u) return false;
+    int64_t a0 = ni->mem_off;
+    int64_t b0 = nj->mem_off;
+    int64_t aw = (int64_t)ni->mem_w;
+    int64_t bw = (int64_t)nj->mem_w;
     if (a0 > INT64_MAX - 16 || a0 < INT64_MIN + 16 ||
         b0 > INT64_MAX - 16 || b0 < INT64_MIN + 16 ||
         a0 > INT64_MAX - aw || b0 > INT64_MAX - bw) {
@@ -1180,6 +1027,7 @@ static void sched_region(MInst *insts, const SchedNode *nodes, uint32_t n, bool 
     }
 
     for (uint32_t i = 0u; i < n; ++i) {
+        uint64_t def_between = nodes[i].def_mask;
         for (uint32_t j = i + 1u; j < n; ++j) {
             uint8_t edge = 0u; /* stored as latency + 1 */
             if ((nodes[i].def_mask & nodes[j].use_mask) != 0u) {
@@ -1209,7 +1057,7 @@ static void sched_region(MInst *insts, const SchedNode *nodes, uint32_t n, bool 
             }
             if ((nodes[i].is_store && (nodes[j].is_load || nodes[j].is_store)) ||
                 (nodes[i].is_load && nodes[j].is_store)) {
-                if (!sched_mem_disjoint(nodes, i, j)) {
+                if (!sched_mem_disjoint(&nodes[i], &nodes[j], def_between)) {
                     if (2u > edge) edge = 2u; /* mem ordering: lat 1 */
                 }
             }
@@ -1217,6 +1065,7 @@ static void sched_region(MInst *insts, const SchedNode *nodes, uint32_t n, bool 
                 dep[i][j] = edge;
                 rem_preds[j]++;
             }
+            def_between |= nodes[j].def_mask;
         }
     }
 
@@ -1287,9 +1136,10 @@ static void sched_region(MInst *insts, const SchedNode *nodes, uint32_t n, bool 
     memcpy(insts, tmp, (size_t)n * sizeof(MInst));
 }
 
-/* Conservative single-instruction backward GP liveness step over rename_gp_mask. */
-static uint64_t sched_step_gp_live_back(const MInst *ins, const PirTargetSpec *target,
-                                        const SchedArchDesc *desc, uint64_t live) {
+/* Conservative single-instruction GP use/def masks over rename_gp_mask. */
+static void sched_inst_gp_use_def(const MInst *ins, const PirTargetSpec *target,
+                                  const SchedArchDesc *desc,
+                                  uint64_t *out_use, uint64_t *out_def) {
     uint64_t use = 0u, def = 0u;
     SchedNode nd;
     if (desc->analyze(ins, target, &nd)) {
@@ -1309,7 +1159,24 @@ static uint64_t sched_step_gp_live_back(const MInst *ins, const PirTargetSpec *t
             use |= desc->call_arg_gp_mask & desc->rename_gp_mask;
         }
     }
+    *out_use = use;
+    *out_def = def;
+}
+
+/* Conservative single-instruction backward GP liveness step over rename_gp_mask. */
+static uint64_t sched_step_gp_live_back(const MInst *ins, const PirTargetSpec *target,
+                                        const SchedArchDesc *desc, uint64_t live) {
+    uint64_t use = 0u, def = 0u;
+    sched_inst_gp_use_def(ins, target, desc, &use, &def);
     return (live & ~def) | use;
+}
+
+static bool sched_inst_has_cf(const MInst *ins) {
+    if (mopcode_is_ret(ins->op)) return true;
+    for (uint8_t m = 0u; m < ins->op_count; ++m) {
+        if (ins->ops[m].kind == MOP_BLOCK || ins->ops[m].kind == MOP_JTABLE) return true;
+    }
+    return false;
 }
 
 /* Live GP registers required by control-flow targets of instruction `ins`
@@ -1318,7 +1185,7 @@ static uint64_t sched_inst_branch_live_out(const MFunc *mf, const SchedArchDesc 
                                            const MInst *ins, const uint64_t *live_in) {
     uint32_t nb = mf->blocks.len;
     uint64_t lo = 0u;
-    if (ins->op == MI_RV32_RET || ins->op == MI_PPC_RET || ins->op == MI_T2_RET) {
+    if (mopcode_is_ret(ins->op)) {
         lo |= (desc->ret_gp_mask & desc->rename_gp_mask);
     }
     for (uint8_t m = 0u; m < ins->op_count; ++m) {
@@ -1353,13 +1220,7 @@ static uint64_t sched_block_fallthrough_live_out(const MFunc *mf, uint32_t b,
             break;
         }
     }
-    bool no_fallthrough = (last_op == MI_RV32_J || last_op == MI_RV32_RET ||
-                           last_op == MI_RV32_UNIMP || last_op == MI_RV32_SWITCH_TBL ||
-                           last_op == MI_PPC_B || last_op == MI_PPC_RET ||
-                           last_op == MI_PPC_TRAP || last_op == MI_PPC_SWITCH_TBL ||
-                           last_op == MI_T2_B || last_op == MI_T2_RET ||
-                           last_op == MI_T2_TRAP || last_op == MI_T2_SWITCH_TBL);
-    return no_fallthrough ? 0u : live_in[b + 1u];
+    return mopcode_is_uncond_term(last_op) ? 0u : live_in[b + 1u];
 }
 
 /* Exact conservative backward dataflow for GP liveness across MFunc blocks,
@@ -1370,17 +1231,63 @@ static void sched_compute_gp_liveness(const MFunc *mf, const SchedArchDesc *desc
     uint32_t nb = mf->blocks.len;
     if (nb == 0u) return;
 
+    uint64_t *blk_use        = (uint64_t *)malloc((size_t)nb * sizeof(uint64_t));
+    uint64_t *blk_def        = (uint64_t *)malloc((size_t)nb * sizeof(uint64_t));
+    uint32_t *blk_cf_start   = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint8_t  *blk_has_mid_br = (uint8_t *)malloc((size_t)nb * sizeof(uint8_t));
+    uint8_t  *blk_no_ft      = (uint8_t *)malloc((size_t)nb * sizeof(uint8_t));
+    if (!blk_use || !blk_def || !blk_cf_start || !blk_has_mid_br || !blk_no_ft) abort();
+
+    for (uint32_t b = 0u; b < nb; ++b) {
+        const MBlock *blk = &mf->blocks.data[b];
+        uint64_t use = 0u, def = 0u;
+        uint32_t first_cf = blk->insts.len;
+        bool has_mid_br = false;
+        MOpcode last_op = MI_NOP;
+        for (uint32_t k = blk->insts.len; k-- > 0u; ) {
+            const MInst *ins = &blk->insts.data[k];
+            if (ins->op == MI_NOP) continue;
+            if (last_op == MI_NOP) last_op = ins->op;
+            if (sched_inst_has_cf(ins)) {
+                if (def != 0u) has_mid_br = true;
+                first_cf = k;
+            }
+            uint64_t iu = 0u, id = 0u;
+            sched_inst_gp_use_def(ins, mf->target, desc, &iu, &id);
+            use  = (use & ~id) | iu;
+            def |= id;
+        }
+        blk_use[b]        = use;
+        blk_def[b]        = def;
+        blk_cf_start[b]   = first_cf;
+        blk_has_mid_br[b] = has_mid_br ? 1u : 0u;
+        blk_no_ft[b]      = mopcode_is_uncond_term(last_op) ? 1u : 0u;
+    }
+
     bool changed = true;
     while (changed) {
         changed = false;
         for (uint32_t b = nb; b-- > 0u; ) {
             const MBlock *blk = &mf->blocks.data[b];
-            uint64_t live = sched_block_fallthrough_live_out(mf, b, out_live_in);
-            for (uint32_t k = blk->insts.len; k-- > 0u; ) {
-                const MInst *ins = &blk->insts.data[k];
-                if (ins->op == MI_NOP) continue;
-                live |= sched_inst_branch_live_out(mf, desc, ins, out_live_in);
-                live  = sched_step_gp_live_back(ins, mf->target, desc, live);
+            uint64_t ft = (!blk_no_ft[b] && b + 1u < nb) ? out_live_in[b + 1u] : 0u;
+            uint64_t live;
+            if (!blk_has_mid_br[b]) {
+                uint64_t lo = ft;
+                for (uint32_t k = blk_cf_start[b]; k < blk->insts.len; ++k) {
+                    const MInst *ins = &blk->insts.data[k];
+                    if (ins->op != MI_NOP) {
+                        lo |= sched_inst_branch_live_out(mf, desc, ins, out_live_in);
+                    }
+                }
+                live = (lo & ~blk_def[b]) | blk_use[b];
+            } else {
+                live = ft;
+                for (uint32_t k = blk->insts.len; k-- > 0u; ) {
+                    const MInst *ins = &blk->insts.data[k];
+                    if (ins->op == MI_NOP) continue;
+                    live |= sched_inst_branch_live_out(mf, desc, ins, out_live_in);
+                    live  = sched_step_gp_live_back(ins, mf->target, desc, live);
+                }
             }
             if (live != out_live_in[b]) {
                 out_live_in[b] = live;
@@ -1388,6 +1295,12 @@ static void sched_compute_gp_liveness(const MFunc *mf, const SchedArchDesc *desc
             }
         }
     }
+
+    free(blk_use);
+    free(blk_def);
+    free(blk_cf_start);
+    free(blk_has_mid_br);
+    free(blk_no_ft);
 }
 
 /* Post-RA intra-region anti-dependency (WAR/WAW) renaming using any caller/window-saved
@@ -1581,10 +1494,33 @@ void pir_sched_run(MFunc *mf) {
         sched_compute_gp_liveness(mf, desc, live_in);
     }
 
+    uint64_t *live_after_inst = NULL;
+    uint32_t  live_after_cap  = 0u;
+
     for (uint32_t b = 0u; b < nb; ++b) {
         MBlock *blk = &mf->blocks.data[b];
         uint32_t ninst = blk->insts.len;
         if (ninst < 3u) continue;
+
+        if (live_in) {
+            if (ninst + 1u > live_after_cap) {
+                uint32_t ncap = ninst + 1u;
+                uint64_t *nbuf = (uint64_t *)realloc(live_after_inst, (size_t)ncap * sizeof(uint64_t));
+                if (!nbuf) abort();
+                live_after_inst = nbuf;
+                live_after_cap  = ncap;
+            }
+            uint64_t lv = sched_block_fallthrough_live_out(mf, b, live_in);
+            live_after_inst[ninst] = lv;
+            for (uint32_t k = ninst; k-- > 0u; ) {
+                const MInst *ins = &blk->insts.data[k];
+                if (ins->op != MI_NOP) {
+                    lv |= sched_inst_branch_live_out(mf, desc, ins, live_in);
+                    lv  = sched_step_gp_live_back(ins, mf->target, desc, lv);
+                }
+                live_after_inst[k] = lv;
+            }
+        }
 
         uint32_t i = 0u;
         while (i < ninst) {
@@ -1597,15 +1533,8 @@ void pir_sched_run(MFunc *mf) {
             }
             if (rlen >= 3u) {
                 if (live_in) {
-                    uint64_t live_after = sched_block_fallthrough_live_out(mf, b, live_in);
-                    for (uint32_t k = ninst; k-- > i + rlen; ) {
-                        const MInst *ins = &blk->insts.data[k];
-                        if (ins->op == MI_NOP) continue;
-                        live_after |= sched_inst_branch_live_out(mf, desc, ins, live_in);
-                        live_after  = sched_step_gp_live_back(ins, mf->target, desc, live_after);
-                    }
                     sched_rename_anti_deps(&blk->insts.data[i], nodes, rlen,
-                                           desc, mf->target, live_after);
+                                           desc, mf->target, live_after_inst[i + rlen]);
                 }
                 sched_region(&blk->insts.data[i], nodes, rlen, desc->cluster_mem);
             }
@@ -1613,5 +1542,6 @@ void pir_sched_run(MFunc *mf) {
         }
     }
 
+    free(live_after_inst);
     free(live_in);
 }

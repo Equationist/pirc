@@ -82,22 +82,6 @@ static uint64_t extract_var_stride(const PirFunction *fn, PirOperand off_op,
     return 1u;
 }
 
-static int64_t alias_smin(uint32_t bits) {
-    return (bits >= 64u) ? INT64_MIN : -(INT64_C(1) << (bits - 1u));
-}
-
-static int64_t alias_smax(uint32_t bits) {
-    return (bits >= 64u) ? INT64_MAX : (int64_t)((UINT64_C(1) << (bits - 1u)) - 1u);
-}
-
-static bool alias_add_i64_ok(int64_t a, int64_t b, int64_t *out) {
-    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) {
-        return false;
-    }
-    *out = a + b;
-    return true;
-}
-
 /* Soundly bound a dynamic ptr_add byte offset expression [dmin, dmax] without wrapping
  * its own integer width. Only produces bounds when every intermediate step stays within
  * signed range of its integer type (hence exact modulo 2^bits). */
@@ -137,8 +121,8 @@ static void alias_dyn_offset_bounds(const PirFunction *fn, PirOperand dyn_op,
 
     uint32_t bits = pir_scalar_int_bits(ins->ty);
     if (bits == 0u || bits > 64u) return;
-    int64_t smin = alias_smin(bits);
-    int64_t smax = alias_smax(bits);
+    int64_t smin = pir_smin_bits(bits);
+    int64_t smax = pir_smax_bits(bits);
 
     if (ins->op == PIR_OP_ZEXT && ins->operand_count == 1u) {
         uint32_t sbits = pir_scalar_int_bits(ins->operands[0].type);
@@ -164,8 +148,8 @@ static void alias_dyn_offset_bounds(const PirFunction *fn, PirOperand dyn_op,
     if (ins->op == PIR_OP_SEXT && ins->operand_count == 1u) {
         uint32_t sbits = pir_scalar_int_bits(ins->operands[0].type);
         if (sbits > 0u && sbits < bits && sbits <= 32u) {
-            int64_t lo = alias_smin(sbits);
-            int64_t hi = alias_smax(sbits);
+            int64_t lo = pir_smin_bits(sbits);
+            int64_t hi = pir_smax_bits(sbits);
             int64_t xmin = 0, xmax = 0;
             bool has_xmin = false, has_xmax = false;
             alias_dyn_offset_bounds(fn, ins->operands[0], ptr_bytes,
@@ -318,8 +302,8 @@ static void alias_dyn_offset_bounds(const PirFunction *fn, PirOperand dyn_op,
                                     &xmin, &xmax, &has_xmin, &has_xmax, depth + 1);
             int64_t nmin = 0, nmax = 0;
             if (has_xmin && has_xmax && xmin <= xmax &&
-                alias_add_i64_ok(xmin, add_c, &nmin) &&
-                alias_add_i64_ok(xmax, add_c, &nmax) &&
+                pir_safe_add_i64(xmin, add_c, &nmin) &&
+                pir_safe_add_i64(xmax, add_c, &nmax) &&
                 nmin >= smin && nmax <= smax) {
                 *dmin     = nmin;
                 *dmax     = nmax;
@@ -341,8 +325,8 @@ static void alias_dyn_offset_bounds(const PirFunction *fn, PirOperand dyn_op,
                                         &xmin, &xmax, &has_xmin, &has_xmax, depth + 1);
                 int64_t nmin = 0, nmax = 0;
                 if (has_xmin && has_xmax && xmin <= xmax &&
-                    alias_add_i64_ok(xmin, -sub_c, &nmin) &&
-                    alias_add_i64_ok(xmax, -sub_c, &nmax) &&
+                    pir_safe_add_i64(xmin, -sub_c, &nmin) &&
+                    pir_safe_add_i64(xmax, -sub_c, &nmax) &&
                     nmin >= smin && nmax <= smax) {
                     *dmin     = nmin;
                     *dmax     = nmax;
@@ -394,10 +378,10 @@ PirPtrInfo pir_alias_decompose(const PirFunction *fn, PirOperand op, uint8_t ptr
                     info.stride_no_wrap = false;
                 }
             }
-            if (info.has_min_offset && !alias_add_i64_ok(info.min_offset, so, &info.min_offset)) {
+            if (info.has_min_offset && !pir_safe_add_i64(info.min_offset, so, &info.min_offset)) {
                 info.has_min_offset = false;
             }
-            if (info.has_max_offset && !alias_add_i64_ok(info.max_offset, so, &info.max_offset)) {
+            if (info.has_max_offset && !pir_safe_add_i64(info.max_offset, so, &info.max_offset)) {
                 info.has_max_offset = false;
             }
             if (ptr_bytes < 8u && !all_inbounds && info.has_offset) {
@@ -446,10 +430,7 @@ PirPtrInfo pir_alias_decompose(const PirFunction *fn, PirOperand op, uint8_t ptr
             op = ins->operands[0];
             continue;
         }
-        if (ins->op == PIR_OP_BITCAST && ins->operand_count >= 1u &&
-            ins->ty.kind == PIR_TYPE_SCALAR && ins->ty.u.scalar == PIR_SCALAR_PTR &&
-            ins->operands[0].type.kind == PIR_TYPE_SCALAR &&
-            ins->operands[0].type.u.scalar == PIR_SCALAR_PTR) {
+        if (pir_inst_is_ptr_bitcast(ins)) {
             op = ins->operands[0];
             continue;
         }
@@ -479,10 +460,10 @@ PirPtrInfo pir_alias_decompose(const PirFunction *fn, PirOperand op, uint8_t ptr
                         info.stride_no_wrap = false;
                     }
                 }
-                if (info.has_min_offset && !alias_add_i64_ok(info.min_offset, d, &info.min_offset)) {
+                if (info.has_min_offset && !pir_safe_add_i64(info.min_offset, d, &info.min_offset)) {
                     info.has_min_offset = false;
                 }
-                if (info.has_max_offset && !alias_add_i64_ok(info.max_offset, d, &info.max_offset)) {
+                if (info.has_max_offset && !pir_safe_add_i64(info.max_offset, d, &info.max_offset)) {
                     info.has_max_offset = false;
                 }
             } else {
@@ -497,13 +478,13 @@ PirPtrInfo pir_alias_decompose(const PirFunction *fn, PirOperand op, uint8_t ptr
                 alias_dyn_offset_bounds(fn, ins->operands[1], ptr_bytes,
                                         &dmin, &dmax, &has_dmin, &has_dmax, 0);
                 if (info.has_min_offset && has_dmin &&
-                    alias_add_i64_ok(info.min_offset, dmin, &info.min_offset)) {
+                    pir_safe_add_i64(info.min_offset, dmin, &info.min_offset)) {
                     /* preserved */
                 } else {
                     info.has_min_offset = false;
                 }
                 if (info.has_max_offset && has_dmax &&
-                    alias_add_i64_ok(info.max_offset, dmax, &info.max_offset)) {
+                    pir_safe_add_i64(info.max_offset, dmax, &info.max_offset)) {
                     /* preserved */
                 } else {
                     info.has_max_offset = false;
@@ -593,6 +574,89 @@ PirBaseRelation pir_alias_compare_bases(const PirModule *mod,
     return PIR_BASE_UNKNOWN;
 }
 
+static bool alias_bounds_before(const PirPtrInfo *a, uint32_t sza,
+                                const PirPtrInfo *b, uint32_t szb,
+                                uint8_t ptr_bytes) {
+    if (!a->has_max_offset || !b->has_min_offset ||
+        a->max_offset > INT64_MAX - (int64_t)sza ||
+        a->max_offset + (int64_t)sza > b->min_offset) {
+        return false;
+    }
+    if (a->all_inbounds && b->all_inbounds) {
+        return true;
+    }
+    if (a->has_min_offset && b->has_max_offset &&
+        a->min_offset <= a->max_offset && b->min_offset <= b->max_offset) {
+        uint64_t span = (uint64_t)b->max_offset - (uint64_t)a->min_offset;
+        if (ptr_bytes >= 8u) {
+            return span <= UINT64_MAX - (uint64_t)szb;
+        }
+        uint64_t mod_sz = UINT64_C(1) << ((uint32_t)ptr_bytes * 8u);
+        return span < mod_sz && (uint64_t)szb <= mod_sz - span;
+    }
+    return false;
+}
+
+PirAliasResult pir_alias_query_info(const PirModule *mod,
+                                    const PirPtrInfo *a, uint32_t sz1,
+                                    const PirPtrInfo *b, uint32_t sz2,
+                                    uint8_t ptr_bytes) {
+    PirBaseRelation rel = pir_alias_compare_bases(mod, a, b);
+
+    if (rel == PIR_BASE_DISJOINT) {
+        return PIR_ALIAS_NO;
+    }
+
+    if (rel == PIR_BASE_SAME) {
+        if (a->has_offset && b->has_offset) {
+            uint64_t mask = pir_ptr_int_mask(ptr_bytes);
+            uint64_t oa   = (uint64_t)a->offset & mask;
+            uint64_t ob   = (uint64_t)b->offset & mask;
+            if (oa == ob && sz1 == sz2) return PIR_ALIAS_MUST;
+            uint64_t diff_ba = (ob - oa) & mask;
+            uint64_t diff_ab = (oa - ob) & mask;
+            if (diff_ba >= (uint64_t)sz1 && diff_ab >= (uint64_t)sz2) {
+                return PIR_ALIAS_NO;
+            }
+            return PIR_ALIAS_MAY;
+        }
+        /* Bounded sub-object offset disjointness:
+         * If [a->min_offset, a->max_offset + sz1) and [b->min_offset, b->max_offset + sz2)
+         * are strictly separated and cannot wrap modulo 2^(8*ptr_bytes), they cannot alias. */
+        if (sz1 > 0u && sz2 > 0u &&
+            (alias_bounds_before(a, sz1, b, sz2, ptr_bytes) ||
+             alias_bounds_before(b, sz2, a, sz1, ptr_bytes))) {
+            return PIR_ALIAS_NO;
+        }
+        /* Stride-modular field disambiguation for arrays of structs:
+         * base + S*i + off1 (sz1) and base + S*j + off2 (sz2) can never alias if
+         * [off1 mod S, off1 mod S + sz1) and [off2 mod S, off2 mod S + sz2) are disjoint within [0, S). */
+        uint64_t stride = a->has_offset ? b->stride
+                        : b->has_offset ? a->stride
+                        : gcd_u64(a->stride, b->stride);
+        /* Without [inbounds] on both chains (and without provably bounded 64-bit
+         * index steps), pointer wraparound mod 2^(8*ptr_bytes) only preserves
+         * congruence modulo power-of-two divisors of stride. */
+        if ((!a->all_inbounds || !b->all_inbounds) &&
+            !(a->stride_no_wrap && b->stride_no_wrap)) {
+            stride &= (UINT64_C(0) - stride);
+        }
+        if (stride > 1u && sz1 > 0u && sz2 > 0u && sz1 <= stride && sz2 <= stride) {
+            int64_t s  = (int64_t)stride;
+            int64_t oa = ((a->offset % s) + s) % s;
+            int64_t ob = ((b->offset % s) + s) % s;
+            if (oa + (int64_t)sz1 <= s && ob + (int64_t)sz2 <= s) {
+                if (oa + (int64_t)sz1 <= ob || ob + (int64_t)sz2 <= oa) {
+                    return PIR_ALIAS_NO;
+                }
+            }
+        }
+        return PIR_ALIAS_MAY;
+    }
+
+    return PIR_ALIAS_MAY;
+}
+
 PirAliasResult pir_alias_query_mod(const PirModule *mod, const PirFunction *fn,
                                    PirOperand p1, uint32_t sz1,
                                    PirOperand p2, uint32_t sz2,
@@ -604,97 +668,5 @@ PirAliasResult pir_alias_query_mod(const PirModule *mod, const PirFunction *fn,
 
     PirPtrInfo a = pir_alias_decompose(fn, p1, ptr_bytes);
     PirPtrInfo b = pir_alias_decompose(fn, p2, ptr_bytes);
-    PirBaseRelation rel = pir_alias_compare_bases(mod, &a, &b);
-
-    if (rel == PIR_BASE_DISJOINT) {
-        return PIR_ALIAS_NO;
-    }
-
-    if (rel == PIR_BASE_SAME) {
-        if (a.has_offset && b.has_offset) {
-            uint64_t mask = pir_ptr_int_mask(ptr_bytes);
-            uint64_t oa   = (uint64_t)a.offset & mask;
-            uint64_t ob   = (uint64_t)b.offset & mask;
-            if (oa == ob && sz1 == sz2) return PIR_ALIAS_MUST;
-            uint64_t diff_ba = (ob - oa) & mask;
-            uint64_t diff_ab = (oa - ob) & mask;
-            if (diff_ba >= (uint64_t)sz1 && diff_ab >= (uint64_t)sz2) {
-                return PIR_ALIAS_NO;
-            }
-            return PIR_ALIAS_MAY;
-        }
-        /* Bounded sub-object offset disjointness:
-         * If [a.min_offset, a.max_offset + sz1) and [b.min_offset, b.max_offset + sz2)
-         * are strictly separated and cannot wrap modulo 2^(8*ptr_bytes), they cannot alias. */
-        if (sz1 > 0u && sz2 > 0u) {
-            if (a.has_max_offset && b.has_min_offset &&
-                a.max_offset <= INT64_MAX - (int64_t)sz1 &&
-                a.max_offset + (int64_t)sz1 <= b.min_offset) {
-                if (a.all_inbounds && b.all_inbounds) {
-                    return PIR_ALIAS_NO;
-                }
-                if (a.has_min_offset && b.has_max_offset &&
-                    a.min_offset <= a.max_offset && b.min_offset <= b.max_offset) {
-                    uint64_t span = (uint64_t)b.max_offset - (uint64_t)a.min_offset;
-                    if (ptr_bytes >= 8u) {
-                        if (span <= UINT64_MAX - (uint64_t)sz2) {
-                            return PIR_ALIAS_NO;
-                        }
-                    } else {
-                        uint64_t mod_sz = UINT64_C(1) << ((uint32_t)ptr_bytes * 8u);
-                        if (span < mod_sz && (uint64_t)sz2 <= mod_sz - span) {
-                            return PIR_ALIAS_NO;
-                        }
-                    }
-                }
-            }
-            if (b.has_max_offset && a.has_min_offset &&
-                b.max_offset <= INT64_MAX - (int64_t)sz2 &&
-                b.max_offset + (int64_t)sz2 <= a.min_offset) {
-                if (a.all_inbounds && b.all_inbounds) {
-                    return PIR_ALIAS_NO;
-                }
-                if (b.has_min_offset && a.has_max_offset &&
-                    b.min_offset <= b.max_offset && a.min_offset <= a.max_offset) {
-                    uint64_t span = (uint64_t)a.max_offset - (uint64_t)b.min_offset;
-                    if (ptr_bytes >= 8u) {
-                        if (span <= UINT64_MAX - (uint64_t)sz1) {
-                            return PIR_ALIAS_NO;
-                        }
-                    } else {
-                        uint64_t mod_sz = UINT64_C(1) << ((uint32_t)ptr_bytes * 8u);
-                        if (span < mod_sz && (uint64_t)sz1 <= mod_sz - span) {
-                            return PIR_ALIAS_NO;
-                        }
-                    }
-                }
-            }
-        }
-        /* Stride-modular field disambiguation for arrays of structs:
-         * base + S*i + off1 (sz1) and base + S*j + off2 (sz2) can never alias if
-         * [off1 mod S, off1 mod S + sz1) and [off2 mod S, off2 mod S + sz2) are disjoint within [0, S). */
-        uint64_t stride = a.has_offset ? b.stride
-                        : b.has_offset ? a.stride
-                        : gcd_u64(a.stride, b.stride);
-        /* Without [inbounds] on both chains (and without provably bounded 64-bit
-         * index steps), pointer wraparound mod 2^(8*ptr_bytes) only preserves
-         * congruence modulo power-of-two divisors of stride. */
-        if ((!a.all_inbounds || !b.all_inbounds) &&
-            !(a.stride_no_wrap && b.stride_no_wrap)) {
-            stride &= (UINT64_C(0) - stride);
-        }
-        if (stride > 1u && sz1 > 0u && sz2 > 0u && sz1 <= stride && sz2 <= stride) {
-            int64_t s  = (int64_t)stride;
-            int64_t oa = ((a.offset % s) + s) % s;
-            int64_t ob = ((b.offset % s) + s) % s;
-            if (oa + (int64_t)sz1 <= s && ob + (int64_t)sz2 <= s) {
-                if (oa + (int64_t)sz1 <= ob || ob + (int64_t)sz2 <= oa) {
-                    return PIR_ALIAS_NO;
-                }
-            }
-        }
-        return PIR_ALIAS_MAY;
-    }
-
-    return PIR_ALIAS_MAY;
+    return pir_alias_query_info(mod, &a, sz1, &b, sz2, ptr_bytes);
 }

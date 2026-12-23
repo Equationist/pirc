@@ -16,6 +16,7 @@
 typedef struct {
     uint32_t   blk_inst_idx;
     PirOperand ptr;
+    PirPtrInfo ptr_info;
     PirOperand val;
     PirType    ty;
     uint32_t   size;
@@ -24,6 +25,7 @@ typedef struct {
 
 typedef struct {
     PirOperand ptr;
+    PirPtrInfo ptr_info;
     PirValueId val;
     PirType    ty;
     uint32_t   size;
@@ -279,13 +281,33 @@ static bool dse_eliminate_writeonly_allocas(PirModule *mod, PirFunction *fn,
                                             const PirTargetSpec *target) {
     uint32_t nvals = fn->values.len;
     uint32_t ninsts = fn->insts.len;
-    if (nvals == 0u || ninsts == 0u) return false;
+    if (nvals == 0u || ninsts == 0u || fn->blocks.len == 0u) return false;
+    bool has_entry_alloca = false;
+    {
+        const PirBlock *eb = &fn->blocks.data[0];
+        for (uint32_t j = 0u; j < eb->insts.len; ++j) {
+            if (fn->insts.data[eb->insts.data[j]].op == PIR_OP_ALLOCA_PTR) {
+                has_entry_alloca = true;
+                break;
+            }
+        }
+    }
+    if (!has_entry_alloca) return false;
     uint8_t ptr_bytes = target ? target->ptr_bytes : 8u;
     bool any_changed = false;
 
     for (uint32_t round = 0u; round < 4u; ++round) {
         PirInstId *root_alloca = NULL;
         bool *non_esc = pir_fn_find_nonescaping_allocas(mod, fn, true, NULL, NULL, &root_alloca);
+        bool any_non_esc = false;
+        for (uint32_t i = 0u; i < ninsts; ++i) {
+            if (non_esc[i]) { any_non_esc = true; break; }
+        }
+        if (!any_non_esc) {
+            free(non_esc);
+            free(root_alloca);
+            break;
+        }
         uint32_t *use_count = pir_fn_build_use_counts(fn);
         bool *has_write = (bool *)calloc(ninsts, sizeof(bool));
         if (!has_write) abort();
@@ -459,11 +481,13 @@ static void dse_process_block(DseCtx *ctx, PirBlockId b, const ActiveLoadVec *pa
                     }
                 }
                 uint32_t ssz = pir_type_bits(ins->ty, ctx->target->ptr_bytes) / 8u;
+                PirPtrInfo st_info = pir_alias_decompose(fn, ins->operands[1], ctx->target->ptr_bytes);
                 uint32_t dst = 0u;
                 for (uint32_t k = 0u; k < active.len; ++k) {
-                    PirAliasResult ar = pir_alias_query_mod(ctx->mod, fn,
-                                                            active.data[k].ptr, active.data[k].size,
-                                                            ins->operands[1], ssz, ctx->target->ptr_bytes);
+                    PirAliasResult ar = pir_alias_query_cached(
+                        ctx->mod,
+                        active.data[k].ptr, &active.data[k].ptr_info, active.data[k].size,
+                        ins->operands[1], &st_info, ssz, ctx->target->ptr_bytes);
                     if (ar == PIR_ALIAS_MUST) {
                         if (!active.data[k].observed && active.data[k].size == ssz) {
                             dead[active.data[k].blk_inst_idx] = true;
@@ -478,9 +502,10 @@ static void dse_process_block(DseCtx *ctx, PirBlockId b, const ActiveLoadVec *pa
 
                 uint32_t ldst = 0u;
                 for (uint32_t k = 0u; k < loads.len; ++k) {
-                    PirAliasResult ar = pir_alias_query_mod(ctx->mod, fn,
-                                                            loads.data[k].ptr, loads.data[k].size,
-                                                            ins->operands[1], ssz, ctx->target->ptr_bytes);
+                    PirAliasResult ar = pir_alias_query_cached(
+                        ctx->mod,
+                        loads.data[k].ptr, &loads.data[k].ptr_info, loads.data[k].size,
+                        ins->operands[1], &st_info, ssz, ctx->target->ptr_bytes);
                     if (ar == PIR_ALIAS_NO) {
                         loads.data[ldst++] = loads.data[k];
                     }
@@ -490,6 +515,7 @@ static void dse_process_block(DseCtx *ctx, PirBlockId b, const ActiveLoadVec *pa
                 ActiveStore as;
                 as.blk_inst_idx = j;
                 as.ptr          = ins->operands[1];
+                as.ptr_info     = st_info;
                 as.val          = ins->operands[0];
                 as.ty           = ins->ty;
                 as.size         = ssz;
@@ -508,13 +534,15 @@ static void dse_process_block(DseCtx *ctx, PirBlockId b, const ActiveLoadVec *pa
                     }
                 }
                 uint32_t lsz = pir_type_bits(ins->ty, ctx->target->ptr_bytes) / 8u;
+                PirPtrInfo ld_info = pir_alias_decompose(fn, ins->operands[0], ctx->target->ptr_bytes);
                 bool forwarded = false;
                 if (!may_trap) {
                     for (uint32_t k = active.len; k > 0u; --k) {
                         ActiveStore *as = &active.data[k - 1u];
-                        PirAliasResult ar = pir_alias_query_mod(ctx->mod, fn,
-                                                                as->ptr, as->size, ins->operands[0], lsz,
-                                                                ctx->target->ptr_bytes);
+                        PirAliasResult ar = pir_alias_query_cached(
+                            ctx->mod,
+                            as->ptr, &as->ptr_info, as->size,
+                            ins->operands[0], &ld_info, lsz, ctx->target->ptr_bytes);
                         if (ar == PIR_ALIAS_MUST && pir_type_eq(as->ty, ins->ty)) {
                             if (as->val.kind == PIR_OPER_VAL) {
                                 ctx->alias[ins->results[0]] = pir_val_alias_resolve(ctx->alias, ctx->nvals, as->val.u.val);
@@ -533,9 +561,10 @@ static void dse_process_block(DseCtx *ctx, PirBlockId b, const ActiveLoadVec *pa
                     if (!forwarded) {
                         for (uint32_t k = loads.len; k > 0u; --k) {
                             ActiveLoad *al = &loads.data[k - 1u];
-                            PirAliasResult ar = pir_alias_query_mod(ctx->mod, fn,
-                                                                    al->ptr, al->size, ins->operands[0], lsz,
-                                                                    ctx->target->ptr_bytes);
+                            PirAliasResult ar = pir_alias_query_cached(
+                                ctx->mod,
+                                al->ptr, &al->ptr_info, al->size,
+                                ins->operands[0], &ld_info, lsz, ctx->target->ptr_bytes);
                             if (ar == PIR_ALIAS_MUST && pir_type_eq(al->ty, ins->ty)) {
                                 ctx->alias[ins->results[0]] = pir_val_alias_resolve(ctx->alias, ctx->nvals, al->val);
                                 dead[j] = true;
@@ -547,10 +576,11 @@ static void dse_process_block(DseCtx *ctx, PirBlockId b, const ActiveLoadVec *pa
                 }
                 if (!forwarded) {
                     ActiveLoad al;
-                    al.ptr  = ins->operands[0];
-                    al.val  = ins->results[0];
-                    al.ty   = ins->ty;
-                    al.size = lsz;
+                    al.ptr      = ins->operands[0];
+                    al.ptr_info = ld_info;
+                    al.val      = ins->results[0];
+                    al.ty       = ins->ty;
+                    al.size     = lsz;
                     PIR_VEC_PUSH(&loads, al);
                 }
             } else {
@@ -619,14 +649,36 @@ static void dse_walk_dom_tree(DseCtx *ctx, PirBlockId root_b) {
 bool pir_opt_dse(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) {
     if (!mod || !fn || !target || fn->blocks.len == 0u || fn->values.len == 0u) return false;
 
+    bool has_mem = false;
+    bool has_alloca = false;
+    for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+        const PirBlock *blk = &fn->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            PirOpcode op = fn->insts.data[blk->insts.data[j]].op;
+            if (op == PIR_OP_LOAD || op == PIR_OP_STORE) has_mem = true;
+            else if (op == PIR_OP_ALLOCA_PTR)            has_alloca = true;
+            if (has_mem && has_alloca) break;
+        }
+        if (has_mem && has_alloca) break;
+    }
+    if (!has_mem && !has_alloca) return false;
+
     PirCfg cfg;
     PirDom dom;
     pir_cfg_build(&cfg, fn);
     pir_dom_build(&dom, &cfg);
 
-    bool promoted = dse_promote_readonly_allocas(mod, fn, &dom, target);
-    if (dse_eliminate_writeonly_allocas(mod, fn, target)) {
-        promoted = true;
+    bool promoted = false;
+    if (has_alloca) {
+        promoted = dse_promote_readonly_allocas(mod, fn, &dom, target);
+        if (dse_eliminate_writeonly_allocas(mod, fn, target)) {
+            promoted = true;
+        }
+    }
+    if (!has_mem) {
+        pir_dom_destroy(&dom);
+        pir_cfg_destroy(&cfg);
+        return promoted;
     }
 
     uint32_t nb = fn->blocks.len;

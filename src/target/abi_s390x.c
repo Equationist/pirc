@@ -29,8 +29,6 @@
 
 #include "target/abi.h"
 
-#include <string.h>
-
 #include "lower/lower.h"
 
 static bool s390x_single_leaf_agg(const PirModule *mod, const PirTargetSpec *target,
@@ -61,37 +59,21 @@ static bool s390x_single_leaf_agg(const PirModule *mod, const PirTargetSpec *tar
 
 bool pir_abi_s390x_retbuf(const PirModule *mod, const PirTargetSpec *target,
                           PirType agg_ty, PirAbiArgInfo *out) {
-    memset(out, 0, sizeof(*out));
-    PirTypeLayout ly = pir_type_layout(mod, target, agg_ty);
-    if (ly.size == 0u || pir_agg_is_pad_only(mod, agg_ty)) {
-        out->kind      = PIR_ABI_DIRECT;
-        out->reg_count = 0u;
-        return true;
-    }
     /* SystemZ ELF ABI: EVERY non-empty aggregate return uses hidden sret pointer in %r2. */
-    out->kind    = PIR_ABI_INDIRECT;
-    out->gp_used = 1u;
-    return true;
+    return pir_abi_retbuf_indirect(mod, target, agg_ty, true, 1u, out);
 }
 
 bool pir_abi_s390x_param(const PirModule *mod, const PirTargetSpec *target,
                          const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out) {
-    memset(out, 0, sizeof(*out));
-
     if (pd->abi_kind == PIR_PARAM_BYVAL) {
         PirType agg_ty = pd->abi_type;
         PirTypeLayout ly = pir_type_layout(mod, target, agg_ty);
         if (ly.size == 0u || pir_agg_is_pad_only(mod, agg_ty)) {
-            out->kind      = PIR_ABI_DIRECT;
-            out->reg_count = 0u;
+            pir_abi_set_empty(out);
             return true;
         }
         if (pir_abi_is_forced_memory(mod, agg_ty)) {
-            out->kind = PIR_ABI_INDIRECT;
-            if (st->gp_used < 5u) {
-                out->gp_used = 1u;
-                st->gp_used += 1u;
-            }
+            pir_abi_set_indirect_gp(out, st, 5u);
             return true;
         }
         PirType leaf;
@@ -100,9 +82,7 @@ bool pir_abi_s390x_param(const PirModule *mod, const PirTargetSpec *target,
             (ly.size == 8u || ly.size == 16u) && leaf.kind == PIR_TYPE_VECTOR &&
             (uint64_t)(pir_vec_bits(leaf.u.vec) / 8u) == ly.size) {
             /* SystemZ z13 Vector ABI: single-vector struct (8B/16B) passes in %v24..%v31. */
-            out->kind      = PIR_ABI_DIRECT;
-            out->reg_count = 1u;
-            out->regs[0]   = leaf;
+            pir_abi_set_direct1(out, leaf);
             if (st->vec_used < 8u) {
                 st->vec_used += 1u;
             }
@@ -112,9 +92,7 @@ bool pir_abi_s390x_param(const PirModule *mod, const PirTargetSpec *target,
             if (has_single_leaf && leaf.kind == PIR_TYPE_SCALAR &&
                 ((ly.size == 4u && leaf.u.scalar == PIR_SCALAR_F32) ||
                  (ly.size == 8u && leaf.u.scalar == PIR_SCALAR_F64))) {
-                out->kind      = PIR_ABI_DIRECT;
-                out->reg_count = 1u;
-                out->regs[0]   = leaf;
+                pir_abi_set_direct1(out, leaf);
                 if (st->fp_used < 4u) {
                     out->fp_used = 1u;
                     st->fp_used += 1u;
@@ -124,47 +102,28 @@ bool pir_abi_s390x_param(const PirModule *mod, const PirTargetSpec *target,
             PirScalarType isc = (ly.size == 1u) ? PIR_SCALAR_I8
                               : (ly.size == 2u) ? PIR_SCALAR_I16
                               : (ly.size == 4u) ? PIR_SCALAR_I32 : PIR_SCALAR_I64;
-            out->kind      = PIR_ABI_DIRECT;
-            out->reg_count = 1u;
-            out->regs[0]   = pir_type_scalar(isc);
-            if (st->gp_used < 5u) {
-                out->gp_used = 1u;
-                st->gp_used += 1u;
-            }
+            pir_abi_set_direct1(out, pir_type_scalar(isc));
+            out->gp_used = pir_abi_take_gp(st, 1u, 5u);
             return true;
         }
         /* Sizes 3, 5, 6, 7, or > 8: passed indirectly by hidden pointer in 1 GP reg. */
-        out->kind = PIR_ABI_INDIRECT;
-        if (st->gp_used < 5u) {
-            out->gp_used = 1u;
-            st->gp_used += 1u;
-        }
+        pir_abi_set_indirect_gp(out, st, 5u);
         return true;
     }
 
     if (pd->type.kind == PIR_TYPE_SCALAR && pd->type.u.scalar == PIR_SCALAR_I128) {
         /* SystemZ ELF ABI: __int128 is passed indirectly via hidden pointer in 1 GP reg (or stack). */
-        out->kind = PIR_ABI_INDIRECT;
-        if (st->gp_used < 5u) {
-            out->gp_used = 1u;
-            st->gp_used += 1u;
-        }
+        pir_abi_set_indirect_gp(out, st, 5u);
         return true;
     }
 
     if (pd->type.kind == PIR_TYPE_VECTOR) {
         PirTypeLayout ly = pir_type_layout(mod, target, pd->type);
         if (ly.size > 16u) {
-            out->kind = PIR_ABI_INDIRECT;
-            if (st->gp_used < 5u) {
-                out->gp_used = 1u;
-                st->gp_used += 1u;
-            }
+            pir_abi_set_indirect_gp(out, st, 5u);
             return true;
         }
-        out->kind      = PIR_ABI_DIRECT;
-        out->reg_count = 1u;
-        out->regs[0]   = pd->type;
+        pir_abi_set_direct1(out, pd->type);
         if (target->caps.max_simd_bits >= 128u) {
             /* SystemZ z13 Vector ABI: non-variadic <=16B vectors pass in %v24,%v26,%v28,%v30,
              * %v25,%v27,%v29,%v31 using an independent VR counter (does not consume GP or FP regs). */
@@ -176,10 +135,7 @@ bool pir_abi_s390x_param(const PirModule *mod, const PirTargetSpec *target,
         uint32_t vgp = 0u, vfp = 0u;
         pir_abi_vec_param_regs(target, pd->type.u.vec, &vgp, &vfp);
         if (vgp > 0u) {
-            uint32_t rem  = (st->gp_used < 5u) ? (5u - st->gp_used) : 0u;
-            uint32_t used = (vgp < rem) ? vgp : rem;
-            out->gp_used  = used;
-            st->gp_used  += used;
+            out->gp_used = pir_abi_take_gp(st, vgp, 5u);
         }
         if (vfp > 0u) {
             uint32_t frem  = (st->fp_used < 4u) ? (4u - st->fp_used) : 0u;
@@ -192,19 +148,14 @@ bool pir_abi_s390x_param(const PirModule *mod, const PirTargetSpec *target,
 
     bool is_fp = (pd->type.kind == PIR_TYPE_SCALAR &&
                   (pd->type.u.scalar == PIR_SCALAR_F32 || pd->type.u.scalar == PIR_SCALAR_F64));
-    out->kind      = PIR_ABI_DIRECT;
-    out->reg_count = 1u;
-    out->regs[0]   = pd->type;
+    pir_abi_set_direct1(out, pd->type);
     if (is_fp) {
         if (st->fp_used < 4u) {
             out->fp_used = 1u;
             st->fp_used += 1u;
         }
     } else {
-        if (st->gp_used < 5u) {
-            out->gp_used = 1u;
-            st->gp_used += 1u;
-        }
+        out->gp_used = pir_abi_take_gp(st, 1u, 5u);
     }
     return true;
 }

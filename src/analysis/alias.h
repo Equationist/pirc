@@ -50,9 +50,23 @@ PirPtrInfo      pir_alias_decompose(const PirFunction *fn, PirOperand op, uint8_
 PirBaseRelation pir_alias_compare_bases(const PirModule *mod,
                                         const PirPtrInfo *a,
                                         const PirPtrInfo *b);
+PirAliasResult pir_alias_query_info(const PirModule *mod,
+                                    const PirPtrInfo *a, uint32_t sz1,
+                                    const PirPtrInfo *b, uint32_t sz2,
+                                    uint8_t ptr_bytes);
 PirAliasResult pir_alias_query_mod(const PirModule *mod, const PirFunction *fn,
                                    PirOperand p1, uint32_t sz1,
                                    PirOperand p2, uint32_t sz2,
                                    uint8_t ptr_bytes);
+
+static inline PirAliasResult pir_alias_query_cached(const PirModule *mod,
+                                                    PirOperand p1, const PirPtrInfo *a, uint32_t sz1,
+                                                    PirOperand p2, const PirPtrInfo *b, uint32_t sz2,
+                                                    uint8_t ptr_bytes) {
+    if (p1.kind == PIR_OPER_VAL && p2.kind == PIR_OPER_VAL && p1.u.val == p2.u.val) {
+        return (sz1 == sz2) ? PIR_ALIAS_MUST : PIR_ALIAS_MAY;
+    }
+    return pir_alias_query_info(mod, a, sz1, b, sz2, ptr_bytes);
+}
 
 #endif /* PIR_ANALYSIS_ALIAS_H */

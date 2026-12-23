@@ -94,12 +94,6 @@ static void add_fixup(Z80EncCtx *c, Z80FixKind kind, uint64_t pos, uint32_t targ
     fx->target = target;
 }
 
-static PirObjSymBind z80_bind(PirLinkage lk) {
-    if (lk == PIR_LINK_EXPORT) return PIR_SYM_GLOBAL;
-    if (lk == PIR_LINK_WEAK)   return PIR_SYM_WEAK;
-    return PIR_SYM_LOCAL;
-}
-
 /* ---- Z80LowSink Binary Implementations ---- */
 
 static void enc_ld_r_r(void *v, Z80Reg8 d, Z80Reg8 s) {
@@ -448,13 +442,9 @@ static bool z80_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
     const PirFunction *fn = mf->pir_fn;
     uint32_t nb = mf->blocks.len;
 
-    if (fn->section && fn->section[0] != '\0') {
-        ctx->cur_sec = pir_obj_get_custom_section(ctx->obj, fn->section, true, false, false, false);
-        if (ctx->obj->secs[ctx->cur_sec].len == 0u) {
-            ctx->obj->secs[ctx->cur_sec].align = 1u;
-        }
-    } else {
-        ctx->cur_sec = pir_obj_get_section(ctx->obj, PIR_SEC_TEXT, NULL);
+    ctx->cur_sec = pir_obj_begin_func_section(ctx->obj, fn, false, 1u);
+    if (fn->section && fn->section[0] != '\0' && ctx->obj->secs[ctx->cur_sec].len == 0u) {
+        ctx->obj->secs[ctx->cur_sec].align = 1u;
     }
     ctx->cur_fn_idx = mf->fn_index;
 
@@ -495,7 +485,7 @@ static bool z80_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
     uint64_t fn_start = cur_pos(ctx);
     ctx->fn_start     = fn_start;
     uint32_t fn_sym   = pir_obj_define_sym(ctx->obj, fn->name, false, ctx->cur_sec,
-                                           fn_start, 0u, z80_bind(fn->linkage), PIR_SYM_FUNC);
+                                           fn_start, 0u, pir_obj_bind_from_linkage(fn->linkage), PIR_SYM_FUNC);
     uint32_t sec_start_relocs = ctx->obj->secs[ctx->cur_sec].reloc_len;
 
     uint64_t *actual_blk_off = (uint64_t *)calloc((size_t)nb + 1u, sizeof(uint64_t));
@@ -521,7 +511,7 @@ static bool z80_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
             while (next_b < nb && blk_skip && blk_skip[next_b]) next_b++;
 
             const MBlock *blk = &mf->blocks.data[b];
-            Z80TailPlan tp = z80_plan_block_tail(blk, blk_redir, next_b, nb);
+            PirAsmTailPlan tp = pir_asm_plan_block_tail(blk, blk_redir, next_b, nb);
 
             for (uint32_t j = 0u; j < blk->insts.len && pass_ok; ++j) {
                 if (tp.skip_last_jmp && j == tp.last_idx) continue;

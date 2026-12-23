@@ -3517,6 +3517,23 @@ bool pir_opt_specialize_fn_ptrs(PirModule *mod, const PirTargetSpec *target, boo
     if (!mod || mod->funcs.len == 0u) return false;
     if (target && target->caps.max_int_bits > 0u && target->caps.max_int_bits <= 16u) return false;
 
+    bool has_indirect_call = false;
+    for (uint32_t fi = 0u; fi < mod->funcs.len && !has_indirect_call; ++fi) {
+        const PirFunction *fn = &mod->funcs.data[fi];
+        if (!fn->is_defined || fn->blocks.len == 0u || fn->naked_asm != NULL) continue;
+        for (uint32_t bi = 0u; bi < fn->blocks.len && !has_indirect_call; ++bi) {
+            const PirBlock *blk = &fn->blocks.data[bi];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                PirOpcode op = fn->insts.data[blk->insts.data[j]].op;
+                if (op == PIR_OP_CALL_INDIRECT || op == PIR_OP_TAILCALL_INDIRECT) {
+                    has_indirect_call = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (!has_indirect_call) return false;
+
     uint8_t  ptr_bytes       = target ? target->ptr_bytes : 8u;
     uint32_t max_fn_insts    = o3 ? 1200u : 400u;
     uint32_t max_clones      = o3 ? 16u : 6u;

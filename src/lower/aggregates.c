@@ -9,6 +9,75 @@
 #include <stdlib.h>
 #include <string.h>
 
+struct PirLayoutCache {
+    uint64_t       key;
+    uint32_t       count;
+    uint32_t       cap;
+    PirTypeLayout *entries;
+    uint8_t       *done;
+};
+
+static void pir_layout_cache_destroy_impl(struct PirLayoutCache *lc) {
+    if (!lc) return;
+    free(lc->entries);
+    free(lc->done);
+    free(lc);
+}
+
+void pir_layout_cache_ensure(PirModule *mod) {
+    if (!mod || mod->layout_cache) return;
+    struct PirLayoutCache *lc = (struct PirLayoutCache *)calloc(1u, sizeof(*lc));
+    if (!lc) abort();
+    mod->layout_cache         = lc;
+    mod->layout_cache_destroy = pir_layout_cache_destroy_impl;
+}
+
+void pir_layout_cache_invalidate(PirModule *mod) {
+    if (!mod || !mod->layout_cache) return;
+    struct PirLayoutCache *lc = mod->layout_cache;
+    lc->key   = 0u;
+    lc->count = 0u;
+}
+
+static uint64_t layout_cache_key(const PirTargetSpec *target) {
+    if (!target) return 0u;
+    return ((uint64_t)(uint32_t)target->arch) |
+           ((uint64_t)target->ptr_bytes << 16u) |
+           ((uint64_t)target->va_list_size << 24u) |
+           ((uint64_t)target->va_list_align << 40u) |
+           UINT64_C(0x8000000000000000);
+}
+
+static struct PirLayoutCache *layout_cache_prepare(const PirModule *mod,
+                                                   const PirTargetSpec *target,
+                                                   uint32_t n) {
+    struct PirLayoutCache *lc = mod ? mod->layout_cache : NULL;
+    if (!lc || n == 0u) return NULL;
+    uint64_t k = layout_cache_key(target);
+    if (n > lc->cap) {
+        uint32_t new_cap = (lc->cap > 0u) ? lc->cap : 64u;
+        while (new_cap < n) {
+            if (new_cap > UINT32_MAX / 2u) { new_cap = n; break; }
+            new_cap *= 2u;
+        }
+        PirTypeLayout *ne = (PirTypeLayout *)realloc(lc->entries, (size_t)new_cap * sizeof(PirTypeLayout));
+        uint8_t *nd = (uint8_t *)realloc(lc->done, (size_t)new_cap);
+        if (!ne || !nd) abort();
+        lc->entries = ne;
+        lc->done    = nd;
+        lc->cap     = new_cap;
+    }
+    if (lc->key != k || n < lc->count) {
+        memset(lc->done, 0, n);
+        lc->key   = k;
+        lc->count = n;
+    } else if (n > lc->count) {
+        memset(lc->done + lc->count, 0, n - lc->count);
+        lc->count = n;
+    }
+    return lc;
+}
+
 static uint64_t align_up_u64_chk(uint64_t v, uint32_t align, bool *ovf) {
     if (align <= 1u) return v;
     uint64_t m = (uint64_t)align - 1u;
@@ -184,6 +253,14 @@ PirTypeLayout pir_type_layout(const PirModule *mod, const PirTargetSpec *target,
         return pir_type_layout_rec(mod, target, ty, NULL, NULL, 0u);
     }
     uint32_t n = mod->agg_types.len;
+    struct PirLayoutCache *lc = layout_cache_prepare(mod, target, n);
+    if (lc) {
+        uint32_t aid = ty.u.agg_id;
+        if (aid < n && lc->done[aid] == 1u) {
+            return lc->entries[aid];
+        }
+        return pir_type_layout_rec(mod, target, ty, lc->entries, lc->done, 0u);
+    }
     PirTypeLayout stack_cache[256];
     uint8_t stack_done[256];
     PirTypeLayout *cache = stack_cache;
@@ -259,6 +336,10 @@ uint64_t pir_field_offset(const PirModule *mod, const PirTargetSpec *target,
         return (field_idx < agg->field_count && agg->field_offsets) ? agg->field_offsets[field_idx] : 0u;
     }
     uint32_t n = mod->agg_types.len;
+    struct PirLayoutCache *lc = layout_cache_prepare(mod, target, n);
+    if (lc) {
+        return pir_field_offset_cached(mod, target, agg_id, field_idx, lc->entries, lc->done, NULL);
+    }
     PirTypeLayout stack_cache[256];
     uint8_t stack_done[256];
     PirTypeLayout *cache = stack_cache;
@@ -405,7 +486,7 @@ static bool op_is_local_alloca_derived(const PirFunction *fn, PirOperand op) {
 
 static bool lower_mem_intrinsic(PirModule *mod, const PirTargetSpec *target,
                                 PirFuncId fi, PirBlockId blk_id, PirInstIdVec *out,
-                                const PirInst *inst, PirDiag *diag) {
+                                const PirInst *inst, PirFuncId mem_cids[3], PirDiag *diag) {
     PirFunction *fn = &mod->funcs.data[fi];
     PirType idx_ty = pir_type_scalar(pir_ptr_int_scalar(target->ptr_bytes));
     PirOperand dst = inst->operands[0];
@@ -515,20 +596,25 @@ static bool lower_mem_intrinsic(PirModule *mod, const PirTargetSpec *target,
     }
 
     /* Large or dynamic length -> extern C call (@memcpy / @memmove / @memset). */
-    const char *cname = (inst->op == PIR_OP_MEMCPY)  ? "memcpy"
-                      : (inst->op == PIR_OP_MEMMOVE) ? "memmove" : "memset";
+    uint32_t mem_slot = (inst->op == PIR_OP_MEMCPY)  ? 0u
+                      : (inst->op == PIR_OP_MEMMOVE) ? 1u : 2u;
     PirType c_int_ty = (target->ptr_bytes == 2u) ? pir_type_scalar(PIR_SCALAR_I16)
                                                  : pir_type_scalar(PIR_SCALAR_I32);
-    PirType ptys[3];
-    ptys[0] = pir_type_scalar(PIR_SCALAR_PTR);
-    ptys[1] = (inst->op == PIR_OP_MEMSET) ? c_int_ty
-                                          : pir_type_scalar(PIR_SCALAR_PTR);
-    ptys[2] = idx_ty;
-    PirFuncId cid = pir_ensure_verified_extern_func(mod, cname, ptys, 3u,
-                                                    pir_type_scalar(PIR_SCALAR_PTR),
-                                                    ln, "memory intrinsic lowering", diag);
+    PirFuncId cid = mem_cids[mem_slot];
     if (cid == PIR_INVALID_ID) {
-        return false;
+        static const char *const MEM_NAMES[3] = { "memcpy", "memmove", "memset" };
+        PirType ptys[3];
+        ptys[0] = pir_type_scalar(PIR_SCALAR_PTR);
+        ptys[1] = (inst->op == PIR_OP_MEMSET) ? c_int_ty
+                                              : pir_type_scalar(PIR_SCALAR_PTR);
+        ptys[2] = idx_ty;
+        cid = pir_ensure_verified_extern_func(mod, MEM_NAMES[mem_slot], ptys, 3u,
+                                              pir_type_scalar(PIR_SCALAR_PTR),
+                                              ln, "memory intrinsic lowering", diag);
+        if (cid == PIR_INVALID_ID) {
+            return false;
+        }
+        mem_cids[mem_slot] = cid;
     }
     fn = &mod->funcs.data[fi]; /* Re-fetch after potential mod->funcs realloc */
 
@@ -1035,25 +1121,24 @@ static void flatten_agg_global(PirModule *mod, const PirTargetSpec *target, PirT
     (void)pir_agg_init_walk(mod, target, ty, src, src_cnt, pad_cache, &vis, &fc);
 }
 
+static bool inst_is_agg_lower_op(PirOpcode op) {
+    return op == PIR_OP_ALLOCA || op == PIR_OP_FIELD_PTR || op == PIR_OP_ELEM_PTR ||
+           op == PIR_OP_MEMCPY || op == PIR_OP_MEMMOVE || op == PIR_OP_MEMSET;
+}
+
 bool pir_lower_aggregates(PirModule *mod, const PirTargetSpec *target, PirDiag *diag) {
     PirType ptr_int_ty = pir_type_scalar(pir_ptr_int_scalar(target->ptr_bytes));
     uint32_t n_aggs = mod->agg_types.len;
-    PirTypeLayout stack_ly_cache[256];
-    uint8_t stack_ly_done[256];
-    PirTypeLayout *ly_cache = stack_ly_cache;
-    uint8_t *ly_done = stack_ly_done;
+    pir_layout_cache_ensure(mod);
+    struct PirLayoutCache *lc = layout_cache_prepare(mod, target, n_aggs);
+    PirTypeLayout *ly_cache = lc ? lc->entries : NULL;
+    uint8_t *ly_done = lc ? lc->done : NULL;
     uint64_t **field_offs = NULL;
-    if (n_aggs > 256u) {
-        ly_cache = (PirTypeLayout *)calloc(n_aggs, sizeof(PirTypeLayout));
-        ly_done  = (uint8_t *)calloc(n_aggs, sizeof(uint8_t));
-        if (!ly_cache || !ly_done) abort();
-    } else if (n_aggs > 0u) {
-        memset(ly_done, 0, n_aggs);
-    }
     if (n_aggs > 0u) {
         field_offs = (uint64_t **)calloc(n_aggs, sizeof(uint64_t *));
         if (!field_offs) abort();
     }
+    PirFuncId mem_cids[3] = { PIR_INVALID_ID, PIR_INVALID_ID, PIR_INVALID_ID };
     bool ok = true;
 
     /* 1. Lower aggregate/memory instructions in every defined function. */
@@ -1064,8 +1149,19 @@ bool pir_lower_aggregates(PirModule *mod, const PirTargetSpec *target, PirDiag *
         /* Note: lower_mem_intrinsic may append extern funcs and reallocate mod->funcs.data,
          * so index mod->funcs.data[fi] fresh when needed. */
         for (uint32_t b = 0u; b < mod->funcs.data[fi].blocks.len && ok; ++b) {
-            PirInstIdVec new_insts = {0};
             uint32_t old_len = mod->funcs.data[fi].blocks.data[b].insts.len;
+            bool blk_needs = false;
+            for (uint32_t j = 0u; j < old_len; ++j) {
+                PirInstId iid = mod->funcs.data[fi].blocks.data[b].insts.data[j];
+                if (inst_is_agg_lower_op(mod->funcs.data[fi].insts.data[iid].op)) {
+                    blk_needs = true;
+                    break;
+                }
+            }
+            if (!blk_needs) continue;
+
+            PirInstIdVec new_insts = {0};
+            pir_inst_vec_reserve(&new_insts, old_len);
 
             for (uint32_t j = 0u; j < old_len; ++j) {
                 PirInstId iid = mod->funcs.data[fi].blocks.data[b].insts.data[j];
@@ -1206,7 +1302,7 @@ bool pir_lower_aggregates(PirModule *mod, const PirTargetSpec *target, PirDiag *
                         lower_volatile_mem_intrinsic(mod, target, fi, b, j, &new_insts, &copy);
                         break;
                     }
-                    if (!lower_mem_intrinsic(mod, target, fi, b, &new_insts, &copy, diag)) {
+                    if (!lower_mem_intrinsic(mod, target, fi, b, &new_insts, &copy, mem_cids, diag)) {
                         PIR_VEC_FREE(&new_insts);
                         ok = false;
                         break;
@@ -1292,13 +1388,10 @@ bool pir_lower_aggregates(PirModule *mod, const PirTargetSpec *target, PirDiag *
         for (uint32_t i = 0u; i < n_aggs; ++i) free(field_offs[i]);
         free(field_offs);
     }
-    if (n_aggs > 256u) {
-        free(ly_cache);
-        free(ly_done);
-    }
     if (!ok) return false;
 
     /* 3. Remove all HIR aggregate type declarations. */
     mod->agg_types.len = 0u;
+    pir_layout_cache_invalidate(mod);
     return true;
 }

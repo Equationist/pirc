@@ -26,8 +26,6 @@
 
 #include "target/abi.h"
 
-#include <string.h>
-
 #include "lower/lower.h"
 
 #define ARM32_VFP_SPILLED_BIT (1u << 16u)
@@ -58,13 +56,11 @@ static bool arm32_alloc_vfp_slots(uint32_t *fp_state, uint32_t n_slots, uint32_t
     return false;
 }
 
-bool pir_abi_arm32_retbuf(const PirModule *mod, const PirTargetSpec *target,
-                          PirType agg_ty, PirAbiArgInfo *out) {
-    memset(out, 0, sizeof(*out));
+bool pir_abi_arm32_retbuf_ex(const PirModule *mod, const PirTargetSpec *target,
+                             PirType agg_ty, bool is_variadic, PirAbiArgInfo *out) {
     PirTypeLayout ly = pir_type_layout(mod, target, agg_ty);
     if (ly.size == 0u || pir_agg_is_pad_only(mod, agg_ty)) {
-        out->kind      = PIR_ABI_DIRECT;
-        out->reg_count = 0u;
+        pir_abi_set_empty(out);
         return true;
     }
     if (pir_abi_is_forced_memory(mod, agg_ty)) {
@@ -73,22 +69,19 @@ bool pir_abi_arm32_retbuf(const PirModule *mod, const PirTargetSpec *target,
         return true;
     }
 
+    /* AAPCS32 §6.5: variadic functions always use the Base Standard (never VFP HFA return). */
     PirType hfa_base = pir_type_scalar(PIR_SCALAR_VOID);
     uint32_t hfa_cnt = 0u;
-    if (arm32_detect_hfa(mod, target, agg_ty, &hfa_base, &hfa_cnt)) {
-        out->kind      = PIR_ABI_DIRECT;
-        out->reg_count = hfa_cnt;
-        out->fp_used   = hfa_cnt;
-        for (uint32_t k = 0u; k < hfa_cnt; ++k) out->regs[k] = hfa_base;
+    if (!is_variadic && arm32_detect_hfa(mod, target, agg_ty, &hfa_base, &hfa_cnt)) {
+        pir_abi_pack_words(out, hfa_base, hfa_cnt);
+        out->fp_used = hfa_cnt;
         return true;
     }
 
     /* Official AAPCS32: composite <= 4 bytes returns in r0; > 4 bytes uses hidden sret ptr in r0. */
     if (ly.size <= 4u) {
-        out->kind      = PIR_ABI_DIRECT;
-        out->reg_count = 1u;
-        out->gp_used   = 1u;
-        out->regs[0]   = pir_type_scalar(PIR_SCALAR_I32);
+        pir_abi_set_direct1(out, pir_type_scalar(PIR_SCALAR_I32));
+        out->gp_used = 1u;
         return true;
     }
 
@@ -97,9 +90,13 @@ bool pir_abi_arm32_retbuf(const PirModule *mod, const PirTargetSpec *target,
     return true;
 }
 
+bool pir_abi_arm32_retbuf(const PirModule *mod, const PirTargetSpec *target,
+                          PirType agg_ty, PirAbiArgInfo *out) {
+    return pir_abi_arm32_retbuf_ex(mod, target, agg_ty, false, out);
+}
+
 bool pir_abi_arm32_param(const PirModule *mod, const PirTargetSpec *target,
                          const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out) {
-    memset(out, 0, sizeof(*out));
     PirType ti32 = pir_type_scalar(PIR_SCALAR_I32);
     /* AAPCS32 §6.5: variadic functions always use the Base Standard (no VFP arg regs). */
     bool use_vfp = target->caps.has_hw_fp && !st->is_variadic;
@@ -108,16 +105,11 @@ bool pir_abi_arm32_param(const PirModule *mod, const PirTargetSpec *target,
         PirType agg_ty = pd->abi_type;
         PirTypeLayout ly = pir_type_layout(mod, target, agg_ty);
         if (ly.size == 0u || pir_agg_is_pad_only(mod, agg_ty)) {
-            out->kind      = PIR_ABI_DIRECT;
-            out->reg_count = 0u;
+            pir_abi_set_empty(out);
             return true;
         }
         if (pir_abi_is_forced_memory(mod, agg_ty)) {
-            out->kind = PIR_ABI_INDIRECT;
-            if (st->gp_used < 4u) {
-                out->gp_used = 1u;
-                st->gp_used++;
-            }
+            pir_abi_set_indirect_gp(out, st, 4u);
             return true;
         }
 
@@ -127,12 +119,10 @@ bool pir_abi_arm32_param(const PirModule *mod, const PirTargetSpec *target,
         if (use_vfp && arm32_detect_hfa(mod, target, agg_ty, &hfa_base, &hfa_cnt)) {
             uint32_t slots_per = (hfa_base.u.scalar == PIR_SCALAR_F64) ? 2u : 1u;
             bool in_regs = arm32_alloc_vfp_slots(&st->fp_used, hfa_cnt * slots_per, slots_per);
-            out->kind        = PIR_ABI_DIRECT;
-            out->reg_count   = hfa_cnt;
+            pir_abi_pack_words(out, hfa_base, hfa_cnt);
             out->fp_used     = in_regs ? hfa_cnt : 0u;
             out->force_stack = !in_regs;
             out->stack_align = (slots_per == 2u) ? 8u : 4u;
-            for (uint32_t k = 0u; k < hfa_cnt; ++k) out->regs[k] = hfa_base;
             return true;
         }
 
@@ -141,58 +131,35 @@ bool pir_abi_arm32_param(const PirModule *mod, const PirTargetSpec *target,
             uint32_t nw = (uint32_t)((ly.size + 3u) / 4u);
             uint32_t nat_al = pir_abi_natural_align(mod, target, agg_ty);
             if (nat_al >= 8u) {
-                if (st->gp_used < 4u && (st->gp_used & 1u) != 0u) {
-                    st->gp_used++;
-                }
+                pir_abi_align_even_gp(st, 4u);
                 out->stack_align = 8u;
             }
-            out->kind      = PIR_ABI_DIRECT;
-            out->reg_count = nw;
-            for (uint32_t k = 0u; k < nw; ++k) out->regs[k] = ti32;
-            uint32_t rem = (st->gp_used < 4u) ? (4u - st->gp_used) : 0u;
-            uint32_t used = (nw < rem) ? nw : rem;
-            out->gp_used = used;
-            st->gp_used += used;
+            pir_abi_pack_words(out, ti32, nw);
+            out->gp_used = pir_abi_take_gp(st, nw, 4u);
             return true;
         }
 
         /* > 16 bytes non-HFA composite: pass indirectly via caller-copy pointer in 1 GP reg. */
-        out->kind = PIR_ABI_INDIRECT;
-        if (st->gp_used < 4u) {
-            out->gp_used = 1u;
-            st->gp_used++;
-        }
+        pir_abi_set_indirect_gp(out, st, 4u);
         return true;
     }
 
     /* Normal scalar / vector parameters */
     PirType ty = pd->type;
     if (ty.kind == PIR_TYPE_VECTOR) {
-        out->kind = PIR_ABI_INDIRECT;
-        if (st->gp_used < 4u) {
-            out->gp_used = 1u;
-            st->gp_used++;
-        }
+        pir_abi_set_indirect_gp(out, st, 4u);
         return true;
     }
 
     if (ty.kind == PIR_TYPE_SCALAR) {
         switch (ty.u.scalar) {
             case PIR_SCALAR_I128:
-                out->kind = PIR_ABI_INDIRECT;
-                if (st->gp_used < 4u) {
-                    out->gp_used = 1u;
-                    st->gp_used++;
-                }
+                pir_abi_set_indirect_gp(out, st, 4u);
                 return true;
 
             case PIR_SCALAR_I64:
-                if (st->gp_used < 4u && (st->gp_used & 1u) != 0u) {
-                    st->gp_used++;
-                }
-                out->kind        = PIR_ABI_DIRECT;
-                out->reg_count   = 1u;
-                out->regs[0]     = ty;
+                pir_abi_align_even_gp(st, 4u);
+                pir_abi_set_direct1(out, ty);
                 out->stack_align = 8u;
                 if (st->gp_used + 2u <= 4u) {
                     out->gp_used = 2u;
@@ -203,25 +170,20 @@ bool pir_abi_arm32_param(const PirModule *mod, const PirTargetSpec *target,
                 return true;
 
             case PIR_SCALAR_F32:
-                out->kind      = PIR_ABI_DIRECT;
-                out->reg_count = 1u;
-                out->regs[0]   = ty;
+                pir_abi_set_direct1(out, ty);
                 if (use_vfp) {
                     if (arm32_alloc_vfp_slots(&st->fp_used, 1u, 1u)) {
                         out->fp_used = 1u;
                     } else {
                         out->force_stack = true;
                     }
-                } else if (st->gp_used < 4u) {
-                    out->gp_used = 1u;
-                    st->gp_used++;
+                } else {
+                    out->gp_used = pir_abi_take_gp(st, 1u, 4u);
                 }
                 return true;
 
             case PIR_SCALAR_F64:
-                out->kind        = PIR_ABI_DIRECT;
-                out->reg_count   = 1u;
-                out->regs[0]     = ty;
+                pir_abi_set_direct1(out, ty);
                 out->stack_align = 8u;
                 if (use_vfp) {
                     if (arm32_alloc_vfp_slots(&st->fp_used, 2u, 2u)) {
@@ -230,9 +192,7 @@ bool pir_abi_arm32_param(const PirModule *mod, const PirTargetSpec *target,
                         out->force_stack = true;
                     }
                 } else {
-                    if (st->gp_used < 4u && (st->gp_used & 1u) != 0u) {
-                        st->gp_used++;
-                    }
+                    pir_abi_align_even_gp(st, 4u);
                     if (st->gp_used + 2u <= 4u) {
                         out->gp_used = 2u;
                         st->gp_used += 2u;
@@ -250,13 +210,8 @@ bool pir_abi_arm32_param(const PirModule *mod, const PirTargetSpec *target,
             case PIR_SCALAR_F16:
             case PIR_SCALAR_VALIST:
             case PIR_SCALAR_VOID:
-                out->kind      = PIR_ABI_DIRECT;
-                out->reg_count = 1u;
-                out->regs[0]   = ty;
-                if (st->gp_used < 4u) {
-                    out->gp_used = 1u;
-                    st->gp_used++;
-                }
+                pir_abi_set_direct1(out, ty);
+                out->gp_used = pir_abi_take_gp(st, 1u, 4u);
                 return true;
         }
     }

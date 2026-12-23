@@ -74,13 +74,36 @@ static void map_branch_target_fp(PirBranchTarget *bt, bool soft_f32, bool soft_f
     }
 }
 
-static PirValueId emit_sf_call(PirModule *mod, PirFuncId fi, PirBlockId b, PirInstIdVec *out,
-                               const char *hname, PirType arg_ty, uint32_t nargs, PirType ret_ty,
-                               const PirOperand *args, uint32_t ln, uint32_t lc,
-                               PirValueId dst, PirDiag *diag) {
+typedef struct {
+    const char *names[32];
+    PirFuncId   ids[32];
+    uint32_t    count;
+} SfHelperCache;
+
+static PirFuncId sf_cache_get(SfHelperCache *hc, PirModule *mod, const char *hname,
+                              PirType arg_ty, uint32_t nargs, PirType ret_ty,
+                              uint32_t ln, PirDiag *diag) {
+    for (uint32_t i = 0u; i < hc->count; ++i) {
+        if (strcmp(hc->names[i], hname) == 0) {
+            return hc->ids[i];
+        }
+    }
     PirType ptys[2] = { arg_ty, arg_ty };
     PirFuncId hid = pir_ensure_verified_extern_func(mod, hname, ptys, nargs, ret_ty,
                                                     ln, "soft-float legalization", diag);
+    if (hid != PIR_INVALID_ID && hc->count < 32u) {
+        hc->names[hc->count] = hname;
+        hc->ids[hc->count]   = hid;
+        hc->count++;
+    }
+    return hid;
+}
+
+static PirValueId emit_sf_call(PirModule *mod, PirFuncId fi, PirBlockId b, PirInstIdVec *out,
+                               SfHelperCache *hc, const char *hname, PirType arg_ty,
+                               uint32_t nargs, PirType ret_ty, const PirOperand *args,
+                               uint32_t ln, uint32_t lc, PirValueId dst, PirDiag *diag) {
+    PirFuncId hid = sf_cache_get(hc, mod, hname, arg_ty, nargs, ret_ty, ln, diag);
     if (hid == PIR_INVALID_ID) return PIR_INVALID_ID;
     PirFunction *fn = &mod->funcs.data[fi];
     PirInst cl = pir_make_inst(PIR_OP_CALL, ret_ty, ln, lc);
@@ -96,18 +119,48 @@ static PirValueId emit_sf_call(PirModule *mod, PirFuncId fi, PirBlockId b, PirIn
 }
 
 static PirValueId emit_call1(PirModule *mod, PirFuncId fi, PirBlockId b, PirInstIdVec *out,
-                             const char *hname, PirType arg_ty, PirType ret_ty,
+                             SfHelperCache *hc, const char *hname, PirType arg_ty, PirType ret_ty,
                              PirOperand a, uint32_t ln, uint32_t lc,
                              PirValueId dst, PirDiag *diag) {
-    return emit_sf_call(mod, fi, b, out, hname, arg_ty, 1u, ret_ty, &a, ln, lc, dst, diag);
+    return emit_sf_call(mod, fi, b, out, hc, hname, arg_ty, 1u, ret_ty, &a, ln, lc, dst, diag);
 }
 
 static PirValueId emit_call2(PirModule *mod, PirFuncId fi, PirBlockId b, PirInstIdVec *out,
-                             const char *hname, PirType arg_ty, PirType ret_ty,
+                             SfHelperCache *hc, const char *hname, PirType arg_ty, PirType ret_ty,
                              PirOperand a, PirOperand c, uint32_t ln, uint32_t lc,
                              PirValueId dst, PirDiag *diag) {
     PirOperand ops[2] = { a, c };
-    return emit_sf_call(mod, fi, b, out, hname, arg_ty, 2u, ret_ty, ops, ln, lc, dst, diag);
+    return emit_sf_call(mod, fi, b, out, hc, hname, arg_ty, 2u, ret_ty, ops, ln, lc, dst, diag);
+}
+
+static bool bt_has_soft_fp(const PirBranchTarget *bt, bool soft_f32, bool soft_f64) {
+    for (uint32_t k = 0u; k < bt->arg_count; ++k) {
+        if (is_soft_fp(bt->args[k].type, soft_f32, soft_f64)) return true;
+    }
+    return false;
+}
+
+static bool inst_has_soft_fp(const PirInst *ins, uint32_t orig_vals, const uint8_t *val_fp_kind,
+                             bool soft_f32, bool soft_f64) {
+    if (is_soft_fp(ins->ty, soft_f32, soft_f64)) return true;
+    for (uint32_t k = 0u; k < ins->operand_count; ++k) {
+        const PirOperand *o = &ins->operands[k];
+        if (is_soft_fp(o->type, soft_f32, soft_f64)) return true;
+        if (val_fp_kind && o->kind == PIR_OPER_VAL && o->u.val < orig_vals &&
+            val_fp_kind[o->u.val] != 0u) {
+            return true;
+        }
+    }
+    if (ins->op == PIR_OP_JMP || ins->op == PIR_OP_BR || ins->op == PIR_OP_SWITCH) {
+        if (bt_has_soft_fp(&ins->targets[0], soft_f32, soft_f64)) return true;
+        if (ins->op == PIR_OP_BR && bt_has_soft_fp(&ins->targets[1], soft_f32, soft_f64)) return true;
+        if (ins->op == PIR_OP_SWITCH) {
+            for (uint32_t c = 0u; c < ins->switch_case_count; ++c) {
+                if (bt_has_soft_fp(&ins->switch_cases[c].target, soft_f32, soft_f64)) return true;
+            }
+        }
+    }
+    return false;
 }
 
 static void rewrite_fp_gitem_to_int(PirGlobalItem *it, bool is_f32_item, PirScalarType new_item_sc) {
@@ -186,11 +239,31 @@ bool pir_legalize_soft_float(PirModule *mod, const PirTargetSpec *target, PirDia
     }
 
     /* 3. Rewrite all defined functions. */
+    SfHelperCache hcache;
+    memset(&hcache, 0, sizeof(hcache));
     for (uint32_t fi = 0u; fi < orig_funcs; ++fi) {
         if (!mod->funcs.data[fi].is_defined || mod->funcs.data[fi].naked_asm != NULL) continue;
 
-        /* Track which values were originally soft-f32 / soft-f64 before rewriting their types. */
+        /* Skip pure-integer functions with zero soft-FP values/instructions/branch-args. */
         uint32_t orig_vals = mod->funcs.data[fi].values.len;
+        bool fn_has_fp = false;
+        for (uint32_t v = 0u; v < orig_vals; ++v) {
+            if (is_soft_fp(mod->funcs.data[fi].values.data[v].type, soft_f32, soft_f64)) {
+                fn_has_fp = true;
+                break;
+            }
+        }
+        if (!fn_has_fp) {
+            for (uint32_t i = 0u; i < mod->funcs.data[fi].insts.len; ++i) {
+                if (inst_has_soft_fp(&mod->funcs.data[fi].insts.data[i], 0u, NULL, soft_f32, soft_f64)) {
+                    fn_has_fp = true;
+                    break;
+                }
+            }
+        }
+        if (!fn_has_fp) continue;
+
+        /* Track which values were originally soft-f32 / soft-f64 before rewriting their types. */
         uint8_t *val_fp_kind = (uint8_t *)calloc(orig_vals + 1u, 1u);
         if (!val_fp_kind) abort();
         for (uint32_t v = 0u; v < orig_vals; ++v) {
@@ -207,8 +280,20 @@ bool pir_legalize_soft_float(PirModule *mod, const PirTargetSpec *target, PirDia
         PIR_VEC(PirAliasPair) aliases = {0};
 
         for (uint32_t b = 0u; b < mod->funcs.data[fi].blocks.len; ++b) {
-            PirInstIdVec new_insts = {0};
             uint32_t old_len = mod->funcs.data[fi].blocks.data[b].insts.len;
+            bool blk_has_fp = false;
+            for (uint32_t j = 0u; j < old_len; ++j) {
+                PirInstId iid = mod->funcs.data[fi].blocks.data[b].insts.data[j];
+                if (inst_has_soft_fp(&mod->funcs.data[fi].insts.data[iid], orig_vals, val_fp_kind,
+                                     soft_f32, soft_f64)) {
+                    blk_has_fp = true;
+                    break;
+                }
+            }
+            if (!blk_has_fp) continue;
+
+            PirInstIdVec new_insts = {0};
+            pir_inst_vec_reserve(&new_insts, old_len);
             for (uint32_t j = 0u; j < old_len; ++j) {
                 PirInstId iid = mod->funcs.data[fi].blocks.data[b].insts.data[j];
                 PirInst copy  = mod->funcs.data[fi].insts.data[iid];
@@ -280,7 +365,7 @@ bool pir_legalize_soft_float(PirModule *mod, const PirTargetSpec *target, PirDia
                                                                  : (f32 ? "__divsf3" : "__divdf3");
                     PirOperand a = map_fp_operand(copy.operands[0], soft_f32, soft_f64);
                     PirOperand c = map_fp_operand(copy.operands[1], soft_f32, soft_f64);
-                    if (emit_call2(mod, fi, b, &new_insts, hname, ity, ity, a, c, ln, lc,
+                    if (emit_call2(mod, fi, b, &new_insts, &hcache, hname, ity, ity, a, c, ln, lc,
                                    copy.results[0], diag) == PIR_INVALID_ID) {
                         PIR_VEC_FREE(&new_insts); PIR_VEC_FREE(&aliases); free(val_fp_kind);
                         return false;
@@ -292,7 +377,7 @@ bool pir_legalize_soft_float(PirModule *mod, const PirTargetSpec *target, PirDia
                     bool is_ext = (copy.op == PIR_OP_FPEXT);
                     PirType f32_ty = soft_f32 ? t32 : tf32;
                     PirOperand a = map_fp_operand(copy.operands[0], soft_f32, soft_f64);
-                    if (emit_call1(mod, fi, b, &new_insts,
+                    if (emit_call1(mod, fi, b, &new_insts, &hcache,
                                    is_ext ? "__extendsfdf2" : "__truncdfsf2",
                                    is_ext ? f32_ty : t64, is_ext ? t64 : f32_ty,
                                    a, ln, lc, copy.results[0], diag) == PIR_INVALID_ID) {
@@ -312,7 +397,7 @@ bool pir_legalize_soft_float(PirModule *mod, const PirTargetSpec *target, PirDia
                     if (ssc == PIR_SCALAR_I64) {
                         const char *hname = is_s ? (d32 ? "__floatdisf" : "__floatdidf")
                                                  : (d32 ? "__floatundisf" : "__floatundidf");
-                        if (emit_call1(mod, fi, b, &new_insts, hname, t64, dty, src, ln, lc,
+                        if (emit_call1(mod, fi, b, &new_insts, &hcache, hname, t64, dty, src, ln, lc,
                                        copy.results[0], diag) == PIR_INVALID_ID) {
                             PIR_VEC_FREE(&new_insts); PIR_VEC_FREE(&aliases); free(val_fp_kind);
                             return false;
@@ -327,7 +412,7 @@ bool pir_legalize_soft_float(PirModule *mod, const PirTargetSpec *target, PirDia
                         }
                         const char *hname = is_s ? (d32 ? "__floatsisf" : "__floatsidf")
                                                  : (d32 ? "__floatunsisf" : "__floatunsidf");
-                        if (emit_call1(mod, fi, b, &new_insts, hname, t32, dty, s32, ln, lc,
+                        if (emit_call1(mod, fi, b, &new_insts, &hcache, hname, t32, dty, s32, ln, lc,
                                        copy.results[0], diag) == PIR_INVALID_ID) {
                             PIR_VEC_FREE(&new_insts); PIR_VEC_FREE(&aliases); free(val_fp_kind);
                             return false;
@@ -338,11 +423,31 @@ bool pir_legalize_soft_float(PirModule *mod, const PirTargetSpec *target, PirDia
 
                 if (copy.op >= PIR_OP_FCMP_OEQ && copy.op <= PIR_OP_FCMP_UGE &&
                     is_soft_fp(copy.ty, soft_f32, soft_f64)) {
+                    static const struct {
+                        PirOpcode cmp1;
+                        uint8_t   imm1;
+                        PirOpcode cmp2;
+                        uint8_t   imm2;
+                        PirOpcode comb; /* PIR_OP_COPY => single compare */
+                    } FCMP_TAB[12] = {
+                        [PIR_OP_FCMP_OEQ - PIR_OP_FCMP_OEQ] = { PIR_OP_CMP_EQ,   0u,    PIR_OP_COPY,   0u, PIR_OP_COPY },
+                        [PIR_OP_FCMP_ONE - PIR_OP_FCMP_OEQ] = { PIR_OP_CMP_NE,   0u,    PIR_OP_CMP_NE, 2u, PIR_OP_AND  },
+                        [PIR_OP_FCMP_OLT - PIR_OP_FCMP_OEQ] = { PIR_OP_CMP_EQ,   0xFFu, PIR_OP_COPY,   0u, PIR_OP_COPY },
+                        [PIR_OP_FCMP_OLE - PIR_OP_FCMP_OEQ] = { PIR_OP_CMP_LE_S, 0u,    PIR_OP_COPY,   0u, PIR_OP_COPY },
+                        [PIR_OP_FCMP_OGT - PIR_OP_FCMP_OEQ] = { PIR_OP_CMP_EQ,   1u,    PIR_OP_COPY,   0u, PIR_OP_COPY },
+                        [PIR_OP_FCMP_OGE - PIR_OP_FCMP_OEQ] = { PIR_OP_CMP_GE_S, 0u,    PIR_OP_CMP_NE, 2u, PIR_OP_AND  },
+                        [PIR_OP_FCMP_UEQ - PIR_OP_FCMP_OEQ] = { PIR_OP_CMP_EQ,   0u,    PIR_OP_CMP_EQ, 2u, PIR_OP_OR   },
+                        [PIR_OP_FCMP_UNE - PIR_OP_FCMP_OEQ] = { PIR_OP_CMP_NE,   0u,    PIR_OP_COPY,   0u, PIR_OP_COPY },
+                        [PIR_OP_FCMP_ULT - PIR_OP_FCMP_OEQ] = { PIR_OP_CMP_EQ,   0xFFu, PIR_OP_CMP_EQ, 2u, PIR_OP_OR   },
+                        [PIR_OP_FCMP_ULE - PIR_OP_FCMP_OEQ] = { PIR_OP_CMP_NE,   1u,    PIR_OP_COPY,   0u, PIR_OP_COPY },
+                        [PIR_OP_FCMP_UGT - PIR_OP_FCMP_OEQ] = { PIR_OP_CMP_GE_S, 1u,    PIR_OP_COPY,   0u, PIR_OP_COPY },
+                        [PIR_OP_FCMP_UGE - PIR_OP_FCMP_OEQ] = { PIR_OP_CMP_NE,   0xFFu, PIR_OP_COPY,   0u, PIR_OP_COPY }
+                    };
                     bool f32 = is_f32(copy.ty);
                     PirType ity = f32 ? t32 : t64;
                     PirOperand a = map_fp_operand(copy.operands[0], soft_f32, soft_f64);
                     PirOperand c = map_fp_operand(copy.operands[1], soft_f32, soft_f64);
-                    PirValueId cmp = emit_call2(mod, fi, b, &new_insts,
+                    PirValueId cmp = emit_call2(mod, fi, b, &new_insts, &hcache,
                                                 f32 ? "__pir_fcmp_sf" : "__pir_fcmp_df",
                                                 ity, t8, a, c, ln, lc, PIR_INVALID_ID, diag);
                     if (cmp == PIR_INVALID_ID) {
@@ -351,43 +456,18 @@ bool pir_legalize_soft_float(PirModule *mod, const PirTargetSpec *target, PirDia
                     }
                     PirFunction *fn = &mod->funcs.data[fi];
                     PirOperand cv = pir_op_val(cmp, t8);
-                    PirOperand cm1 = pir_op_imm_i(0xFFu, false, t8); /* -1 */
-                    PirOperand c0  = pir_op_imm_i(0u, false, t8);
-                    PirOperand c1  = pir_op_imm_i(1u, false, t8);
-                    PirOperand c2  = pir_op_imm_i(2u, false, t8);
                     PirValueId res = copy.results[0];
-                    if (copy.op == PIR_OP_FCMP_OEQ) {
-                        pir_lower_emit_bin(mod, fn, b, &new_insts, PIR_OP_CMP_EQ, t8, 0u, cv, c0, ln, lc, res);
-                    } else if (copy.op == PIR_OP_FCMP_OLT) {
-                        pir_lower_emit_bin(mod, fn, b, &new_insts, PIR_OP_CMP_EQ, t8, 0u, cv, cm1, ln, lc, res);
-                    } else if (copy.op == PIR_OP_FCMP_OLE) {
-                        pir_lower_emit_bin(mod, fn, b, &new_insts, PIR_OP_CMP_LE_S, t8, 0u, cv, c0, ln, lc, res);
-                    } else if (copy.op == PIR_OP_FCMP_OGT) {
-                        pir_lower_emit_bin(mod, fn, b, &new_insts, PIR_OP_CMP_EQ, t8, 0u, cv, c1, ln, lc, res);
-                    } else if (copy.op == PIR_OP_FCMP_OGE) {
-                        PirValueId t1 = pir_lower_emit_bin(mod, fn, b, &new_insts, PIR_OP_CMP_GE_S, t8, 0u, cv, c0, ln, lc, PIR_INVALID_ID);
-                        PirValueId t2 = pir_lower_emit_bin(mod, fn, b, &new_insts, PIR_OP_CMP_NE, t8, 0u, cv, c2, ln, lc, PIR_INVALID_ID);
-                        pir_lower_emit_bin(mod, fn, b, &new_insts, PIR_OP_AND, t8, 0u, pir_op_val(t1, t8), pir_op_val(t2, t8), ln, lc, res);
-                    } else if (copy.op == PIR_OP_FCMP_ONE) {
-                        PirValueId t1 = pir_lower_emit_bin(mod, fn, b, &new_insts, PIR_OP_CMP_NE, t8, 0u, cv, c0, ln, lc, PIR_INVALID_ID);
-                        PirValueId t2 = pir_lower_emit_bin(mod, fn, b, &new_insts, PIR_OP_CMP_NE, t8, 0u, cv, c2, ln, lc, PIR_INVALID_ID);
-                        pir_lower_emit_bin(mod, fn, b, &new_insts, PIR_OP_AND, t8, 0u, pir_op_val(t1, t8), pir_op_val(t2, t8), ln, lc, res);
-                    } else if (copy.op == PIR_OP_FCMP_UEQ) {
-                        PirValueId t1 = pir_lower_emit_bin(mod, fn, b, &new_insts, PIR_OP_CMP_EQ, t8, 0u, cv, c0, ln, lc, PIR_INVALID_ID);
-                        PirValueId t2 = pir_lower_emit_bin(mod, fn, b, &new_insts, PIR_OP_CMP_EQ, t8, 0u, cv, c2, ln, lc, PIR_INVALID_ID);
-                        pir_lower_emit_bin(mod, fn, b, &new_insts, PIR_OP_OR, t8, 0u, pir_op_val(t1, t8), pir_op_val(t2, t8), ln, lc, res);
-                    } else if (copy.op == PIR_OP_FCMP_UNE) {
-                        pir_lower_emit_bin(mod, fn, b, &new_insts, PIR_OP_CMP_NE, t8, 0u, cv, c0, ln, lc, res);
-                    } else if (copy.op == PIR_OP_FCMP_ULT) {
-                        PirValueId t1 = pir_lower_emit_bin(mod, fn, b, &new_insts, PIR_OP_CMP_EQ, t8, 0u, cv, cm1, ln, lc, PIR_INVALID_ID);
-                        PirValueId t2 = pir_lower_emit_bin(mod, fn, b, &new_insts, PIR_OP_CMP_EQ, t8, 0u, cv, c2, ln, lc, PIR_INVALID_ID);
-                        pir_lower_emit_bin(mod, fn, b, &new_insts, PIR_OP_OR, t8, 0u, pir_op_val(t1, t8), pir_op_val(t2, t8), ln, lc, res);
-                    } else if (copy.op == PIR_OP_FCMP_ULE) {
-                        pir_lower_emit_bin(mod, fn, b, &new_insts, PIR_OP_CMP_NE, t8, 0u, cv, c1, ln, lc, res);
-                    } else if (copy.op == PIR_OP_FCMP_UGT) {
-                        pir_lower_emit_bin(mod, fn, b, &new_insts, PIR_OP_CMP_GE_S, t8, 0u, cv, c1, ln, lc, res);
-                    } else { /* PIR_OP_FCMP_UGE */
-                        pir_lower_emit_bin(mod, fn, b, &new_insts, PIR_OP_CMP_NE, t8, 0u, cv, cm1, ln, lc, res);
+                    uint32_t fidx = (uint32_t)(copy.op - PIR_OP_FCMP_OEQ);
+                    if (FCMP_TAB[fidx].comb == PIR_OP_COPY) {
+                        pir_lower_emit_bin(mod, fn, b, &new_insts, FCMP_TAB[fidx].cmp1, t8, 0u,
+                                           cv, pir_op_imm_i(FCMP_TAB[fidx].imm1, false, t8), ln, lc, res);
+                    } else {
+                        PirValueId t1 = pir_lower_emit_bin(mod, fn, b, &new_insts, FCMP_TAB[fidx].cmp1, t8, 0u,
+                                                           cv, pir_op_imm_i(FCMP_TAB[fidx].imm1, false, t8), ln, lc, PIR_INVALID_ID);
+                        PirValueId t2 = pir_lower_emit_bin(mod, fn, b, &new_insts, FCMP_TAB[fidx].cmp2, t8, 0u,
+                                                           cv, pir_op_imm_i(FCMP_TAB[fidx].imm2, false, t8), ln, lc, PIR_INVALID_ID);
+                        pir_lower_emit_bin(mod, fn, b, &new_insts, FCMP_TAB[fidx].comb, t8, 0u,
+                                           pir_op_val(t1, t8), pir_op_val(t2, t8), ln, lc, res);
                     }
                     continue;
                 }
@@ -423,9 +503,9 @@ bool pir_legalize_soft_float(PirModule *mod, const PirTargetSpec *target, PirDia
 
                     PirValueId is_nan = PIR_INVALID_ID, too_lo = PIR_INVALID_ID, too_hi = PIR_INVALID_ID;
                     if (is_trp || is_sat) {
-                        PirValueId cn = emit_call2(mod, fi, b, &new_insts, cmp_fn, fity, t8, src, src, ln, lc, PIR_INVALID_ID, diag);
-                        PirValueId cl = emit_call2(mod, fi, b, &new_insts, cmp_fn, fity, t8, src, pir_op_imm_i(bmin, false, fity), ln, lc, PIR_INVALID_ID, diag);
-                        PirValueId ch = emit_call2(mod, fi, b, &new_insts, cmp_fn, fity, t8, src, pir_op_imm_i(bmax, false, fity), ln, lc, PIR_INVALID_ID, diag);
+                        PirValueId cn = emit_call2(mod, fi, b, &new_insts, &hcache, cmp_fn, fity, t8, src, src, ln, lc, PIR_INVALID_ID, diag);
+                        PirValueId cl = emit_call2(mod, fi, b, &new_insts, &hcache, cmp_fn, fity, t8, src, pir_op_imm_i(bmin, false, fity), ln, lc, PIR_INVALID_ID, diag);
+                        PirValueId ch = emit_call2(mod, fi, b, &new_insts, &hcache, cmp_fn, fity, t8, src, pir_op_imm_i(bmax, false, fity), ln, lc, PIR_INVALID_ID, diag);
                         if (cn == PIR_INVALID_ID || cl == PIR_INVALID_ID || ch == PIR_INVALID_ID) {
                             PIR_VEC_FREE(&new_insts); PIR_VEC_FREE(&aliases); free(val_fp_kind);
                             return false;
@@ -455,7 +535,7 @@ bool pir_legalize_soft_float(PirModule *mod, const PirTargetSpec *target, PirDia
 
                     bool need_trunc = (dsc == PIR_SCALAR_I8 || dsc == PIR_SCALAR_I16);
                     PirValueId raw_dst = (!is_sat && !need_trunc) ? copy.results[0] : PIR_INVALID_ID;
-                    PirValueId raw = emit_call1(mod, fi, b, &new_insts, fix_fn, fity, wty, src,
+                    PirValueId raw = emit_call1(mod, fi, b, &new_insts, &hcache, fix_fn, fity, wty, src,
                                                 ln, lc, raw_dst, diag);
                     if (raw == PIR_INVALID_ID) {
                         PIR_VEC_FREE(&new_insts); PIR_VEC_FREE(&aliases); free(val_fp_kind);
@@ -1064,6 +1144,34 @@ static bool bt_has_f16(const PirBranchTarget *bt) {
     return false;
 }
 
+static bool inst_has_f16(const PirInst *ins, uint32_t orig_vals, const uint8_t *was_f16) {
+    if (is_f16(ins->ty)) return true;
+    for (uint32_t k = 0u; k < ins->operand_count; ++k) {
+        if (is_f16(ins->operands[k].type)) return true;
+        if (was_f16 && ins->operands[k].kind == PIR_OPER_VAL &&
+            ins->operands[k].u.val < orig_vals && was_f16[ins->operands[k].u.val] != 0u) {
+            return true;
+        }
+    }
+    if (was_f16) {
+        uint32_t rc = pir_inst_result_count(ins);
+        for (uint32_t r = 0u; r < rc; ++r) {
+            PirValueId rv = pir_inst_result(ins, r);
+            if (rv < orig_vals && was_f16[rv] != 0u) return true;
+        }
+    }
+    if (ins->op == PIR_OP_JMP || ins->op == PIR_OP_BR || ins->op == PIR_OP_SWITCH) {
+        if (bt_has_f16(&ins->targets[0])) return true;
+        if (ins->op == PIR_OP_BR && bt_has_f16(&ins->targets[1])) return true;
+        if (ins->op == PIR_OP_SWITCH) {
+            for (uint32_t c = 0u; c < ins->switch_case_count; ++c) {
+                if (bt_has_f16(&ins->switch_cases[c].target)) return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool pir_legalize_f16(PirModule *mod, const PirTargetSpec *target, PirDiag *diag) {
     (void)diag;
     bool cabi_f16_fp = pir_target_cabi_f16_in_fp_reg(target);
@@ -1203,6 +1311,17 @@ bool pir_legalize_f16(PirModule *mod, const PirTargetSpec *target, PirDiag *diag
         if (!fn->is_defined || fn->naked_asm != NULL) continue;
 
         uint32_t orig_vals = fn->values.len;
+        bool fn_has_f16 = false;
+        for (uint32_t v = 0u; v < orig_vals; ++v) {
+            if (is_f16(fn->values.data[v].type)) { fn_has_f16 = true; break; }
+        }
+        if (!fn_has_f16) {
+            for (uint32_t i = 0u; i < fn->insts.len; ++i) {
+                if (inst_has_f16(&fn->insts.data[i], 0u, NULL)) { fn_has_f16 = true; break; }
+            }
+        }
+        if (!fn_has_f16) continue;
+
         uint8_t *was_f16 = (uint8_t *)calloc(orig_vals + 1u, 1u);
         if (!was_f16) abort();
         for (uint32_t v = 0u; v < orig_vals; ++v) {
@@ -1230,8 +1349,18 @@ bool pir_legalize_f16(PirModule *mod, const PirTargetSpec *target, PirDiag *diag
         }
 
         for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
-            PirInstIdVec out = {0};
             uint32_t old_len = fn->blocks.data[b].insts.len;
+            bool blk_has_f16 = false;
+            for (uint32_t j = 0u; j < old_len; ++j) {
+                if (inst_has_f16(&fn->insts.data[fn->blocks.data[b].insts.data[j]], orig_vals, was_f16)) {
+                    blk_has_f16 = true;
+                    break;
+                }
+            }
+            if (!blk_has_f16) continue;
+
+            PirInstIdVec out = {0};
+            pir_inst_vec_reserve(&out, old_len);
             for (uint32_t j = 0u; j < old_len; ++j) {
                 PirInstId iid = fn->blocks.data[b].insts.data[j];
                 PirInst copy  = fn->insts.data[iid];

@@ -2481,12 +2481,12 @@ static void emit_inst(T1AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
  * Safe on ARMv6-M because `mov rd, rm` preserves APSR flags. */
 static bool t1_try_emit_phi_backedge(T1AsmCtx *ctx, const PirModule *mod, const MFunc *mf,
                                      const MBlock *blk, uint32_t b, uint32_t next_live,
-                                     const uint32_t *live_in, uint32_t j, uint32_t nxt,
+                                     const uint64_t *live_in, uint32_t j, uint32_t nxt,
                                      uint8_t *skip, PirDwarfLocState *loc_st) {
     uint32_t ninst = blk->insts.len;
     const MInst *ins = &blk->insts.data[j];
     uint8_t tgt_idx = 0u;
-    if (!t1_is_cond_br(ins->op, &tgt_idx) || ins->op_count <= tgt_idx ||
+    if (!arm_is_cond_br(ins->op, &tgt_idx) || ins->op_count <= tgt_idx ||
         ins->ops[tgt_idx].kind != MOP_BLOCK) {
         return false;
     }
@@ -2630,8 +2630,8 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
     ctx->lit_est_bytes     = 0u;
     ctx->cur_emitted_bytes = 0u;
 
-    uint32_t ret_live = t1_ret_live_mask(mf);
-    uint32_t *live_in = t1_compute_live_in(mf, ret_live);
+    uint64_t ret_live = arm_ret_live_mask(mf);
+    uint64_t *live_in = arm_compute_live_in(mf, ret_live);
     ctx->saved_lo_mask = 0u;
     ctx->has_fixed_fp  = t1_check_fixed_fp(mf, &ctx->saved_lo_mask);
 
@@ -2711,7 +2711,7 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
         }
 
         /* Compute exact live_after[j] for every instruction in this block. */
-        uint32_t live = 0u;
+        uint64_t live = 0u;
         for (uint32_t s = 0u; s < blk->succs.len; ++s) {
             uint32_t sb = blk->succs.data[s];
             if (sb < nb) live |= live_in[sb];
@@ -2726,8 +2726,8 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
                     if (jt->targets[k] < nb) live |= live_in[jt->targets[k]];
                 }
             }
-            live_after[j] = live;
-            live = t1_live_step_inst(ins, live, ret_live);
+            live_after[j] = (uint32_t)(live & 0xFFFFu);
+            live = arm_live_step_inst(ins, live, ret_live);
         }
 
         for (uint32_t j = 0u; j < ninst; ++j) {
@@ -2758,7 +2758,7 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
             }
 
             /* 1. Dead pure instruction elimination (when dst is not live after j). */
-            if (t1_is_pure_def_op(ins->op) &&
+            if (arm_is_pure_def_op(ins->op) &&
                 !((ins->op == MI_T2_ADD || ins->op == MI_T2_SUB) &&
                   (ins->aux_id == 6u || ins->aux_id == 8u)) &&
                 ins->op_count >= 1u &&
@@ -3426,7 +3426,7 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
                         emit_inst(ctx, mf, &f_ins);
                         ctx->cur_live_after = live_after[j + 1u];
                         uint8_t btgt = 0u;
-                        if (t1_is_cond_br(f_nxt.op, &btgt) && j + 2u < ninst && !skip[j + 2u] &&
+                        if (arm_is_cond_br(f_nxt.op, &btgt) && j + 2u < ninst && !skip[j + 2u] &&
                             blk->insts.data[j + 2u].op == MI_T2_B && j + 3u == ninst) {
                             uint32_t t_true  = redir_blk(ctx, f_nxt.ops[btgt].u.block_id);
                             uint32_t t_false = redir_blk(ctx, blk->insts.data[j + 2u].ops[0].u.block_id);
@@ -3653,7 +3653,7 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
                             ctx->cur_live_after = live_after[j + 2u];
                             pir_asm_emit_dwarf_loc(out, mod, mf->pir_fn, &loc_st, cons->loc_idx);
                             uint8_t btgt = 0u;
-                            if (t1_is_cond_br(f_cons.op, &btgt) && j + 3u < ninst && !skip[j + 3u] &&
+                            if (arm_is_cond_br(f_cons.op, &btgt) && j + 3u < ninst && !skip[j + 3u] &&
                                 blk->insts.data[j + 3u].op == MI_T2_B && j + 4u == ninst) {
                                 uint32_t t_true  = redir_blk(ctx, f_cons.ops[btgt].u.block_id);
                                 uint32_t t_false = redir_blk(ctx, blk->insts.data[j + 3u].ops[0].u.block_id);
@@ -3683,7 +3683,7 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
                         ctx->cur_live_after = live_after[j + 1u];
                         pir_asm_emit_dwarf_loc(out, mod, mf->pir_fn, &loc_st, nxt->loc_idx);
                         uint8_t btgt = 0u;
-                        if (t1_is_cond_br(f_nxt.op, &btgt) && j + 2u < ninst && !skip[j + 2u] &&
+                        if (arm_is_cond_br(f_nxt.op, &btgt) && j + 2u < ninst && !skip[j + 2u] &&
                             blk->insts.data[j + 2u].op == MI_T2_B && j + 3u == ninst) {
                             uint32_t t_true  = redir_blk(ctx, f_nxt.ops[btgt].u.block_id);
                             uint32_t t_false = redir_blk(ctx, blk->insts.data[j + 2u].ops[0].u.block_id);
@@ -3736,7 +3736,7 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
              *    - Branch inversion (`b<cc> exit; b loop` -> `b<!cc> loop; [b exit]`)
              *    - Fallthrough elimination (`b<cc> next_live; b other` -> `b<!cc> other`) */
             uint8_t br_tgt_idx = 0u;
-            if (t1_is_cond_br(ins->op, &br_tgt_idx)) {
+            if (arm_is_cond_br(ins->op, &br_tgt_idx)) {
                 uint32_t nxt_idx = j + 1u;
                 while (nxt_idx < ninst && skip[nxt_idx]) nxt_idx++;
 

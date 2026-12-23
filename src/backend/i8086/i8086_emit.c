@@ -81,25 +81,13 @@ static const char *r8h_name(uint8_t r) {
 }
 
 static uint8_t cc_code(MCond c) {
-    switch (c) {
-        case MCOND_VS: return 0x0u;
-        case MCOND_VC: return 0x1u;
-        case MCOND_CC: return 0x2u;
-        case MCOND_CS: return 0x3u;
-        case MCOND_EQ: return 0x4u;
-        case MCOND_NE: return 0x5u;
-        case MCOND_LS: return 0x6u;
-        case MCOND_HI: return 0x7u;
-        case MCOND_MI: return 0x8u;
-        case MCOND_PL: return 0x9u;
-        case MCOND_P:  return 0xAu;
-        case MCOND_NP: return 0xBu;
-        case MCOND_LT: return 0xCu;
-        case MCOND_GE: return 0xDu;
-        case MCOND_LE: return 0xEu;
-        case MCOND_GT: return 0xFu;
-    }
-    return 0x4u;
+    static const uint8_t T[16] = {
+        [MCOND_VS] = 0x0u, [MCOND_VC] = 0x1u, [MCOND_CC] = 0x2u, [MCOND_CS] = 0x3u,
+        [MCOND_EQ] = 0x4u, [MCOND_NE] = 0x5u, [MCOND_LS] = 0x6u, [MCOND_HI] = 0x7u,
+        [MCOND_MI] = 0x8u, [MCOND_PL] = 0x9u, [MCOND_P]  = 0xAu, [MCOND_NP] = 0xBu,
+        [MCOND_LT] = 0xCu, [MCOND_GE] = 0xDu, [MCOND_LE] = 0xEu, [MCOND_GT] = 0xFu,
+    };
+    return T[(uint32_t)c & 15u];
 }
 
 static const char *cc_mnem(uint8_t cc) {
@@ -1079,26 +1067,12 @@ static bool i8086_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
         }
     } else {
         const PirFunction *fn = mf->pir_fn;
-        uint32_t sec;
-        if (fn->section && fn->section[0]) {
-            sec = pir_obj_get_custom_section(c->obj, fn->section, true, false, false, false);
-        } else {
-            /* Emit each function in its own .text.<name> section for pirld --gc-sections. */
-            size_t nlen = strlen(fn->name);
-            char *sec_name = (char *)malloc(nlen + 8u);
-            if (!sec_name) abort();
-            memcpy(sec_name, ".text.", 6u);
-            memcpy(sec_name + 6u, fn->name, nlen + 1u);
-            sec = pir_obj_get_custom_section(c->obj, sec_name, true, false, false, false);
-            free(sec_name);
-        }
+        uint32_t sec = pir_obj_begin_func_section(c->obj, fn, true, 1u);
         if (c->obj->secs[sec].len == 0u) c->obj->secs[sec].align = 2u;
         c->cur_sec = sec;
         uint64_t fn_start = cur_pos(c);
-        PirObjSymBind bind = (fn->linkage == PIR_LINK_INTERNAL) ? PIR_SYM_LOCAL
-                           : (fn->linkage == PIR_LINK_WEAK)     ? PIR_SYM_WEAK
-                                                                : PIR_SYM_GLOBAL;
-        uint32_t fn_sym = pir_obj_define_sym(c->obj, fn->name, false, sec, fn_start, 0u, bind, PIR_SYM_FUNC);
+        uint32_t fn_sym = pir_obj_define_sym(c->obj, fn->name, false, sec, fn_start, 0u,
+                                             pir_obj_bind_from_linkage(fn->linkage), PIR_SYM_FUNC);
         char lfn_name[64];
         snprintf(lfn_name, sizeof(lfn_name), ".Lfn86_%u", mf->fn_index);
         uint32_t lfn_sym = pir_obj_define_sym(c->obj, lfn_name, true, sec, fn_start, 0u, PIR_SYM_LOCAL, PIR_SYM_NOTYPE);

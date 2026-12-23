@@ -6,6 +6,7 @@
 #include "target/target.h"
 #include "target/abi.h"
 #include "lower/lower.h"
+#include "opt/opt.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -24,137 +25,673 @@
 #define OS_DFLY   OS_BIT(PIR_OS_DRAGONFLY)
 #define OS_BSDS   (OS_FBSD | OS_OBSD | OS_NBSD)
 
+/* Core ISA / backend capability flags on PirArchDesc.cap_flags */
+enum {
+    CAP_BE         = 1u << 0,
+    CAP_BARE       = 1u << 1,
+    CAP_MUL_WIDE   = 1u << 2,
+    CAP_ADD_CARRY  = 1u << 3,
+    CAP_OVF_OPS    = 1u << 4,
+    CAP_BITOPS     = 1u << 5,
+    CAP_HW_FP      = 1u << 6,
+    CAP_HW_DIV     = 1u << 7,
+    CAP_TRAP_IF    = 1u << 8,
+    CAP_TAILCALL   = 1u << 9,
+    CAP_FABS_FSQRT = 1u << 10,
+    CAP_FMA        = 1u << 11,
+    CAP_VEC_FMA    = 1u << 12,
+    CAP_ROUND_FP   = 1u << 13,
+    CAP_FMIN_FMAX  = 1u << 14,
+    CAP_ROT        = 1u << 15,
+    CAP_BITREV     = 1u << 16,
+    CAP_FAST_UNAL  = 1u << 17,
+    CAP_POPCNT64   = 1u << 18,
+    CAP_VEC_FABS   = 1u << 19,
+    CAP_NO_VEC_F32 = 1u << 20,
+    CAP_NO_CMOV    = 1u << 21,
+    CAP_NO_MUL32   = 1u << 22
+};
+
+/* ABI / optimizer / lowering property flags on PirArchDesc.opt_flags */
+enum {
+    OPT_BYVAL_SIZE        = 1u << 0,
+    OPT_SRET_X8           = 1u << 1,
+    OPT_SRET_RAX          = 1u << 2,
+    OPT_SEXT_I32          = 1u << 3,
+    OPT_SIGNED_I32_CMP    = 1u << 4,
+    OPT_ADDR_HOIST        = 1u << 5,
+    OPT_SCALED_MEM        = 1u << 6,
+    OPT_BASE_IDX_DISP     = 1u << 7,
+    OPT_FREE_SUB0         = 1u << 8,
+    OPT_EXT_I32           = 1u << 9,
+    OPT_SHARED_JTABLE     = 1u << 10,
+    OPT_GROUP_WORDS       = 1u << 11,
+    OPT_BYTE_PTR_IV_SR    = 1u << 12,
+    OPT_NO_FUNC_RELOC_OFF = 1u << 13
+};
+
+enum {
+    SWF_UNSIGNED = 1u << 0,
+    SWF_I64      = 1u << 1,
+    SWF_NO_EARGS = 1u << 2
+};
+
+typedef enum {
+    TLS_NONE = 0,
+    TLS_NON_BARE,
+    TLS_ALWAYS
+} PirTlsMode;
+
+typedef enum {
+    STORE_IMM_NONE = 0,
+    STORE_IMM_ZERO,
+    STORE_IMM_I16,
+    STORE_IMM_I32
+} PirStoreImmMode;
+
+typedef enum {
+    MEM_DISP_NONE = 0,
+    MEM_DISP_RANGE,
+    MEM_DISP_ARM64,
+    MEM_DISP_THUMB2,
+    MEM_DISP_ARM32,
+    MEM_DISP_SCALED,
+    MEM_DISP_AVR
+} PirMemDispKind;
+
 typedef struct {
-    PirArch  arch;
-    uint32_t valid_os_mask;
-    uint8_t  ptr_bytes;
-    uint8_t  va_list_size;
-    uint8_t  va_list_align;
-    uint16_t max_simd_bits;
-    uint8_t  max_int_bits;
-    uint8_t  alloc_gpr;
-    uint8_t  alloc_fpr;
-    bool     is_big_endian;
-    bool     allow_bare_shorthand;
-    bool     has_mul_wide;
-    bool     has_add_carry;
-    bool     has_ovf_ops;
-    bool     has_bitops;
-    bool     has_switch;
-    bool     has_hw_fp;
-    bool     has_hw_div;
-    const char *canon_arch;
-    const char *rt_arch;
+    PirMemDispKind kind;
+    int32_t        min_off;
+    int32_t        max_off;
+} PirMemDispCfg;
+
+typedef struct {
+    uint16_t max_span;
+    uint16_t large_span;
+    uint8_t  mul_small;
+    uint8_t  mul_large;
+    uint8_t  add_small;
+    uint8_t  add_large;
+    uint8_t  flags;
+} PirSwitchCfg;
+
+typedef bool (*PirAbiParamFn)(const PirModule *mod, const PirTargetSpec *target,
+                              const PirParamDecl *pd, PirAbiRegState *st,
+                              PirAbiArgInfo *out);
+typedef bool (*PirAbiRetbufFn)(const PirModule *mod, const PirTargetSpec *target,
+                               PirType agg_ty, PirAbiArgInfo *out);
+
+typedef struct {
+    PirAbiParamFn  param;
+    PirAbiRetbufFn retbuf;
+} PirAbiOps;
+
+typedef struct {
+    PirArch         arch;
+    uint32_t        valid_os_mask;
+    uint8_t         ptr_bytes;
+    uint8_t         va_list_size;
+    uint8_t         va_list_align;
+    uint16_t        max_simd_bits;
+    uint8_t         max_int_bits;
+    uint8_t         alloc_gpr;
+    uint8_t         alloc_fpr;
+    uint8_t         max_ret_regs;
+    uint8_t         abi_max_multi_ret_regs;
+    uint8_t         max_alloca_align;
+    uint8_t         readonly_addrspace;
+    uint16_t        vec_i64_mul_min_bits;
+    uint16_t        unsigned_add_sub_imm_max;
+    uint8_t         max_stride2_vec_bytes; /* 0 = no cap beyond max_simd_bits/8 */
+    PirTlsMode      tls_mode;
+    PirStoreImmMode store_imm_mode;
+    uint32_t        cap_flags;
+    uint32_t        opt_flags;
+    PirMemDispCfg   mem_disp;
+    int32_t         ptr_add_imm_min;
+    int32_t         ptr_add_imm_max;
+    PirSwitchCfg    sw_cfg;
+    PirAbiParamFn   abi_param;
+    PirAbiRetbufFn  abi_retbuf;
+    const char     *canon_arch;
+    const char     *rt_arch;
 } PirArchDesc;
 
+#define MDISP_NONE            { MEM_DISP_NONE,   0,            0 }
+#define MDISP_RANGE(lo, hi)   { MEM_DISP_RANGE,  (lo),         (hi) }
+#define MDISP_ARM64           { MEM_DISP_ARM64,  0,            0 }
+#define MDISP_THUMB2          { MEM_DISP_THUMB2, 0,            0 }
+#define MDISP_ARM32           { MEM_DISP_ARM32,  0,            0 }
+#define MDISP_SCALED(hi)      { MEM_DISP_SCALED, 0,            (hi) }
+#define MDISP_AVR             { MEM_DISP_AVR,    0,            0 }
+
+#define SWCFG_U64        { 256u,    0u,   4u,  10u, 0u, 0u, SWF_UNSIGNED | SWF_I64 }
+#define SWCFG_RV64       { 256u,    0u,   6u,  10u, 8u, 0u, SWF_I64 }
+#define SWCFG_PPC64      { 256u,    0u,   4u,  10u, 0u, 0u, SWF_I64 | SWF_NO_EARGS }
+#define SWCFG_LARGE_U32  { 256u, 1025u,   4u,  10u, 0u, 0u, SWF_UNSIGNED }
+#define SWCFG_STD32      { 256u,    0u,   4u,  10u, 0u, 0u, 0u }
+#define SWCFG_RISC32     { 128u,    0u, 128u, 128u, 0u, 0u, 0u }
+#define SWCFG_MIPS64     { 128u,    0u, 128u, 128u, 0u, 0u, SWF_I64 }
+#define SWCFG_AVR        { 128u,    0u,   3u,   3u, 0u, 0u, 0u }
+#define SWCFG_MSP430     { 256u,    0u,   4u,   4u, 2u, 2u, 0u }
+#define SWCFG_MCU_U128   { 128u,    0u,   4u,   4u, 2u, 2u, SWF_UNSIGNED }
+#define SWCFG_MCU_U85    {  85u,    0u,   4u,   4u, 2u, 2u, SWF_UNSIGNED }
+#define SWCFG_MCU_U256   { 256u,    0u,   4u,   4u, 2u, 2u, SWF_UNSIGNED }
+
 static const PirArchDesc ARCH_TABLE[] = {
-    /* Tier-1 64-bit */
-    { PIR_ARCH_X86_64, OS_LIN | OS_MAC | OS_WIN | OS_UEFI | OS_BSDS | OS_DFLY | OS_BARE,
-      8u, 24u, 8u, 128u, 64u, 12u, 14u, false, false, true, true, true, true, true, true, true,
-      "x86_64", "" },
-    { PIR_ARCH_ARM64,  OS_LIN | OS_MAC | OS_WIN | OS_UEFI | OS_BSDS | OS_BARE,
-      8u, 32u, 8u, 128u, 64u, 25u, 29u, false, false, true, true, true, true, true, true, true,
-      "aarch64", "" },
-
-    /* Unix / Workstation 64-bit */
-    { PIR_ARCH_RV64,   OS_LIN | OS_BSDS | OS_BARE,
-      8u, 8u, 8u, 0u, 64u, 23u, 29u, false, false, true, false, true, false, true, true, true,
-      "riscv64", "runtime/pir_rt_rv64.c" },
-    { PIR_ARCH_PPC64,  OS_LIN | OS_FBSD | OS_OBSD | OS_BARE,
-      8u, 8u, 8u, 128u, 64u, 24u, 28u, false, true, true, false, false, true, true, true, true,
-      "powerpc64le", "runtime/pir_rt_ppc64.c" },
-    { PIR_ARCH_SPARC64, OS_LIN | OS_BSDS | OS_BARE,
-      8u, 8u, 8u, 0u, 64u, 17u, 13u, true, true, false, false, false, false, true, true, true,
-      "sparc64", "runtime/pir_rt_sparc64.c" },
-    { PIR_ARCH_MIPS64, OS_LIN | OS_BSDS | OS_BARE,
-      8u, 8u, 8u, 0u, 64u, 19u, 28u, true, true, true, false, false, true, true, true, true,
-      "mips64", "runtime/pir_rt_mips64.c" },
-    { PIR_ARCH_LOONGARCH64, OS_LIN | OS_OBSD | OS_BARE,
-      8u, 8u, 8u, 128u, 64u, 21u, 25u, false, true, true, false, true, false, true, true, true,
-      "loongarch64", "runtime/pir_rt_loongarch64.c" },
-    { PIR_ARCH_S390X,  OS_LIN | OS_BARE,
-      8u, 32u, 8u, 128u, 64u, 10u, 13u, true, true, true, false, false, true, true, true, true,
-      "s390x", "runtime/pir_rt_s390x.c" },
-
-    /* Unix / Embedded 32-bit */
-    { PIR_ARCH_I386,   OS_LIN | OS_BSDS | OS_BARE,
-      4u, 4u, 4u, 0u, 32u, 4u, 5u, false, false, true, true, true, true, true, true, true,
-      "i386", "runtime/pir_rt_i386.c" },
-    { PIR_ARCH_ARM32,  OS_LIN | OS_BSDS | OS_BARE,
-      4u, 4u, 4u, 0u, 32u, 9u, 13u, false, false, true, false, false, true, true, true, true,
-      "armv7", "runtime/pir_rt_arm32.c" },
-    { PIR_ARCH_THUMB2, OS_LIN | OS_BARE,
-      4u, 4u, 4u, 0u, 32u, 10u, 13u, false, false, true, false, true, true, true, false, true,
-      "thumbv7em", "runtime/pir_rt_thumb2.c" },
-    { PIR_ARCH_RV32,   OS_LIN | OS_NBSD | OS_BARE,
-      4u, 4u, 4u, 0u, 32u, 23u, 29u, false, false, true, false, true, false, true, true, true,
-      "riscv32", "runtime/pir_rt_rv32.c" },
-    { PIR_ARCH_PPC32,  OS_LIN | OS_BSDS | OS_BARE,
-      4u, 12u, 4u, 0u, 32u, 24u, 28u, true, false, true, false, false, true, true, true, true,
-      "powerpc", "runtime/pir_rt_ppc32.c" },
-    { PIR_ARCH_MIPS32, OS_LIN | OS_FBSD | OS_NBSD | OS_BARE,
-      4u, 4u, 4u, 0u, 32u, 19u, 13u, true, true, true, false, false, true, true, true, true,
-      "mips", "runtime/pir_rt_mips32.c" },
-    { PIR_ARCH_SPARC32, OS_LIN | OS_NBSD | OS_BARE,
-      4u, 4u, 4u, 0u, 32u, 17u, 13u, true, true, true, false, false, false, true, true, true,
-      "sparc", "runtime/pir_rt_sparc32.c" },
-    { PIR_ARCH_M68K,   OS_LIN | OS_NBSD | OS_BARE,
-      4u, 4u, 4u, 0u, 32u, 5u, 5u, true, true, true, false, false, false, true, true, true,
-      "m68k", "runtime/pir_rt_m68k.pir" },
-    { PIR_ARCH_XTENSA, OS_LIN | OS_BARE,
-      4u, 4u, 4u, 0u, 32u, 9u, 0u, false, true, false, false, false, false, true, false, true,
-      "xtensa", "runtime/pir_rt_xtensa.pir" },
-
-    /* Bare-metal-only MCUs */
-    { PIR_ARCH_RV32EC, OS_BARE,
-      4u, 4u, 4u, 0u, 32u, 7u, 0u, false, true, false, false, false, false, true, false, false,
-      "riscv32ec", "runtime/pir_rt_rv32ec.c" },
-    { PIR_ARCH_THUMB1, OS_BARE,
-      4u, 4u, 4u, 0u, 32u, 7u, 0u, false, true, false, false, true, false, true, false, false,
-      "thumbv6m", "runtime/pir_rt_thumb1.c" },
-    { PIR_ARCH_AVR,    OS_BARE,
-      2u, 2u, 1u, 0u, 16u, 11u, 0u, false, true, true, false, false, false, true, false, false,
-      "avr", "runtime/pir_rt_avr.c" },
-    { PIR_ARCH_MSP430, OS_BARE,
-      2u, 2u, 2u, 0u, 16u, 8u, 0u, false, true, false, false, false, false, true, false, false,
-      "msp430", "runtime/pir_rt_msp430.c" },
-    { PIR_ARCH_PIC18,  OS_BARE,
-      2u, 2u, 2u, 0u, 16u, 8u, 0u, false, true, true, false, false, false, true, false, false,
-      "pic18", "runtime/pir_rt_pic.pir" },
-    { PIR_ARCH_PIC16,  OS_BARE,
-      2u, 2u, 2u, 0u, 16u, 8u, 0u, false, true, false, false, false, false, true, false, false,
-      "pic16", "runtime/pir_rt_pic.pir" },
-    { PIR_ARCH_I8051,  OS_BARE,
-      2u, 2u, 2u, 0u, 16u, 11u, 0u, false, true, true, false, false, false, true, false, false,
-      "i8051", "runtime/pir_rt_i8051.pir" },
-    { PIR_ARCH_Z80,    OS_BARE,
-      2u, 2u, 2u, 0u, 16u, 10u, 0u, false, true, false, false, false, false, true, false, false,
-      "z80", "runtime/pir_rt_z80.pir" },
-    { PIR_ARCH_STM8,   OS_BARE,
-      2u, 2u, 2u, 0u, 16u, 11u, 0u, true, true, true, false, false, false, true, false, true,
-      "stm8", "runtime/pir_rt_stm8.pir" },
-    { PIR_ARCH_MOS6502,  OS_BARE,
-      2u, 2u, 2u, 0u, 16u, 11u, 0u, false, true, false, false, false, false, true, false, false,
-      "mos6502", "runtime/pir_rt_mos65.pir" },
-    { PIR_ARCH_MOS65C02, OS_BARE,
-      2u, 2u, 2u, 0u, 16u, 11u, 0u, false, true, false, false, false, false, true, false, false,
-      "mos65c02", "runtime/pir_rt_mos65.pir" },
-    { PIR_ARCH_MOS65816, OS_BARE,
-      2u, 2u, 2u, 0u, 16u, 11u, 0u, false, true, false, false, false, false, true, false, false,
-      "mos65816", "runtime/pir_rt_mos65.pir" },
-    { PIR_ARCH_I8086,    OS_BARE,
-      2u, 2u, 2u, 0u, 16u, 4u, 0u, false, true, true, true, true, false, true, false, true,
-      "i8086", "runtime/pir_rt_mcu16.pir" },
-    { PIR_ARCH_PIC24,    OS_BARE,
-      2u, 2u, 2u, 0u, 16u, 10u, 0u, false, true, true, false, false, true, true, false, true,
-      "pic24", "runtime/pir_rt_mcu16.pir" },
+    [PIR_ARCH_X86_64] = {
+        .arch = PIR_ARCH_X86_64,
+        .valid_os_mask = OS_LIN | OS_MAC | OS_WIN | OS_UEFI | OS_BSDS | OS_DFLY | OS_BARE,
+        .ptr_bytes = 8u, .va_list_size = 24u, .va_list_align = 8u,
+        .max_simd_bits = 128u, .max_int_bits = 64u, .alloc_gpr = 12u, .alloc_fpr = 14u,
+        .max_ret_regs = 2u, .abi_max_multi_ret_regs = 2u, .max_alloca_align = 16u,
+        .vec_i64_mul_min_bits = 512u, .max_stride2_vec_bytes = 32u,
+        .tls_mode = TLS_ALWAYS, .store_imm_mode = STORE_IMM_I32,
+        .cap_flags = CAP_MUL_WIDE | CAP_ADD_CARRY | CAP_OVF_OPS | CAP_BITOPS |
+                     CAP_HW_FP | CAP_HW_DIV | CAP_TRAP_IF | CAP_TAILCALL |
+                     CAP_FABS_FSQRT | CAP_ROT | CAP_FAST_UNAL | CAP_VEC_FABS,
+        .opt_flags = OPT_BYVAL_SIZE | OPT_SRET_RAX | OPT_SCALED_MEM |
+                     OPT_BASE_IDX_DISP | OPT_FREE_SUB0 | OPT_SHARED_JTABLE,
+        .mem_disp = MDISP_RANGE(-(1 << 28), 1 << 28),
+        .ptr_add_imm_min = INT32_MIN, .ptr_add_imm_max = INT32_MAX,
+        .sw_cfg = SWCFG_U64,
+        .abi_param = pir_abi_sysv_x64_param, .abi_retbuf = pir_abi_sysv_x64_retbuf,
+        .canon_arch = "x86_64", .rt_arch = ""
+    },
+    [PIR_ARCH_ARM64] = {
+        .arch = PIR_ARCH_ARM64,
+        .valid_os_mask = OS_LIN | OS_MAC | OS_WIN | OS_UEFI | OS_BSDS | OS_BARE,
+        .ptr_bytes = 8u, .va_list_size = 32u, .va_list_align = 8u,
+        .max_simd_bits = 128u, .max_int_bits = 64u, .alloc_gpr = 25u, .alloc_fpr = 29u,
+        .max_ret_regs = 4u, .abi_max_multi_ret_regs = 4u, .max_alloca_align = 16u,
+        .unsigned_add_sub_imm_max = 4095u,
+        .tls_mode = TLS_ALWAYS, .store_imm_mode = STORE_IMM_NONE,
+        .cap_flags = CAP_MUL_WIDE | CAP_ADD_CARRY | CAP_OVF_OPS | CAP_BITOPS |
+                     CAP_HW_FP | CAP_HW_DIV | CAP_TRAP_IF | CAP_TAILCALL |
+                     CAP_FABS_FSQRT | CAP_FMA | CAP_VEC_FMA | CAP_ROUND_FP |
+                     CAP_FMIN_FMAX | CAP_ROT | CAP_BITREV | CAP_FAST_UNAL |
+                     CAP_POPCNT64 | CAP_VEC_FABS,
+        .opt_flags = OPT_SRET_X8 | OPT_SCALED_MEM | OPT_SHARED_JTABLE,
+        .mem_disp = MDISP_ARM64,
+        .ptr_add_imm_min = -256, .ptr_add_imm_max = 32760,
+        .sw_cfg = SWCFG_U64,
+        .abi_param = pir_abi_aapcs64_param, .abi_retbuf = pir_abi_aapcs64_retbuf,
+        .canon_arch = "aarch64", .rt_arch = ""
+    },
+    [PIR_ARCH_RV64] = {
+        .arch = PIR_ARCH_RV64,
+        .valid_os_mask = OS_LIN | OS_BSDS | OS_BARE,
+        .ptr_bytes = 8u, .va_list_size = 8u, .va_list_align = 8u,
+        .max_simd_bits = 0u, .max_int_bits = 64u, .alloc_gpr = 23u, .alloc_fpr = 29u,
+        .max_ret_regs = 2u, .abi_max_multi_ret_regs = 2u, .max_alloca_align = 16u,
+        .vec_i64_mul_min_bits = 128u,
+        .tls_mode = TLS_ALWAYS, .store_imm_mode = STORE_IMM_ZERO,
+        .cap_flags = CAP_MUL_WIDE | CAP_OVF_OPS | CAP_HW_FP | CAP_HW_DIV |
+                     CAP_FABS_FSQRT | CAP_FMA | CAP_VEC_FABS | CAP_NO_CMOV,
+        .opt_flags = OPT_SEXT_I32 | OPT_SIGNED_I32_CMP | OPT_ADDR_HOIST |
+                     OPT_FREE_SUB0 | OPT_EXT_I32 | OPT_SHARED_JTABLE,
+        .mem_disp = MDISP_RANGE(-2048, 2047),
+        .ptr_add_imm_min = -2048, .ptr_add_imm_max = 2047,
+        .sw_cfg = SWCFG_RV64,
+        .abi_param = pir_abi_riscv_param, .abi_retbuf = pir_abi_riscv_retbuf,
+        .canon_arch = "riscv64", .rt_arch = "runtime/pir_rt_rv64.c"
+    },
+    [PIR_ARCH_PPC64] = {
+        .arch = PIR_ARCH_PPC64,
+        .valid_os_mask = OS_LIN | OS_FBSD | OS_OBSD | OS_BARE,
+        .ptr_bytes = 8u, .va_list_size = 8u, .va_list_align = 8u,
+        .max_simd_bits = 128u, .max_int_bits = 64u, .alloc_gpr = 24u, .alloc_fpr = 28u,
+        .max_ret_regs = 1u, .abi_max_multi_ret_regs = 8u, .max_alloca_align = 16u,
+        .tls_mode = TLS_NON_BARE, .store_imm_mode = STORE_IMM_NONE,
+        .cap_flags = CAP_BARE | CAP_MUL_WIDE | CAP_BITOPS | CAP_HW_FP | CAP_HW_DIV |
+                     CAP_FABS_FSQRT | CAP_FMA | CAP_VEC_FMA | CAP_ROT |
+                     CAP_FAST_UNAL | CAP_POPCNT64 | CAP_VEC_FABS,
+        .opt_flags = OPT_BYVAL_SIZE | OPT_SIGNED_I32_CMP | OPT_ADDR_HOIST |
+                     OPT_FREE_SUB0 | OPT_EXT_I32 | OPT_SHARED_JTABLE | OPT_GROUP_WORDS,
+        .mem_disp = MDISP_RANGE(-32768, 32767),
+        .ptr_add_imm_min = -32768, .ptr_add_imm_max = 32767,
+        .sw_cfg = SWCFG_PPC64,
+        .abi_param = pir_abi_ppc64_param, .abi_retbuf = pir_abi_ppc64_retbuf,
+        .canon_arch = "powerpc64le", .rt_arch = "runtime/pir_rt_ppc64.c"
+    },
+    [PIR_ARCH_SPARC64] = {
+        .arch = PIR_ARCH_SPARC64,
+        .valid_os_mask = OS_LIN | OS_BSDS | OS_BARE,
+        .ptr_bytes = 8u, .va_list_size = 8u, .va_list_align = 8u,
+        .max_simd_bits = 0u, .max_int_bits = 64u, .alloc_gpr = 17u, .alloc_fpr = 13u,
+        .max_ret_regs = 1u, .abi_max_multi_ret_regs = 8u, .max_alloca_align = 16u,
+        .tls_mode = TLS_NON_BARE, .store_imm_mode = STORE_IMM_ZERO,
+        .cap_flags = CAP_BE | CAP_BARE | CAP_HW_FP | CAP_HW_DIV | CAP_FABS_FSQRT,
+        .opt_flags = OPT_SIGNED_I32_CMP | OPT_ADDR_HOIST | OPT_FREE_SUB0 |
+                     OPT_EXT_I32 | OPT_SHARED_JTABLE | OPT_GROUP_WORDS,
+        .mem_disp = MDISP_RANGE(-4096, 4091),
+        .ptr_add_imm_min = -4096, .ptr_add_imm_max = 4095,
+        .sw_cfg = SWCFG_LARGE_U32,
+        .abi_param = pir_abi_sparc64_param, .abi_retbuf = pir_abi_sparc64_retbuf,
+        .canon_arch = "sparc64", .rt_arch = "runtime/pir_rt_sparc64.c"
+    },
+    [PIR_ARCH_MIPS64] = {
+        .arch = PIR_ARCH_MIPS64,
+        .valid_os_mask = OS_LIN | OS_BSDS | OS_BARE,
+        .ptr_bytes = 8u, .va_list_size = 8u, .va_list_align = 8u,
+        .max_simd_bits = 0u, .max_int_bits = 64u, .alloc_gpr = 19u, .alloc_fpr = 28u,
+        .max_ret_regs = 1u, .abi_max_multi_ret_regs = 2u, .max_alloca_align = 16u,
+        .vec_i64_mul_min_bits = 128u,
+        .tls_mode = TLS_NON_BARE, .store_imm_mode = STORE_IMM_ZERO,
+        .cap_flags = CAP_BE | CAP_BARE | CAP_MUL_WIDE | CAP_BITOPS | CAP_HW_FP |
+                     CAP_HW_DIV | CAP_FABS_FSQRT | CAP_ROT | CAP_VEC_FABS,
+        .opt_flags = OPT_BYVAL_SIZE | OPT_SRET_RAX | OPT_SEXT_I32 | OPT_SIGNED_I32_CMP |
+                     OPT_ADDR_HOIST | OPT_FREE_SUB0 | OPT_EXT_I32 | OPT_SHARED_JTABLE,
+        .mem_disp = MDISP_RANGE(-32768, 32767),
+        .ptr_add_imm_min = -32768, .ptr_add_imm_max = 32767,
+        .sw_cfg = SWCFG_MIPS64,
+        .abi_param = pir_abi_mips64_param, .abi_retbuf = pir_abi_mips64_retbuf,
+        .canon_arch = "mips64", .rt_arch = "runtime/pir_rt_mips64.c"
+    },
+    [PIR_ARCH_LOONGARCH64] = {
+        .arch = PIR_ARCH_LOONGARCH64,
+        .valid_os_mask = OS_LIN | OS_OBSD | OS_BARE,
+        .ptr_bytes = 8u, .va_list_size = 8u, .va_list_align = 8u,
+        .max_simd_bits = 128u, .max_int_bits = 64u, .alloc_gpr = 21u, .alloc_fpr = 25u,
+        .max_ret_regs = 2u, .abi_max_multi_ret_regs = 2u, .max_alloca_align = 16u,
+        .vec_i64_mul_min_bits = 128u,
+        .tls_mode = TLS_NON_BARE, .store_imm_mode = STORE_IMM_ZERO,
+        .cap_flags = CAP_BARE | CAP_MUL_WIDE | CAP_OVF_OPS | CAP_HW_FP | CAP_HW_DIV |
+                     CAP_FABS_FSQRT | CAP_ROT | CAP_VEC_FABS | CAP_NO_CMOV,
+        .opt_flags = OPT_SEXT_I32 | OPT_SIGNED_I32_CMP | OPT_ADDR_HOIST |
+                     OPT_FREE_SUB0 | OPT_EXT_I32 | OPT_SHARED_JTABLE,
+        .mem_disp = MDISP_RANGE(-2048, 2047),
+        .ptr_add_imm_min = -2048, .ptr_add_imm_max = 2047,
+        .sw_cfg = SWCFG_RV64,
+        .abi_param = pir_abi_riscv_param, .abi_retbuf = pir_abi_riscv_retbuf,
+        .canon_arch = "loongarch64", .rt_arch = "runtime/pir_rt_loongarch64.c"
+    },
+    [PIR_ARCH_S390X] = {
+        .arch = PIR_ARCH_S390X,
+        .valid_os_mask = OS_LIN | OS_BARE,
+        .ptr_bytes = 8u, .va_list_size = 32u, .va_list_align = 8u,
+        .max_simd_bits = 128u, .max_int_bits = 64u, .alloc_gpr = 10u, .alloc_fpr = 13u,
+        .max_ret_regs = 1u, .abi_max_multi_ret_regs = 1u, .max_alloca_align = 8u,
+        .tls_mode = TLS_NON_BARE, .store_imm_mode = STORE_IMM_NONE,
+        .cap_flags = CAP_BE | CAP_BARE | CAP_MUL_WIDE | CAP_BITOPS | CAP_HW_FP |
+                     CAP_HW_DIV | CAP_FABS_FSQRT | CAP_FMA | CAP_VEC_FMA | CAP_ROT |
+                     CAP_FAST_UNAL | CAP_POPCNT64 | CAP_VEC_FABS | CAP_NO_VEC_F32,
+        .opt_flags = OPT_SIGNED_I32_CMP | OPT_FREE_SUB0 | OPT_EXT_I32 | OPT_SHARED_JTABLE,
+        .mem_disp = MDISP_RANGE(-524288, 524287),
+        .ptr_add_imm_min = -524288, .ptr_add_imm_max = 524287,
+        .sw_cfg = SWCFG_LARGE_U32,
+        .abi_param = pir_abi_s390x_param, .abi_retbuf = pir_abi_s390x_retbuf,
+        .canon_arch = "s390x", .rt_arch = "runtime/pir_rt_s390x.c"
+    },
+    [PIR_ARCH_I386] = {
+        .arch = PIR_ARCH_I386,
+        .valid_os_mask = OS_LIN | OS_BSDS | OS_BARE,
+        .ptr_bytes = 4u, .va_list_size = 4u, .va_list_align = 4u,
+        .max_simd_bits = 0u, .max_int_bits = 32u, .alloc_gpr = 4u, .alloc_fpr = 5u,
+        .max_ret_regs = 1u, .abi_max_multi_ret_regs = 2u, .max_alloca_align = 16u,
+        .tls_mode = TLS_ALWAYS, .store_imm_mode = STORE_IMM_I32,
+        .cap_flags = CAP_MUL_WIDE | CAP_ADD_CARRY | CAP_OVF_OPS | CAP_BITOPS |
+                     CAP_HW_FP | CAP_HW_DIV | CAP_FABS_FSQRT | CAP_ROT | CAP_FAST_UNAL,
+        .opt_flags = OPT_BYVAL_SIZE | OPT_SRET_RAX | OPT_SCALED_MEM |
+                     OPT_BASE_IDX_DISP | OPT_FREE_SUB0 | OPT_SHARED_JTABLE,
+        .mem_disp = MDISP_RANGE(-(1 << 28), 1 << 28),
+        .ptr_add_imm_min = INT32_MIN, .ptr_add_imm_max = INT32_MAX,
+        .sw_cfg = SWCFG_STD32,
+        .abi_param = pir_abi_simple_param, .abi_retbuf = pir_abi_simple_retbuf,
+        .canon_arch = "i386", .rt_arch = "runtime/pir_rt_i386.c"
+    },
+    [PIR_ARCH_ARM32] = {
+        .arch = PIR_ARCH_ARM32,
+        .valid_os_mask = OS_LIN | OS_BSDS | OS_BARE,
+        .ptr_bytes = 4u, .va_list_size = 4u, .va_list_align = 4u,
+        .max_simd_bits = 0u, .max_int_bits = 32u, .alloc_gpr = 9u, .alloc_fpr = 13u,
+        .max_ret_regs = 2u, .abi_max_multi_ret_regs = 4u, .max_alloca_align = 8u,
+        .unsigned_add_sub_imm_max = 4095u,
+        .tls_mode = TLS_ALWAYS, .store_imm_mode = STORE_IMM_NONE,
+        .cap_flags = CAP_MUL_WIDE | CAP_BITOPS | CAP_HW_FP | CAP_HW_DIV |
+                     CAP_FABS_FSQRT | CAP_ROT | CAP_FAST_UNAL,
+        .opt_flags = OPT_ADDR_HOIST | OPT_SCALED_MEM | OPT_FREE_SUB0 | OPT_GROUP_WORDS,
+        .mem_disp = MDISP_ARM32,
+        .ptr_add_imm_min = -4095, .ptr_add_imm_max = 4095,
+        .sw_cfg = SWCFG_STD32,
+        .abi_param = pir_abi_arm32_param, .abi_retbuf = pir_abi_arm32_retbuf,
+        .canon_arch = "armv7", .rt_arch = "runtime/pir_rt_arm32.c"
+    },
+    [PIR_ARCH_THUMB2] = {
+        .arch = PIR_ARCH_THUMB2,
+        .valid_os_mask = OS_LIN | OS_BARE,
+        .ptr_bytes = 4u, .va_list_size = 4u, .va_list_align = 4u,
+        .max_simd_bits = 0u, .max_int_bits = 32u, .alloc_gpr = 10u, .alloc_fpr = 13u,
+        .max_ret_regs = 2u, .abi_max_multi_ret_regs = 4u, .max_alloca_align = 8u,
+        .unsigned_add_sub_imm_max = 4095u,
+        .tls_mode = TLS_NONE, .store_imm_mode = STORE_IMM_NONE,
+        .cap_flags = CAP_MUL_WIDE | CAP_OVF_OPS | CAP_BITOPS | CAP_HW_DIV |
+                     CAP_FABS_FSQRT | CAP_FMA | CAP_ROT | CAP_FAST_UNAL,
+        .opt_flags = OPT_ADDR_HOIST | OPT_SCALED_MEM | OPT_FREE_SUB0 |
+                     OPT_GROUP_WORDS | OPT_BYTE_PTR_IV_SR,
+        .mem_disp = MDISP_THUMB2,
+        .ptr_add_imm_min = -255, .ptr_add_imm_max = 4095,
+        .sw_cfg = SWCFG_STD32,
+        .abi_param = pir_abi_arm32_param, .abi_retbuf = pir_abi_arm32_retbuf,
+        .canon_arch = "thumbv7em", .rt_arch = "runtime/pir_rt_thumb2.c"
+    },
+    [PIR_ARCH_RV32] = {
+        .arch = PIR_ARCH_RV32,
+        .valid_os_mask = OS_LIN | OS_NBSD | OS_BARE,
+        .ptr_bytes = 4u, .va_list_size = 4u, .va_list_align = 4u,
+        .max_simd_bits = 0u, .max_int_bits = 32u, .alloc_gpr = 23u, .alloc_fpr = 29u,
+        .max_ret_regs = 2u, .abi_max_multi_ret_regs = 2u, .max_alloca_align = 16u,
+        .tls_mode = TLS_ALWAYS, .store_imm_mode = STORE_IMM_ZERO,
+        .cap_flags = CAP_MUL_WIDE | CAP_OVF_OPS | CAP_HW_FP | CAP_HW_DIV |
+                     CAP_FABS_FSQRT | CAP_FMA | CAP_NO_CMOV,
+        .opt_flags = OPT_ADDR_HOIST | OPT_FREE_SUB0 | OPT_SHARED_JTABLE,
+        .mem_disp = MDISP_RANGE(-2048, 2047),
+        .ptr_add_imm_min = -2048, .ptr_add_imm_max = 2047,
+        .sw_cfg = SWCFG_RISC32,
+        .abi_param = pir_abi_riscv_param, .abi_retbuf = pir_abi_riscv_retbuf,
+        .canon_arch = "riscv32", .rt_arch = "runtime/pir_rt_rv32.c"
+    },
+    [PIR_ARCH_PPC32] = {
+        .arch = PIR_ARCH_PPC32,
+        .valid_os_mask = OS_LIN | OS_BSDS | OS_BARE,
+        .ptr_bytes = 4u, .va_list_size = 12u, .va_list_align = 4u,
+        .max_simd_bits = 0u, .max_int_bits = 32u, .alloc_gpr = 24u, .alloc_fpr = 28u,
+        .max_ret_regs = 1u, .abi_max_multi_ret_regs = 2u, .max_alloca_align = 16u,
+        .tls_mode = TLS_ALWAYS, .store_imm_mode = STORE_IMM_NONE,
+        .cap_flags = CAP_BE | CAP_MUL_WIDE | CAP_BITOPS | CAP_HW_FP | CAP_HW_DIV |
+                     CAP_FMA | CAP_ROT | CAP_NO_CMOV,
+        .opt_flags = OPT_ADDR_HOIST | OPT_FREE_SUB0 | OPT_SHARED_JTABLE,
+        .mem_disp = MDISP_RANGE(-32768, 32767),
+        .ptr_add_imm_min = -32768, .ptr_add_imm_max = 32767,
+        .sw_cfg = SWCFG_RISC32,
+        .abi_param = pir_abi_ppc32_param, .abi_retbuf = pir_abi_ppc32_retbuf,
+        .canon_arch = "powerpc", .rt_arch = "runtime/pir_rt_ppc32.c"
+    },
+    [PIR_ARCH_MIPS32] = {
+        .arch = PIR_ARCH_MIPS32,
+        .valid_os_mask = OS_LIN | OS_FBSD | OS_NBSD | OS_BARE,
+        .ptr_bytes = 4u, .va_list_size = 4u, .va_list_align = 4u,
+        .max_simd_bits = 0u, .max_int_bits = 32u, .alloc_gpr = 19u, .alloc_fpr = 13u,
+        .max_ret_regs = 1u, .abi_max_multi_ret_regs = 2u, .max_alloca_align = 16u,
+        .tls_mode = TLS_NON_BARE, .store_imm_mode = STORE_IMM_ZERO,
+        .cap_flags = CAP_BE | CAP_BARE | CAP_MUL_WIDE | CAP_BITOPS | CAP_HW_FP |
+                     CAP_HW_DIV | CAP_FABS_FSQRT | CAP_ROT,
+        .opt_flags = OPT_BYVAL_SIZE | OPT_SRET_RAX | OPT_ADDR_HOIST |
+                     OPT_FREE_SUB0 | OPT_SHARED_JTABLE,
+        .mem_disp = MDISP_RANGE(-32768, 32767),
+        .ptr_add_imm_min = -32768, .ptr_add_imm_max = 32767,
+        .sw_cfg = SWCFG_RISC32,
+        .abi_param = pir_abi_mips32_param, .abi_retbuf = pir_abi_mips32_retbuf,
+        .canon_arch = "mips", .rt_arch = "runtime/pir_rt_mips32.c"
+    },
+    [PIR_ARCH_SPARC32] = {
+        .arch = PIR_ARCH_SPARC32,
+        .valid_os_mask = OS_LIN | OS_NBSD | OS_BARE,
+        .ptr_bytes = 4u, .va_list_size = 4u, .va_list_align = 4u,
+        .max_simd_bits = 0u, .max_int_bits = 32u, .alloc_gpr = 17u, .alloc_fpr = 13u,
+        .max_ret_regs = 1u, .abi_max_multi_ret_regs = 2u, .max_alloca_align = 8u,
+        .tls_mode = TLS_NON_BARE, .store_imm_mode = STORE_IMM_ZERO,
+        .cap_flags = CAP_BE | CAP_BARE | CAP_MUL_WIDE | CAP_HW_FP | CAP_HW_DIV |
+                     CAP_FABS_FSQRT | CAP_NO_CMOV,
+        .opt_flags = OPT_SRET_X8 | OPT_ADDR_HOIST | OPT_FREE_SUB0 | OPT_SHARED_JTABLE,
+        .mem_disp = MDISP_RANGE(-4096, 4091),
+        .ptr_add_imm_min = -4096, .ptr_add_imm_max = 4095,
+        .sw_cfg = SWCFG_LARGE_U32,
+        .abi_param = pir_abi_simple_param, .abi_retbuf = pir_abi_simple_retbuf,
+        .canon_arch = "sparc", .rt_arch = "runtime/pir_rt_sparc32.c"
+    },
+    [PIR_ARCH_M68K] = {
+        .arch = PIR_ARCH_M68K,
+        .valid_os_mask = OS_LIN | OS_NBSD | OS_BARE,
+        .ptr_bytes = 4u, .va_list_size = 4u, .va_list_align = 4u,
+        .max_simd_bits = 0u, .max_int_bits = 32u, .alloc_gpr = 5u, .alloc_fpr = 5u,
+        .max_ret_regs = 1u, .abi_max_multi_ret_regs = 2u, .max_alloca_align = 4u,
+        .tls_mode = TLS_NON_BARE, .store_imm_mode = STORE_IMM_I32,
+        .cap_flags = CAP_BE | CAP_BARE | CAP_MUL_WIDE | CAP_HW_FP | CAP_HW_DIV |
+                     CAP_FABS_FSQRT | CAP_ROT | CAP_NO_CMOV,
+        .opt_flags = OPT_BYVAL_SIZE | OPT_SCALED_MEM | OPT_FREE_SUB0 | OPT_SHARED_JTABLE,
+        .mem_disp = MDISP_RANGE(-32768, 32767),
+        .ptr_add_imm_min = -32768, .ptr_add_imm_max = 32767,
+        .sw_cfg = SWCFG_LARGE_U32,
+        .abi_param = pir_abi_simple_param, .abi_retbuf = pir_abi_simple_retbuf,
+        .canon_arch = "m68k", .rt_arch = "runtime/pir_rt_m68k.pir"
+    },
+    [PIR_ARCH_XTENSA] = {
+        .arch = PIR_ARCH_XTENSA,
+        .valid_os_mask = OS_LIN | OS_BARE,
+        .ptr_bytes = 4u, .va_list_size = 4u, .va_list_align = 4u,
+        .max_simd_bits = 0u, .max_int_bits = 32u, .alloc_gpr = 9u, .alloc_fpr = 0u,
+        .max_ret_regs = 1u, .abi_max_multi_ret_regs = 4u, .max_alloca_align = 16u,
+        .tls_mode = TLS_NON_BARE, .store_imm_mode = STORE_IMM_NONE,
+        .cap_flags = CAP_BARE | CAP_HW_DIV,
+        .opt_flags = OPT_FREE_SUB0,
+        .mem_disp = MDISP_SCALED(255),
+        .ptr_add_imm_min = -128, .ptr_add_imm_max = 1020,
+        .sw_cfg = SWCFG_STD32,
+        .abi_param = pir_abi_xtensa_param, .abi_retbuf = pir_abi_xtensa_retbuf,
+        .canon_arch = "xtensa", .rt_arch = "runtime/pir_rt_xtensa.pir"
+    },
+    [PIR_ARCH_RV32EC] = {
+        .arch = PIR_ARCH_RV32EC,
+        .valid_os_mask = OS_BARE,
+        .ptr_bytes = 4u, .va_list_size = 4u, .va_list_align = 4u,
+        .max_simd_bits = 0u, .max_int_bits = 32u, .alloc_gpr = 7u, .alloc_fpr = 0u,
+        .max_ret_regs = 2u, .abi_max_multi_ret_regs = 2u, .max_alloca_align = 4u,
+        .tls_mode = TLS_ALWAYS, .store_imm_mode = STORE_IMM_ZERO,
+        .cap_flags = CAP_BARE | CAP_NO_CMOV | CAP_NO_MUL32,
+        .opt_flags = OPT_FREE_SUB0 | OPT_SHARED_JTABLE,
+        .mem_disp = MDISP_RANGE(-2048, 2047),
+        .ptr_add_imm_min = -2048, .ptr_add_imm_max = 2047,
+        .sw_cfg = SWCFG_RISC32,
+        .abi_param = pir_abi_riscv_param, .abi_retbuf = pir_abi_riscv_retbuf,
+        .canon_arch = "riscv32ec", .rt_arch = "runtime/pir_rt_rv32ec.c"
+    },
+    [PIR_ARCH_THUMB1] = {
+        .arch = PIR_ARCH_THUMB1,
+        .valid_os_mask = OS_BARE,
+        .ptr_bytes = 4u, .va_list_size = 4u, .va_list_align = 4u,
+        .max_simd_bits = 0u, .max_int_bits = 32u, .alloc_gpr = 7u, .alloc_fpr = 0u,
+        .max_ret_regs = 2u, .abi_max_multi_ret_regs = 4u, .max_alloca_align = 8u,
+        .unsigned_add_sub_imm_max = 255u,
+        .tls_mode = TLS_NONE, .store_imm_mode = STORE_IMM_NONE,
+        .cap_flags = CAP_BARE | CAP_OVF_OPS | CAP_ROT | CAP_NO_CMOV,
+        .opt_flags = OPT_ADDR_HOIST | OPT_FREE_SUB0 | OPT_GROUP_WORDS,
+        .mem_disp = MDISP_SCALED(31),
+        .ptr_add_imm_min = 0, .ptr_add_imm_max = 124,
+        .sw_cfg = SWCFG_STD32,
+        .abi_param = pir_abi_arm32_param, .abi_retbuf = pir_abi_arm32_retbuf,
+        .canon_arch = "thumbv6m", .rt_arch = "runtime/pir_rt_thumb1.c"
+    },
+    [PIR_ARCH_AVR] = {
+        .arch = PIR_ARCH_AVR,
+        .valid_os_mask = OS_BARE,
+        .ptr_bytes = 2u, .va_list_size = 2u, .va_list_align = 1u,
+        .max_simd_bits = 0u, .max_int_bits = 16u, .alloc_gpr = 11u, .alloc_fpr = 0u,
+        .max_ret_regs = 1u, .abi_max_multi_ret_regs = 4u, .max_alloca_align = 1u,
+        .readonly_addrspace = 1u,
+        .tls_mode = TLS_NONE, .store_imm_mode = STORE_IMM_NONE,
+        .cap_flags = CAP_BARE | CAP_MUL_WIDE,
+        .opt_flags = OPT_SHARED_JTABLE | OPT_GROUP_WORDS | OPT_NO_FUNC_RELOC_OFF,
+        .mem_disp = MDISP_AVR,
+        .ptr_add_imm_min = -32768, .ptr_add_imm_max = 32767,
+        .sw_cfg = SWCFG_AVR,
+        .abi_param = pir_abi_avr_param, .abi_retbuf = pir_abi_avr_retbuf,
+        .canon_arch = "avr", .rt_arch = "runtime/pir_rt_avr.c"
+    },
+    [PIR_ARCH_MSP430] = {
+        .arch = PIR_ARCH_MSP430,
+        .valid_os_mask = OS_BARE,
+        .ptr_bytes = 2u, .va_list_size = 2u, .va_list_align = 2u,
+        .max_simd_bits = 0u, .max_int_bits = 16u, .alloc_gpr = 8u, .alloc_fpr = 0u,
+        .max_ret_regs = 1u, .abi_max_multi_ret_regs = 4u, .max_alloca_align = 2u,
+        .tls_mode = TLS_NONE, .store_imm_mode = STORE_IMM_I16,
+        .cap_flags = CAP_BARE,
+        .opt_flags = OPT_BYVAL_SIZE | OPT_GROUP_WORDS,
+        .mem_disp = MDISP_RANGE(-32768, 32767),
+        .ptr_add_imm_min = -32768, .ptr_add_imm_max = 32767,
+        .sw_cfg = SWCFG_MSP430,
+        .abi_param = pir_abi_simple_param, .abi_retbuf = pir_abi_simple_retbuf,
+        .canon_arch = "msp430", .rt_arch = "runtime/pir_rt_msp430.c"
+    },
+    [PIR_ARCH_PIC18] = {
+        .arch = PIR_ARCH_PIC18,
+        .valid_os_mask = OS_BARE,
+        .ptr_bytes = 2u, .va_list_size = 2u, .va_list_align = 2u,
+        .max_simd_bits = 0u, .max_int_bits = 16u, .alloc_gpr = 8u, .alloc_fpr = 0u,
+        .max_ret_regs = 1u, .abi_max_multi_ret_regs = 4u, .max_alloca_align = 8u,
+        .tls_mode = TLS_NONE, .store_imm_mode = STORE_IMM_NONE,
+        .cap_flags = CAP_BARE | CAP_MUL_WIDE,
+        .opt_flags = OPT_BYVAL_SIZE | OPT_SHARED_JTABLE | OPT_GROUP_WORDS,
+        .mem_disp = MDISP_NONE,
+        .ptr_add_imm_min = -32768, .ptr_add_imm_max = 32767,
+        .sw_cfg = SWCFG_MCU_U128,
+        .abi_param = pir_abi_simple_param, .abi_retbuf = pir_abi_simple_retbuf,
+        .canon_arch = "pic18", .rt_arch = "runtime/pir_rt_pic.pir"
+    },
+    [PIR_ARCH_PIC16] = {
+        .arch = PIR_ARCH_PIC16,
+        .valid_os_mask = OS_BARE,
+        .ptr_bytes = 2u, .va_list_size = 2u, .va_list_align = 2u,
+        .max_simd_bits = 0u, .max_int_bits = 16u, .alloc_gpr = 8u, .alloc_fpr = 0u,
+        .max_ret_regs = 1u, .abi_max_multi_ret_regs = 4u, .max_alloca_align = 8u,
+        .tls_mode = TLS_NONE, .store_imm_mode = STORE_IMM_NONE,
+        .cap_flags = CAP_BARE,
+        .opt_flags = OPT_BYVAL_SIZE | OPT_GROUP_WORDS,
+        .mem_disp = MDISP_NONE,
+        .ptr_add_imm_min = -32768, .ptr_add_imm_max = 32767,
+        .sw_cfg = SWCFG_MCU_U128,
+        .abi_param = pir_abi_simple_param, .abi_retbuf = pir_abi_simple_retbuf,
+        .canon_arch = "pic16", .rt_arch = "runtime/pir_rt_pic.pir"
+    },
+    [PIR_ARCH_I8051] = {
+        .arch = PIR_ARCH_I8051,
+        .valid_os_mask = OS_BARE,
+        .ptr_bytes = 2u, .va_list_size = 2u, .va_list_align = 2u,
+        .max_simd_bits = 0u, .max_int_bits = 16u, .alloc_gpr = 11u, .alloc_fpr = 0u,
+        .max_ret_regs = 1u, .abi_max_multi_ret_regs = 4u, .max_alloca_align = 2u,
+        .tls_mode = TLS_NONE, .store_imm_mode = STORE_IMM_I16,
+        .cap_flags = CAP_BARE | CAP_MUL_WIDE,
+        .opt_flags = OPT_BYVAL_SIZE | OPT_GROUP_WORDS,
+        .mem_disp = MDISP_NONE,
+        .ptr_add_imm_min = -32768, .ptr_add_imm_max = 32767,
+        .sw_cfg = SWCFG_MCU_U85,
+        .abi_param = pir_abi_simple_param, .abi_retbuf = pir_abi_simple_retbuf,
+        .canon_arch = "i8051", .rt_arch = "runtime/pir_rt_i8051.pir"
+    },
+    [PIR_ARCH_Z80] = {
+        .arch = PIR_ARCH_Z80,
+        .valid_os_mask = OS_BARE,
+        .ptr_bytes = 2u, .va_list_size = 2u, .va_list_align = 2u,
+        .max_simd_bits = 0u, .max_int_bits = 16u, .alloc_gpr = 10u, .alloc_fpr = 0u,
+        .max_ret_regs = 1u, .abi_max_multi_ret_regs = 4u, .max_alloca_align = 2u,
+        .tls_mode = TLS_NONE, .store_imm_mode = STORE_IMM_I16,
+        .cap_flags = CAP_BARE,
+        .opt_flags = OPT_BYVAL_SIZE | OPT_SHARED_JTABLE | OPT_GROUP_WORDS,
+        .mem_disp = MDISP_NONE,
+        .ptr_add_imm_min = -32768, .ptr_add_imm_max = 32767,
+        .sw_cfg = SWCFG_MCU_U128,
+        .abi_param = pir_abi_simple_param, .abi_retbuf = pir_abi_simple_retbuf,
+        .canon_arch = "z80", .rt_arch = "runtime/pir_rt_z80.pir"
+    },
+    [PIR_ARCH_STM8] = {
+        .arch = PIR_ARCH_STM8,
+        .valid_os_mask = OS_BARE,
+        .ptr_bytes = 2u, .va_list_size = 2u, .va_list_align = 2u,
+        .max_simd_bits = 0u, .max_int_bits = 16u, .alloc_gpr = 11u, .alloc_fpr = 0u,
+        .max_ret_regs = 1u, .abi_max_multi_ret_regs = 4u, .max_alloca_align = 2u,
+        .tls_mode = TLS_NONE, .store_imm_mode = STORE_IMM_I16,
+        .cap_flags = CAP_BE | CAP_BARE | CAP_MUL_WIDE | CAP_HW_DIV,
+        .opt_flags = OPT_BYVAL_SIZE | OPT_SHARED_JTABLE | OPT_GROUP_WORDS,
+        .mem_disp = MDISP_NONE,
+        .ptr_add_imm_min = -32768, .ptr_add_imm_max = 32767,
+        .sw_cfg = SWCFG_MCU_U128,
+        .abi_param = pir_abi_simple_param, .abi_retbuf = pir_abi_simple_retbuf,
+        .canon_arch = "stm8", .rt_arch = "runtime/pir_rt_stm8.pir"
+    },
+    [PIR_ARCH_MOS6502] = {
+        .arch = PIR_ARCH_MOS6502,
+        .valid_os_mask = OS_BARE,
+        .ptr_bytes = 2u, .va_list_size = 2u, .va_list_align = 2u,
+        .max_simd_bits = 0u, .max_int_bits = 16u, .alloc_gpr = 11u, .alloc_fpr = 0u,
+        .max_ret_regs = 1u, .abi_max_multi_ret_regs = 4u, .max_alloca_align = 2u,
+        .tls_mode = TLS_NONE, .store_imm_mode = STORE_IMM_I16,
+        .cap_flags = CAP_BARE,
+        .opt_flags = OPT_BYVAL_SIZE | OPT_GROUP_WORDS,
+        .mem_disp = MDISP_NONE,
+        .ptr_add_imm_min = -32768, .ptr_add_imm_max = 32767,
+        .sw_cfg = SWCFG_MCU_U128,
+        .abi_param = pir_abi_simple_param, .abi_retbuf = pir_abi_simple_retbuf,
+        .canon_arch = "mos6502", .rt_arch = "runtime/pir_rt_mos65.pir"
+    },
+    [PIR_ARCH_MOS65C02] = {
+        .arch = PIR_ARCH_MOS65C02,
+        .valid_os_mask = OS_BARE,
+        .ptr_bytes = 2u, .va_list_size = 2u, .va_list_align = 2u,
+        .max_simd_bits = 0u, .max_int_bits = 16u, .alloc_gpr = 11u, .alloc_fpr = 0u,
+        .max_ret_regs = 1u, .abi_max_multi_ret_regs = 4u, .max_alloca_align = 2u,
+        .tls_mode = TLS_NONE, .store_imm_mode = STORE_IMM_I16,
+        .cap_flags = CAP_BARE,
+        .opt_flags = OPT_BYVAL_SIZE | OPT_GROUP_WORDS,
+        .mem_disp = MDISP_NONE,
+        .ptr_add_imm_min = -32768, .ptr_add_imm_max = 32767,
+        .sw_cfg = SWCFG_MCU_U128,
+        .abi_param = pir_abi_simple_param, .abi_retbuf = pir_abi_simple_retbuf,
+        .canon_arch = "mos65c02", .rt_arch = "runtime/pir_rt_mos65.pir"
+    },
+    [PIR_ARCH_MOS65816] = {
+        .arch = PIR_ARCH_MOS65816,
+        .valid_os_mask = OS_BARE,
+        .ptr_bytes = 2u, .va_list_size = 2u, .va_list_align = 2u,
+        .max_simd_bits = 0u, .max_int_bits = 16u, .alloc_gpr = 11u, .alloc_fpr = 0u,
+        .max_ret_regs = 1u, .abi_max_multi_ret_regs = 4u, .max_alloca_align = 2u,
+        .tls_mode = TLS_NONE, .store_imm_mode = STORE_IMM_I16,
+        .cap_flags = CAP_BARE,
+        .opt_flags = OPT_BYVAL_SIZE | OPT_GROUP_WORDS,
+        .mem_disp = MDISP_NONE,
+        .ptr_add_imm_min = -32768, .ptr_add_imm_max = 32767,
+        .sw_cfg = SWCFG_MCU_U256,
+        .abi_param = pir_abi_simple_param, .abi_retbuf = pir_abi_simple_retbuf,
+        .canon_arch = "mos65816", .rt_arch = "runtime/pir_rt_mos65.pir"
+    },
+    [PIR_ARCH_I8086] = {
+        .arch = PIR_ARCH_I8086,
+        .valid_os_mask = OS_BARE,
+        .ptr_bytes = 2u, .va_list_size = 2u, .va_list_align = 2u,
+        .max_simd_bits = 0u, .max_int_bits = 16u, .alloc_gpr = 4u, .alloc_fpr = 0u,
+        .max_ret_regs = 2u, .abi_max_multi_ret_regs = 2u, .max_alloca_align = 2u,
+        .tls_mode = TLS_NONE, .store_imm_mode = STORE_IMM_I16,
+        .cap_flags = CAP_BARE | CAP_MUL_WIDE | CAP_ADD_CARRY | CAP_OVF_OPS |
+                     CAP_HW_DIV | CAP_ROT | CAP_NO_CMOV,
+        .opt_flags = OPT_BYVAL_SIZE | OPT_SHARED_JTABLE | OPT_GROUP_WORDS,
+        .mem_disp = MDISP_NONE,
+        .ptr_add_imm_min = -32768, .ptr_add_imm_max = 32767,
+        .sw_cfg = SWCFG_MCU_U256,
+        .abi_param = pir_abi_simple_param, .abi_retbuf = pir_abi_simple_retbuf,
+        .canon_arch = "i8086", .rt_arch = "runtime/pir_rt_mcu16.pir"
+    },
+    [PIR_ARCH_PIC24] = {
+        .arch = PIR_ARCH_PIC24,
+        .valid_os_mask = OS_BARE,
+        .ptr_bytes = 2u, .va_list_size = 2u, .va_list_align = 2u,
+        .max_simd_bits = 0u, .max_int_bits = 16u, .alloc_gpr = 10u, .alloc_fpr = 0u,
+        .max_ret_regs = 1u, .abi_max_multi_ret_regs = 4u, .max_alloca_align = 2u,
+        .tls_mode = TLS_NONE, .store_imm_mode = STORE_IMM_I16,
+        .cap_flags = CAP_BARE | CAP_MUL_WIDE | CAP_BITOPS | CAP_HW_DIV | CAP_ROT,
+        .opt_flags = OPT_BYVAL_SIZE | OPT_GROUP_WORDS,
+        .mem_disp = MDISP_NONE,
+        .ptr_add_imm_min = -32768, .ptr_add_imm_max = 32767,
+        .sw_cfg = SWCFG_MCU_U256,
+        .abi_param = pir_abi_simple_param, .abi_retbuf = pir_abi_simple_retbuf,
+        .canon_arch = "pic24", .rt_arch = "runtime/pir_rt_mcu16.pir"
+    },
 };
 
 static const PirArchDesc *find_arch_desc(PirArch arch) {
-    for (size_t i = 0u; i < sizeof(ARCH_TABLE) / sizeof(ARCH_TABLE[0]); ++i) {
-        if (ARCH_TABLE[i].arch == arch) return &ARCH_TABLE[i];
+    size_t idx = (size_t)arch;
+    if (arch == PIR_ARCH_UNKNOWN || idx >= sizeof(ARCH_TABLE) / sizeof(ARCH_TABLE[0])) {
+        return NULL;
     }
-    return NULL;
+    return ARCH_TABLE[idx].arch == arch ? &ARCH_TABLE[idx] : NULL;
 }
 
 static bool has_versioned_prefix(const char *s, const char *prefix) {
@@ -169,128 +706,131 @@ static bool has_versioned_prefix(const char *s, const char *prefix) {
     return true;
 }
 
+typedef struct {
+    const char *tok;
+    PirArch     arch;
+    PirArmIsa   arm_isa;
+    PirRv32Isa  rv32_isa;
+    int8_t      endian_override;
+} ArchTokenEntry;
+
+static const ArchTokenEntry ARCH_TOKENS[] = {
+    { "x86_64",        PIR_ARCH_X86_64,      PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "amd64",         PIR_ARCH_X86_64,      PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "aarch64",       PIR_ARCH_ARM64,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "arm64",         PIR_ARCH_ARM64,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "i386",          PIR_ARCH_I386,        PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "i486",          PIR_ARCH_I386,        PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "i586",          PIR_ARCH_I386,        PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "i686",          PIR_ARCH_I386,        PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "x86",           PIR_ARCH_I386,        PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "riscv64",       PIR_ARCH_RV64,        PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "riscv32ec",     PIR_ARCH_RV32EC,      PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "rv32ec",        PIR_ARCH_RV32EC,      PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "riscv32e",      PIR_ARCH_RV32EC,      PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "rv32e",         PIR_ARCH_RV32EC,      PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "riscv32imac",   PIR_ARCH_RV32,        PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_IMAC,     0 },
+    { "rv32imac",      PIR_ARCH_RV32,        PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_IMAC,     0 },
+    { "riscv32imafc",  PIR_ARCH_RV32,        PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_IMAFC,    0 },
+    { "rv32imafc",     PIR_ARCH_RV32,        PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_IMAFC,    0 },
+    { "riscv32",       PIR_ARCH_RV32,        PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "powerpc64le",   PIR_ARCH_PPC64,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT, -1 },
+    { "ppc64le",       PIR_ARCH_PPC64,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT, -1 },
+    { "powerpc64",     PIR_ARCH_PPC64,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  1 },
+    { "ppc64",         PIR_ARCH_PPC64,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  1 },
+    { "powerpc",       PIR_ARCH_PPC32,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "ppc",           PIR_ARCH_PPC32,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "ppc32",         PIR_ARCH_PPC32,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "s390x",         PIR_ARCH_S390X,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "loongarch64",   PIR_ARCH_LOONGARCH64, PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "sparc64",       PIR_ARCH_SPARC64,     PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "sparcv9",       PIR_ARCH_SPARC64,     PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "sparc",         PIR_ARCH_SPARC32,     PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "sparcv8",       PIR_ARCH_SPARC32,     PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "mips64",        PIR_ARCH_MIPS64,      PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "mips64el",      PIR_ARCH_MIPS64,      PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT, -1 },
+    { "mips",          PIR_ARCH_MIPS32,      PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "mipsel",        PIR_ARCH_MIPS32,      PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT, -1 },
+    { "m68k",          PIR_ARCH_M68K,        PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "xtensa",        PIR_ARCH_XTENSA,      PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "armv7",         PIR_ARCH_ARM32,       PIR_ARM_ISA_V7A,      PIR_RV32_ISA_DEFAULT,  0 },
+    { "armv7a",        PIR_ARCH_ARM32,       PIR_ARM_ISA_V7A,      PIR_RV32_ISA_DEFAULT,  0 },
+    { "arm",           PIR_ARCH_ARM32,       PIR_ARM_ISA_V7A,      PIR_RV32_ISA_DEFAULT,  0 },
+    { "armv6",         PIR_ARCH_ARM32,       PIR_ARM_ISA_V6,       PIR_RV32_ISA_DEFAULT,  0 },
+    { "armv6k",        PIR_ARCH_ARM32,       PIR_ARM_ISA_V6,       PIR_RV32_ISA_DEFAULT,  0 },
+    { "armv6kz",       PIR_ARCH_ARM32,       PIR_ARM_ISA_V6,       PIR_RV32_ISA_DEFAULT,  0 },
+    { "armv6j",        PIR_ARCH_ARM32,       PIR_ARM_ISA_V6,       PIR_RV32_ISA_DEFAULT,  0 },
+    { "armv5te",       PIR_ARCH_ARM32,       PIR_ARM_ISA_V5TE,     PIR_RV32_ISA_DEFAULT,  0 },
+    { "armv5t",        PIR_ARCH_ARM32,       PIR_ARM_ISA_V5TE,     PIR_RV32_ISA_DEFAULT,  0 },
+    { "armv4t",        PIR_ARCH_ARM32,       PIR_ARM_ISA_V4T,      PIR_RV32_ISA_DEFAULT,  0 },
+    { "thumbv8m.main", PIR_ARCH_THUMB2,      PIR_ARM_ISA_V8M_MAIN, PIR_RV32_ISA_DEFAULT,  0 },
+    { "armv8m.main",   PIR_ARCH_THUMB2,      PIR_ARM_ISA_V8M_MAIN, PIR_RV32_ISA_DEFAULT,  0 },
+    { "thumbv7em",     PIR_ARCH_THUMB2,      PIR_ARM_ISA_V7EM,     PIR_RV32_ISA_DEFAULT,  0 },
+    { "armv7em",       PIR_ARCH_THUMB2,      PIR_ARM_ISA_V7EM,     PIR_RV32_ISA_DEFAULT,  0 },
+    { "thumbv7m",      PIR_ARCH_THUMB2,      PIR_ARM_ISA_V7M,      PIR_RV32_ISA_DEFAULT,  0 },
+    { "thumbv7",       PIR_ARCH_THUMB2,      PIR_ARM_ISA_V7M,      PIR_RV32_ISA_DEFAULT,  0 },
+    { "thumbv8m.base", PIR_ARCH_THUMB1,      PIR_ARM_ISA_V8M_BASE, PIR_RV32_ISA_DEFAULT,  0 },
+    { "armv8m.base",   PIR_ARCH_THUMB1,      PIR_ARM_ISA_V8M_BASE, PIR_RV32_ISA_DEFAULT,  0 },
+    { "thumbv6m",      PIR_ARCH_THUMB1,      PIR_ARM_ISA_V6M,      PIR_RV32_ISA_DEFAULT,  0 },
+    { "armv6m",        PIR_ARCH_THUMB1,      PIR_ARM_ISA_V6M,      PIR_RV32_ISA_DEFAULT,  0 },
+    { "avr",           PIR_ARCH_AVR,         PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "msp430",        PIR_ARCH_MSP430,      PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "pic18",         PIR_ARCH_PIC18,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "pic18f",        PIR_ARCH_PIC18,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "pic16",         PIR_ARCH_PIC16,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "pic16f",        PIR_ARCH_PIC16,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "i8051",         PIR_ARCH_I8051,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "mcs51",         PIR_ARCH_I8051,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "8051",          PIR_ARCH_I8051,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "z80",           PIR_ARCH_Z80,         PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "zilog80",       PIR_ARCH_Z80,         PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "z80a",          PIR_ARCH_Z80,         PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "stm8",          PIR_ARCH_STM8,        PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "stm8s",         PIR_ARCH_STM8,        PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "stm8l",         PIR_ARCH_STM8,        PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "mos6502",       PIR_ARCH_MOS6502,     PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "6502",          PIR_ARCH_MOS6502,     PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "mos",           PIR_ARCH_MOS6502,     PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "mos65c02",      PIR_ARCH_MOS65C02,    PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "65c02",         PIR_ARCH_MOS65C02,    PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "w65c02",        PIR_ARCH_MOS65C02,    PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "65c02s",        PIR_ARCH_MOS65C02,    PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "mos65816",      PIR_ARCH_MOS65816,    PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "65816",         PIR_ARCH_MOS65816,    PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "w65816",        PIR_ARCH_MOS65816,    PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "65c816",        PIR_ARCH_MOS65816,    PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "i8086",         PIR_ARCH_I8086,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "8086",          PIR_ARCH_I8086,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "ia16",          PIR_ARCH_I8086,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "i8088",         PIR_ARCH_I8086,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "8088",          PIR_ARCH_I8086,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "pic24",         PIR_ARCH_PIC24,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "pic24f",        PIR_ARCH_PIC24,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "pic24h",        PIR_ARCH_PIC24,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "pic24e",        PIR_ARCH_PIC24,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "pic24ep",       PIR_ARCH_PIC24,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "dspic",         PIR_ARCH_PIC24,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "dspic30",       PIR_ARCH_PIC24,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "dspic30f",      PIR_ARCH_PIC24,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "dspic33",       PIR_ARCH_PIC24,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "dspic33f",      PIR_ARCH_PIC24,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "dspic33e",      PIR_ARCH_PIC24,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+    { "pic30",         PIR_ARCH_PIC24,       PIR_ARM_ISA_DEFAULT,  PIR_RV32_ISA_DEFAULT,  0 },
+};
+
 static bool match_arch_token(const char *tok, PirArch *arch_out, PirArmIsa *arm_isa_out,
                              PirRv32Isa *rv32_isa_out, int *endian_override) {
     *endian_override = 0;
     *arm_isa_out     = PIR_ARM_ISA_DEFAULT;
     *rv32_isa_out    = PIR_RV32_ISA_DEFAULT;
-    if (strcmp(tok, "x86_64") == 0 || strcmp(tok, "amd64") == 0) {
-        *arch_out = PIR_ARCH_X86_64; return true;
-    }
-    if (strcmp(tok, "aarch64") == 0 || strcmp(tok, "arm64") == 0) {
-        *arch_out = PIR_ARCH_ARM64; return true;
-    }
-    if (strcmp(tok, "i386") == 0 || strcmp(tok, "i486") == 0 ||
-        strcmp(tok, "i586") == 0 || strcmp(tok, "i686") == 0 ||
-        strcmp(tok, "x86") == 0) {
-        *arch_out = PIR_ARCH_I386; return true;
-    }
-    if (strcmp(tok, "riscv64") == 0) { *arch_out = PIR_ARCH_RV64; return true; }
-    if (strcmp(tok, "riscv32ec") == 0 || strcmp(tok, "rv32ec") == 0 ||
-        strcmp(tok, "riscv32e") == 0 || strcmp(tok, "rv32e") == 0) {
-        *arch_out = PIR_ARCH_RV32EC; return true;
-    }
-    if (strcmp(tok, "riscv32imac") == 0 || strcmp(tok, "rv32imac") == 0) {
-        *arch_out = PIR_ARCH_RV32; *rv32_isa_out = PIR_RV32_ISA_IMAC; return true;
-    }
-    if (strcmp(tok, "riscv32imafc") == 0 || strcmp(tok, "rv32imafc") == 0) {
-        *arch_out = PIR_ARCH_RV32; *rv32_isa_out = PIR_RV32_ISA_IMAFC; return true;
-    }
-    if (strcmp(tok, "riscv32") == 0) { *arch_out = PIR_ARCH_RV32; return true; }
-    if (strcmp(tok, "powerpc64le") == 0 || strcmp(tok, "ppc64le") == 0) {
-        *arch_out = PIR_ARCH_PPC64; *endian_override = -1; return true;
-    }
-    if (strcmp(tok, "powerpc64") == 0 || strcmp(tok, "ppc64") == 0) {
-        *arch_out = PIR_ARCH_PPC64; *endian_override = 1; return true;
-    }
-    if (strcmp(tok, "powerpc") == 0 || strcmp(tok, "ppc") == 0 || strcmp(tok, "ppc32") == 0) {
-        *arch_out = PIR_ARCH_PPC32; return true;
-    }
-    if (strcmp(tok, "s390x") == 0) { *arch_out = PIR_ARCH_S390X; return true; }
-    if (strcmp(tok, "loongarch64") == 0) { *arch_out = PIR_ARCH_LOONGARCH64; return true; }
-    if (strcmp(tok, "sparc64") == 0 || strcmp(tok, "sparcv9") == 0) {
-        *arch_out = PIR_ARCH_SPARC64; return true;
-    }
-    if (strcmp(tok, "sparc") == 0 || strcmp(tok, "sparcv8") == 0) {
-        *arch_out = PIR_ARCH_SPARC32; return true;
-    }
-    if (strcmp(tok, "mips64") == 0) { *arch_out = PIR_ARCH_MIPS64; return true; }
-    if (strcmp(tok, "mips64el") == 0) {
-        *arch_out = PIR_ARCH_MIPS64; *endian_override = -1; return true;
-    }
-    if (strcmp(tok, "mips") == 0) { *arch_out = PIR_ARCH_MIPS32; return true; }
-    if (strcmp(tok, "mipsel") == 0) {
-        *arch_out = PIR_ARCH_MIPS32; *endian_override = -1; return true;
-    }
-    if (strcmp(tok, "m68k") == 0) { *arch_out = PIR_ARCH_M68K; return true; }
-    if (strcmp(tok, "xtensa") == 0) { *arch_out = PIR_ARCH_XTENSA; return true; }
-    if (strcmp(tok, "armv7") == 0 || strcmp(tok, "armv7a") == 0 || strcmp(tok, "arm") == 0) {
-        *arch_out = PIR_ARCH_ARM32; *arm_isa_out = PIR_ARM_ISA_V7A; return true;
-    }
-    if (strcmp(tok, "armv6") == 0 || strcmp(tok, "armv6k") == 0 ||
-        strcmp(tok, "armv6kz") == 0 || strcmp(tok, "armv6j") == 0) {
-        *arch_out = PIR_ARCH_ARM32; *arm_isa_out = PIR_ARM_ISA_V6; return true;
-    }
-    if (strcmp(tok, "armv5te") == 0 || strcmp(tok, "armv5t") == 0) {
-        *arch_out = PIR_ARCH_ARM32; *arm_isa_out = PIR_ARM_ISA_V5TE; return true;
-    }
-    if (strcmp(tok, "armv4t") == 0) {
-        *arch_out = PIR_ARCH_ARM32; *arm_isa_out = PIR_ARM_ISA_V4T; return true;
-    }
-    if (strcmp(tok, "thumbv8m.main") == 0 || strcmp(tok, "armv8m.main") == 0) {
-        *arch_out = PIR_ARCH_THUMB2; *arm_isa_out = PIR_ARM_ISA_V8M_MAIN; return true;
-    }
-    if (strcmp(tok, "thumbv7em") == 0 || strcmp(tok, "armv7em") == 0) {
-        *arch_out = PIR_ARCH_THUMB2; *arm_isa_out = PIR_ARM_ISA_V7EM; return true;
-    }
-    if (strcmp(tok, "thumbv7m") == 0 || strcmp(tok, "thumbv7") == 0) {
-        *arch_out = PIR_ARCH_THUMB2; *arm_isa_out = PIR_ARM_ISA_V7M; return true;
-    }
-    if (strcmp(tok, "thumbv8m.base") == 0 || strcmp(tok, "armv8m.base") == 0) {
-        *arch_out = PIR_ARCH_THUMB1; *arm_isa_out = PIR_ARM_ISA_V8M_BASE; return true;
-    }
-    if (strcmp(tok, "thumbv6m") == 0 || strcmp(tok, "armv6m") == 0) {
-        *arch_out = PIR_ARCH_THUMB1; *arm_isa_out = PIR_ARM_ISA_V6M; return true;
-    }
-    if (strcmp(tok, "avr") == 0) { *arch_out = PIR_ARCH_AVR; return true; }
-    if (strcmp(tok, "msp430") == 0) { *arch_out = PIR_ARCH_MSP430; return true; }
-    if (strcmp(tok, "pic18") == 0 || strcmp(tok, "pic18f") == 0) {
-        *arch_out = PIR_ARCH_PIC18; return true;
-    }
-    if (strcmp(tok, "pic16") == 0 || strcmp(tok, "pic16f") == 0) {
-        *arch_out = PIR_ARCH_PIC16; return true;
-    }
-    if (strcmp(tok, "i8051") == 0 || strcmp(tok, "mcs51") == 0 || strcmp(tok, "8051") == 0) {
-        *arch_out = PIR_ARCH_I8051; return true;
-    }
-    if (strcmp(tok, "z80") == 0 || strcmp(tok, "zilog80") == 0 || strcmp(tok, "z80a") == 0) {
-        *arch_out = PIR_ARCH_Z80; return true;
-    }
-    if (strcmp(tok, "stm8") == 0 || strcmp(tok, "stm8s") == 0 || strcmp(tok, "stm8l") == 0) {
-        *arch_out = PIR_ARCH_STM8; return true;
-    }
-    if (strcmp(tok, "mos6502") == 0 || strcmp(tok, "6502") == 0 || strcmp(tok, "mos") == 0) {
-        *arch_out = PIR_ARCH_MOS6502; return true;
-    }
-    if (strcmp(tok, "mos65c02") == 0 || strcmp(tok, "65c02") == 0 ||
-        strcmp(tok, "w65c02") == 0 || strcmp(tok, "65c02s") == 0) {
-        *arch_out = PIR_ARCH_MOS65C02; return true;
-    }
-    if (strcmp(tok, "mos65816") == 0 || strcmp(tok, "65816") == 0 ||
-        strcmp(tok, "w65816") == 0 || strcmp(tok, "65c816") == 0) {
-        *arch_out = PIR_ARCH_MOS65816; return true;
-    }
-    if (strcmp(tok, "i8086") == 0 || strcmp(tok, "8086") == 0 ||
-        strcmp(tok, "ia16") == 0 || strcmp(tok, "i8088") == 0 || strcmp(tok, "8088") == 0) {
-        *arch_out = PIR_ARCH_I8086; return true;
-    }
-    if (strcmp(tok, "pic24") == 0 || strcmp(tok, "pic24f") == 0 ||
-        strcmp(tok, "pic24h") == 0 || strcmp(tok, "pic24e") == 0 ||
-        strcmp(tok, "pic24ep") == 0 || strcmp(tok, "dspic") == 0 ||
-        strcmp(tok, "dspic30") == 0 || strcmp(tok, "dspic30f") == 0 ||
-        strcmp(tok, "dspic33") == 0 || strcmp(tok, "dspic33f") == 0 ||
-        strcmp(tok, "dspic33e") == 0 || strcmp(tok, "pic30") == 0) {
-        *arch_out = PIR_ARCH_PIC24; return true;
+    for (size_t i = 0u; i < sizeof(ARCH_TOKENS) / sizeof(ARCH_TOKENS[0]); ++i) {
+        if (strcmp(tok, ARCH_TOKENS[i].tok) == 0) {
+            *arch_out        = ARCH_TOKENS[i].arch;
+            *arm_isa_out     = ARCH_TOKENS[i].arm_isa;
+            *rv32_isa_out    = ARCH_TOKENS[i].rv32_isa;
+            *endian_override = (int)ARCH_TOKENS[i].endian_override;
+            return true;
+        }
     }
     return false;
 }
@@ -344,177 +884,44 @@ static bool is_valid_env_for_os(PirOs os, const char *env) {
     return false;
 }
 
-static void populate_target_abi_flags(PirTargetSpec *out) {
-    /* Multi-value return register count for native LIR cc "internal" returns.
-     * Note: other backends remain at 1u until their isel handles arbitrary mixed
-     * GP/FP/vec multi-returns cleanly (e.g. i386 only lowers GP pairs, mips64 lacks
-     * vector multi-ret in isel_call, sparc64 packs C struct layout offsets, ppc64
-     * overlaps FP/VSX return regs and omits MI_PPC_RET uses). */
-    if (out->arch == PIR_ARCH_ARM64) {
-        out->caps.max_ret_regs = 4u;
-    } else if (out->arch == PIR_ARCH_X86_64 ||
-               out->arch == PIR_ARCH_RV64 ||
-               out->arch == PIR_ARCH_LOONGARCH64 ||
-               out->arch == PIR_ARCH_RV32 ||
-               out->arch == PIR_ARCH_RV32EC ||
-               out->arch == PIR_ARCH_ARM32 ||
-               out->arch == PIR_ARCH_THUMB1 ||
-               out->arch == PIR_ARCH_THUMB2 ||
-               out->arch == PIR_ARCH_I8086) {
-        out->caps.max_ret_regs = 2u;
-    } else {
-        out->caps.max_ret_regs = 1u;
+static void refresh_derived_caps(PirTargetSpec *spec) {
+    const PirArchDesc *d = find_arch_desc(spec->arch);
+    if (spec->caps.max_simd_bits == 0u) {
+        spec->caps.has_hw_vec_fma = false;
+    } else if (spec->arch == PIR_ARCH_X86_64 && spec->caps.has_hw_fma) {
+        spec->caps.has_hw_vec_fma = true;
     }
-    out->caps.has_trap_if       = (out->arch == PIR_ARCH_ARM64 || out->arch == PIR_ARCH_X86_64);
-    out->caps.has_trap_arith    = true;
-    out->caps.has_tailcall      = (out->arch == PIR_ARCH_ARM64 || out->arch == PIR_ARCH_X86_64);
-    out->caps.has_hw_fabs_fsqrt = out->caps.has_hw_fp &&
-                                  (out->arch == PIR_ARCH_ARM64 || out->arch == PIR_ARCH_X86_64 ||
-                                   out->arch == PIR_ARCH_I386  || out->arch == PIR_ARCH_PPC64 ||
-                                   out->arch == PIR_ARCH_RV64  || out->arch == PIR_ARCH_LOONGARCH64 ||
-                                   out->arch == PIR_ARCH_RV32  ||
-                                   out->arch == PIR_ARCH_MIPS64 || out->arch == PIR_ARCH_MIPS32 ||
-                                   out->arch == PIR_ARCH_S390X || out->arch == PIR_ARCH_SPARC64 ||
-                                   out->arch == PIR_ARCH_SPARC32 || out->arch == PIR_ARCH_M68K ||
-                                   out->arch == PIR_ARCH_THUMB2 || out->arch == PIR_ARCH_ARM32);
-    out->caps.has_hw_fma        = (out->arch == PIR_ARCH_ARM64 || out->arch == PIR_ARCH_RV64 ||
-                                   out->arch == PIR_ARCH_PPC64 || out->arch == PIR_ARCH_PPC32 ||
-                                   out->arch == PIR_ARCH_S390X ||
-                                   (out->arch == PIR_ARCH_RV32 && out->caps.has_hw_fp) ||
-                                   (out->arch == PIR_ARCH_THUMB2 && out->caps.has_hw_fp));
-    out->caps.has_hw_vec_fma    = ((out->arch == PIR_ARCH_ARM64 || out->arch == PIR_ARCH_PPC64 ||
-                                    out->arch == PIR_ARCH_S390X) && out->caps.max_simd_bits > 0u);
-    out->caps.has_hw_round_fp   = (out->arch == PIR_ARCH_ARM64);
-    out->caps.has_hw_fmin_fmax  = (out->arch == PIR_ARCH_ARM64);
-    out->caps.has_hw_rot        = (out->arch == PIR_ARCH_ARM64 || out->arch == PIR_ARCH_X86_64 ||
-                                   out->arch == PIR_ARCH_LOONGARCH64 || out->arch == PIR_ARCH_S390X ||
-                                   out->arch == PIR_ARCH_PPC64 || out->arch == PIR_ARCH_PPC32 ||
-                                   out->arch == PIR_ARCH_MIPS64 || out->arch == PIR_ARCH_MIPS32 ||
-                                   out->arch == PIR_ARCH_I386  || out->arch == PIR_ARCH_ARM32  ||
-                                   out->arch == PIR_ARCH_THUMB2 || out->arch == PIR_ARCH_THUMB1 ||
-                                   out->arch == PIR_ARCH_M68K  ||
-                                   out->arch == PIR_ARCH_I8086 || out->arch == PIR_ARCH_PIC24);
-    out->caps.has_hw_bitrev     = (out->arch == PIR_ARCH_ARM64);
-    out->abi_supports_byval_size =
-        (out->arch == PIR_ARCH_I386 || pir_arch_is_mcu16(out->arch) ||
-         out->arch == PIR_ARCH_M68K || out->arch == PIR_ARCH_MIPS32 ||
-         out->arch == PIR_ARCH_MIPS64 || out->arch == PIR_ARCH_PPC64 ||
-         (out->arch == PIR_ARCH_X86_64 && !pir_os_is_win_abi(out->os)));
-    out->abi_supports_sret_x8 =
-        (out->arch == PIR_ARCH_ARM64 || out->arch == PIR_ARCH_SPARC32);
-    out->abi_supports_sret_rax =
-        (out->arch == PIR_ARCH_X86_64 || out->arch == PIR_ARCH_I386 ||
-         out->arch == PIR_ARCH_MIPS32 || out->arch == PIR_ARCH_MIPS64);
-    switch (out->arch) {
-        case PIR_ARCH_PPC64:
-        case PIR_ARCH_SPARC64:
-            out->abi_max_multi_ret_regs = 8u;
-            break;
-        case PIR_ARCH_ARM64:
-        case PIR_ARCH_ARM32:
-        case PIR_ARCH_THUMB2:
-        case PIR_ARCH_THUMB1:
-        case PIR_ARCH_XTENSA:
-        case PIR_ARCH_AVR:
-        case PIR_ARCH_MSP430:
-        case PIR_ARCH_PIC18:
-        case PIR_ARCH_PIC16:
-        case PIR_ARCH_I8051:
-        case PIR_ARCH_Z80:
-        case PIR_ARCH_STM8:
-        case PIR_ARCH_MOS6502:
-        case PIR_ARCH_MOS65C02:
-        case PIR_ARCH_MOS65816:
-        case PIR_ARCH_PIC24:
-            out->abi_max_multi_ret_regs = 4u;
-            break;
-        case PIR_ARCH_X86_64:
-        case PIR_ARCH_RV64:
-        case PIR_ARCH_LOONGARCH64:
-        case PIR_ARCH_RV32:
-        case PIR_ARCH_RV32EC:
-        case PIR_ARCH_PPC32:
-        case PIR_ARCH_SPARC32:
-        case PIR_ARCH_MIPS64:
-        case PIR_ARCH_MIPS32:
-        case PIR_ARCH_M68K:
-        case PIR_ARCH_I386:
-        case PIR_ARCH_I8086:
-            out->abi_max_multi_ret_regs = 2u;
-            break;
-        case PIR_ARCH_S390X:
-        case PIR_ARCH_UNKNOWN:
-            out->abi_max_multi_ret_regs = 1u;
-            break;
-    }
-    out->readonly_addrspace              = (out->arch == PIR_ARCH_AVR) ? 1u : 0u;
-    out->forbids_func_reloc_offset       = (out->arch == PIR_ARCH_AVR);
+    spec->caps.has_hw_popcnt64    = (d != NULL && (d->cap_flags & CAP_POPCNT64) != 0u &&
+                                     spec->caps.has_bitops);
+    spec->caps.has_hw_vec_fabs    = (d != NULL && (d->cap_flags & CAP_VEC_FABS) != 0u &&
+                                     spec->caps.max_simd_bits >= 128u);
+    spec->caps.has_hw_vec_f32     = (spec->caps.max_simd_bits >= 128u &&
+                                     (d == NULL || (d->cap_flags & CAP_NO_VEC_F32) == 0u));
+    spec->caps.has_hw_vec_i64_mul = (d != NULL && d->vec_i64_mul_min_bits > 0u &&
+                                     spec->caps.max_simd_bits >= d->vec_i64_mul_min_bits);
 }
 
-static bool target_has_hw_vec_fabs(PirArch arch, uint16_t max_simd_bits) {
-    if (max_simd_bits < 128u) return false;
-    return arch == PIR_ARCH_ARM64 || arch == PIR_ARCH_X86_64 ||
-           arch == PIR_ARCH_PPC64 || arch == PIR_ARCH_S390X ||
-           arch == PIR_ARCH_MIPS64 || arch == PIR_ARCH_RV64 ||
-           arch == PIR_ARCH_LOONGARCH64;
-}
+static void populate_target_abi_flags(PirTargetSpec *out, const PirArchDesc *d) {
+    out->caps.max_ret_regs        = d->max_ret_regs;
+    out->caps.has_trap_if         = (d->cap_flags & CAP_TRAP_IF) != 0u;
+    out->caps.has_trap_arith      = true;
+    out->caps.has_tailcall        = (d->cap_flags & CAP_TAILCALL) != 0u;
+    out->caps.has_hw_fabs_fsqrt   = out->caps.has_hw_fp && (d->cap_flags & CAP_FABS_FSQRT) != 0u;
+    out->caps.has_hw_fma          = out->caps.has_hw_fp && (d->cap_flags & CAP_FMA) != 0u;
+    out->caps.has_hw_vec_fma      = (d->cap_flags & CAP_VEC_FMA) != 0u &&
+                                    out->caps.max_simd_bits > 0u;
+    out->caps.has_hw_round_fp     = (d->cap_flags & CAP_ROUND_FP) != 0u;
+    out->caps.has_hw_fmin_fmax    = (d->cap_flags & CAP_FMIN_FMAX) != 0u;
+    out->caps.has_hw_rot          = (d->cap_flags & CAP_ROT) != 0u;
+    out->caps.has_hw_bitrev       = (d->cap_flags & CAP_BITREV) != 0u;
 
-static uint8_t target_addr_hoist_limit(PirArch arch, uint8_t alloc_gpr) {
-    /* RISC targets with multi-instruction symbol materialization (auipc+addi,
-     * pcalau12i+addi, lis+ori/addis+addi, sethi+or, lui+addiu, movw+movt, literal pool)
-     * benefit from hoisting PIR_OP_ADDR across calls when loop GP pressure leaves headroom. */
-    switch (arch) {
-        case PIR_ARCH_RV32:
-        case PIR_ARCH_RV64:
-        case PIR_ARCH_LOONGARCH64:
-        case PIR_ARCH_PPC32:
-        case PIR_ARCH_PPC64:
-        case PIR_ARCH_SPARC32:
-        case PIR_ARCH_SPARC64:
-        case PIR_ARCH_MIPS32:
-        case PIR_ARCH_MIPS64:
-        case PIR_ARCH_ARM32:
-        case PIR_ARCH_THUMB2:
-        case PIR_ARCH_THUMB1: {
-            if (alloc_gpr <= 3u) return 0u;
-            uint8_t lim = (uint8_t)(alloc_gpr - 3u);
-            return (lim > 10u) ? 10u : lim;
-        }
-        case PIR_ARCH_X86_64:
-        case PIR_ARCH_ARM64:
-        case PIR_ARCH_S390X:
-        case PIR_ARCH_I386:
-        case PIR_ARCH_M68K:
-        case PIR_ARCH_XTENSA:
-        case PIR_ARCH_RV32EC:
-        case PIR_ARCH_AVR:
-        case PIR_ARCH_MSP430:
-        case PIR_ARCH_PIC18:
-        case PIR_ARCH_PIC16:
-        case PIR_ARCH_I8051:
-        case PIR_ARCH_Z80:
-        case PIR_ARCH_STM8:
-        case PIR_ARCH_MOS6502:
-        case PIR_ARCH_MOS65C02:
-        case PIR_ARCH_MOS65816:
-        case PIR_ARCH_I8086:
-        case PIR_ARCH_PIC24:
-        case PIR_ARCH_UNKNOWN:
-            return 0u;
-    }
-    return 0u;
-}
-
-static bool target_has_hw_vec_i64_mul(PirArch arch, uint16_t max_simd_bits) {
-    if (max_simd_bits < 128u) return false;
-    /* Only targets with a native 64-bit integer SIMD multiply instruction:
-     * x86-64 AVX-512 (vpmullq), RV64 RVV (vmul.vv SEW=64), LoongArch64 LSX (vmul.d),
-     * MIPS64 MSA (mulv.d). ARM64 NEON, PPC64 VSX (POWER8), and S390X VX (z13)
-     * lack native 64-bit integer vector multiply and scalarize/emulate it. */
-    return (arch == PIR_ARCH_X86_64 && max_simd_bits >= 512u) ||
-           arch == PIR_ARCH_RV64 ||
-           arch == PIR_ARCH_LOONGARCH64 ||
-           arch == PIR_ARCH_MIPS64;
+    out->abi_supports_byval_size  = (d->opt_flags & OPT_BYVAL_SIZE) != 0u &&
+                                    !(out->arch == PIR_ARCH_X86_64 && pir_os_is_win_abi(out->os));
+    out->abi_supports_sret_x8     = (d->opt_flags & OPT_SRET_X8) != 0u;
+    out->abi_supports_sret_rax    = (d->opt_flags & OPT_SRET_RAX) != 0u;
+    out->abi_max_multi_ret_regs   = d->abi_max_multi_ret_regs;
+    out->readonly_addrspace       = d->readonly_addrspace;
+    out->forbids_func_reloc_offset = (d->opt_flags & OPT_NO_FUNC_RELOC_OFF) != 0u;
 }
 
 static bool pir_target_from_triple_inner(const char *triple, PirTargetSpec *out) {
@@ -568,7 +975,9 @@ static bool pir_target_from_triple_inner(const char *triple, PirTargetSpec *out)
         if (!desc_chk) return false;
 
         if (nsegs == 1) {
-            if (!desc_chk->allow_bare_shorthand && rv32_isa == PIR_RV32_ISA_DEFAULT) return false;
+            if ((desc_chk->cap_flags & CAP_BARE) == 0u && rv32_isa == PIR_RV32_ISA_DEFAULT) {
+                return false;
+            }
             os = PIR_OS_BAREMETAL;
         } else {
             /* Locate hosted OS token in segs[1] or segs[2] */
@@ -631,20 +1040,20 @@ static bool pir_target_from_triple_inner(const char *triple, PirTargetSpec *out)
     out->ptr_bytes          = desc->ptr_bytes;
     out->is_big_endian      = (endian_override > 0) ? true
                             : (endian_override < 0) ? false
-                                                    : desc->is_big_endian;
+                                                    : ((desc->cap_flags & CAP_BE) != 0u);
     out->va_list_size       = desc->va_list_size;
     out->va_list_align      = desc->va_list_align;
     out->caps.max_simd_bits = desc->max_simd_bits;
     out->caps.max_int_bits  = desc->max_int_bits;
-    out->caps.has_mul_wide  = desc->has_mul_wide;
-    out->caps.has_add_carry = desc->has_add_carry;
-    out->caps.has_ovf_ops   = desc->has_ovf_ops;
-    out->caps.has_bitops    = desc->has_bitops;
-    out->caps.has_switch    = desc->has_switch;
-    out->caps.has_hw_fp     = desc->has_hw_fp;
-    out->caps.has_hw_f64    = desc->has_hw_fp;
+    out->caps.has_mul_wide  = (desc->cap_flags & CAP_MUL_WIDE) != 0u;
+    out->caps.has_add_carry = (desc->cap_flags & CAP_ADD_CARRY) != 0u;
+    out->caps.has_ovf_ops   = (desc->cap_flags & CAP_OVF_OPS) != 0u;
+    out->caps.has_bitops    = (desc->cap_flags & CAP_BITOPS) != 0u;
+    out->caps.has_switch    = true;
+    out->caps.has_hw_fp     = (desc->cap_flags & CAP_HW_FP) != 0u;
+    out->caps.has_hw_f64    = out->caps.has_hw_fp;
     out->caps.has_rvc       = (arch == PIR_ARCH_RV32EC);
-    out->caps.has_hw_div    = desc->has_hw_div;
+    out->caps.has_hw_div    = (desc->cap_flags & CAP_HW_DIV) != 0u;
 
     /* Per-OS / per-ABI / per-ARM-ISA adjustments */
     if (arch == PIR_ARCH_X86_64 && pir_os_is_win_abi(os)) {
@@ -700,23 +1109,22 @@ static bool pir_target_from_triple_inner(const char *triple, PirTargetSpec *out)
     out->caps.alloc_gpr = desc->alloc_gpr;
     out->caps.alloc_fpr = !out->caps.has_hw_fp ? 0u
                         : (arch == PIR_ARCH_THUMB2 ? 28u : desc->alloc_fpr);
-    out->caps.has_fast_unaligned = (arch == PIR_ARCH_ARM64 || arch == PIR_ARCH_X86_64 ||
-                                    (arch == PIR_ARCH_PPC64 && !out->is_big_endian) ||
-                                    arch == PIR_ARCH_S390X || arch == PIR_ARCH_I386 ||
-                                    ((arch == PIR_ARCH_ARM32 || arch == PIR_ARCH_THUMB2) &&
-                                     pir_arm_has_unaligned(out)));
-    out->caps.has_hw_popcnt64    = ((arch == PIR_ARCH_ARM64 || arch == PIR_ARCH_PPC64 ||
-                                     arch == PIR_ARCH_S390X) && out->caps.has_bitops);
-    out->caps.prefer_sext_i32    = (arch == PIR_ARCH_RV64 || arch == PIR_ARCH_LOONGARCH64 ||
-                                    arch == PIR_ARCH_MIPS64);
-    out->caps.prefer_signed_i32_cmp = (arch == PIR_ARCH_RV64 || arch == PIR_ARCH_LOONGARCH64 ||
-                                       arch == PIR_ARCH_MIPS64 || arch == PIR_ARCH_SPARC64 ||
-                                       arch == PIR_ARCH_PPC64 || arch == PIR_ARCH_S390X);
-    out->caps.has_hw_vec_fabs       = target_has_hw_vec_fabs(arch, out->caps.max_simd_bits);
-    out->caps.has_hw_vec_f32        = (out->caps.max_simd_bits >= 128u && arch != PIR_ARCH_S390X);
-    out->caps.has_hw_vec_i64_mul    = target_has_hw_vec_i64_mul(arch, out->caps.max_simd_bits);
-    out->caps.addr_hoist_limit      = target_addr_hoist_limit(arch, out->caps.alloc_gpr);
 
+    bool fast_unaligned = (desc->cap_flags & CAP_FAST_UNAL) != 0u;
+    if (arch == PIR_ARCH_PPC64 && out->is_big_endian) fast_unaligned = false;
+    if ((arch == PIR_ARCH_ARM32 || arch == PIR_ARCH_THUMB2) && !pir_arm_has_unaligned(out)) {
+        fast_unaligned = false;
+    }
+    out->caps.has_fast_unaligned    = fast_unaligned;
+    out->caps.prefer_sext_i32       = (desc->opt_flags & OPT_SEXT_I32) != 0u;
+    out->caps.prefer_signed_i32_cmp = (desc->opt_flags & OPT_SIGNED_I32_CMP) != 0u;
+    if ((desc->opt_flags & OPT_ADDR_HOIST) != 0u && out->caps.alloc_gpr > 3u) {
+        uint8_t lim = (uint8_t)(out->caps.alloc_gpr - 3u);
+        out->caps.addr_hoist_limit = (lim > 10u) ? 10u : lim;
+    }
+
+    populate_target_abi_flags(out, desc);
+    refresh_derived_caps(out);
     return true;
 }
 
@@ -827,9 +1235,8 @@ void pir_target_canonical_triple(const PirTargetSpec *spec, char *buf, size_t ca
         } else {
             snprintf(buf, cap, "%s-unknown-%s", an, pir_os_name(spec->os));
         }
-    } else if (spec->arch == PIR_ARCH_THUMB2 || spec->arch == PIR_ARCH_THUMB1) {
-        snprintf(buf, cap, "%s-none-%s", an, abi);
-    } else if (spec->arch == PIR_ARCH_ARM32) {
+    } else if (spec->arch == PIR_ARCH_THUMB2 || spec->arch == PIR_ARCH_THUMB1 ||
+               spec->arch == PIR_ARCH_ARM32) {
         snprintf(buf, cap, "%s-none-%s", an, abi);
     } else {
         snprintf(buf, cap, "%s-unknown-elf", an);
@@ -884,8 +1291,9 @@ void pir_target_list_all(FILE *out) {
         PIR_OS_FREEBSD, PIR_OS_OPENBSD, PIR_OS_NETBSD, PIR_OS_DRAGONFLY,
         PIR_OS_BAREMETAL
     };
-    for (size_t i = 0u; i < sizeof(ARCH_TABLE) / sizeof(ARCH_TABLE[0]); ++i) {
+    for (size_t i = 1u; i < sizeof(ARCH_TABLE) / sizeof(ARCH_TABLE[0]); ++i) {
         const PirArchDesc *d = &ARCH_TABLE[i];
+        if (d->arch == PIR_ARCH_UNKNOWN) continue;
         int variants = (d->arch == PIR_ARCH_MIPS32 || d->arch == PIR_ARCH_MIPS64 ||
                         d->arch == PIR_ARCH_PPC64  ||
                         d->arch == PIR_ARCH_ARM32  || d->arch == PIR_ARCH_THUMB2) ? 2 : 1;
@@ -899,20 +1307,20 @@ void pir_target_list_all(FILE *out) {
                 if (d->arch == PIR_ARCH_THUMB2 && os == PIR_OS_LINUX && v == 1) continue;
                 PirTargetSpec sp;
                 memset(&sp, 0, sizeof(sp));
-                sp.arch          = d->arch;
-                sp.os            = os;
-                sp.ptr_bytes     = d->ptr_bytes;
+                sp.arch      = d->arch;
+                sp.os        = os;
+                sp.ptr_bytes = d->ptr_bytes;
                 if ((d->arch == PIR_ARCH_MIPS32 || d->arch == PIR_ARCH_MIPS64) && v == 1) {
                     sp.is_big_endian = false;
                 } else if (d->arch == PIR_ARCH_PPC64 && v == 1) {
                     sp.is_big_endian = true;
                 } else {
-                    sp.is_big_endian = d->is_big_endian;
+                    sp.is_big_endian = (d->cap_flags & CAP_BE) != 0u;
                 }
                 if (d->arch == PIR_ARCH_ARM32 || d->arch == PIR_ARCH_THUMB2) {
                     sp.caps.has_hw_fp = (v == 0);
                 } else {
-                    sp.caps.has_hw_fp = d->has_hw_fp;
+                    sp.caps.has_hw_fp = (d->cap_flags & CAP_HW_FP) != 0u;
                 }
                 char canon[128];
                 pir_target_canonical_triple(&sp, canon, sizeof(canon));
@@ -920,7 +1328,7 @@ void pir_target_list_all(FILE *out) {
             }
         }
     }
-    /* Additional ARM ISA variants sharing existing ARM32 / Thumb-2 / Thumb-1 families */
+    /* Additional ARM & RV32 ISA variants sharing existing families */
     static const char *const EXTRA_ARM_TRIPLES[] = {
         "thumbv8m.main-none-eabihf",
         "thumbv8m.main-none-eabi",
@@ -945,9 +1353,7 @@ void pir_target_list_all(FILE *out) {
 }
 
 bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
-    if (!pir_target_from_triple_inner(triple, out)) return false;
-    populate_target_abi_flags(out);
-    return true;
+    return pir_target_from_triple_inner(triple, out);
 }
 
 static bool pir_target_apply_single_cap(PirTargetSpec *spec, const char *tok, size_t len) {
@@ -1086,16 +1492,7 @@ bool pir_target_apply_caps(PirTargetSpec *spec, const char *profile) {
         p = comma + 1;
         if (!*p) return false; /* trailing comma */
     }
-    if (spec->caps.max_simd_bits == 0u) {
-        spec->caps.has_hw_vec_fma = false;
-    } else if (spec->arch == PIR_ARCH_X86_64 && spec->caps.has_hw_fma) {
-        spec->caps.has_hw_vec_fma = true;
-    }
-    spec->caps.has_hw_popcnt64    = ((spec->arch == PIR_ARCH_ARM64 || spec->arch == PIR_ARCH_PPC64 ||
-                                      spec->arch == PIR_ARCH_S390X) && spec->caps.has_bitops);
-    spec->caps.has_hw_vec_fabs    = target_has_hw_vec_fabs(spec->arch, spec->caps.max_simd_bits);
-    spec->caps.has_hw_vec_f32     = (spec->caps.max_simd_bits >= 128u && spec->arch != PIR_ARCH_S390X);
-    spec->caps.has_hw_vec_i64_mul = target_has_hw_vec_i64_mul(spec->arch, spec->caps.max_simd_bits);
+    refresh_derived_caps(spec);
     return true;
 }
 
@@ -1394,63 +1791,18 @@ void pir_abi_vec_param_regs(const PirTargetSpec *target, PirVecType vt,
     }
 }
 
-typedef bool (*PirAbiParamFn)(const PirModule *mod, const PirTargetSpec *target,
-                              const PirParamDecl *pd, PirAbiRegState *st,
-                              PirAbiArgInfo *out);
-typedef bool (*PirAbiRetbufFn)(const PirModule *mod, const PirTargetSpec *target,
-                               PirType agg_ty, PirAbiArgInfo *out);
-
-typedef struct {
-    PirAbiParamFn  param;
-    PirAbiRetbufFn retbuf;
-} PirAbiOps;
-
 static bool pir_abi_lookup_ops(const PirTargetSpec *target, PirAbiOps *ops) {
     if (!target) return false;
-    switch (target->arch) {
-        case PIR_ARCH_X86_64:
-            if (pir_os_is_win_abi(target->os)) {
-                ops->param  = pir_abi_win64_param;
-                ops->retbuf = pir_abi_win64_retbuf;
-            } else {
-                ops->param  = pir_abi_sysv_x64_param;
-                ops->retbuf = pir_abi_sysv_x64_retbuf;
-            }
-            return true;
-        case PIR_ARCH_ARM64:       ops->param = pir_abi_aapcs64_param; ops->retbuf = pir_abi_aapcs64_retbuf; return true;
-        case PIR_ARCH_RV32:
-        case PIR_ARCH_RV32EC:      ops->param = pir_abi_rv32_param;    ops->retbuf = pir_abi_rv32_retbuf;    return true;
-        case PIR_ARCH_RV64:
-        case PIR_ARCH_LOONGARCH64: ops->param = pir_abi_rv64_param;    ops->retbuf = pir_abi_rv64_retbuf;    return true;
-        case PIR_ARCH_PPC32:       ops->param = pir_abi_ppc32_param;   ops->retbuf = pir_abi_ppc32_retbuf;   return true;
-        case PIR_ARCH_PPC64:       ops->param = pir_abi_ppc64_param;   ops->retbuf = pir_abi_ppc64_retbuf;   return true;
-        case PIR_ARCH_AVR:         ops->param = pir_abi_avr_param;     ops->retbuf = pir_abi_avr_retbuf;     return true;
-        case PIR_ARCH_M68K:        ops->param = pir_abi_m68k_param;    ops->retbuf = pir_abi_m68k_retbuf;    return true;
-        case PIR_ARCH_SPARC32:     ops->param = pir_abi_sparc32_param; ops->retbuf = pir_abi_sparc32_retbuf; return true;
-        case PIR_ARCH_SPARC64:     ops->param = pir_abi_sparc64_param; ops->retbuf = pir_abi_sparc64_retbuf; return true;
-        case PIR_ARCH_MIPS32:      ops->param = pir_abi_mips32_param;  ops->retbuf = pir_abi_mips32_retbuf;  return true;
-        case PIR_ARCH_MIPS64:      ops->param = pir_abi_mips64_param;  ops->retbuf = pir_abi_mips64_retbuf;  return true;
-        case PIR_ARCH_S390X:       ops->param = pir_abi_s390x_param;   ops->retbuf = pir_abi_s390x_retbuf;   return true;
-        case PIR_ARCH_THUMB2:
-        case PIR_ARCH_THUMB1:
-        case PIR_ARCH_ARM32:       ops->param = pir_abi_arm32_param;   ops->retbuf = pir_abi_arm32_retbuf;   return true;
-        case PIR_ARCH_I386:        ops->param = pir_abi_i386_param;    ops->retbuf = pir_abi_i386_retbuf;    return true;
-        case PIR_ARCH_XTENSA:      ops->param = pir_abi_xtensa_param;  ops->retbuf = pir_abi_xtensa_retbuf;  return true;
-        case PIR_ARCH_MSP430:
-        case PIR_ARCH_PIC18:
-        case PIR_ARCH_PIC16:
-        case PIR_ARCH_I8051:
-        case PIR_ARCH_Z80:
-        case PIR_ARCH_STM8:
-        case PIR_ARCH_MOS6502:
-        case PIR_ARCH_MOS65C02:
-        case PIR_ARCH_MOS65816:
-        case PIR_ARCH_I8086:
-        case PIR_ARCH_PIC24:       ops->param = pir_abi_mcu16_param;   ops->retbuf = pir_abi_mcu16_retbuf;   return true;
-        case PIR_ARCH_UNKNOWN:
-            return false;
+    if (target->arch == PIR_ARCH_X86_64 && pir_os_is_win_abi(target->os)) {
+        ops->param  = pir_abi_win64_param;
+        ops->retbuf = pir_abi_win64_retbuf;
+        return true;
     }
-    return false;
+    const PirArchDesc *d = find_arch_desc(target->arch);
+    if (!d || !d->abi_param || !d->abi_retbuf) return false;
+    ops->param  = d->abi_param;
+    ops->retbuf = d->abi_retbuf;
+    return true;
 }
 
 bool pir_abi_classify_param(const PirModule *mod, const PirTargetSpec *target,
@@ -1462,68 +1814,44 @@ bool pir_abi_classify_param(const PirModule *mod, const PirTargetSpec *target,
     return ops.param(mod, target, pd, st, out);
 }
 
-bool pir_abi_classify_retbuf(const PirModule *mod, const PirTargetSpec *target,
-                             PirType agg_ty, PirAbiArgInfo *out) {
+bool pir_abi_classify_retbuf_ex(const PirModule *mod, const PirTargetSpec *target,
+                                PirType agg_ty, bool is_variadic, PirAbiArgInfo *out) {
     if (out) memset(out, 0, sizeof(*out));
+    if (!target) return false;
+    if (is_variadic && (target->arch == PIR_ARCH_THUMB2 ||
+                        target->arch == PIR_ARCH_THUMB1 ||
+                        target->arch == PIR_ARCH_ARM32)) {
+        return pir_abi_arm32_retbuf_ex(mod, target, agg_ty, true, out);
+    }
     PirAbiOps ops;
     if (!pir_abi_lookup_ops(target, &ops)) return false;
     return ops.retbuf(mod, target, agg_ty, out);
+}
+
+bool pir_abi_classify_retbuf(const PirModule *mod, const PirTargetSpec *target,
+                             PirType agg_ty, PirAbiArgInfo *out) {
+    return pir_abi_classify_retbuf_ex(mod, target, agg_ty, false, out);
 }
 
 void pir_abi_set_hidden_sret_cabi(const PirTargetSpec *target, uint64_t size,
                                   uint32_t align, PirCabiRetInfo *out) {
     memset(out, 0, sizeof(*out));
     if (!target) return;
-    if (target->arch == PIR_ARCH_ARM64) {
+    if (target->abi_supports_sret_x8) {
         out->kind = PIR_CABI_RET_SRET_X8;
-    } else if (target->arch == PIR_ARCH_SPARC32) {
-        out->kind      = PIR_CABI_RET_SRET_X8; /* SPARC32: [%sp+64] + unimp <size> + jmp %i7+12 */
-        out->agg_size  = size;
-        out->agg_align = align;
-    } else if (target->arch == PIR_ARCH_X86_64 || target->arch == PIR_ARCH_I386 ||
-               target->arch == PIR_ARCH_MIPS32 || target->arch == PIR_ARCH_MIPS64) {
+        if (target->arch == PIR_ARCH_SPARC32) {
+            out->agg_size  = size;
+            out->agg_align = align;
+        }
+    } else if (target->abi_supports_sret_rax) {
         out->kind = PIR_CABI_RET_SRET_RAX;
     }
 }
 
 uint32_t pir_target_max_native_alloca_align(const PirTargetSpec *target) {
     if (!target) return 16u;
-    switch (target->arch) {
-        case PIR_ARCH_AVR:      return 1u;
-        case PIR_ARCH_MSP430:
-        case PIR_ARCH_I8051:
-        case PIR_ARCH_Z80:
-        case PIR_ARCH_STM8:
-        case PIR_ARCH_MOS6502:
-        case PIR_ARCH_MOS65C02:
-        case PIR_ARCH_MOS65816:
-        case PIR_ARCH_I8086:
-        case PIR_ARCH_PIC24:    return 2u;
-        case PIR_ARCH_M68K:
-        case PIR_ARCH_RV32EC:   return 4u;
-        case PIR_ARCH_PIC18:
-        case PIR_ARCH_PIC16:
-        case PIR_ARCH_THUMB2:
-        case PIR_ARCH_THUMB1:
-        case PIR_ARCH_ARM32:
-        case PIR_ARCH_SPARC32:
-        case PIR_ARCH_S390X:    return 8u;
-        case PIR_ARCH_X86_64:
-        case PIR_ARCH_I386:
-        case PIR_ARCH_ARM64:
-        case PIR_ARCH_RV32:
-        case PIR_ARCH_RV64:
-        case PIR_ARCH_LOONGARCH64:
-        case PIR_ARCH_PPC32:
-        case PIR_ARCH_PPC64:
-        case PIR_ARCH_SPARC64:
-        case PIR_ARCH_MIPS32:
-        case PIR_ARCH_MIPS64:
-        case PIR_ARCH_XTENSA:
-        case PIR_ARCH_UNKNOWN:
-            return 16u;
-    }
-    return 16u;
+    const PirArchDesc *d = find_arch_desc(target->arch);
+    return d ? (uint32_t)d->max_alloca_align : 16u;
 }
 
 uint32_t pir_target_ptr_align(const PirTargetSpec *spec) {
@@ -1535,120 +1863,172 @@ uint32_t pir_target_ptr_align(const PirTargetSpec *spec) {
 bool pir_target_has_native_tls(const PirTargetSpec *target) {
     if (!target) return true;
     if (target->os == PIR_OS_UEFI) return false;
-    switch (target->arch) {
-        case PIR_ARCH_AVR:
-        case PIR_ARCH_MSP430:
-        case PIR_ARCH_PIC18:
-        case PIR_ARCH_PIC16:
-        case PIR_ARCH_I8051:
-        case PIR_ARCH_Z80:
-        case PIR_ARCH_STM8:
-        case PIR_ARCH_MOS6502:
-        case PIR_ARCH_MOS65C02:
-        case PIR_ARCH_MOS65816:
-        case PIR_ARCH_I8086:
-        case PIR_ARCH_PIC24:
-        case PIR_ARCH_THUMB2:
-        case PIR_ARCH_THUMB1:
-            /* Cortex-M (ARMv6-M / ARMv7-M / ARMv7E-M / ARMv8-M) has no CP15 TPIDRURO,
-             * even for uClinux/Linux targets (e.g. thumbv7em-unknown-linux-gnueabihf). */
-            return false;
-        case PIR_ARCH_M68K:
-        case PIR_ARCH_SPARC32:
-        case PIR_ARCH_SPARC64:
-        case PIR_ARCH_MIPS32:
-        case PIR_ARCH_MIPS64:
-        case PIR_ARCH_PPC64:
-        case PIR_ARCH_S390X:
-        case PIR_ARCH_LOONGARCH64:
-        case PIR_ARCH_XTENSA:
-            return target->os != PIR_OS_BAREMETAL;
-        case PIR_ARCH_ARM32:
-            if (target->arm_isa == PIR_ARM_ISA_V4T ||
-                target->arm_isa == PIR_ARM_ISA_V5TE ||
-                target->arm_isa == PIR_ARM_ISA_V6) {
-                return false;
-            }
-            return true;
-        case PIR_ARCH_X86_64:
-        case PIR_ARCH_ARM64:
-        case PIR_ARCH_RV32:
-        case PIR_ARCH_RV32EC:
-        case PIR_ARCH_RV64:
-        case PIR_ARCH_PPC32:
-        case PIR_ARCH_I386:
-        case PIR_ARCH_UNKNOWN:
-            return true;
+    const PirArchDesc *d = find_arch_desc(target->arch);
+    if (!d) return true;
+    if (target->arch == PIR_ARCH_ARM32 &&
+        (target->arm_isa == PIR_ARM_ISA_V4T ||
+         target->arm_isa == PIR_ARM_ISA_V5TE ||
+         target->arm_isa == PIR_ARM_ISA_V6)) {
+        return false;
+    }
+    switch (d->tls_mode) {
+        case TLS_NONE:     return false;
+        case TLS_NON_BARE: return target->os != PIR_OS_BAREMETAL;
+        case TLS_ALWAYS:   return true;
     }
     return true;
 }
 
 bool pir_target_has_hw_cmov(const PirTargetSpec *target) {
     if (!target) return true;
-    switch (target->arch) {
-        case PIR_ARCH_RV32:
-        case PIR_ARCH_RV32EC:
-        case PIR_ARCH_RV64:
-        case PIR_ARCH_LOONGARCH64:
-        case PIR_ARCH_PPC32:
-        case PIR_ARCH_I8086:
-        case PIR_ARCH_SPARC32:
-        case PIR_ARCH_M68K:
-        case PIR_ARCH_THUMB1:
-            return false;
-        case PIR_ARCH_X86_64:
-        case PIR_ARCH_ARM64:
-        case PIR_ARCH_PPC64:
-        case PIR_ARCH_S390X:
-        case PIR_ARCH_I386:
-        case PIR_ARCH_SPARC64:
-        case PIR_ARCH_MIPS32:
-        case PIR_ARCH_MIPS64:
-        case PIR_ARCH_ARM32:
-        case PIR_ARCH_THUMB2:
-        case PIR_ARCH_XTENSA:
-        case PIR_ARCH_AVR:
-        case PIR_ARCH_MSP430:
-        case PIR_ARCH_PIC18:
-        case PIR_ARCH_PIC16:
-        case PIR_ARCH_I8051:
-        case PIR_ARCH_Z80:
-        case PIR_ARCH_STM8:
-        case PIR_ARCH_MOS6502:
-        case PIR_ARCH_MOS65C02:
-        case PIR_ARCH_MOS65816:
-        case PIR_ARCH_PIC24:
-        case PIR_ARCH_UNKNOWN:
-            return true;
-    }
-    return true;
+    const PirArchDesc *d = find_arch_desc(target->arch);
+    return d == NULL || (d->cap_flags & CAP_NO_CMOV) == 0u;
 }
 
 bool pir_target_has_scaled_indexed_mem(const PirTargetSpec *target) {
     if (!target) return true;
-    switch (target->arch) {
-        case PIR_ARCH_ARM64:
+    const PirArchDesc *d = find_arch_desc(target->arch);
+    return d != NULL && (d->opt_flags & OPT_SCALED_MEM) != 0u;
+}
+
+bool pir_target_mem_disp_fits(const PirTargetSpec *target, int64_t off,
+                              uint32_t mem_bytes, bool is_fp,
+                              uint32_t align, uint16_t addrspace) {
+    if (mem_bytes == 0u) return false;
+    if (!target) return off >= -256 && off <= 255;
+    if ((target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_ARM32) &&
+        is_fp && align > 0u && align < 4u) {
+        return false;
+    }
+    if (mem_bytes > 1u && align > 0u && align < mem_bytes &&
+        !target->caps.has_fast_unaligned) {
+        return false;
+    }
+    const PirArchDesc *d = find_arch_desc(target->arch);
+    if (!d) return target->ptr_bytes >= 4u && off >= -256 && off <= 255;
+    switch (d->mem_disp.kind) {
+        case MEM_DISP_RANGE:
+            return off >= (int64_t)d->mem_disp.min_off &&
+                   off <= (int64_t)d->mem_disp.max_off;
+        case MEM_DISP_ARM64:
+            return (off >= -256 && off <= 255) ||
+                   (off >= 0 && (off % (int64_t)mem_bytes) == 0 &&
+                    (off / (int64_t)mem_bytes) <= 4095);
+        case MEM_DISP_THUMB2:
+            if (is_fp) return off >= -1020 && off <= 1020 && (off & 3) == 0;
+            return off >= -255 && off <= 4095;
+        case MEM_DISP_ARM32:
+            if (is_fp) return off >= -1020 && off <= 1020 && (off & 3) == 0;
+            if (mem_bytes == 2u) return off >= -255 && off <= 255;
+            return off >= -4095 && off <= 4095;
+        case MEM_DISP_SCALED:
+            return !is_fp && off >= 0 && (off % (int64_t)mem_bytes) == 0 &&
+                   (off / (int64_t)mem_bytes) <= (int64_t)d->mem_disp.max_off;
+        case MEM_DISP_AVR: {
+            if (is_fp || addrspace != 0u || mem_bytes > 64u) return false;
+            int64_t hi = (int64_t)(64u - mem_bytes);
+            return off >= 0 && off <= hi;
+        }
+        case MEM_DISP_NONE:
+            return target->ptr_bytes >= 4u && off >= -256 && off <= 255;
+    }
+    return false;
+}
+
+bool pir_target_has_base_index_disp_mem(const PirTargetSpec *target) {
+    if (!target) return false;
+    const PirArchDesc *d = find_arch_desc(target->arch);
+    return d != NULL && (d->opt_flags & OPT_BASE_IDX_DISP) != 0u;
+}
+
+static bool target_t2_is_mod_imm(uint32_t v) {
+    if (v <= 0xFFu) return true;
+    if ((v & 0xFF00FF00u) == 0u && (v & 0xFFu) == ((v >> 16u) & 0xFFu)) return true;
+    if ((v & 0x00FF00FFu) == 0u && ((v >> 8u) & 0xFFu) == ((v >> 24u) & 0xFFu)) return true;
+    uint32_t b = v & 0xFFu;
+    if (v == (b | (b << 8u) | (b << 16u) | (b << 24u))) return true;
+    uint32_t clz = 0u;
+    for (uint32_t bit = 31u; bit > 0u; --bit) {
+        if ((v & (UINT32_C(1) << bit)) != 0u) break;
+        clz++;
+    }
+    return clz <= 23u && (v & ~(UINT32_C(0xFF000000) >> clz)) == 0u;
+}
+
+static bool target_arm32_is_imm12(uint32_t v) {
+    for (uint32_t rot = 0u; rot < 32u; rot += 2u) {
+        uint32_t r = (rot == 0u) ? v : ((v << rot) | (v >> (32u - rot)));
+        if (r <= 0xFFu) return true;
+    }
+    return false;
+}
+
+bool pir_target_imm_fits_op(const PirTargetSpec *target, PirOpcode op,
+                            uint32_t bits, int64_t sval, uint64_t uval) {
+    if (bits == 0u || bits > 64u) return false;
+    uint64_t full_mask = (bits >= 64u) ? UINT64_MAX : ((UINT64_C(1) << bits) - 1u);
+    uint64_t m = uval & full_mask;
+    PirArch arch = target ? target->arch : PIR_ARCH_ARM64;
+    if (op == PIR_OP_SHL || op == PIR_OP_SHR || op == PIR_OP_SAR ||
+        (target && target->caps.has_hw_rot && (op == PIR_OP_ROTL || op == PIR_OP_ROTR))) {
+        return m < (uint64_t)bits;
+    }
+    bool is_add  = (op == PIR_OP_ADD || op == PIR_OP_ADD_OVF_S || op == PIR_OP_ADD_OVF_U);
+    bool is_sub  = (op == PIR_OP_SUB || op == PIR_OP_SUB_OVF_S || op == PIR_OP_SUB_OVF_U);
+    bool is_cmp  = (op >= PIR_OP_CMP_EQ && op <= PIR_OP_CMP_GE_U);
+    bool is_ucmp = (op == PIR_OP_CMP_LT_U || op == PIR_OP_CMP_LE_U ||
+                    op == PIR_OP_CMP_GT_U || op == PIR_OP_CMP_GE_U);
+    bool is_log  = (op == PIR_OP_AND || op == PIR_OP_OR || op == PIR_OP_XOR);
+    int64_t sv   = sval;
+
+    switch (arch) {
         case PIR_ARCH_X86_64:
+            if (is_add || is_sub || op == PIR_OP_MUL || op == PIR_OP_MUL_OVF_S || is_log || is_cmp) {
+                return bits <= 32u || (sv >= INT32_MIN && sv <= INT32_MAX);
+            }
+            return false;
         case PIR_ARCH_I386:
-        case PIR_ARCH_ARM32:
-        case PIR_ARCH_THUMB2:
-        case PIR_ARCH_M68K:
-            return true;
-        case PIR_ARCH_RV32:
-        case PIR_ARCH_RV32EC:
-        case PIR_ARCH_RV64:
-        case PIR_ARCH_LOONGARCH64:
+            if (op == PIR_OP_ADD || op == PIR_OP_SUB || op == PIR_OP_MUL || is_log || is_cmp) {
+                return bits <= 32u || (sv >= INT32_MIN && sv <= INT32_MAX);
+            }
+            return false;
         case PIR_ARCH_PPC32:
         case PIR_ARCH_PPC64:
-        case PIR_ARCH_SPARC32:
-        case PIR_ARCH_SPARC64:
+            if (is_add || op == PIR_OP_MUL) return sv >= -32768 && sv <= 32767;
+            if (is_sub) return sv >= -32767 && sv <= 32768;
+            if (op == PIR_OP_AND || op == PIR_OP_OR) return m <= 65535u;
+            if (op == PIR_OP_XOR) return m <= 65535u || m == full_mask;
+            if (is_cmp) return is_ucmp ? (m <= 65535u) : (sv >= -32768 && sv <= 32767);
+            return false;
         case PIR_ARCH_MIPS32:
         case PIR_ARCH_MIPS64:
+            if (is_add) return sv >= -32768 && sv <= 32767;
+            if (is_sub) return sv >= -32767 && sv <= 32768;
+            if (is_log) return m <= 65535u;
+            if (is_cmp) return sv >= -32768 && sv <= 32767;
+            return false;
         case PIR_ARCH_S390X:
+            if (is_add || is_sub || op == PIR_OP_MUL) return sv >= INT32_MIN && sv <= INT32_MAX;
+            if (op == PIR_OP_OR || op == PIR_OP_XOR) return m <= 0xFFFFFFFFULL;
+            if (op == PIR_OP_AND) return bits <= 32u || (m >> 32u) == 0u || (m >> 32u) == 0xFFFFFFFFULL;
+            if (is_cmp) return is_ucmp ? (m <= 0xFFFFFFFFULL) : (sv >= INT32_MIN && sv <= INT32_MAX);
+            return false;
+        case PIR_ARCH_SPARC32:
+        case PIR_ARCH_SPARC64:
+            if (is_add || is_sub || is_log || is_cmp) {
+                return (bits < 32u && is_log) ? (m <= 4095u) : (sv >= -4096 && sv <= 4095);
+            }
+            return false;
+        case PIR_ARCH_M68K:
+            return (is_add || is_sub || is_log || is_cmp) && bits <= 32u;
         case PIR_ARCH_XTENSA:
-        case PIR_ARCH_THUMB1:
-        case PIR_ARCH_AVR:
+            if (is_add) return (sv >= -128 && sv <= 127) || ((sv & 255) == 0 && sv >= -32768 && sv <= 32512);
+            if (is_sub) return (sv >= -127 && sv <= 128) || ((sv & 255) == 0 && sv >= -32512 && sv <= 32768);
+            if (op == PIR_OP_AND) return m >= 1u && m <= 65535u && (m & (m + 1u)) == 0u;
+            if (is_cmp) return m == 0u;
+            return false;
         case PIR_ARCH_MSP430:
+        case PIR_ARCH_AVR:
         case PIR_ARCH_PIC18:
         case PIR_ARCH_PIC16:
         case PIR_ARCH_I8051:
@@ -1659,17 +2039,128 @@ bool pir_target_has_scaled_indexed_mem(const PirTargetSpec *target) {
         case PIR_ARCH_MOS65816:
         case PIR_ARCH_I8086:
         case PIR_ARCH_PIC24:
+            return (is_add || is_sub || is_log || is_cmp) && bits <= 16u;
+        case PIR_ARCH_RV32:
+        case PIR_ARCH_RV32EC:
+        case PIR_ARCH_RV64:
+        case PIR_ARCH_LOONGARCH64:
+            if (is_add) return sv >= -2048 && sv <= 2047;
+            if (is_sub) return sv >= -2047 && sv <= 2048;
+            if (is_log) {
+                if (arch == PIR_ARCH_LOONGARCH64) return m <= 4095u;
+                return (bits < 32u) ? (m <= 2047u) : (sv >= -2048 && sv <= 2047);
+            }
+            if (is_cmp) return m == 0u;
+            return false;
+        case PIR_ARCH_THUMB2: {
+            uint32_t v = (uint32_t)m;
+            if (is_add || is_sub) return m <= 4095u || target_t2_is_mod_imm(v);
+            if (is_cmp) return target_t2_is_mod_imm(v) || (bits == 32u && target_t2_is_mod_imm(0u - v));
+            if (op == PIR_OP_AND) {
+                return target_t2_is_mod_imm(v) || target_t2_is_mod_imm(~v) ||
+                       v == 0xFFFFu || (v > 0u && (v & (v + 1u)) == 0u);
+            }
+            if (op == PIR_OP_OR)  return target_t2_is_mod_imm(v) || target_t2_is_mod_imm(~v);
+            if (op == PIR_OP_XOR) return target_t2_is_mod_imm(v) || (bits == 32u && v == 0xFFFFFFFFu);
+            return false;
+        }
+        case PIR_ARCH_ARM32: {
+            uint32_t v = (uint32_t)m;
+            if (is_add || is_sub || is_cmp) {
+                return target_arm32_is_imm12(v) || (bits == 32u && target_arm32_is_imm12(0u - v));
+            }
+            if (op == PIR_OP_AND || op == PIR_OP_OR) {
+                return target_arm32_is_imm12(v) || target_arm32_is_imm12(~v);
+            }
+            if (op == PIR_OP_XOR) return target_arm32_is_imm12(v) || (bits == 32u && v == 0xFFFFFFFFu);
+            return false;
+        }
+        case PIR_ARCH_THUMB1:
+            if (is_add || is_sub || is_cmp) return m <= 255u;
+            if (op == PIR_OP_AND) return m == 0xFFu || m == 0xFFFFu;
+            if (op == PIR_OP_XOR) return bits == 32u && (uint32_t)m == 0xFFFFFFFFu;
+            return false;
+        case PIR_ARCH_ARM64:
         case PIR_ARCH_UNKNOWN:
+            if (is_add || is_sub || is_cmp) return m <= 4095u;
+            if (is_log) {
+                uint32_t wbits = (bits <= 32u) ? 32u : 64u;
+                uint64_t full = (wbits == 64u) ? UINT64_MAX : ((UINT64_C(1) << wbits) - 1u);
+                uint64_t v = m & full;
+                if (v == 0u || v == full) return false;
+                uint64_t sum = v + (v & (0u - v));
+                return (sum & (sum - 1u)) == 0u;
+            }
             return false;
     }
     return false;
+}
+
+bool pir_target_ptr_add_imm_fits(const PirTargetSpec *target, int64_t off) {
+    const PirArchDesc *d = target ? find_arch_desc(target->arch) : NULL;
+    if (!d) return off >= -256 && off <= 32760;
+    return off >= (int64_t)d->ptr_add_imm_min && off <= (int64_t)d->ptr_add_imm_max;
+}
+
+bool pir_target_store_imm_fits(const PirTargetSpec *target, uint32_t bits, int64_t sval) {
+    if (!target || bits == 0u) return false;
+    const PirArchDesc *d = find_arch_desc(target->arch);
+    if (!d) return false;
+    switch (d->store_imm_mode) {
+        case STORE_IMM_NONE: return false;
+        case STORE_IMM_ZERO: return sval == 0;
+        case STORE_IMM_I16:  return bits <= 16u;
+        case STORE_IMM_I32:  return bits <= 32u || (sval >= INT32_MIN && sval <= INT32_MAX);
+    }
+    return false;
+}
+
+bool pir_target_has_hw_mul32(const PirTargetSpec *target) {
+    if (!target) return false;
+    const PirArchDesc *d = find_arch_desc(target->arch);
+    if (d && (d->cap_flags & CAP_NO_MUL32) != 0u) return false;
+    return target->caps.max_int_bits == 0u || target->caps.max_int_bits >= 32u;
+}
+
+bool pir_target_has_free_sub_zero_imm(const PirTargetSpec *target) {
+    if (!target) return false;
+    const PirArchDesc *d = find_arch_desc(target->arch);
+    return d != NULL && (d->opt_flags & OPT_FREE_SUB0) != 0u;
+}
+
+uint32_t pir_target_unsigned_add_sub_imm_max(const PirTargetSpec *target) {
+    if (!target) return 0u;
+    const PirArchDesc *d = find_arch_desc(target->arch);
+    return d ? (uint32_t)d->unsigned_add_sub_imm_max : 0u;
+}
+
+bool pir_target_uses_group_words(const PirTargetSpec *target) {
+    if (!target) return false;
+    const PirArchDesc *d = find_arch_desc(target->arch);
+    return d != NULL && (d->opt_flags & OPT_GROUP_WORDS) != 0u;
+}
+
+bool pir_target_prefer_byte_ptr_iv_sr(const PirTargetSpec *target) {
+    if (!target) return false;
+    const PirArchDesc *d = find_arch_desc(target->arch);
+    return d != NULL && (d->opt_flags & OPT_BYTE_PTR_IV_SR) != 0u;
+}
+
+uint32_t pir_target_max_stride2_vec_bytes(const PirTargetSpec *target) {
+    if (!target) return 0u;
+    uint32_t max_bytes = (uint32_t)(target->caps.max_simd_bits / 8u);
+    const PirArchDesc *d = find_arch_desc(target->arch);
+    if (d && d->max_stride2_vec_bytes > 0u && max_bytes > (uint32_t)d->max_stride2_vec_bytes) {
+        return (uint32_t)d->max_stride2_vec_bytes;
+    }
+    return max_bytes;
 }
 
 bool pir_target_prefer_ptr_iv_sr(const PirTargetSpec *target) {
     if (!target || target->ptr_bytes < 4u || target->caps.alloc_gpr < 9u) {
         return false;
     }
-    return !pir_target_has_scaled_indexed_mem(target) || target->arch == PIR_ARCH_THUMB2;
+    return !pir_target_has_scaled_indexed_mem(target) || pir_target_prefer_byte_ptr_iv_sr(target);
 }
 
 bool pir_target_is_wide_regs(const PirTargetSpec *target) {
@@ -1913,9 +2404,7 @@ static void hfa_walk_rec(const PirModule *mod, const PirTargetSpec *target,
     for (uint32_t i = 0u; i < agg->field_count && w->valid; ++i) {
         PirType fty = agg->fields[i];
         PirTypeLayout fl = pir_type_layout(mod, target, fty);
-        uint64_t foff = (agg->kind == PIR_AGG_LAYOUT)
-                        ? (agg->field_offsets ? agg->field_offsets[i] : 0u)
-                        : (packed ? pos : pir_abi_align_up(pos, fl.align));
+        uint64_t foff = pir_abi_agg_field_offset(agg, i, pos, fl.align, packed);
         if (hfa_is_zero_len_array(mod, fty)) {
             w->valid = false;
             return;
@@ -1954,84 +2443,6 @@ bool pir_abi_walk_hfa(const PirModule *mod, const PirTargetSpec *target,
         for (uint32_t k = 0u; k < w.count; ++k) out->offsets[k] = w.offsets[k];
     }
     return true;
-}
-
-bool pir_abi_mcu16_param(const PirModule *mod, const PirTargetSpec *target,
-                         const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out) {
-    memset(out, 0, sizeof(*out));
-    if (pd->abi_kind == PIR_PARAM_BYVAL) {
-        PirTypeLayout ly = pir_type_layout(mod, target, pd->abi_type);
-        if (ly.size == 0u) {
-            out->kind      = PIR_ABI_DIRECT;
-            out->reg_count = 0u;
-            return true;
-        }
-        out->kind              = PIR_ABI_INDIRECT;
-        out->stack_byval_size  = ly.size;
-        out->stack_byval_align = 2u;
-        return true;
-    }
-
-    PirType ty = pd->type;
-    if (ty.kind == PIR_TYPE_SCALAR) {
-        switch (ty.u.scalar) {
-            case PIR_SCALAR_I128:
-                out->kind    = PIR_ABI_INDIRECT;
-                out->gp_used = (st->gp_used < 4u) ? 1u : 0u;
-                if (st->gp_used < 4u) st->gp_used++;
-                return true;
-
-            case PIR_SCALAR_I64:
-            case PIR_SCALAR_F64:
-                out->kind      = PIR_ABI_DIRECT;
-                out->reg_count = 1u;
-                out->regs[0]   = ty;
-                if (st->gp_used < 4u) {
-                    uint32_t take = (4u - st->gp_used >= 4u) ? 4u : (4u - st->gp_used);
-                    out->gp_used = take;
-                    st->gp_used += take;
-                }
-                return true;
-
-            case PIR_SCALAR_I32:
-            case PIR_SCALAR_F32:
-                out->kind      = PIR_ABI_DIRECT;
-                out->reg_count = 1u;
-                out->regs[0]   = ty;
-                if (st->gp_used < 4u) {
-                    uint32_t take = (4u - st->gp_used >= 2u) ? 2u : (4u - st->gp_used);
-                    out->gp_used = take;
-                    st->gp_used += take;
-                }
-                return true;
-
-            case PIR_SCALAR_I8:
-            case PIR_SCALAR_I16:
-            case PIR_SCALAR_PTR:
-            case PIR_SCALAR_IPTR:
-            case PIR_SCALAR_F16:
-            case PIR_SCALAR_VALIST:
-            case PIR_SCALAR_VOID:
-                out->kind      = PIR_ABI_DIRECT;
-                out->reg_count = 1u;
-                out->regs[0]   = ty;
-                if (st->gp_used < 4u) {
-                    out->gp_used = 1u;
-                    st->gp_used++;
-                }
-                return true;
-        }
-    }
-
-    out->kind    = PIR_ABI_INDIRECT;
-    out->gp_used = (st->gp_used < 4u) ? 1u : 0u;
-    if (st->gp_used < 4u) st->gp_used++;
-    return true;
-}
-
-bool pir_abi_mcu16_retbuf(const PirModule *mod, const PirTargetSpec *target,
-                          PirType agg_ty, PirAbiArgInfo *out) {
-    return pir_abi_retbuf_indirect(mod, target, agg_ty, false, 1u, out);
 }
 
 bool pir_target_cabi_f16_in_fp_reg(const PirTargetSpec *target) {
@@ -2188,42 +2599,8 @@ bool pir_abi_keeps_ext_attr(const PirTargetSpec *target, PirScalarType sc) {
         return true;
     }
     if (sc == PIR_SCALAR_I32) {
-        switch (target->arch) {
-            case PIR_ARCH_PPC64:
-            case PIR_ARCH_S390X:
-            case PIR_ARCH_SPARC64:
-            case PIR_ARCH_MIPS64:
-            case PIR_ARCH_RV64:
-            case PIR_ARCH_LOONGARCH64:
-                return true;
-            case PIR_ARCH_UNKNOWN:
-            case PIR_ARCH_X86_64:
-            case PIR_ARCH_ARM64:
-            case PIR_ARCH_RV32:
-            case PIR_ARCH_RV32EC:
-            case PIR_ARCH_PPC32:
-            case PIR_ARCH_AVR:
-            case PIR_ARCH_MSP430:
-            case PIR_ARCH_M68K:
-            case PIR_ARCH_SPARC32:
-            case PIR_ARCH_MIPS32:
-            case PIR_ARCH_THUMB2:
-            case PIR_ARCH_THUMB1:
-            case PIR_ARCH_ARM32:
-            case PIR_ARCH_I386:
-            case PIR_ARCH_XTENSA:
-            case PIR_ARCH_PIC18:
-            case PIR_ARCH_PIC16:
-            case PIR_ARCH_I8051:
-            case PIR_ARCH_Z80:
-            case PIR_ARCH_STM8:
-            case PIR_ARCH_MOS6502:
-            case PIR_ARCH_MOS65C02:
-            case PIR_ARCH_MOS65816:
-            case PIR_ARCH_I8086:
-            case PIR_ARCH_PIC24:
-                return false;
-        }
+        const PirArchDesc *d = find_arch_desc(target->arch);
+        return d != NULL && (d->opt_flags & OPT_EXT_I32) != 0u;
     }
     return false;
 }
@@ -2262,7 +2639,7 @@ static bool sw_operand_equal(const PirOperand *a, const PirOperand *b) {
                    a->u.imm_int.hi == b->u.imm_int.hi &&
                    a->u.imm_int.is_negative == b->u.imm_int.is_negative;
         case PIR_OPER_IMM_FLOAT:
-            return a->u.imm_float.bits == b->u.imm_float.bits;
+            return pir_imm_float_bits(a) == pir_imm_float_bits(b);
         case PIR_OPER_SYM:
             return a->u.sym.id == b->u.sym.id &&
                    a->u.sym.is_func == b->u.sym.is_func &&
@@ -2344,18 +2721,23 @@ PirSwitchPlan pir_target_plan_switch(const PirTargetSpec *target, const PirInst 
     PirSwitchPlan empty;
     memset(&empty, 0, sizeof(empty));
     if (!target || !inst || inst->op != PIR_OP_SWITCH || !target->caps.has_switch) return empty;
+    const PirArchDesc *d = find_arch_desc(target->arch);
+    if (!d) return empty;
 
     uint32_t nc = inst->switch_case_count;
     if (nc < 4u) return empty;
 
     /* Reject range cases and collect non-default cases to count coalesced ranges. */
     bool any_edge_args = (inst->targets[0].arg_count > 0u);
-    SwKeyTarget *kts = (SwKeyTarget *)malloc((size_t)nc * sizeof(SwKeyTarget));
+    SwKeyTarget stack_kts[32];
+    SwKeyTarget *kts = (nc <= 32u)
+                       ? stack_kts
+                       : (SwKeyTarget *)malloc((size_t)nc * sizeof(SwKeyTarget));
     if (!kts) abort();
     uint32_t n = 0u;
     for (uint32_t i = 0u; i < nc; ++i) {
         if (inst->switch_cases[i].is_range) {
-            free(kts);
+            if (kts != stack_kts) free(kts);
             return empty;
         }
         if (inst->switch_cases[i].target.arg_count > 0u) any_edge_args = true;
@@ -2365,7 +2747,7 @@ PirSwitchPlan pir_target_plan_switch(const PirTargetSpec *target, const PirInst 
         n++;
     }
     if (n < 4u) {
-        free(kts);
+        if (kts != stack_kts) free(kts);
         return empty;
     }
 
@@ -2385,186 +2767,28 @@ PirSwitchPlan pir_target_plan_switch(const PirTargetSpec *target, const PirInst 
         prev_key = kts[i].key;
         prev_bt  = kts[i].bt;
     }
-    free(kts);
+    if (kts != stack_kts) free(kts);
     if (nr < 4u) return empty;
 
-    bool is_i64 = (inst->ty.kind == PIR_TYPE_SCALAR && inst->ty.u.scalar == PIR_SCALAR_I64);
-    bool allow_unsigned = false;
-    bool allow_i64      = false;
-    bool allow_eargs    = true;
-    uint32_t max_span   = 256u;
-    uint32_t mul        = (n >= 6u) ? 10u : 4u;
-    uint32_t add        = 0u;
-    uint32_t large_span = 0u;
-
-    switch (target->arch) {
-        case PIR_ARCH_ARM64:
-        case PIR_ARCH_X86_64:
-            allow_unsigned = true;
-            allow_i64      = true;
-            break;
-        case PIR_ARCH_RV64:
-        case PIR_ARCH_LOONGARCH64:
-            allow_unsigned = false;
-            allow_i64      = true;
-            if (n < 6u) { mul = 6u; add = 8u; }
-            break;
-        case PIR_ARCH_PPC64:
-            allow_unsigned = false;
-            allow_i64      = true;
-            allow_eargs    = false;
-            break;
-        case PIR_ARCH_S390X:
-        case PIR_ARCH_SPARC64:
-        case PIR_ARCH_SPARC32:
-        case PIR_ARCH_M68K:
-            allow_unsigned = true;
-            allow_i64      = false;
-            large_span     = 1025u;
-            break;
-        case PIR_ARCH_I386:
-        case PIR_ARCH_ARM32:
-        case PIR_ARCH_THUMB2:
-        case PIR_ARCH_THUMB1:
-        case PIR_ARCH_XTENSA:
-            allow_unsigned = false;
-            allow_i64      = false;
-            break;
-        case PIR_ARCH_RV32:
-        case PIR_ARCH_RV32EC:
-        case PIR_ARCH_PPC32:
-        case PIR_ARCH_MIPS32:
-            allow_unsigned = false;
-            allow_i64      = false;
-            max_span       = 128u;
-            mul            = 128u;
-            break;
-        case PIR_ARCH_MIPS64:
-            allow_unsigned = false;
-            allow_i64      = true;
-            max_span       = 128u;
-            mul            = 128u;
-            break;
-        case PIR_ARCH_AVR:
-            allow_unsigned = false;
-            allow_i64      = false;
-            max_span       = 128u;
-            mul            = 3u;
-            break;
-        case PIR_ARCH_MSP430:
-            allow_unsigned = false;
-            allow_i64      = false;
-            max_span       = 256u;
-            mul            = 4u;
-            add            = 2u;
-            break;
-        case PIR_ARCH_PIC18:
-        case PIR_ARCH_PIC16:
-            allow_unsigned = true;
-            allow_i64      = false;
-            max_span       = 128u;
-            mul            = 4u;
-            add            = 2u;
-            break;
-        case PIR_ARCH_I8051:
-            /* 8051 JMP @A+DPTR over 3-byte LJMP entries supports up to 85 entries (85*3 = 255). */
-            allow_unsigned = true;
-            allow_i64      = false;
-            max_span       = 85u;
-            mul            = 4u;
-            add            = 2u;
-            break;
-        case PIR_ARCH_Z80:
-            /* Z80 indexed 16-bit jump table in .rodata (HL = table[idx*2]; JP (HL)). */
-            allow_unsigned = true;
-            allow_i64      = false;
-            max_span       = 128u;
-            mul            = 4u;
-            add            = 2u;
-            break;
-        case PIR_ARCH_STM8:
-            /* STM8 indexed 16-bit jump table in Flash .rodata (SLLW X; LDW X, (tbl, X); JP (X)). */
-            allow_unsigned = true;
-            allow_i64      = false;
-            max_span       = 128u;
-            mul            = 4u;
-            add            = 2u;
-            break;
-        case PIR_ARCH_MOS6502:
-        case PIR_ARCH_MOS65C02:
-            /* 6502/65C02 indexed 16-bit jump table via 8-bit X (idx*2 <= 254 -> max 128 entries). */
-            allow_unsigned = true;
-            allow_i64      = false;
-            max_span       = 128u;
-            mul            = 4u;
-            add            = 2u;
-            break;
-        case PIR_ARCH_MOS65816:
-        case PIR_ARCH_I8086:
-        case PIR_ARCH_PIC24:
-            /* 65816/i8086/PIC24 native 16-bit indexed jump table supports up to 256 entries. */
-            allow_unsigned = true;
-            allow_i64      = false;
-            max_span       = 256u;
-            mul            = 4u;
-            add            = 2u;
-            break;
-        case PIR_ARCH_UNKNOWN:
-            return empty;
-    }
-
+    const PirSwitchCfg *sc = &d->sw_cfg;
+    bool is_i64         = (inst->ty.kind == PIR_TYPE_SCALAR && inst->ty.u.scalar == PIR_SCALAR_I64);
+    bool allow_unsigned = (sc->flags & SWF_UNSIGNED) != 0u;
+    bool allow_i64      = (sc->flags & SWF_I64) != 0u;
+    bool allow_eargs    = (sc->flags & SWF_NO_EARGS) == 0u;
     if (is_i64 && !allow_i64) return empty;
     if (any_edge_args && !allow_eargs) return empty;
 
-    PirSwitchPlan plan = eval_jtable_bounds(inst, allow_unsigned, n, max_span, mul, add);
-    if (!plan.use_jtable && large_span > max_span) {
-        plan = eval_jtable_bounds(inst, allow_unsigned, n, large_span, 2u, 16u);
+    uint32_t mul = (n >= 6u) ? (uint32_t)sc->mul_large : (uint32_t)sc->mul_small;
+    uint32_t add = (n >= 6u) ? (uint32_t)sc->add_large : (uint32_t)sc->add_small;
+    PirSwitchPlan plan = eval_jtable_bounds(inst, allow_unsigned, n, sc->max_span, mul, add);
+    if (!plan.use_jtable && sc->large_span > sc->max_span) {
+        plan = eval_jtable_bounds(inst, allow_unsigned, n, sc->large_span, 2u, 16u);
     }
     return plan;
 }
 
 bool pir_target_has_shared_jtable(const PirTargetSpec *target) {
     if (!target) return false;
-    switch (target->arch) {
-        /* Backends emitting out-of-line labeled jump tables once per MJTable
-         * in BOTH assembly and direct object emission (safe to share jtable_id
-         * across multiple MI_*_SWITCH_TBL sites in the same MFunc). */
-        case PIR_ARCH_ARM64:
-        case PIR_ARCH_X86_64:
-        case PIR_ARCH_RV64:
-        case PIR_ARCH_RV32:
-        case PIR_ARCH_RV32EC:
-        case PIR_ARCH_LOONGARCH64:
-        case PIR_ARCH_PPC64:
-        case PIR_ARCH_PPC32:
-        case PIR_ARCH_MIPS32:
-        case PIR_ARCH_MIPS64:
-        case PIR_ARCH_S390X:
-        case PIR_ARCH_SPARC32:
-        case PIR_ARCH_SPARC64:
-        case PIR_ARCH_M68K:
-        case PIR_ARCH_I386:
-        case PIR_ARCH_AVR:
-        case PIR_ARCH_STM8:
-        case PIR_ARCH_Z80:
-        case PIR_ARCH_I8086:
-        case PIR_ARCH_PIC18:
-            return true;
-        /* Backends emitting inline jump tables immediately after the dispatch
-         * branch instruction (cannot share a single jtable_id label). */
-        case PIR_ARCH_ARM32:
-        case PIR_ARCH_THUMB2:
-        case PIR_ARCH_THUMB1:
-        case PIR_ARCH_XTENSA:
-        case PIR_ARCH_MSP430:
-        case PIR_ARCH_MOS6502:
-        case PIR_ARCH_MOS65C02:
-        case PIR_ARCH_MOS65816:
-        case PIR_ARCH_I8051:
-        case PIR_ARCH_PIC16:
-        case PIR_ARCH_PIC24:
-        case PIR_ARCH_UNKNOWN:
-            return false;
-    }
-    return false;
+    const PirArchDesc *d = find_arch_desc(target->arch);
+    return d != NULL && (d->opt_flags & OPT_SHARED_JTABLE) != 0u;
 }

@@ -25,10 +25,7 @@
 #include "target/abi.h"
 #include "lower/lower.h"
 
-#include <string.h>
-
 static void pack_ppc32_ret_words(uint64_t size, PirAbiArgInfo *out) {
-    memset(out, 0, sizeof(*out));
     out->kind = PIR_ABI_DIRECT;
     if (size == 0u) {
         out->reg_count = 0u;
@@ -56,8 +53,6 @@ static void pack_ppc32_ret_words(uint64_t size, PirAbiArgInfo *out) {
 
 bool pir_abi_ppc32_param(const PirModule *mod, const PirTargetSpec *target,
                          const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out) {
-    memset(out, 0, sizeof(*out));
-
     if (pd->abi_kind == PIR_PARAM_BYVAL) {
         PirTypeLayout ly = pir_type_layout(mod, target, pd->abi_type);
         if (ly.size == 0u || pir_agg_is_pad_only(mod, pd->abi_type)) {
@@ -95,9 +90,7 @@ bool pir_abi_ppc32_param(const PirModule *mod, const PirTargetSpec *target,
                 out->reg_count   = 1u;
                 out->regs[0]     = ty;
                 out->stack_align = 8u;
-                if ((st->gp_used & 1u) != 0u && st->gp_used < 8u) {
-                    st->gp_used++;
-                }
+                pir_abi_align_even_gp(st, 8u);
                 if (st->gp_used + 2u <= 8u) {
                     out->gp_used = 2u;
                     st->gp_used += 2u;
@@ -159,7 +152,6 @@ bool pir_abi_ppc32_param(const PirModule *mod, const PirTargetSpec *target,
 
 bool pir_abi_ppc32_retbuf(const PirModule *mod, const PirTargetSpec *target,
                           PirType agg_ty, PirAbiArgInfo *out) {
-    memset(out, 0, sizeof(*out));
     PirTypeLayout ly = pir_type_layout(mod, target, agg_ty);
     if (ly.size == 0u || pir_agg_is_pad_only(mod, agg_ty)) {
         out->kind      = PIR_ABI_DIRECT;

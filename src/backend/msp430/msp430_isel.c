@@ -11,6 +11,7 @@
  */
 
 #include "analysis/cfg.h"
+#include "backend/asm_common.h"
 #include "backend/backend.h"
 #include "backend/isel_common.h"
 #include "lower/lower.h"
@@ -136,46 +137,6 @@ static uint16_t msp_ext_imm16(const PirOperand *op, uint8_t w, bool is_signed) {
         return is_signed ? (uint16_t)(int16_t)(int8_t)(raw & 0xFFu) : (raw & 0xFFu);
     }
     return raw;
-}
-
-static MCond msp_swap_cond(MCond cc) {
-    switch (cc) {
-        case MCOND_LT: return MCOND_GT;
-        case MCOND_LE: return MCOND_GE;
-        case MCOND_GT: return MCOND_LT;
-        case MCOND_GE: return MCOND_LE;
-        case MCOND_CC: return MCOND_HI;
-        case MCOND_LS: return MCOND_CS;
-        case MCOND_HI: return MCOND_CC;
-        case MCOND_CS: return MCOND_LS;
-        case MCOND_EQ: case MCOND_NE:
-        case MCOND_MI: case MCOND_PL: case MCOND_VS: case MCOND_VC:
-        case MCOND_P:  case MCOND_NP:
-            return cc;
-    }
-    return cc;
-}
-
-static MCond msp_invert_cond(MCond cc) {
-    switch (cc) {
-        case MCOND_EQ: return MCOND_NE;
-        case MCOND_NE: return MCOND_EQ;
-        case MCOND_LT: return MCOND_GE;
-        case MCOND_GE: return MCOND_LT;
-        case MCOND_GT: return MCOND_LE;
-        case MCOND_LE: return MCOND_GT;
-        case MCOND_CC: return MCOND_CS;
-        case MCOND_CS: return MCOND_CC;
-        case MCOND_HI: return MCOND_LS;
-        case MCOND_LS: return MCOND_HI;
-        case MCOND_MI: return MCOND_PL;
-        case MCOND_PL: return MCOND_MI;
-        case MCOND_VS: return MCOND_VC;
-        case MCOND_VC: return MCOND_VS;
-        case MCOND_P:  return MCOND_NP;
-        case MCOND_NP: return MCOND_P;
-    }
-    return MCOND_NE;
 }
 
 /* Return true if the 16-bit register holding `op` is guaranteed to have bits 15..8 == 0.
@@ -699,7 +660,7 @@ static bool msp_match_sext32_cmp(const MspISelCtx *c, const PirInst *inst,
                 if (msp_same_op(&c_lo->operands[0], &eff_a) && msp_same_op(&c_lo->operands[1], &eff_b)) {
                     /* direct */
                 } else if (msp_same_op(&c_lo->operands[0], &eff_b) && msp_same_op(&c_lo->operands[1], &eff_a)) {
-                    lo_cc = msp_swap_cond(lo_cc);
+                    lo_cc = pir_cond_swap(lo_cc);
                 } else {
                     continue;
                 }
@@ -1326,7 +1287,7 @@ static void msp_analyze_fusion(MspISelCtx *c) {
                     if (c->inst_synth[ciid].kind == MSP_SYNTH_CMP) {
                         MspSynthInfo sc = c->inst_synth[ciid];
                         c->inst_synth[iid].kind  = MSP_SYNTH_CMP;
-                        c->inst_synth[iid].cc    = (inst->op == PIR_OP_CMP_EQ) ? msp_invert_cond(sc.cc) : sc.cc;
+                        c->inst_synth[iid].cc    = (inst->op == PIR_OP_CMP_EQ) ? pir_asm_invert_cond(sc.cc) : sc.cc;
                         c->inst_synth[iid].op0   = sc.op0;
                         c->inst_synth[iid].op1   = sc.op1;
                         c->inst_synth[iid].width = sc.width;
@@ -1337,7 +1298,7 @@ static void msp_analyze_fusion(MspISelCtx *c) {
                         msp_val_width(cmp->operands[0].type) == 2u) {
                         MCond c0 = pir_isel_icmp_to_mcond(cmp->op);
                         c->inst_synth[iid].kind  = MSP_SYNTH_CMP;
-                        c->inst_synth[iid].cc    = (inst->op == PIR_OP_CMP_EQ) ? msp_invert_cond(c0) : c0;
+                        c->inst_synth[iid].cc    = (inst->op == PIR_OP_CMP_EQ) ? pir_asm_invert_cond(c0) : c0;
                         c->inst_synth[iid].op0   = cmp->operands[0];
                         c->inst_synth[iid].op1   = cmp->operands[1];
                         c->inst_synth[iid].width = 2u;
@@ -1967,7 +1928,7 @@ static void msp_emit_cmp16_set(MspISelCtx *c, MVReg dst, const PirOperand *op0,
         uint16_t imm = pir_isel_eval_imm_u16(op0);
         emit(c, minst_make_4(MI_AVR_CMP_SET, 2u, loc,
             mop_vreg_def(dst), mop_vreg_use(lhs), mop_imm((int64_t)imm),
-            mop_cond(msp_swap_cond(cc))));
+            mop_cond(pir_cond_swap(cc))));
     } else {
         MVReg lhs = mat_op(c, op0, loc);
         MVReg rhs = mat_op(c, op1, loc);
@@ -2630,7 +2591,7 @@ static void isel_inst(MspISelCtx *c, PirInstId iid, const PirInst *inst) {
                 uint16_t imm = msp_ext_imm16(&inst->operands[0], w, is_s);
                 emit(c, minst_make_4(MI_AVR_CMP_SET, 2u, loc,
                     mop_vreg_def(dst), mop_vreg_use(lhs), mop_imm((int64_t)imm),
-                    mop_cond(msp_swap_cond(cc))));
+                    mop_cond(pir_cond_swap(cc))));
             } else {
                 MVReg lhs = mat_ext16(c, &inst->operands[0], w, is_s, loc);
                 MVReg rhs = mat_ext16(c, &inst->operands[1], w, is_s, loc);
@@ -2696,7 +2657,7 @@ static void isel_inst(MspISelCtx *c, PirInstId iid, const PirInst *inst) {
                         uint16_t imm = pir_isel_eval_imm_u16(&csi->op0);
                         emit(c, minst_make_4(MI_AVR_BR_CMP, 2u, loc,
                             mop_vreg_use(lhs), mop_imm((int64_t)imm),
-                            mop_cond(msp_swap_cond(csi->cc)), mop_block(t_tr)));
+                            mop_cond(pir_cond_swap(csi->cc)), mop_block(t_tr)));
                     } else {
                         MVReg lhs = mat_op(c, &csi->op0, loc);
                         MVReg rhs = mat_op(c, &csi->op1, loc);
@@ -2719,7 +2680,7 @@ static void isel_inst(MspISelCtx *c, PirInstId iid, const PirInst *inst) {
                         uint16_t imm = msp_ext_imm16(&cmp->operands[0], cw, is_s);
                         emit(c, minst_make_4(MI_AVR_BR_CMP, 2u, loc,
                             mop_vreg_use(lhs), mop_imm((int64_t)imm),
-                            mop_cond(msp_swap_cond(cc)), mop_block(t_tr)));
+                            mop_cond(pir_cond_swap(cc)), mop_block(t_tr)));
                     } else {
                         MVReg lhs = mat_ext16(c, &cmp->operands[0], cw, is_s, loc);
                         MVReg rhs = mat_ext16(c, &cmp->operands[1], cw, is_s, loc);

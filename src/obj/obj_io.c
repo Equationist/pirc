@@ -283,6 +283,45 @@ bool pir_obj_write_exec_file(const char *path, const uint8_t *data, size_t len) 
 }
 
 /* =========================================================================
+ * Shared ARM64 / x86-64 Instruction Patching & Indirect Stub Emitters
+ * ========================================================================= */
+
+uint32_t pir_a64_encode_adrp(uint32_t base_insn, int64_t page_delta) {
+    uint32_t imm21 = (uint32_t)((uint64_t)page_delta >> 12u) & 0x1FFFFFu;
+    return (base_insn & 0x9F00001Fu)
+         | ((imm21 & 3u) << 29u)
+         | (((imm21 >> 2u) & 0x7FFFFu) << 5u);
+}
+
+void pir_a64_patch_lo12(uint8_t *loc, uint64_t val, unsigned shift) {
+    uint32_t insn  = pir_buf_read_u32(loc, false);
+    uint32_t imm12 = (uint32_t)((val & 0xFFFu) >> shift);
+    pir_buf_patch_u32(loc, (insn & ~(0xFFFu << 10u)) | (imm12 << 10u), false);
+}
+
+void pir_a64_patch_branch26(uint8_t *loc, int64_t byte_delta) {
+    uint32_t insn  = pir_buf_read_u32(loc, false);
+    uint32_t imm26 = (uint32_t)((uint64_t)byte_delta >> 2u) & 0x03FFFFFFu;
+    pir_buf_patch_u32(loc, (insn & 0xFC000000u) | imm26, false);
+}
+
+void pir_emit_ind_stub_a64(uint8_t out[12], uint64_t stub_va, uint64_t slot_va) {
+    int64_t pdelta = (int64_t)(slot_va & ~UINT64_C(0xFFF)) - (int64_t)(stub_va & ~UINT64_C(0xFFF));
+    uint32_t adrp  = pir_a64_encode_adrp(0x90000010u, pdelta);
+    uint32_t ldr   = 0xF9400210u | ((uint32_t)((slot_va & 0xFFFu) >> 3u) << 10u);
+    uint32_t br    = 0xD61F0200u;
+    pir_buf_patch_u32(out + 0u, adrp, false);
+    pir_buf_patch_u32(out + 4u, ldr,  false);
+    pir_buf_patch_u32(out + 8u, br,   false);
+}
+
+void pir_emit_ind_stub_x64(uint8_t out[6], uint64_t stub_va, uint64_t slot_va) {
+    out[0] = 0xFFu;
+    out[1] = 0x25u;
+    pir_buf_patch_u32(out + 2u, (uint32_t)((int64_t)slot_va - (int64_t)(stub_va + 6u)), false);
+}
+
+/* =========================================================================
  * Shared ELF Header Emitters
  * ========================================================================= */
 

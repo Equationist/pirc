@@ -32,6 +32,13 @@ const char *pir_asm_lbl_pfx(const PirTargetSpec *target) {
     return pir_asm_is_macho(target) ? "L" : ".L__pir_";
 }
 
+const char *pir_asm_elf_type_pfx(const PirTargetSpec *target) {
+    bool is_arm = (target && (target->arch == PIR_ARCH_THUMB2 ||
+                              target->arch == PIR_ARCH_THUMB1 ||
+                              target->arch == PIR_ARCH_ARM32));
+    return is_arm ? "%" : "@";
+}
+
 uint32_t pir_asm_log2_align(uint32_t align) {
     uint32_t p = 0u;
     while (align > 1u) {
@@ -222,14 +229,84 @@ void pir_asm_emit_linkage(FILE *out, const PirTargetSpec *target,
     }
 }
 
+/* Per-module cache of merged custom ELF section flags (exec/write/tls/nonzero)
+ * so repeated functions/globals in the same custom section avoid O(N^2) scans. */
+enum {
+    ELF_SEC_EXEC    = 1u << 0,
+    ELF_SEC_WRITE   = 1u << 1,
+    ELF_SEC_TLS     = 1u << 2,
+    ELF_SEC_NONZERO = 1u << 3
+};
+
+#define ELF_SEC_CACHE_CAP 32u
+
+typedef struct {
+    const PirModule   *mod;
+    const PirFunction *funcs_ptr;
+    uint32_t           funcs_len;
+    const PirGlobal   *globals_ptr;
+    uint32_t           globals_len;
+    uint32_t           count;
+    const char        *names[ELF_SEC_CACHE_CAP];
+    uint8_t            masks[ELF_SEC_CACHE_CAP];
+} ElfSecFlagsCache;
+
+static ElfSecFlagsCache g_elf_sec_cache;
+
+static void elf_sec_cache_reset(void) {
+    g_elf_sec_cache.mod   = NULL;
+    g_elf_sec_cache.count = 0u;
+}
+
+static uint8_t elf_sec_lookup_mod_flags(const PirModule *mod, const char *custom_sec) {
+    if (!mod) return 0u;
+    if (g_elf_sec_cache.mod != mod ||
+        g_elf_sec_cache.funcs_ptr != mod->funcs.data ||
+        g_elf_sec_cache.funcs_len != mod->funcs.len ||
+        g_elf_sec_cache.globals_ptr != mod->globals.data ||
+        g_elf_sec_cache.globals_len != mod->globals.len) {
+        g_elf_sec_cache.mod         = mod;
+        g_elf_sec_cache.funcs_ptr   = mod->funcs.data;
+        g_elf_sec_cache.funcs_len   = mod->funcs.len;
+        g_elf_sec_cache.globals_ptr = mod->globals.data;
+        g_elf_sec_cache.globals_len = mod->globals.len;
+        g_elf_sec_cache.count       = 0u;
+    }
+    for (uint32_t i = 0u; i < g_elf_sec_cache.count; ++i) {
+        if (strcmp(g_elf_sec_cache.names[i], custom_sec) == 0) {
+            return g_elf_sec_cache.masks[i];
+        }
+    }
+    uint8_t mask = 0u;
+    for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
+        const PirFunction *f = &mod->funcs.data[fi];
+        if (f->is_defined && f->section && strcmp(f->section, custom_sec) == 0) {
+            mask |= ELF_SEC_EXEC | ELF_SEC_NONZERO;
+        }
+    }
+    for (uint32_t gi = 0u; gi < mod->globals.len; ++gi) {
+        const PirGlobal *og = &mod->globals.data[gi];
+        if (og->linkage == PIR_LINK_EXTERN || !og->section ||
+            strcmp(og->section, custom_sec) != 0) {
+            continue;
+        }
+        if (!pir_global_is_all_zero(og)) mask |= ELF_SEC_NONZERO;
+        if (og->seg == PIR_GSEG_TLS) mask |= ELF_SEC_TLS | ELF_SEC_WRITE;
+        else if (og->seg != PIR_GSEG_RODATA || global_has_reloc(og)) mask |= ELF_SEC_WRITE;
+    }
+    if (g_elf_sec_cache.count < ELF_SEC_CACHE_CAP) {
+        g_elf_sec_cache.names[g_elf_sec_cache.count] = custom_sec;
+        g_elf_sec_cache.masks[g_elf_sec_cache.count] = mask;
+        g_elf_sec_cache.count++;
+    }
+    return mask;
+}
+
 static void emit_elf_section_directive(FILE *out, const PirModule *mod,
                                        const PirTargetSpec *target,
                                        const char *custom_sec, PirGlobalSeg seg,
                                        bool has_reloc, bool is_zero, bool is_func) {
-    bool is_arm = (target && (target->arch == PIR_ARCH_THUMB2 ||
-                              target->arch == PIR_ARCH_THUMB1 ||
-                              target->arch == PIR_ARCH_ARM32));
-    const char *tp = is_arm ? "%" : "@";
+    const char *tp = pir_asm_elf_type_pfx(target);
     bool no_elf_tls = !pir_target_has_native_tls(target);
     if (!custom_sec || custom_sec[0] == '\0') {
         if (is_func) {
@@ -279,29 +356,11 @@ static void emit_elf_section_directive(FILE *out, const PirModule *mod,
     }
 
     /* Merge ELF flags/type across ALL funcs and globals sharing this custom section. */
-    bool eff_exec  = is_func;
-    bool eff_write = (!is_func && (seg != PIR_GSEG_RODATA || has_reloc));
-    bool eff_tls   = (!is_func && seg == PIR_GSEG_TLS);
-    bool eff_zero  = (!is_func && is_zero);
-    if (mod) {
-        for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
-            const PirFunction *f = &mod->funcs.data[fi];
-            if (f->is_defined && f->section && strcmp(f->section, custom_sec) == 0) {
-                eff_exec = true;
-                eff_zero = false;
-            }
-        }
-        for (uint32_t gi = 0u; gi < mod->globals.len; ++gi) {
-            const PirGlobal *og = &mod->globals.data[gi];
-            if (og->linkage == PIR_LINK_EXTERN || !og->section ||
-                strcmp(og->section, custom_sec) != 0) {
-                continue;
-            }
-            if (!pir_global_is_all_zero(og)) eff_zero = false;
-            if (og->seg == PIR_GSEG_TLS) { eff_tls = true; eff_write = true; }
-            else if (og->seg != PIR_GSEG_RODATA || global_has_reloc(og)) eff_write = true;
-        }
-    }
+    uint8_t mm = elf_sec_lookup_mod_flags(mod, custom_sec);
+    bool eff_exec  = is_func || ((mm & ELF_SEC_EXEC) != 0u);
+    bool eff_write = (!is_func && (seg != PIR_GSEG_RODATA || has_reloc)) || ((mm & ELF_SEC_WRITE) != 0u);
+    bool eff_tls   = (!is_func && seg == PIR_GSEG_TLS) || ((mm & ELF_SEC_TLS) != 0u);
+    bool eff_zero  = (!is_func && is_zero) && ((mm & ELF_SEC_NONZERO) == 0u);
     char flags[8];
     size_t fl = 0u;
     flags[fl++] = 'a';
@@ -484,6 +543,8 @@ void pir_asm_emit_dwarf_files(FILE *out, const PirModule *mod) {
 }
 
 static uint32_t pir_asm_dwarf_file_num(const PirModule *mod, PirFileId fid) {
+    if (fid < mod->files.len && mod->files.data[fid].id == fid) return fid + 1u;
+    if (fid > 0u && fid <= mod->files.len && mod->files.data[fid - 1u].id == fid) return fid;
     for (uint32_t i = 0u; i < mod->files.len; ++i) {
         if (mod->files.data[i].id == fid) {
             return i + 1u;
@@ -567,41 +628,22 @@ void pir_asm_emit_func_epilogue(FILE *out, const PirModule *mod, const PirTarget
 void pir_asm_build_blk_redir(const MFunc *mf, MOpcode jmp_op,
                              uint32_t **out_redir, bool **out_skip) {
     uint32_t nblks = mf->blocks.len;
-    uint32_t *blk_redir = nblks ? (uint32_t *)malloc((size_t)nblks * sizeof(uint32_t)) : NULL;
+    uint32_t *blk_redir = NULL;
     bool     *blk_skip  = nblks ? (bool *)calloc((size_t)nblks, sizeof(bool)) : NULL;
-    uint32_t *vis_mark  = nblks ? (uint32_t *)calloc((size_t)nblks, sizeof(uint32_t)) : NULL;
-    if (nblks && (!blk_redir || !blk_skip || !vis_mark)) abort();
+    if (nblks && !blk_skip) abort();
 
-    for (uint32_t b = 0u; b < nblks; ++b) blk_redir[b] = b;
-    for (uint32_t b = 1u; b < nblks; ++b) {
-        const MBlock *blk = &mf->blocks.data[b];
-        if (jmp_op != MI_NOP && blk->insts.len == 1u && blk->insts.data[0].op == jmp_op &&
-            blk->insts.data[0].op_count >= 1u && blk->insts.data[0].ops[0].kind == MOP_BLOCK) {
-            uint32_t dst = blk->insts.data[0].ops[0].u.block_id;
-            if (dst < nblks && dst != b) blk_redir[b] = dst;
-        }
+    if (jmp_op == MI_NOP) {
+        blk_redir = nblks ? (uint32_t *)malloc((size_t)nblks * sizeof(uint32_t)) : NULL;
+        if (nblks && !blk_redir) abort();
+        for (uint32_t b = 0u; b < nblks; ++b) blk_redir[b] = b;
+        *out_redir = blk_redir;
+        *out_skip  = blk_skip;
+        return;
     }
-    /* Break any empty-block cycles by pinning one canonical representative per cycle. */
+
+    mfunc_build_blk_redir(mf, jmp_op, false, &blk_redir);
     for (uint32_t b = 1u; b < nblks; ++b) {
-        uint32_t cur = b;
-        while (cur < nblks && blk_redir[cur] != cur) {
-            if (vis_mark[cur] == b) {
-                blk_redir[cur] = cur;
-                break;
-            }
-            if (vis_mark[cur] != 0u) break;
-            vis_mark[cur] = b;
-            cur = blk_redir[cur];
-        }
-    }
-    free(vis_mark);
-    /* Path-compress every block to its live root (guaranteed blk_redir[root] == root). */
-    for (uint32_t b = 1u; b < nblks; ++b) {
-        uint32_t cur = blk_redir[b];
-        while (cur < nblks && blk_redir[cur] != cur) cur = blk_redir[cur];
-        if (cur >= nblks) cur = b;
-        blk_redir[b] = cur;
-        if (cur != b) blk_skip[b] = true;
+        if (blk_redir[b] != b) blk_skip[b] = true;
     }
     /* Guard: never skip a trampoline block b if the immediately preceding live block
      * can fall through into b (e.g. after post-RA fallthrough jump elision). */
@@ -619,27 +661,139 @@ void pir_asm_build_blk_redir(const MFunc *mf, MOpcode jmp_op,
                 break;
             }
         }
-        bool ends_uncond = ((jmp_op != MI_NOP && last_op == jmp_op) ||
-                            last_op == MI_RV32_RET || last_op == MI_T2_RET ||
-                            last_op == MI_PPC_RET  || last_op == MI_A64_RET ||
-                            last_op == MI_X64_RET  || last_op == MI_AVR_RET ||
-                            last_op == MI_A64_TAIL_B || last_op == MI_A64_TAIL_BR ||
-                            last_op == MI_X64_TAIL_JMP || last_op == MI_X64_TAIL_JMP_IND ||
-                            last_op == MI_T2_TRAP  || last_op == MI_PPC_TRAP ||
-                            last_op == MI_AVR_TRAP || last_op == MI_RV32_UNIMP ||
-                            last_op == MI_A64_UDF  || last_op == MI_X64_UD2 ||
-                            last_op == MI_RV32_SWITCH_TBL ||
-                            last_op == MI_T2_SWITCH_TBL ||
-                            last_op == MI_PPC_SWITCH_TBL ||
-                            last_op == MI_AVR_SWITCH_TBL ||
-                            last_op == MI_A64_SWITCH_TBL ||
-                            last_op == MI_X64_SWITCH_TBL);
+        bool ends_uncond = (last_op == jmp_op || mopcode_is_uncond_term(last_op));
         if (!ends_uncond) {
             blk_skip[b] = false;
         }
     }
     *out_redir = blk_redir;
     *out_skip  = blk_skip;
+}
+
+void pir_asm_build_next_live(const MFunc *mf, const uint32_t *blk_redir,
+                             uint32_t **out_next_live) {
+    uint32_t nb = mf->blocks.len;
+    if (nb == 0u) {
+        *out_next_live = NULL;
+        return;
+    }
+    uint32_t *nl = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    if (!nl) abort();
+    uint32_t cur = nb;
+    for (uint32_t b = nb; b-- > 0u; ) {
+        nl[b] = cur;
+        if (!blk_redir || blk_redir[b] == b) cur = b;
+    }
+    *out_next_live = nl;
+}
+
+PirAsmTailPlan pir_asm_plan_block_tail(const MBlock *blk, const uint32_t *blk_redir,
+                                       uint32_t next_b, uint32_t nb) {
+    PirAsmTailPlan p;
+    p.last_idx      = UINT32_MAX;
+    p.prev_idx      = UINT32_MAX;
+    p.skip_last_jmp = false;
+    p.invert_br     = false;
+    p.inv_tgt_blk   = UINT32_MAX;
+
+    for (uint32_t j = blk->insts.len; j-- > 0u; ) {
+        if (blk->insts.data[j].op == MI_NOP) continue;
+        if (p.last_idx == UINT32_MAX) {
+            p.last_idx = j;
+        } else {
+            p.prev_idx = j;
+            break;
+        }
+    }
+    if (p.last_idx == UINT32_MAX || next_b >= nb) return p;
+
+    const MInst *last = &blk->insts.data[p.last_idx];
+    if (last->op != MI_AVR_JMP || last->op_count < 1u || last->ops[0].kind != MOP_BLOCK) return p;
+
+    uint32_t raw_fb = last->ops[0].u.block_id;
+    uint32_t f_b    = (blk_redir && raw_fb < nb) ? blk_redir[raw_fb] : raw_fb;
+    if (f_b == next_b) {
+        p.skip_last_jmp = true;
+        return p;
+    }
+    if (p.prev_idx != UINT32_MAX) {
+        const MInst *prev = &blk->insts.data[p.prev_idx];
+        MOpcode pop = prev->op;
+        if (pop == MI_AVR_BR_CMP || pop == MI_AVR_BR_NZ || pop == MI_AVR_BR_Z) {
+            uint32_t t_op_idx = (pop == MI_AVR_BR_CMP) ? 3u : 1u;
+            if (prev->op_count > t_op_idx && prev->ops[t_op_idx].kind == MOP_BLOCK) {
+                uint32_t raw_tb = prev->ops[t_op_idx].u.block_id;
+                uint32_t t_b    = (blk_redir && raw_tb < nb) ? blk_redir[raw_tb] : raw_tb;
+                if (t_b == next_b) {
+                    p.invert_br     = true;
+                    p.inv_tgt_blk   = f_b;
+                    p.skip_last_jmp = true;
+                }
+            }
+        }
+    }
+    return p;
+}
+
+PirCmpImmKind pir_asm_norm_cmp_imm16(MCond cc, uint8_t w, uint16_t raw_imm,
+                                     MCond *out_cc, uint16_t *out_imm) {
+    uint16_t imm  = (w == 1u) ? (uint16_t)(raw_imm & 0xFFu) : raw_imm;
+    uint16_t smax = (w == 1u) ? 0x007Fu : 0x7FFFu;
+    uint16_t smin = (w == 1u) ? 0x0080u : 0x8000u;
+    uint16_t umax = (w == 1u) ? 0x00FFu : 0xFFFFu;
+    *out_cc  = cc;
+    *out_imm = imm;
+    switch (cc) {
+        case MCOND_EQ:
+        case MCOND_NE:
+            return PIR_CMP_NORMAL;
+        case MCOND_LT:
+            if (imm == smin) return PIR_CMP_ALWAYS_FALSE;
+            return PIR_CMP_NORMAL;
+        case MCOND_GE:
+            if (imm == smin) return PIR_CMP_ALWAYS_TRUE;
+            return PIR_CMP_NORMAL;
+        case MCOND_GT:
+            if (imm == smax) return PIR_CMP_ALWAYS_FALSE;
+            *out_cc  = MCOND_GE;
+            *out_imm = (uint16_t)((imm + 1u) & umax);
+            return PIR_CMP_NORMAL;
+        case MCOND_LE:
+            if (imm == smax) return PIR_CMP_ALWAYS_TRUE;
+            *out_cc  = MCOND_LT;
+            *out_imm = (uint16_t)((imm + 1u) & umax);
+            return PIR_CMP_NORMAL;
+        case MCOND_CC:
+            if (imm == 0u) return PIR_CMP_ALWAYS_FALSE;
+            return PIR_CMP_NORMAL;
+        case MCOND_CS:
+            if (imm == 0u) return PIR_CMP_ALWAYS_TRUE;
+            return PIR_CMP_NORMAL;
+        case MCOND_HI:
+            if (imm == umax) return PIR_CMP_ALWAYS_FALSE;
+            if (imm == 0u) {
+                *out_cc  = MCOND_NE;
+                *out_imm = 0u;
+                return PIR_CMP_NORMAL;
+            }
+            *out_cc  = MCOND_CS;
+            *out_imm = (uint16_t)((imm + 1u) & umax);
+            return PIR_CMP_NORMAL;
+        case MCOND_LS:
+            if (imm == umax) return PIR_CMP_ALWAYS_TRUE;
+            if (imm == 0u) {
+                *out_cc  = MCOND_EQ;
+                *out_imm = 0u;
+                return PIR_CMP_NORMAL;
+            }
+            *out_cc  = MCOND_CC;
+            *out_imm = (uint16_t)((imm + 1u) & umax);
+            return PIR_CMP_NORMAL;
+        case MCOND_MI: case MCOND_PL: case MCOND_VS: case MCOND_VC:
+        case MCOND_P:  case MCOND_NP:
+            return PIR_CMP_NORMAL;
+    }
+    return PIR_CMP_NORMAL;
 }
 
 void pir_asm_emit_jtables(FILE *out, const PirTargetSpec *target, const MFunc *mf,
@@ -655,6 +809,19 @@ void pir_asm_emit_jtables(FILE *out, const PirTargetSpec *target, const MFunc *m
             fprintf(out, "\t.long %sBB%u_%u - %sJT%u_%u\n",
                     lp, mf->fn_index, dst, lp, mf->fn_index, j);
         }
+    }
+}
+
+void pir_asm_emit_unwind_table(FILE *out, const PirTargetSpec *target, uint32_t fn_index,
+                               const uint32_t *lpads, uint32_t lpad_count) {
+    const char *lp = pir_asm_lbl_pfx(target);
+    fputs("\t.p2align 2\n", out);
+    fprintf(out, "%sUW_%u:\n", lp, fn_index);
+    fprintf(out, "\t.long %u\n", lpad_count);
+    for (uint32_t u = 0u; u < lpad_count; ++u) {
+        fprintf(out, "\t.long %sUWB_%u_%u - %sUW_%u\n", lp, fn_index, u, lp, fn_index);
+        fprintf(out, "\t.long %sUWE_%u_%u - %sUW_%u\n", lp, fn_index, u, lp, fn_index);
+        fprintf(out, "\t.long %u\n", lpads[u]);
     }
 }
 
@@ -960,15 +1127,20 @@ bool pir_asm_emit_globals(FILE *out, const PirModule *mod, const PirTargetSpec *
 
 static uint16_t dwarf_lang_code(const char *lang) {
     if (!lang) return 0x000Cu; /* DW_LANG_C99 */
-    if (strcmp(lang, "c") == 0 || strcmp(lang, "c99") == 0)     return 0x000Cu;
-    if (strcmp(lang, "c11") == 0 || strcmp(lang, "c17") == 0)   return 0x001Du;
-    if (strcmp(lang, "c++") == 0 || strcmp(lang, "cpp") == 0)   return 0x0021u;
-    if (strcmp(lang, "rust") == 0)                              return 0x001Cu;
-    if (strcmp(lang, "ada") == 0 || strcmp(lang, "ada83") == 0) return 0x000Du;
-    if (strcmp(lang, "swift") == 0)                             return 0x001Eu;
-    if (strcmp(lang, "zig") == 0)                               return 0x0027u;
-    if (strcmp(lang, "d") == 0)                                 return 0x0013u;
-    if (strcmp(lang, "go") == 0)                                return 0x0016u;
+    static const struct { const char *name; uint16_t code; } LANGS[] = {
+        { "c",     0x000Cu }, { "c99",   0x000Cu },
+        { "c11",   0x001Du }, { "c17",   0x001Du },
+        { "c++",   0x0021u }, { "cpp",   0x0021u },
+        { "rust",  0x001Cu },
+        { "ada",   0x000Du }, { "ada83", 0x000Du },
+        { "swift", 0x001Eu },
+        { "zig",   0x0027u },
+        { "d",     0x0013u },
+        { "go",    0x0016u },
+    };
+    for (size_t i = 0u; i < sizeof(LANGS) / sizeof(LANGS[0]); ++i) {
+        if (strcmp(lang, LANGS[i].name) == 0) return LANGS[i].code;
+    }
     return 0x000Cu;
 }
 
@@ -1304,25 +1476,6 @@ static uint8_t dwarf_frame_base_op(const PirTargetSpec *target) {
     return 0x9Cu; /* DW_OP_call_frame_cfa */
 }
 
-static bool dwarf_scope_has_children(const PirModule *mod, PirDbgId scope_id) {
-    for (uint32_t i = 0u; i < mod->dbg_recs.len; ++i) {
-        const PirDbgRec *r = &mod->dbg_recs.data[i];
-        if (r->kind == PIR_DBG_VAR && r->u.var.scope == scope_id) return true;
-        if (r->kind == PIR_DBG_SCOPE && r->u.scope.parent == scope_id) return true;
-    }
-    return false;
-}
-
-static bool dbg_scope_in_func(const PirModule *mod, PirDbgId scope_id, PirDbgId fn_dbg_id) {
-    for (uint32_t depth = 0u; depth < 32u && scope_id != PIR_INVALID_ID && scope_id < mod->dbg_recs.len; ++depth) {
-        if (scope_id == fn_dbg_id) return true;
-        const PirDbgRec *r = &mod->dbg_recs.data[scope_id];
-        if (r->kind != PIR_DBG_SCOPE) break;
-        scope_id = r->u.scope.parent;
-    }
-    return false;
-}
-
 static void emit_dwarf_exprloc(FILE *out, const uint8_t *bytes, uint8_t len) {
     fprintf(out, "\t.byte %u", (unsigned)len);
     for (uint8_t k = 0u; k < len; ++k) {
@@ -1333,10 +1486,13 @@ static void emit_dwarf_exprloc(FILE *out, const uint8_t *bytes, uint8_t len) {
 
 static void emit_dwarf_scope_vars(FILE *out, const PirModule *mod, const PirTargetSpec *target,
                                   const char *lp, const char *w32, uint32_t fi,
-                                  PirDbgId scope_id, const PirResolvedVarLoc *var_locs, uint32_t var_locs_len) {
-    for (uint32_t i = 0u; i < mod->dbg_recs.len; ++i) {
+                                  PirDbgId scope_id, const PirResolvedVarLoc *var_locs, uint32_t var_locs_len,
+                                  const uint32_t *first_child, const uint32_t *next_sib) {
+    uint32_t nrecs = mod->dbg_recs.len;
+    if (scope_id >= nrecs) return;
+    for (uint32_t i = first_child[scope_id]; i != PIR_INVALID_ID; i = next_sib[i]) {
         const PirDbgRec *r = &mod->dbg_recs.data[i];
-        if (r->kind == PIR_DBG_VAR && r->u.var.scope == scope_id) {
+        if (r->kind == PIR_DBG_VAR) {
             bool has_loc = (var_locs && i < var_locs_len && var_locs[i].dwarf_len > 0u);
             if (has_loc) {
                 fprintf(out, "\t.byte %u\n", r->u.var.arg > 0u ? 32u : 31u);
@@ -1350,15 +1506,16 @@ static void emit_dwarf_scope_vars(FILE *out, const PirModule *mod, const PirTarg
             fprintf(out, "\t%s %spir_die_%u - %spir_cu_hdr\n", w32, lp, r->u.var.type_id, lp);
             fprintf(out, "\t%s %u\n", w32, mod->files.len > 0u ? pir_asm_dwarf_file_num(mod, r->u.var.file) : 0u);
             fprintf(out, "\t%s %u\n", w32, r->u.var.line);
-        } else if (r->kind == PIR_DBG_SCOPE && r->u.scope.parent == scope_id) {
-            bool has_ch = dwarf_scope_has_children(mod, i);
+        } else if (r->kind == PIR_DBG_SCOPE) {
+            bool has_ch = (first_child[i] != PIR_INVALID_ID);
             char bbuf[48];
             snprintf(bbuf, sizeof(bbuf), "%sfunc_begin%u", lp, fi);
             fprintf(out, "\t.byte %u\n", has_ch ? 26u : 42u);
             emit_dwarf_addr_dir(out, target, bbuf);
             fprintf(out, "\t%s %sfunc_end%u - %sfunc_begin%u\n", w32, lp, fi, lp, fi);
             if (has_ch) {
-                emit_dwarf_scope_vars(out, mod, target, lp, w32, fi, i, var_locs, var_locs_len);
+                emit_dwarf_scope_vars(out, mod, target, lp, w32, fi, i, var_locs, var_locs_len,
+                                      first_child, next_sib);
                 fprintf(out, "\t.byte 0\n");
             }
         }
@@ -1370,9 +1527,7 @@ static void emit_dwarf_debug_info(FILE *out, const PirModule *mod, const PirTarg
                                   PirAsmNeedsQuoteFn needs_quote) {
     const char *lp = pir_asm_lbl_pfx(target);
     bool is_macho = pir_asm_is_macho(target);
-    bool arm_prog = (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_THUMB1 ||
-                     target->arch == PIR_ARCH_ARM32);
-    const char *pb = arm_prog ? "%" : "@";
+    const char *pb = pir_asm_elf_type_pfx(target);
     const char *w32 = (target->arch == PIR_ARCH_AVR) ? ".4byte" : ".long";
     uint8_t fb_op = dwarf_frame_base_op(target);
 
@@ -1699,18 +1854,38 @@ static void emit_dwarf_debug_info(FILE *out, const PirModule *mod, const PirTarg
         fputc('\n', out);
     }
 
+    /* Build flat parent->children adjacency lists once in O(N_dbg_recs) preserving ascending order. */
+    uint32_t nrecs = mod->dbg_recs.len;
+    uint32_t *first_child = nrecs ? (uint32_t *)malloc((size_t)nrecs * sizeof(uint32_t)) : NULL;
+    uint32_t *next_sib    = nrecs ? (uint32_t *)malloc((size_t)nrecs * sizeof(uint32_t)) : NULL;
+    if (nrecs && (!first_child || !next_sib)) abort();
+    for (uint32_t i = 0u; i < nrecs; ++i) {
+        first_child[i] = PIR_INVALID_ID;
+        next_sib[i]    = PIR_INVALID_ID;
+    }
+    for (uint32_t i = nrecs; i-- > 0u; ) {
+        const PirDbgRec *r = &mod->dbg_recs.data[i];
+        PirDbgId par = PIR_INVALID_ID;
+        if (r->kind == PIR_DBG_VAR)        par = r->u.var.scope;
+        else if (r->kind == PIR_DBG_SCOPE) par = r->u.scope.parent;
+        if (par < nrecs) {
+            next_sib[i]      = first_child[par];
+            first_child[par] = i;
+        }
+    }
+
     /* Emit subprogram DIEs with DW_AT_frame_base and child parameters, locals, and lexical blocks. */
     for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
         const PirFunction *f = &mod->funcs.data[fi];
         if (!f->is_defined || f->naked_asm != NULL) continue;
-        const PirDbgRec *fr = (f->dbg_id != PIR_INVALID_ID && f->dbg_id < mod->dbg_recs.len)
+        const PirDbgRec *fr = (f->dbg_id != PIR_INVALID_ID && f->dbg_id < nrecs)
                                   ? &mod->dbg_recs.data[f->dbg_id] : NULL;
         PirDbgId ret_tid = PIR_INVALID_ID;
-        if (fr && fr->kind == PIR_DBG_FUNC && fr->u.func.type_id < mod->dbg_recs.len &&
+        if (fr && fr->kind == PIR_DBG_FUNC && fr->u.func.type_id < nrecs &&
             mod->dbg_recs.data[fr->u.func.type_id].kind == PIR_DBG_FUNC_TYPE) {
             ret_tid = mod->dbg_recs.data[fr->u.func.type_id].u.func_type.ret;
         }
-        bool has_ch = (fr != NULL && dwarf_scope_has_children(mod, f->dbg_id));
+        bool has_ch = (fr != NULL && first_child && first_child[f->dbg_id] != PIR_INVALID_ID);
         uint32_t sp_ab = (ret_tid != PIR_INVALID_ID) ? (has_ch ? 25u : 34u) : (has_ch ? 2u : 33u);
         fprintf(out, "\t.byte %u\n", sp_ab);
         char bbuf[48];
@@ -1728,10 +1903,13 @@ static void emit_dwarf_debug_info(FILE *out, const PirModule *mod, const PirTarg
             fprintf(out, "\t%s %spir_die_%u - %spir_cu_hdr\n", w32, lp, ret_tid, lp);
         }
         if (has_ch) {
-            emit_dwarf_scope_vars(out, mod, target, lp, w32, fi, f->dbg_id, var_locs, var_locs_len);
+            emit_dwarf_scope_vars(out, mod, target, lp, w32, fi, f->dbg_id, var_locs, var_locs_len,
+                                  first_child, next_sib);
             fprintf(out, "\t.byte 0\n"); /* end subprogram children */
         }
     }
+    free(first_child);
+    free(next_sib);
     if (has_cu_children) {
         fprintf(out, "\t.byte 0\n"); /* end CU children */
     }
@@ -1889,14 +2067,39 @@ static void emit_codeview_debug_info(FILE *out, const PirModule *mod, const PirT
     fputs("\t.asciz ", out); pir_asm_emit_escaped_cstr(out, prod); fputc('\n', out);
     emit_cv_pad4(out, c3_raw);
 
+    /* Pre-bucket PIR_DBG_VAR records by enclosing PIR_DBG_FUNC in O(N_dbg_recs) ascending order. */
+    uint32_t nrecs = mod->dbg_recs.len;
+    uint32_t *fn_first_var = nrecs ? (uint32_t *)malloc((size_t)nrecs * sizeof(uint32_t)) : NULL;
+    uint32_t *var_next     = nrecs ? (uint32_t *)malloc((size_t)nrecs * sizeof(uint32_t)) : NULL;
+    if (nrecs && (!fn_first_var || !var_next)) abort();
+    for (uint32_t i = 0u; i < nrecs; ++i) {
+        fn_first_var[i] = PIR_INVALID_ID;
+        var_next[i]     = PIR_INVALID_ID;
+    }
+    for (uint32_t vi = nrecs; vi-- > 0u; ) {
+        const PirDbgRec *vr = &mod->dbg_recs.data[vi];
+        if (vr->kind != PIR_DBG_VAR) continue;
+        PirDbgId sc = vr->u.var.scope;
+        for (uint32_t depth = 0u; depth < 32u && sc != PIR_INVALID_ID && sc < nrecs; ++depth) {
+            const PirDbgRec *sr = &mod->dbg_recs.data[sc];
+            if (sr->kind == PIR_DBG_FUNC) {
+                var_next[vi]     = fn_first_var[sc];
+                fn_first_var[sc] = vi;
+                break;
+            }
+            if (sr->kind != PIR_DBG_SCOPE) break;
+            sc = sr->u.scope.parent;
+        }
+    }
+
     /* Per-function S_GPROC32 (0x1110) + S_LOCAL (0x113E) + S_END (0x0006) */
     for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
         const PirFunction *f = &mod->funcs.data[fi];
         if (!f->is_defined || f->naked_asm != NULL) continue;
-        const PirDbgRec *fr = (f->dbg_id != PIR_INVALID_ID && f->dbg_id < mod->dbg_recs.len)
+        const PirDbgRec *fr = (f->dbg_id != PIR_INVALID_ID && f->dbg_id < nrecs)
                                   ? &mod->dbg_recs.data[f->dbg_id] : NULL;
         const char *fnm = (fr && fr->u.func.name) ? fr->u.func.name : f->name;
-        uint32_t fti = (fr && fr->u.func.type_id < mod->dbg_recs.len) ? cv_tidx[fr->u.func.type_id] : 0u;
+        uint32_t fti = (fr && fr->u.func.type_id < nrecs) ? cv_tidx[fr->u.func.type_id] : 0u;
         size_t flen = strlen(fnm) + 1u;
         size_t gp_raw = 39u + flen;
         size_t gp_pad = (gp_raw + 3u) & ~(size_t)3u;
@@ -1909,12 +2112,11 @@ static void emit_codeview_debug_info(FILE *out, const PirModule *mod, const PirT
         fputs("\t.asciz ", out); pir_asm_emit_escaped_cstr(out, fnm); fputc('\n', out);
         emit_cv_pad4(out, gp_raw);
 
-        if (fr) {
-            for (uint32_t vi = 0u; vi < mod->dbg_recs.len; ++vi) {
+        if (fr && fn_first_var) {
+            for (uint32_t vi = fn_first_var[f->dbg_id]; vi != PIR_INVALID_ID; vi = var_next[vi]) {
                 const PirDbgRec *vr = &mod->dbg_recs.data[vi];
-                if (vr->kind != PIR_DBG_VAR || !dbg_scope_in_func(mod, vr->u.var.scope, f->dbg_id)) continue;
                 const char *vnm = vr->u.var.name ? vr->u.var.name : "";
-                uint32_t vti = (vr->u.var.type_id < mod->dbg_recs.len) ? cv_tidx[vr->u.var.type_id] : 0x0074u;
+                uint32_t vti = (vr->u.var.type_id < nrecs) ? cv_tidx[vr->u.var.type_id] : 0x0074u;
                 size_t vlen = strlen(vnm) + 1u;
                 size_t loc_raw = 10u + vlen;
                 size_t loc_pad = (loc_raw + 3u) & ~(size_t)3u;
@@ -1955,6 +2157,8 @@ static void emit_codeview_debug_info(FILE *out, const PirModule *mod, const PirT
     }
     fprintf(out, "%scv_syms_end:\n", lp);
     fprintf(out, "\t.p2align 2\n");
+    free(fn_first_var);
+    free(var_next);
     free(cv_tidx);
 }
 
@@ -1976,11 +2180,8 @@ static bool pir_asm_emit_module_footer_ex(FILE *out, const PirModule *mod, const
 
     if (fmt == PIR_OBJ_MACHO) {
         fprintf(out, ".subsections_via_symbols\n");
-    } else if (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_THUMB1 ||
-               target->arch == PIR_ARCH_ARM32) {
-        fprintf(out, "\t.section .note.GNU-stack,\"\",%%progbits\n");
     } else {
-        fprintf(out, "\t.section .note.GNU-stack,\"\",@progbits\n");
+        fprintf(out, "\t.section .note.GNU-stack,\"\",%sprogbits\n", pir_asm_elf_type_pfx(target));
     }
     return true;
 }
@@ -2116,6 +2317,21 @@ static void const_pool_rebuild_htab(PirConstPool *pool) {
     pool->htab_len = pool->len;
 }
 
+static uint32_t const_pool_push(PirConstPool *pool, uint64_t bits, uint8_t width) {
+    if (pool->len >= pool->cap) {
+        uint32_t ncap = pool->cap ? (pool->cap * 2u) : 16u;
+        PirConstEntry *nd = (PirConstEntry *)realloc(pool->data,
+                                                     (size_t)ncap * sizeof(PirConstEntry));
+        if (!nd) abort();
+        pool->data = nd;
+        pool->cap  = ncap;
+    }
+    uint32_t id = pool->len++;
+    pool->data[id].bits  = bits;
+    pool->data[id].width = width;
+    return id;
+}
+
 uint32_t pir_const_pool_add(PirConstPool *pool, uint64_t bits, uint8_t width) {
     if (pool->len < pool->htab_len) {
         /* Caller reset or truncated pool->len directly (e.g. pool->len = 0 between functions). */
@@ -2135,17 +2351,7 @@ uint32_t pir_const_pool_add(PirConstPool *pool, uint64_t bits, uint8_t width) {
             }
             pos = (pos + 1u) & mask;
         }
-        if (pool->len >= pool->cap) {
-            uint32_t ncap = pool->cap ? (pool->cap * 2u) : 16u;
-            PirConstEntry *nd = (PirConstEntry *)realloc(pool->data,
-                                                         (size_t)ncap * sizeof(PirConstEntry));
-            if (!nd) abort();
-            pool->data = nd;
-            pool->cap  = ncap;
-        }
-        uint32_t id = pool->len++;
-        pool->data[id].bits  = bits;
-        pool->data[id].width = width;
+        uint32_t id = const_pool_push(pool, bits, width);
         pool->htab[pos] = id + 1u;
         pool->htab_len  = pool->len;
         return id;
@@ -2155,17 +2361,7 @@ uint32_t pir_const_pool_add(PirConstPool *pool, uint64_t bits, uint8_t width) {
             return i;
         }
     }
-    if (pool->len >= pool->cap) {
-        uint32_t ncap = pool->cap ? (pool->cap * 2u) : 16u;
-        PirConstEntry *nd = (PirConstEntry *)realloc(pool->data, (size_t)ncap * sizeof(PirConstEntry));
-        if (!nd) abort();
-        pool->data = nd;
-        pool->cap  = ncap;
-    }
-    uint32_t id = pool->len++;
-    pool->data[id].bits  = bits;
-    pool->data[id].width = width;
-    return id;
+    return const_pool_push(pool, bits, width);
 }
 
 void pir_const_pool_free(PirConstPool *pool) {
@@ -2281,6 +2477,7 @@ static bool pir_backend_lower_function(const PirBackendDesc *bd, const PirModule
 
 bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,
                           FILE *out, PirDiag *diag) {
+    elf_sec_cache_reset();
     const PirBackendDesc *bd = find_backend_desc(target->arch);
     if (!bd) {
         pir_diag_error(diag, 0u, 0u,
@@ -2311,12 +2508,9 @@ bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,
             pir_asm_emit_section_directive(out, mod, target, fn->section, PIR_GSEG_RODATA, false, false, true);
             pir_asm_emit_linkage(out, target, fn->linkage, fn->name, nq);
             if (pir_asm_obj_format(target) == PIR_OBJ_ELF) {
-                bool is_arm = (target->arch == PIR_ARCH_THUMB2 ||
-                               target->arch == PIR_ARCH_THUMB1 ||
-                               target->arch == PIR_ARCH_ARM32);
                 fputs("\t.type ", out);
                 pir_asm_emit_sym(out, target, fn->name, NULL, nq);
-                fprintf(out, ", %sfunction\n", is_arm ? "%" : "@");
+                fprintf(out, ", %sfunction\n", pir_asm_elf_type_pfx(target));
             }
             fputs("\t.p2align 2\n", out);
             pir_asm_emit_sym(out, target, fn->name, NULL, nq);

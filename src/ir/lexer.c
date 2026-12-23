@@ -216,7 +216,8 @@ static PirToken lex_number(PirLexer *lex, bool neg, uint32_t line, uint32_t col,
 
     if (is_float) {
         size_t flen = lex->pos - num_start;
-        char *buf = (char *)malloc(flen + 2u);
+        char sbuf[128];
+        char *buf = (flen + 2u <= sizeof(sbuf)) ? sbuf : (char *)malloc(flen + 2u);
         if (!buf) abort();
         size_t off = 0u;
         if (neg) buf[off++] = '-';
@@ -235,7 +236,7 @@ static PirToken lex_number(PirLexer *lex, bool neg, uint32_t line, uint32_t col,
             err_f = errno;
             if (endp_f != buf + off + flen) ok = false;
         }
-        free(buf);
+        if (buf != sbuf) free(buf);
         if (!ok) {
             pir_diag_error(lex->diag, line, col, "invalid float literal");
             tok.kind = TOK_ERR;

@@ -12,6 +12,7 @@
  */
 
 #include "analysis/cfg.h"
+#include "backend/asm_common.h"
 #include "backend/backend.h"
 #include "backend/isel_common.h"
 #include "lower/lower.h"
@@ -122,28 +123,6 @@ static uint16_t i8051_ext_imm16(const PirOperand *op, uint8_t w, bool is_signed)
     return raw;
 }
 
-static MCond i8051_inv_cond(MCond cc) {
-    switch (cc) {
-        case MCOND_EQ: return MCOND_NE;
-        case MCOND_NE: return MCOND_EQ;
-        case MCOND_LT: return MCOND_GE;
-        case MCOND_GE: return MCOND_LT;
-        case MCOND_GT: return MCOND_LE;
-        case MCOND_LE: return MCOND_GT;
-        case MCOND_CC: return MCOND_CS;
-        case MCOND_CS: return MCOND_CC;
-        case MCOND_HI: return MCOND_LS;
-        case MCOND_LS: return MCOND_HI;
-        case MCOND_MI: return MCOND_PL;
-        case MCOND_PL: return MCOND_MI;
-        case MCOND_VS: return MCOND_VC;
-        case MCOND_VC: return MCOND_VS;
-        case MCOND_P:  return MCOND_NP;
-        case MCOND_NP: return MCOND_P;
-    }
-    return cc;
-}
-
 static bool i8051_pir_op_eq(const PirOperand *a, const PirOperand *b) {
     if (a->kind != b->kind) return false;
     if (a->kind == PIR_OPER_VAL) return a->u.val == b->u.val;
@@ -151,24 +130,6 @@ static bool i8051_pir_op_eq(const PirOperand *a, const PirOperand *b) {
         return (pir_isel_eval_imm_u16(a) == pir_isel_eval_imm_u16(b));
     }
     return false;
-}
-
-static MCond i8051_swap_cond(MCond cc) {
-    switch (cc) {
-        case MCOND_LT: return MCOND_GT;
-        case MCOND_LE: return MCOND_GE;
-        case MCOND_GT: return MCOND_LT;
-        case MCOND_GE: return MCOND_LE;
-        case MCOND_CC: return MCOND_HI;
-        case MCOND_LS: return MCOND_CS;
-        case MCOND_HI: return MCOND_CC;
-        case MCOND_CS: return MCOND_LS;
-        case MCOND_EQ: case MCOND_NE:
-        case MCOND_MI: case MCOND_PL: case MCOND_VS: case MCOND_VC:
-        case MCOND_P:  case MCOND_NP:
-            return cc;
-    }
-    return cc;
 }
 
 /* Return true if the 16-bit register pair holding `op` is guaranteed to have high byte == 0. */
@@ -495,7 +456,7 @@ static bool i8051_match_sext32_cmp(const I8051ISelCtx *c, const PirInst *inst,
                 if (i8051_same_op(&c_lo->operands[0], &eff_a) && i8051_same_op(&c_lo->operands[1], &eff_b)) {
                     /* direct */
                 } else if (i8051_same_op(&c_lo->operands[0], &eff_b) && i8051_same_op(&c_lo->operands[1], &eff_a)) {
-                    lo_cc = i8051_swap_cond(lo_cc);
+                    lo_cc = pir_cond_swap(lo_cc);
                 } else {
                     continue;
                 }
@@ -877,7 +838,7 @@ static void i8051_analyze_fusion(I8051ISelCtx *c) {
                             I8051SynthInfo prev = c->inst_synth[ciid];
                             c->inst_fused[ciid]       = 1u;
                             c->inst_synth[iid]        = prev;
-                            c->inst_synth[iid].cc     = inv ? i8051_inv_cond(prev.cc) : prev.cc;
+                            c->inst_synth[iid].cc     = inv ? pir_asm_invert_cond(prev.cc) : prev.cc;
                             continue;
                         }
                         const PirInst *cmp = &fn->insts.data[ciid];
@@ -887,7 +848,7 @@ static void i8051_analyze_fusion(I8051ISelCtx *c) {
                                          cmp->op == PIR_OP_CMP_GT_S || cmp->op == PIR_OP_CMP_GE_S);
                             c->inst_fused[ciid]          = 1u;
                             c->inst_synth[iid].kind      = I8051_SYNTH_CMP;
-                            c->inst_synth[iid].cc        = inv ? i8051_inv_cond(rcc) : rcc;
+                            c->inst_synth[iid].cc        = inv ? pir_asm_invert_cond(rcc) : rcc;
                             c->inst_synth[iid].op0       = cmp->operands[0];
                             c->inst_synth[iid].op1       = cmp->operands[1];
                             c->inst_synth[iid].width     = i8051_val_width(cmp->operands[0].type);
@@ -1499,7 +1460,7 @@ static void i8051_emit_cmp_set(I8051ISelCtx *c, MVReg dst, uint8_t w, bool is_s,
         uint16_t imm = i8051_ext_imm16(op0, w, is_s);
         emit(c, minst_make_4(MI_AVR_CMP_SET, w, loc,
             mop_vreg_def(dst), mop_vreg_use(lhs), mop_imm((int64_t)imm),
-            mop_cond(i8051_swap_cond(cc))));
+            mop_cond(pir_cond_swap(cc))));
     } else {
         MVReg lhs = mat_op(c, op0, loc);
         MVReg rhs = mat_op(c, op1, loc);
@@ -2176,7 +2137,7 @@ static void isel_inst(I8051ISelCtx *c, PirInstId iid, const PirInst *inst) {
                         uint16_t imm = i8051_ext_imm16(&csi->op0, cw, csi->is_signed);
                         emit(c, minst_make_4(MI_AVR_BR_CMP, cw, loc,
                             mop_vreg_use(lhs), mop_imm((int64_t)imm),
-                            mop_cond(i8051_swap_cond(csi->cc)), mop_block(t_tr)));
+                            mop_cond(pir_cond_swap(csi->cc)), mop_block(t_tr)));
                     } else {
                         MVReg lhs = mat_op(c, &csi->op0, loc);
                         MVReg rhs = mat_op(c, &csi->op1, loc);
@@ -2199,7 +2160,7 @@ static void isel_inst(I8051ISelCtx *c, PirInstId iid, const PirInst *inst) {
                         uint16_t imm = i8051_ext_imm16(&cmp->operands[0], cw, is_s);
                         emit(c, minst_make_4(MI_AVR_BR_CMP, cw, loc,
                             mop_vreg_use(lhs), mop_imm((int64_t)imm),
-                            mop_cond(i8051_swap_cond(cc)), mop_block(t_tr)));
+                            mop_cond(pir_cond_swap(cc)), mop_block(t_tr)));
                     } else {
                         MVReg lhs = mat_op(c, &cmp->operands[0], loc);
                         MVReg rhs = mat_op(c, &cmp->operands[1], loc);

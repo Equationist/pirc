@@ -25,6 +25,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+enum {
+    EMB16_CMUL_NEG1      = 1u << 0,
+    EMB16_CMUL_5         = 1u << 1,
+    EMB16_CMUL_9_17      = 1u << 2,
+    EMB16_CMUL_6_10_12   = 1u << 3,
+    EMB16_CMUL_7_15      = 1u << 4,
+    EMB16_CMUL_31        = 1u << 5,
+    EMB16_CMUL_SHIFT_ADD = 1u << 6
+};
+
 typedef struct {
     const char *diag_name;
     const char *mul_wide_err_name;
@@ -32,18 +42,12 @@ typedef struct {
     MPReg       ind_call_preg;
     MPReg       cas_des_preg;
     uint32_t    max_alloca_align;
+    uint8_t     const_mul_flags;
     bool        split_func_sym_offset;
     bool        has_hw_mul;
     bool        has_hw_mul_wide;
     bool        mul_early_clobber;
     bool        mul_imm8;
-    bool        const_mul_neg1;
-    bool        const_mul_5;
-    bool        const_mul_9_17;
-    bool        const_mul_6_10_12;
-    bool        const_mul_7_15;
-    bool        const_mul_31;
-    bool        const_mul_shift_add;
     bool        has_hw_udiv;
     bool        has_hw_sdiv;
     bool        has_hw_bitops;
@@ -66,11 +70,9 @@ typedef struct {
     uint32_t *blk_map;
     uint32_t  cur_mblk;
 
-    PirInstId *val_def_inst;
-    uint32_t  *val_def_blk;
-    uint32_t  *val_uses;
-    uint8_t   *inst_fused;
-    uint8_t   *is_fusion_root;
+    uint32_t *val_uses;
+    uint8_t  *inst_fused;
+    uint8_t  *is_fusion_root;
 } Emb16ISelCtx;
 
 static void emb16_vreg_spec(PirType ty, MRegClass *out_rc, uint8_t *out_bytes) {
@@ -186,8 +188,8 @@ static bool emb16_try_eval_const16(const Emb16ISelCtx *c, const PirOperand *op, 
         *out_val = pir_isel_eval_imm_u16(op);
         return true;
     }
-    if (op->kind == PIR_OPER_VAL && c->val_def_inst) {
-        PirInstId diid = c->val_def_inst[op->u.val];
+    if (op->kind == PIR_OPER_VAL) {
+        PirInstId diid = c->fn->values.data[op->u.val].def_inst;
         if (diid != PIR_INVALID_ID) {
             const PirInst *d = &c->fn->insts.data[diid];
             if (d->op == PIR_OP_CONST && d->operands[0].kind == PIR_OPER_IMM_INT) {
@@ -197,6 +199,29 @@ static bool emb16_try_eval_const16(const Emb16ISelCtx *c, const PirOperand *op, 
         }
     }
     return false;
+}
+
+static bool emb16_match_msb_bit_test(const Emb16ISelCtx *c, const PirInst *cmp,
+                                     PirInstId *out_and_iid, PirOperand *out_x) {
+    if ((cmp->op != PIR_OP_CMP_EQ && cmp->op != PIR_OP_CMP_NE) ||
+        cmp->operands[1].kind != PIR_OPER_IMM_INT ||
+        pir_isel_eval_imm_u16(&cmp->operands[1]) != 0u ||
+        cmp->operands[0].kind != PIR_OPER_VAL) {
+        return false;
+    }
+    PirInstId aiid = c->fn->values.data[cmp->operands[0].u.val].def_inst;
+    if (aiid == PIR_INVALID_ID || c->fn->insts.data[aiid].op != PIR_OP_AND) return false;
+    const PirInst *ai = &c->fn->insts.data[aiid];
+    uint8_t w = emb16_val_width(cmp->operands[0].type);
+    uint16_t msb_mask = (w == 1u) ? 0x80u : 0x8000u;
+    uint16_t mk = 0u;
+    if (!emb16_try_eval_const16(c, &ai->operands[1], &mk) ||
+        (w == 1u ? (mk & 0xFFu) : mk) != msb_mask) {
+        return false;
+    }
+    if (out_and_iid) *out_and_iid = aiid;
+    if (out_x)       *out_x       = ai->operands[0];
+    return true;
 }
 
 static bool emb16_resolve_addr(const Emb16ISelCtx *c, const PirOperand *ptr_op,
@@ -209,7 +234,7 @@ static bool emb16_resolve_addr(const Emb16ISelCtx *c, const PirOperand *ptr_op,
     if (ptr_op->kind != PIR_OPER_VAL) return false;
 
     PirValueId cur = ptr_op->u.val;
-    PirInstId diid = c->val_def_inst[cur];
+    PirInstId diid = c->fn->values.data[cur].def_inst;
     if (diid != PIR_INVALID_ID && c->fn->insts.data[diid].op == PIR_OP_ALLOCA_PTR &&
         c->alloca_slot[cur] != UINT32_MAX) {
         *out_is_slot = true;
@@ -218,10 +243,10 @@ static bool emb16_resolve_addr(const Emb16ISelCtx *c, const PirOperand *ptr_op,
         return true;
     }
     PirIselConstPtrChain chain;
-    pir_isel_trace_const_ptr_chain(c->fn, NULL, c->val_def_inst, cur,
+    pir_isel_trace_const_ptr_chain(c->fn, NULL, NULL, cur,
                                    -32768, 32767, NULL, NULL, NULL, &chain);
     if (chain.steps > 0u) {
-        PirInstId biid = c->val_def_inst[chain.base_val];
+        PirInstId biid = c->fn->values.data[chain.base_val].def_inst;
         if (biid != PIR_INVALID_ID && c->fn->insts.data[biid].op == PIR_OP_ALLOCA_PTR &&
             c->alloca_slot[chain.base_val] != UINT32_MAX) {
             *out_is_slot = true;
@@ -238,10 +263,11 @@ static bool emb16_resolve_addr(const Emb16ISelCtx *c, const PirOperand *ptr_op,
     return false;
 }
 
-static void emit_trap_if_nz(Emb16ISelCtx *c, MVReg cond, uint8_t width, uint32_t loc) {
+static void emit_trap_on_br(Emb16ISelCtx *c, MInst br_inst, uint32_t loc) {
     uint32_t trap_mb = mfunc_new_block(c->mf, NULL);
     uint32_t cont_mb = mfunc_new_block(c->mf, NULL);
-    emit(c, minst_make_2(MI_AVR_BR_NZ, width, loc, mop_vreg_use(cond), mop_block(trap_mb)));
+    br_inst.ops[br_inst.op_count - 1u] = mop_block(trap_mb);
+    emit(c, br_inst);
     emit(c, minst_make_1(MI_AVR_JMP, 2u, loc, mop_block(cont_mb)));
     mfunc_add_edge(c->mf, c->cur_mblk, trap_mb);
     mfunc_add_edge(c->mf, c->cur_mblk, cont_mb);
@@ -249,34 +275,23 @@ static void emit_trap_if_nz(Emb16ISelCtx *c, MVReg cond, uint8_t width, uint32_t
     c->cur_mblk = trap_mb;
     emit(c, minst_make(MI_AVR_TRAP, 2u, loc));
     c->cur_mblk = cont_mb;
+}
+
+static void emit_trap_if_nz(Emb16ISelCtx *c, MVReg cond, uint8_t width, uint32_t loc) {
+    emit_trap_on_br(c, minst_make_2(MI_AVR_BR_NZ, width, loc,
+                                    mop_vreg_use(cond), mop_block(0u)), loc);
 }
 
 static void emit_trap_if_cmp_imm(Emb16ISelCtx *c, MVReg reg, uint16_t imm, MCond cc, uint8_t width, uint32_t loc) {
-    uint32_t trap_mb = mfunc_new_block(c->mf, NULL);
-    uint32_t cont_mb = mfunc_new_block(c->mf, NULL);
-    emit(c, minst_make_4(MI_AVR_BR_CMP, width, loc,
-        mop_vreg_use(reg), mop_imm((int64_t)imm), mop_cond(cc), mop_block(trap_mb)));
-    emit(c, minst_make_1(MI_AVR_JMP, 2u, loc, mop_block(cont_mb)));
-    mfunc_add_edge(c->mf, c->cur_mblk, trap_mb);
-    mfunc_add_edge(c->mf, c->cur_mblk, cont_mb);
-
-    c->cur_mblk = trap_mb;
-    emit(c, minst_make(MI_AVR_TRAP, 2u, loc));
-    c->cur_mblk = cont_mb;
+    emit_trap_on_br(c, minst_make_4(MI_AVR_BR_CMP, width, loc,
+                                    mop_vreg_use(reg), mop_imm((int64_t)imm),
+                                    mop_cond(cc), mop_block(0u)), loc);
 }
 
 static void emit_trap_if_cmp_rr(Emb16ISelCtx *c, MVReg lhs, MVReg rhs, MCond cc, uint8_t width, uint32_t loc) {
-    uint32_t trap_mb = mfunc_new_block(c->mf, NULL);
-    uint32_t cont_mb = mfunc_new_block(c->mf, NULL);
-    emit(c, minst_make_4(MI_AVR_BR_CMP, width, loc,
-        mop_vreg_use(lhs), mop_vreg_use(rhs), mop_cond(cc), mop_block(trap_mb)));
-    emit(c, minst_make_1(MI_AVR_JMP, 2u, loc, mop_block(cont_mb)));
-    mfunc_add_edge(c->mf, c->cur_mblk, trap_mb);
-    mfunc_add_edge(c->mf, c->cur_mblk, cont_mb);
-
-    c->cur_mblk = trap_mb;
-    emit(c, minst_make(MI_AVR_TRAP, 2u, loc));
-    c->cur_mblk = cont_mb;
+    emit_trap_on_br(c, minst_make_4(MI_AVR_BR_CMP, width, loc,
+                                    mop_vreg_use(lhs), mop_vreg_use(rhs),
+                                    mop_cond(cc), mop_block(0u)), loc);
 }
 
 static void emit_branch_pcopy(Emb16ISelCtx *c, const PirBranchTarget *bt, uint32_t loc) {
@@ -371,6 +386,7 @@ static void emit_call_helper2(Emb16ISelCtx *c, const char *hname, MVReg dst,
 /* Strength-reduce x * K according to target-specific multiply cost heuristics. */
 static bool try_emit_const_mul(Emb16ISelCtx *c, MVReg dst, MVReg x, uint16_t k, uint8_t w, uint32_t loc) {
     const Emb16IselCfg *cfg = c->cfg;
+    uint8_t cmf = cfg->const_mul_flags;
     if (w == 1u) k &= 0xFFu;
     if (k == 0u) {
         emit_li(c, dst, 0u, w, loc);
@@ -380,7 +396,7 @@ static bool try_emit_const_mul(Emb16ISelCtx *c, MVReg dst, MVReg x, uint16_t k, 
         emit_copy(c, dst, x, loc);
         return true;
     }
-    if (cfg->const_mul_neg1 && ((w == 1u && k == 0xFFu) || (w == 2u && k == 0xFFFFu))) {
+    if ((cmf & EMB16_CMUL_NEG1) && ((w == 1u && k == 0xFFu) || (w == 2u && k == 0xFFFFu))) {
         MVReg z = new_gp(c);
         emit_li(c, z, 0u, w, loc);
         emit(c, minst_make_3(MI_AVR_SUB, w, loc, mop_vreg_def(dst), mop_vreg_use(z), mop_vreg_use(x)));
@@ -392,15 +408,15 @@ static bool try_emit_const_mul(Emb16ISelCtx *c, MVReg dst, MVReg x, uint16_t k, 
         emit(c, minst_make_3(MI_AVR_SHLI, w, loc, mop_vreg_def(dst), mop_vreg_use(x), mop_imm((int64_t)sh)));
         return true;
     }
-    if (k == 3u || (cfg->const_mul_5 && k == 5u) ||
-        (cfg->const_mul_9_17 && (k == 9u || k == 17u))) {
+    if (k == 3u || ((cmf & EMB16_CMUL_5) && k == 5u) ||
+        ((cmf & EMB16_CMUL_9_17) && (k == 9u || k == 17u))) {
         int64_t sh = (k == 3u) ? 1 : (k == 5u) ? 2 : (k == 9u) ? 3 : 4;
         MVReg t = new_gp(c);
         emit(c, minst_make_3(MI_AVR_SHLI, w, loc, mop_vreg_def(t), mop_vreg_use(x), mop_imm(sh)));
         emit(c, minst_make_3(MI_AVR_ADD, w, loc, mop_vreg_def(dst), mop_vreg_use(t), mop_vreg_use(x)));
         return true;
     }
-    if (cfg->const_mul_6_10_12 && (k == 6u || k == 10u || k == 12u)) {
+    if ((cmf & EMB16_CMUL_6_10_12) && (k == 6u || k == 10u || k == 12u)) {
         MVReg t1 = new_gp(c), t2 = new_gp(c);
         int64_t sh1 = (k == 6u) ? 1 : (k == 10u) ? 2 : 1;
         int64_t sh2 = (k == 12u) ? 2 : 1;
@@ -409,14 +425,14 @@ static bool try_emit_const_mul(Emb16ISelCtx *c, MVReg dst, MVReg x, uint16_t k, 
         emit(c, minst_make_3(MI_AVR_SHLI, w, loc, mop_vreg_def(dst), mop_vreg_use(t2), mop_imm(sh2)));
         return true;
     }
-    if ((cfg->const_mul_7_15 && (k == 7u || k == 15u)) || (cfg->const_mul_31 && k == 31u)) {
+    if (((cmf & EMB16_CMUL_7_15) && (k == 7u || k == 15u)) || ((cmf & EMB16_CMUL_31) && k == 31u)) {
         int64_t sh = (k == 7u) ? 3 : (k == 15u) ? 4 : 5;
         MVReg t = new_gp(c);
         emit(c, minst_make_3(MI_AVR_SHLI, w, loc, mop_vreg_def(t), mop_vreg_use(x), mop_imm(sh)));
         emit(c, minst_make_3(MI_AVR_SUB, w, loc, mop_vreg_def(dst), mop_vreg_use(t), mop_vreg_use(x)));
         return true;
     }
-    if (cfg->const_mul_shift_add) {
+    if (cmf & EMB16_CMUL_SHIFT_ADD) {
         uint32_t bits[16], nb = 0u;
         for (uint32_t b = 0u; b < 16u; ++b) {
             if ((k & (1u << b)) != 0u) bits[nb++] = b;
@@ -638,50 +654,6 @@ static void isel_div_rem(Emb16ISelCtx *c, const PirInst *inst, uint32_t loc) {
         return;
     }
 
-    /* Hardware signed div/rem (PIC24 REPEAT #17; DIV.S). */
-    if (is_s && c->cfg->has_hw_sdiv) {
-        MVReg a = mat_ext16(c, &inst->operands[0], w, true, loc);
-        MVReg b = mat_ext16(c, &inst->operands[1], w, true, loc);
-        if (!(inst->flags & PIR_FLAG_UNSAFE)) {
-            emit_trap_if_cmp_imm(c, b, 0u, MCOND_EQ, 2u, loc);
-        }
-        MVReg is_min_m1 = MVREG_NONE;
-        MVReg div_b = b;
-        if (!(inst->flags & PIR_FLAG_UNSAFE)) {
-            uint16_t min_u = (w == 1u) ? (uint16_t)0xFF80u : (uint16_t)0x8000u;
-            MVReg eq_min = new_gp(c), eq_m1 = new_gp(c);
-            emit(c, minst_make_4(MI_AVR_CMP_SET, 2u, loc,
-                mop_vreg_def(eq_min), mop_vreg_use(a), mop_imm((int64_t)min_u), mop_cond(MCOND_EQ)));
-            emit(c, minst_make_4(MI_AVR_CMP_SET, 2u, loc,
-                mop_vreg_def(eq_m1), mop_vreg_use(b), mop_imm((int64_t)0xFFFFu), mop_cond(MCOND_EQ)));
-            is_min_m1 = new_gp(c);
-            emit(c, minst_make_3(MI_AVR_AND, 1u, loc,
-                mop_vreg_def(is_min_m1), mop_vreg_use(eq_min), mop_vreg_use(eq_m1)));
-            if (inst->flags & PIR_FLAG_WRAP) {
-                MVReg one_r = new_gp(c);
-                emit_li(c, one_r, 1u, 2u, loc);
-                div_b = new_gp(c);
-                emit(c, minst_make_4(MI_AVR_SELECT, 2u, loc,
-                    mop_vreg_def(div_b), mop_vreg_use(is_min_m1), mop_vreg_use(one_r), mop_vreg_use(b)));
-            } else {
-                emit_trap_if_nz(c, is_min_m1, 1u, loc);
-            }
-        }
-        MVReg res = (is_min_m1 != MVREG_NONE && (inst->flags & PIR_FLAG_WRAP)) ? new_gp(c) : dst;
-        MInst dv = minst_make_3(MI_AVR_UDIV, 2u, loc,
-            mop_vreg_def(res), mop_vreg_use(a), mop_vreg_use(div_b));
-        dv.aux_id    = is_rem ? 1u : 0u;
-        dv.is_signed = true;
-        emit(c, dv);
-        if (is_min_m1 != MVREG_NONE && (inst->flags & PIR_FLAG_WRAP)) {
-            MVReg wrap_v = new_gp(c);
-            emit_li(c, wrap_v, is_rem ? 0u : ((w == 1u) ? (uint16_t)0xFF80u : (uint16_t)0x8000u), 2u, loc);
-            emit(c, minst_make_4(MI_AVR_SELECT, 2u, loc,
-                mop_vreg_def(dst), mop_vreg_use(is_min_m1), mop_vreg_use(wrap_v), mop_vreg_use(res)));
-        }
-        return;
-    }
-
     MVReg a = mat_ext16(c, &inst->operands[0], w, is_s, loc);
     MVReg b = mat_ext16(c, &inst->operands[1], w, is_s, loc);
 
@@ -690,7 +662,7 @@ static void isel_div_rem(Emb16ISelCtx *c, const PirInst *inst, uint32_t loc) {
     }
 
     MVReg is_min_m1 = MVREG_NONE;
-    MVReg call_b = b;
+    MVReg div_b = b;
     if (is_s && !(inst->flags & PIR_FLAG_UNSAFE)) {
         uint16_t min_u = (w == 1u) ? (uint16_t)0xFF80u : (uint16_t)0x8000u;
         MVReg eq_min = new_gp(c), eq_m1 = new_gp(c);
@@ -704,18 +676,27 @@ static void isel_div_rem(Emb16ISelCtx *c, const PirInst *inst, uint32_t loc) {
         if (inst->flags & PIR_FLAG_WRAP) {
             MVReg one_r = new_gp(c);
             emit_li(c, one_r, 1u, 2u, loc);
-            call_b = new_gp(c);
+            div_b = new_gp(c);
             emit(c, minst_make_4(MI_AVR_SELECT, 2u, loc,
-                mop_vreg_def(call_b), mop_vreg_use(is_min_m1), mop_vreg_use(one_r), mop_vreg_use(b)));
+                mop_vreg_def(div_b), mop_vreg_use(is_min_m1), mop_vreg_use(one_r), mop_vreg_use(b)));
         } else {
             emit_trap_if_nz(c, is_min_m1, 1u, loc);
         }
     }
 
-    const char *hname = is_s ? (is_rem ? "__modhi3" : "__divhi3")
-                             : (is_rem ? "__umodhi3" : "__udivhi3");
     MVReg res = (is_min_m1 != MVREG_NONE && (inst->flags & PIR_FLAG_WRAP)) ? new_gp(c) : dst;
-    emit_call_helper2(c, hname, res, a, call_b, loc);
+    if (is_s && c->cfg->has_hw_sdiv) {
+        /* Hardware signed div/rem (PIC24 REPEAT #17; DIV.S). */
+        MInst dv = minst_make_3(MI_AVR_UDIV, 2u, loc,
+            mop_vreg_def(res), mop_vreg_use(a), mop_vreg_use(div_b));
+        dv.aux_id    = is_rem ? 1u : 0u;
+        dv.is_signed = true;
+        emit(c, dv);
+    } else {
+        const char *hname = is_s ? (is_rem ? "__modhi3" : "__divhi3")
+                                 : (is_rem ? "__umodhi3" : "__udivhi3");
+        emit_call_helper2(c, hname, res, a, div_b, loc);
+    }
 
     if (is_min_m1 != MVREG_NONE && (inst->flags & PIR_FLAG_WRAP)) {
         MVReg wrap_v = new_gp(c);
@@ -1266,24 +1247,13 @@ static void emb16_isel_inst(Emb16ISelCtx *c, PirInstId iid) {
             uint8_t w = emb16_val_width(inst->operands[0].type);
             MCond cc  = pir_isel_icmp_to_mcond(inst->op);
             /* Fast MSB bit-test: (x & 0x8000) != 0 -> x <s 0; (x & 0x80) != 0 (i8) -> x <s 0. */
-            if ((cc == MCOND_EQ || cc == MCOND_NE) &&
-                inst->operands[1].kind == PIR_OPER_IMM_INT &&
-                pir_isel_eval_imm_u16(&inst->operands[1]) == 0u &&
-                inst->operands[0].kind == PIR_OPER_VAL) {
-                PirInstId aiid = c->val_def_inst[inst->operands[0].u.val];
-                if (aiid != PIR_INVALID_ID && c->fn->insts.data[aiid].op == PIR_OP_AND) {
-                    const PirInst *ai = &c->fn->insts.data[aiid];
-                    uint16_t msb_mask = (w == 1u) ? 0x80u : 0x8000u;
-                    uint16_t mk = 0u;
-                    if (emb16_try_eval_const16(c, &ai->operands[1], &mk) &&
-                        (w == 1u ? (mk & 0xFFu) : mk) == msb_mask) {
-                        MVReg x = mat_op(c, &ai->operands[0], loc);
-                        emit(c, minst_make_4(MI_AVR_CMP_SET, w, loc,
-                            mop_vreg_def(dst), mop_vreg_use(x), mop_imm(0),
-                            mop_cond(cc == MCOND_NE ? MCOND_LT : MCOND_GE)));
-                        return;
-                    }
-                }
+            PirOperand msb_x;
+            if (emb16_match_msb_bit_test(c, inst, NULL, &msb_x)) {
+                MVReg x = mat_op(c, &msb_x, loc);
+                emit(c, minst_make_4(MI_AVR_CMP_SET, w, loc,
+                    mop_vreg_def(dst), mop_vreg_use(x), mop_imm(0),
+                    mop_cond(cc == MCOND_NE ? MCOND_LT : MCOND_GE)));
+                return;
             }
             if (inst->operands[1].kind == PIR_OPER_IMM_INT) {
                 MVReg lhs = mat_op(c, &inst->operands[0], loc);
@@ -1349,32 +1319,16 @@ static void emb16_isel_inst(Emb16ISelCtx *c, PirInstId iid) {
             uint32_t f_tr = f_args ? mfunc_new_block(c->mf, NULL) : f_mb;
 
             if (c->is_fusion_root[iid]) {
-                PirInstId ciid = c->val_def_inst[inst->operands[0].u.val];
+                PirInstId ciid = c->fn->values.data[inst->operands[0].u.val].def_inst;
                 const PirInst *cmp = &c->fn->insts.data[ciid];
                 uint8_t cw = emb16_val_width(cmp->operands[0].type);
                 MCond cc   = pir_isel_icmp_to_mcond(cmp->op);
-                bool did_msb = false;
-                if ((cc == MCOND_EQ || cc == MCOND_NE) &&
-                    cmp->operands[1].kind == PIR_OPER_IMM_INT &&
-                    pir_isel_eval_imm_u16(&cmp->operands[1]) == 0u &&
-                    cmp->operands[0].kind == PIR_OPER_VAL) {
-                    PirInstId aiid = c->val_def_inst[cmp->operands[0].u.val];
-                    if (aiid != PIR_INVALID_ID && c->fn->insts.data[aiid].op == PIR_OP_AND) {
-                        const PirInst *ai = &c->fn->insts.data[aiid];
-                        uint16_t msb_mask = (cw == 1u) ? 0x80u : 0x8000u;
-                        uint16_t mk = 0u;
-                        if (emb16_try_eval_const16(c, &ai->operands[1], &mk) &&
-                            (cw == 1u ? (mk & 0xFFu) : mk) == msb_mask) {
-                            MVReg x = mat_op(c, &ai->operands[0], loc);
-                            emit(c, minst_make_4(MI_AVR_BR_CMP, cw, loc,
-                                mop_vreg_use(x), mop_imm(0),
-                                mop_cond(cc == MCOND_NE ? MCOND_LT : MCOND_GE), mop_block(t_tr)));
-                            did_msb = true;
-                        }
-                    }
-                }
-                if (did_msb) {
-                    /* emitted sign-bit branch */
+                PirOperand msb_x;
+                if (emb16_match_msb_bit_test(c, cmp, NULL, &msb_x)) {
+                    MVReg x = mat_op(c, &msb_x, loc);
+                    emit(c, minst_make_4(MI_AVR_BR_CMP, cw, loc,
+                        mop_vreg_use(x), mop_imm(0),
+                        mop_cond(cc == MCOND_NE ? MCOND_LT : MCOND_GE), mop_block(t_tr)));
                 } else if (cmp->operands[1].kind == PIR_OPER_IMM_INT) {
                     MVReg lhs = mat_op(c, &cmp->operands[0], loc);
                     uint16_t imm = pir_isel_eval_imm_u16(&cmp->operands[1]);
@@ -1633,37 +1587,25 @@ static bool emb16_isel_func(const PirModule *mod, const PirFunction *fn, uint32_
     uint32_t ninst = fn->insts.len;
 
     c.alloca_slot    = nvals ? (uint32_t *)malloc(nvals * sizeof(uint32_t)) : NULL;
-    c.val_def_inst   = nvals ? (PirInstId *)malloc(nvals * sizeof(PirInstId)) : NULL;
-    c.val_def_blk    = nvals ? (uint32_t *)malloc(nvals * sizeof(uint32_t)) : NULL;
     c.val_uses       = nvals ? (uint32_t *)calloc(nvals, sizeof(uint32_t)) : NULL;
     c.inst_fused     = ninst ? (uint8_t *)calloc(ninst, sizeof(uint8_t)) : NULL;
     c.is_fusion_root = ninst ? (uint8_t *)calloc(ninst, sizeof(uint8_t)) : NULL;
-    if ((nvals && (!c.alloca_slot || !c.val_def_inst || !c.val_def_blk || !c.val_uses)) ||
+    if ((nvals && (!c.alloca_slot || !c.val_uses)) ||
         (ninst && (!c.inst_fused || !c.is_fusion_root))) {
         abort();
     }
 
     for (uint32_t v = 0u; v < nvals; ++v) {
-        c.alloca_slot[v]  = UINT32_MAX;
-        c.val_def_inst[v] = PIR_INVALID_ID;
-        c.val_def_blk[v]  = UINT32_MAX;
+        c.alloca_slot[v] = UINT32_MAX;
     }
 
-    /* Pass 1: record def inst/block, use counts, and static alloca stack slots. */
+    /* Pass 1: record use counts and static alloca stack slots. */
     for (uint32_t b = 0u; b < nblks; ++b) {
         const PirBlock *blk = &fn->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             PirInstId iid = blk->insts.data[j];
             const PirInst *inst = &fn->insts.data[iid];
             if (inst->op == PIR_OP_DBG_DECLARE || inst->op == PIR_OP_DBG_VALUE) continue;
-            uint32_t nr = pir_inst_result_count(inst);
-            for (uint32_t r = 0u; r < nr; ++r) {
-                PirValueId rv = pir_inst_result(inst, r);
-                if (rv != PIR_INVALID_ID) {
-                    c.val_def_inst[rv] = iid;
-                    c.val_def_blk[rv]  = b;
-                }
-            }
             for (uint32_t k = 0u; k < inst->operand_count; ++k) {
                 if (inst->operands[k].kind == PIR_OPER_VAL) {
                     c.val_uses[inst->operands[k].u.val]++;
@@ -1707,29 +1649,18 @@ static bool emb16_isel_func(const PirModule *mod, const PirFunction *fn, uint32_
             const PirInst *inst = &fn->insts.data[iid];
             if (inst->op == PIR_OP_BR && inst->operands[0].kind == PIR_OPER_VAL) {
                 PirValueId cv = inst->operands[0].u.val;
-                PirInstId ciid = c.val_def_inst[cv];
+                PirInstId ciid = fn->values.data[cv].def_inst;
                 if (ciid != PIR_INVALID_ID && c.val_uses[cv] == 1u &&
-                    c.val_def_blk[cv] == b && is_icmp_op(fn->insts.data[ciid].op)) {
+                    fn->values.data[cv].def_block == b && is_icmp_op(fn->insts.data[ciid].op)) {
                     c.inst_fused[ciid]    = 1u;
                     c.is_fusion_root[iid] = 1u;
                 }
             }
-            if ((inst->op == PIR_OP_CMP_EQ || inst->op == PIR_OP_CMP_NE) &&
-                inst->operands[1].kind == PIR_OPER_IMM_INT &&
-                pir_isel_eval_imm_u16(&inst->operands[1]) == 0u &&
-                inst->operands[0].kind == PIR_OPER_VAL) {
+            PirInstId aiid = PIR_INVALID_ID;
+            if (emb16_match_msb_bit_test(&c, inst, &aiid, NULL)) {
                 PirValueId av = inst->operands[0].u.val;
-                PirInstId aiid = c.val_def_inst[av];
-                if (aiid != PIR_INVALID_ID && c.val_uses[av] == 1u &&
-                    c.val_def_blk[av] == b && fn->insts.data[aiid].op == PIR_OP_AND) {
-                    const PirInst *ai = &fn->insts.data[aiid];
-                    uint8_t cw = emb16_val_width(inst->operands[0].type);
-                    uint16_t msb_mask = (cw == 1u) ? 0x80u : 0x8000u;
-                    uint16_t mk = 0u;
-                    if (emb16_try_eval_const16(&c, &ai->operands[1], &mk) &&
-                        (cw == 1u ? (mk & 0xFFu) : mk) == msb_mask) {
-                        c.inst_fused[aiid] = 1u;
-                    }
+                if (c.val_uses[av] == 1u && fn->values.data[av].def_block == b) {
+                    c.inst_fused[aiid] = 1u;
                 }
             }
         }
@@ -1785,8 +1716,6 @@ static bool emb16_isel_func(const PirModule *mod, const PirFunction *fn, uint32_
 
     pir_isel_free_func_maps(&maps);
     free(c.alloca_slot);
-    free(c.val_def_inst);
-    free(c.val_def_blk);
     free(c.val_uses);
     free(c.inst_fused);
     free(c.is_fusion_root);
@@ -1811,16 +1740,6 @@ bool pir_pic_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_
         .has_hw_mul_wide       = true,
         .mul_early_clobber     = true,
         .mul_imm8              = true,
-        .const_mul_neg1        = false,
-        .const_mul_5           = false,
-        .const_mul_9_17        = false,
-        .const_mul_6_10_12     = false,
-        .const_mul_7_15        = false,
-        .const_mul_31          = false,
-        .const_mul_shift_add   = false,
-        .has_hw_udiv           = false,
-        .sp_below_tos          = false,
-        .use_ret_pcopy         = false,
     };
     static const Emb16IselCfg pic16_cfg = {
         .diag_name             = "PIC backend",
@@ -1829,21 +1748,9 @@ bool pir_pic_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_
         .ind_call_preg         = PIC_T1,
         .cas_des_preg          = PIC_R4,
         .max_alloca_align      = 8u,
+        .const_mul_flags       = EMB16_CMUL_5 | EMB16_CMUL_9_17 | EMB16_CMUL_6_10_12 |
+                                 EMB16_CMUL_7_15 | EMB16_CMUL_SHIFT_ADD,
         .split_func_sym_offset = true,
-        .has_hw_mul            = false,
-        .has_hw_mul_wide       = false,
-        .mul_early_clobber     = false,
-        .mul_imm8              = false,
-        .const_mul_neg1        = false,
-        .const_mul_5           = true,
-        .const_mul_9_17        = true,
-        .const_mul_6_10_12     = true,
-        .const_mul_7_15        = true,
-        .const_mul_31          = false,
-        .const_mul_shift_add   = true,
-        .has_hw_udiv           = false,
-        .sp_below_tos          = false,
-        .use_ret_pcopy         = false,
     };
     const Emb16IselCfg *cfg = (target->arch == PIR_ARCH_PIC18) ? &pic18_cfg : &pic16_cfg;
     return emb16_isel_func(mod, fn, fn_index, target, cfg, out_mf, diag);
@@ -1853,25 +1760,13 @@ bool pir_z80_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_
                        const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag) {
     static const Emb16IselCfg z80_cfg = {
         .diag_name             = "Z80 backend",
-        .mul_wide_err_name     = NULL,
         .arg_regs              = { Z80_R0, Z80_R1, Z80_R2, Z80_R3 },
         .ind_call_preg         = Z80_T1,
         .cas_des_preg          = Z80_R4,
         .max_alloca_align      = 2u,
+        .const_mul_flags       = EMB16_CMUL_5 | EMB16_CMUL_9_17 | EMB16_CMUL_7_15 |
+                                 EMB16_CMUL_31 | EMB16_CMUL_SHIFT_ADD,
         .split_func_sym_offset = true,
-        .has_hw_mul            = false,
-        .has_hw_mul_wide       = false,
-        .mul_early_clobber     = false,
-        .mul_imm8              = false,
-        .const_mul_neg1        = false,
-        .const_mul_5           = true,
-        .const_mul_9_17        = true,
-        .const_mul_6_10_12     = false,
-        .const_mul_7_15        = true,
-        .const_mul_31          = true,
-        .const_mul_shift_add   = true,
-        .has_hw_udiv           = false,
-        .sp_below_tos          = false,
         .use_ret_pcopy         = true,
     };
     return emb16_isel_func(mod, fn, fn_index, target, &z80_cfg, out_mf, diag);
@@ -1881,26 +1776,16 @@ bool pir_stm8_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn
                         const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag) {
     static const Emb16IselCfg stm8_cfg = {
         .diag_name             = "STM8 backend",
-        .mul_wide_err_name     = NULL,
         .arg_regs              = { STM8_R0, STM8_R1, STM8_R2, STM8_R3 },
         .ind_call_preg         = STM8_R10,
         .cas_des_preg          = STM8_R10,
         .max_alloca_align      = 2u,
+        .const_mul_flags       = EMB16_CMUL_5,
         .split_func_sym_offset = true,
         .has_hw_mul            = true,
         .has_hw_mul_wide       = true,
-        .mul_early_clobber     = false,
-        .mul_imm8              = false,
-        .const_mul_neg1        = false,
-        .const_mul_5           = true,
-        .const_mul_9_17        = false,
-        .const_mul_6_10_12     = false,
-        .const_mul_7_15        = false,
-        .const_mul_31          = false,
-        .const_mul_shift_add   = false,
         .has_hw_udiv           = true,
         .sp_below_tos          = true,
-        .use_ret_pcopy         = false,
     };
     return emb16_isel_func(mod, fn, fn_index, target, &stm8_cfg, out_mf, diag);
 }
@@ -1908,27 +1793,13 @@ bool pir_stm8_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn
 bool pir_mos65_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
                          const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag) {
     static const Emb16IselCfg mos65_cfg = {
-        .diag_name             = "MOS65 backend",
-        .mul_wide_err_name     = NULL,
-        .arg_regs              = { MOS65_R0, MOS65_R1, MOS65_R2, MOS65_R3 },
-        .ind_call_preg         = MOS65_T1,
-        .cas_des_preg          = MOS65_R4,
-        .max_alloca_align      = 2u,
-        .split_func_sym_offset = false,
-        .has_hw_mul            = false,
-        .has_hw_mul_wide       = false,
-        .mul_early_clobber     = false,
-        .mul_imm8              = false,
-        .const_mul_neg1        = true,
-        .const_mul_5           = true,
-        .const_mul_9_17        = true,
-        .const_mul_6_10_12     = false,
-        .const_mul_7_15        = true,
-        .const_mul_31          = false,
-        .const_mul_shift_add   = true,
-        .has_hw_udiv           = false,
-        .sp_below_tos          = false,
-        .use_ret_pcopy         = false,
+        .diag_name        = "MOS65 backend",
+        .arg_regs         = { MOS65_R0, MOS65_R1, MOS65_R2, MOS65_R3 },
+        .ind_call_preg    = MOS65_T1,
+        .cas_des_preg     = MOS65_R4,
+        .max_alloca_align = 2u,
+        .const_mul_flags  = EMB16_CMUL_NEG1 | EMB16_CMUL_5 | EMB16_CMUL_9_17 |
+                            EMB16_CMUL_7_15 | EMB16_CMUL_SHIFT_ADD,
     };
     return emb16_isel_func(mod, fn, fn_index, target, &mos65_cfg, out_mf, diag);
 }
@@ -1937,28 +1808,18 @@ bool pir_pic24_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
                          const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag) {
     static const Emb16IselCfg pic24_cfg = {
         .diag_name             = "PIC24 backend",
-        .mul_wide_err_name     = NULL,
         .arg_regs              = { PIC24_W0, PIC24_W1, PIC24_W2, PIC24_W3 },
         .ind_call_preg         = PIC24_W7,
         .cas_des_preg          = PIC24_W8,
         .max_alloca_align      = 2u,
+        .const_mul_flags       = EMB16_CMUL_NEG1,
         .split_func_sym_offset = true,
         .has_hw_mul            = true,
         .has_hw_mul_wide       = true,
-        .mul_early_clobber     = false,
-        .mul_imm8              = false,
-        .const_mul_neg1        = true,
-        .const_mul_5           = false,
-        .const_mul_9_17        = false,
-        .const_mul_6_10_12     = false,
-        .const_mul_7_15        = false,
-        .const_mul_31          = false,
-        .const_mul_shift_add   = false,
         .has_hw_udiv           = true,
         .has_hw_sdiv           = true,
         .has_hw_bitops         = true,
         .has_hw_rot            = true,
-        .sp_below_tos          = false,
         .use_ret_pcopy         = true,
     };
     return emb16_isel_func(mod, fn, fn_index, target, &pic24_cfg, out_mf, diag);

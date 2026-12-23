@@ -5,6 +5,7 @@
 
 #include "interp/interp.h"
 #include "lower/lower.h"
+#include "obj/obj_fmt.h"
 
 #include <inttypes.h>
 #include <math.h>
@@ -29,11 +30,6 @@ void pir_interp_fail(PirInterp *it, PirInterpStatus st, const char *fmt, ...) {
     va_end(ap);
 }
 
-static uint64_t align_up_u64(uint64_t v, uint64_t align) {
-    uint64_t m = align - 1u;
-    return (v + m) & ~m;
-}
-
 uint32_t pir_interp_alloc_new(PirInterp *it, size_t size, uint32_t align,
                               bool readonly, bool is_heap, bool zero_init) {
     if ((uint64_t)size > PIR_MAX_ALLOC_SIZE) {
@@ -52,7 +48,7 @@ uint32_t pir_interp_alloc_new(PirInterp *it, size_t size, uint32_t align,
         }
         return 0u;
     }
-    uint64_t base = align_up_u64(it->next_addr, a_align);
+    uint64_t base = pir_align_up_u64(it->next_addr, a_align);
     uint64_t guard = (it->ptr_bytes == 2u) ? 16u : 4096u;
     uint64_t span = (uint64_t)size + guard;
     if (span < (uint64_t)size || base > UINT64_MAX - span ||
@@ -2855,13 +2851,6 @@ tail_enter:
  * Module Initialization & Entry Point
  * ========================================================================= */
 
-static void interp_encode_u64(uint8_t *buf, uint64_t val, size_t sz, bool be) {
-    for (size_t i = 0u; i < sz; ++i) {
-        size_t sh = be ? ((sz - 1u - i) * 8u) : (i * 8u);
-        buf[i] = (uint8_t)((val >> sh) & 0xFFu);
-    }
-}
-
 static bool interp_write_int_gitem(PirInterp *it, PirPtr dst, const PirGlobalItem *gi, size_t sz) {
     uint8_t tmp[16];
     bool be = interp_is_be(it);
@@ -2872,18 +2861,16 @@ static bool interp_write_int_gitem(PirInterp *it, PirPtr dst, const PirGlobalIte
             lo = UINT64_C(0) - lo;
             hi = ~hi + (lo == 0u ? 1u : 0u);
         }
-        if (be) {
-            interp_encode_u64(tmp, hi, 8u, true);
-            interp_encode_u64(tmp + 8u, lo, 8u, true);
-        } else {
-            interp_encode_u64(tmp, lo, 8u, false);
-            interp_encode_u64(tmp + 8u, hi, 8u, false);
-        }
+        pir_buf_patch_u64(tmp,      be ? hi : lo, be);
+        pir_buf_patch_u64(tmp + 8u, be ? lo : hi, be);
         return pir_interp_mem_write(it, dst, tmp, 16u, 1u);
     }
-    if (sz > 0u && sz <= 8u) {
+    if (sz == 1u || sz == 2u || sz == 4u || sz == 8u) {
         uint64_t x = gi->int_neg ? (UINT64_C(0) - gi->int_lo) : gi->int_lo;
-        interp_encode_u64(tmp, x, sz, be);
+        if (sz == 1u)      tmp[0] = (uint8_t)x;
+        else if (sz == 2u) pir_buf_patch_u16(tmp, (uint16_t)x, be);
+        else if (sz == 4u) pir_buf_patch_u32(tmp, (uint32_t)x, be);
+        else               pir_buf_patch_u64(tmp, x, be);
         return pir_interp_mem_write(it, dst, tmp, sz, 1u);
     }
     pir_interp_fail(it, PIR_INTERP_ERR, "invalid scalar integer global size %zu", sz);

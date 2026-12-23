@@ -84,6 +84,55 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
     const PirTargetSpec *target = ctx->base.target;
     const char *lp = pir_asm_lbl_pfx(target);
 
+    const La64SimpleDesc *sd = la64_lookup_simple(ins);
+    if (sd) {
+        const char *mn = la64_desc_mnem(sd, ins->width);
+        switch (sd->fmt) {
+            case LA64_FMT_3R_GP:
+                fprintf(out, "\t%s %s, %s, %s\n", mn, gp_name(ins->ops[0].u.preg),
+                        gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
+                return;
+            case LA64_FMT_2RI12_GP:
+            case LA64_FMT_SHIFT_GP:
+                fprintf(out, "\t%s %s, %s, %" PRId64 "\n", mn, gp_name(ins->ops[0].u.preg),
+                        gp_name(ins->ops[1].u.preg), ins->ops[2].u.imm);
+                return;
+            case LA64_FMT_2RI12U_GP: {
+                int64_t imm = ins->ops[2].u.imm;
+                if (imm >= 0 && imm <= 4095) {
+                    fprintf(out, "\t%s %s, %s, %" PRId64 "\n", sd->mnem4,
+                            gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), imm);
+                } else {
+                    fprintf(out, "\tli.d $t7, %" PRId64 "\n\t%s %s, %s, $t7\n", imm,
+                            sd->mnem8, gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg));
+                }
+                return;
+            }
+            case LA64_FMT_3R_FP:
+                fprintf(out, "\t%s %s, %s, %s\n", mn, fp_name(ins->ops[0].u.preg),
+                        fp_name(ins->ops[1].u.preg), fp_name(ins->ops[2].u.preg));
+                return;
+            case LA64_FMT_2R_FF:
+                fprintf(out, "\t%s %s, %s\n", mn, fp_name(ins->ops[0].u.preg),
+                        fp_name(ins->ops[1].u.preg));
+                return;
+            case LA64_FMT_2R_FG:
+                fprintf(out, "\t%s %s, %s\n", mn, fp_name(ins->ops[0].u.preg),
+                        gp_name(ins->ops[1].u.preg));
+                return;
+            case LA64_FMT_2R_GF:
+                fprintf(out, "\t%s %s, %s\n", mn, gp_name(ins->ops[0].u.preg),
+                        fp_name(ins->ops[1].u.preg));
+                return;
+            case LA64_FMT_MEM_FG:
+                fprintf(out, "\t%s %s, %s, %" PRId64 "\n", mn, fp_name(ins->ops[0].u.preg),
+                        gp_name(ins->ops[1].u.preg), ins->ops[2].u.imm);
+                return;
+            case LA64_FMT_NONE:
+                break;
+        }
+    }
+
     switch ((unsigned)ins->op) {
         case MI_NOP:
             return;
@@ -157,207 +206,18 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             return;
         }
 
-        case MI_RV32_FLD:
-            fprintf(out, "\t%s %s, %s, %" PRId64 "\n", (ins->width == 4u) ? "fld.s" : "fld.d",
-                    fp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), ins->ops[2].u.imm);
-            return;
-
-        case MI_RV32_FST:
-            fprintf(out, "\t%s %s, %s, %" PRId64 "\n", (ins->width == 4u) ? "fst.s" : "fst.d",
-                    fp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), ins->ops[2].u.imm);
-            return;
-
         case MI_RV32_ADD:
-            if (ins->aux_id == 1u && ins->aux_width >= 1u && ins->aux_width <= 4u) {
-                fprintf(out, "\t%s %s, %s, %s, %u\n", (ins->width == 4u) ? "alsl.w" : "alsl.d",
-                        gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg),
-                        gp_name(ins->ops[2].u.preg), (unsigned)ins->aux_width);
-            } else {
-                fprintf(out, "\t%s %s, %s, %s\n", (ins->width == 4u) ? "add.w" : "add.d",
-                        gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg),
-                        gp_name(ins->ops[2].u.preg));
-            }
+            fprintf(out, "\t%s %s, %s, %s, %u\n", (ins->width == 4u) ? "alsl.w" : "alsl.d",
+                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg),
+                    gp_name(ins->ops[2].u.preg), (unsigned)ins->aux_width);
             return;
 
-        case MI_RV32_ADDI:
-            fprintf(out, "\t%s %s, %s, %" PRId64 "\n", (ins->width == 4u) ? "addi.w" : "addi.d",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), ins->ops[2].u.imm);
-            return;
-
-        case MI_RV32_SUB:
-            fprintf(out, "\t%s %s, %s, %s\n", (ins->width == 4u) ? "sub.w" : "sub.d",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-
-        case MI_RV32_MUL:
-            fprintf(out, "\t%s %s, %s, %s\n", (ins->width == 4u) ? "mul.w" : "mul.d",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-
-        case MI_RV32_MULH:
-            fprintf(out, "\tmulh.d %s, %s, %s\n",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-
-        case MI_RV32_MULHU:
-            fprintf(out, "\tmulh.du %s, %s, %s\n",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-
-        case MI_RV32_DIV:
-            fprintf(out, "\t%s %s, %s, %s\n", (ins->width == 4u) ? "div.w" : "div.d",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-
-        case MI_RV32_DIVU:
-            fprintf(out, "\t%s %s, %s, %s\n", (ins->width == 4u) ? "div.wu" : "div.du",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-
-        case MI_RV32_REM:
-            fprintf(out, "\t%s %s, %s, %s\n", (ins->width == 4u) ? "mod.w" : "mod.d",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-
-        case MI_RV32_REMU:
-            fprintf(out, "\t%s %s, %s, %s\n", (ins->width == 4u) ? "mod.wu" : "mod.du",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-
-        case MI_RV32_AND:
-            fprintf(out, "\tand %s, %s, %s\n",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-        case MI_RV32_ANDI: {
-            int64_t imm = ins->ops[2].u.imm;
-            if (imm >= 0 && imm <= 4095) {
-                fprintf(out, "\tandi %s, %s, %" PRId64 "\n",
-                        gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), imm);
-            } else {
-                fprintf(out, "\tli.d $t7, %" PRId64 "\n\tand %s, %s, $t7\n",
-                        imm, gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg));
-            }
-            return;
-        }
-        case MI_RV32_OR:
-            fprintf(out, "\tor %s, %s, %s\n",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-        case MI_RV32_ORI: {
-            int64_t imm = ins->ops[2].u.imm;
-            if (imm >= 0 && imm <= 4095) {
-                fprintf(out, "\tori %s, %s, %" PRId64 "\n",
-                        gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), imm);
-            } else {
-                fprintf(out, "\tli.d $t7, %" PRId64 "\n\tor %s, %s, $t7\n",
-                        imm, gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg));
-            }
-            return;
-        }
-        case MI_RV32_XOR:
-            fprintf(out, "\txor %s, %s, %s\n",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-        case MI_RV32_XORI: {
-            int64_t imm = ins->ops[2].u.imm;
-            if (imm >= 0 && imm <= 4095) {
-                fprintf(out, "\txori %s, %s, %" PRId64 "\n",
-                        gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), imm);
-            } else {
-                fprintf(out, "\tli.d $t7, %" PRId64 "\n\txor %s, %s, $t7\n",
-                        imm, gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg));
-            }
-            return;
-        }
-
-        case MI_RV32_SLL:
-            fprintf(out, "\t%s %s, %s, %s\n", (ins->width == 4u) ? "sll.w" : "sll.d",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-        case MI_RV32_SLLI:
-            fprintf(out, "\t%s %s, %s, %" PRId64 "\n", (ins->width == 4u) ? "slli.w" : "slli.d",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), ins->ops[2].u.imm);
-            return;
-        case MI_RV32_SRL:
-            fprintf(out, "\t%s %s, %s, %s\n",
-                    (ins->aux_id == 1u) ? ((ins->width == 4u) ? "rotr.w" : "rotr.d")
-                                        : ((ins->width == 4u) ? "srl.w"  : "srl.d"),
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-        case MI_RV32_SRLI:
-            fprintf(out, "\t%s %s, %s, %" PRId64 "\n",
-                    (ins->aux_id == 1u) ? ((ins->width == 4u) ? "rotri.w" : "rotri.d")
-                                        : ((ins->width == 4u) ? "srli.w"  : "srli.d"),
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), ins->ops[2].u.imm);
-            return;
-        case MI_RV32_SRA:
-            fprintf(out, "\t%s %s, %s, %s\n", (ins->width == 4u) ? "sra.w" : "sra.d",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-        case MI_RV32_SRAI:
-            fprintf(out, "\t%s %s, %s, %" PRId64 "\n", (ins->width == 4u) ? "srai.w" : "srai.d",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), ins->ops[2].u.imm);
-            return;
-
-        case MI_RV32_SLT:
-            fprintf(out, "\tslt %s, %s, %s\n",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-        case MI_RV32_SLTI:
-            fprintf(out, "\tslti %s, %s, %" PRId64 "\n",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), ins->ops[2].u.imm);
-            return;
-        case MI_RV32_SLTU:
-            fprintf(out, "\tsltu %s, %s, %s\n",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-        case MI_RV32_SLTIU:
-            fprintf(out, "\tsltui %s, %s, %" PRId64 "\n",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), ins->ops[2].u.imm);
-            return;
         case MI_RV32_SEQZ:
             fprintf(out, "\tsltui %s, %s, 1\n", gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg));
             return;
         case MI_RV32_SNEZ:
             fprintf(out, "\tsltu %s, $zero, %s\n", gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg));
             return;
-
-        case MI_RV32_FMV_RR:
-            fprintf(out, "\t%s %s, %s\n", (ins->width == 4u) ? "fmov.s" : "fmov.d",
-                    fp_name(ins->ops[0].u.preg), fp_name(ins->ops[1].u.preg));
-            return;
-
-        case MI_RV32_FMV_W_X:
-            fprintf(out, "\t%s %s, %s\n", (ins->width == 4u) ? "movgr2fr.w" : "movgr2fr.d",
-                    fp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg));
-            return;
-
-        case MI_RV32_FMV_X_W:
-            fprintf(out, "\t%s %s, %s\n", (ins->width == 4u) ? "movfr2gr.s" : "movfr2gr.d",
-                    gp_name(ins->ops[0].u.preg), fp_name(ins->ops[1].u.preg));
-            return;
-
-        case MI_RV32_FADD:
-        case MI_RV32_FSUB:
-        case MI_RV32_FMUL:
-        case MI_RV32_FDIV: {
-            const char *mn = (ins->op == MI_RV32_FADD) ? "fadd"
-                           : (ins->op == MI_RV32_FSUB) ? "fsub"
-                           : (ins->op == MI_RV32_FMUL) ? "fmul" : "fdiv";
-            fprintf(out, "\t%s.%c %s, %s, %s\n", mn, (ins->width == 4u) ? 's' : 'd',
-                    fp_name(ins->ops[0].u.preg), fp_name(ins->ops[1].u.preg), fp_name(ins->ops[2].u.preg));
-            return;
-        }
-
-        case MI_RV32_FNEG:
-        case MI_RV32_FABS:
-        case MI_RV32_FSQRT: {
-            const char *mn = (ins->op == MI_RV32_FNEG) ? "fneg"
-                           : (ins->op == MI_RV32_FABS) ? "fabs" : "fsqrt";
-            fprintf(out, "\t%s.%c %s, %s\n", mn, (ins->width == 4u) ? 's' : 'd',
-                    fp_name(ins->ops[0].u.preg), fp_name(ins->ops[1].u.preg));
-            return;
-        }
 
         case MI_RV32_FEQ:
         case MI_RV32_FLT:
@@ -369,14 +229,6 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             fprintf(out, "\tmovcf2gr %s, $fcc0\n", gp_name(ins->ops[0].u.preg));
             return;
         }
-
-        case MI_RV32_FCVT_S_D:
-            fprintf(out, "\tfcvt.s.d %s, %s\n", fp_name(ins->ops[0].u.preg), fp_name(ins->ops[1].u.preg));
-            return;
-
-        case MI_RV32_FCVT_D_S:
-            fprintf(out, "\tfcvt.d.s %s, %s\n", fp_name(ins->ops[0].u.preg), fp_name(ins->ops[1].u.preg));
-            return;
 
         case MI_RV32_FCVT_F_W:
         case MI_RV32_FCVT_F_WU: {
@@ -891,27 +743,12 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         case MI_VEC_CVT: {
             const char *vd = vr_name(ins->ops[0].u.preg);
             const char *vs = vr_name(ins->ops[1].u.preg);
-            switch ((PirVecCvtKind)ins->aux_id) {
-                case PIR_VCVT_SEXT_B2H:    fprintf(out, "\tvsllwil.h.b %s, %s, 0\n", vd, vs); break;
-                case PIR_VCVT_SEXT_H2W:    fprintf(out, "\tvsllwil.w.h %s, %s, 0\n", vd, vs); break;
-                case PIR_VCVT_SEXT_W2D:    fprintf(out, "\tvsllwil.d.w %s, %s, 0\n", vd, vs); break;
-                case PIR_VCVT_ZEXT_B2H:    fprintf(out, "\tvsllwil.hu.bu %s, %s, 0\n", vd, vs); break;
-                case PIR_VCVT_ZEXT_H2W:    fprintf(out, "\tvsllwil.wu.hu %s, %s, 0\n", vd, vs); break;
-                case PIR_VCVT_ZEXT_W2D:    fprintf(out, "\tvsllwil.du.wu %s, %s, 0\n", vd, vs); break;
-                case PIR_VCVT_TRUNC_H2B:   fprintf(out, "\tvpickev.b %s, %s, %s\n", vd, vs, vs); break;
-                case PIR_VCVT_TRUNC_W2H:   fprintf(out, "\tvpickev.h %s, %s, %s\n", vd, vs, vs); break;
-                case PIR_VCVT_TRUNC_D2W:   fprintf(out, "\tvpickev.w %s, %s, %s\n", vd, vs, vs); break;
-                case PIR_VCVT_SITOFP_W2S:  fprintf(out, "\tvffint.s.w %s, %s\n", vd, vs); break;
-                case PIR_VCVT_UITOFP_W2S:  fprintf(out, "\tvffint.s.wu %s, %s\n", vd, vs); break;
-                case PIR_VCVT_SITOFP_D2D:  fprintf(out, "\tvffint.d.l %s, %s\n", vd, vs); break;
-                case PIR_VCVT_UITOFP_D2D:  fprintf(out, "\tvffint.d.lu %s, %s\n", vd, vs); break;
-                case PIR_VCVT_FPTOSI_S2W:  fprintf(out, "\tvftintrz.w.s %s, %s\n", vd, vs); break;
-                case PIR_VCVT_FPTOUI_S2W:  fprintf(out, "\tvftintrz.wu.s %s, %s\n", vd, vs); break;
-                case PIR_VCVT_FPTOSI_D2D:  fprintf(out, "\tvftintrz.l.d %s, %s\n", vd, vs); break;
-                case PIR_VCVT_FPTOUI_D2D:  fprintf(out, "\tvftintrz.lu.d %s, %s\n", vd, vs); break;
-                case PIR_VCVT_FPEXT_S2D:   fprintf(out, "\tvfcvtl.d.s %s, %s\n", vd, vs); break;
-                case PIR_VCVT_FPTRUNC_D2S: fprintf(out, "\tvfcvt.s.d %s, %s, %s\n", vd, vs, vs); break;
-                case PIR_VCVT_NONE:        break;
+            const La64VecCvtDesc *cd = la64_lookup_vec_cvt((PirVecCvtKind)ins->aux_id);
+            switch (cd->fmt) {
+                case LA64_VCVT_2R:      fprintf(out, "\t%s %s, %s\n", cd->mnem, vd, vs); break;
+                case LA64_VCVT_2R_IMM0: fprintf(out, "\t%s %s, %s, 0\n", cd->mnem, vd, vs); break;
+                case LA64_VCVT_3R_DUP:  fprintf(out, "\t%s %s, %s, %s\n", cd->mnem, vd, vs, vs); break;
+                case LA64_VCVT_NONE:    break;
             }
             return;
         }

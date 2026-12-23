@@ -18,33 +18,19 @@
  * ========================================================================= */
 
 typedef struct {
-    uint64_t bits;
-    uint8_t  width;  /* 4, 8, 16, 32, or 64 */
-    uint8_t  elem_w; /* 4 or 8 */
-} X64FpConst;
-
-typedef struct {
     PirAsmBaseCtx        base;
     uint32_t             local_seq;
     const uint32_t      *blk_redir;
     bool                 need_uw_tbl;
     bool                 had_error;
     PIR_VEC(uint32_t)    uw_lpads;
-    PIR_VEC(X64FpConst)  fp_pool;
+    PirConstPool         fp_pool;
 } X64AsmCtx;
 
 static uint32_t intern_fp_const(X64AsmCtx *ctx, uint64_t bits, uint8_t width, uint8_t elem_w) {
     if (elem_w == 4u) bits &= 0xFFFFFFFFULL;
-    for (uint32_t i = 0u; i < ctx->fp_pool.len; ++i) {
-        if (ctx->fp_pool.data[i].width == width &&
-            ctx->fp_pool.data[i].elem_w == elem_w &&
-            ctx->fp_pool.data[i].bits == bits) {
-            return i;
-        }
-    }
-    X64FpConst fc = { bits, width, elem_w };
-    PIR_VEC_PUSH(&ctx->fp_pool, fc);
-    return ctx->fp_pool.len - 1u;
+    uint8_t packed_w = (uint8_t)((elem_w == 8u ? 0x80u : 0u) | (width & 0x7Fu));
+    return pir_const_pool_add(&ctx->fp_pool, bits, packed_w);
 }
 
 static uint32_t redir_blk(const X64AsmCtx *ctx, uint32_t bid) {
@@ -1484,6 +1470,8 @@ static bool x64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
     }
 
     ctx->fp_pool.len = 0u;
+    uint32_t *next_live = NULL;
+    pir_asm_build_next_live(mf, blk_redir, &next_live);
     PirDwarfLocState loc_st = { 0u, false };
     bool emit_cfi = (pir_asm_obj_format(target) != PIR_OBJ_COFF);
     bool cfi_push_emitted = false;
@@ -1497,10 +1485,7 @@ static bool x64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
             if (is_loop_hdr[b]) fputs("\t.p2align 4\n", out);
             fprintf(out, "%sBB%u_%u:\n", lp, mf->fn_index, b);
         }
-        uint32_t next_live = nblks;
-        for (uint32_t nb = b + 1u; nb < nblks; ++nb) {
-            if (!blk_skip[nb]) { next_live = nb; break; }
-        }
+        uint32_t nl = next_live ? next_live[b] : nblks;
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const MInst *ins = &blk->insts.data[j];
             if (j + 2u == blk->insts.len &&
@@ -1508,8 +1493,8 @@ static bool x64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
                 blk->insts.data[j + 1u].op == MI_X64_JMP) {
                 uint32_t tdst = redir_blk(ctx, ins->ops[1].u.block_id);
                 uint32_t fdst = redir_blk(ctx, blk->insts.data[j + 1u].ops[0].u.block_id);
-                if (tdst == next_live) {
-                    if (fdst != next_live) {
+                if (tdst == nl) {
+                    if (fdst != nl) {
                         fprintf(out, "\tj%s %sBB%u_%u\n",
                                 pir_asm_x86_cc_str(pir_asm_invert_cond(ins->ops[0].u.cond)),
                                 lp, mf->fn_index, fdst);
@@ -1524,7 +1509,7 @@ static bool x64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
                     break;
                 }
             }
-            if (ins->op == MI_X64_JMP && redir_blk(ctx, ins->ops[0].u.block_id) == next_live) {
+            if (ins->op == MI_X64_JMP && redir_blk(ctx, ins->ops[0].u.block_id) == nl) {
                 continue;
             }
             pir_asm_emit_dwarf_loc(out, mod, fn, &loc_st, ins->loc_idx);
@@ -1567,19 +1552,13 @@ static bool x64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
     pir_asm_emit_jtables(out, target, mf, blk_redir);
 
     if (ctx->need_uw_tbl || ctx->uw_lpads.len > 0u) {
-        fputs("\t.p2align 2\n", out);
-        fprintf(out, "%sUW_%u:\n", lp, mf->fn_index);
-        fprintf(out, "\t.long %u\n", ctx->uw_lpads.len);
-        for (uint32_t u = 0u; u < ctx->uw_lpads.len; ++u) {
-            fprintf(out, "\t.long %sUWB_%u_%u - %sUW_%u\n", lp, mf->fn_index, u, lp, mf->fn_index);
-            fprintf(out, "\t.long %sUWE_%u_%u - %sUW_%u\n", lp, mf->fn_index, u, lp, mf->fn_index);
-            fprintf(out, "\t.long %u\n", ctx->uw_lpads.data[u]);
-        }
+        pir_asm_emit_unwind_table(out, target, mf->fn_index, ctx->uw_lpads.data, ctx->uw_lpads.len);
         PIR_VEC_FREE(&ctx->uw_lpads);
         ctx->need_uw_tbl = false;
     }
 
     ctx->blk_redir = NULL;
+    free(next_live);
     free(is_loop_hdr);
     free(blk_redir);
     free(blk_skip);
@@ -1592,13 +1571,15 @@ static bool x64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
         else if (fmt == PIR_OBJ_COFF) fputs("\t.section .rdata,\"dr\"\n", out);
         else                          fputs("\t.section .rodata\n", out);
         for (uint32_t i = 0u; i < ctx->fp_pool.len; ++i) {
-            const X64FpConst *fc = &ctx->fp_pool.data[i];
-            unsigned p2 = (fc->width == 4u) ? 2u : (fc->width == 8u) ? 3u
-                        : (fc->width == 16u) ? 4u : (fc->width == 32u) ? 5u : 6u;
-            uint32_t reps = (uint32_t)(fc->width / fc->elem_w);
+            const PirConstEntry *fc = &ctx->fp_pool.data[i];
+            uint8_t width  = (uint8_t)(fc->width & 0x7Fu);
+            uint8_t elem_w = (fc->width & 0x80u) ? 8u : 4u;
+            unsigned p2 = (width == 4u) ? 2u : (width == 8u) ? 3u
+                        : (width == 16u) ? 4u : (width == 32u) ? 5u : 6u;
+            uint32_t reps = (uint32_t)(width / elem_w);
             fprintf(out, "\t.p2align %u\n%sFP%u_%u:\n", p2, lp, mf->fn_index, i);
             for (uint32_t r = 0u; r < reps; ++r) {
-                if (fc->elem_w == 4u) {
+                if (elem_w == 4u) {
                     fprintf(out, "\t.long 0x%08" PRIx32 "\n", (uint32_t)fc->bits);
                 } else {
                     fprintf(out, "\t.quad 0x%016" PRIx64 "\n", fc->bits);
@@ -1607,7 +1588,7 @@ static bool x64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
         }
         if (fmt == PIR_OBJ_MACHO) fputs("\t.section __TEXT,__text,regular,pure_instructions\n", out);
         else                      fputs("\t.text\n", out);
-        PIR_VEC_FREE(&ctx->fp_pool);
+        pir_const_pool_free(&ctx->fp_pool);
     }
     return !ctx->had_error;
 }

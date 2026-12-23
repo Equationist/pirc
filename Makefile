@@ -18,7 +18,7 @@ SAN_LDFLAGS := -fsanitize=address,undefined -g $(LDFLAGS)
 DEPFLAGS    := -MMD -MP
 
 COMMON_SRCS   := src/common/arena.c src/common/diag.c
-TARGET_SRCS   := src/target/target.c src/target/abi_sysv_x64.c src/target/abi_aapcs64.c src/target/abi_win64.c src/target/abi_rv32.c src/target/abi_rv64.c src/target/abi_ppc32.c src/target/abi_ppc64.c src/target/abi_avr.c src/target/abi_m68k.c src/target/abi_sparc32.c src/target/abi_sparc64.c src/target/abi_mips32.c src/target/abi_mips64.c src/target/abi_s390x.c src/target/abi_arm32.c src/target/abi_i386.c src/target/abi_xtensa.c
+TARGET_SRCS   := src/target/target.c src/target/abi_sysv_x64.c src/target/abi_aapcs64.c src/target/abi_win64.c src/target/abi_riscv.c src/target/abi_ppc32.c src/target/abi_ppc64.c src/target/abi_avr.c src/target/abi_simple.c src/target/abi_sparc64.c src/target/abi_mips32.c src/target/abi_mips64.c src/target/abi_s390x.c src/target/abi_arm32.c src/target/abi_xtensa.c
 ANALYSIS_SRCS := src/analysis/cfg.c src/analysis/dom.c src/analysis/loops.c src/analysis/alias.c
 IR_SRCS       := src/ir/lexer.c src/ir/parser.c src/ir/printer.c src/ir/verify.c src/ir/merge.c
 LOWER_SRCS    := src/lower/lower.c src/lower/exceptions.c src/lower/varargs.c src/lower/cabi.c \
@@ -38,22 +38,18 @@ BACKEND_SRCS  := src/backend/mir.c src/backend/regalloc.c src/backend/sched.c sr
                  src/backend/rv32/rv32_asm.c src/backend/rv32/rv32_encode.c \
                  src/backend/rv64/rv64_isel.c src/backend/rv64/rv64_frame.c \
                  src/backend/rv64/rv64_asm.c src/backend/rv64/rv64_encode.c \
-                 src/backend/ppc32/ppc32_isel.c src/backend/ppc32/ppc32_frame.c \
+                 src/backend/ppc32/ppc32_isel.c \
                  src/backend/ppc32/ppc32_asm.c src/backend/ppc32/ppc32_encode.c \
                  src/backend/ppc64/ppc64_isel.c src/backend/ppc64/ppc64_frame.c \
                  src/backend/ppc64/ppc64_asm.c src/backend/ppc64/ppc64_encode.c \
-                 src/backend/avr/avr_isel.c src/backend/avr/avr_frame.c \
+                 src/backend/avr/avr_isel.c \
                  src/backend/avr/avr_asm.c src/backend/avr/avr_encode.c \
-                 src/backend/msp430/msp430_isel.c src/backend/msp430/msp430_frame.c \
+                 src/backend/msp430/msp430_isel.c \
                  src/backend/msp430/msp430_asm.c src/backend/msp430/msp430_encode.c \
                  src/backend/m68k/m68k_isel.c src/backend/m68k/m68k_frame.c \
-                 src/backend/m68k/m68k_asm.c src/backend/m68k/m68k_encode.c \
-                 src/backend/sparc32/sparc32_isel.c src/backend/sparc32/sparc32_frame.c \
-                 src/backend/sparc32/sparc32_asm.c src/backend/sparc32/sparc32_encode.c \
+                 src/backend/m68k/m68k_emit.c \
                  src/backend/sparc64/sparc64_isel.c src/backend/sparc64/sparc64_frame.c \
                  src/backend/sparc64/sparc64_asm.c src/backend/sparc64/sparc64_encode.c \
-                 src/backend/mips32/mips32_isel.c src/backend/mips32/mips32_frame.c \
-                 src/backend/mips32/mips32_asm.c src/backend/mips32/mips32_encode.c \
                  src/backend/mips64/mips64_isel.c src/backend/mips64/mips64_frame.c \
                  src/backend/mips64/mips64_asm.c src/backend/mips64/mips64_encode.c \
                  src/backend/s390x/s390x_isel.c src/backend/s390x/s390x_frame.c \
@@ -66,15 +62,14 @@ BACKEND_SRCS  := src/backend/mir.c src/backend/regalloc.c src/backend/sched.c sr
                  src/backend/i386/i386_isel.c src/backend/i386/i386_frame.c \
                  src/backend/i386/i386_asm.c src/backend/i386/i386_encode.c \
                  src/backend/xtensa/xtensa_isel.c src/backend/xtensa/xtensa_frame.c \
-                 src/backend/xtensa/xtensa_asm.c src/backend/xtensa/xtensa_encode.c \
+                 src/backend/xtensa/xtensa_emit.c \
                  src/backend/emb16_isel.c src/backend/emb16_frame.c \
-                 src/backend/pic18/pic18_asm.c src/backend/pic18/pic18_encode.c \
-                 src/backend/pic16/pic16_asm.c src/backend/pic16/pic16_encode.c \
-                 src/backend/i8051/i8051_isel.c src/backend/i8051/i8051_frame.c \
+                 src/backend/pic18/pic18_emit.c \
+                 src/backend/pic16/pic16_emit.c \
+                 src/backend/i8051/i8051_isel.c \
                  src/backend/i8051/i8051_asm.c src/backend/i8051/i8051_encode.c \
                  src/backend/z80/z80_asm.c src/backend/z80/z80_encode.c \
-                 src/backend/stm8/stm8_frame.c \
-                 src/backend/stm8/stm8_asm.c src/backend/stm8/stm8_encode.c \
+                 src/backend/stm8/stm8_emit.c \
                  src/backend/mos65/mos6502_emit.c src/backend/mos65/mos65816_emit.c \
                  src/backend/i8086/i8086_isel.c src/backend/i8086/i8086_frame.c \
                  src/backend/i8086/i8086_emit.c \

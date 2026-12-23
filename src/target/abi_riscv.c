@@ -4,33 +4,16 @@
  */
 
 /*
- * RISC-V 64-bit LP64D (RV64IMAFD) Calling Convention Classifier.
+ * Unified RISC-V (RV32 / RV32EC / RV64) & LoongArch64 Calling Convention Classifier.
  *
- * Official RISC-V psABI (LP64D, XLEN=64, FLEN=64):
- *   - GP argument registers: a0..a7 (8 x 64-bit)
- *   - FP argument registers: fa0..fa7 (8 x 64-bit)
- *   - Hardware-FP struct flattening (non-union, non-packed, up to 2 leaves):
- *       * 1 float (f32/f64)                  -> 1 FP reg
- *       * 2 floats (f32/f64 in any combo)    -> 2 FP regs
- *       * 1 float + 1 int (<= 8B)            -> 1 FP reg + 1 GP reg (preserving offsets)
- *     Only used if enough FP (and GP) registers remain; otherwise falls back
- *     to the Integer Calling Convention.
- *   - Integer Calling Convention fallback for aggregates:
- *       * size == 0 / pad-only -> 0 regs
- *       * size <= 16 bytes (2*XLEN) -> 1 (<=8B) or 2 (9..16B) i64 GP words
- *         (if 1 GP reg remains for a 16B struct, lo word in a7, hi word on stack!)
- *       * size > 16 bytes -> passed indirectly by pointer (caller copy) in 1 GP reg,
- *         or returned via hidden sret pointer in a0.
- *   - Scalars:
- *       * i8/i16/i32/i64/ptr: 1 GP reg
- *       * f32/f64: 1 FP reg if fp_used < 8; else 1 GP reg (or 8B stack).
- *       * i128: 2 GP regs (consecutive for fixed params, even GP reg pair for
- *         anonymous variadic args, or 16B-aligned stack), returned in a0:a1.
+ * Covers:
+ *   - RV32 ILP32 / ILP32F / ILP32D (XLEN=32, max_gp=8)
+ *   - RV32EC ILP32E (XLEN=32, max_gp=6, soft-float)
+ *   - RV64 / LoongArch64 LP64D (XLEN=64, FLEN=64, max_gp=8)
  */
 
 #include "target/abi.h"
 
-#include <stdlib.h>
 #include <string.h>
 
 #include "lower/lower.h"
@@ -110,9 +93,7 @@ static void walk_riscv_fp_struct(const PirModule *mod, const PirTargetSpec *targ
     uint64_t pos = 0u;
     for (uint32_t i = 0u; i < agg->field_count && w->valid; ++i) {
         PirTypeLayout fl = pir_type_layout(mod, target, agg->fields[i]);
-        uint64_t foff = (agg->kind == PIR_AGG_LAYOUT)
-                        ? (agg->field_offsets ? agg->field_offsets[i] : 0u)
-                        : (is_packed ? pos : pir_abi_align_up(pos, fl.align));
+        uint64_t foff = pir_abi_agg_field_offset(agg, i, pos, fl.align, is_packed);
         walk_riscv_fp_struct(mod, target, agg->fields[i], base_off + foff, max_int_bytes, w);
         pos = foff + fl.size;
     }
@@ -140,10 +121,16 @@ bool pir_abi_riscv_try_fp_struct(const PirModule *mod, const PirTargetSpec *targ
     return true;
 }
 
-bool pir_abi_rv64_param(const PirModule *mod, const PirTargetSpec *target,
-                        const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out) {
-    memset(out, 0, sizeof(*out));
-    PirType ti64 = pir_type_scalar(PIR_SCALAR_I64);
+bool pir_abi_riscv_param(const PirModule *mod, const PirTargetSpec *target,
+                         const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out) {
+    bool is_64          = (target->ptr_bytes == 8u);
+    bool is_rv32e       = (target->arch == PIR_ARCH_RV32EC);
+    uint32_t xlen       = is_64 ? 8u : 4u;
+    uint32_t max_direct = 2u * xlen;
+    uint32_t max_gp     = is_rv32e ? 6u : 8u;
+    bool has_fp         = target->caps.has_hw_fp;
+    bool has_f64        = target->caps.has_hw_f64;
+    PirType word_ty     = pir_type_scalar(is_64 ? PIR_SCALAR_I64 : PIR_SCALAR_I32);
 
     if (pd->abi_kind == PIR_PARAM_BYVAL) {
         PirTypeLayout ly = pir_type_layout(mod, target, pd->abi_type);
@@ -154,73 +141,100 @@ bool pir_abi_rv64_param(const PirModule *mod, const PirTargetSpec *target,
         if (pir_abi_is_forced_memory(mod, pd->abi_type)) {
             out->kind    = PIR_ABI_INDIRECT;
             out->gp_used = 1u;
-            if (st->gp_used < 8u) st->gp_used++;
+            pir_abi_take_gp(st, 1u, max_gp);
             return true;
         }
-        uint32_t avail_gp = (st->gp_used < 8u) ? (8u - st->gp_used) : 0u;
-        uint32_t avail_fp = (st->fp_used < 8u) ? (8u - st->fp_used) : 0u;
-        if (!st->is_va_anon &&
-            pir_abi_riscv_try_fp_struct(mod, target, pd->abi_type, 8u, avail_gp, avail_fp, out)) {
-            st->gp_used += out->gp_used;
-            st->fp_used += out->fp_used;
-            return true;
-        }
-        if (ly.size <= 16u) {
-            uint32_t nregs = (ly.size <= 8u) ? 1u : 2u;
-            if (ly.align >= 16u) {
-                if (st->is_va_anon && st->gp_used < 8u && (st->gp_used & 1u) != 0u) {
-                    st->gp_used++;
-                    avail_gp = (st->gp_used < 8u) ? (8u - st->gp_used) : 0u;
-                }
-                out->stack_align = 16u;
+        if (has_fp && !st->is_va_anon) {
+            uint32_t avail_gp = (st->gp_used < max_gp) ? (max_gp - st->gp_used) : 0u;
+            uint32_t avail_fp = (st->fp_used < 8u) ? (8u - st->fp_used) : 0u;
+            if (pir_abi_riscv_try_fp_struct(mod, target, pd->abi_type, xlen, avail_gp, avail_fp, out)) {
+                st->gp_used += out->gp_used;
+                st->fp_used += out->fp_used;
+                return true;
             }
-            out->kind      = PIR_ABI_DIRECT;
-            out->reg_count = nregs;
-            out->gp_used   = (nregs < avail_gp) ? nregs : avail_gp;
-            for (uint32_t i = 0u; i < nregs; ++i) out->regs[i] = ti64;
-            st->gp_used += out->gp_used;
+        }
+        if (ly.size <= max_direct) {
+            uint32_t nregs = (ly.size <= xlen) ? 1u : 2u;
+            if (!is_rv32e && ly.align >= max_direct) {
+                if (st->is_va_anon) {
+                    pir_abi_align_even_gp(st, max_gp);
+                }
+                if (is_64 || st->is_va_anon || st->gp_used >= max_gp) {
+                    out->stack_align = max_direct;
+                }
+            }
+            pir_abi_pack_words(out, word_ty, nregs);
+            uint32_t used = pir_abi_take_gp(st, nregs, max_gp);
+            out->gp_used = is_64 ? used : nregs;
             return true;
         }
         out->kind    = PIR_ABI_INDIRECT;
         out->gp_used = 1u;
-        if (st->gp_used < 8u) st->gp_used++;
+        pir_abi_take_gp(st, 1u, max_gp);
         return true;
     }
 
     if (pd->type.kind == PIR_TYPE_SCALAR && pd->type.u.scalar == PIR_SCALAR_I128) {
-        if (st->is_va_anon && st->gp_used < 8u && (st->gp_used & 1u) != 0u) {
-            st->gp_used++;
+        if (!is_64) {
+            out->kind    = PIR_ABI_INDIRECT;
+            out->gp_used = 1u;
+            pir_abi_take_gp(st, 1u, max_gp);
+            return true;
         }
-        out->kind        = PIR_ABI_DIRECT;
-        out->reg_count   = 1u;
-        out->regs[0]     = pd->type;
+        if (st->is_va_anon) {
+            pir_abi_align_even_gp(st, max_gp);
+        }
+        pir_abi_set_direct1(out, pd->type);
         out->stack_align = 16u;
-        uint32_t avail   = (st->gp_used < 8u) ? (8u - st->gp_used) : 0u;
-        out->gp_used     = (avail >= 2u) ? 2u : avail;
-        st->gp_used     += out->gp_used;
+        out->gp_used     = pir_abi_take_gp(st, 2u, max_gp);
         return true;
     }
 
-    out->kind      = PIR_ABI_DIRECT;
-    out->reg_count = 1u;
-    out->regs[0]   = pd->type;
+    pir_abi_set_direct1(out, pd->type);
 
     if (pd->type.kind == PIR_TYPE_SCALAR) {
         switch (pd->type.u.scalar) {
             case PIR_SCALAR_F32:
-            case PIR_SCALAR_F64:
-                if (!st->is_va_anon && st->fp_used < 8u) {
+                if (has_fp && !st->is_va_anon && st->fp_used < 8u) {
                     out->fp_used = 1u;
                     st->fp_used++;
                 } else {
                     out->gp_used = 1u;
-                    if (st->gp_used < 8u) st->gp_used++;
+                    pir_abi_take_gp(st, 1u, max_gp);
+                }
+                break;
+            case PIR_SCALAR_F64:
+                if (has_f64 && !st->is_va_anon && st->fp_used < 8u) {
+                    out->fp_used = 1u;
+                    st->fp_used++;
+                } else if (is_64) {
+                    out->gp_used = 1u;
+                    pir_abi_take_gp(st, 1u, max_gp);
+                } else if (st->is_va_anon) {
+                    if (!is_rv32e) {
+                        pir_abi_align_even_gp(st, max_gp);
+                        out->stack_align = 8u;
+                    }
+                    out->gp_used = pir_abi_take_gp(st, 2u, max_gp);
+                } else {
+                    out->gp_used = 2u;
+                    if (!is_rv32e && st->gp_used >= max_gp) out->stack_align = 8u;
+                    pir_abi_take_gp(st, 2u, max_gp);
+                }
+                break;
+            case PIR_SCALAR_I64:
+                if (is_64) {
+                    out->gp_used = 1u;
+                    pir_abi_take_gp(st, 1u, max_gp);
+                } else {
+                    out->gp_used = 2u;
+                    if (!is_rv32e && st->gp_used >= max_gp) out->stack_align = 8u;
+                    pir_abi_take_gp(st, 2u, max_gp);
                 }
                 break;
             case PIR_SCALAR_I8:
             case PIR_SCALAR_I16:
             case PIR_SCALAR_I32:
-            case PIR_SCALAR_I64:
             case PIR_SCALAR_PTR:
             case PIR_SCALAR_VOID:
             case PIR_SCALAR_I128:
@@ -228,7 +242,7 @@ bool pir_abi_rv64_param(const PirModule *mod, const PirTargetSpec *target,
             case PIR_SCALAR_F16:
             case PIR_SCALAR_VALIST:
                 out->gp_used = 1u;
-                if (st->gp_used < 8u) st->gp_used++;
+                pir_abi_take_gp(st, 1u, max_gp);
                 break;
         }
         return true;
@@ -236,37 +250,40 @@ bool pir_abi_rv64_param(const PirModule *mod, const PirTargetSpec *target,
 
     if (pd->type.kind == PIR_TYPE_VECTOR) {
         PirTypeLayout ly = pir_type_layout(mod, target, pd->type);
-        if (ly.size > 16u) {
+        if (ly.size > max_direct) {
             out->kind      = PIR_ABI_INDIRECT;
             out->reg_count = 0u;
             out->gp_used   = 1u;
-            if (st->gp_used < 8u) st->gp_used++;
+            pir_abi_take_gp(st, 1u, max_gp);
             return true;
         }
-        if (ly.align >= 16u && target->caps.max_simd_bits >= 128u) {
+        if (is_64 && ly.align >= 16u && target->caps.max_simd_bits >= 128u) {
             out->stack_align = 16u;
         }
         uint32_t gp = 0u, fp = 0u;
         pir_abi_vec_param_regs(target, pd->type.u.vec, &gp, &fp);
-        uint32_t avail_gp = (st->gp_used < 8u) ? (8u - st->gp_used) : 0u;
-        uint32_t avail_fp = (st->fp_used < 8u) ? (8u - st->fp_used) : 0u;
-        out->gp_used = (gp < avail_gp) ? gp : avail_gp;
-        out->fp_used = (fp < avail_fp) ? fp : avail_fp;
-        st->gp_used += out->gp_used;
-        st->fp_used += out->fp_used;
+        uint32_t used_gp  = pir_abi_take_gp(st, gp, max_gp);
+        uint32_t avail_fp = (has_fp && st->fp_used < 8u) ? (8u - st->fp_used) : 0u;
+        uint32_t used_fp  = (fp < avail_fp) ? fp : avail_fp;
+        if (has_fp) st->fp_used += used_fp;
+        out->gp_used = is_64 ? used_gp : gp;
+        out->fp_used = is_64 ? used_fp : (has_fp ? fp : 0u);
         return true;
     }
 
     return true;
 }
 
-bool pir_abi_rv64_retbuf(const PirModule *mod, const PirTargetSpec *target,
-                         PirType agg_ty, PirAbiArgInfo *out) {
-    memset(out, 0, sizeof(*out));
+bool pir_abi_riscv_retbuf(const PirModule *mod, const PirTargetSpec *target,
+                          PirType agg_ty, PirAbiArgInfo *out) {
+    bool is_64          = (target->ptr_bytes == 8u);
+    uint32_t xlen       = is_64 ? 8u : 4u;
+    uint32_t max_direct = 2u * xlen;
+    PirType word_ty     = pir_type_scalar(is_64 ? PIR_SCALAR_I64 : PIR_SCALAR_I32);
+
     PirTypeLayout ly = pir_type_layout(mod, target, agg_ty);
     if (ly.size == 0u || pir_agg_is_pad_only(mod, agg_ty)) {
-        out->kind      = PIR_ABI_DIRECT;
-        out->reg_count = 0u;
+        pir_abi_set_empty(out);
         return true;
     }
     if (pir_abi_is_forced_memory(mod, agg_ty)) {
@@ -274,18 +291,14 @@ bool pir_abi_rv64_retbuf(const PirModule *mod, const PirTargetSpec *target,
         out->gp_used = 1u;
         return true;
     }
-    /* Return registers on LP64D: up to 2 GP (a0, a1) and/or 2 FP (fa0, fa1). */
-    if (pir_abi_riscv_try_fp_struct(mod, target, agg_ty, 8u, 2u, 2u, out)) {
+    if (target->caps.has_hw_fp &&
+        pir_abi_riscv_try_fp_struct(mod, target, agg_ty, xlen, 2u, 2u, out)) {
         return true;
     }
-    if (ly.size <= 16u) {
-        uint32_t nregs = (ly.size <= 8u) ? 1u : 2u;
-        out->kind      = PIR_ABI_DIRECT;
-        out->reg_count = nregs;
-        out->gp_used   = nregs;
-        for (uint32_t i = 0u; i < nregs; ++i) {
-            out->regs[i] = pir_type_scalar(PIR_SCALAR_I64);
-        }
+    if (ly.size <= max_direct) {
+        uint32_t nregs = (ly.size <= xlen) ? 1u : 2u;
+        pir_abi_pack_words(out, word_ty, nregs);
+        out->gp_used = nregs;
         return true;
     }
     out->kind    = PIR_ABI_INDIRECT;

@@ -16,6 +16,7 @@
  */
 
 #include "analysis/cfg.h"
+#include "backend/asm_common.h"
 #include "backend/backend.h"
 #include "backend/isel_common.h"
 #include "lower/lower.h"
@@ -213,25 +214,6 @@ static MVReg mat_op(M68kISelCtx *c, const PirOperand *op, uint32_t loc) {
             break;
     }
     return new_gp(c);
-}
-
-static MCond m68k_swap_cond(MCond cc) {
-    switch (cc) {
-        case MCOND_LT: return MCOND_GT;
-        case MCOND_LE: return MCOND_GE;
-        case MCOND_GT: return MCOND_LT;
-        case MCOND_GE: return MCOND_LE;
-        case MCOND_CC: return MCOND_HI;
-        case MCOND_LS: return MCOND_CS;
-        case MCOND_HI: return MCOND_CC;
-        case MCOND_CS: return MCOND_LS;
-        case MCOND_EQ: case MCOND_NE:
-        case MCOND_MI: case MCOND_PL:
-        case MCOND_VS: case MCOND_VC:
-        case MCOND_P:  case MCOND_NP:
-            return cc;
-    }
-    return cc;
 }
 
 static uint32_t m68k_extend_imm_u32(uint32_t raw, uint8_t w, bool is_signed) {
@@ -2291,7 +2273,7 @@ static void isel_inst(M68kISelCtx *c, PirInstId iid, const PirInst *inst) {
             if (rhs_op->kind != PIR_OPER_IMM_INT && lhs_op->kind == PIR_OPER_IMM_INT) {
                 lhs_op = &inst->operands[1];
                 rhs_op = &inst->operands[0];
-                cc = m68k_swap_cond(cc);
+                cc = pir_cond_swap(cc);
             }
             MVReg lhs = mat_ext(c, lhs_op, cw, is_s, loc);
             if (rhs_op->kind == PIR_OPER_IMM_INT) {
@@ -2630,7 +2612,7 @@ static void isel_inst(M68kISelCtx *c, PirInstId iid, const PirInst *inst) {
                     if (rhs_op->kind != PIR_OPER_IMM_INT && lhs_op->kind == PIR_OPER_IMM_INT) {
                         lhs_op = &cmp->operands[1];
                         rhs_op = &cmp->operands[0];
-                        cc = m68k_swap_cond(cc);
+                        cc = pir_cond_swap(cc);
                     }
                     MVReg lhs = mat_ext(c, lhs_op, cw, is_s, loc);
                     if (rhs_op->kind == PIR_OPER_IMM_INT) {

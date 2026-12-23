@@ -422,26 +422,73 @@ static void collect_got_entries(PirLdCtx *ctx, ElfGotTable *gt) {
  * Default Built-in Section Layout (when no -T linker script is specified)
  * ========================================================================= */
 
+typedef enum {
+    ELF_TP_BASE = 0,       /* TP = base (RISC-V, LoongArch, default) */
+    ELF_TP_MINUS_ALIGN16,  /* TP = base - max(align, 16) (AArch64) */
+    ELF_TP_MINUS_8,        /* TP = base - 8 (ARM32) */
+    ELF_TP_PLUS_7000,      /* TP = base + 0x7000 (PPC, PPC64, MIPS) */
+    ELF_TP_PLUS_SIZE,      /* TP = base + tsize (x86-64, i386, SPARC, SPARC64, m68k) */
+    ELF_TP_ZERO,           /* TP = 0 (s390x bare-metal) */
+} ElfTpModel;
+
+typedef struct {
+    uint16_t   e_machine;
+    uint64_t   base_addr;  /* UINT64_MAX => 0x400000 (64-bit) / 0x10000 (32-bit) */
+    uint64_t   sec_align;  /* Default inter-section alignment */
+    ElfTpModel tp_model;
+} ElfMachineLayout;
+
+static const ElfMachineLayout ELF_MACHINE_LAYOUTS[] = {
+    { ELF_EM_S390,      UINT64_C(0x00020000), 4096u, ELF_TP_ZERO },
+    { ELF_EM_SPARC,     UINT64_C(0x40000000),   16u, ELF_TP_PLUS_SIZE },
+    { ELF_EM_SPARCV9,   UINT64_MAX,             16u, ELF_TP_PLUS_SIZE },
+    { ELF_EM_XTENSA,    UINT64_C(0x40000000),   16u, ELF_TP_BASE },
+    { ELF_EM_MSP430,    UINT64_C(0x0200),        2u, ELF_TP_BASE },
+    { ELF_EM_DSPIC,     UINT64_C(0x0400),        4u, ELF_TP_BASE },
+    { ELF_EM_MOS,       UINT64_C(0x0400),        2u, ELF_TP_BASE },
+    { ELF_EM_386,       UINT64_C(0x00010000),   16u, ELF_TP_PLUS_SIZE },
+    { ELF_EM_AVR,       UINT64_C(0x0000),        2u, ELF_TP_BASE },
+    { ELF_EM_8051,      UINT64_C(0x0000),        2u, ELF_TP_BASE },
+    { ELF_EM_MCHP_PIC,  UINT64_C(0x0000),        2u, ELF_TP_BASE },
+    { ELF_EM_Z80,       UINT64_C(0x0000),        2u, ELF_TP_BASE },
+    { ELF_EM_STM8,      UINT64_C(0x8000),        2u, ELF_TP_BASE },
+    { ELF_EM_AARCH64,   UINT64_MAX,             16u, ELF_TP_MINUS_ALIGN16 },
+    { ELF_EM_ARM,       UINT64_MAX,             16u, ELF_TP_MINUS_8 },
+    { ELF_EM_PPC,       UINT64_MAX,             16u, ELF_TP_PLUS_7000 },
+    { ELF_EM_PPC64,     UINT64_MAX,             16u, ELF_TP_PLUS_7000 },
+    { ELF_EM_MIPS,      UINT64_MAX,             16u, ELF_TP_PLUS_7000 },
+    { ELF_EM_X86_64,    UINT64_MAX,             16u, ELF_TP_PLUS_SIZE },
+    { ELF_EM_68K,       UINT64_MAX,             16u, ELF_TP_PLUS_SIZE },
+    { ELF_EM_RISCV,     UINT64_MAX,             16u, ELF_TP_BASE },
+    { ELF_EM_LOONGARCH, UINT64_MAX,             16u, ELF_TP_BASE },
+};
+
+static ElfMachineLayout elf_machine_layout(const PirLdCtx *ctx) {
+    ElfMachineLayout ly = {
+        ctx->elf_machine,
+        ctx->is_64 ? UINT64_C(0x00400000) : UINT64_C(0x00010000),
+        16u,
+        ELF_TP_BASE
+    };
+    for (size_t i = 0u; i < sizeof(ELF_MACHINE_LAYOUTS) / sizeof(ELF_MACHINE_LAYOUTS[0]); ++i) {
+        if (ELF_MACHINE_LAYOUTS[i].e_machine == ctx->elf_machine) {
+            ly = ELF_MACHINE_LAYOUTS[i];
+            if (ly.base_addr == UINT64_MAX) {
+                ly.base_addr = ctx->is_64 ? UINT64_C(0x00400000) : UINT64_C(0x00010000);
+            }
+            break;
+        }
+    }
+    if (ctx->elf_machine == ELF_EM_386 && (ctx->elf_flags & EF_I8086_REAL) != 0u) {
+        ly.base_addr = UINT64_C(0x0100);
+        ly.sec_align = 2u;
+    }
+    return ly;
+}
+
 static uint64_t elf_default_base_addr(const PirLdCtx *ctx) {
     if (ctx->has_base_addr) return ctx->base_addr;
-    switch (ctx->elf_machine) {
-        case ELF_EM_S390:     return UINT64_C(0x00020000);
-        case ELF_EM_SPARC:    return UINT64_C(0x40000000);
-        case ELF_EM_XTENSA:   return UINT64_C(0x40000000);
-        case ELF_EM_MSP430:   return UINT64_C(0x0200);
-        case ELF_EM_DSPIC:    return UINT64_C(0x0400);
-        case ELF_EM_MOS:      return UINT64_C(0x0400);
-        case ELF_EM_386:
-            if ((ctx->elf_flags & EF_I8086_REAL) != 0u) return UINT64_C(0x0100);
-            return UINT64_C(0x00010000);
-        case ELF_EM_AVR:
-        case ELF_EM_8051:
-        case ELF_EM_MCHP_PIC:
-        case ELF_EM_Z80:      return UINT64_C(0x0000);
-        case ELF_EM_STM8:     return UINT64_C(0x8000);
-        default:
-            return ctx->is_64 ? UINT64_C(0x00400000) : UINT64_C(0x00010000);
-    }
+    return elf_machine_layout(ctx).base_addr;
 }
 
 static bool elf_should_map_phdrs(const PirLdCtx *ctx) {
@@ -537,17 +584,9 @@ static void elf_default_layout(PirLdCtx *ctx, ElfGotTable *got) {
     }
 
     /* Assign VMAs & LMAs */
-    uint64_t base_va = elf_default_base_addr(ctx);
-    uint64_t sec_align = (ctx->elf_machine == ELF_EM_S390) ? 4096u : 16u;
-    if (ctx->elf_machine == ELF_EM_AVR || ctx->elf_machine == ELF_EM_MSP430 ||
-        ctx->elf_machine == ELF_EM_8051 || ctx->elf_machine == ELF_EM_MCHP_PIC ||
-        ctx->elf_machine == ELF_EM_Z80  || ctx->elf_machine == ELF_EM_MOS ||
-        ctx->elf_machine == ELF_EM_STM8 ||
-        (ctx->elf_machine == ELF_EM_386 && (ctx->elf_flags & EF_I8086_REAL) != 0u)) {
-        sec_align = 2u;
-    } else if (ctx->elf_machine == ELF_EM_DSPIC) {
-        sec_align = 4u;
-    }
+    ElfMachineLayout mly = elf_machine_layout(ctx);
+    uint64_t base_va   = ctx->has_base_addr ? ctx->base_addr : mly.base_addr;
+    uint64_t sec_align = mly.sec_align;
     uint64_t cur_va = elf_should_map_phdrs(ctx) ? (base_va + UINT64_C(0x1000)) : base_va;
     for (uint32_t i = 0u; i < ctx->out_sec_len; ++i) {
         PirLdOutSec *os = &ctx->out_secs[i];
@@ -841,36 +880,13 @@ static bool elf_compute_tls(const PirLdCtx *ctx, uint64_t *out_base,
     *out_base = base;
     *out_size = tsize;
 
-    switch (ctx->elf_machine) {
-        case ELF_EM_RISCV:
-        case ELF_EM_LOONGARCH:
-            *out_tp = base;
-            break;
-        case ELF_EM_AARCH64:
-            *out_tp = base - (align > 16u ? align : 16u);
-            break;
-        case ELF_EM_ARM:
-            *out_tp = base - 8u;
-            break;
-        case ELF_EM_PPC:
-        case ELF_EM_PPC64:
-        case ELF_EM_MIPS:
-            *out_tp = base + 0x7000u;
-            break;
-        case ELF_EM_X86_64:
-        case ELF_EM_386:
-        case ELF_EM_SPARC:
-        case ELF_EM_SPARCV9:
-        case ELF_EM_68K:
-            *out_tp = base + tsize;
-            break;
-        case ELF_EM_S390:
-            /* Bare-metal s390x single-thread uses 0 TP if no _tls_tcb defined */
-            *out_tp = 0u;
-            break;
-        default:
-            *out_tp = base;
-            break;
+    switch (elf_machine_layout(ctx).tp_model) {
+        case ELF_TP_BASE:          *out_tp = base; break;
+        case ELF_TP_MINUS_ALIGN16: *out_tp = base - (align > 16u ? align : 16u); break;
+        case ELF_TP_MINUS_8:       *out_tp = base - 8u; break;
+        case ELF_TP_PLUS_7000:     *out_tp = base + 0x7000u; break;
+        case ELF_TP_PLUS_SIZE:     *out_tp = base + tsize; break;
+        case ELF_TP_ZERO:          *out_tp = 0u; break;
     }
     return true;
 }
@@ -1386,18 +1402,16 @@ bool pir_ld_elf_link(PirLdCtx *ctx) {
     if (!ok) return false;
 
     /* Determine entry point */
-    const char *ename = ctx->entry_name ? ctx->entry_name : "_start";
     uint64_t entry_va = 0u;
-    uint32_t egi = pir_ld_global_find(ctx, ename);
-    if (egi != UINT32_MAX && ctx->globals[egi].state != LD_G_UNDEF) {
-        entry_va = ctx->globals[egi].value;
-    } else {
+    uint32_t egi = pir_ld_find_entry_global(ctx, false);
+    if (egi == UINT32_MAX && ctx->entry_name) {
         uint32_t mgi = pir_ld_global_find(ctx, "main");
-        if (mgi != UINT32_MAX && ctx->globals[mgi].state != LD_G_UNDEF) {
-            entry_va = ctx->globals[mgi].value;
-        } else if (ctx->out_sec_len > 0u) {
-            entry_va = ctx->out_secs[0].vaddr;
-        }
+        if (mgi != UINT32_MAX && ctx->globals[mgi].state != LD_G_UNDEF) egi = mgi;
+    }
+    if (egi != UINT32_MAX) {
+        entry_va = ctx->globals[egi].value;
+    } else if (ctx->out_sec_len > 0u) {
+        entry_va = ctx->out_secs[0].vaddr;
     }
 
     if (ctx->oformat == LD_OFORMAT_BINARY) {

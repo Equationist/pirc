@@ -5,19 +5,13 @@
 
 #include "target/abi.h"
 
-#include <string.h>
-
 #include "lower/lower.h"
 
 static void classify_aapcs64_agg(const PirModule *mod, const PirTargetSpec *target,
                                  PirType agg_ty, PirAbiArgInfo *out) {
-    memset(out, 0, sizeof(*out));
     PirTypeLayout ly = pir_type_layout(mod, target, agg_ty);
     if (ly.size == 0u || pir_agg_is_pad_only(mod, agg_ty)) {
-        out->kind      = PIR_ABI_DIRECT;
-        out->reg_count = 0u;
-        out->gp_used   = 0u;
-        out->fp_used   = 0u;
+        pir_abi_set_empty(out);
         return;
     }
     if (pir_abi_is_forced_memory(mod, agg_ty)) {
@@ -28,23 +22,15 @@ static void classify_aapcs64_agg(const PirModule *mod, const PirTargetSpec *targ
 
     PirAbiHfaInfo hfa;
     if (pir_abi_walk_hfa(mod, target, agg_ty, 4u, 64u, true, false, &hfa)) {
-        out->kind      = PIR_ABI_DIRECT;
-        out->reg_count = hfa.count;
-        out->fp_used   = hfa.count;
-        for (uint32_t i = 0u; i < hfa.count; ++i) {
-            out->regs[i] = hfa.base_ty;
-        }
+        pir_abi_pack_words(out, hfa.base_ty, hfa.count);
+        out->fp_used = hfa.count;
         return;
     }
 
     if (ly.size <= 16u) {
         uint32_t nregs = (ly.size <= 8u) ? 1u : 2u;
-        out->kind      = PIR_ABI_DIRECT;
-        out->reg_count = nregs;
-        out->gp_used   = nregs;
-        for (uint32_t i = 0u; i < nregs; ++i) {
-            out->regs[i] = pir_type_scalar(PIR_SCALAR_I64);
-        }
+        pir_abi_pack_words(out, pir_type_scalar(PIR_SCALAR_I64), nregs);
+        out->gp_used = nregs;
         return;
     }
 
@@ -54,7 +40,6 @@ static void classify_aapcs64_agg(const PirModule *mod, const PirTargetSpec *targ
 
 bool pir_abi_aapcs64_param(const PirModule *mod, const PirTargetSpec *target,
                            const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out) {
-    memset(out, 0, sizeof(*out));
     if (pd->abi_kind == PIR_PARAM_BYVAL) {
         classify_aapcs64_agg(mod, target, pd->abi_type, out);
         PirTypeLayout agg_ly = pir_type_layout(mod, target, pd->abi_type);
@@ -115,10 +100,8 @@ bool pir_abi_aapcs64_param(const PirModule *mod, const PirTargetSpec *target,
                 /* Linux AAPCS64 §6.8.2: 16B naturally-aligned composite in GP regs starts at even reg.
                  * Windows ARM64: 16B aligned (incl. _Alignas(16)) fixed composite starts at even reg. */
                 uint32_t gp_al = pir_os_is_win_abi(target->os) ? agg_ly.align : nat_al;
-                if (target->os != PIR_OS_MACOS && gp_al >= 16u &&
-                    (st->gp_used & 1u) != 0u && st->gp_used < 8u) {
+                if (target->os != PIR_OS_MACOS && gp_al >= 16u && pir_abi_align_even_gp(st, 8u)) {
                     out->pad_gp_before++;
-                    st->gp_used++;
                 }
                 if (st->gp_used + out->gp_used > 8u) {
                     /* AAPCS64 all-or-nothing spill: consume remaining GP regs and pass by value on stack.
@@ -144,10 +127,8 @@ bool pir_abi_aapcs64_param(const PirModule *mod, const PirTargetSpec *target,
     if (pd->type.kind == PIR_TYPE_SCALAR && pd->type.u.scalar == PIR_SCALAR_I128) {
         /* Linux AAPCS64 and Windows ARM64 (fixed params) require even GP register pairing (x0:x1, x2:x3, ...);
          * Darwin ARM64 does NOT insert odd-register padding. (Win64 ARM64 variadic args skip GP pads in cabi.c.) */
-        if (target->os != PIR_OS_MACOS &&
-            (st->gp_used & 1u) != 0u && st->gp_used < 8u) {
+        if (target->os != PIR_OS_MACOS && pir_abi_align_even_gp(st, 8u)) {
             out->pad_gp_before++;
-            st->gp_used++;
         }
         out->gp_used = 2u;
         if (st->gp_used + 2u <= 8u) {

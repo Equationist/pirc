@@ -11,6 +11,7 @@
  */
 
 #include "analysis/cfg.h"
+#include "backend/asm_common.h"
 #include "backend/backend.h"
 #include "backend/isel_common.h"
 #include "lower/lower.h"
@@ -185,47 +186,6 @@ static bool avr_is_progmem_ptr(const PirOperand *op) {
     return op->type.kind == PIR_TYPE_SCALAR &&
            op->type.u.scalar == PIR_SCALAR_PTR &&
            op->type.addrspace == 1u;
-}
-
-static MCond avr_swap_mcond(MCond cc) {
-    switch (cc) {
-        case MCOND_LT: return MCOND_GT;
-        case MCOND_GT: return MCOND_LT;
-        case MCOND_LE: return MCOND_GE;
-        case MCOND_GE: return MCOND_LE;
-        case MCOND_CC: return MCOND_HI;
-        case MCOND_HI: return MCOND_CC;
-        case MCOND_LS: return MCOND_CS;
-        case MCOND_CS: return MCOND_LS;
-        case MCOND_EQ: case MCOND_NE:
-        case MCOND_MI: case MCOND_PL:
-        case MCOND_VS: case MCOND_VC:
-        case MCOND_P:  case MCOND_NP:
-            return cc;
-    }
-    return cc;
-}
-
-static MCond avr_invert_mcond(MCond cc) {
-    switch (cc) {
-        case MCOND_EQ: return MCOND_NE;
-        case MCOND_NE: return MCOND_EQ;
-        case MCOND_LT: return MCOND_GE;
-        case MCOND_GE: return MCOND_LT;
-        case MCOND_GT: return MCOND_LE;
-        case MCOND_LE: return MCOND_GT;
-        case MCOND_CC: return MCOND_CS;
-        case MCOND_CS: return MCOND_CC;
-        case MCOND_HI: return MCOND_LS;
-        case MCOND_LS: return MCOND_HI;
-        case MCOND_MI: return MCOND_PL;
-        case MCOND_PL: return MCOND_MI;
-        case MCOND_VS: return MCOND_VC;
-        case MCOND_VC: return MCOND_VS;
-        case MCOND_P:  return MCOND_NP;
-        case MCOND_NP: return MCOND_P;
-    }
-    return MCOND_NE;
 }
 
 static bool avr_can_fold_cmp_imm(const PirOperand *op, uint8_t w, MCond cc) {
@@ -452,7 +412,7 @@ static bool avr_match_sext32_cmp(const AvrISelCtx *c, const PirInst *inst,
                 if (avr_same_op(&c_lo->operands[0], &eff_a) && avr_same_op(&c_lo->operands[1], &eff_b)) {
                     /* direct */
                 } else if (avr_same_op(&c_lo->operands[0], &eff_b) && avr_same_op(&c_lo->operands[1], &eff_a)) {
-                    lo_cc = avr_swap_mcond(lo_cc);
+                    lo_cc = pir_cond_swap(lo_cc);
                 } else {
                     continue;
                 }
@@ -1184,7 +1144,7 @@ static void avr_analyze_fusion(AvrISelCtx *c) {
                     if (c->inst_synth[ciid].kind == AVR_SYNTH_CMP) {
                         AvrSynthInfo sc = c->inst_synth[ciid];
                         c->inst_synth[iid].kind  = AVR_SYNTH_CMP;
-                        c->inst_synth[iid].cc    = (inst->op == PIR_OP_CMP_EQ) ? avr_invert_mcond(sc.cc) : sc.cc;
+                        c->inst_synth[iid].cc    = (inst->op == PIR_OP_CMP_EQ) ? pir_asm_invert_cond(sc.cc) : sc.cc;
                         c->inst_synth[iid].width = sc.width;
                         c->inst_synth[iid].op0   = sc.op0;
                         c->inst_synth[iid].op1   = sc.op1;
@@ -1194,7 +1154,7 @@ static void avr_analyze_fusion(AvrISelCtx *c) {
                     if (cmp->op >= PIR_OP_CMP_EQ && cmp->op <= PIR_OP_CMP_GE_U) {
                         MCond c0 = pir_isel_icmp_to_mcond(cmp->op);
                         c->inst_synth[iid].kind  = AVR_SYNTH_CMP;
-                        c->inst_synth[iid].cc    = (inst->op == PIR_OP_CMP_EQ) ? avr_invert_mcond(c0) : c0;
+                        c->inst_synth[iid].cc    = (inst->op == PIR_OP_CMP_EQ) ? pir_asm_invert_cond(c0) : c0;
                         c->inst_synth[iid].width = avr_val_width(cmp->ty);
                         c->inst_synth[iid].op0   = cmp->operands[0];
                         c->inst_synth[iid].op1   = cmp->operands[1];
@@ -1823,7 +1783,7 @@ static void avr_emit_cmp_set(AvrISelCtx *c, MVReg dst, uint8_t w, MCond cc,
                              const PirOperand *op_l, const PirOperand *op_r, uint32_t loc) {
     if (op_l->kind == PIR_OPER_IMM_INT && op_r->kind != PIR_OPER_IMM_INT) {
         const PirOperand *tmp = op_l; op_l = op_r; op_r = tmp;
-        cc = avr_swap_mcond(cc);
+        cc = pir_cond_swap(cc);
     }
     MVReg lhs = mat_op(c, op_l, loc);
     if (avr_can_fold_cmp_imm(op_r, w, cc)) {
@@ -2290,7 +2250,7 @@ static void isel_inst(AvrISelCtx *c, PirInstId iid, const PirInst *inst) {
             const PirOperand *op_r = &inst->operands[1];
             if (op_l->kind == PIR_OPER_IMM_INT && op_r->kind != PIR_OPER_IMM_INT) {
                 const PirOperand *tmp = op_l; op_l = op_r; op_r = tmp;
-                cc = avr_swap_mcond(cc);
+                cc = pir_cond_swap(cc);
             }
             MVReg lhs = mat_op(c, op_l, loc);
             if (avr_can_fold_cmp_imm(op_r, w, cc)) {
@@ -2491,7 +2451,7 @@ static void isel_inst(AvrISelCtx *c, PirInstId iid, const PirInst *inst) {
                 }
                 if (op_l->kind == PIR_OPER_IMM_INT && op_r->kind != PIR_OPER_IMM_INT) {
                     const PirOperand *tmp = op_l; op_l = op_r; op_r = tmp;
-                    cc = avr_swap_mcond(cc);
+                    cc = pir_cond_swap(cc);
                 }
                 uint32_t t_mb = resolve_edge_target(c, &inst->targets[0], loc);
                 uint32_t f_mb = resolve_edge_target(c, &inst->targets[1], loc);

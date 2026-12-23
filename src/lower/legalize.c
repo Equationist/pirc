@@ -848,33 +848,166 @@ static void scalarize_vec_trap_arith(PirModule *mod, PirFunction *fn, PirBlockId
         for (uint32_t k = 0u; k < copy->operand_count; ++k) sc.operands[k] = lops[k];
         sc.results[0]    = pir_fn_new_val(mod, fn, "vtr", dst_ety, blk, PIR_INVALID_ID, 0u);
         pir_fn_append_inst(fn, out, sc);
-        if (l == 0u) {
-            PirInst sp = pir_make_inst(PIR_OP_SPLAT, dst_vty, ln, lc);
-            sp.operand_count = 1u; sp.operands = pir_alloc_ops(mod, 1u);
-            sp.operands[0] = pir_op_val(sc.results[0], dst_ety);
-            sp.results[0]  = (lanes == 1u) ? copy->results[0]
-                                           : pir_fn_new_val(mod, fn, "vtv", dst_vty, blk, PIR_INVALID_ID, 0u);
-            pir_fn_append_inst(fn, out, sp);
-            cur_vec = sp.results[0];
-        } else {
-            PirInst ins = pir_make_inst(PIR_OP_INSERT, dst_vty, ln, lc);
-            ins.imm_u64 = l; ins.operand_count = 2u; ins.operands = pir_alloc_ops(mod, 2u);
-            ins.operands[0] = pir_op_val(cur_vec, dst_vty);
-            ins.operands[1] = pir_op_val(sc.results[0], dst_ety);
-            ins.results[0]  = (l + 1u == lanes) ? copy->results[0]
-                                                : pir_fn_new_val(mod, fn, "vtv", dst_vty, blk, PIR_INVALID_ID, 0u);
-            pir_fn_append_inst(fn, out, ins);
-            cur_vec = ins.results[0];
-        }
+        cur_vec = pir_lower_emit_vec_lane_build(mod, fn, blk, out, dst_vty, dst_ety,
+                                                cur_vec, sc.results[0], l, lanes,
+                                                copy->results[0], ln, lc);
     }
+}
+
+static bool emit_trap_on_cond(PirModule *mod, PirFunction *fn, PirBlockId b,
+                              uint32_t tail_start, PirInstIdVec *out,
+                              const PirTargetSpec *target, PirValueId cond_i8,
+                              const char *trap_pfx, const char *cont_pfx,
+                              uint32_t ln, uint32_t lc) {
+    PirType t8 = pir_type_scalar(PIR_SCALAR_I8);
+    if (target->caps.has_trap_if) {
+        PirInst tif = pir_make_inst(PIR_OP_TRAP_IF, pir_type_scalar(PIR_SCALAR_VOID), ln, lc);
+        tif.operand_count = 1u;
+        tif.operands      = pir_alloc_ops(mod, 1u);
+        tif.operands[0]   = pir_op_val(cond_i8, t8);
+        pir_fn_append_inst(fn, out, tif);
+        return false;
+    }
+    PirBlockId trap_blk = pir_fn_new_block(mod, fn, trap_pfx, ln);
+    PirBlockId cont_blk = pir_lower_split_block_tail(mod, fn, b, tail_start, cont_pfx, ln);
+    PirInst tr = pir_make_inst(PIR_OP_TRAP, pir_type_scalar(PIR_SCALAR_VOID), ln, lc);
+    pir_fn_append_inst(fn, &fn->blocks.data[trap_blk].insts, tr);
+    pir_lower_emit_br(mod, fn, out, pir_op_val(cond_i8, t8), trap_blk, cont_blk, ln, lc);
+    return true;
+}
+
+static bool inst_is_wide_for_target(const PirBackendCaps *c, PirType ty) {
+    if (ty.kind != PIR_TYPE_SCALAR || c->max_int_bits == 0u) return false;
+    return (c->max_int_bits < 64u && ty.u.scalar == PIR_SCALAR_I64) ||
+           (c->max_int_bits < 32u && ty.u.scalar == PIR_SCALAR_I32);
+}
+
+static bool inst_is_ovf_or_trap_arith_to_lower(const PirTargetSpec *target,
+                                               const PirInst *ins, bool defer_ovf) {
+    const PirBackendCaps *c = &target->caps;
+    bool is_op_wide = inst_is_wide_for_target(c, ins->ty);
+    unsigned max_ib = (c->max_int_bits > 0u) ? (unsigned)c->max_int_bits : 64u;
+    if ((!c->has_ovf_ops || is_op_wide) &&
+        (ins->op == PIR_OP_ADD_OVF_S || ins->op == PIR_OP_ADD_OVF_U ||
+         ins->op == PIR_OP_SUB_OVF_S || ins->op == PIR_OP_SUB_OVF_U)) {
+        return true;
+    }
+    if ((is_op_wide || (!defer_ovf && (!c->has_ovf_ops || !c->has_mul_wide))) &&
+        (ins->op == PIR_OP_MUL_OVF_S || ins->op == PIR_OP_MUL_OVF_U)) {
+        return true;
+    }
+    if (ins->ty.kind == PIR_TYPE_SCALAR &&
+        (ins->op == PIR_OP_ADD || ins->op == PIR_OP_SUB || ins->op == PIR_OP_MUL) &&
+        (ins->flags & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) != 0u &&
+        (!c->has_trap_arith ||
+         (!defer_ovf && !c->has_mul_wide && ins->op == PIR_OP_MUL &&
+          pir_scalar_bits(ins->ty.u.scalar, target->ptr_bytes) == max_ib))) {
+        return true;
+    }
+    return false;
+}
+
+static bool try_lower_ovf_or_trap_arith(PirModule *mod, PirFunction *fn, PirBlockId b,
+                                        uint32_t j, PirInstIdVec *out,
+                                        const PirTargetSpec *target, const PirInst *copy,
+                                        bool defer_ovf, bool *split_out) {
+    *split_out = false;
+    if (!inst_is_ovf_or_trap_arith_to_lower(target, copy, defer_ovf)) {
+        return false;
+    }
+    const PirBackendCaps *c = &target->caps;
+    bool is_op_wide = inst_is_wide_for_target(c, copy->ty);
+    uint32_t ln = copy->src_line, lc = copy->loc_idx;
+
+    if (copy->op == PIR_OP_ADD_OVF_S || copy->op == PIR_OP_ADD_OVF_U ||
+        copy->op == PIR_OP_SUB_OVF_S || copy->op == PIR_OP_SUB_OVF_U) {
+        expand_ovf_or_carry(mod, fn, b, out, target, copy, NULL);
+        return true;
+    }
+    if (copy->op == PIR_OP_MUL_OVF_S || copy->op == PIR_OP_MUL_OVF_U) {
+        if (can_use_mul_ovf_s32_fastpath(fn, target, copy)) {
+            emit_mul_ovf_s32_fastpath(mod, fn, b, j, out, target, copy, false);
+            *split_out = true;
+            return true;
+        }
+        expand_ovf_or_carry(mod, fn, b, out, target, copy, NULL);
+        return true;
+    }
+
+    /* Scalar ADD/SUB/MUL with [trap_s] / [trap_u]. */
+    PirType t8 = pir_type_scalar(PIR_SCALAR_I8);
+    bool is_s = (copy->flags & PIR_FLAG_TRAP_S) != 0u;
+    bool must_expand_ovf = is_op_wide ||
+                           (!defer_ovf &&
+                            (!c->has_ovf_ops ||
+                             (!c->has_mul_wide && copy->op == PIR_OP_MUL)));
+    if (must_expand_ovf && can_use_mul_ovf_s32_fastpath(fn, target, copy)) {
+        emit_mul_ovf_s32_fastpath(mod, fn, b, j, out, target, copy, true);
+        *split_out = true;
+        return true;
+    }
+    PirOpcode ovf_op = (copy->op == PIR_OP_ADD)
+                       ? (is_s ? PIR_OP_ADD_OVF_S : PIR_OP_ADD_OVF_U)
+                       : (copy->op == PIR_OP_SUB)
+                       ? (is_s ? PIR_OP_SUB_OVF_S : PIR_OP_SUB_OVF_U)
+                       : (is_s ? PIR_OP_MUL_OVF_S : PIR_OP_MUL_OVF_U);
+    PirValueId ovf = pir_fn_new_val(mod, fn, "tovf", t8, b, PIR_INVALID_ID, 0u);
+    PirInst ov = *copy;
+    ov.op         = ovf_op;
+    ov.flags      = 0u;
+    ov.results[0] = copy->results[0];
+    ov.results[1] = ovf;
+    bool ovf_zero = false;
+    if (must_expand_ovf) {
+        expand_ovf_or_carry(mod, fn, b, out, target, &ov, &ovf_zero);
+    } else {
+        pir_fn_append_inst(fn, out, ov);
+    }
+    if (!ovf_zero) {
+        *split_out = emit_trap_on_cond(mod, fn, b, j + 1u, out, target, ovf,
+                                       "ta_t", "ta_c", ln, lc);
+    }
+    return true;
+}
+
+static bool inst_needs_optional_legalize(const PirTargetSpec *target,
+                                         const PirInst *ins, bool defer_ovf) {
+    const PirBackendCaps *c = &target->caps;
+    if (!c->has_trap_if && ins->op == PIR_OP_TRAP_IF) return true;
+    if (inst_is_ovf_or_trap_arith_to_lower(target, ins, defer_ovf)) return true;
+    bool is_op_wide = inst_is_wide_for_target(c, ins->ty);
+    if ((!c->has_ovf_ops || !c->has_add_carry || is_op_wide) &&
+        (ins->op == PIR_OP_ADD_CARRY || ins->op == PIR_OP_SUB_BORROW)) {
+        return true;
+    }
+    if (!c->has_trap_arith && ins->ty.kind == PIR_TYPE_SCALAR &&
+        (ins->flags & PIR_FLAG_TRAP) != 0u &&
+        (ins->op == PIR_OP_SHL || ins->op == PIR_OP_SHR || ins->op == PIR_OP_SAR ||
+         ins->op == PIR_OP_FPTOSI || ins->op == PIR_OP_FPTOUI)) {
+        return true;
+    }
+    bool narrow_i64 = (c->max_int_bits > 0u && c->max_int_bits < 64u);
+    bool is_op_i64  = (ins->ty.kind == PIR_TYPE_SCALAR && ins->ty.u.scalar == PIR_SCALAR_I64);
+    if ((!c->has_mul_wide || (narrow_i64 && is_op_i64)) &&
+        (ins->op == PIR_OP_MUL_WIDE_U || ins->op == PIR_OP_MUL_WIDE_S)) {
+        return true;
+    }
+    if ((!c->has_bitops || is_op_wide) &&
+        (ins->op == PIR_OP_CLZ || ins->op == PIR_OP_CTZ ||
+         ins->op == PIR_OP_POPCNT || ins->op == PIR_OP_BSWAP)) {
+        return true;
+    }
+    if (ins->op == PIR_OP_SWITCH &&
+        (!c->has_switch || is_op_wide || switch_has_range(ins))) {
+        return true;
+    }
+    return false;
 }
 
 bool pir_legalize_optional_ops(PirModule *mod, const PirTargetSpec *target, PirDiag *diag) {
     (void)diag;
     const PirBackendCaps *c = &target->caps;
     bool narrow_i64 = (c->max_int_bits > 0u && c->max_int_bits < 64u);
-    bool narrow_i32 = (c->max_int_bits > 0u && c->max_int_bits < 32u);
-    unsigned max_ib = (c->max_int_bits > 0u) ? (unsigned)c->max_int_bits : 64u;
     PirType t8 = pir_type_scalar(PIR_SCALAR_I8);
 
     for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
@@ -894,8 +1027,18 @@ bool pir_legalize_optional_ops(PirModule *mod, const PirTargetSpec *target, PirD
             }
             if (has_vec_trap) {
                 for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
-                    PirInstIdVec tmp = {0};
                     uint32_t blen = fn->blocks.data[b].insts.len;
+                    bool blk_vt = false;
+                    for (uint32_t j = 0u; j < blen; ++j) {
+                        const PirInst *ins = &fn->insts.data[fn->blocks.data[b].insts.data[j]];
+                        if (ins->ty.kind == PIR_TYPE_VECTOR && inst_is_trap_arith(ins)) {
+                            blk_vt = true;
+                            break;
+                        }
+                    }
+                    if (!blk_vt) continue;
+                    PirInstIdVec tmp = {0};
+                    pir_inst_vec_reserve(&tmp, blen);
                     for (uint32_t j = 0u; j < blen; ++j) {
                         PirInstId iid = fn->blocks.data[b].insts.data[j];
                         PirInst copy  = fn->insts.data[iid];
@@ -911,19 +1054,40 @@ bool pir_legalize_optional_ops(PirModule *mod, const PirTargetSpec *target, PirD
             }
         }
 
+        bool fn_needs = false;
+        for (uint32_t i = 0u; i < fn->insts.len; ++i) {
+            if (inst_needs_optional_legalize(target, &fn->insts.data[i], g_defer_ovf)) {
+                fn_needs = true;
+                break;
+            }
+        }
+        if (!fn_needs) continue;
+
         /* Loop with dynamic fn->blocks.len so continuation blocks split by trap_if
          * are also scanned for subsequent instructions / trap_ifs. */
         for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
-            PirInstIdVec new_insts = {0};
             uint32_t old_len = fn->blocks.data[b].insts.len;
+            bool blk_needs = false;
+            for (uint32_t j = 0u; j < old_len; ++j) {
+                if (inst_needs_optional_legalize(target,
+                                                 &fn->insts.data[fn->blocks.data[b].insts.data[j]],
+                                                 g_defer_ovf)) {
+                    blk_needs = true;
+                    break;
+                }
+            }
+            if (!blk_needs) continue;
+
+            PirInstIdVec new_insts = {0};
+            pir_inst_vec_reserve(&new_insts, old_len);
 
             for (uint32_t j = 0u; j < old_len; ++j) {
                 PirInstId iid = fn->blocks.data[b].insts.data[j];
                 PirInst copy  = fn->insts.data[iid];
                 uint32_t ln = copy.src_line, lc = copy.loc_idx;
                 bool is_op_i64  = (copy.ty.kind == PIR_TYPE_SCALAR && copy.ty.u.scalar == PIR_SCALAR_I64);
-                bool is_op_i32  = (copy.ty.kind == PIR_TYPE_SCALAR && copy.ty.u.scalar == PIR_SCALAR_I32);
-                bool is_op_wide = (narrow_i64 && is_op_i64) || (narrow_i32 && is_op_i32);
+                bool is_op_wide = inst_is_wide_for_target(c, copy.ty);
+                bool split = false;
 
                 if (!c->has_trap_if && copy.op == PIR_OP_TRAP_IF) {
                     PirBlockId trap_blk = pir_fn_new_block(mod, fn, "tif_t", ln);
@@ -932,69 +1096,12 @@ bool pir_legalize_optional_ops(PirModule *mod, const PirTargetSpec *target, PirD
                     pir_fn_append_inst(fn, &fn->blocks.data[trap_blk].insts, tr);
                     pir_lower_emit_br(mod, fn, &new_insts, copy.operands[0], trap_blk, cont_blk, ln, lc);
                     break;
-                } else if ((!c->has_ovf_ops || is_op_wide) &&
-                           (copy.op == PIR_OP_ADD_OVF_S || copy.op == PIR_OP_ADD_OVF_U ||
-                            copy.op == PIR_OP_SUB_OVF_S || copy.op == PIR_OP_SUB_OVF_U)) {
-                    expand_ovf_or_carry(mod, fn, b, &new_insts, target, &copy, NULL);
-                } else if ((is_op_wide || (!g_defer_ovf && (!c->has_ovf_ops || !c->has_mul_wide))) &&
-                           (copy.op == PIR_OP_MUL_OVF_S || copy.op == PIR_OP_MUL_OVF_U)) {
-                    if (can_use_mul_ovf_s32_fastpath(fn, target, &copy)) {
-                        emit_mul_ovf_s32_fastpath(mod, fn, b, j, &new_insts, target, &copy, false);
-                        break;
-                    }
-                    expand_ovf_or_carry(mod, fn, b, &new_insts, target, &copy, NULL);
+                } else if (try_lower_ovf_or_trap_arith(mod, fn, b, j, &new_insts, target, &copy,
+                                                       g_defer_ovf, &split)) {
+                    if (split) break;
                 } else if ((!c->has_ovf_ops || !c->has_add_carry || is_op_wide) &&
                            (copy.op == PIR_OP_ADD_CARRY || copy.op == PIR_OP_SUB_BORROW)) {
                     expand_ovf_or_carry(mod, fn, b, &new_insts, target, &copy, NULL);
-                } else if (copy.ty.kind == PIR_TYPE_SCALAR &&
-                           (copy.op == PIR_OP_ADD || copy.op == PIR_OP_SUB || copy.op == PIR_OP_MUL) &&
-                           (copy.flags & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) != 0u &&
-                           (!c->has_trap_arith ||
-                            (!g_defer_ovf && !c->has_mul_wide && copy.op == PIR_OP_MUL &&
-                             pir_scalar_bits(copy.ty.u.scalar, target->ptr_bytes) == max_ib))) {
-                    bool is_s = (copy.flags & PIR_FLAG_TRAP_S) != 0u;
-                    bool must_expand_ovf = is_op_wide ||
-                                           (!g_defer_ovf &&
-                                            (!c->has_ovf_ops ||
-                                             (!c->has_mul_wide && copy.op == PIR_OP_MUL)));
-                    if (must_expand_ovf && can_use_mul_ovf_s32_fastpath(fn, target, &copy)) {
-                        emit_mul_ovf_s32_fastpath(mod, fn, b, j, &new_insts, target, &copy, true);
-                        break;
-                    }
-                    PirOpcode ovf_op = (copy.op == PIR_OP_ADD)
-                                       ? (is_s ? PIR_OP_ADD_OVF_S : PIR_OP_ADD_OVF_U)
-                                       : (copy.op == PIR_OP_SUB)
-                                       ? (is_s ? PIR_OP_SUB_OVF_S : PIR_OP_SUB_OVF_U)
-                                       : (is_s ? PIR_OP_MUL_OVF_S : PIR_OP_MUL_OVF_U);
-                    PirValueId ovf = pir_fn_new_val(mod, fn, "tovf", t8, b, PIR_INVALID_ID, 0u);
-                    PirInst ov = copy;
-                    ov.op         = ovf_op;
-                    ov.flags      = 0u;
-                    ov.results[0] = copy.results[0];
-                    ov.results[1] = ovf;
-                    bool ovf_zero = false;
-                    if (must_expand_ovf) {
-                        expand_ovf_or_carry(mod, fn, b, &new_insts, target, &ov, &ovf_zero);
-                    } else {
-                        pir_fn_append_inst(fn, &new_insts, ov);
-                    }
-                    if (ovf_zero) {
-                        continue;
-                    }
-                    if (c->has_trap_if) {
-                        PirInst tif = pir_make_inst(PIR_OP_TRAP_IF, pir_type_scalar(PIR_SCALAR_VOID), ln, lc);
-                        tif.operand_count = 1u; tif.operands = pir_alloc_ops(mod, 1u);
-                        tif.operands[0] = pir_op_val(ovf, t8);
-                        pir_fn_append_inst(fn, &new_insts, tif);
-                    } else {
-                        PirBlockId trap_blk = pir_fn_new_block(mod, fn, "ta_t", ln);
-                        PirBlockId cont_blk = pir_lower_split_block_tail(mod, fn, b, j + 1u, "ta_c", ln);
-                        PirInst tr = pir_make_inst(PIR_OP_TRAP, pir_type_scalar(PIR_SCALAR_VOID), ln, lc);
-                        pir_fn_append_inst(fn, &fn->blocks.data[trap_blk].insts, tr);
-                        pir_lower_emit_br(mod, fn, &new_insts, pir_op_val(ovf, t8),
-                                          trap_blk, cont_blk, ln, lc);
-                        break;
-                    }
                 } else if (!c->has_trap_arith && copy.ty.kind == PIR_TYPE_SCALAR &&
                            (copy.op == PIR_OP_SHL || copy.op == PIR_OP_SHR || copy.op == PIR_OP_SAR) &&
                            (copy.flags & PIR_FLAG_TRAP) != 0u) {
@@ -1006,21 +1113,11 @@ bool pir_legalize_optional_ops(PirModule *mod, const PirTargetSpec *target, PirD
                                                         pir_op_imm_i(bits, false, copy.ty),
                                                         ln, lc, PIR_INVALID_ID);
                     fn->insts.data[iid].flags &= ~(uint32_t)PIR_FLAG_TRAP;
-                    if (c->has_trap_if) {
-                        PirInst tif = pir_make_inst(PIR_OP_TRAP_IF, pir_type_scalar(PIR_SCALAR_VOID), ln, lc);
-                        tif.operand_count = 1u; tif.operands = pir_alloc_ops(mod, 1u);
-                        tif.operands[0] = pir_op_val(bad, t8);
-                        pir_fn_append_inst(fn, &new_insts, tif);
-                        PIR_VEC_PUSH(&new_insts, iid);
-                    } else {
-                        PirBlockId trap_blk = pir_fn_new_block(mod, fn, "sh_t", ln);
-                        PirBlockId cont_blk = pir_lower_split_block_tail(mod, fn, b, j, "sh_c", ln);
-                        PirInst tr = pir_make_inst(PIR_OP_TRAP, pir_type_scalar(PIR_SCALAR_VOID), ln, lc);
-                        pir_fn_append_inst(fn, &fn->blocks.data[trap_blk].insts, tr);
-                        pir_lower_emit_br(mod, fn, &new_insts, pir_op_val(bad, t8),
-                                          trap_blk, cont_blk, ln, lc);
+                    if (emit_trap_on_cond(mod, fn, b, j, &new_insts, target, bad,
+                                          "sh_t", "sh_c", ln, lc)) {
                         break;
                     }
+                    PIR_VEC_PUSH(&new_insts, iid);
                 } else if (!c->has_trap_arith && copy.ty.kind == PIR_TYPE_SCALAR &&
                            (copy.op == PIR_OP_FPTOSI || copy.op == PIR_OP_FPTOUI) &&
                            (copy.flags & PIR_FLAG_TRAP) != 0u) {
@@ -1052,21 +1149,11 @@ bool pir_legalize_optional_ops(PirModule *mod, const PirTargetSpec *target, PirD
                                                         pir_op_val(too_lo, t8), pir_op_val(too_hi, t8),
                                                         ln, lc, PIR_INVALID_ID);
                     fn->insts.data[iid].flags = (copy.flags & ~(uint32_t)PIR_FLAG_TRAP) | PIR_FLAG_UNSAFE;
-                    if (c->has_trap_if) {
-                        PirInst tif = pir_make_inst(PIR_OP_TRAP_IF, pir_type_scalar(PIR_SCALAR_VOID), ln, lc);
-                        tif.operand_count = 1u; tif.operands = pir_alloc_ops(mod, 1u);
-                        tif.operands[0] = pir_op_val(bad, t8);
-                        pir_fn_append_inst(fn, &new_insts, tif);
-                        PIR_VEC_PUSH(&new_insts, iid);
-                    } else {
-                        PirBlockId trap_blk = pir_fn_new_block(mod, fn, "fp_t", ln);
-                        PirBlockId cont_blk = pir_lower_split_block_tail(mod, fn, b, j, "fp_c", ln);
-                        PirInst tr = pir_make_inst(PIR_OP_TRAP, pir_type_scalar(PIR_SCALAR_VOID), ln, lc);
-                        pir_fn_append_inst(fn, &fn->blocks.data[trap_blk].insts, tr);
-                        pir_lower_emit_br(mod, fn, &new_insts, pir_op_val(bad, t8),
-                                          trap_blk, cont_blk, ln, lc);
+                    if (emit_trap_on_cond(mod, fn, b, j, &new_insts, target, bad,
+                                          "fp_t", "fp_c", ln, lc)) {
                         break;
                     }
+                    PIR_VEC_PUSH(&new_insts, iid);
                 } else if ((!c->has_mul_wide || (narrow_i64 && is_op_i64)) &&
                            (copy.op == PIR_OP_MUL_WIDE_U || copy.op == PIR_OP_MUL_WIDE_S)) {
                     bool is_s = (copy.op == PIR_OP_MUL_WIDE_S);
@@ -1118,10 +1205,6 @@ bool pir_legalize_overflow_ops(PirModule *mod, const PirTargetSpec *target,
     const PirBackendCaps *c = &target->caps;
     if (c->has_ovf_ops && c->has_mul_wide && c->has_trap_arith) return true;
 
-    bool narrow_i64 = (c->max_int_bits > 0u && c->max_int_bits < 64u);
-    bool narrow_i32 = (c->max_int_bits > 0u && c->max_int_bits < 32u);
-    unsigned max_ib = (c->max_int_bits > 0u) ? (unsigned)c->max_int_bits : 64u;
-    PirType t8 = pir_type_scalar(PIR_SCALAR_I8);
     bool any_changed = false;
 
     for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
@@ -1130,27 +1213,7 @@ bool pir_legalize_overflow_ops(PirModule *mod, const PirTargetSpec *target,
 
         bool fn_has = false;
         for (uint32_t i = 0u; i < fn->insts.len; ++i) {
-            const PirInst *ins = &fn->insts.data[i];
-            if (ins->ty.kind != PIR_TYPE_SCALAR) continue;
-            bool is_op_i64  = (ins->ty.u.scalar == PIR_SCALAR_I64);
-            bool is_op_i32  = (ins->ty.u.scalar == PIR_SCALAR_I32);
-            bool is_op_wide = (narrow_i64 && is_op_i64) || (narrow_i32 && is_op_i32);
-            if ((!c->has_ovf_ops || is_op_wide) &&
-                (ins->op == PIR_OP_ADD_OVF_S || ins->op == PIR_OP_ADD_OVF_U ||
-                 ins->op == PIR_OP_SUB_OVF_S || ins->op == PIR_OP_SUB_OVF_U)) {
-                fn_has = true;
-                break;
-            }
-            if ((!c->has_ovf_ops || !c->has_mul_wide || is_op_wide) &&
-                (ins->op == PIR_OP_MUL_OVF_S || ins->op == PIR_OP_MUL_OVF_U)) {
-                fn_has = true;
-                break;
-            }
-            if ((ins->op == PIR_OP_ADD || ins->op == PIR_OP_SUB || ins->op == PIR_OP_MUL) &&
-                (ins->flags & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) != 0u &&
-                (!c->has_trap_arith ||
-                 (!c->has_mul_wide && ins->op == PIR_OP_MUL &&
-                  pir_scalar_bits(ins->ty.u.scalar, target->ptr_bytes) == max_ib))) {
+            if (inst_is_ovf_or_trap_arith_to_lower(target, &fn->insts.data[i], false)) {
                 fn_has = true;
                 break;
             }
@@ -1158,78 +1221,29 @@ bool pir_legalize_overflow_ops(PirModule *mod, const PirTargetSpec *target,
         if (!fn_has) continue;
 
         for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
-            PirInstIdVec new_insts = {0};
             uint32_t old_len = fn->blocks.data[b].insts.len;
+            bool blk_has = false;
+            for (uint32_t j = 0u; j < old_len; ++j) {
+                if (inst_is_ovf_or_trap_arith_to_lower(target,
+                                                       &fn->insts.data[fn->blocks.data[b].insts.data[j]],
+                                                       false)) {
+                    blk_has = true;
+                    break;
+                }
+            }
+            if (!blk_has) continue;
+
+            PirInstIdVec new_insts = {0};
+            pir_inst_vec_reserve(&new_insts, old_len);
 
             for (uint32_t j = 0u; j < old_len; ++j) {
                 PirInstId iid = fn->blocks.data[b].insts.data[j];
                 PirInst copy  = fn->insts.data[iid];
-                uint32_t ln = copy.src_line, lc = copy.loc_idx;
-                bool is_op_i64  = (copy.ty.kind == PIR_TYPE_SCALAR && copy.ty.u.scalar == PIR_SCALAR_I64);
-                bool is_op_i32  = (copy.ty.kind == PIR_TYPE_SCALAR && copy.ty.u.scalar == PIR_SCALAR_I32);
-                bool is_op_wide = (narrow_i64 && is_op_i64) || (narrow_i32 && is_op_i32);
-
-                if ((!c->has_ovf_ops || is_op_wide) &&
-                    (copy.op == PIR_OP_ADD_OVF_S || copy.op == PIR_OP_ADD_OVF_U ||
-                     copy.op == PIR_OP_SUB_OVF_S || copy.op == PIR_OP_SUB_OVF_U)) {
+                bool split = false;
+                if (try_lower_ovf_or_trap_arith(mod, fn, b, j, &new_insts, target, &copy,
+                                                false, &split)) {
                     any_changed = true;
-                    expand_ovf_or_carry(mod, fn, b, &new_insts, target, &copy, NULL);
-                } else if ((!c->has_ovf_ops || !c->has_mul_wide || is_op_wide) &&
-                           (copy.op == PIR_OP_MUL_OVF_S || copy.op == PIR_OP_MUL_OVF_U)) {
-                    any_changed = true;
-                    if (can_use_mul_ovf_s32_fastpath(fn, target, &copy)) {
-                        emit_mul_ovf_s32_fastpath(mod, fn, b, j, &new_insts, target, &copy, false);
-                        break;
-                    }
-                    expand_ovf_or_carry(mod, fn, b, &new_insts, target, &copy, NULL);
-                } else if (copy.ty.kind == PIR_TYPE_SCALAR &&
-                           (copy.op == PIR_OP_ADD || copy.op == PIR_OP_SUB || copy.op == PIR_OP_MUL) &&
-                           (copy.flags & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) != 0u &&
-                           (!c->has_trap_arith ||
-                            (!c->has_mul_wide && copy.op == PIR_OP_MUL &&
-                             pir_scalar_bits(copy.ty.u.scalar, target->ptr_bytes) == max_ib))) {
-                    any_changed = true;
-                    bool is_s = (copy.flags & PIR_FLAG_TRAP_S) != 0u;
-                    bool must_expand_ovf = !c->has_ovf_ops || is_op_wide ||
-                                           (!c->has_mul_wide && copy.op == PIR_OP_MUL);
-                    if (must_expand_ovf && can_use_mul_ovf_s32_fastpath(fn, target, &copy)) {
-                        emit_mul_ovf_s32_fastpath(mod, fn, b, j, &new_insts, target, &copy, true);
-                        break;
-                    }
-                    PirOpcode ovf_op = (copy.op == PIR_OP_ADD)
-                                       ? (is_s ? PIR_OP_ADD_OVF_S : PIR_OP_ADD_OVF_U)
-                                       : (copy.op == PIR_OP_SUB)
-                                       ? (is_s ? PIR_OP_SUB_OVF_S : PIR_OP_SUB_OVF_U)
-                                       : (is_s ? PIR_OP_MUL_OVF_S : PIR_OP_MUL_OVF_U);
-                    PirValueId ovf = pir_fn_new_val(mod, fn, "tovf", t8, b, PIR_INVALID_ID, 0u);
-                    PirInst ov = copy;
-                    ov.op         = ovf_op;
-                    ov.flags      = 0u;
-                    ov.results[0] = copy.results[0];
-                    ov.results[1] = ovf;
-                    bool ovf_zero = false;
-                    if (must_expand_ovf) {
-                        expand_ovf_or_carry(mod, fn, b, &new_insts, target, &ov, &ovf_zero);
-                    } else {
-                        pir_fn_append_inst(fn, &new_insts, ov);
-                    }
-                    if (ovf_zero) {
-                        continue;
-                    }
-                    if (c->has_trap_if) {
-                        PirInst tif = pir_make_inst(PIR_OP_TRAP_IF, pir_type_scalar(PIR_SCALAR_VOID), ln, lc);
-                        tif.operand_count = 1u; tif.operands = pir_alloc_ops(mod, 1u);
-                        tif.operands[0] = pir_op_val(ovf, t8);
-                        pir_fn_append_inst(fn, &new_insts, tif);
-                    } else {
-                        PirBlockId trap_blk = pir_fn_new_block(mod, fn, "ta_t", ln);
-                        PirBlockId cont_blk = pir_lower_split_block_tail(mod, fn, b, j + 1u, "ta_c", ln);
-                        PirInst tr = pir_make_inst(PIR_OP_TRAP, pir_type_scalar(PIR_SCALAR_VOID), ln, lc);
-                        pir_fn_append_inst(fn, &fn->blocks.data[trap_blk].insts, tr);
-                        pir_lower_emit_br(mod, fn, &new_insts, pir_op_val(ovf, t8),
-                                          trap_blk, cont_blk, ln, lc);
-                        break;
-                    }
+                    if (split) break;
                 } else {
                     PIR_VEC_PUSH(&new_insts, iid);
                 }
@@ -1588,24 +1602,9 @@ static bool expand_vec_universal(PirModule *mod, const PirTargetSpec *target,
             return false;
         }
         fn = &mod->funcs.data[fi];
-        if (l == 0u) {
-            PirInst sp = pir_make_inst(PIR_OP_SPLAT, vty, ln, lc);
-            sp.operand_count = 1u; sp.operands = pir_alloc_ops(mod, 1u);
-            sp.operands[0] = pir_op_val(lr, ety);
-            sp.results[0]  = (lanes == 1u) ? copy->results[0]
-                                           : pir_fn_new_val(mod, fn, "vrv", vty, blk, PIR_INVALID_ID, 0u);
-            pir_fn_append_inst(fn, out, sp);
-            cur_vec = sp.results[0];
-        } else {
-            PirInst ins = pir_make_inst(PIR_OP_INSERT, vty, ln, lc);
-            ins.imm_u64 = l; ins.operand_count = 2u; ins.operands = pir_alloc_ops(mod, 2u);
-            ins.operands[0] = pir_op_val(cur_vec, vty);
-            ins.operands[1] = pir_op_val(lr, ety);
-            ins.results[0]  = (l + 1u == lanes) ? copy->results[0]
-                                                : pir_fn_new_val(mod, fn, "vrv", vty, blk, PIR_INVALID_ID, 0u);
-            pir_fn_append_inst(fn, out, ins);
-            cur_vec = ins.results[0];
-        }
+        cur_vec = pir_lower_emit_vec_lane_build(mod, fn, blk, out, vty, ety,
+                                                cur_vec, lr, l, lanes,
+                                                copy->results[0], ln, lc);
     }
     return true;
 }

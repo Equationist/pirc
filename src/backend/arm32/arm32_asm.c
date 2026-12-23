@@ -34,7 +34,7 @@ static const char *gp_name(MPReg r) {
 }
 
 static MPReg pick_tmp(MPReg avoid1, MPReg avoid2) {
-    return arm32_pick_tmp(avoid1, avoid2);
+    return arm_pick_tmp(avoid1, avoid2);
 }
 
 static const char *arm32_shift_name(uint32_t aux_id) {
@@ -1581,7 +1581,7 @@ static bool arm32_try_emit_phi_backedge(Arm32AsmCtx *ctx, const PirModule *mod, 
         exit_blk = redir_blk(ctx, elided_t_raw);
     } else {
         uint8_t tgt_idx = 0u;
-        if (ins->op == MI_T2_FBC || !arm32_is_cond_br(ins->op, &tgt_idx) ||
+        if (ins->op == MI_T2_FBC || !arm_is_cond_br(ins->op, &tgt_idx) ||
             ins->op_count <= tgt_idx || ins->ops[tgt_idx].kind != MOP_BLOCK) {
             return false;
         }
@@ -1647,8 +1647,8 @@ static bool arm32_try_emit_phi_backedge(Arm32AsmCtx *ctx, const PirModule *mod, 
         if (d != s) {
             if (ncopy >= 4u) return false;
             bool wfp = (is_fp_cp && ci->width == 8u);
-            dst_mask |= arm32_preg_bit(d, wfp);
-            use_mask |= arm32_preg_bit(s, wfp);
+            dst_mask |= arm_preg_bit(d, wfp);
+            use_mask |= arm_preg_bit(s, wfp);
             ncopy++;
         }
         p++;
@@ -1722,8 +1722,8 @@ static bool arm32_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
     ctx->lit_count     = 0u;
     ctx->lit_est_bytes = 0u;
 
-    uint64_t ret_live = arm32_ret_live_mask(mf);
-    uint64_t *live_in = arm32_compute_live_in(mf, ret_live);
+    uint64_t ret_live = arm_ret_live_mask(mf);
+    uint64_t *live_in = arm_compute_live_in(mf, ret_live);
 
     pir_asm_emit_func_prologue(out, mod, target, mf, 2u, "%", pir_asm_arm32_needs_sym_quote);
 
@@ -1776,7 +1776,7 @@ static bool arm32_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
                 }
             }
             live_after[j] = live;
-            live = arm32_live_step_inst(ins, live, ret_live);
+            live = arm_live_step_inst(ins, live, ret_live);
         }
 
         for (uint32_t j = 0u; j < ninst; ++j) {
@@ -1788,7 +1788,7 @@ static bool arm32_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
             const MInst *ins = &insts[j];
 
             /* 1. Dead pure instruction elimination (skip only if ALL defined regs are dead). */
-            if (arm32_is_pure_def_op(ins->op) && ins->op_count >= 1u &&
+            if (arm_is_pure_def_op(ins->op) && ins->op_count >= 1u &&
                 ins->ops[0].kind == MOP_PREG && ins->ops[0].is_def) {
                 bool wfp = (ins->width == 8u);
                 bool all_dead = true;
@@ -1796,7 +1796,7 @@ static bool arm32_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
                     if (ins->ops[dk].kind == MOP_PREG && ins->ops[dk].is_def) {
                         MPReg dr = ins->ops[dk].u.preg;
                         if (dr == T2_SP || dr == T2_PC ||
-                            (live_after[j] & arm32_preg_bit(dr, wfp)) != 0u) {
+                            (live_after[j] & arm_preg_bit(dr, wfp)) != 0u) {
                             all_dead = false;
                             break;
                         }
@@ -1952,7 +1952,7 @@ static bool arm32_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
                                 }
                             }
                         }
-                        if (arm32_inst_stops_postinc_scan(cand, rn)) break;
+                        if (arm_inst_stops_postinc_scan(cand, rn)) break;
                     }
                 }
             }
@@ -2129,7 +2129,7 @@ static bool arm32_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
 
             /* 9. Conditional branch optimizations: phi-copy backedge & branch inversion! */
             uint8_t br_tgt_idx = 0u;
-            if (arm32_is_cond_br(ins->op, &br_tgt_idx)) {
+            if (arm_is_cond_br(ins->op, &br_tgt_idx)) {
                 uint32_t nxt_idx = j + 1u;
                 while (nxt_idx < ninst && skip[nxt_idx]) nxt_idx++;
 

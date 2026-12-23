@@ -175,32 +175,21 @@ static bool resolve_addr(const I8086ISelCtx *c, const PirOperand *ptr_op,
     *out_disp    = 0;
     if (ptr_op->kind != PIR_OPER_VAL) return false;
 
-    PirValueId cur = ptr_op->u.val;
-    int64_t acc = 0;
-    for (uint32_t depth = 0u; depth < 8u; ++depth) {
-        PirInstId di = c->val_def_inst[cur];
-        if (di == PIR_INVALID_ID) break;
-        const PirInst *d = &c->fn->insts.data[di];
-        if (d->op == PIR_OP_ALLOCA_PTR && c->alloca_slot[cur] != UINT32_MAX) {
-            *out_is_slot = true;
-            *out_slot    = c->alloca_slot[cur];
-            *out_disp    = acc;
-            return true;
-        }
-        if (d->op == PIR_OP_PTR_ADD && d->operands[0].kind == PIR_OPER_VAL &&
-            d->operands[1].kind == PIR_OPER_IMM_INT) {
-            int64_t off = (int64_t)(int16_t)pir_isel_eval_imm_u16(&d->operands[1]);
-            int64_t next = acc + off;
-            if (next < -32768 || next > 32767) break;
-            acc = next;
-            cur = d->operands[0].u.val;
-            continue;
-        }
-        break;
+    PirIselConstPtrChain chain;
+    pir_isel_trace_const_ptr_chain(c->fn, NULL, c->val_def_inst, ptr_op->u.val,
+                                   -32768, 32767, NULL, NULL, NULL, &chain);
+    PirInstId di = c->val_def_inst[chain.base_val];
+    if (di != PIR_INVALID_ID &&
+        c->fn->insts.data[di].op == PIR_OP_ALLOCA_PTR &&
+        c->alloca_slot[chain.base_val] != UINT32_MAX) {
+        *out_is_slot = true;
+        *out_slot    = c->alloca_slot[chain.base_val];
+        *out_disp    = chain.disp;
+        return true;
     }
-    if (acc != 0) {
-        *out_base = c->val_vreg[cur];
-        *out_disp = acc;
+    if (chain.disp != 0) {
+        *out_base = c->val_vreg[chain.base_val];
+        *out_disp = chain.disp;
         return true;
     }
     return false;

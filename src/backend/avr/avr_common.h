@@ -16,21 +16,6 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* Find the last two non-NOP instruction indices in a block. */
-static inline void avr_find_tail_insts(const MBlock *blk,
-                                       uint32_t *out_last,
-                                       uint32_t *out_prev) {
-    uint32_t last_idx = UINT32_MAX;
-    uint32_t prev_idx = UINT32_MAX;
-    for (uint32_t j = blk->insts.len; j-- > 0u; ) {
-        if (blk->insts.data[j].op == MI_NOP) continue;
-        if (last_idx == UINT32_MAX) last_idx = j;
-        else { prev_idx = j; break; }
-    }
-    *out_last = last_idx;
-    *out_prev = prev_idx;
-}
-
 /* Conservative upper-bound 16-bit word estimate for an AVR MIR instruction. */
 static inline uint32_t avr_estimate_inst_words(const MInst *ins) {
     switch ((unsigned)ins->op) {

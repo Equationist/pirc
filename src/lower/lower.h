@@ -45,6 +45,8 @@ bool pir_legalize_overflow_ops(PirModule *mod, const PirTargetSpec *target,
 void pir_lower_non_jt_switches(PirModule *mod, const PirTargetSpec *target);
 
 /* Layout & aggregate property queries (single source of truth across verifier, lowering, ABI) */
+void          pir_layout_cache_ensure(PirModule *mod);
+void          pir_layout_cache_invalidate(PirModule *mod);
 PirTypeLayout pir_type_layout(const PirModule *mod, const PirTargetSpec *target, PirType ty);
 uint64_t      pir_field_offset(const PirModule *mod, const PirTargetSpec *target,
                                PirTypeId agg_id, uint32_t field_idx);
@@ -178,5 +180,20 @@ void       pir_lower_emit_trap_if(PirModule *mod, PirFunction *fn, PirBlockId b,
 void       pir_lower_apply_alias_pairs(PirFunction *fn, const PirAliasPair *pairs, uint32_t count);
 PirBlockId pir_lower_split_block_tail(PirModule *mod, PirFunction *fn, PirBlockId b,
                                       uint32_t tail_start, const char *prefix, uint32_t ln);
+bool       pir_ptr_add_const_offset(const PirInst *pa, int64_t *out_off);
+PirValueId pir_lower_emit_vec_lane_build(PirModule *mod, PirFunction *fn, PirBlockId b,
+                                         PirInstIdVec *out, PirType vty, PirType ety,
+                                         PirValueId cur_v, PirValueId lane_v,
+                                         uint32_t lane, uint32_t total_lanes,
+                                         PirValueId final_dst, uint32_t ln, uint32_t lc);
+uint32_t   pir_lower_clamp_offset_align(uint32_t base_al, uint64_t off, uint32_t want_al);
+
+static inline void pir_inst_vec_reserve(PirInstIdVec *v, uint32_t min_cap) {
+    if (min_cap <= v->cap) return;
+    PirInstId *nd = (PirInstId *)realloc(v->data, (size_t)min_cap * sizeof(PirInstId));
+    if (!nd) abort();
+    v->data = nd;
+    v->cap  = min_cap;
+}
 
 #endif /* PIR_LOWER_LOWER_H */

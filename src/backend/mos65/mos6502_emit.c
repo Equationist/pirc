@@ -28,158 +28,19 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* 6502 / 65C02 branch opcodes */
-#define OP_BPL 0x10u
-#define OP_BMI 0x30u
-#define OP_BVC 0x50u
-#define OP_BVS 0x70u
-#define OP_BRA 0x80u /* 65C02 only */
-#define OP_BCC 0x90u
-#define OP_BCS 0xB0u
-#define OP_BNE 0xD0u
-#define OP_BEQ 0xF0u
+typedef Mos65EmitBase M6502Ctx;
 
-/* 6502 ALU base opcodes: ZP = base + 0x05, IMM = base + 0x09 */
-#define ALU_ORA 0x00u
-#define ALU_AND 0x20u
-#define ALU_EOR 0x40u
-#define ALU_ADC 0x60u
-#define ALU_CMP 0xC0u
-#define ALU_SBC 0xE0u
-
-typedef enum {
-    M65_FIX_REL8_LOCAL = 0,
-    M65_FIX_REL8_BLK,
-    M65_FIX_ABS16_BLK,
-    M65_FIX_ABS16_OFF
-} M65FixKind;
-
-typedef struct {
-    M65FixKind kind;
-    uint64_t   pos;
-    uint32_t   target;
-    int64_t    addend;
-} M65Fixup;
-
-typedef struct {
-    FILE                *out; /* non-NULL => text asm mode */
-    PirObj              *obj; /* non-NULL => binary ELF32 mode */
-    const PirTargetSpec *target;
-    bool                 is_c02;
-
-    uint32_t        cur_sec;
-    uint32_t        cur_fn_idx;
-    uint64_t        fn_start;
-    const uint32_t *blk_redir;
-    const uint32_t *blk_est_off;
-    uint32_t        cur_blk;
-    bool            force_long_br;
-    bool            encode_err;
-
-    uint32_t        local_seq;
-    uint64_t       *local_off;
-    uint32_t        local_cap;
-
-    M65Fixup       *fixups;
-    uint32_t        fix_len;
-    uint32_t        fix_cap;
-
-    /* Intra-block Y index register cache */
-    bool            y_valid;
-    uint8_t         y_val;
-} M6502Ctx;
-
-static void y_reset(M6502Ctx *c) {
-    c->y_valid = false;
-}
-
-static uint32_t redir_blk(const M6502Ctx *c, uint32_t b) {
-    return c->blk_redir ? c->blk_redir[b] : b;
-}
-
-static uint64_t cur_pos(const M6502Ctx *c) {
-    return c->obj ? c->obj->secs[c->cur_sec].len : 0u;
-}
-
-static void emit_b(M6502Ctx *c, uint8_t b) {
-    if (c->obj) pir_obj_emit_u8(c->obj, c->cur_sec, b);
-}
-
-static void emit_u16_le(M6502Ctx *c, uint16_t v) {
-    if (c->obj) {
-        pir_obj_emit_u8(c->obj, c->cur_sec, (uint8_t)(v & 0xFFu));
-        pir_obj_emit_u8(c->obj, c->cur_sec, (uint8_t)((v >> 8u) & 0xFFu));
-    }
-}
-
-static uint32_t new_local(M6502Ctx *c) {
-    uint32_t id = c->local_seq++;
-    if (c->obj) {
-        if (id >= c->local_cap) {
-            uint32_t nc = c->local_cap ? c->local_cap * 2u : 64u;
-            while (nc <= id) nc *= 2u;
-            uint64_t *nl = (uint64_t *)realloc(c->local_off, (size_t)nc * sizeof(uint64_t));
-            if (!nl) abort();
-            for (uint32_t i = c->local_cap; i < nc; ++i) nl[i] = UINT64_MAX;
-            c->local_off = nl;
-            c->local_cap = nc;
-        }
-        c->local_off[id] = UINT64_MAX;
-    }
-    return id;
-}
-
-static void add_fixup(M6502Ctx *c, M65FixKind kind, uint64_t pos, uint32_t target, int64_t addend) {
-    if (!c->obj) return;
-    if (c->fix_len == c->fix_cap) {
-        uint32_t nc = c->fix_cap ? c->fix_cap * 2u : 64u;
-        M65Fixup *nf = (M65Fixup *)realloc(c->fixups, (size_t)nc * sizeof(M65Fixup));
-        if (!nf) abort();
-        c->fixups  = nf;
-        c->fix_cap = nc;
-    }
-    c->fixups[c->fix_len].kind   = kind;
-    c->fixups[c->fix_len].pos    = pos;
-    c->fixups[c->fix_len].target = target;
-    c->fixups[c->fix_len].addend = addend;
-    c->fix_len++;
-}
-
-static void emit_local_lbl(M6502Ctx *c, uint32_t id) {
-    y_reset(c);
-    if (c->out) {
-        fprintf(c->out, ".Lm%u:\n", id);
-    } else {
-        c->local_off[id] = cur_pos(c);
-    }
-}
-
-static const char *br_mnem(uint8_t op) {
-    switch (op) {
-        case OP_BPL: return "BPL";
-        case OP_BMI: return "BMI";
-        case OP_BVC: return "BVC";
-        case OP_BVS: return "BVS";
-        case OP_BRA: return "BRA";
-        case OP_BCC: return "BCC";
-        case OP_BCS: return "BCS";
-        case OP_BNE: return "BNE";
-        case OP_BEQ: return "BEQ";
-        default:     return "BNE";
-    }
-}
-
-static uint8_t invert_br_op(uint8_t op) {
-    return (uint8_t)(op ^ 0x20u);
-}
-
-static bool blk_short_safe(const M6502Ctx *c, uint32_t tb) {
-    if (c->force_long_br || !c->blk_est_off) return false;
-    int64_t from = (int64_t)c->blk_est_off[c->cur_blk + 1u];
-    int64_t to   = (int64_t)c->blk_est_off[tb];
-    int64_t d    = to - from;
-    return d >= -100 && d <= 100;
-}
+#define y_reset        mos65_y_reset
+#define redir_blk      mos65_redir_blk
+#define cur_pos        mos65_cur_pos
+#define emit_b         mos65_emit_b
+#define emit_u16_le    mos65_emit_u16_le
+#define new_local      mos65_new_local
+#define add_fixup      mos65_add_fixup
+#define emit_local_lbl mos65_emit_local_lbl
+#define br_mnem        mos65_br_mnem
+#define invert_br_op   mos65_invert_br_op
+#define blk_short_safe mos65_blk_short_safe
 
 /* =========================================================================
  * Low-level Dual ASM / ELF32 Instruction Primitives
@@ -531,14 +392,14 @@ static void emit_cmp_branch_core(M6502Ctx *c, uint8_t w, uint8_t alo,
     if (rhs_is_imm) {
         MCond ncc = cc;
         uint16_t imm = 0u;
-        Mos65CmpKind kind = mos65_norm_cmp_imm(cc, w, raw_imm, &ncc, &imm);
-        if (kind == MOS65_CMP_ALWAYS_TRUE) {
+        PirCmpImmKind kind = pir_asm_norm_cmp_imm16(cc, w, raw_imm, &ncc, &imm);
+        if (kind == PIR_CMP_ALWAYS_TRUE) {
             if (tgt_is_blk) emit_jmp_blk(c, tgt);
             else if (c->is_c02) emit_br_local(c, OP_BRA, tgt);
             else { emit_clc(c); emit_br_local(c, OP_BCC, tgt); }
             return;
         }
-        if (kind == MOS65_CMP_ALWAYS_FALSE) return;
+        if (kind == PIR_CMP_ALWAYS_FALSE) return;
         cc = ncc;
         raw_imm = imm;
     } else {
@@ -1046,14 +907,14 @@ static void emit_mir_inst(M6502Ctx *c, const MFunc *mf, const MInst *ins,
             if (is_imm) {
                 MCond ncc = cc;
                 uint16_t nimm = 0u;
-                Mos65CmpKind kind = mos65_norm_cmp_imm(cc, ins->width, iv, &ncc, &nimm);
-                if (kind == MOS65_CMP_ALWAYS_TRUE) {
+                PirCmpImmKind kind = pir_asm_norm_cmp_imm16(cc, ins->width, iv, &ncc, &nimm);
+                if (kind == PIR_CMP_ALWAYS_TRUE) {
                     emit_lda_imm(c, 1u);
                     emit_sta_zp(c, dlo);
                     emit_zero_zp(c, (uint8_t)(dlo + 1u));
                     return;
                 }
-                if (kind == MOS65_CMP_ALWAYS_FALSE) {
+                if (kind == PIR_CMP_ALWAYS_FALSE) {
                     emit_zero_zp(c, dlo);
                     emit_zero_zp(c, (uint8_t)(dlo + 1u));
                     return;
@@ -1116,7 +977,7 @@ static void emit_mir_inst(M6502Ctx *c, const MFunc *mf, const MInst *ins,
             uint16_t iv = is_imm ? (uint16_t)ins->ops[1].u.imm : 0u;
             MCond cc    = ins->ops[2].u.cond;
             uint32_t tb = invert_br ? inv_tgt_blk : redir_blk(c, ins->ops[3].u.block_id);
-            if (invert_br) cc = mos65_invert_cond(cc);
+            if (invert_br) cc = pir_asm_invert_cond(cc);
             emit_cmp_branch_core(c, ins->width, alo, is_imm, blo, iv, cc, true, tb);
             return;
         }
@@ -1345,212 +1206,15 @@ static void emit_mir_inst(M6502Ctx *c, const MFunc *mf, const MInst *ins,
 }
 
 /* =========================================================================
- * Function & Module Emitter Vtable
+ * Function & Module Emitter Vtable (shared shell in mos65_common.h)
  * ========================================================================= */
 
-static PirObjSymBind mos65_bind(PirLinkage l) {
-    switch ((unsigned)l) {
-        case PIR_LINK_INTERNAL: return PIR_SYM_LOCAL;
-        case PIR_LINK_EXPORT:   return PIR_SYM_GLOBAL;
-        case PIR_LINK_WEAK:     return PIR_SYM_WEAK;
-        case PIR_LINK_HIDDEN:   return PIR_SYM_HIDDEN;
-        case PIR_LINK_EXTERN:   return PIR_SYM_GLOBAL;
-        default:                return PIR_SYM_LOCAL;
-    }
-}
-
-static bool mos6502_emit_header(PirCodeEmitter *em, const PirModule *mod, const PirTargetSpec *target) {
-    (void)mod;
-    M6502Ctx *c = (M6502Ctx *)em->ctx;
-    if (c->out) {
-        fprintf(c->out, "\t; Generated by pirc (%s)\n",
-                target->arch == PIR_ARCH_MOS65C02 ? "WDC 65C02" : "MOS 6502");
-        fputs("\t.text\n", c->out);
-    } else {
-        uint32_t tsec = pir_obj_get_section(c->obj, PIR_SEC_TEXT, NULL);
-        c->obj->secs[tsec].align = 1u;
-    }
-    return true;
-}
-
-static bool mos6502_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
-    (void)mod;
-    M6502Ctx *c = (M6502Ctx *)em->ctx;
-    uint32_t nb = mf->blocks.len;
-    if (nb == 0u) return true;
-
-    uint32_t *blk_redir = NULL;
-    bool     *blk_skip  = NULL;
-    pir_asm_build_blk_redir(mf, MI_AVR_JMP, &blk_redir, &blk_skip);
-    uint32_t *est_off   = (uint32_t *)malloc(((size_t)nb + 1u) * sizeof(uint32_t));
-    uint64_t *blk_off   = c->obj ? (uint64_t *)calloc((size_t)nb + 1u, sizeof(uint64_t)) : NULL;
-    if (!est_off || (c->obj && !blk_off)) abort();
-
-    uint32_t acc = 0u;
-    for (uint32_t b = 0u; b < nb; ++b) {
-        est_off[b] = acc;
-        if (blk_skip[b]) continue;
-        const MBlock *blk = &mf->blocks.data[b];
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            acc += mos6502_est_inst_bytes(mf, &blk->insts.data[j]);
-        }
-    }
-    est_off[nb] = acc;
-
-    c->cur_fn_idx    = mf->fn_index;
-    c->blk_redir     = blk_redir;
-    c->blk_est_off   = est_off;
-    c->force_long_br = false;
-
-    if (c->out) {
-        const PirFunction *fn = mf->pir_fn;
-        if (fn->section && fn->section[0]) {
-            fprintf(c->out, "\t.section %s,\"ax\",@progbits\n", fn->section);
-        } else {
-            fputs("\t.text\n", c->out);
-        }
-        if (fn->linkage == PIR_LINK_EXPORT) {
-            fputs("\t.globl ", c->out);
-            pir_asm_emit_sym(c->out, c->target, fn->name, NULL, NULL);
-            fputc('\n', c->out);
-        } else if (fn->linkage == PIR_LINK_WEAK) {
-            fputs("\t.weak ", c->out);
-            pir_asm_emit_sym(c->out, c->target, fn->name, NULL, NULL);
-            fputc('\n', c->out);
-        }
-        fputs("\t.type ", c->out);
-        pir_asm_emit_sym(c->out, c->target, fn->name, NULL, NULL);
-        fputs(", @function\n", c->out);
-        pir_asm_emit_sym(c->out, c->target, fn->name, NULL, NULL);
-        fputs(":\n", c->out);
-
-        for (uint32_t b = 0u; b < nb; ++b) {
-            if (blk_skip[b]) continue;
-            c->cur_blk = b;
-            y_reset(c);
-            if (b > 0u) fprintf(c->out, ".LF%u_B%u:\n", mf->fn_index, b);
-            uint32_t next_b = b + 1u;
-            while (next_b < nb && blk_skip[next_b]) next_b++;
-            const MBlock *blk = &mf->blocks.data[b];
-            Mos65TailPlan tp = mos65_plan_block_tail(blk, blk_redir, next_b, nb);
-            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-                if (tp.skip_last_jmp && j == tp.last_idx) continue;
-                bool inv = (tp.invert_br && j == tp.prev_idx);
-                emit_mir_inst(c, mf, &blk->insts.data[j], inv, tp.inv_tgt_blk);
-            }
-        }
-        fputs("\t.size ", c->out);
-        pir_asm_emit_sym(c->out, c->target, fn->name, NULL, NULL);
-        fputs(", .-", c->out);
-        pir_asm_emit_sym(c->out, c->target, fn->name, NULL, NULL);
-        fputc('\n', c->out);
-    } else {
-        const PirFunction *fn = mf->pir_fn;
-        uint32_t sec = (fn->section && fn->section[0])
-                       ? pir_obj_get_custom_section(c->obj, fn->section, true, false, false, false)
-                       : pir_obj_get_section(c->obj, PIR_SEC_TEXT, NULL);
-        c->cur_sec = sec;
-        uint64_t fn_start = c->obj->secs[sec].len;
-        c->fn_start = fn_start;
-
-        uint32_t fn_sym = pir_obj_define_sym(c->obj, fn->name, false, sec, fn_start, 0u,
-                                             mos65_bind(fn->linkage), PIR_SYM_FUNC);
-        char lfn_name[40];
-        snprintf(lfn_name, sizeof(lfn_name), ".Lfn%u", mf->fn_index);
-        uint32_t lfn_sym = pir_obj_define_sym(c->obj, lfn_name, true, sec, fn_start, 0u,
-                                              PIR_SYM_LOCAL, PIR_SYM_NOTYPE);
-
-        for (uint32_t attempt = 0u; attempt < 2u; ++attempt) {
-            c->obj->secs[sec].len = fn_start;
-            c->fix_len   = 0u;
-            c->local_seq = 0u;
-            c->encode_err = false;
-            uint32_t rel_base = c->obj->secs[sec].reloc_len;
-
-            for (uint32_t b = 0u; b < nb; ++b) {
-                if (blk_skip[b]) continue;
-                blk_off[b] = cur_pos(c);
-                c->cur_blk = b;
-                y_reset(c);
-                uint32_t next_b = b + 1u;
-                while (next_b < nb && blk_skip[next_b]) next_b++;
-                const MBlock *blk = &mf->blocks.data[b];
-                Mos65TailPlan tp = mos65_plan_block_tail(blk, blk_redir, next_b, nb);
-                for (uint32_t j = 0u; j < blk->insts.len && !c->encode_err; ++j) {
-                    if (tp.skip_last_jmp && j == tp.last_idx) continue;
-                    bool inv = (tp.invert_br && j == tp.prev_idx);
-                    emit_mir_inst(c, mf, &blk->insts.data[j], inv, tp.inv_tgt_blk);
-                }
-            }
-            if (c->encode_err) break;
-
-            bool overflow = false;
-            for (uint32_t i = 0u; i < c->fix_len; ++i) {
-                const M65Fixup *fx = &c->fixups[i];
-                if (fx->kind == M65_FIX_REL8_LOCAL) {
-                    int64_t d = (int64_t)c->local_off[fx->target] - (int64_t)(fx->pos + 1u);
-                    if (d < -128 || d > 127) { overflow = true; break; }
-                    c->obj->secs[sec].data[fx->pos] = (uint8_t)(int8_t)d;
-                } else if (fx->kind == M65_FIX_REL8_BLK) {
-                    int64_t d = (int64_t)blk_off[fx->target] - (int64_t)(fx->pos + 1u);
-                    if (d < -128 || d > 127) { overflow = true; break; }
-                    c->obj->secs[sec].data[fx->pos] = (uint8_t)(int8_t)d;
-                } else if (fx->kind == M65_FIX_ABS16_BLK) {
-                    int64_t off_in_fn = (int64_t)(blk_off[fx->target] - fn_start);
-                    pir_obj_add_elf_reloc(c->obj, sec, fx->pos, lfn_sym, R_MOS_ADDR16, off_in_fn);
-                } else if (fx->kind == M65_FIX_ABS16_OFF) {
-                    pir_obj_add_elf_reloc(c->obj, sec, fx->pos, lfn_sym, R_MOS_ADDR16, fx->addend);
-                }
-            }
-            if (!overflow) break;
-            c->obj->secs[sec].reloc_len = rel_base;
-            c->force_long_br = true;
-        }
-        pir_obj_set_sym_size(c->obj, fn_sym, c->obj->secs[sec].len - fn_start);
-    }
-
-    free(blk_redir);
-    free(blk_skip);
-    free(est_off);
-    free(blk_off);
-    return !c->encode_err;
-}
-
-static bool mos6502_emit_globals(PirCodeEmitter *em, const PirModule *mod, const PirTargetSpec *target) {
-    M6502Ctx *c = (M6502Ctx *)em->ctx;
-    if (c->out) return pir_asm_emit_globals(c->out, mod, target, NULL);
-    return pir_obj_emit_globals(c->obj, mod, target);
-}
-
-static bool mos6502_emit_footer(PirCodeEmitter *em, const PirModule *mod, const PirTargetSpec *target) {
-    (void)mod; (void)target;
-    M6502Ctx *c = (M6502Ctx *)em->ctx;
-    free(c->local_off);
-    free(c->fixups);
-    free(c);
-    em->ctx = NULL;
-    return true;
-}
-
-static void mos6502_emitter_init_common(PirCodeEmitter *em, FILE *out, PirObj *obj,
-                                        const PirTargetSpec *target) {
-    M6502Ctx *c = (M6502Ctx *)calloc(1u, sizeof(M6502Ctx));
-    if (!c) abort();
-    c->out    = out;
-    c->obj    = obj;
-    c->target = target;
-    c->is_c02 = (target && target->arch == PIR_ARCH_MOS65C02);
-    em->ctx                = c;
-    em->emit_module_header = mos6502_emit_header;
-    em->emit_function      = mos6502_emit_function;
-    em->emit_globals       = mos6502_emit_globals;
-    em->emit_module_footer = mos6502_emit_footer;
-}
-
 void pir_mos6502_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target) {
-    mos6502_emitter_init_common(em, out, NULL, target);
+    const char *hdr = (target && target->arch == PIR_ARCH_MOS65C02) ? "WDC 65C02" : "MOS 6502";
+    mos65_emitter_init_common(em, out, NULL, target, hdr, mos6502_est_inst_bytes, emit_mir_inst);
 }
 
 void pir_mos6502_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target) {
-    mos6502_emitter_init_common(em, NULL, obj, target);
+    const char *hdr = (target && target->arch == PIR_ARCH_MOS65C02) ? "WDC 65C02" : "MOS 6502";
+    mos65_emitter_init_common(em, NULL, obj, target, hdr, mos6502_est_inst_bytes, emit_mir_inst);
 }

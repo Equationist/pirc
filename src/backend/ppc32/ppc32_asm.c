@@ -6,12 +6,9 @@
 /*
  * PowerPC 32-bit Big-Endian (SysV SVR4) GAS/LLVM-MC Assembly Emitter (ELF).
  *
- * Includes post-RA liveness analysis, dead pure-instruction elimination,
- * local load-use hazard scheduling (e200z4 1-cycle load-use latency),
- * indexed load/store fusion (lwzx/lhzx/lhax/lbzx/stwx/sthx/stbx),
- * record-form CR0 elision (andi./addic./extsh./add./subf./and./or./xor./...),
- * rlwinm shift-and-mask fusion, branch inversion / fallthrough elision,
- * and single-predecessor phi-copy backedge trampoline inlining.
+ * MIR-level optimizations (trampoline inlining, DCE, load-use scheduling,
+ * indexed load/store fusion, rlwinm fusion, branch inversion) run once in
+ * pir_ppc32_frame_lower(); emission applies shared CR0 record-form elision.
  */
 
 #include "backend/backend.h"
@@ -94,6 +91,20 @@ static void emit_inst_rec(PpcAsmCtx *ctx, const MFunc *mf, const MInst *ins, boo
     const char *lp = pir_asm_lbl_pfx(target);
     const char *dot = record_dot ? "." : "";
 
+    const PpcAlu3Desc *alu = ppc_lookup_alu3(ins);
+    if (alu) {
+        fprintf(out, "\t%s%s %u, %u, %u\n", alu->mn32, dot,
+                gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg), gp_num(ins->ops[2].u.preg));
+        return;
+    }
+
+    const PpcFpBinDesc *fpb = ppc_lookup_fp_bin(ins->op);
+    if (fpb) {
+        fprintf(out, "\t%s %u, %u, %u\n", ins->width == 4u ? fpb->mn_s : fpb->mn_d,
+                fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg), fp_num(ins->ops[2].u.preg));
+        return;
+    }
+
     switch ((unsigned)ins->op) {
         case MI_NOP:
             return;
@@ -110,11 +121,8 @@ static void emit_inst_rec(PpcAsmCtx *ctx, const MFunc *mf, const MInst *ins, boo
             return;
 
         case MI_PPC_MOV_SP:
-            if (ins->aux_id == 0u) {
-                fprintf(out, "\tmr %u, 1\n", gp_num(ins->ops[0].u.preg));
-            } else {
-                fprintf(out, "\tmr 1, %u\n", gp_num(ins->ops[0].u.preg));
-            }
+            if (ins->aux_id == 0u) fprintf(out, "\tmr %u, 1\n", gp_num(ins->ops[0].u.preg));
+            else fprintf(out, "\tmr 1, %u\n", gp_num(ins->ops[0].u.preg));
             return;
 
         case MI_PPC_MFLR:
@@ -122,81 +130,93 @@ static void emit_inst_rec(PpcAsmCtx *ctx, const MFunc *mf, const MInst *ins, boo
             return;
 
         case MI_PPC_MTLR:
-            if (ins->aux_id == 1u) {
-                fprintf(out, "\tmtctr %u\n", gp_num(ins->ops[0].u.preg));
-            } else {
-                fprintf(out, "\tmtlr %u\n", gp_num(ins->ops[0].u.preg));
-            }
+            fprintf(out, "\t%s %u\n", ins->aux_id == 1u ? "mtctr" : "mtlr",
+                    gp_num(ins->ops[0].u.preg));
             return;
 
         case MI_PPC_STWU:
             fprintf(out, "\tstwu 1, %" PRId64 "(1)\n", ins->ops[0].u.imm);
             return;
 
-        case MI_PPC_SYM_ADDR: {
-            unsigned rd = gp_num(ins->ops[0].u.preg);
-            char abuf[64];
-            ppc32_prepare_op_sym(ctx, ins->ops[1].u.sym.name, abuf, sizeof(abuf));
-            fprintf(out, "\tlis %u, ", rd);
-            if (abuf[0]) fputs(abuf, out);
-            else ppc32_emit_sym(out, target, ins->ops[1].u.sym.name);
-            fputs("@ha\n", out);
-            fprintf(out, "\taddi %u, %u, ", rd, rd);
-            if (abuf[0]) fputs(abuf, out);
-            else ppc32_emit_sym(out, target, ins->ops[1].u.sym.name);
-            fputs("@l\n", out);
-            return;
-        }
-
+        case MI_PPC_SYM_ADDR:
         case MI_PPC_TLS_ADDR: {
             unsigned rd = gp_num(ins->ops[0].u.preg);
+            bool is_tls = (ins->op == MI_PPC_TLS_ADDR);
             char abuf[64];
             ppc32_prepare_op_sym(ctx, ins->ops[1].u.sym.name, abuf, sizeof(abuf));
-            fprintf(out, "\taddis %u, 2, ", rd);
+            if (is_tls) fprintf(out, "\taddis %u, 2, ", rd);
+            else fprintf(out, "\tlis %u, ", rd);
             if (abuf[0]) fputs(abuf, out);
             else ppc32_emit_sym(out, target, ins->ops[1].u.sym.name);
-            fputs("@tprel@ha\n", out);
+            fputs(is_tls ? "@tprel@ha\n" : "@ha\n", out);
             fprintf(out, "\taddi %u, %u, ", rd, rd);
             if (abuf[0]) fputs(abuf, out);
             else ppc32_emit_sym(out, target, ins->ops[1].u.sym.name);
-            fputs("@tprel@l\n", out);
+            fputs(is_tls ? "@tprel@l\n" : "@l\n", out);
             return;
         }
 
         case MI_PPC_LD: {
             unsigned rd = gp_num(ins->ops[0].u.preg);
-            unsigned rb = gp_num(ins->ops[1].u.preg);
-            int64_t  d  = ins->ops[2].u.imm;
+            unsigned ra = gp_num(ins->ops[1].u.preg);
+            if (ins->ops[2].kind == MOP_PREG) {
+                unsigned rb = gp_num(ins->ops[2].u.preg);
+                if (ra == 0u) { unsigned t = ra; ra = rb; rb = t; }
+                if (ins->width == 1u) {
+                    fprintf(out, "\tlbzx %u, %u, %u\n", rd, ra, rb);
+                    if (ins->is_signed) fprintf(out, "\textsb %u, %u\n", rd, rd);
+                } else if (ins->width == 2u) {
+                    fprintf(out, "\t%s %u, %u, %u\n", ins->is_signed ? "lhax" : "lhzx", rd, ra, rb);
+                } else {
+                    fprintf(out, "\tlwzx %u, %u, %u\n", rd, ra, rb);
+                }
+                return;
+            }
+            int64_t d = ins->ops[2].u.imm;
             const char *usfx = (ins->aux_id == 2u) ? "u" : "";
             if (ins->width == 1u) {
-                fprintf(out, "\tlbz%s %u, %" PRId64 "(%u)\n", usfx, rd, d, rb);
+                fprintf(out, "\tlbz%s %u, %" PRId64 "(%u)\n", usfx, rd, d, ra);
                 if (ins->is_signed) fprintf(out, "\textsb %u, %u\n", rd, rd);
             } else if (ins->width == 2u) {
                 fprintf(out, "\t%s%s %u, %" PRId64 "(%u)\n",
-                        ins->is_signed ? "lha" : "lhz", usfx, rd, d, rb);
+                        ins->is_signed ? "lha" : "lhz", usfx, rd, d, ra);
             } else {
-                fprintf(out, "\tlwz%s %u, %" PRId64 "(%u)\n", usfx, rd, d, rb);
+                fprintf(out, "\tlwz%s %u, %" PRId64 "(%u)\n", usfx, rd, d, ra);
             }
             return;
         }
 
         case MI_PPC_ST: {
             const char *mn = (ins->width == 1u) ? "stb" : (ins->width == 2u) ? "sth" : "stw";
-            const char *usfx = (ins->aux_id == 2u) ? "u" : "";
-            fprintf(out, "\t%s%s %u, %" PRId64 "(%u)\n", mn, usfx,
-                    gp_num(ins->ops[0].u.preg), ins->ops[2].u.imm, gp_num(ins->ops[1].u.preg));
+            unsigned rs = gp_num(ins->ops[0].u.preg);
+            unsigned ra = gp_num(ins->ops[1].u.preg);
+            if (ins->ops[2].kind == MOP_PREG) {
+                unsigned rb = gp_num(ins->ops[2].u.preg);
+                if (ra == 0u) { unsigned t = ra; ra = rb; rb = t; }
+                fprintf(out, "\t%sx %u, %u, %u\n", mn, rs, ra, rb);
+                return;
+            }
+            fprintf(out, "\t%s%s %u, %" PRId64 "(%u)\n",
+                    mn, (ins->aux_id == 2u) ? "u" : "", rs, ins->ops[2].u.imm, ra);
             return;
         }
 
         case MI_PPC_FLD:
-            fprintf(out, "\t%s %u, %" PRId64 "(%u)\n", ins->width == 4u ? "lfs" : "lfd",
-                    fp_num(ins->ops[0].u.preg), ins->ops[2].u.imm, gp_num(ins->ops[1].u.preg));
+        case MI_PPC_FST: {
+            const char *mn = (ins->op == MI_PPC_FLD)
+                           ? (ins->width == 4u ? "lfs" : "lfd")
+                           : (ins->width == 4u ? "stfs" : "stfd");
+            unsigned fr = fp_num(ins->ops[0].u.preg);
+            unsigned ra = gp_num(ins->ops[1].u.preg);
+            if (ins->ops[2].kind == MOP_PREG) {
+                unsigned rb = gp_num(ins->ops[2].u.preg);
+                if (ra == 0u) { unsigned t = ra; ra = rb; rb = t; }
+                fprintf(out, "\t%sx %u, %u, %u\n", mn, fr, ra, rb);
+                return;
+            }
+            fprintf(out, "\t%s %u, %" PRId64 "(%u)\n", mn, fr, ins->ops[2].u.imm, ra);
             return;
-
-        case MI_PPC_FST:
-            fprintf(out, "\t%s %u, %" PRId64 "(%u)\n", ins->width == 4u ? "stfs" : "stfd",
-                    fp_num(ins->ops[0].u.preg), ins->ops[2].u.imm, gp_num(ins->ops[1].u.preg));
-            return;
+        }
 
         case MI_PPC_SUB:
             /* subf rD, rA, rB computes rB - rA; ops[1]=lhs, ops[2]=rhs -> lhs - rhs */
@@ -214,79 +234,45 @@ static void emit_inst_rec(PpcAsmCtx *ctx, const MFunc *mf, const MInst *ins, boo
                     gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg), ins->ops[2].u.imm);
             return;
 
-        case MI_PPC_ADD:   case MI_PPC_MULLW: case MI_PPC_MULHW: case MI_PPC_MULHWU:
-        case MI_PPC_DIVW:  case MI_PPC_DIVWU:
-        case MI_PPC_AND:   case MI_PPC_OR:    case MI_PPC_XOR:   case MI_PPC_NOR:
-        case MI_PPC_SLW:   case MI_PPC_SRW:   case MI_PPC_SRAW: {
-            if (ins->op == MI_PPC_SLW && ins->aux_id == 1u) {
-                fprintf(out, "\trlwnm%s %u, %u, %u, 0, 31\n", dot,
-                        gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg),
-                        gp_num(ins->ops[2].u.preg));
-                return;
-            }
-            const char *mn = (ins->op == MI_PPC_ADD)    ? "add"
-                           : (ins->op == MI_PPC_MULLW)  ? "mullw"
-                           : (ins->op == MI_PPC_MULHW)  ? "mulhw"
-                           : (ins->op == MI_PPC_MULHWU) ? "mulhwu"
-                           : (ins->op == MI_PPC_DIVW)   ? "divw"
-                           : (ins->op == MI_PPC_DIVWU)  ? "divwu"
-                           : (ins->op == MI_PPC_AND)    ? (ins->aux_id == 1u ? "andc" : "and")
-                           : (ins->op == MI_PPC_OR)     ? "or"
-                           : (ins->op == MI_PPC_XOR)    ? "xor"
-                           : (ins->op == MI_PPC_NOR)    ? "nor"
-                           : (ins->op == MI_PPC_SLW)    ? "slw"
-                           : (ins->op == MI_PPC_SRW)    ? "srw" : "sraw";
-            fprintf(out, "\t%s%s %u, %u, %u\n", mn, dot,
-                    gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg), gp_num(ins->ops[2].u.preg));
+        case MI_PPC_SLW:
+            /* aux_id == 1: rlwnm (regular slw handled by ppc_lookup_alu3) */
+            fprintf(out, "\trlwnm%s %u, %u, %u, 0, 31\n", dot,
+                    gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg),
+                    gp_num(ins->ops[2].u.preg));
             return;
-        }
 
         case MI_PPC_ADDI:
-            if (record_dot) {
-                fprintf(out, "\taddic. %u, %u, %" PRId64 "\n",
-                        gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg), ins->ops[2].u.imm);
-            } else {
-                fprintf(out, "\taddi %u, %u, %" PRId64 "\n",
-                        gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg), ins->ops[2].u.imm);
-            }
+            fprintf(out, "\t%s %u, %u, %" PRId64 "\n", record_dot ? "addic." : "addi",
+                    gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg), ins->ops[2].u.imm);
             return;
 
         case MI_PPC_SLWI:
+        case MI_PPC_SRWI:
             if (ins->aux_id == 1u) {
                 fprintf(out, "\trlwinm%s %u, %u, %" PRId64 ", %u, %u\n", dot,
                         gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg),
                         ins->ops[2].u.imm, (unsigned)ins->aux_width, (unsigned)ins->aux_lane2);
-            } else {
-                fprintf(out, "\tslwi%s %u, %u, %" PRId64 "\n", dot,
-                        gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg), ins->ops[2].u.imm);
-            }
-            return;
-
-        case MI_PPC_ANDI: case MI_PPC_ORI: case MI_PPC_XORI:
-        case MI_PPC_SRWI: case MI_PPC_SRAWI: {
-            if (ins->op == MI_PPC_SRWI && ins->aux_id == 1u) {
-                fprintf(out, "\trlwinm%s %u, %u, %" PRId64 ", %u, %u\n", dot,
-                        gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg),
-                        ins->ops[2].u.imm, (unsigned)ins->aux_width, (unsigned)ins->aux_lane2);
                 return;
             }
-            const char *mn = (ins->op == MI_PPC_ANDI)  ? "andi."
-                           : (ins->op == MI_PPC_ORI)   ? "ori"
-                           : (ins->op == MI_PPC_XORI)  ? "xori"
-                           : (ins->op == MI_PPC_SRWI)  ? "srwi" : "srawi";
-            const char *sfx = (ins->op == MI_PPC_SRWI || ins->op == MI_PPC_SRAWI) ? dot : "";
+            fprintf(out, "\t%s%s %u, %u, %" PRId64 "\n",
+                    (ins->op == MI_PPC_SLWI) ? "slwi" : "srwi", dot,
+                    gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg), ins->ops[2].u.imm);
+            return;
+
+        case MI_PPC_ANDI: case MI_PPC_ORI: case MI_PPC_XORI: case MI_PPC_SRAWI: {
+            const char *mn = (ins->op == MI_PPC_ANDI) ? "andi."
+                           : (ins->op == MI_PPC_ORI)  ? "ori"
+                           : (ins->op == MI_PPC_XORI) ? "xori" : "srawi";
+            const char *sfx = (ins->op == MI_PPC_SRAWI) ? dot : "";
             fprintf(out, "\t%s%s %u, %u, %" PRId64 "\n", mn, sfx,
                     gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg), ins->ops[2].u.imm);
             return;
         }
 
         case MI_PPC_EXTSB:
-            fprintf(out, "\textsb%s %u, %u\n", dot,
-                    gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg));
-            return;
-
         case MI_PPC_EXTSH:
-            fprintf(out, "\textsh%s %u, %u\n", dot,
+            fprintf(out, "\t%s%s %u, %u\n",
+                    (ins->op == MI_PPC_EXTSB) ? "extsb" : "extsh", dot,
                     gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg));
             return;
 
@@ -296,19 +282,15 @@ static void emit_inst_rec(PpcAsmCtx *ctx, const MFunc *mf, const MInst *ins, boo
             return;
 
         case MI_PPC_CMPW:
-            fprintf(out, "\tcmpw 0, %u, %u\n", gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg));
+        case MI_PPC_CMPLW:
+            fprintf(out, "\t%s 0, %u, %u\n", (ins->op == MI_PPC_CMPW) ? "cmpw" : "cmplw",
+                    gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg));
             return;
 
         case MI_PPC_CMPWI:
-            fprintf(out, "\tcmpwi 0, %u, %" PRId64 "\n", gp_num(ins->ops[0].u.preg), ins->ops[1].u.imm);
-            return;
-
-        case MI_PPC_CMPLW:
-            fprintf(out, "\tcmplw 0, %u, %u\n", gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg));
-            return;
-
         case MI_PPC_CMPLWI:
-            fprintf(out, "\tcmplwi 0, %u, %" PRId64 "\n", gp_num(ins->ops[0].u.preg), ins->ops[1].u.imm);
+            fprintf(out, "\t%s 0, %u, %" PRId64 "\n", (ins->op == MI_PPC_CMPWI) ? "cmpwi" : "cmplwi",
+                    gp_num(ins->ops[0].u.preg), ins->ops[1].u.imm);
             return;
 
         case MI_PPC_CROR:
@@ -318,21 +300,11 @@ static void emit_inst_rec(PpcAsmCtx *ctx, const MFunc *mf, const MInst *ins, boo
 
         case MI_PPC_SETCC: {
             unsigned rd = gp_num(ins->ops[0].u.preg);
-            MCond c = ins->ops[1].u.cond;
-            unsigned rot = 3u;
+            uint32_t rot = 3u;
             bool inv = false;
-            switch (c) {
-                case MCOND_LT: case MCOND_CC: case MCOND_MI: rot = 1u; inv = false; break;
-                case MCOND_GE: case MCOND_CS: case MCOND_PL: rot = 1u; inv = true;  break;
-                case MCOND_GT: case MCOND_HI: rot = 2u; inv = false; break;
-                case MCOND_LE: case MCOND_LS: rot = 2u; inv = true;  break;
-                case MCOND_EQ:                rot = 3u; inv = false; break;
-                case MCOND_NE:                rot = 3u; inv = true;  break;
-                case MCOND_VS: case MCOND_P:  rot = 4u; inv = false; break;
-                case MCOND_VC: case MCOND_NP: rot = 4u; inv = true;  break;
-            }
+            ppc_setcc_rot_inv(ins->ops[1].u.cond, &rot, &inv);
             fprintf(out, "\tmfcr %u\n", rd);
-            fprintf(out, "\trlwinm %u, %u, %u, 31, 31\n", rd, rd, rot);
+            fprintf(out, "\trlwinm %u, %u, %u, 31, 31\n", rd, rd, (unsigned)rot);
             if (inv) fprintf(out, "\txori %u, %u, 1\n", rd, rd);
             return;
         }
@@ -340,16 +312,11 @@ static void emit_inst_rec(PpcAsmCtx *ctx, const MFunc *mf, const MInst *ins, boo
         case MI_PPC_SYNC:
             switch ((PirMemOrder)ins->aux_id) {
                 case PIR_ORDER_NONE:
-                case PIR_ORDER_RELAXED:
-                    break;
-                case PIR_ORDER_ACQUIRE:
-                    fputs("\tlwsync\n", out);
-                    break;
+                case PIR_ORDER_RELAXED: break;
+                case PIR_ORDER_ACQUIRE: fputs("\tlwsync\n", out); break;
                 case PIR_ORDER_RELEASE:
                 case PIR_ORDER_ACQ_REL:
-                case PIR_ORDER_SEQ_CST:
-                    fputs("\tsync\n", out);
-                    break;
+                case PIR_ORDER_SEQ_CST: fputs("\tsync\n", out); break;
             }
             return;
 
@@ -364,16 +331,7 @@ static void emit_inst_rec(PpcAsmCtx *ctx, const MFunc *mf, const MInst *ins, boo
             if (ins->width == 4u) {
                 fprintf(out, "%sARM_%u:\n", lp, seq);
                 fprintf(out, "\tlwarx %u, 0, %u\n", rd, ptr);
-                switch (rop) {
-                    case PIR_RMW_ADD:  fprintf(out, "\tadd 11, %u, %u\n", rd, val);  break;
-                    case PIR_RMW_SUB:  fprintf(out, "\tsubf 11, %u, %u\n", val, rd); break;
-                    case PIR_RMW_AND:  fprintf(out, "\tand 11, %u, %u\n", rd, val);  break;
-                    case PIR_RMW_OR:   fprintf(out, "\tor 11, %u, %u\n", rd, val);   break;
-                    case PIR_RMW_XOR:  fprintf(out, "\txor 11, %u, %u\n", rd, val);  break;
-                    case PIR_RMW_XCHG: fprintf(out, "\tmr 11, %u\n", val);           break;
-                    case PIR_RMW_NAND: case PIR_RMW_MIN_S: case PIR_RMW_MIN_U:
-                    case PIR_RMW_MAX_S: case PIR_RMW_MAX_U: break;
-                }
+                ppc_emit_rmw_alu_asm(out, rop, 11u, rd, val);
                 fprintf(out, "\tstwcx. 11, 0, %u\n", ptr);
                 fprintf(out, "\tbne- %sARM_%u\n", lp, seq);
                 fputs("\tisync\n", out);
@@ -387,16 +345,7 @@ static void emit_inst_rec(PpcAsmCtx *ctx, const MFunc *mf, const MInst *ins, boo
                 fprintf(out, "%sARM_%u:\n", lp, seq);
                 fprintf(out, "\tlwarx %u, 0, 11\n", rd);
                 fprintf(out, "\tsrw 0, %u, 12\n", rd);
-                switch (rop) {
-                    case PIR_RMW_ADD:  fprintf(out, "\tadd 0, 0, %u\n", val);  break;
-                    case PIR_RMW_SUB:  fprintf(out, "\tsubf 0, %u, 0\n", val); break;
-                    case PIR_RMW_AND:  fprintf(out, "\tand 0, 0, %u\n", val);  break;
-                    case PIR_RMW_OR:   fprintf(out, "\tor 0, 0, %u\n", val);   break;
-                    case PIR_RMW_XOR:  fprintf(out, "\txor 0, 0, %u\n", val);  break;
-                    case PIR_RMW_XCHG: fprintf(out, "\tmr 0, %u\n", val);      break;
-                    case PIR_RMW_NAND: case PIR_RMW_MIN_S: case PIR_RMW_MIN_U:
-                    case PIR_RMW_MAX_S: case PIR_RMW_MAX_U: break;
-                }
+                ppc_emit_rmw_alu_asm(out, rop, 0u, 0u, val);
                 fprintf(out, "\tandi. 0, 0, %u\n", wmask);
                 fprintf(out, "\tslw 0, 0, 12\n");
                 fprintf(out, "\txor 0, 0, %u\n", rd);
@@ -477,54 +426,34 @@ static void emit_inst_rec(PpcAsmCtx *ctx, const MFunc *mf, const MInst *ins, boo
         case MI_PPC_LOAD_IMM_FP: {
             unsigned fd = fp_num(ins->ops[0].u.preg);
             uint64_t bits = (uint64_t)ins->ops[1].u.imm;
-            if (ins->width == 4u) {
-                uint32_t cid = pir_const_pool_add(&ctx->cpool, (uint32_t)bits, 4u);
-                fprintf(out, "\tlis 12, %sFC%u_%u@ha\n", lp, mf->fn_index, cid);
-                fprintf(out, "\tlfs %u, %sFC%u_%u@l(12)\n", fd, lp, mf->fn_index, cid);
-            } else {
-                uint32_t cid = pir_const_pool_add(&ctx->cpool, bits, 8u);
-                fprintf(out, "\tlis 12, %sFC%u_%u@ha\n", lp, mf->fn_index, cid);
-                fprintf(out, "\tlfd %u, %sFC%u_%u@l(12)\n", fd, lp, mf->fn_index, cid);
-            }
-            return;
-        }
-
-        case MI_PPC_FADD: case MI_PPC_FSUB: case MI_PPC_FMUL: case MI_PPC_FDIV: {
-            const char *mn = (ins->op == MI_PPC_FADD) ? (ins->width == 4u ? "fadds" : "fadd")
-                           : (ins->op == MI_PPC_FSUB) ? (ins->width == 4u ? "fsubs" : "fsub")
-                           : (ins->op == MI_PPC_FMUL) ? (ins->width == 4u ? "fmuls" : "fmul")
-                                                      : (ins->width == 4u ? "fdivs" : "fdiv");
-            fprintf(out, "\t%s %u, %u, %u\n", mn,
-                    fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg), fp_num(ins->ops[2].u.preg));
+            uint32_t cid = pir_const_pool_add(&ctx->cpool,
+                                              (ins->width == 4u) ? (uint32_t)bits : bits,
+                                              (ins->width == 4u) ? 4u : 8u);
+            fprintf(out, "\tlis 12, %sFC%u_%u@ha\n", lp, mf->fn_index, cid);
+            fprintf(out, "\t%s %u, %sFC%u_%u@l(12)\n",
+                    (ins->width == 4u) ? "lfs" : "lfd", fd, lp, mf->fn_index, cid);
             return;
         }
 
         case MI_T2_FMADD: {
-            bool sp = (ins->width == 4u);
-            const char *mn = (ins->aux_id == 1u) ? (sp ? "fmsubs"  : "fmsub")
-                           : (ins->aux_id == 2u) ? (sp ? "fnmadds" : "fnmadd")
-                           : (ins->aux_id == 3u) ? (sp ? "fnmsubs" : "fnmsub")
-                                                 : (sp ? "fmadds"  : "fmadd");
-            fprintf(out, "\t%s %u, %u, %u, %u\n", mn,
+            const PpcFmaddDesc *fd = ppc_lookup_fmadd(ins->aux_id);
+            fprintf(out, "\t%s %u, %u, %u, %u\n", ins->width == 4u ? fd->mn_s : fd->mn_d,
                     fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg),
                     fp_num(ins->ops[2].u.preg), fp_num(ins->ops[3].u.preg));
             return;
         }
 
         case MI_PPC_FNEG:
-            fprintf(out, "\tfneg %u, %u\n", fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg));
-            return;
-
         case MI_PPC_FRSP:
-            fprintf(out, "\tfrsp %u, %u\n", fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg));
+        case MI_PPC_FCTIWZ: {
+            const char *mn = (ins->op == MI_PPC_FNEG) ? "fneg"
+                           : (ins->op == MI_PPC_FRSP) ? "frsp" : "fctiwz";
+            fprintf(out, "\t%s %u, %u\n", mn, fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg));
             return;
+        }
 
         case MI_PPC_FCMPU:
             fprintf(out, "\tfcmpu 0, %u, %u\n", fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg));
-            return;
-
-        case MI_PPC_FCTIWZ:
-            fprintf(out, "\tfctiwz %u, %u\n", fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg));
             return;
 
         case MI_PPC_B:
@@ -532,11 +461,8 @@ static void emit_inst_rec(PpcAsmCtx *ctx, const MFunc *mf, const MInst *ins, boo
             return;
 
         case MI_PPC_BC:
-            if (ins->aux_id == 1u) {
-                emit_bdnz(ctx, mf, redir_blk(ctx, ins->ops[1].u.block_id));
-            } else {
-                emit_bc(ctx, mf, ins->ops[0].u.cond, redir_blk(ctx, ins->ops[1].u.block_id));
-            }
+            if (ins->aux_id == 1u) emit_bdnz(ctx, mf, redir_blk(ctx, ins->ops[1].u.block_id));
+            else emit_bc(ctx, mf, ins->ops[0].u.cond, redir_blk(ctx, ins->ops[1].u.block_id));
             return;
 
         case MI_PPC_CALL: {
@@ -601,37 +527,6 @@ static void emit_inst_rec(PpcAsmCtx *ctx, const MFunc *mf, const MInst *ins, boo
     }
 }
 
-static void ppc32_emit_indexed_mem(FILE *out, const MInst *mem, unsigned ra, unsigned rb,
-                                   bool force_lha) {
-    /* On PowerPC, indexed forms treat rA == 0 as literal 0, so swap if ra == 0. */
-    if (ra == 0u) {
-        unsigned tmp = ra;
-        ra = rb;
-        rb = tmp;
-    }
-    if (mem->op == MI_PPC_LD) {
-        unsigned rd = gp_num(mem->ops[0].u.preg);
-        if (mem->width == 1u) {
-            fprintf(out, "\tlbzx %u, %u, %u\n", rd, ra, rb);
-            if (mem->is_signed) fprintf(out, "\textsb %u, %u\n", rd, rd);
-        } else if (mem->width == 2u) {
-            fprintf(out, "\t%s %u, %u, %u\n",
-                    (mem->is_signed || force_lha) ? "lhax" : "lhzx", rd, ra, rb);
-        } else {
-            fprintf(out, "\tlwzx %u, %u, %u\n", rd, ra, rb);
-        }
-    } else if (mem->op == MI_PPC_ST) {
-        const char *mn = (mem->width == 1u) ? "stbx" : (mem->width == 2u) ? "sthx" : "stwx";
-        fprintf(out, "\t%s %u, %u, %u\n", mn, gp_num(mem->ops[0].u.preg), ra, rb);
-    } else if (mem->op == MI_PPC_FLD) {
-        fprintf(out, "\t%s %u, %u, %u\n", mem->width == 4u ? "lfsx" : "lfdx",
-                fp_num(mem->ops[0].u.preg), ra, rb);
-    } else {
-        fprintf(out, "\t%s %u, %u, %u\n", mem->width == 4u ? "stfsx" : "stfdx",
-                fp_num(mem->ops[0].u.preg), ra, rb);
-    }
-}
-
 static bool ppc32_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
     PpcAsmCtx *ctx = (PpcAsmCtx *)em->ctx;
     FILE *out = ctx->base.out;
@@ -654,243 +549,42 @@ static bool ppc32_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
     uint32_t *blk_redir = NULL;
     bool     *blk_skip  = NULL;
     pir_asm_build_blk_redir(mf, MI_PPC_B, &blk_redir, &blk_skip);
+    uint32_t *next_live = NULL;
+    pir_asm_build_next_live(mf, blk_redir, &next_live);
     ctx->blk_redir = blk_redir;
-
-    /* Count incoming references (after blk_redir) to identify single-predecessor
-     * copy trampolines that can be inlined directly into their sole predecessor. */
-    uint32_t *pred_cnt = (uint32_t *)calloc((size_t)nb + 1u, sizeof(uint32_t));
-    bool     *is_jt_tgt = (bool *)calloc((size_t)nb + 1u, sizeof(bool));
-    bool     *tramp_inlined = (bool *)calloc((size_t)nb + 1u, sizeof(bool));
-    if (!pred_cnt || !is_jt_tgt || !tramp_inlined) abort();
-    for (uint32_t jid = 0u; jid < mf->jtables.len; ++jid) {
-        const MJTable *jt = &mf->jtables.data[jid];
-        for (uint32_t e = 0u; e < jt->num_entries; ++e) {
-            uint32_t tb = blk_redir[jt->targets[e]];
-            if (tb < nb) { is_jt_tgt[tb] = true; pred_cnt[tb] += 2u; }
-        }
-    }
-    if (nb > 0u) pred_cnt[0u] += 1u; /* function entry */
-    for (uint32_t b = 0u; b < nb; ++b) {
-        if (blk_skip[b]) continue;
-        const MBlock *blk = &mf->blocks.data[b];
-        bool falls_through = true;
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            const MInst *ins = &blk->insts.data[j];
-            if (ins->op == MI_PPC_B) {
-                uint32_t tb = blk_redir[ins->ops[0].u.block_id];
-                if (tb < nb) pred_cnt[tb]++;
-                falls_through = false;
-            } else if (ins->op == MI_PPC_BC) {
-                uint32_t tb = blk_redir[ins->ops[1].u.block_id];
-                if (tb < nb) pred_cnt[tb]++;
-            } else if (ins->op == MI_PPC_SWITCH_TBL) {
-                uint32_t db = blk_redir[ins->ops[2].u.block_id];
-                if (db < nb) pred_cnt[db]++;
-                falls_through = false;
-            } else if (ins->op == MI_PPC_RET || ins->op == MI_PPC_TRAP) {
-                falls_through = false;
-            }
-        }
-        if (falls_through) {
-            uint32_t nb2 = b + 1u;
-            while (nb2 < nb && blk_skip[nb2]) ++nb2;
-            if (nb2 < nb) pred_cnt[nb2]++;
-        }
-    }
-    /* Mark single-predecessor copy trampolines that are jumped to by an unconditional `b`
-     * at the end of a non-skipped block so we can inline them and skip emitting them. */
-    for (uint32_t b = 0u; b < nb; ++b) {
-        if (blk_skip[b]) continue;
-        const MBlock *blk = &mf->blocks.data[b];
-        if (blk->insts.len == 0u) continue;
-        const MInst *last = &blk->insts.data[blk->insts.len - 1u];
-        if (last->op == MI_PPC_B) {
-            uint32_t tb = blk_redir[last->ops[0].u.block_id];
-            uint32_t dummy_tgt = 0u;
-            if (tb < nb && tb != b && !blk_skip[tb] && !is_jt_tgt[tb] &&
-                pred_cnt[tb] == 1u && ppc32_is_copy_trampoline(&mf->blocks.data[tb], &dummy_tgt)) {
-                tramp_inlined[tb] = true;
-                blk_skip[tb] = true;
-            }
-        }
-    }
-
-    PpcLiveMask *live_in  = (PpcLiveMask *)calloc((size_t)nb + 1u, sizeof(PpcLiveMask));
-    PpcLiveMask *live_out = (PpcLiveMask *)calloc((size_t)nb + 1u, sizeof(PpcLiveMask));
-    if (!live_in || !live_out) abort();
-    ppc32_compute_live_in(mf, live_in, live_out);
 
     pir_asm_emit_func_prologue(out, mod, target, mf, 2u, "@", NULL);
 
     PirDwarfLocState dwarf_st;
     memset(&dwarf_st, 0, sizeof(dwarf_st));
 
-    MInst       *buf = NULL;
-    PpcLiveMask *la  = NULL;
-    uint32_t     cap = 0u;
-
     for (uint32_t b = 0u; b < nb; ++b) {
         if (blk_skip[b]) continue;
         const MBlock *blk = &mf->blocks.data[b];
+        uint32_t next_blk = next_live[b];
 
-        /* Find next emitted block for fallthrough & branch inversion. */
-        uint32_t next_blk = nb;
-        for (uint32_t k = b + 1u; k < nb; ++k) {
-            if (!blk_skip[k]) { next_blk = k; break; }
-        }
+        if (b > 0u) fprintf(out, "%sBB%u_%u:\n", lp, mf->fn_index, b);
 
-        if (b > 0u) {
-            fprintf(out, "%sBB%u_%u:\n", lp, mf->fn_index, b);
-        }
+        const MInst *insts = blk->insts.data;
+        uint32_t len = blk->insts.len;
+        Ppc32Cr0State cr0 = { false, false, 32u };
 
-        /* Build working instruction buffer (inlining any chain of single-pred copy trampolines). */
-        uint32_t blen = blk->insts.len;
-        uint32_t chain_extra = 0u;
-        uint32_t last_inlined = b;
-        if (blen > 0u && blk->insts.data[blen - 1u].op == MI_PPC_B) {
-            uint32_t cur_tb = blk_redir[blk->insts.data[blen - 1u].ops[0].u.block_id];
-            uint32_t hops = 0u;
-            while (cur_tb < nb && tramp_inlined[cur_tb] && hops < nb) {
-                const MBlock *tblk = &mf->blocks.data[cur_tb];
-                chain_extra += tblk->insts.len;
-                last_inlined = cur_tb;
-                ++hops;
-                if (tblk->insts.len == 0u ||
-                    tblk->insts.data[tblk->insts.len - 1u].op != MI_PPC_B) {
-                    break;
-                }
-                cur_tb = blk_redir[tblk->insts.data[tblk->insts.len - 1u].ops[0].u.block_id];
-            }
-        }
-        uint32_t need = blen + chain_extra + 4u;
-        if (need > cap) {
-            cap = need * 2u;
-            buf = (MInst *)realloc(buf, (size_t)cap * sizeof(MInst));
-            la  = (PpcLiveMask *)realloc(la, (size_t)cap * sizeof(PpcLiveMask));
-            if (!buf || !la) abort();
-        }
-        uint32_t len = 0u;
-        for (uint32_t j = 0u; j < blen; ++j) {
-            if (last_inlined != b && j + 1u == blen) break; /* drop `b tb` */
-            const MInst *ins = &blk->insts.data[j];
-            if (ins->op == MI_NOP) continue;
-            if (ins->op == MI_PPC_MR && ins->ops[0].u.preg == ins->ops[1].u.preg) continue;
-            if (ins->op == MI_PPC_FMR && ins->ops[0].u.preg == ins->ops[1].u.preg) continue;
-            buf[len++] = *ins;
-        }
-        if (last_inlined != b) {
-            uint32_t cur_tb = blk_redir[blk->insts.data[blen - 1u].ops[0].u.block_id];
-            uint32_t hops = 0u;
-            while (cur_tb < nb && tramp_inlined[cur_tb] && hops < nb) {
-                const MBlock *tblk = &mf->blocks.data[cur_tb];
-                uint32_t next_tb = nb;
-                if (tblk->insts.len > 0u &&
-                    tblk->insts.data[tblk->insts.len - 1u].op == MI_PPC_B) {
-                    next_tb = blk_redir[tblk->insts.data[tblk->insts.len - 1u].ops[0].u.block_id];
-                }
-                bool more = (next_tb < nb && tramp_inlined[next_tb] && hops + 1u < nb);
-                for (uint32_t j = 0u; j < tblk->insts.len; ++j) {
-                    if (more && j + 1u == tblk->insts.len) break; /* drop intermediate `b next_tb` */
-                    const MInst *ins = &tblk->insts.data[j];
-                    if (ins->op == MI_NOP) continue;
-                    if (ins->op == MI_PPC_MR && ins->ops[0].u.preg == ins->ops[1].u.preg) continue;
-                    if (ins->op == MI_PPC_FMR && ins->ops[0].u.preg == ins->ops[1].u.preg) continue;
-                    buf[len++] = *ins;
-                }
-                ++hops;
-                cur_tb = next_tb;
-            }
-        }
-
-        /* Compute per-instruction live_after backwards and eliminate dead pure instructions. */
-        PpcLiveMask cur_live = live_out[last_inlined];
-        if (len > 0u) {
-            /* Iteratively strip dead pure instructions (2 passes catch chains like dead li+add). */
-            for (int pass = 0; pass < 2; ++pass) {
-                PpcLiveMask lv = cur_live;
-                uint32_t dead_cnt = 0u;
-                for (uint32_t ji = len; ji > 0u; --ji) {
-                    uint32_t j = ji - 1u;
-                    if (buf[j].op == MI_PPC_BC) {
-                        uint32_t tb = buf[j].ops[1].u.block_id;
-                        if (tb < nb) {
-                            lv.gp |= live_in[tb].gp;
-                            lv.fp |= live_in[tb].fp;
-                        }
-                    }
-                    la[j] = lv;
-                    PpcLiveMask iu, id;
-                    ppc32_inst_use_def(&buf[j], mf, &iu, &id);
-                    if (ppc32_inst_is_pure(&buf[j]) &&
-                        ((id.gp & (1u << 1u)) == 0u) &&
-                        ((id.gp & lv.gp) == 0u) && ((id.fp & lv.fp) == 0u)) {
-                        buf[j].op = MI_NOP;
-                        ++dead_cnt;
-                        continue;
-                    }
-                    lv.gp = (lv.gp & ~id.gp) | iu.gp;
-                    lv.fp = (lv.fp & ~id.fp) | iu.fp;
-                }
-                if (dead_cnt == 0u) break;
-                uint32_t nlen = 0u;
-                for (uint32_t j = 0u; j < len; ++j) {
-                    if (buf[j].op != MI_NOP) buf[nlen++] = buf[j];
-                }
-                len = nlen;
-            }
-        }
-
-        /* Local load-use hazard scheduling (e200z4 1-cycle load-use penalty). */
-        ppc32_schedule_load_use(mf, buf, len);
-
-        /* Recompute exact live_after after scheduling. */
-        {
-            PpcLiveMask lv = cur_live;
-            for (uint32_t ji = len; ji > 0u; --ji) {
-                uint32_t j = ji - 1u;
-                if (buf[j].op == MI_PPC_BC) {
-                    uint32_t tb = buf[j].ops[1].u.block_id;
-                    if (tb < nb) {
-                        lv.gp |= live_in[tb].gp;
-                        lv.fp |= live_in[tb].fp;
-                    }
-                }
-                la[j] = lv;
-                PpcLiveMask iu, id;
-                ppc32_inst_use_def(&buf[j], mf, &iu, &id);
-                lv.gp = (lv.gp & ~id.gp) | iu.gp;
-                lv.fp = (lv.fp & ~id.fp) | iu.fp;
-            }
-        }
-
-        /* Track CR0 state:
-         *   cr0_valid: true if CR0 currently reflects `cmpwi 0, cr0_reg, 0`
-         *   cr0_nonneg: true if cr0_reg is guaranteed >= 0 (0..65535 from andi.),
-         *               so CR0 ALSO reflects `cmplwi 0, cr0_reg, 0`. */
-        bool     cr0_valid  = false;
-        bool     cr0_nonneg = false;
-        unsigned cr0_reg    = 32u;
-
-        /* Emit block with peephole fusions. */
         for (uint32_t j = 0u; j < len; ++j) {
-            const MInst *ins = &buf[j];
+            const MInst *ins = &insts[j];
             pir_asm_emit_dwarf_loc(out, mod, mf->pir_fn, &dwarf_st, ins->loc_idx);
 
-            /* 1) Branch inversion + fallthrough elision at block tail. */
+            /* Tail branch inversion + fallthrough elision. */
             if (j + 2u == len && ins->op == MI_PPC_BC && ins->aux_id == 0u &&
-                buf[j + 1u].op == MI_PPC_B) {
+                insts[j + 1u].op == MI_PPC_B) {
                 uint32_t t1 = redir_blk(ctx, ins->ops[1].u.block_id);
-                uint32_t t2 = redir_blk(ctx, buf[j + 1u].ops[0].u.block_id);
-                MCond    cc = ins->ops[0].u.cond;
+                uint32_t t2 = redir_blk(ctx, insts[j + 1u].ops[0].u.block_id);
+                MCond cc = ins->ops[0].u.cond;
                 if (t1 == t2) {
-                    if (t1 != next_blk) {
-                        fprintf(out, "\tb %sBB%u_%u\n", lp, mf->fn_index, t1);
-                    }
+                    if (t1 != next_blk) fprintf(out, "\tb %sBB%u_%u\n", lp, mf->fn_index, t1);
                     j += 1u;
                     continue;
                 }
                 if (t1 == next_blk) {
-                    /* Invert condition so hot target t2 is conditional branch, fall through to t1. */
                     emit_bc(ctx, mf, pir_asm_invert_cond(cc), t2);
                     j += 1u;
                     continue;
@@ -900,247 +594,16 @@ static bool ppc32_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
                     j += 1u;
                     continue;
                 }
-                if (t2 <= b && (t1 > b || t2 == b)) {
-                    /* Loop backedge inversion: take conditional branch directly back to loop header! */
-                    emit_bc(ctx, mf, pir_asm_invert_cond(cc), t2);
-                    fprintf(out, "\tb %sBB%u_%u\n", lp, mf->fn_index, t1);
-                    j += 1u;
-                    continue;
-                }
             }
             if (j + 1u == len && ins->op == MI_PPC_B) {
-                uint32_t t1 = redir_blk(ctx, ins->ops[0].u.block_id);
-                if (t1 == next_blk) continue; /* fallthrough elision */
+                if (redir_blk(ctx, ins->ops[0].u.block_id) == next_blk) continue;
             }
 
-            /* 2) Redundant cmpwi/cmplwi against 0 after andi. or record-form op. */
-            if (cr0_valid &&
-                ((ins->op == MI_PPC_CMPWI && ins->ops[1].u.imm == 0 &&
-                  gp_num(ins->ops[0].u.preg) == cr0_reg) ||
-                 (cr0_nonneg && ins->op == MI_PPC_CMPLWI && ins->ops[1].u.imm == 0 &&
-                  gp_num(ins->ops[0].u.preg) == cr0_reg))) {
-                continue;
-            }
-
-            /* 3) rle_decode post-increment peephole:
-             *   andi. t, s, 65535
-             *   addi  t, t, 1
-             *   mr    s, t
-             *   addi  t, t, -1
-             *   andi. t, t, 65535
-             * ==>
-             *   andi. t, s, 65535
-             *   addi  s, t, 1
-             * (Preserves exact values of both s and t, and leaves CR0 set for t!) */
-            if (j + 4u < len &&
-                ins->op == MI_PPC_ANDI && ins->ops[2].u.imm == 65535 &&
-                buf[j + 1u].op == MI_PPC_ADDI && buf[j + 1u].ops[2].u.imm == 1 &&
-                buf[j + 2u].op == MI_PPC_MR &&
-                buf[j + 3u].op == MI_PPC_ADDI && buf[j + 3u].ops[2].u.imm == -1 &&
-                buf[j + 4u].op == MI_PPC_ANDI && buf[j + 4u].ops[2].u.imm == 65535) {
-                unsigned t = gp_num(ins->ops[0].u.preg);
-                unsigned s = gp_num(ins->ops[1].u.preg);
-                if (t != s && t != 0u &&
-                    gp_num(buf[j + 1u].ops[0].u.preg) == t &&
-                    gp_num(buf[j + 1u].ops[1].u.preg) == t &&
-                    gp_num(buf[j + 2u].ops[0].u.preg) == s &&
-                    gp_num(buf[j + 2u].ops[1].u.preg) == t &&
-                    gp_num(buf[j + 3u].ops[0].u.preg) == t &&
-                    gp_num(buf[j + 3u].ops[1].u.preg) == t &&
-                    gp_num(buf[j + 4u].ops[0].u.preg) == t &&
-                    gp_num(buf[j + 4u].ops[1].u.preg) == t) {
-                    fprintf(out, "\tandi. %u, %u, 65535\n", t, s);
-                    fprintf(out, "\taddi %u, %u, 1\n", s, t);
-                    cr0_valid = true;
-                    cr0_nonneg = true;
-                    cr0_reg = t;
-                    j += 4u;
-                    continue;
-                }
-            }
-            /* 3b) 4-insn post-inc peephole (when leading andi. was already elided):
-             *   addi t, s, 1; mr s, t; addi t, t, -1; andi. t, t, 65535 (t != s)
-             * ==>
-             *   andi. t, s, 65535; addi s, s, 1
-             * (Preserves all 32 bits of s while masking t to 16 bits and setting CR0!) */
-            if (j + 3u < len &&
-                ins->op == MI_PPC_ADDI && ins->ops[2].u.imm == 1 &&
-                buf[j + 1u].op == MI_PPC_MR &&
-                buf[j + 2u].op == MI_PPC_ADDI && buf[j + 2u].ops[2].u.imm == -1 &&
-                buf[j + 3u].op == MI_PPC_ANDI && buf[j + 3u].ops[2].u.imm == 65535) {
-                unsigned t = gp_num(ins->ops[0].u.preg);
-                unsigned s = gp_num(ins->ops[1].u.preg);
-                if (t != s && s != 0u && t != 0u &&
-                    gp_num(buf[j + 1u].ops[0].u.preg) == s &&
-                    gp_num(buf[j + 1u].ops[1].u.preg) == t &&
-                    gp_num(buf[j + 2u].ops[0].u.preg) == t &&
-                    gp_num(buf[j + 2u].ops[1].u.preg) == t &&
-                    gp_num(buf[j + 3u].ops[0].u.preg) == t &&
-                    gp_num(buf[j + 3u].ops[1].u.preg) == t) {
-                    fprintf(out, "\tandi. %u, %u, 65535\n", t, s);
-                    fprintf(out, "\taddi %u, %u, 1\n", s, s);
-                    cr0_valid = true;
-                    cr0_nonneg = true;
-                    cr0_reg = t;
-                    j += 3u;
-                    continue;
-                }
-            }
-
-            /* 4) `li r, 32768..65535; extsh d, r` (r dead or d==r) -> `li d, (int16_t)v`. */
-            if (j + 1u < len && ins->op == MI_PPC_LI &&
-                ins->ops[1].u.imm >= 32768 && ins->ops[1].u.imm <= 65535 &&
-                buf[j + 1u].op == MI_PPC_EXTSH) {
-                unsigned r = gp_num(ins->ops[0].u.preg);
-                unsigned d = gp_num(buf[j + 1u].ops[0].u.preg);
-                unsigned s = gp_num(buf[j + 1u].ops[1].u.preg);
-                if (s == r && (d == r || (la[j + 1u].gp & (1u << r)) == 0u)) {
-                    int16_t sv = (int16_t)(uint16_t)ins->ops[1].u.imm;
-                    fprintf(out, "\tli %u, %d\n", d, (int)sv);
-                    if (cr0_valid && cr0_reg == d) cr0_valid = false;
-                    j += 1u;
-                    continue;
-                }
-            }
-
-            /* 5) `andi. r, s, (1<<w)-1; slwi d, r, sh` -> `rlwinm d, s, sh, 32-w-sh, 31-sh`. */
-            if (j + 1u < len && ins->op == MI_PPC_ANDI &&
-                buf[j + 1u].op == MI_PPC_SLWI && buf[j + 1u].aux_id == 0u) {
-                uint32_t w = 0u;
-                unsigned r = gp_num(ins->ops[0].u.preg);
-                unsigned s = gp_num(ins->ops[1].u.preg);
-                unsigned d = gp_num(buf[j + 1u].ops[0].u.preg);
-                unsigned s2 = gp_num(buf[j + 1u].ops[1].u.preg);
-                int64_t  sh = buf[j + 1u].ops[2].u.imm;
-                if (s2 == r && ppc32_mask_is_low_ones(ins->ops[2].u.imm, &w) &&
-                    sh >= 1 && sh <= 31 && (unsigned)sh + (unsigned)w <= 32u &&
-                    (d == r || (la[j + 1u].gp & (1u << r)) == 0u) &&
-                    !ppc32_cr0_live_after(buf, len, j + 1u)) {
-                    unsigned mb = 32u - (unsigned)w - (unsigned)sh;
-                    unsigned me = 31u - (unsigned)sh;
-                    fprintf(out, "\trlwinm %u, %u, %u, %u, %u\n", d, s, (unsigned)sh, mb, me);
-                    if (cr0_valid && cr0_reg == d) cr0_valid = false;
-                    j += 1u;
-                    continue;
-                }
-            }
-
-            /* 6) Indexed load/store fusion: `add t, a, b` + `ld/st/fld/fst r, 0(t)`
-             *    (plus optional `extsh d, r` after unsigned `lhz` -> `lhax`!). */
-            if (j + 1u < len && ins->op == MI_PPC_ADD) {
-                unsigned t = gp_num(ins->ops[0].u.preg);
-                unsigned a = gp_num(ins->ops[1].u.preg);
-                unsigned breg = gp_num(ins->ops[2].u.preg);
-                const MInst *mem = &buf[j + 1u];
-                if (t != 1u && (a != 0u || breg != 0u) &&
-                    (mem->op == MI_PPC_LD || mem->op == MI_PPC_ST ||
-                     mem->op == MI_PPC_FLD || mem->op == MI_PPC_FST) &&
-                    mem->aux_id == 0u && mem->ops[2].u.imm == 0 &&
-                    gp_num(mem->ops[1].u.preg) == t) {
-                    bool t_dead = (la[j + 1u].gp & (1u << t)) == 0u;
-                    bool ok = false;
-                    if (mem->op == MI_PPC_LD) {
-                        ok = t_dead || gp_num(mem->ops[0].u.preg) == t;
-                    } else if (mem->op == MI_PPC_ST) {
-                        ok = t_dead && gp_num(mem->ops[0].u.preg) != t;
-                    } else {
-                        ok = t_dead;
-                    }
-                    if (ok) {
-                        /* Check for `add; lhz r, 0(t); extsh d, r` -> `lhax d, a, b`. */
-                        if (j + 2u < len && mem->op == MI_PPC_LD &&
-                            mem->width == 2u && !mem->is_signed &&
-                            buf[j + 2u].op == MI_PPC_EXTSH &&
-                            gp_num(buf[j + 2u].ops[1].u.preg) == gp_num(mem->ops[0].u.preg)) {
-                            unsigned lr = gp_num(mem->ops[0].u.preg);
-                            unsigned ed = gp_num(buf[j + 2u].ops[0].u.preg);
-                            if (ed == lr || (la[j + 2u].gp & (1u << lr)) == 0u) {
-                                MInst lha_m = *mem;
-                                lha_m.ops[0].u.preg = buf[j + 2u].ops[0].u.preg;
-                                ppc32_emit_indexed_mem(out, &lha_m, a, breg, true);
-                                if (cr0_valid && cr0_reg == ed) cr0_valid = false;
-                                j += 2u;
-                                continue;
-                            }
-                        }
-                        ppc32_emit_indexed_mem(out, mem, a, breg, false);
-                        if (mem->op == MI_PPC_LD && cr0_valid &&
-                            cr0_reg == gp_num(mem->ops[0].u.preg)) {
-                            cr0_valid = false;
-                        }
-                        j += 1u;
-                        continue;
-                    }
-                }
-            }
-
-            /* 7) `lhz r, d(b); extsh dst, r` (r dead or dst == r) -> `lha dst, d(b)`. */
-            if (j + 1u < len && ins->op == MI_PPC_LD && ins->width == 2u && !ins->is_signed &&
-                buf[j + 1u].op == MI_PPC_EXTSH) {
-                unsigned r = gp_num(ins->ops[0].u.preg);
-                unsigned d = gp_num(buf[j + 1u].ops[0].u.preg);
-                unsigned s = gp_num(buf[j + 1u].ops[1].u.preg);
-                unsigned base_r = gp_num(ins->ops[1].u.preg);
-                if (s == r && (d == r || (la[j + 1u].gp & (1u << r)) == 0u) &&
-                    !(ins->aux_id == 2u && d == base_r)) {
-                    MInst lha_m = *ins;
-                    lha_m.ops[0].u.preg = buf[j + 1u].ops[0].u.preg;
-                    lha_m.is_signed = true;
-                    emit_inst_rec(ctx, mf, &lha_m, false);
-                    if (cr0_valid && (cr0_reg == d || (ins->aux_id == 2u && cr0_reg == base_r))) {
-                        cr0_valid = false;
-                    }
-                    j += 1u;
-                    continue;
-                }
-            }
-
-            /* 8) Record-form ALU + `cmpwi 0, rd, 0` elision! */
-            {
-                uint32_t rd = 32u;
-                if (j + 1u < len && ppc32_can_record_form(ins, &rd) &&
-                    buf[j + 1u].op == MI_PPC_CMPWI && buf[j + 1u].ops[1].u.imm == 0 &&
-                    gp_num(buf[j + 1u].ops[0].u.preg) == rd) {
-                    emit_inst_rec(ctx, mf, ins, true);
-                    cr0_valid = true;
-                    cr0_nonneg = false;
-                    cr0_reg = (unsigned)rd;
-                    j += 1u;
-                    continue;
-                }
-            }
-
-            /* Default emission. */
-            emit_inst_rec(ctx, mf, ins, false);
-
-            /* Update CR0 tracking. */
-            if (ins->op == MI_PPC_ANDI) {
-                cr0_valid  = true;
-                cr0_nonneg = true;
-                cr0_reg    = gp_num(ins->ops[0].u.preg);
-            } else if (ins->op == MI_PPC_CMPWI && ins->ops[1].u.imm == 0) {
-                cr0_valid  = true;
-                cr0_nonneg = false;
-                cr0_reg    = gp_num(ins->ops[0].u.preg);
-            } else if (ppc32_inst_writes_cr0(ins)) {
-                cr0_valid = false;
-            } else if (cr0_valid) {
-                PpcLiveMask iu, id;
-                ppc32_inst_use_def(ins, mf, &iu, &id);
-                if ((id.gp & (1u << cr0_reg)) != 0u) {
-                    cr0_valid = false;
-                }
-            }
+            bool record_dot = false;
+            if (ppc32_step_cr0_peephole(mf, insts, len, &j, &cr0, &record_dot)) continue;
+            emit_inst_rec(ctx, mf, ins, record_dot);
         }
     }
-
-    free(buf);
-    free(la);
-    free(live_in);
-    free(live_out);
-    free(pred_cnt);
-    free(is_jt_tgt);
-    free(tramp_inlined);
 
     pir_asm_emit_jtables(out, target, mf, blk_redir);
     pir_asm_emit_func_epilogue(out, mod, target, mf, NULL);
@@ -1148,6 +611,7 @@ static bool ppc32_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
     pir_const_pool_free(&ctx->cpool);
 
     ctx->blk_redir = NULL;
+    free(next_live);
     free(blk_redir);
     free(blk_skip);
     return true;

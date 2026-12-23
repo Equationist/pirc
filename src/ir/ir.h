@@ -777,6 +777,8 @@ typedef struct {
     PirLinkage  linkage;
 } PirAlias;
 
+struct PirLayoutCache;
+
 typedef struct {
     PirArena              arena;
     const char           *target_triple;
@@ -788,6 +790,8 @@ typedef struct {
     PIR_VEC(PirFunction)  funcs;
     PIR_VEC(const char *) module_asms;
     PIR_VEC(PirDbgRec)    dbg_recs;
+    struct PirLayoutCache *layout_cache;
+    void                 (*layout_cache_destroy)(struct PirLayoutCache *);
 } PirModule;
 
 /* =========================================================================
@@ -1060,6 +1064,17 @@ typedef enum {
     PIR_VERIFY_LIR
 } PirVerifyMode;
 
+static inline void pir_func_destroy_vecs(PirFunction *fn) {
+    for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+        PIR_VEC_FREE(&fn->blocks.data[b].params);
+        PIR_VEC_FREE(&fn->blocks.data[b].insts);
+    }
+    PIR_VEC_FREE(&fn->blocks);
+    PIR_VEC_FREE(&fn->insts);
+    PIR_VEC_FREE(&fn->values);
+    PIR_VEC_FREE(&fn->locs);
+}
+
 static inline void pir_module_init(PirModule *m) {
     pir_arena_init(&m->arena, 65536u);
     m->target_triple = NULL;
@@ -1071,19 +1086,18 @@ static inline void pir_module_init(PirModule *m) {
     m->funcs.data     = NULL; m->funcs.len     = 0u; m->funcs.cap     = 0u;
     m->module_asms.data = NULL; m->module_asms.len = 0u; m->module_asms.cap = 0u;
     m->dbg_recs.data    = NULL; m->dbg_recs.len    = 0u; m->dbg_recs.cap    = 0u;
+    m->layout_cache         = NULL;
+    m->layout_cache_destroy = NULL;
 }
 
 static inline void pir_module_destroy(PirModule *m) {
+    if (m->layout_cache && m->layout_cache_destroy) {
+        m->layout_cache_destroy(m->layout_cache);
+        m->layout_cache         = NULL;
+        m->layout_cache_destroy = NULL;
+    }
     for (uint32_t i = 0u; i < m->funcs.len; ++i) {
-        PirFunction *fn = &m->funcs.data[i];
-        for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
-            PIR_VEC_FREE(&fn->blocks.data[b].params);
-            PIR_VEC_FREE(&fn->blocks.data[b].insts);
-        }
-        PIR_VEC_FREE(&fn->blocks);
-        PIR_VEC_FREE(&fn->insts);
-        PIR_VEC_FREE(&fn->values);
-        PIR_VEC_FREE(&fn->locs);
+        pir_func_destroy_vecs(&m->funcs.data[i]);
     }
     PIR_VEC_FREE(&m->files);
     PIR_VEC_FREE(&m->agg_types);
@@ -1254,71 +1268,97 @@ static inline uint32_t pir_f16_to_f32_bits(uint16_t h) {
     return sign | ((exp + (127u - 15u)) << 23u) | (mant << 13u);
 }
 
+/* =========================================================================
+ * 8b. Declarative Vector, Opcode & Enum Metadata Tables (defined in printer.c)
+ * ========================================================================= */
+
+typedef struct {
+    const char   *name;
+    PirScalarType elem_scalar;
+    uint8_t       lanes;
+    uint16_t      bits;
+    PirVecType    mask_type;
+} PirVecInfo;
+
+typedef enum {
+    PIR_RES0_VOID = 0,
+    PIR_RES0_TY,
+    PIR_RES0_PTR,
+    PIR_RES0_CMP,
+    PIR_RES0_VEC_ELEM
+} PirRes0Kind;
+
+enum {
+    PIR_OP_PROP_HAS_TYPE_SUFFIX = 1u << 0,
+    PIR_OP_PROP_IS_TERMINATOR   = 1u << 1,
+    PIR_OP_PROP_IS_CAST         = 1u << 2
+};
+
+typedef struct {
+    const char *name;
+    uint8_t     res0_kind;     /* PirRes0Kind */
+    uint16_t    allowed_flags; /* PirSemFlags bitmask */
+    uint8_t     props;         /* PIR_OP_PROP_* bitmask */
+} PirOpInfo;
+
+typedef struct {
+    const char *name;
+    uint32_t    bit;
+} PirFlagName;
+
+#define PIR_VEC_COUNT       ((uint32_t)PIR_VEC_V8F64 + 1u)
+#define PIR_OP_COUNT        ((uint32_t)PIR_OP_UNREACHABLE + 1u)
+#define PIR_MEM_ORDER_COUNT ((uint32_t)PIR_ORDER_SEQ_CST + 1u)
+#define PIR_RMW_OP_COUNT    ((uint32_t)PIR_RMW_MAX_U + 1u)
+#define PIR_SEM_FLAG_COUNT  12u
+#define PIR_FUNC_ATTR_COUNT 9u
+
+extern const PirVecInfo  PIR_VEC_INFO[PIR_VEC_COUNT];
+extern const PirOpInfo   PIR_OP_INFO[PIR_OP_COUNT];
+extern const char *const PIR_MEM_ORDER_NAMES[PIR_MEM_ORDER_COUNT];
+extern const char *const PIR_RMW_OP_NAMES[PIR_RMW_OP_COUNT];
+extern const PirFlagName PIR_SEM_FLAG_NAMES[PIR_SEM_FLAG_COUNT];
+extern const PirFlagName PIR_FUNC_ATTR_NAMES[PIR_FUNC_ATTR_COUNT];
+
+static inline const PirVecInfo *pir_vec_info(PirVecType v) {
+    uint32_t idx = (uint32_t)v;
+    return &PIR_VEC_INFO[idx < PIR_VEC_COUNT ? idx : 0u];
+}
+
 static inline PirScalarType pir_vec_elem_scalar(PirVecType v) {
-    switch (v) {
-        case PIR_VEC_V8I8:  case PIR_VEC_V16I8:  case PIR_VEC_V32I8:  case PIR_VEC_V64I8:  return PIR_SCALAR_I8;
-        case PIR_VEC_V4I16: case PIR_VEC_V8I16:  case PIR_VEC_V16I16: case PIR_VEC_V32I16: return PIR_SCALAR_I16;
-        case PIR_VEC_V2I32: case PIR_VEC_V4I32:  case PIR_VEC_V8I32:  case PIR_VEC_V16I32: return PIR_SCALAR_I32;
-        case PIR_VEC_V2I64: case PIR_VEC_V4I64:  case PIR_VEC_V8I64:                       return PIR_SCALAR_I64;
-        case PIR_VEC_V2F32: case PIR_VEC_V4F32:  case PIR_VEC_V8F32:  case PIR_VEC_V16F32: return PIR_SCALAR_F32;
-        case PIR_VEC_V2F64: case PIR_VEC_V4F64:  case PIR_VEC_V8F64:                       return PIR_SCALAR_F64;
-        case PIR_VEC_NONE:                                                                 return PIR_SCALAR_VOID;
-    }
-    return PIR_SCALAR_VOID;
+    return pir_vec_info(v)->elem_scalar;
 }
 
 static inline uint32_t pir_vec_lanes(PirVecType v) {
-    switch (v) {
-        case PIR_VEC_V2I32:  case PIR_VEC_V2F32:  case PIR_VEC_V2I64:  case PIR_VEC_V2F64: return 2u;
-        case PIR_VEC_V4I16:  case PIR_VEC_V4I32:  case PIR_VEC_V4F32:  case PIR_VEC_V4I64:
-        case PIR_VEC_V4F64:  return 4u;
-        case PIR_VEC_V8I8:   case PIR_VEC_V8I16:  case PIR_VEC_V8I32:  case PIR_VEC_V8F32:
-        case PIR_VEC_V8I64:  case PIR_VEC_V8F64:  return 8u;
-        case PIR_VEC_V16I8:  case PIR_VEC_V16I16: case PIR_VEC_V16I32: case PIR_VEC_V16F32: return 16u;
-        case PIR_VEC_V32I8:  case PIR_VEC_V32I16: return 32u;
-        case PIR_VEC_V64I8:  return 64u;
-        case PIR_VEC_NONE:   return 0u;
-    }
-    return 0u;
+    return (uint32_t)pir_vec_info(v)->lanes;
 }
 
 static inline uint16_t pir_vec_bits(PirVecType v) {
-    switch (v) {
-        case PIR_VEC_V8I8:  case PIR_VEC_V4I16: case PIR_VEC_V2I32: case PIR_VEC_V2F32:
-            return 64u;
-        case PIR_VEC_V16I8: case PIR_VEC_V8I16: case PIR_VEC_V4I32: case PIR_VEC_V2I64:
-        case PIR_VEC_V4F32: case PIR_VEC_V2F64:
-            return 128u;
-        case PIR_VEC_V32I8: case PIR_VEC_V16I16: case PIR_VEC_V8I32: case PIR_VEC_V4I64:
-        case PIR_VEC_V8F32: case PIR_VEC_V4F64:
-            return 256u;
-        case PIR_VEC_V64I8: case PIR_VEC_V32I16: case PIR_VEC_V16I32: case PIR_VEC_V8I64:
-        case PIR_VEC_V16F32: case PIR_VEC_V8F64:
-            return 512u;
-        case PIR_VEC_NONE:
-            return 0u;
-    }
-    return 0u;
+    return pir_vec_info(v)->bits;
 }
 
 static inline PirVecType pir_vec_mask_type(PirVecType v) {
-    switch (v) {
-        case PIR_VEC_V2F32:  return PIR_VEC_V2I32;
-        case PIR_VEC_V4F32:  return PIR_VEC_V4I32;
-        case PIR_VEC_V2F64:  return PIR_VEC_V2I64;
-        case PIR_VEC_V8F32:  return PIR_VEC_V8I32;
-        case PIR_VEC_V4F64:  return PIR_VEC_V4I64;
-        case PIR_VEC_V16F32: return PIR_VEC_V16I32;
-        case PIR_VEC_V8F64:  return PIR_VEC_V8I64;
-        case PIR_VEC_V8I8:   case PIR_VEC_V4I16:  case PIR_VEC_V2I32:
-        case PIR_VEC_V16I8:  case PIR_VEC_V8I16:  case PIR_VEC_V4I32:  case PIR_VEC_V2I64:
-        case PIR_VEC_V32I8:  case PIR_VEC_V16I16: case PIR_VEC_V8I32:  case PIR_VEC_V4I64:
-        case PIR_VEC_V64I8:  case PIR_VEC_V32I16: case PIR_VEC_V16I32: case PIR_VEC_V8I64:
-            return v;
-        case PIR_VEC_NONE:
-            return PIR_VEC_NONE;
-    }
-    return PIR_VEC_NONE;
+    return pir_vec_info(v)->mask_type;
+}
+
+static inline const PirOpInfo *pir_op_info(PirOpcode op) {
+    uint32_t idx = (uint32_t)op;
+    return &PIR_OP_INFO[idx < PIR_OP_COUNT ? idx : 0u];
+}
+
+static inline const char *pir_op_name(PirOpcode op) {
+    uint32_t idx = (uint32_t)op;
+    return (idx < PIR_OP_COUNT && PIR_OP_INFO[idx].name) ? PIR_OP_INFO[idx].name : "unknown";
+}
+
+static inline const char *pir_mem_order_name(PirMemOrder o) {
+    uint32_t idx = (uint32_t)o;
+    return (idx < PIR_MEM_ORDER_COUNT) ? PIR_MEM_ORDER_NAMES[idx] : "none";
+}
+
+static inline const char *pir_rmw_op_name(PirRmwOp r) {
+    uint32_t idx = (uint32_t)r;
+    return (idx < PIR_RMW_OP_COUNT) ? PIR_RMW_OP_NAMES[idx] : "add";
 }
 
 static inline bool pir_type_is_ssa(PirType t) {
@@ -1363,126 +1403,11 @@ static inline uint32_t pir_type_bits(PirType t, uint8_t ptr_bytes) {
 }
 
 static inline bool pir_op_is_terminator(PirOpcode op) {
-    switch (op) {
-        case PIR_OP_JMP:
-        case PIR_OP_BR:
-        case PIR_OP_SWITCH:
-        case PIR_OP_INVOKE:
-        case PIR_OP_INVOKE_INDIRECT:
-        case PIR_OP_RESUME:
-        case PIR_OP_RET:
-        case PIR_OP_TAILCALL:
-        case PIR_OP_TAILCALL_INDIRECT:
-        case PIR_OP_TRAP:
-        case PIR_OP_UNREACHABLE:
-            return true;
-        case PIR_OP_CONST: case PIR_OP_COPY: case PIR_OP_ADDR:
-        case PIR_OP_ADD: case PIR_OP_SUB: case PIR_OP_MUL:
-        case PIR_OP_DIV_S: case PIR_OP_DIV_U: case PIR_OP_REM_S: case PIR_OP_REM_U:
-        case PIR_OP_NEG: case PIR_OP_NOT: case PIR_OP_ABS:
-        case PIR_OP_MIN_S: case PIR_OP_MIN_U: case PIR_OP_MAX_S: case PIR_OP_MAX_U:
-        case PIR_OP_ADD_SAT_S: case PIR_OP_ADD_SAT_U:
-        case PIR_OP_SUB_SAT_S: case PIR_OP_SUB_SAT_U:
-        case PIR_OP_ADD_OVF_S: case PIR_OP_ADD_OVF_U:
-        case PIR_OP_SUB_OVF_S: case PIR_OP_SUB_OVF_U:
-        case PIR_OP_MUL_OVF_S: case PIR_OP_MUL_OVF_U:
-        case PIR_OP_MUL_WIDE_U: case PIR_OP_MUL_WIDE_S:
-        case PIR_OP_ADD_CARRY: case PIR_OP_SUB_BORROW:
-        case PIR_OP_AND: case PIR_OP_OR: case PIR_OP_XOR:
-        case PIR_OP_SHL: case PIR_OP_SHR: case PIR_OP_SAR:
-        case PIR_OP_ROTL: case PIR_OP_ROTR:
-        case PIR_OP_CLZ: case PIR_OP_CTZ: case PIR_OP_POPCNT: case PIR_OP_BSWAP: case PIR_OP_BITREV:
-        case PIR_OP_FADD: case PIR_OP_FSUB: case PIR_OP_FMUL: case PIR_OP_FDIV: case PIR_OP_FNEG:
-        case PIR_OP_FABS: case PIR_OP_FMIN: case PIR_OP_FMAX:
-        case PIR_OP_FSQRT: case PIR_OP_FMA:
-        case PIR_OP_FLOOR: case PIR_OP_CEIL: case PIR_OP_FTRUNC: case PIR_OP_ROUND:
-        case PIR_OP_CMP_EQ: case PIR_OP_CMP_NE:
-        case PIR_OP_CMP_LT_S: case PIR_OP_CMP_LT_U: case PIR_OP_CMP_LE_S: case PIR_OP_CMP_LE_U:
-        case PIR_OP_CMP_GT_S: case PIR_OP_CMP_GT_U: case PIR_OP_CMP_GE_S: case PIR_OP_CMP_GE_U:
-        case PIR_OP_FCMP_OEQ: case PIR_OP_FCMP_ONE: case PIR_OP_FCMP_OLT:
-        case PIR_OP_FCMP_OLE: case PIR_OP_FCMP_OGT: case PIR_OP_FCMP_OGE:
-        case PIR_OP_FCMP_UEQ: case PIR_OP_FCMP_UNE: case PIR_OP_FCMP_ULT:
-        case PIR_OP_FCMP_ULE: case PIR_OP_FCMP_UGT: case PIR_OP_FCMP_UGE:
-        case PIR_OP_SELECT:
-        case PIR_OP_ZEXT: case PIR_OP_SEXT: case PIR_OP_TRUNC:
-        case PIR_OP_ICVT_S: case PIR_OP_ICVT_U:
-        case PIR_OP_FPTOSI: case PIR_OP_FPTOUI: case PIR_OP_SITOFP: case PIR_OP_UITOFP:
-        case PIR_OP_FPEXT: case PIR_OP_FPTRUNC: case PIR_OP_BITCAST:
-        case PIR_OP_PTRTOINT: case PIR_OP_INTTOPTR: case PIR_OP_ADDRSPACECAST:
-        case PIR_OP_SPLAT: case PIR_OP_EXTRACT: case PIR_OP_INSERT: case PIR_OP_SHUFFLE:
-        case PIR_OP_ALLOCA: case PIR_OP_ALLOCA_PTR: case PIR_OP_ALLOCA_DYN:
-        case PIR_OP_STACKSAVE: case PIR_OP_STACKRESTORE:
-        case PIR_OP_FIELD_PTR: case PIR_OP_ELEM_PTR: case PIR_OP_PTR_ADD:
-        case PIR_OP_LOAD: case PIR_OP_STORE:
-        case PIR_OP_MEMCPY: case PIR_OP_MEMMOVE: case PIR_OP_MEMSET:
-        case PIR_OP_ATOMIC_LOAD: case PIR_OP_ATOMIC_STORE:
-        case PIR_OP_ATOMIC_RMW: case PIR_OP_ATOMIC_CMPXCHG: case PIR_OP_FENCE:
-        case PIR_OP_VA_START: case PIR_OP_VA_ARG: case PIR_OP_VA_ARG_BUF:
-        case PIR_OP_VA_COPY: case PIR_OP_VA_END:
-        case PIR_OP_CALL: case PIR_OP_CALL_INDIRECT:
-        case PIR_OP_TRAP_IF:
-        case PIR_OP_DBG_DECLARE: case PIR_OP_DBG_VALUE:
-            return false;
-    }
-    return false;
+    return (pir_op_info(op)->props & PIR_OP_PROP_IS_TERMINATOR) != 0u;
 }
 
 static inline bool pir_op_is_cast(PirOpcode op) {
-    switch (op) {
-        case PIR_OP_ZEXT: case PIR_OP_SEXT: case PIR_OP_TRUNC:
-        case PIR_OP_ICVT_S: case PIR_OP_ICVT_U:
-        case PIR_OP_FPTOSI: case PIR_OP_FPTOUI: case PIR_OP_SITOFP: case PIR_OP_UITOFP:
-        case PIR_OP_FPEXT: case PIR_OP_FPTRUNC: case PIR_OP_BITCAST:
-        case PIR_OP_PTRTOINT: case PIR_OP_INTTOPTR: case PIR_OP_ADDRSPACECAST:
-            return true;
-        case PIR_OP_CONST: case PIR_OP_COPY: case PIR_OP_ADDR:
-        case PIR_OP_ADD: case PIR_OP_SUB: case PIR_OP_MUL:
-        case PIR_OP_DIV_S: case PIR_OP_DIV_U: case PIR_OP_REM_S: case PIR_OP_REM_U:
-        case PIR_OP_NEG: case PIR_OP_NOT: case PIR_OP_ABS:
-        case PIR_OP_MIN_S: case PIR_OP_MIN_U: case PIR_OP_MAX_S: case PIR_OP_MAX_U:
-        case PIR_OP_ADD_SAT_S: case PIR_OP_ADD_SAT_U:
-        case PIR_OP_SUB_SAT_S: case PIR_OP_SUB_SAT_U:
-        case PIR_OP_ADD_OVF_S: case PIR_OP_ADD_OVF_U:
-        case PIR_OP_SUB_OVF_S: case PIR_OP_SUB_OVF_U:
-        case PIR_OP_MUL_OVF_S: case PIR_OP_MUL_OVF_U:
-        case PIR_OP_MUL_WIDE_U: case PIR_OP_MUL_WIDE_S:
-        case PIR_OP_ADD_CARRY: case PIR_OP_SUB_BORROW:
-        case PIR_OP_AND: case PIR_OP_OR: case PIR_OP_XOR:
-        case PIR_OP_SHL: case PIR_OP_SHR: case PIR_OP_SAR:
-        case PIR_OP_ROTL: case PIR_OP_ROTR:
-        case PIR_OP_CLZ: case PIR_OP_CTZ: case PIR_OP_POPCNT: case PIR_OP_BSWAP: case PIR_OP_BITREV:
-        case PIR_OP_FADD: case PIR_OP_FSUB: case PIR_OP_FMUL: case PIR_OP_FDIV: case PIR_OP_FNEG:
-        case PIR_OP_FABS: case PIR_OP_FMIN: case PIR_OP_FMAX:
-        case PIR_OP_FSQRT: case PIR_OP_FMA:
-        case PIR_OP_FLOOR: case PIR_OP_CEIL: case PIR_OP_FTRUNC: case PIR_OP_ROUND:
-        case PIR_OP_CMP_EQ: case PIR_OP_CMP_NE:
-        case PIR_OP_CMP_LT_S: case PIR_OP_CMP_LT_U: case PIR_OP_CMP_LE_S: case PIR_OP_CMP_LE_U:
-        case PIR_OP_CMP_GT_S: case PIR_OP_CMP_GT_U: case PIR_OP_CMP_GE_S: case PIR_OP_CMP_GE_U:
-        case PIR_OP_FCMP_OEQ: case PIR_OP_FCMP_ONE: case PIR_OP_FCMP_OLT:
-        case PIR_OP_FCMP_OLE: case PIR_OP_FCMP_OGT: case PIR_OP_FCMP_OGE:
-        case PIR_OP_FCMP_UEQ: case PIR_OP_FCMP_UNE: case PIR_OP_FCMP_ULT:
-        case PIR_OP_FCMP_ULE: case PIR_OP_FCMP_UGT: case PIR_OP_FCMP_UGE:
-        case PIR_OP_SELECT:
-        case PIR_OP_SPLAT: case PIR_OP_EXTRACT: case PIR_OP_INSERT: case PIR_OP_SHUFFLE:
-        case PIR_OP_ALLOCA: case PIR_OP_ALLOCA_PTR: case PIR_OP_ALLOCA_DYN:
-        case PIR_OP_STACKSAVE: case PIR_OP_STACKRESTORE:
-        case PIR_OP_FIELD_PTR: case PIR_OP_ELEM_PTR: case PIR_OP_PTR_ADD:
-        case PIR_OP_LOAD: case PIR_OP_STORE:
-        case PIR_OP_MEMCPY: case PIR_OP_MEMMOVE: case PIR_OP_MEMSET:
-        case PIR_OP_ATOMIC_LOAD: case PIR_OP_ATOMIC_STORE:
-        case PIR_OP_ATOMIC_RMW: case PIR_OP_ATOMIC_CMPXCHG: case PIR_OP_FENCE:
-        case PIR_OP_VA_START: case PIR_OP_VA_ARG: case PIR_OP_VA_ARG_BUF:
-        case PIR_OP_VA_COPY: case PIR_OP_VA_END:
-        case PIR_OP_CALL: case PIR_OP_CALL_INDIRECT:
-        case PIR_OP_TRAP_IF:
-        case PIR_OP_DBG_DECLARE: case PIR_OP_DBG_VALUE:
-        case PIR_OP_JMP: case PIR_OP_BR: case PIR_OP_SWITCH:
-        case PIR_OP_INVOKE: case PIR_OP_INVOKE_INDIRECT: case PIR_OP_RESUME:
-        case PIR_OP_RET: case PIR_OP_TAILCALL: case PIR_OP_TAILCALL_INDIRECT:
-        case PIR_OP_TRAP: case PIR_OP_UNREACHABLE:
-            return false;
-    }
-    return false;
+    return (pir_op_info(op)->props & PIR_OP_PROP_IS_CAST) != 0u;
 }
 
 static inline bool pir_is_pow2_u32(uint32_t v) {
@@ -1519,32 +1444,7 @@ static inline const char *pir_scalar_type_name(PirScalarType s) {
 }
 
 static inline const char *pir_vec_type_name(PirVecType v) {
-    switch (v) {
-        case PIR_VEC_NONE:   return "none";
-        case PIR_VEC_V8I8:   return "v8i8";
-        case PIR_VEC_V4I16:  return "v4i16";
-        case PIR_VEC_V2I32:  return "v2i32";
-        case PIR_VEC_V2F32:  return "v2f32";
-        case PIR_VEC_V16I8:  return "v16i8";
-        case PIR_VEC_V8I16:  return "v8i16";
-        case PIR_VEC_V4I32:  return "v4i32";
-        case PIR_VEC_V2I64:  return "v2i64";
-        case PIR_VEC_V4F32:  return "v4f32";
-        case PIR_VEC_V2F64:  return "v2f64";
-        case PIR_VEC_V32I8:  return "v32i8";
-        case PIR_VEC_V16I16: return "v16i16";
-        case PIR_VEC_V8I32:  return "v8i32";
-        case PIR_VEC_V4I64:  return "v4i64";
-        case PIR_VEC_V8F32:  return "v8f32";
-        case PIR_VEC_V4F64:  return "v4f64";
-        case PIR_VEC_V64I8:  return "v64i8";
-        case PIR_VEC_V32I16: return "v32i16";
-        case PIR_VEC_V16I32: return "v16i32";
-        case PIR_VEC_V8I64:  return "v8i64";
-        case PIR_VEC_V16F32: return "v16f32";
-        case PIR_VEC_V8F64:  return "v8f64";
-    }
-    return "none";
+    return pir_vec_info(v)->name;
 }
 
 static inline bool pir_global_is_all_zero(const PirGlobal *g) {

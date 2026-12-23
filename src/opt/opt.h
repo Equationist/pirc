@@ -110,6 +110,48 @@ bool       pir_sig_matches_callee(const PirSigDef *sig, const PirFunction *calle
 uint32_t   pir_scalar_int_bits(PirType ty);
 uint64_t   pir_mask_bits(uint32_t bits);
 int64_t    pir_sext_bits(uint64_t v, uint32_t bits);
+
+static inline int64_t pir_smin_bits(uint32_t bits) {
+    return (bits >= 64u) ? INT64_MIN : -(INT64_C(1) << (bits - 1u));
+}
+static inline int64_t pir_smax_bits(uint32_t bits) {
+    return (bits >= 64u) ? INT64_MAX : (int64_t)((UINT64_C(1) << (bits - 1u)) - 1u);
+}
+static inline bool pir_safe_add_i64(int64_t a, int64_t b, int64_t *out) {
+    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) {
+        return false;
+    }
+    *out = a + b;
+    return true;
+}
+static inline bool pir_inst_is_ptr_bitcast(const PirInst *ins) {
+    return ins->op == PIR_OP_BITCAST &&
+           ins->ty.kind == PIR_TYPE_SCALAR && ins->ty.u.scalar == PIR_SCALAR_PTR &&
+           ins->operand_count >= 1u &&
+           ins->operands[0].type.kind == PIR_TYPE_SCALAR &&
+           ins->operands[0].type.u.scalar == PIR_SCALAR_PTR;
+}
+static inline void pir_ops_replace_val(PirOperand *ops, uint32_t n,
+                                       PirValueId old_v, PirValueId new_v) {
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (ops[i].kind == PIR_OPER_VAL && ops[i].u.val == old_v) {
+            ops[i].u.val = new_v;
+        }
+    }
+}
+static inline void pir_block_replace_val(PirFunction *fn, PirBlockId bid,
+                                         PirValueId old_v, PirValueId new_v) {
+    const PirBlock *blk = &fn->blocks.data[bid];
+    for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+        PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+        pir_ops_replace_val(ins->operands, ins->operand_count, old_v, new_v);
+        uint32_t nt = pir_inst_target_count(ins);
+        for (uint32_t ti = 0u; ti < nt; ++ti) {
+            PirBranchTarget *bt = pir_inst_target(ins, ti);
+            pir_ops_replace_val(bt->args, bt->arg_count, old_v, new_v);
+        }
+    }
+}
 bool       pir_cmp_invert(PirOpcode op, PirOpcode *out);
 bool       pir_cmp_swap(PirOpcode op, PirOpcode *out);
 bool       pir_eval_int_cmp_u64(PirOpcode op, uint64_t a, uint64_t b, uint32_t bits, uint64_t *out);
@@ -122,6 +164,14 @@ void       pir_fn_sanitize_dbg_refs(PirFunction *fn);
 
 static inline bool pir_inst_is_dbg(const PirInst *ins) {
     return ins->op == PIR_OP_DBG_DECLARE || ins->op == PIR_OP_DBG_VALUE;
+}
+static inline bool pir_block_uses_val(const PirFunction *fn, const PirBlock *blk, PirValueId v) {
+    for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+        const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+        if (pir_inst_is_dbg(ins)) continue;
+        if (pir_inst_uses_val(ins, v)) return true;
+    }
+    return false;
 }
 static inline uint32_t pir_clamp_vec_align(uint32_t align, uint32_t elem_bytes) {
     return (align > 0u && align < elem_bytes) ? align : elem_bytes;

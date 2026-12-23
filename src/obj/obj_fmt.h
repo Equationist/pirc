@@ -61,6 +61,13 @@ uint8_t *pir_obj_read_file(const char *path, size_t *out_len);
 bool     pir_obj_write_file(const char *path, const uint8_t *data, size_t len);
 bool     pir_obj_write_exec_file(const char *path, const uint8_t *data, size_t len);
 
+/* Shared ARM64 / x86-64 instruction patching & indirect stub helpers */
+uint32_t pir_a64_encode_adrp(uint32_t base_insn, int64_t page_delta);
+void     pir_a64_patch_lo12(uint8_t *loc, uint64_t val, unsigned shift);
+void     pir_a64_patch_branch26(uint8_t *loc, int64_t byte_delta);
+void     pir_emit_ind_stub_a64(uint8_t out[12], uint64_t stub_va, uint64_t slot_va);
+void     pir_emit_ind_stub_x64(uint8_t out[6], uint64_t stub_va, uint64_t slot_va);
+
 /* =========================================================================
  * ELF32 / ELF64 Constants & Header Writers
  * ========================================================================= */

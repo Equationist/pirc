@@ -138,6 +138,61 @@ void mblock_push(MBlock *blk, MInst inst) {
     PIR_VEC_PUSH(&blk->insts, inst);
 }
 
+void mfunc_build_blk_redir(const MFunc *mf, MOpcode jmp_op, bool skip_nops,
+                           uint32_t **out_redir) {
+    uint32_t nblks = mf->blocks.len;
+    if (nblks == 0u) {
+        *out_redir = NULL;
+        return;
+    }
+    uint32_t *blk_redir = (uint32_t *)malloc((size_t)nblks * sizeof(uint32_t));
+    uint32_t *vis_mark  = (uint32_t *)calloc((size_t)nblks, sizeof(uint32_t));
+    if (!blk_redir || !vis_mark) abort();
+
+    for (uint32_t b = 0u; b < nblks; ++b) blk_redir[b] = b;
+    for (uint32_t b = 1u; b < nblks; ++b) {
+        const MBlock *blk = &mf->blocks.data[b];
+        const MInst *only = NULL;
+        if (skip_nops) {
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                const MInst *ins = &blk->insts.data[j];
+                if (ins->op == MI_NOP) continue;
+                if (only != NULL) { only = NULL; break; }
+                only = ins;
+            }
+        } else if (blk->insts.len == 1u) {
+            only = &blk->insts.data[0];
+        }
+        if (!only || only->op_count < 1u || only->ops[0].kind != MOP_BLOCK) continue;
+        bool is_jmp = (jmp_op == MI_NOP) ? mopcode_is_uncond_jmp(only->op) : (only->op == jmp_op);
+        if (is_jmp) {
+            uint32_t dst = only->ops[0].u.block_id;
+            if (dst < nblks && dst != b) blk_redir[b] = dst;
+        }
+    }
+    /* Break any empty-block cycles by pinning one canonical representative per cycle. */
+    for (uint32_t b = 1u; b < nblks; ++b) {
+        uint32_t cur = b;
+        while (cur < nblks && blk_redir[cur] != cur) {
+            if (vis_mark[cur] == b) {
+                blk_redir[cur] = cur;
+                break;
+            }
+            if (vis_mark[cur] != 0u) break;
+            vis_mark[cur] = b;
+            cur = blk_redir[cur];
+        }
+    }
+    free(vis_mark);
+    /* Path-compress every block to its live root (guaranteed blk_redir[root] == root). */
+    for (uint32_t b = 1u; b < nblks; ++b) {
+        uint32_t cur = blk_redir[b];
+        while (cur < nblks && blk_redir[cur] != cur) cur = blk_redir[cur];
+        blk_redir[b] = (cur < nblks) ? cur : b;
+    }
+    *out_redir = blk_redir;
+}
+
 MInst minst_make(MOpcode op, uint8_t width, uint32_t loc_idx) {
     MInst ins;
     memset(&ins, 0, sizeof(ins));

@@ -147,34 +147,6 @@ static void emit_simd_piece_def(PirModule *mod, PirFunction *fn, PirBlockId b,
     }
 }
 
-static uint32_t aligned_offset_align(uint32_t base_align, uint64_t off, uint32_t max_al) {
-    uint32_t al = base_align < max_al ? base_align : max_al;
-    while (al > 1u && (off % al) != 0u) al >>= 1u;
-    return al > 0u ? al : 1u;
-}
-
-static PirValueId emit_vec_lane_build(PirModule *mod, PirFunction *fn, PirBlockId b,
-                                      PirInstIdVec *out, PirType vty, PirType ety,
-                                      PirValueId cur_v, PirValueId lane_v,
-                                      uint32_t lane, uint32_t total_lanes,
-                                      PirValueId final_dst, uint32_t ln, uint32_t lc) {
-    PirValueId dst = (lane + 1u == total_lanes)
-                     ? final_dst
-                     : pir_fn_new_val(mod, fn, "vb", vty, b, PIR_INVALID_ID, 0u);
-    if (lane == 0u) {
-        return pir_lower_emit_un(mod, fn, b, out, PIR_OP_SPLAT, vty,
-                                 pir_op_val(lane_v, ety), ln, lc, dst);
-    }
-    PirInst ins = pir_make_inst(PIR_OP_INSERT, vty, ln, lc);
-    ins.imm_u64 = lane;
-    ins.operand_count = 2u; ins.operands = pir_alloc_ops(mod, 2u);
-    ins.operands[0] = pir_op_val(cur_v, vty);
-    ins.operands[1] = pir_op_val(lane_v, ety);
-    ins.results[0]  = dst;
-    pir_fn_append_inst(fn, out, ins);
-    return dst;
-}
-
 static bool branch_target_has_oversized(const PirBranchTarget *bt, uint16_t max_bits) {
     for (uint32_t k = 0u; k < bt->arg_count; ++k) {
         if (needs_split(bt->args[k].type, max_bits)) return true;
@@ -657,9 +629,9 @@ static bool legalize_simd_func(PirModule *mod, const PirTargetSpec *target, PirF
                             ex.results[0]  = pir_fn_new_val(mod, fn, "sh_e", elem_ty, b, PIR_INVALID_ID, 0u);
                             pir_fn_append_inst(fn, &new_insts, ex);
 
-                            cur_v = emit_vec_lane_build(mod, fn, b, &new_insts, rsp->piece_ty, elem_ty,
-                                                        cur_v, ex.results[0], l, piece_lanes,
-                                                        rsp->ids[piece], ln, lc);
+                            cur_v = pir_lower_emit_vec_lane_build(mod, fn, b, &new_insts, rsp->piece_ty, elem_ty,
+                                                                  cur_v, ex.results[0], l, piece_lanes,
+                                                                  rsp->ids[piece], ln, lc);
                         }
                     }
                 }
@@ -671,7 +643,7 @@ static bool legalize_simd_func(PirModule *mod, const PirTargetSpec *target, PirF
                     uint64_t off = (uint64_t)p * piece_bytes;
                     PirValueId ptr_p = pir_emit_ptr_add_const(mod, fn, b, &new_insts, base_v, off, target, ln, lc);
                     PirInst ld = pir_make_inst(PIR_OP_LOAD, rsp->piece_ty, ln, lc);
-                    ld.align = aligned_offset_align(copy.align, off, piece_bytes);
+                    ld.align = pir_lower_clamp_offset_align(copy.align > 0u ? copy.align : 1u, off, piece_bytes);
                     ld.flags = copy.flags;
                     ld.operand_count = 1u; ld.operands = pir_alloc_ops(mod, 1u);
                     ld.operands[0] = pir_op_val(ptr_p, pty);
@@ -691,7 +663,7 @@ static bool legalize_simd_func(PirModule *mod, const PirTargetSpec *target, PirF
                     uint64_t off = (uint64_t)p * piece_bytes;
                     PirValueId ptr_p = pir_emit_ptr_add_const(mod, fn, b, &new_insts, base_v, off, target, ln, lc);
                     PirInst st = pir_make_inst(PIR_OP_STORE, vps.piece_ty, ln, lc);
-                    st.align = aligned_offset_align(copy.align, off, piece_bytes);
+                    st.align = pir_lower_clamp_offset_align(copy.align > 0u ? copy.align : 1u, off, piece_bytes);
                     st.flags = copy.flags;
                     st.operand_count = 2u; st.operands = pir_alloc_ops(mod, 2u);
                     st.operands[0] = vps.ops[p];
@@ -857,11 +829,11 @@ static bool legalize_simd_func(PirModule *mod, const PirTargetSpec *target, PirF
                             pir_diag_error(diag, ln, 0u, "cross-width vector cast exceeded max piece count");
                             ok = false; break;
                         }
-                        dst_cur[dp] = emit_vec_lane_build(mod, fn, b, &new_insts,
-                                                          (rsp == NULL) ? copy.ty : rsp->piece_ty,
-                                                          del_ty, dst_cur[dp], cv.results[0],
-                                                          dl, dst_piece_lanes,
-                                                          (rsp == NULL) ? r0 : rsp->ids[dp], ln, lc);
+                        dst_cur[dp] = pir_lower_emit_vec_lane_build(mod, fn, b, &new_insts,
+                                                                    (rsp == NULL) ? copy.ty : rsp->piece_ty,
+                                                                    del_ty, dst_cur[dp], cv.results[0],
+                                                                    dl, dst_piece_lanes,
+                                                                    (rsp == NULL) ? r0 : rsp->ids[dp], ln, lc);
                     }
                     if (!ok) break;
                 }

@@ -96,9 +96,7 @@ static void walk_m64_agg(const PirModule *mod, const PirTargetSpec *target,
     uint64_t pos = 0u;
     for (uint32_t i = 0u; i < agg->field_count; ++i) {
         PirTypeLayout fl = pir_type_layout(mod, target, agg->fields[i]);
-        uint64_t foff = (agg->kind == PIR_AGG_LAYOUT)
-                        ? (agg->field_offsets ? agg->field_offsets[i] : 0u)
-                        : (packed ? pos : pir_abi_align_up(pos, fl.align));
+        uint64_t foff = pir_abi_agg_field_offset(agg, i, pos, fl.align, packed);
         walk_m64_agg(mod, target, agg->fields[i], base_off + foff, packed, w);
         pos = foff + fl.size;
     }
@@ -106,11 +104,9 @@ static void walk_m64_agg(const PirModule *mod, const PirTargetSpec *target,
 
 bool pir_abi_mips64_retbuf(const PirModule *mod, const PirTargetSpec *target,
                            PirType agg_ty, PirAbiArgInfo *out) {
-    memset(out, 0, sizeof(*out));
     PirTypeLayout ly = pir_type_layout(mod, target, agg_ty);
     if (ly.size == 0u || pir_agg_is_pad_only(mod, agg_ty)) {
-        out->kind      = PIR_ABI_DIRECT;
-        out->reg_count = 0u;
+        pir_abi_set_empty(out);
         return true;
     }
     if (ly.size > 16u || pir_abi_is_forced_memory(mod, agg_ty)) {
@@ -150,7 +146,6 @@ bool pir_abi_mips64_retbuf(const PirModule *mod, const PirTargetSpec *target,
 
 bool pir_abi_mips64_param(const PirModule *mod, const PirTargetSpec *target,
                           const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out) {
-    memset(out, 0, sizeof(*out));
     PirType ti64 = pir_type_scalar(PIR_SCALAR_I64);
     PirType tf64 = pir_type_scalar(PIR_SCALAR_F64);
 
@@ -158,14 +153,12 @@ bool pir_abi_mips64_param(const PirModule *mod, const PirTargetSpec *target,
         PirType agg_ty = pd->abi_type;
         PirTypeLayout ly = pir_type_layout(mod, target, agg_ty);
         if (ly.size == 0u || pir_agg_is_pad_only(mod, agg_ty)) {
-            out->kind      = PIR_ABI_DIRECT;
-            out->reg_count = 0u;
+            pir_abi_set_empty(out);
             return true;
         }
-        if (ly.align >= 16u && st->gp_used < 8u && (st->gp_used & 1u) != 0u) {
+        if (ly.align >= 16u && pir_abi_align_even_gp(st, 8u)) {
             /* MIPS64 N64: 16-byte aligned aggregates start on an even 8-byte arg slot. */
             out->pad_gp_before = 1u;
-            st->gp_used += 1u;
         }
         if (!pir_abi_is_forced_memory(mod, agg_ty) && ly.size <= 16u) {
             uint32_t nslices = (ly.size <= 8u) ? 1u : 2u;
@@ -193,56 +186,38 @@ bool pir_abi_mips64_param(const PirModule *mod, const PirTargetSpec *target,
 
         /* > 16B struct byval: inline across remaining $a0..$a7 + 0($sp)+ */
         uint32_t nslots = (uint32_t)((ly.size + 7u) / 8u);
-        uint32_t rem    = (st->gp_used < 8u) ? (8u - st->gp_used) : 0u;
-        uint32_t used   = (nslots < rem) ? nslots : rem;
         out->kind              = PIR_ABI_INDIRECT;
         out->stack_byval_size  = ly.size;
         out->stack_byval_align = (ly.align >= 16u) ? 16u : 8u;
-        out->gp_used           = used;
-        st->gp_used           += used;
+        out->gp_used           = pir_abi_take_gp(st, nslots, 8u);
         return true;
     }
 
     if (pd->type.kind == PIR_TYPE_SCALAR && pd->type.u.scalar == PIR_SCALAR_I128) {
-        out->kind        = PIR_ABI_DIRECT;
-        out->reg_count   = 1u;
-        out->regs[0]     = pd->type;
+        pir_abi_set_direct1(out, pd->type);
         out->stack_align = 16u;
-        uint32_t rem     = (st->gp_used < 8u) ? (8u - st->gp_used) : 0u;
-        uint32_t used    = (2u < rem) ? 2u : rem;
-        out->gp_used     = used;
-        st->gp_used     += used;
+        out->gp_used     = pir_abi_take_gp(st, 2u, 8u);
         return true;
     }
 
     if (pd->type.kind == PIR_TYPE_VECTOR) {
         PirTypeLayout ly = pir_type_layout(mod, target, pd->type);
         if (ly.size > 16u) {
-            out->kind = PIR_ABI_INDIRECT;
-            if (st->gp_used < 8u) {
-                out->gp_used = 1u;
-                st->gp_used += 1u;
-            }
+            pir_abi_set_indirect_gp(out, st, 8u);
             return true;
         }
-        out->kind      = PIR_ABI_DIRECT;
-        out->reg_count = 1u;
-        out->regs[0]   = pd->type;
+        pir_abi_set_direct1(out, pd->type);
         if (ly.size >= 16u && target->caps.max_simd_bits >= 128u) {
-            if (st->gp_used < 8u && (st->gp_used & 1u) != 0u) {
+            if (pir_abi_align_even_gp(st, 8u)) {
                 out->pad_gp_before = 1u;
-                st->gp_used += 1u;
             }
             out->stack_align = 16u;
         }
         uint32_t vgp = 0u, vfp = 0u;
         pir_abi_vec_param_regs(target, pd->type.u.vec, &vgp, &vfp);
-        uint32_t slots = vgp + vfp;
-        uint32_t rem   = (st->gp_used < 8u) ? (8u - st->gp_used) : 0u;
-        uint32_t used  = (slots < rem) ? slots : rem;
+        uint32_t used = pir_abi_take_gp(st, vgp + vfp, 8u);
         if (vfp > 0u) out->fp_used = used;
         else          out->gp_used = used;
-        st->gp_used   += used;
         return true;
     }
 

@@ -25,25 +25,6 @@ static const char *dup_str_opt(PirArena *arena, const char *s) {
     return s ? pir_arena_strdup(arena, s) : NULL;
 }
 
-static void symmap_set(PirSymMap *m, const char *key, uint32_t val) {
-    if (!key) return;
-    if (m->cap == 0u || m->len >= m->cap / 2u) {
-        pir_symmap_grow(m);
-    }
-    uint32_t mask = m->cap - 1u;
-    uint32_t idx  = pir_fnv1a_str(key) & mask;
-    while (m->keys[idx]) {
-        if (strcmp(m->keys[idx], key) == 0) {
-            m->vals[idx] = val;
-            return;
-        }
-        idx = (idx + 1u) & mask;
-    }
-    m->keys[idx] = key;
-    m->vals[idx] = val;
-    m->len++;
-}
-
 static bool symmap_get_valid(const PirSymMap *m, const char *key, uint32_t *out_val) {
     uint32_t v = PIR_INVALID_ID;
     if (!pir_symmap_get(m, key, &v) || v == PIR_INVALID_ID) {
@@ -279,7 +260,7 @@ static void record_src_sym_name(MergeCtx *ctx, const char *old_name, const char 
     if (!old_name || !new_dst_name) return;
     uint32_t idx = ctx->dst_name_pool.len;
     PIR_VEC_PUSH(&ctx->dst_name_pool, new_dst_name);
-    symmap_set(&ctx->src_name_to_pool_idx, old_name, idx);
+    pir_symmap_put(&ctx->src_name_to_pool_idx, old_name, idx);
 }
 
 static const char *remap_src_sym_name(MergeCtx *ctx, const char *old_name) {
@@ -356,15 +337,15 @@ static void vacate_dst_private_name(MergeCtx *ctx, const char *name) {
     if (symmap_get_valid(&ctx->dst_agg_map, name, &id) && id < dst->agg_types.len) {
         const char *nn = make_unique_mangled_name(&dst->arena, &ctx->used_syms, name, 0u, "t");
         dst->agg_types.data[id].name = nn;
-        symmap_set(&ctx->dst_agg_map, name, PIR_INVALID_ID);
-        symmap_set(&ctx->dst_agg_map, nn, id);
+        pir_symmap_put(&ctx->dst_agg_map, name, PIR_INVALID_ID);
+        pir_symmap_put(&ctx->dst_agg_map, nn, id);
         return;
     }
     if (symmap_get_valid(&ctx->dst_sig_map, name, &id) && id < dst->sigs.len) {
         const char *nn = make_unique_mangled_name(&dst->arena, &ctx->used_syms, name, 0u, "s");
         dst->sigs.data[id].name = nn;
-        symmap_set(&ctx->dst_sig_map, name, PIR_INVALID_ID);
-        symmap_set(&ctx->dst_sig_map, nn, id);
+        pir_symmap_put(&ctx->dst_sig_map, name, PIR_INVALID_ID);
+        pir_symmap_put(&ctx->dst_sig_map, nn, id);
         return;
     }
     if (symmap_get_valid(&ctx->dst_glob_map, name, &id) && id < dst->globals.len &&
@@ -372,8 +353,8 @@ static void vacate_dst_private_name(MergeCtx *ctx, const char *name) {
         const char *old_n = dst->globals.data[id].name;
         const char *nn = make_unique_mangled_name(&dst->arena, &ctx->used_syms, old_n, 0u, "");
         dst->globals.data[id].name = nn;
-        symmap_set(&ctx->dst_glob_map, old_n, PIR_INVALID_ID);
-        symmap_set(&ctx->dst_glob_map, nn, id);
+        pir_symmap_put(&ctx->dst_glob_map, old_n, PIR_INVALID_ID);
+        pir_symmap_put(&ctx->dst_glob_map, nn, id);
         rename_dst_symbol_references(dst, old_n, nn);
         return;
     }
@@ -382,8 +363,8 @@ static void vacate_dst_private_name(MergeCtx *ctx, const char *name) {
         const char *old_n = dst->funcs.data[id].name;
         const char *nn = make_unique_mangled_name(&dst->arena, &ctx->used_syms, old_n, 0u, "");
         dst->funcs.data[id].name = nn;
-        symmap_set(&ctx->dst_func_map, old_n, PIR_INVALID_ID);
-        symmap_set(&ctx->dst_func_map, nn, id);
+        pir_symmap_put(&ctx->dst_func_map, old_n, PIR_INVALID_ID);
+        pir_symmap_put(&ctx->dst_func_map, nn, id);
         rename_dst_symbol_references(dst, old_n, nn);
         return;
     }
@@ -392,8 +373,8 @@ static void vacate_dst_private_name(MergeCtx *ctx, const char *name) {
         const char *old_n = dst->aliases.data[id].name;
         const char *nn = make_unique_mangled_name(&dst->arena, &ctx->used_syms, old_n, 0u, "");
         dst->aliases.data[id].name = nn;
-        symmap_set(&ctx->dst_alias_map, old_n, PIR_INVALID_ID);
-        symmap_set(&ctx->dst_alias_map, nn, id);
+        pir_symmap_put(&ctx->dst_alias_map, old_n, PIR_INVALID_ID);
+        pir_symmap_put(&ctx->dst_alias_map, nn, id);
         rename_dst_symbol_references(dst, old_n, nn);
         return;
     }
@@ -585,34 +566,15 @@ static PirSigId synthesize_sig_from_func(MergeCtx *ctx, const PirFunction *fn,
 
     PirSigId sid = dst->sigs.len;
     PIR_VEC_PUSH(&dst->sigs, sig);
-    symmap_set(&ctx->dst_sig_map, sig.name, sid);
+    pir_symmap_put(&ctx->dst_sig_map, sig.name, sid);
     return sid;
 }
 
-static bool dst_has_untyped_direct_call_to(const PirModule *dst, uint32_t max_funcs,
-                                           PirFuncId target_fid) {
-    for (uint32_t fi = 0u; fi < max_funcs; ++fi) {
-        const PirFunction *fn = &dst->funcs.data[fi];
-        if (!fn->is_defined) continue;
-        for (uint32_t ii = 0u; ii < fn->insts.len; ++ii) {
-            const PirInst *inst = &fn->insts.data[ii];
-            if ((inst->op == PIR_OP_CALL || inst->op == PIR_OP_INVOKE ||
-                 inst->op == PIR_OP_TAILCALL) &&
-                inst->sig_id == PIR_INVALID_ID &&
-                inst->operand_count >= 1u &&
-                inst->operands[0].kind == PIR_OPER_SYM &&
-                inst->operands[0].u.sym.is_func &&
-                inst->operands[0].u.sym.id == target_fid) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-static void patch_dst_direct_calls_sig(PirModule *dst, uint32_t max_funcs,
-                                       PirFuncId target_fid, PirSigId override_sig) {
-    for (uint32_t fi = 0u; fi < max_funcs; ++fi) {
+static void patch_dst_direct_calls_with_lazy_sig(MergeCtx *ctx, PirFuncId target_fid,
+                                                 const PirFunction *orig_df) {
+    PirModule *dst = ctx->dst;
+    PirSigId override_sig = PIR_INVALID_ID;
+    for (uint32_t fi = 0u; fi < ctx->orig_dst_nfuncs; ++fi) {
         PirFunction *fn = &dst->funcs.data[fi];
         if (!fn->is_defined) continue;
         for (uint32_t ii = 0u; ii < fn->insts.len; ++ii) {
@@ -624,6 +586,9 @@ static void patch_dst_direct_calls_sig(PirModule *dst, uint32_t max_funcs,
                 inst->operands[0].kind == PIR_OPER_SYM &&
                 inst->operands[0].u.sym.is_func &&
                 inst->operands[0].u.sym.id == target_fid) {
+                if (override_sig == PIR_INVALID_ID) {
+                    override_sig = synthesize_sig_from_func(ctx, orig_df, false);
+                }
                 inst->sig_id = override_sig;
             }
         }
@@ -660,17 +625,6 @@ static void sync_dst_direct_calls_byval(PirModule *dst, uint32_t max_funcs,
 /* =========================================================================
  * Deep-Copy Helpers (src -> dst->arena)
  * ========================================================================= */
-
-static void destroy_func_vecs(PirFunction *fn) {
-    for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
-        PIR_VEC_FREE(&fn->blocks.data[b].params);
-        PIR_VEC_FREE(&fn->blocks.data[b].insts);
-    }
-    PIR_VEC_FREE(&fn->blocks);
-    PIR_VEC_FREE(&fn->insts);
-    PIR_VEC_FREE(&fn->values);
-    PIR_VEC_FREE(&fn->locs);
-}
 
 static PirOperand copy_and_remap_operand(MergeCtx *ctx, const PirOperand *sop) {
     PirOperand op = *sop;
@@ -978,10 +932,10 @@ static void remove_dst_alias(MergeCtx *ctx, uint32_t alias_idx) {
     PirModule *dst = ctx->dst;
     if (alias_idx >= dst->aliases.len) return;
     const char *old_name = dst->aliases.data[alias_idx].name;
-    symmap_set(&ctx->dst_alias_map, old_name, PIR_INVALID_ID);
+    pir_symmap_put(&ctx->dst_alias_map, old_name, PIR_INVALID_ID);
     for (uint32_t j = alias_idx + 1u; j < dst->aliases.len; ++j) {
         dst->aliases.data[j - 1u] = dst->aliases.data[j];
-        symmap_set(&ctx->dst_alias_map, dst->aliases.data[j - 1u].name, j - 1u);
+        pir_symmap_put(&ctx->dst_alias_map, dst->aliases.data[j - 1u].name, j - 1u);
     }
     dst->aliases.len--;
 }
@@ -1029,7 +983,7 @@ static void prune_shadowed_dst_externs(MergeCtx *ctx) {
     uint32_t new_nf = 0u;
     for (uint32_t i = 0u; i < orig_nf; ++i) {
         if (drop_f[i]) {
-            destroy_func_vecs(&dst->funcs.data[i]);
+            pir_func_destroy_vecs(&dst->funcs.data[i]);
             fremap[i] = PIR_INVALID_ID;
             continue;
         }
@@ -1271,7 +1225,7 @@ bool pir_module_merge(PirModule *dst, const PirModule *src,
         }
         PirTypeId nid = dst->agg_types.len;
         PIR_VEC_PUSH(&dst->agg_types, da);
-        if (da.name) symmap_set(&ctx.dst_agg_map, da.name, nid);
+        if (da.name) pir_symmap_put(&ctx.dst_agg_map, da.name, nid);
         ctx.type_map[i] = nid;
         agg_is_new[i]   = true;
     }
@@ -1349,7 +1303,7 @@ bool pir_module_merge(PirModule *dst, const PirModule *src,
         }
         PirSigId nid = dst->sigs.len;
         PIR_VEC_PUSH(&dst->sigs, ds);
-        symmap_set(&ctx.dst_sig_map, ds.name, nid);
+        pir_symmap_put(&ctx.dst_sig_map, ds.name, nid);
         ctx.sig_map[i] = nid;
     }
 
@@ -1533,7 +1487,7 @@ bool pir_module_merge(PirModule *dst, const PirModule *src,
             ph.dbg_id  = PIR_INVALID_ID;
             PirGlobalId nid = dst->globals.len;
             PIR_VEC_PUSH(&dst->globals, ph);
-            symmap_set(&ctx.dst_glob_map, nn, nid);
+            pir_symmap_put(&ctx.dst_glob_map, nn, nid);
             ctx.glob_map[i]    = nid;
             ctx.glob_action[i] = 1u;
             record_src_sym_name(&ctx, sg->name, nn);
@@ -1673,7 +1627,7 @@ bool pir_module_merge(PirModule *dst, const PirModule *src,
         ph.dbg_id  = PIR_INVALID_ID;
         PirGlobalId nid = dst->globals.len;
         PIR_VEC_PUSH(&dst->globals, ph);
-        symmap_set(&ctx.dst_glob_map, nn, nid);
+        pir_symmap_put(&ctx.dst_glob_map, nn, nid);
         ctx.glob_map[i]    = nid;
         ctx.glob_action[i] = 1u;
         record_src_sym_name(&ctx, sg->name, nn);
@@ -1698,7 +1652,7 @@ bool pir_module_merge(PirModule *dst, const PirModule *src,
             ph.dbg_id  = PIR_INVALID_ID;
             PirFuncId nid = dst->funcs.len;
             PIR_VEC_PUSH(&dst->funcs, ph);
-            symmap_set(&ctx.dst_func_map, nn, nid);
+            pir_symmap_put(&ctx.dst_func_map, nn, nid);
             ctx.func_map[i]    = nid;
             ctx.func_action[i] = 1u;
             record_src_sym_name(&ctx, sf->name, nn);
@@ -1759,10 +1713,9 @@ bool pir_module_merge(PirModule *dst, const PirModule *src,
             }
 
             if (replace_dst) {
-                if (!compat && dst_has_untyped_direct_call_to(dst, ctx.orig_dst_nfuncs, d_id)) {
-                    PirSigId ov = synthesize_sig_from_func(&ctx, df, false);
-                    patch_dst_direct_calls_sig(dst, ctx.orig_dst_nfuncs, d_id, ov);
-                } else if (compat && needs_byval_sync) {
+                if (!compat) {
+                    patch_dst_direct_calls_with_lazy_sig(&ctx, d_id, df);
+                } else if (needs_byval_sync) {
                     sync_dst_direct_calls_byval(dst, ctx.orig_dst_nfuncs, d_id, sf,
                                                 ctx.type_map, src->agg_types.len);
                 }
@@ -1830,7 +1783,7 @@ bool pir_module_merge(PirModule *dst, const PirModule *src,
         ph.dbg_id  = PIR_INVALID_ID;
         PirFuncId nid = dst->funcs.len;
         PIR_VEC_PUSH(&dst->funcs, ph);
-        symmap_set(&ctx.dst_func_map, nn, nid);
+        pir_symmap_put(&ctx.dst_func_map, nn, nid);
         ctx.func_map[i]    = nid;
         ctx.func_action[i] = 1u;
         record_src_sym_name(&ctx, sf->name, nn);
@@ -1856,7 +1809,7 @@ bool pir_module_merge(PirModule *dst, const PirModule *src,
             da.linkage  = PIR_LINK_INTERNAL;
             uint32_t nid = dst->aliases.len;
             PIR_VEC_PUSH(&dst->aliases, da);
-            symmap_set(&ctx.dst_alias_map, nn, nid);
+            pir_symmap_put(&ctx.dst_alias_map, nn, nid);
             record_src_sym_name(&ctx, sa->name, nn);
             continue;
         }
@@ -1869,7 +1822,7 @@ bool pir_module_merge(PirModule *dst, const PirModule *src,
             PirFunction *df = &dst->funcs.data[d_id];
             if (!df->is_defined && df->linkage == PIR_LINK_EXTERN) {
                 PIR_VEC_PUSH(&ctx.shadowed_dst_extern_funcs, d_id);
-                symmap_set(&ctx.dst_func_map, sa->name, PIR_INVALID_ID);
+                pir_symmap_put(&ctx.dst_func_map, sa->name, PIR_INVALID_ID);
             } else if (sa->linkage == PIR_LINK_WEAK) {
                 record_src_sym_name(&ctx, sa->name, df->name);
                 skip_alias = true;
@@ -1885,7 +1838,7 @@ bool pir_module_merge(PirModule *dst, const PirModule *src,
             PirGlobal *dg = &dst->globals.data[d_id];
             if (dg->linkage == PIR_LINK_EXTERN) {
                 PIR_VEC_PUSH(&ctx.shadowed_dst_extern_globs, d_id);
-                symmap_set(&ctx.dst_glob_map, sa->name, PIR_INVALID_ID);
+                pir_symmap_put(&ctx.dst_glob_map, sa->name, PIR_INVALID_ID);
             } else if (sa->linkage == PIR_LINK_WEAK) {
                 record_src_sym_name(&ctx, sa->name, dg->name);
                 skip_alias = true;
@@ -1928,7 +1881,7 @@ bool pir_module_merge(PirModule *dst, const PirModule *src,
         da.linkage  = sa->linkage;
         uint32_t nid = dst->aliases.len;
         PIR_VEC_PUSH(&dst->aliases, da);
-        symmap_set(&ctx.dst_alias_map, nn, nid);
+        pir_symmap_put(&ctx.dst_alias_map, nn, nid);
         record_src_sym_name(&ctx, sa->name, nn);
     }
 
@@ -1946,7 +1899,7 @@ bool pir_module_merge(PirModule *dst, const PirModule *src,
         PirFunction *df = &dst->funcs.data[ctx.func_map[i]];
         const char *chosen_name = df->name;
         if (ctx.func_action[i] == 2u) {
-            destroy_func_vecs(df);
+            pir_func_destroy_vecs(df);
         }
         copy_func_into(&ctx, df, &src->funcs.data[i], chosen_name);
     }

@@ -93,6 +93,38 @@ static inline void pir_abi_set_indirect_gp(PirAbiArgInfo *out, PirAbiRegState *s
     }
 }
 
+static inline void pir_abi_pack_words(PirAbiArgInfo *out, PirType word_ty, uint32_t count) {
+    out->kind      = PIR_ABI_DIRECT;
+    out->reg_count = count;
+    for (uint32_t k = 0u; k < count; ++k) {
+        out->regs[k] = word_ty;
+    }
+}
+
+static inline uint32_t pir_abi_take_gp(PirAbiRegState *st, uint32_t want, uint32_t max_gp) {
+    uint32_t rem  = (st->gp_used < max_gp) ? (max_gp - st->gp_used) : 0u;
+    uint32_t used = (want < rem) ? want : rem;
+    st->gp_used  += used;
+    return used;
+}
+
+static inline bool pir_abi_align_even_gp(PirAbiRegState *st, uint32_t max_gp) {
+    if (st->gp_used < max_gp && (st->gp_used & 1u) != 0u) {
+        st->gp_used++;
+        return true;
+    }
+    return false;
+}
+
+static inline uint64_t pir_abi_agg_field_offset(const PirAggDef *agg, uint32_t field_idx,
+                                                uint64_t pos, uint32_t field_align,
+                                                bool packed) {
+    if (agg->kind == PIR_AGG_LAYOUT) {
+        return agg->field_offsets ? agg->field_offsets[field_idx] : 0u;
+    }
+    return packed ? pos : pir_abi_align_up(pos, field_align);
+}
+
 typedef struct {
     PirType  base_ty;
     uint32_t count;
@@ -117,18 +149,14 @@ bool     pir_abi_riscv_try_fp_struct(const PirModule *mod, const PirTargetSpec *
                                      uint32_t avail_gp, uint32_t avail_fp,
                                      PirAbiArgInfo *out);
 
-/* Shared 16-bit MCU ABI classifier (MSP430, PIC18/PIC16, i8051, Z80, STM8, 65xx) */
-bool     pir_abi_mcu16_param(const PirModule *mod, const PirTargetSpec *target,
-                             const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out);
-bool     pir_abi_mcu16_retbuf(const PirModule *mod, const PirTargetSpec *target,
-                              PirType agg_ty, PirAbiArgInfo *out);
-
 /* Classify a C ABI parameter (normal, byval, or i128) and update reg state. */
 bool pir_abi_classify_param(const PirModule *mod, const PirTargetSpec *target,
                             const PirParamDecl *pd, PirAbiRegState *st,
                             PirAbiArgInfo *out);
 
-/* Classify a C ABI retbuf(@T) return aggregate. */
+/* Classify a C ABI retbuf(@T) return aggregate (with optional variadic flag for AAPCS32). */
+bool pir_abi_classify_retbuf_ex(const PirModule *mod, const PirTargetSpec *target,
+                                PirType agg_ty, bool is_variadic, PirAbiArgInfo *out);
 bool pir_abi_classify_retbuf(const PirModule *mod, const PirTargetSpec *target,
                              PirType agg_ty, PirAbiArgInfo *out);
 
@@ -152,15 +180,10 @@ bool pir_abi_win64_param(const PirModule *mod, const PirTargetSpec *target,
 bool pir_abi_win64_retbuf(const PirModule *mod, const PirTargetSpec *target,
                           PirType agg_ty, PirAbiArgInfo *out);
 
-bool pir_abi_rv32_param(const PirModule *mod, const PirTargetSpec *target,
-                        const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out);
-bool pir_abi_rv32_retbuf(const PirModule *mod, const PirTargetSpec *target,
-                         PirType agg_ty, PirAbiArgInfo *out);
-
-bool pir_abi_rv64_param(const PirModule *mod, const PirTargetSpec *target,
-                        const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out);
-bool pir_abi_rv64_retbuf(const PirModule *mod, const PirTargetSpec *target,
-                         PirType agg_ty, PirAbiArgInfo *out);
+bool pir_abi_riscv_param(const PirModule *mod, const PirTargetSpec *target,
+                         const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out);
+bool pir_abi_riscv_retbuf(const PirModule *mod, const PirTargetSpec *target,
+                          PirType agg_ty, PirAbiArgInfo *out);
 
 bool pir_abi_ppc32_param(const PirModule *mod, const PirTargetSpec *target,
                          const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out);
@@ -175,14 +198,10 @@ bool pir_abi_avr_param(const PirModule *mod, const PirTargetSpec *target,
                        const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out);
 bool pir_abi_avr_retbuf(const PirModule *mod, const PirTargetSpec *target,
                         PirType agg_ty, PirAbiArgInfo *out);
-bool pir_abi_m68k_param(const PirModule *mod, const PirTargetSpec *target,
-                        const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out);
-bool pir_abi_m68k_retbuf(const PirModule *mod, const PirTargetSpec *target,
-                         PirType agg_ty, PirAbiArgInfo *out);
-bool pir_abi_sparc32_param(const PirModule *mod, const PirTargetSpec *target,
-                           const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out);
-bool pir_abi_sparc32_retbuf(const PirModule *mod, const PirTargetSpec *target,
-                            PirType agg_ty, PirAbiArgInfo *out);
+bool pir_abi_simple_param(const PirModule *mod, const PirTargetSpec *target,
+                          const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out);
+bool pir_abi_simple_retbuf(const PirModule *mod, const PirTargetSpec *target,
+                           PirType agg_ty, PirAbiArgInfo *out);
 bool pir_abi_sparc64_param(const PirModule *mod, const PirTargetSpec *target,
                            const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out);
 bool pir_abi_sparc64_retbuf(const PirModule *mod, const PirTargetSpec *target,
@@ -202,13 +221,10 @@ bool pir_abi_s390x_retbuf(const PirModule *mod, const PirTargetSpec *target,
 
 bool pir_abi_arm32_param(const PirModule *mod, const PirTargetSpec *target,
                          const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out);
+bool pir_abi_arm32_retbuf_ex(const PirModule *mod, const PirTargetSpec *target,
+                             PirType agg_ty, bool is_variadic, PirAbiArgInfo *out);
 bool pir_abi_arm32_retbuf(const PirModule *mod, const PirTargetSpec *target,
                           PirType agg_ty, PirAbiArgInfo *out);
-
-bool pir_abi_i386_param(const PirModule *mod, const PirTargetSpec *target,
-                        const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out);
-bool pir_abi_i386_retbuf(const PirModule *mod, const PirTargetSpec *target,
-                         PirType agg_ty, PirAbiArgInfo *out);
 
 bool pir_abi_xtensa_param(const PirModule *mod, const PirTargetSpec *target,
                           const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out);

@@ -10,6 +10,7 @@
 #include "backend/asm_common.h"
 #include "backend/backend.h"
 #include "backend/isel_common.h"
+#include "backend/rv64/rv_encode_common.h"
 #include "backend/rv64/rv64_internal.h"
 
 #include <inttypes.h>
@@ -34,25 +35,8 @@ typedef struct {
     uint32_t         vstate_blk;
 } Rv64AsmCtx;
 
-static const char *gp_name(MPReg r) {
-    static const char *const N[32] = {
-        "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2",
-        "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5",
-        "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7",
-        "s8", "s9", "s10", "s11", "t3", "t4", "t5", "t6"
-    };
-    return N[rv32_reg_num(r) & 31u];
-}
-
-static const char *fp_name(MPReg r) {
-    static const char *const N[32] = {
-        "ft0", "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "ft7",
-        "fs0", "fs1", "fa0", "fa1", "fa2", "fa3", "fa4", "fa5",
-        "fa6", "fa7", "fs2", "fs3", "fs4", "fs5", "fs6", "fs7",
-        "fs8", "fs9", "fs10", "fs11", "ft8", "ft9", "ft10", "ft11"
-    };
-    return N[rv32_reg_num(r) & 31u];
-}
+static const char *gp_name(MPReg r) { return rv_gp_name(r); }
+static const char *fp_name(MPReg r) { return rv_fp_name(r); }
 
 static const char *vec_name_raw(uint32_t vr) {
     static const char *const N[32] = {
@@ -190,21 +174,13 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             return;
         }
 
-        case MI_RV32_LD: {
-            const char *mn = (ins->width == 1u) ? (ins->is_signed ? "lb" : "lbu")
-                           : (ins->width == 2u) ? (ins->is_signed ? "lh" : "lhu")
-                           : (ins->width == 4u) ? (ins->is_signed ? "lw" : "lwu")
-                                                : "ld";
-            fprintf(out, "\t%s %s, %" PRId64 "(%s)\n", mn,
+        case MI_RV32_LD:
+            fprintf(out, "\t%s %s, %" PRId64 "(%s)\n", rv_ld_mnem(ins->width, ins->is_signed, true),
                     gp_name(ins->ops[0].u.preg), ins->ops[2].u.imm, gp_name(ins->ops[1].u.preg));
             return;
-        }
 
-        case MI_RV32_ST: {
-            const char *mn = (ins->width == 1u) ? "sb"
-                           : (ins->width == 2u) ? "sh"
-                           : (ins->width == 4u) ? "sw" : "sd";
-            fprintf(out, "\t%s %s, %" PRId64 "(%s)\n", mn,
+        case MI_RV32_ST:
+            fprintf(out, "\t%s %s, %" PRId64 "(%s)\n", rv_st_mnem(ins->width),
                     gp_name(ins->ops[0].u.preg), ins->ops[2].u.imm, gp_name(ins->ops[1].u.preg));
             if (ctx->cur_blk == 0u && !mf->omit_fp && mf->local_frame_size > 0u &&
                 ctx->cfi_sp_emitted && !ctx->cfi_fp_emitted &&
@@ -221,7 +197,6 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 }
             }
             return;
-        }
 
         case MI_RV32_FLD:
             fprintf(out, "\t%s %s, %" PRId64 "(%s)\n", (ins->width == 4u) ? "flw" : "fld",
@@ -233,10 +208,24 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                     fp_name(ins->ops[0].u.preg), ins->ops[2].u.imm, gp_name(ins->ops[1].u.preg));
             return;
 
-        case MI_RV32_ADD:
-            fprintf(out, "\t%s %s, %s, %s\n", (ins->width == 4u) ? "addw" : "add",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            if (ctx->cur_blk == 0u && !mf->omit_fp && mf->local_frame_size > 0u &&
+        case MI_RV32_ADD:   case MI_RV32_ADDI:  case MI_RV32_SUB:
+        case MI_RV32_MUL:   case MI_RV32_MULH:  case MI_RV32_MULHU:
+        case MI_RV32_DIV:   case MI_RV32_DIVU:  case MI_RV32_REM:   case MI_RV32_REMU:
+        case MI_RV32_AND:   case MI_RV32_ANDI:  case MI_RV32_OR:    case MI_RV32_ORI:
+        case MI_RV32_XOR:   case MI_RV32_XORI:  case MI_RV32_SLL:   case MI_RV32_SLLI:
+        case MI_RV32_SRL:   case MI_RV32_SRLI:  case MI_RV32_SRA:   case MI_RV32_SRAI:
+        case MI_RV32_SLT:   case MI_RV32_SLTI:  case MI_RV32_SLTU:  case MI_RV32_SLTIU: {
+            const RvAluDesc *d = rv_alu_desc(ins->op);
+            const char *mn = (ins->width == 4u && d->mn32w) ? d->mn32w : d->mn64;
+            if (d->is_imm) {
+                fprintf(out, "\t%s %s, %s, %" PRId64 "\n", mn,
+                        gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), ins->ops[2].u.imm);
+            } else {
+                fprintf(out, "\t%s %s, %s, %s\n", mn,
+                        gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
+            }
+            if ((ins->op == MI_RV32_ADD || ins->op == MI_RV32_ADDI) &&
+                ctx->cur_blk == 0u && !mf->omit_fp && mf->local_frame_size > 0u &&
                 pir_asm_obj_format(target) != PIR_OBJ_COFF) {
                 if (!ctx->cfi_sp_emitted && ins->ops[0].u.preg == RV32_SP && ins->ops[1].u.preg == RV32_SP) {
                     fprintf(out, "\t.cfi_def_cfa_offset %" PRIu64 "\n", mf->local_frame_size);
@@ -247,128 +236,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 }
             }
             return;
-
-        case MI_RV32_ADDI:
-            fprintf(out, "\t%s %s, %s, %" PRId64 "\n", (ins->width == 4u) ? "addiw" : "addi",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), ins->ops[2].u.imm);
-            if (ctx->cur_blk == 0u && !mf->omit_fp && mf->local_frame_size > 0u &&
-                pir_asm_obj_format(target) != PIR_OBJ_COFF) {
-                if (!ctx->cfi_sp_emitted && ins->ops[0].u.preg == RV32_SP && ins->ops[1].u.preg == RV32_SP) {
-                    fprintf(out, "\t.cfi_def_cfa_offset %" PRIu64 "\n", mf->local_frame_size);
-                    ctx->cfi_sp_emitted = true;
-                } else if (!ctx->cfi_fp_emitted && ins->ops[0].u.preg == RV32_S0 && ins->ops[1].u.preg == RV32_SP) {
-                    fputs("\t.cfi_def_cfa s0, 0\n", out);
-                    ctx->cfi_fp_emitted = true;
-                }
-            }
-            return;
-
-        case MI_RV32_SUB:
-            fprintf(out, "\t%s %s, %s, %s\n", (ins->width == 4u) ? "subw" : "sub",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-
-        case MI_RV32_MUL:
-            fprintf(out, "\t%s %s, %s, %s\n", (ins->width == 4u) ? "mulw" : "mul",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-
-        case MI_RV32_MULH:
-            fprintf(out, "\tmulh %s, %s, %s\n",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-
-        case MI_RV32_MULHU:
-            fprintf(out, "\tmulhu %s, %s, %s\n",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-
-        case MI_RV32_DIV:
-            fprintf(out, "\t%s %s, %s, %s\n", (ins->width == 4u) ? "divw" : "div",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-
-        case MI_RV32_DIVU:
-            fprintf(out, "\t%s %s, %s, %s\n", (ins->width == 4u) ? "divuw" : "divu",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-
-        case MI_RV32_REM:
-            fprintf(out, "\t%s %s, %s, %s\n", (ins->width == 4u) ? "remw" : "rem",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-
-        case MI_RV32_REMU:
-            fprintf(out, "\t%s %s, %s, %s\n", (ins->width == 4u) ? "remuw" : "remu",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-
-        case MI_RV32_AND:
-            fprintf(out, "\tand %s, %s, %s\n",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-        case MI_RV32_ANDI:
-            fprintf(out, "\tandi %s, %s, %" PRId64 "\n",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), ins->ops[2].u.imm);
-            return;
-        case MI_RV32_OR:
-            fprintf(out, "\tor %s, %s, %s\n",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-        case MI_RV32_ORI:
-            fprintf(out, "\tori %s, %s, %" PRId64 "\n",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), ins->ops[2].u.imm);
-            return;
-        case MI_RV32_XOR:
-            fprintf(out, "\txor %s, %s, %s\n",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-        case MI_RV32_XORI:
-            fprintf(out, "\txori %s, %s, %" PRId64 "\n",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), ins->ops[2].u.imm);
-            return;
-
-        case MI_RV32_SLL:
-            fprintf(out, "\t%s %s, %s, %s\n", (ins->width == 4u) ? "sllw" : "sll",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-        case MI_RV32_SLLI:
-            fprintf(out, "\t%s %s, %s, %" PRId64 "\n", (ins->width == 4u) ? "slliw" : "slli",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), ins->ops[2].u.imm);
-            return;
-        case MI_RV32_SRL:
-            fprintf(out, "\t%s %s, %s, %s\n", (ins->width == 4u) ? "srlw" : "srl",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-        case MI_RV32_SRLI:
-            fprintf(out, "\t%s %s, %s, %" PRId64 "\n", (ins->width == 4u) ? "srliw" : "srli",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), ins->ops[2].u.imm);
-            return;
-        case MI_RV32_SRA:
-            fprintf(out, "\t%s %s, %s, %s\n", (ins->width == 4u) ? "sraw" : "sra",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-        case MI_RV32_SRAI:
-            fprintf(out, "\t%s %s, %s, %" PRId64 "\n", (ins->width == 4u) ? "sraiw" : "srai",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), ins->ops[2].u.imm);
-            return;
-
-        case MI_RV32_SLT:
-            fprintf(out, "\tslt %s, %s, %s\n",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-        case MI_RV32_SLTI:
-            fprintf(out, "\tslti %s, %s, %" PRId64 "\n",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), ins->ops[2].u.imm);
-            return;
-        case MI_RV32_SLTU:
-            fprintf(out, "\tsltu %s, %s, %s\n",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
-            return;
-        case MI_RV32_SLTIU:
-            fprintf(out, "\tsltiu %s, %s, %" PRId64 "\n",
-                    gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), ins->ops[2].u.imm);
-            return;
+        }
         case MI_RV32_SEQZ:
             fprintf(out, "\tseqz %s, %s\n", gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg));
             return;
@@ -399,43 +267,34 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         case MI_RV32_FADD:
         case MI_RV32_FSUB:
         case MI_RV32_FMUL:
-        case MI_RV32_FDIV: {
+        case MI_RV32_FDIV:
             if (ins->op == MI_RV32_FADD && ins->op_count == 4u) {
-                const char *fmn = (ins->aux_id == 2u) ? "fmsub"
-                                : (ins->aux_id == 3u) ? "fnmsub"
-                                : (ins->aux_id == 4u) ? "fnmadd" : "fmadd";
-                fprintf(out, "\t%s.%c %s, %s, %s, %s\n", fmn, (ins->width == 4u) ? 's' : 'd',
+                fprintf(out, "\t%s.%c %s, %s, %s, %s\n", rv_fma_mnem(ins->aux_id),
+                        (ins->width == 4u) ? 's' : 'd',
                         fp_name(ins->ops[0].u.preg), fp_name(ins->ops[1].u.preg),
                         fp_name(ins->ops[2].u.preg), fp_name(ins->ops[3].u.preg));
                 return;
             }
-            const char *mn = (ins->op == MI_RV32_FADD) ? "fadd"
-                           : (ins->op == MI_RV32_FSUB) ? "fsub"
-                           : (ins->op == MI_RV32_FMUL) ? "fmul" : "fdiv";
-            fprintf(out, "\t%s.%c %s, %s, %s\n", mn, (ins->width == 4u) ? 's' : 'd',
+            fprintf(out, "\t%s.%c %s, %s, %s\n", rv_fp_op_mnem(ins->op),
+                    (ins->width == 4u) ? 's' : 'd',
                     fp_name(ins->ops[0].u.preg), fp_name(ins->ops[1].u.preg), fp_name(ins->ops[2].u.preg));
             return;
-        }
 
         case MI_RV32_FNEG:
         case MI_RV32_FABS:
-        case MI_RV32_FSQRT: {
-            const char *mn = (ins->op == MI_RV32_FNEG) ? "fneg"
-                           : (ins->op == MI_RV32_FABS) ? "fabs" : "fsqrt";
-            fprintf(out, "\t%s.%c %s, %s\n", mn, (ins->width == 4u) ? 's' : 'd',
+        case MI_RV32_FSQRT:
+            fprintf(out, "\t%s.%c %s, %s\n", rv_fp_op_mnem(ins->op),
+                    (ins->width == 4u) ? 's' : 'd',
                     fp_name(ins->ops[0].u.preg), fp_name(ins->ops[1].u.preg));
             return;
-        }
 
         case MI_RV32_FEQ:
         case MI_RV32_FLT:
-        case MI_RV32_FLE: {
-            const char *mn = (ins->op == MI_RV32_FEQ) ? "feq"
-                           : (ins->op == MI_RV32_FLT) ? "flt" : "fle";
-            fprintf(out, "\t%s.%c %s, %s, %s\n", mn, (ins->width == 4u) ? 's' : 'd',
+        case MI_RV32_FLE:
+            fprintf(out, "\t%s.%c %s, %s, %s\n", rv_fp_op_mnem(ins->op),
+                    (ins->width == 4u) ? 's' : 'd',
                     gp_name(ins->ops[0].u.preg), fp_name(ins->ops[1].u.preg), fp_name(ins->ops[2].u.preg));
             return;
-        }
 
         case MI_RV32_FCVT_S_D:
             fprintf(out, "\tfcvt.s.d %s, %s\n", fp_name(ins->ops[0].u.preg), fp_name(ins->ops[1].u.preg));
@@ -465,17 +324,12 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             return;
         }
 
-        case MI_RV32_FENCE:
+        case MI_RV32_FENCE: {
             rv64_vstate_reset(&ctx->vstate);
-            switch ((PirMemOrder)ins->aux_id) {
-                case PIR_ORDER_ACQUIRE: fputs("\tfence r, rw\n", out); break;
-                case PIR_ORDER_RELEASE: fputs("\tfence rw, w\n", out); break;
-                case PIR_ORDER_NONE:
-                case PIR_ORDER_RELAXED: break;
-                case PIR_ORDER_ACQ_REL:
-                case PIR_ORDER_SEQ_CST: fputs("\tfence rw, rw\n", out); break;
-            }
+            const char *fs = rv_fence_str((PirMemOrder)ins->aux_id);
+            if (fs) fputs(fs, out);
             return;
+        }
 
         case MI_RV32_ATOMIC_RMW: {
             rv64_vstate_reset(&ctx->vstate);
@@ -516,15 +370,11 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 fprintf(out, "\tsrlw a5, %s, %s\n", d, t_sh);
                 fprintf(out, "\tli a6, %u\n", raw_mask);
                 fprintf(out, "\tand a5, a5, a6\n");
-                switch (rop) {
-                    case PIR_RMW_XCHG: fprintf(out, "\tmv a7, %s\n", v); break;
-                    case PIR_RMW_ADD:  fprintf(out, "\taddw a7, a5, %s\n", v); break;
-                    case PIR_RMW_SUB:  fprintf(out, "\tsubw a7, a5, %s\n", v); break;
-                    case PIR_RMW_AND:  fprintf(out, "\tand a7, a5, %s\n", v); break;
-                    case PIR_RMW_OR:   fprintf(out, "\tor a7, a5, %s\n", v); break;
-                    case PIR_RMW_XOR:  fprintf(out, "\txor a7, a5, %s\n", v); break;
-                    case PIR_RMW_NAND: case PIR_RMW_MIN_S: case PIR_RMW_MIN_U:
-                    case PIR_RMW_MAX_S: case PIR_RMW_MAX_U: break;
+                if (rop == PIR_RMW_XCHG) {
+                    fprintf(out, "\tmv a7, %s\n", v);
+                } else {
+                    const char *rmn = rv_rmw_alu_mnem(rop, true);
+                    if (rmn) fprintf(out, "\t%s a7, a5, %s\n", rmn, v);
                 }
                 fprintf(out, "\tand a7, a7, a6\n");
                 fprintf(out, "\tsllw a7, a7, %s\n", t_sh);
@@ -1166,17 +1016,9 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             uint32_t rhs = rv64_vnum(ins->ops[2].u.preg);
             uint32_t vl  = pir_isel_vec_arr_lanes(ins->arr);
             uint32_t sew = (uint32_t)pir_isel_vec_arr_elem_bytes(ins->arr) * 8u;
-            const char *mn = (ins->op == MI_VEC_ADD)  ? "vadd.vv"
-                           : (ins->op == MI_VEC_SUB)  ? "vsub.vv"
-                           : (ins->op == MI_VEC_MUL)  ? "vmul.vv"
-                           : (ins->op == MI_VEC_SHL)  ? "vsll.vv"
-                           : (ins->op == MI_VEC_SHR)  ? "vsrl.vv"
-                           : (ins->op == MI_VEC_SAR)  ? "vsra.vv"
-                           : (ins->op == MI_VEC_FADD) ? "vfadd.vv"
-                           : (ins->op == MI_VEC_FSUB) ? "vfsub.vv"
-                           : (ins->op == MI_VEC_FMUL) ? "vfmul.vv" : "vfdiv.vv";
+            Rv64VecBinopDesc bd = rv64_vec_binop_desc(ins->op);
             emit_vsetvl(ctx, vl, sew, false, false, MREG_NONE);
-            fprintf(out, "\t%s %s, %s, %s\n", mn,
+            fprintf(out, "\t%s %s, %s, %s\n", bd.mnem,
                     vec_name_raw(vd), vec_name_raw(lhs), vec_name_raw(rhs));
             return;
         }
@@ -1228,28 +1070,13 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             uint32_t vd  = rv64_vnum(ins->ops[0].u.preg);
             uint32_t lhs = rv64_vnum(ins->ops[1].u.preg);
             uint32_t rhs = rv64_vnum(ins->ops[2].u.preg);
-            MCond cc     = ins->ops[3].u.cond;
             uint32_t vl  = pir_isel_vec_arr_lanes(ins->arr);
             uint32_t sew = (uint32_t)pir_isel_vec_arr_elem_bytes(ins->arr) * 8u;
-            const char *mn = "vmseq.vv";
-            bool swap = false;
-            switch ((unsigned)cc) {
-                case MCOND_EQ: mn = "vmseq.vv";  break;
-                case MCOND_NE: mn = "vmsne.vv";  break;
-                case MCOND_LT: mn = "vmslt.vv";  break;
-                case MCOND_LE: mn = "vmsle.vv";  break;
-                case MCOND_GT: mn = "vmslt.vv";  swap = true; break;
-                case MCOND_GE: mn = "vmsle.vv";  swap = true; break;
-                case MCOND_CC: mn = "vmsltu.vv"; break;
-                case MCOND_LS: mn = "vmsleu.vv"; break;
-                case MCOND_HI: mn = "vmsltu.vv"; swap = true; break;
-                case MCOND_CS: mn = "vmsleu.vv"; swap = true; break;
-                default:       mn = "vmseq.vv";  break;
-            }
-            uint32_t a = swap ? rhs : lhs;
-            uint32_t b = swap ? lhs : rhs;
+            Rv64VecCmpDesc cd = rv64_vec_icmp_desc(ins->ops[3].u.cond);
+            uint32_t a = cd.swap ? rhs : lhs;
+            uint32_t b = cd.swap ? lhs : rhs;
             emit_vsetvl(ctx, vl, sew, false, false, MREG_NONE);
-            fprintf(out, "\t%s v0, %s, %s\n", mn, vec_name_raw(a), vec_name_raw(b));
+            fprintf(out, "\t%s v0, %s, %s\n", cd.mnem, vec_name_raw(a), vec_name_raw(b));
             fprintf(out, "\tvmv.v.i %s, 0\n", vec_name_raw(vd));
             fprintf(out, "\tvmerge.vim %s, %s, -1, v0\n", vec_name_raw(vd), vec_name_raw(vd));
             return;
@@ -1283,25 +1110,11 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 uint32_t vl  = pir_isel_vec_arr_lanes(ins->arr);
                 uint32_t eb  = pir_isel_vec_arr_elem_bytes(ins->arr);
                 bool mf2     = (eb * vl == 8u);
-                const char *mn = "vmseq.vv";
-                bool swap = false;
-                switch ((unsigned)cc) {
-                    case MCOND_EQ: mn = "vmseq.vv";  break;
-                    case MCOND_NE: mn = "vmsne.vv";  break;
-                    case MCOND_LT: mn = "vmslt.vv";  break;
-                    case MCOND_LE: mn = "vmsle.vv";  break;
-                    case MCOND_GT: mn = "vmslt.vv";  swap = true; break;
-                    case MCOND_GE: mn = "vmsle.vv";  swap = true; break;
-                    case MCOND_CC: mn = "vmsltu.vv"; break;
-                    case MCOND_LS: mn = "vmsleu.vv"; break;
-                    case MCOND_HI: mn = "vmsltu.vv"; swap = true; break;
-                    case MCOND_CS: mn = "vmsleu.vv"; swap = true; break;
-                    default:       mn = "vmseq.vv";  break;
-                }
-                uint32_t a = swap ? rhs : lhs;
-                uint32_t b = swap ? lhs : rhs;
+                Rv64VecCmpDesc cd = rv64_vec_icmp_desc(cc);
+                uint32_t a = cd.swap ? rhs : lhs;
+                uint32_t b = cd.swap ? lhs : rhs;
                 emit_vsetvl(ctx, vl, eb * 8u, mf2, false, MREG_NONE);
-                fprintf(out, "\t%s v0, %s, %s\n", mn, vec_name_raw(a), vec_name_raw(b));
+                fprintf(out, "\t%s v0, %s, %s\n", cd.mnem, vec_name_raw(a), vec_name_raw(b));
                 fprintf(out, "\tvmerge.vvm %s, %s, %s, v0\n",
                         vec_name_raw(dst), vec_name_raw(fv), vec_name_raw(tv));
                 return;
@@ -1382,35 +1195,14 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 return;
             }
 
-            const char *mn = "vmfeq.vv";
-            bool swap = false;
-            bool inv  = false;
-            if (!unord) {
-                switch ((unsigned)cc) {
-                    case MCOND_EQ: mn = "vmfeq.vv"; break;
-                    case MCOND_LT: mn = "vmflt.vv"; break;
-                    case MCOND_LE: mn = "vmfle.vv"; break;
-                    case MCOND_GT: mn = "vmflt.vv"; swap = true; break;
-                    case MCOND_GE: mn = "vmfle.vv"; swap = true; break;
-                    default:       mn = "vmfeq.vv"; break;
-                }
-            } else {
-                switch ((unsigned)cc) {
-                    case MCOND_NE: mn = "vmfne.vv"; break;
-                    case MCOND_LT: mn = "vmfle.vv"; swap = true; inv = true; break; /* !OGE */
-                    case MCOND_LE: mn = "vmflt.vv"; swap = true; inv = true; break; /* !OGT */
-                    case MCOND_GT: mn = "vmfle.vv"; inv = true; break;              /* !OLE */
-                    case MCOND_GE: mn = "vmflt.vv"; inv = true; break;              /* !OLT */
-                    default:       mn = "vmfne.vv"; break;
-                }
-            }
-            uint32_t a = swap ? rhs : lhs;
-            uint32_t b = swap ? lhs : rhs;
+            Rv64VecCmpDesc cd = rv64_vec_fcmp_desc(cc, unord);
+            uint32_t a = cd.swap ? rhs : lhs;
+            uint32_t b = cd.swap ? lhs : rhs;
             emit_vsetvl(ctx, vl, sew, false, false, MREG_NONE);
-            fprintf(out, "\t%s v0, %s, %s\n", mn, vec_name_raw(a), vec_name_raw(b));
-            fprintf(out, "\tvmv.v.i %s, %d\n", vec_name_raw(vd), inv ? -1 : 0);
+            fprintf(out, "\t%s v0, %s, %s\n", cd.mnem, vec_name_raw(a), vec_name_raw(b));
+            fprintf(out, "\tvmv.v.i %s, %d\n", vec_name_raw(vd), cd.inv ? -1 : 0);
             fprintf(out, "\tvmerge.vim %s, %s, %d, v0\n",
-                    vec_name_raw(vd), vec_name_raw(vd), inv ? 0 : -1);
+                    vec_name_raw(vd), vec_name_raw(vd), cd.inv ? 0 : -1);
             return;
         }
 

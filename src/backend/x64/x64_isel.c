@@ -1994,16 +1994,6 @@ static void emit_scalar_uitofp(X64ISelCtx *c, MVReg dst, MVReg src, PirType src_
     c->cur_mblk = done_blk;
 }
 
-static uint64_t f64_bits_to_fp_bits(uint64_t f64_bits, uint8_t fw) {
-    if (fw == 8u) return f64_bits;
-    double d = 0.0;
-    memcpy(&d, &f64_bits, 8u);
-    float fv = (float)d;
-    uint32_t fb = 0u;
-    memcpy(&fb, &fv, 4u);
-    return (uint64_t)fb;
-}
-
 static void emit_scalar_fptoi(X64ISelCtx *c, MVReg dst, MVReg src, PirType src_ty,
                               PirType dst_ty, bool is_signed, uint32_t flags, uint32_t loc) {
     bool is_f64    = (src_ty.u.scalar == PIR_SCALAR_F64);
@@ -2014,12 +2004,10 @@ static void emit_scalar_fptoi(X64ISelCtx *c, MVReg dst, MVReg src, PirType src_t
     MOpcode cvt    = is_f64 ? MI_X64_CVTTSD2SI : MI_X64_CVTTSS2SI;
 
     PirFptoiMode   mode = pir_isel_fptoi_mode(flags);
-    PirFptoiBounds b    = pir_isel_fptoi_bounds(is_signed, dst_mb);
-    /* For f32 -> signed i32, -2147483649.0 rounds to -2147483648.0f (-2^31), so use strict `<`. */
-    bool lo_use_lt      = b.lo_use_lt || (!is_f64 && is_signed && dst_mb == 4u);
-    uint64_t lo_fp_bits = f64_bits_to_fp_bits(b.lo_f64_bits, fw);
-    uint64_t hi_fp_bits = f64_bits_to_fp_bits(b.hi_f64_bits, fw);
-    MCond lo_cc         = lo_use_lt ? MCOND_CC : MCOND_LS;
+    PirFptoiBounds b    = pir_isel_fptoi_bounds_for_src(is_signed, dst_mb, is_f64);
+    uint64_t lo_fp_bits = b.lo_f64_bits;
+    uint64_t hi_fp_bits = b.hi_f64_bits;
+    MCond lo_cc         = b.lo_use_lt ? MCOND_CC : MCOND_LS;
 
     if (mode == PIR_FPTOI_TRAP) {
         /* Trap on NaN, trunc(src) < min_val, or trunc(src) >= hi_excl_bound. */
@@ -2097,7 +2085,7 @@ static void emit_scalar_fptoi(X64ISelCtx *c, MVReg dst, MVReg src, PirType src_t
         uint32_t done_blk = (sat_done != MBLOCK_NONE) ? sat_done : mfunc_new_block(c->mf, "f2u_done");
 
         MVReg p63 = new_fp(c, fw);
-        emit_imm_fp(c, p63, f64_bits_to_fp_bits(pir_isel_fptoi_bounds(true, 8u).hi_f64_bits, fw), fw, loc);
+        emit_imm_fp(c, p63, pir_isel_fptoi_bounds_for_src(true, 8u, is_f64).hi_f64_bits, fw, loc);
         emit(c, minst_make_2(ucomi, fw, loc, mop_vreg_use(src), mop_vreg_use(p63)));
         emit(c, minst_make_2(MI_X64_JCC, 4u, loc, mop_cond(MCOND_CS), mop_block(big_blk)));
         emit(c, minst_make_1(MI_X64_JMP, 4u, loc, mop_block(sm_blk)));

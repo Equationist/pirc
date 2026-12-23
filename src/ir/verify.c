@@ -121,20 +121,46 @@ static SwitchU128 switch_to_u128(uint64_t hi, uint64_t lo, bool is_neg, uint32_t
     return r;
 }
 
+enum {
+    SYM_INFO_IDX_MASK = 0x07FFFFFFu, /* Low 27 bits: global index */
+    SYM_INFO_HAS_GLOB = 1u << 27,    /* Entry is (or aliases) a global */
+    SYM_INFO_IS_FUNC  = 1u << 28,    /* Entry is (or aliases) a function */
+    SYM_INFO_IS_TLS   = 1u << 29,    /* Entry is (or aliases) a TLS global */
+    SYM_INFO_IS_DEF   = 1u << 30,    /* Entry is a defined func or non-extern global */
+    SYM_INFO_GLOB_DEF = 1u << 31     /* Entry has a non-extern global index recorded */
+};
+
 typedef struct {
     const PirModule     *mod;
     PirVerifyMode        mode;
     const PirTargetSpec *target;
     PirDiag             *diag;
-    PirSymSet            ref_syms;
-    PirSymSet            tls_syms;
-    PirSymSet            func_syms;
-    PirSymMap            glob_idx;
+    PirSymMap            sym_info;   /* Consolidated map: symbol -> packed flags + global idx */
     PirSymSet            elf_secs;
     PirSymSet            macho_zf_secs;
     PirFileId           *sorted_fids;
     uint32_t             sorted_fids_len;
 } Verifier;
+
+static uint32_t sym_info_slot(PirSymMap *m, const char *key, bool *existed) {
+    if (m->cap == 0u || m->len >= m->cap / 2u) {
+        pir_symmap_grow(m);
+    }
+    uint32_t mask = m->cap - 1u;
+    uint32_t idx  = pir_fnv1a_str(key) & mask;
+    while (m->keys[idx]) {
+        if (strcmp(m->keys[idx], key) == 0) {
+            *existed = true;
+            return idx;
+        }
+        idx = (idx + 1u) & mask;
+    }
+    m->keys[idx] = key;
+    m->vals[idx] = 0u;
+    m->len++;
+    *existed = false;
+    return idx;
+}
 
 static const char *type_str(const PirModule *mod, PirType ty, char *buf, size_t n) {
     switch (ty.kind) {
@@ -162,8 +188,34 @@ static const char *type_str(const PirModule *mod, PirType ty, char *buf, size_t 
     return "?";
 }
 
-static bool has_symbol(const Verifier *v, const char *name) {
-    return pir_symset_contains(&v->ref_syms, name);
+static bool resolve_sym_addrspace(const Verifier *v, const PirOperand *op, uint16_t *out_as) {
+    if (!op || op->kind != PIR_OPER_SYM || !op->u.sym.name) return false;
+    const char *name = op->u.sym.name;
+    if (op->u.sym.id != PIR_INVALID_ID) {
+        if (op->u.sym.is_func) {
+            if (op->u.sym.id < v->mod->funcs.len) {
+                const char *fn_name = v->mod->funcs.data[op->u.sym.id].name;
+                if (fn_name && (fn_name == name || strcmp(fn_name, name) == 0)) {
+                    if (out_as) *out_as = 0u;
+                    return true;
+                }
+            }
+        } else if (op->u.sym.id < v->mod->globals.len) {
+            const PirGlobal *g = &v->mod->globals.data[op->u.sym.id];
+            if (g->name && (g->name == name || strcmp(g->name, name) == 0)) {
+                if (out_as) *out_as = g->addrspace;
+                return true;
+            }
+        }
+    }
+    uint32_t info = 0u;
+    if (!pir_symmap_get(&v->sym_info, name, &info)) return false;
+    if (out_as) {
+        uint32_t gid = info & SYM_INFO_IDX_MASK;
+        *out_as = ((info & SYM_INFO_HAS_GLOB) != 0u && gid < v->mod->globals.len)
+                  ? v->mod->globals.data[gid].addrspace : 0u;
+    }
+    return true;
 }
 
 static bool check_lir_type(Verifier *v, PirType ty, uint32_t line, const char *ctx) {
@@ -539,15 +591,9 @@ static bool is_idx_int(const PirTargetSpec *target, PirType t) {
 }
 
 static PirType sym_ptr_type(const Verifier *v, const PirOperand *op) {
-    if (!op || op->kind != PIR_OPER_SYM || !op->u.sym.name) {
-        return pir_type_scalar(PIR_SCALAR_PTR);
-    }
-    if (!op->u.sym.is_func && op->u.sym.id < v->mod->globals.len) {
-        return pir_type_ptr_as(v->mod->globals.data[op->u.sym.id].addrspace);
-    }
-    uint32_t gid = 0u;
-    if (pir_symmap_get(&v->glob_idx, op->u.sym.name, &gid) && gid < v->mod->globals.len) {
-        return pir_type_ptr_as(v->mod->globals.data[gid].addrspace);
+    uint16_t as = 0u;
+    if (resolve_sym_addrspace(v, op, &as)) {
+        return pir_type_ptr_as(as);
     }
     return pir_type_scalar(PIR_SCALAR_PTR);
 }
@@ -587,110 +633,34 @@ static uint32_t popcount_u32(uint32_t x) {
 static void check_flags(Verifier *v, const PirInst *inst) {
     uint32_t f = inst->flags;
     if (f == PIR_FLAG_NONE) return;
-    uint32_t allowed = PIR_FLAG_NONE;
-    switch (inst->op) {
-        case PIR_OP_ADD: case PIR_OP_SUB: case PIR_OP_MUL:
-            allowed = PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U |
-                      PIR_FLAG_UNSAFE_S | PIR_FLAG_UNSAFE_U;
-            if ((f & ~allowed) != 0u) {
-                pir_diag_error(v->diag, inst->src_line, 0u,
-                               "invalid semantic flag for integer add/sub/mul");
-                return;
-            }
-            /* Allowed combinations: single flag, or [unsafe_s, unsafe_u]. */
-            if (popcount_u32(f) > 1u && f != (PIR_FLAG_UNSAFE_S | PIR_FLAG_UNSAFE_U)) {
-                pir_diag_error(v->diag, inst->src_line, 0u,
-                               "conflicting semantic flags on add/sub/mul");
-            }
-            if (v->mode == PIR_VERIFY_LIR && v->target && !v->target->caps.has_trap_arith &&
-                (f & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) != 0u) {
-                pir_diag_error(v->diag, inst->src_line, 0u,
-                               "LIR target does not support trapping add/sub/mul flags");
-            }
+    uint32_t allowed = (uint32_t)pir_op_info(inst->op)->allowed_flags;
+    if (inst->op == PIR_OP_ADD || inst->op == PIR_OP_SUB || inst->op == PIR_OP_MUL) {
+        if ((f & ~allowed) != 0u) {
+            pir_diag_error(v->diag, inst->src_line, 0u,
+                           "invalid semantic flag for integer add/sub/mul");
             return;
-        case PIR_OP_DIV_S: case PIR_OP_REM_S:
-            allowed = PIR_FLAG_WRAP | PIR_FLAG_UNSAFE;
-            break;
-        case PIR_OP_DIV_U: case PIR_OP_REM_U:
-            allowed = PIR_FLAG_UNSAFE;
-            break;
-        case PIR_OP_SHL: case PIR_OP_SHR: case PIR_OP_SAR:
-            allowed = PIR_FLAG_TRAP | PIR_FLAG_UNSAFE;
-            if (v->mode == PIR_VERIFY_LIR && v->target && !v->target->caps.has_trap_arith &&
-                (f & PIR_FLAG_TRAP) != 0u) {
-                pir_diag_error(v->diag, inst->src_line, 0u,
-                               "LIR target does not support [trap] on shifts");
-            }
-            break;
-        case PIR_OP_CLZ: case PIR_OP_CTZ:
-            allowed = PIR_FLAG_NONZERO;
-            break;
-        case PIR_OP_FADD: case PIR_OP_FSUB: case PIR_OP_FMUL: case PIR_OP_FDIV:
-        case PIR_OP_FSQRT: case PIR_OP_FMA:
-            allowed = PIR_FLAG_FAST;
-            break;
-        case PIR_OP_FPTOSI: case PIR_OP_FPTOUI:
-            allowed = PIR_FLAG_TRAP | PIR_FLAG_UNSAFE;
-            if (v->mode == PIR_VERIFY_LIR && v->target && !v->target->caps.has_trap_arith &&
-                (f & PIR_FLAG_TRAP) != 0u) {
-                pir_diag_error(v->diag, inst->src_line, 0u,
-                               "LIR target does not support [trap] on fptosi/fptoui");
-            }
-            break;
-        case PIR_OP_PTR_ADD:
-            allowed = PIR_FLAG_INBOUNDS;
-            break;
-        case PIR_OP_LOAD: case PIR_OP_STORE:
-        case PIR_OP_MEMCPY: case PIR_OP_MEMMOVE: case PIR_OP_MEMSET:
-            allowed = PIR_FLAG_VOLATILE;
-            break;
-        case PIR_OP_CALL: case PIR_OP_CALL_INDIRECT:
-        case PIR_OP_TAILCALL: case PIR_OP_TAILCALL_INDIRECT:
-            allowed = PIR_FLAG_NOUNWIND;
-            break;
-        case PIR_OP_CONST: case PIR_OP_COPY: case PIR_OP_ADDR:
-        case PIR_OP_ADD_OVF_S: case PIR_OP_ADD_OVF_U:
-        case PIR_OP_SUB_OVF_S: case PIR_OP_SUB_OVF_U:
-        case PIR_OP_MUL_OVF_S: case PIR_OP_MUL_OVF_U:
-        case PIR_OP_MUL_WIDE_U: case PIR_OP_MUL_WIDE_S:
-        case PIR_OP_ADD_CARRY: case PIR_OP_SUB_BORROW:
-        case PIR_OP_AND: case PIR_OP_OR: case PIR_OP_XOR:
-        case PIR_OP_NEG: case PIR_OP_NOT: case PIR_OP_ABS:
-        case PIR_OP_MIN_S: case PIR_OP_MIN_U: case PIR_OP_MAX_S: case PIR_OP_MAX_U:
-        case PIR_OP_ADD_SAT_S: case PIR_OP_ADD_SAT_U:
-        case PIR_OP_SUB_SAT_S: case PIR_OP_SUB_SAT_U:
-        case PIR_OP_ROTL: case PIR_OP_ROTR:
-        case PIR_OP_POPCNT: case PIR_OP_BSWAP: case PIR_OP_BITREV:
-        case PIR_OP_FNEG: case PIR_OP_FABS: case PIR_OP_FMIN: case PIR_OP_FMAX:
-        case PIR_OP_FLOOR: case PIR_OP_CEIL: case PIR_OP_FTRUNC: case PIR_OP_ROUND:
-        case PIR_OP_CMP_EQ: case PIR_OP_CMP_NE:
-        case PIR_OP_CMP_LT_S: case PIR_OP_CMP_LT_U: case PIR_OP_CMP_LE_S: case PIR_OP_CMP_LE_U:
-        case PIR_OP_CMP_GT_S: case PIR_OP_CMP_GT_U: case PIR_OP_CMP_GE_S: case PIR_OP_CMP_GE_U:
-        case PIR_OP_FCMP_OEQ: case PIR_OP_FCMP_ONE: case PIR_OP_FCMP_OLT:
-        case PIR_OP_FCMP_OLE: case PIR_OP_FCMP_OGT: case PIR_OP_FCMP_OGE:
-        case PIR_OP_FCMP_UEQ: case PIR_OP_FCMP_UNE: case PIR_OP_FCMP_ULT:
-        case PIR_OP_FCMP_ULE: case PIR_OP_FCMP_UGT: case PIR_OP_FCMP_UGE:
-        case PIR_OP_SELECT:
-        case PIR_OP_ZEXT: case PIR_OP_SEXT: case PIR_OP_TRUNC:
-        case PIR_OP_ICVT_S: case PIR_OP_ICVT_U:
-        case PIR_OP_SITOFP: case PIR_OP_UITOFP:
-        case PIR_OP_FPEXT: case PIR_OP_FPTRUNC: case PIR_OP_BITCAST:
-        case PIR_OP_PTRTOINT: case PIR_OP_INTTOPTR: case PIR_OP_ADDRSPACECAST:
-        case PIR_OP_SPLAT: case PIR_OP_EXTRACT: case PIR_OP_INSERT: case PIR_OP_SHUFFLE:
-        case PIR_OP_ALLOCA: case PIR_OP_ALLOCA_PTR: case PIR_OP_ALLOCA_DYN:
-        case PIR_OP_STACKSAVE: case PIR_OP_STACKRESTORE:
-        case PIR_OP_FIELD_PTR: case PIR_OP_ELEM_PTR:
-        case PIR_OP_ATOMIC_LOAD: case PIR_OP_ATOMIC_STORE:
-        case PIR_OP_ATOMIC_RMW: case PIR_OP_ATOMIC_CMPXCHG: case PIR_OP_FENCE:
-        case PIR_OP_VA_START: case PIR_OP_VA_ARG: case PIR_OP_VA_ARG_BUF:
-        case PIR_OP_VA_COPY: case PIR_OP_VA_END:
-        case PIR_OP_JMP: case PIR_OP_BR: case PIR_OP_SWITCH:
-        case PIR_OP_INVOKE: case PIR_OP_INVOKE_INDIRECT: case PIR_OP_RESUME:
-        case PIR_OP_RET: case PIR_OP_TRAP: case PIR_OP_UNREACHABLE:
-        case PIR_OP_TRAP_IF:
-        case PIR_OP_DBG_DECLARE: case PIR_OP_DBG_VALUE:
-            allowed = PIR_FLAG_NONE;
-            break;
+        }
+        /* Allowed combinations: single flag, or [unsafe_s, unsafe_u]. */
+        if (popcount_u32(f) > 1u && f != (PIR_FLAG_UNSAFE_S | PIR_FLAG_UNSAFE_U)) {
+            pir_diag_error(v->diag, inst->src_line, 0u,
+                           "conflicting semantic flags on add/sub/mul");
+        }
+        if (v->mode == PIR_VERIFY_LIR && v->target && !v->target->caps.has_trap_arith &&
+            (f & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) != 0u) {
+            pir_diag_error(v->diag, inst->src_line, 0u,
+                           "LIR target does not support trapping add/sub/mul flags");
+        }
+        return;
+    }
+    if (v->mode == PIR_VERIFY_LIR && v->target && !v->target->caps.has_trap_arith &&
+        (f & PIR_FLAG_TRAP) != 0u) {
+        if (inst->op == PIR_OP_SHL || inst->op == PIR_OP_SHR || inst->op == PIR_OP_SAR) {
+            pir_diag_error(v->diag, inst->src_line, 0u,
+                           "LIR target does not support [trap] on shifts");
+        } else if (inst->op == PIR_OP_FPTOSI || inst->op == PIR_OP_FPTOUI) {
+            pir_diag_error(v->diag, inst->src_line, 0u,
+                           "LIR target does not support [trap] on fptosi/fptoui");
+        }
     }
     if ((f & ~allowed) != 0u) {
         pir_diag_error(v->diag, inst->src_line, 0u, "invalid semantic flag for opcode");
@@ -1073,17 +1043,15 @@ static void check_operand_kind_and_type(Verifier *v, const PirFunction *fn,
         } else if (op->has_explicit_type && !pir_type_eq(op->type, expected)) {
             pir_diag_error(v->diag, line, 0u, "symbol operand explicit type mismatch in %s", ctx);
         }
-        if (!op->u.sym.name || !has_symbol(v, op->u.sym.name)) {
+        uint16_t sym_as = 0u;
+        if (!resolve_sym_addrspace(v, op, &sym_as)) {
             pir_diag_error(v->diag, line, 0u, "undefined symbol '@%s' in %s",
                            op->u.sym.name ? op->u.sym.name : "?", ctx);
-        } else if (is_ptr_type(expected)) {
-            PirType st = sym_ptr_type(v, op);
-            if (st.addrspace != expected.addrspace) {
-                pir_diag_error(v->diag, line, 0u,
-                               "symbol '@%s' address space mismatch (expected ptr(%u), got ptr(%u)) in %s",
-                               op->u.sym.name, (unsigned)expected.addrspace,
-                               (unsigned)st.addrspace, ctx);
-            }
+        } else if (is_ptr_type(expected) && sym_as != expected.addrspace) {
+            pir_diag_error(v->diag, line, 0u,
+                           "symbol '@%s' address space mismatch (expected ptr(%u), got ptr(%u)) in %s",
+                           op->u.sym.name, (unsigned)expected.addrspace,
+                           (unsigned)sym_as, ctx);
         }
     } else if (op->kind == PIR_OPER_UNDEF) {
         if (expected.kind != PIR_TYPE_SCALAR && expected.kind != PIR_TYPE_VECTOR) {
@@ -1380,17 +1348,19 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             }
             break;
 
-        case PIR_OP_ADDR:
+        case PIR_OP_ADDR: {
             check_result_count(v, inst, 1u);
             check_op_count(v, inst, 1u);
-            if (inst->operand_count == 1u && (inst->operands[0].kind != PIR_OPER_SYM ||
-                !has_symbol(v, inst->operands[0].u.sym.name))) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "addr requires defined @symbol");
-            } else if (inst->operand_count == 1u) {
-                PirType exp_ptr = sym_ptr_type(v, &inst->operands[0]);
-                check_result_type(v, fn, inst, 0u, exp_ptr, "addr");
+            if (inst->operand_count == 1u) {
+                uint16_t sym_as = 0u;
+                if (!resolve_sym_addrspace(v, &inst->operands[0], &sym_as)) {
+                    pir_diag_error(v->diag, inst->src_line, 0u, "addr requires defined @symbol");
+                } else {
+                    check_result_type(v, fn, inst, 0u, pir_type_ptr_as(sym_as), "addr");
+                }
             }
             break;
+        }
 
         case PIR_OP_ADD: case PIR_OP_SUB: case PIR_OP_MUL:
         case PIR_OP_DIV_S: case PIR_OP_DIV_U: case PIR_OP_REM_S: case PIR_OP_REM_U:
@@ -2758,8 +2728,14 @@ static void verify_function(Verifier *v, const PirFunction *fn) {
     }
 
     /* Check block label uniqueness, params, terminators, and record instruction positions. */
-    uint32_t   *inst_pos = (uint32_t *)malloc((fn->insts.len + 1u) * sizeof(uint32_t));
-    PirBlockId *inst_blk = (PirBlockId *)malloc((fn->insts.len + 1u) * sizeof(PirBlockId));
+    uint32_t   stack_pos[128];
+    PirBlockId stack_blk[128];
+    uint32_t   *inst_pos = (fn->insts.len < 128u)
+                           ? stack_pos
+                           : (uint32_t *)malloc((fn->insts.len + 1u) * sizeof(uint32_t));
+    PirBlockId *inst_blk = (fn->insts.len < 128u)
+                           ? stack_blk
+                           : (PirBlockId *)malloc((fn->insts.len + 1u) * sizeof(PirBlockId));
     if (!inst_pos || !inst_blk) abort();
     for (uint32_t i = 0u; i <= fn->insts.len; ++i) {
         inst_pos[i] = PIR_INVALID_ID;
@@ -2847,6 +2823,37 @@ static void verify_function(Verifier *v, const PirFunction *fn) {
             }
             verify_inst(v, fn, inst);
         }
+    }
+
+    /* Fast-path single-block functions: skip CFG + dominator tree construction. */
+    if (fn->blocks.len == 1u) {
+        const PirBlock *blk0 = &fn->blocks.data[0];
+        bool entry_has_pred = false;
+        for (uint32_t j = 0u; j < blk0->insts.len; ++j) {
+            if (blk0->insts.data[j] >= fn->insts.len) continue;
+            const PirInst *inst = &fn->insts.data[blk0->insts.data[j]];
+            for (uint32_t k = 0u; k < inst->operand_count; ++k) {
+                check_dom_operand(v, fn, NULL, 0u, j, inst_pos, inst_blk,
+                                  &inst->operands[k], inst->src_line);
+            }
+            uint32_t nt = pir_inst_target_count(inst);
+            for (uint32_t ti = 0u; ti < nt; ++ti) {
+                const PirBranchTarget *bt = pir_inst_target_const(inst, ti);
+                if (bt->target == 0u) entry_has_pred = true;
+                for (uint32_t k = 0u; k < bt->arg_count; ++k) {
+                    check_dom_operand(v, fn, NULL, 0u, j, inst_pos, inst_blk,
+                                      &bt->args[k], inst->src_line);
+                }
+            }
+        }
+        if (entry_has_pred) {
+            pir_diag_error(v->diag, blk0->src_line, 0u,
+                           "entry block '.%s' cannot have predecessors", blk0->label);
+        }
+        pir_symset_destroy(&blk_syms);
+        if (inst_blk != stack_blk) free(inst_blk);
+        if (inst_pos != stack_pos) free(inst_pos);
+        return;
     }
 
     /* Build CFG & Dominators and verify strict SSA dominance. */
@@ -2950,8 +2957,8 @@ static void verify_function(Verifier *v, const PirFunction *fn) {
     pir_dom_destroy(&dom);
     pir_cfg_destroy(&cfg);
     pir_symset_destroy(&blk_syms);
-    free(inst_blk);
-    free(inst_pos);
+    if (inst_blk != stack_blk) free(inst_blk);
+    if (inst_pos != stack_pos) free(inst_pos);
 }
 
 static void verify_scalar_global_item(Verifier *v, const PirGlobal *g, PirScalarType sk,
@@ -3330,32 +3337,35 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
     v.mode   = mode;
     v.target = target;
     v.diag   = diag;
-    pir_symset_init(&v.ref_syms, mod->globals.len + mod->funcs.len + mod->aliases.len + 1u);
-    pir_symset_init(&v.func_syms, mod->funcs.len + mod->aliases.len + 1u);
-    pir_symmap_init(&v.glob_idx, mod->globals.len + mod->aliases.len + 1u);
+    pir_symmap_init(&v.sym_info, mod->globals.len + mod->funcs.len + mod->aliases.len + 1u);
     pir_symset_init(&v.elf_secs, 16u);
     pir_symset_init(&v.macho_zf_secs, 8u);
     PIR_VEC(char *) macho_zf_bufs = {0};
-    for (uint32_t i = 0u; i < mod->aliases.len; ++i) {
-        pir_symset_insert(&v.ref_syms, mod->aliases.data[i].name);
-    }
     for (uint32_t i = 0u; i < mod->globals.len; ++i) {
-        if (mod->globals.data[i].linkage != PIR_LINK_EXTERN) {
-            pir_symmap_put_if_absent(&v.glob_idx, mod->globals.data[i].name, i);
+        const PirGlobal *g = &mod->globals.data[i];
+        if (g->name) {
+            bool existed = false;
+            uint32_t slot = sym_info_slot(&v.sym_info, g->name, &existed);
+            uint32_t cur  = existed ? v.sym_info.vals[slot] : 0u;
+            bool is_def   = (g->linkage != PIR_LINK_EXTERN);
+            if (g->seg == PIR_GSEG_TLS) cur |= SYM_INFO_IS_TLS;
+            if (is_def) {
+                if ((cur & SYM_INFO_GLOB_DEF) == 0u) {
+                    cur = (cur & ~SYM_INFO_IDX_MASK) | (i & SYM_INFO_IDX_MASK) |
+                          SYM_INFO_HAS_GLOB | SYM_INFO_GLOB_DEF;
+                }
+                cur |= SYM_INFO_IS_DEF;
+            } else if ((cur & SYM_INFO_HAS_GLOB) == 0u) {
+                cur = (cur & ~SYM_INFO_IDX_MASK) | (i & SYM_INFO_IDX_MASK) | SYM_INFO_HAS_GLOB;
+            }
+            v.sym_info.vals[slot] = cur;
         }
-    }
-    for (uint32_t i = 0u; i < mod->globals.len; ++i) {
-        pir_symset_insert(&v.ref_syms, mod->globals.data[i].name);
-        pir_symmap_put_if_absent(&v.glob_idx, mod->globals.data[i].name, i);
-        if (mod->globals.data[i].seg == PIR_GSEG_TLS) {
-            pir_symset_insert(&v.tls_syms, mod->globals.data[i].name);
-        }
-        if (mod->globals.data[i].section) {
-            pir_symset_insert(&v.elf_secs, mod->globals.data[i].section);
+        if (g->section) {
+            pir_symset_insert(&v.elf_secs, g->section);
             if (target && target->os == PIR_OS_MACOS &&
-                pir_target_section_is_nobits(target, mod->globals.data[i].section)) {
+                pir_target_section_is_nobits(target, g->section)) {
                 char key[40];
-                if (pir_target_macho_seg_sec_key(mod->globals.data[i].section, key, sizeof(key))) {
+                if (pir_target_macho_seg_sec_key(g->section, key, sizeof(key))) {
                     size_t klen = strlen(key) + 1u;
                     char *kcopy = (char *)malloc(klen);
                     if (!kcopy) abort();
@@ -3367,26 +3377,30 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
         }
     }
     for (uint32_t i = 0u; i < mod->funcs.len; ++i) {
-        pir_symset_insert(&v.ref_syms, mod->funcs.data[i].name);
-        pir_symset_insert(&v.func_syms, mod->funcs.data[i].name);
-        if (mod->funcs.data[i].section) {
-            pir_symset_insert(&v.elf_secs, mod->funcs.data[i].section);
+        const PirFunction *fn = &mod->funcs.data[i];
+        if (fn->name) {
+            bool existed = false;
+            uint32_t slot = sym_info_slot(&v.sym_info, fn->name, &existed);
+            v.sym_info.vals[slot] |= SYM_INFO_IS_FUNC | (fn->is_defined ? SYM_INFO_IS_DEF : 0u);
+        }
+        if (fn->section) {
+            pir_symset_insert(&v.elf_secs, fn->section);
         }
     }
     for (uint32_t i = 0u; i < mod->aliases.len; ++i) {
         const char *aname = mod->aliases.data[i].name;
         const char *atgt  = mod->aliases.data[i].target;
-        if (!aname || !atgt) continue;
-        if (pir_symset_contains(&v.tls_syms, atgt)) {
-            pir_symset_insert(&v.tls_syms, aname);
+        if (!aname) continue;
+        uint32_t tinfo = 0u;
+        if (atgt) (void)pir_symmap_get(&v.sym_info, atgt, &tinfo);
+        bool existed = false;
+        uint32_t slot = sym_info_slot(&v.sym_info, aname, &existed);
+        uint32_t cur  = existed ? v.sym_info.vals[slot] : 0u;
+        cur |= (tinfo & (SYM_INFO_IS_TLS | SYM_INFO_IS_FUNC));
+        if ((cur & SYM_INFO_HAS_GLOB) == 0u && (tinfo & SYM_INFO_HAS_GLOB) != 0u) {
+            cur = (cur & ~SYM_INFO_IDX_MASK) | (tinfo & SYM_INFO_IDX_MASK) | SYM_INFO_HAS_GLOB;
         }
-        if (pir_symset_contains(&v.func_syms, atgt)) {
-            pir_symset_insert(&v.func_syms, aname);
-        }
-        uint32_t gid = 0u;
-        if (pir_symmap_get(&v.glob_idx, atgt, &gid)) {
-            pir_symmap_put_if_absent(&v.glob_idx, aname, gid);
-        }
+        v.sym_info.vals[slot] = cur;
     }
 
     if (mod->target_triple && strcmp(mod->target_triple, "generic") != 0 && !target) {
@@ -3596,27 +3610,7 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
                                        "vector global '@%s' expects %u lane initializers, got %u",
                                        g->name, lanes, g->item_count);
                     }
-                    if (!g->has_type && g->has_extern_type) {
-            PirType et = g->extern_type;
-            if (et.kind == PIR_TYPE_SCALAR && et.u.scalar == PIR_SCALAR_VOID) {
-                pir_diag_error(diag, g->src_line, 0u, "global '@%s' cannot have type void", g->name);
-            } else if (et.kind == PIR_TYPE_SCALAR && et.u.scalar == PIR_SCALAR_VALIST) {
-                pir_diag_error(diag, g->src_line, 0u, "global '@%s' cannot have type va_list", g->name);
-            } else if (et.kind == PIR_TYPE_VECTOR && et.u.vec == PIR_VEC_NONE) {
-                pir_diag_error(diag, g->src_line, 0u, "global '@%s' cannot have invalid vector type", g->name);
-            } else if (et.kind == PIR_TYPE_NAMED_AGG) {
-                if (et.u.agg_id >= mod->agg_types.len) {
-                    pir_diag_error(diag, g->src_line, 0u,
-                                   "global '@%s' references unknown aggregate type", g->name);
-                } else if (agg_acyclic[et.u.agg_id] &&
-                           agg_contains_valist_rec(mod, et, vl_cache, 0u)) {
-                    pir_diag_error(diag, g->src_line, 0u,
-                                   "global '@%s' aggregate type cannot contain va_list", g->name);
-                }
-            }
-            check_lir_type(&v, et, g->src_line, "global");
-        }
-        for (uint32_t k = 0u; k < g->item_count; ++k) {
+                    for (uint32_t k = 0u; k < g->item_count; ++k) {
                         PirGlobalItemKind ik = g->items[k].kind;
                         if (ik == PIR_GITEM_ZERO) {
                             pir_diag_error(diag, g->src_line, 0u,
@@ -3677,27 +3671,7 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
             uint64_t total_bytes = 0u;
             uint64_t max_sz = max_obj_bytes(target);
             uint8_t ptr_b = target ? target->ptr_bytes : 8u;
-            if (!g->has_type && g->has_extern_type) {
-            PirType et = g->extern_type;
-            if (et.kind == PIR_TYPE_SCALAR && et.u.scalar == PIR_SCALAR_VOID) {
-                pir_diag_error(diag, g->src_line, 0u, "global '@%s' cannot have type void", g->name);
-            } else if (et.kind == PIR_TYPE_SCALAR && et.u.scalar == PIR_SCALAR_VALIST) {
-                pir_diag_error(diag, g->src_line, 0u, "global '@%s' cannot have type va_list", g->name);
-            } else if (et.kind == PIR_TYPE_VECTOR && et.u.vec == PIR_VEC_NONE) {
-                pir_diag_error(diag, g->src_line, 0u, "global '@%s' cannot have invalid vector type", g->name);
-            } else if (et.kind == PIR_TYPE_NAMED_AGG) {
-                if (et.u.agg_id >= mod->agg_types.len) {
-                    pir_diag_error(diag, g->src_line, 0u,
-                                   "global '@%s' references unknown aggregate type", g->name);
-                } else if (agg_acyclic[et.u.agg_id] &&
-                           agg_contains_valist_rec(mod, et, vl_cache, 0u)) {
-                    pir_diag_error(diag, g->src_line, 0u,
-                                   "global '@%s' aggregate type cannot contain va_list", g->name);
-                }
-            }
-            check_lir_type(&v, et, g->src_line, "global");
-        }
-        for (uint32_t k = 0u; k < g->item_count; ++k) {
+            for (uint32_t k = 0u; k < g->item_count; ++k) {
                 const PirGlobalItem *gi = &g->items[k];
                 PirGlobalItemKind ik = gi->kind;
                 uint64_t item_sz = 0u;
@@ -3766,28 +3740,30 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
         for (uint32_t k = 0u; k < g->item_count; ++k) {
             if (g->items[k].kind == PIR_GITEM_RELOC || g->items[k].kind == PIR_GITEM_REL32) {
                 const char *rname = g->items[k].sym_name;
-                if (!has_symbol(&v, rname)) {
+                uint32_t rinfo = 0u;
+                if (!pir_symmap_get(&v.sym_info, rname, &rinfo)) {
                     pir_diag_error(diag, g->src_line, 0u,
                                    "global '@%s' references undefined symbol '@%s'",
                                    g->name, rname);
-                } else if (pir_symset_contains(&v.tls_syms, rname)) {
+                } else if ((rinfo & SYM_INFO_IS_TLS) != 0u) {
                     pir_diag_error(diag, g->src_line, 0u,
                                    "global '@%s' cannot take static address of tls global '@%s'",
                                    g->name, rname);
                 } else if (g->items[k].kind == PIR_GITEM_RELOC &&
                            v.target && v.target->forbids_func_reloc_offset && g->items[k].sym_offset != 0 &&
-                           pir_symset_contains(&v.func_syms, rname)) {
+                           (rinfo & SYM_INFO_IS_FUNC) != 0u) {
                     pir_diag_error(diag, g->src_line, 0u,
                                    "global '@%s': target forbids nonzero offset on function pointer relocation '@%s'",
                                    g->name, rname);
                 }
                 if (g->items[k].kind == PIR_GITEM_REL32) {
                     const char *bname = g->items[k].rel_base;
-                    if (!has_symbol(&v, bname)) {
+                    uint32_t binfo = 0u;
+                    if (!pir_symmap_get(&v.sym_info, bname, &binfo)) {
                         pir_diag_error(diag, g->src_line, 0u,
                                        "global '@%s' rel32 base references undefined symbol '@%s'",
                                        g->name, bname);
-                    } else if (pir_symset_contains(&v.tls_syms, bname)) {
+                    } else if ((binfo & SYM_INFO_IS_TLS) != 0u) {
                         pir_diag_error(diag, g->src_line, 0u,
                                        "global '@%s' rel32 base cannot reference tls global '@%s'",
                                        g->name, bname);
@@ -3996,33 +3972,19 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
     pir_symset_destroy(&dbg_names);
 
     /* Aliases: unique name, non-extern linkage, target must be a defined symbol in this module. */
-    if (mod->aliases.len > 0u) {
-        PirSymSet def_syms;
-        pir_symset_init(&def_syms, mod->funcs.len + mod->globals.len + 1u);
-        for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
-            if (mod->funcs.data[fi].is_defined) {
-                pir_symset_insert(&def_syms, mod->funcs.data[fi].name);
-            }
+    for (uint32_t i = 0u; i < mod->aliases.len; ++i) {
+        const PirAlias *al = &mod->aliases.data[i];
+        check_unique_linker_symbol(&v, al->name, al->src_line, &seen, &seen_emitted, &seen_raw_u);
+        check_elf_symbol_name(&v, al->name, al->linkage, al->src_line);
+        if (al->linkage == PIR_LINK_EXTERN) {
+            pir_diag_error(diag, al->src_line, 0u, "alias '@%s' cannot have extern linkage", al->name);
         }
-        for (uint32_t gi = 0u; gi < mod->globals.len; ++gi) {
-            if (mod->globals.data[gi].linkage != PIR_LINK_EXTERN) {
-                pir_symset_insert(&def_syms, mod->globals.data[gi].name);
-            }
+        uint32_t tinfo = 0u;
+        if (!pir_symmap_get(&v.sym_info, al->target, &tinfo) || (tinfo & SYM_INFO_IS_DEF) == 0u) {
+            pir_diag_error(diag, al->src_line, 0u,
+                           "alias '@%s' target '@%s' must be a defined function or global in the same module",
+                           al->name, al->target);
         }
-        for (uint32_t i = 0u; i < mod->aliases.len; ++i) {
-            const PirAlias *al = &mod->aliases.data[i];
-            check_unique_linker_symbol(&v, al->name, al->src_line, &seen, &seen_emitted, &seen_raw_u);
-            check_elf_symbol_name(&v, al->name, al->linkage, al->src_line);
-            if (al->linkage == PIR_LINK_EXTERN) {
-                pir_diag_error(diag, al->src_line, 0u, "alias '@%s' cannot have extern linkage", al->name);
-            }
-            if (!pir_symset_contains(&def_syms, al->target)) {
-                pir_diag_error(diag, al->src_line, 0u,
-                               "alias '@%s' target '@%s' must be a defined function or global in the same module",
-                               al->name, al->target);
-            }
-        }
-        pir_symset_destroy(&def_syms);
     }
 
     free(vl_cache);
@@ -4059,9 +4021,6 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
     }
     PIR_VEC_FREE(&macho_zf_bufs);
     pir_symset_destroy(&v.elf_secs);
-    pir_symmap_destroy(&v.glob_idx);
-    pir_symset_destroy(&v.func_syms);
-    pir_symset_destroy(&v.tls_syms);
-    pir_symset_destroy(&v.ref_syms);
+    pir_symmap_destroy(&v.sym_info);
     return !pir_diag_has_errors(diag);
 }

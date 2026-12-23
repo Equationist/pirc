@@ -809,13 +809,42 @@ static bool sroa_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
     uint32_t nvals = fn->values.len;
     if (nvals == 0u || fn->blocks.len == 0u) return false;
 
+    /* Fast pre-scan: require at least one small entry alloca AND at least one stdlib memcpy/memmove. */
+    bool has_small_alloca = false;
+    const PirBlock *entry = &fn->blocks.data[0];
+    for (uint32_t j = 0u; j < entry->insts.len; ++j) {
+        const PirInst *ins = &fn->insts.data[entry->insts.data[j]];
+        if (ins->op == PIR_OP_ALLOCA_PTR && ins->results[0] < nvals &&
+            ins->imm_u64 > 0u && ins->imm_u64 <= 64u) {
+            has_small_alloca = true;
+            break;
+        }
+    }
+    if (!has_small_alloca) return false;
+
+    bool has_mem_call = false;
+    for (uint32_t b = 0u; b < fn->blocks.len && !has_mem_call; ++b) {
+        const PirBlock *blk = &fn->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+            if (ins->op == PIR_OP_CALL && ins->results[0] == PIR_INVALID_ID &&
+                ins->unwind_lpad_id == 0u && ins->operand_count == 4u) {
+                PirStdlibMemKind mk = pir_call_stdlib_mem_kind(mod, ins);
+                if (mk == PIR_STDLIB_MEM_MEMCPY || mk == PIR_STDLIB_MEM_MEMMOVE) {
+                    has_mem_call = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (!has_mem_call) return false;
+
     int32_t *val_alloc = (int32_t *)malloc(nvals * sizeof(int32_t));
     int64_t *val_off   = (int64_t *)calloc(nvals, sizeof(int64_t));
     if (!val_alloc || !val_off) abort();
     for (uint32_t v = 0u; v < nvals; ++v) val_alloc[v] = -1;
 
     uint32_t nallocas = 0u;
-    const PirBlock *entry = &fn->blocks.data[0];
     for (uint32_t j = 0u; j < entry->insts.len; ++j) {
         const PirInst *ins = &fn->insts.data[entry->insts.data[j]];
         if (ins->op == PIR_OP_ALLOCA_PTR && ins->results[0] < nvals &&
@@ -823,11 +852,6 @@ static bool sroa_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
             val_alloc[ins->results[0]] = (int32_t)nallocas++;
             val_off[ins->results[0]]   = 0;
         }
-    }
-    if (nallocas == 0u) {
-        free(val_off);
-        free(val_alloc);
-        return false;
     }
     for (uint32_t pass = 0u; pass < 4u; ++pass) {
         bool changed = false;
@@ -2130,6 +2154,18 @@ static bool run_sroa(PirModule *mod, PirFunction *fn, uint8_t ptr_bytes,
 
 bool pir_opt_mem2reg_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *target, bool o3) {
     if (fn->blocks.len == 0u) return false;
+
+    bool has_entry_alloca = false;
+    {
+        const PirBlock *eb = &fn->blocks.data[0];
+        for (uint32_t j = 0u; j < eb->insts.len; ++j) {
+            if (fn->insts.data[eb->insts.data[j]].op == PIR_OP_ALLOCA_PTR) {
+                has_entry_alloca = true;
+                break;
+            }
+        }
+    }
+    if (!has_entry_alloca) return false;
 
     bool has_rt = pir_fn_has_returns_twice(mod, fn);
 

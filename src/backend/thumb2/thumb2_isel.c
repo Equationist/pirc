@@ -11,8 +11,10 @@
  */
 
 #include "analysis/cfg.h"
+#include "backend/asm_common.h"
 #include "backend/backend.h"
 #include "backend/isel_common.h"
+#include "backend/thumb2/arm_common.h"
 #include "lower/lower.h"
 #include "opt/opt.h"
 #include "target/target.h"
@@ -198,34 +200,12 @@ static bool t2_has_dsp(const PirTargetSpec *target) {
            pir_arm_effective_isa(target) == PIR_ARM_ISA_V7EM;
 }
 
-static bool t2_isel_is_mod_imm(uint32_t v) {
-    if (v <= 0xFFu) return true;
-    if ((v & 0xFF00FF00u) == 0u && (v & 0xFFu) == ((v >> 16u) & 0xFFu)) return true;
-    if ((v & 0x00FF00FFu) == 0u && ((v >> 8u) & 0xFFu) == ((v >> 24u) & 0xFFu)) return true;
-    uint32_t b = v & 0xFFu;
-    if (v == (b | (b << 8u) | (b << 16u) | (b << 24u))) return true;
-    uint32_t clz = 0u;
-    for (uint32_t bit = 31u; bit > 0u; --bit) {
-        if ((v & (UINT32_C(1) << bit)) != 0u) break;
-        clz++;
-    }
-    return clz <= 23u && (v & ~(UINT32_C(0xFF000000) >> clz)) == 0u;
-}
-
-static bool arm32_isel_is_imm12(uint32_t v) {
-    for (uint32_t rot = 0u; rot < 32u; rot += 2u) {
-        uint32_t r = (rot == 0u) ? v : ((v << rot) | (v >> (32u - rot)));
-        if (r <= 0xFFu) return true;
-    }
-    return false;
-}
-
 static bool t2_can_inline_cmp_imm(const PirTargetSpec *target, uint32_t imm) {
     if (target->arch == PIR_ARCH_THUMB2) {
-        return t2_isel_is_mod_imm(imm) || (imm != 0u && t2_isel_is_mod_imm(0u - imm));
+        return t2_is_mod_imm(imm) || (imm != 0u && t2_is_mod_imm(0u - imm));
     }
     if (target->arch == PIR_ARCH_ARM32) {
-        return arm32_isel_is_imm12(imm) || (imm != 0u && arm32_isel_is_imm12(0u - imm));
+        return arm32_is_imm12(imm) || (imm != 0u && arm32_is_imm12(0u - imm));
     }
     return true; /* Thumb-1 emit_t1_cmp_imm explicitly avoids d/tv/fv */
 }
@@ -472,9 +452,9 @@ static bool t2_try_mod_imm_select_arm(const T2ISelCtx *c, const PirOperand *op, 
     uint32_t imm = 0u;
     if (!t2_eval_const_u32(c, op, &imm)) return false;
     if (c->target->arch == PIR_ARCH_ARM32) {
-        if (!arm32_isel_is_imm12(imm) && !arm32_isel_is_imm12(~imm)) return false;
+        if (!arm32_is_imm12(imm) && !arm32_is_imm12(~imm)) return false;
     } else {
-        if (!t2_isel_is_mod_imm(imm)) return false;
+        if (!t2_is_mod_imm(imm)) return false;
     }
     if (out_imm) *out_imm = imm;
     return true;
@@ -503,8 +483,8 @@ static bool t2_match_and_shr_bit1(const T2ISelCtx *c, const PirInst *an,
         !(sh->flags & PIR_FLAG_TRAP) && t2_val_width(sh->ty) == 4u &&
         sh->operand_count == 2u && t2_eval_const_u32(c, &sh->operands[1], &lsb) &&
         lsb >= 1u && lsb <= 31u &&
-        (c->target->arch == PIR_ARCH_ARM32 ? arm32_isel_is_imm12(1u << lsb)
-                                           : t2_isel_is_mod_imm(1u << lsb))) {
+        (c->target->arch == PIR_ARCH_ARM32 ? arm32_is_imm12(1u << lsb)
+                                           : t2_is_mod_imm(1u << lsb))) {
         if (out_x)      *out_x      = sh->operands[0];
         if (out_bit)    *out_bit    = lsb;
         if (out_sh_iid) *out_sh_iid = siid;
@@ -1015,9 +995,9 @@ static bool t2_match_tst_cmp_select(const T2ISelCtx *c, uint32_t cur_blk,
                     (m_imm & (~0u << (32u - sh_k))) == 0u) {
                     uint32_t nm = m_imm << sh_k;
                     bool nm_ok = (c->target->arch == PIR_ARCH_THUMB2)
-                                 ? t2_isel_is_mod_imm(nm)
+                                 ? t2_is_mod_imm(nm)
                                  : (c->target->arch == PIR_ARCH_ARM32)
-                                   ? arm32_isel_is_imm12(nm)
+                                   ? arm32_is_imm12(nm)
                                    : ((nm & (nm - 1u)) == 0u || nm <= 255u);
                     if (nm_ok) {
                         lhs_op    = *arm_op;
@@ -1031,9 +1011,9 @@ static bool t2_match_tst_cmp_select(const T2ISelCtx *c, uint32_t cur_blk,
     }
 
     if (c->target->arch == PIR_ARCH_THUMB2) {
-        if (!use_imm || !t2_isel_is_mod_imm(final_imm)) return false;
+        if (!use_imm || !t2_is_mod_imm(final_imm)) return false;
     } else if (c->target->arch == PIR_ARCH_ARM32) {
-        if (use_imm && !arm32_isel_is_imm12(final_imm)) return false;
+        if (use_imm && !arm32_is_imm12(final_imm)) return false;
     } else {
         /* Thumb-1: inline immediate only if single-bit power-of-2 (1-insn lsls->N) or <= 255. */
         if (use_imm && final_imm > 255u && !(final_imm != 0u && (final_imm & (final_imm - 1u)) == 0u)) {
@@ -1872,20 +1852,6 @@ static bool t2_oper_eq(const PirOperand *a, const PirOperand *b) {
     return false;
 }
 
-static MCond t2_invert_mcond(MCond cc) {
-    if (cc == MCOND_EQ) return MCOND_NE;
-    if (cc == MCOND_NE) return MCOND_EQ;
-    if (cc == MCOND_CS) return MCOND_CC;
-    if (cc == MCOND_CC) return MCOND_CS;
-    if (cc == MCOND_HI) return MCOND_LS;
-    if (cc == MCOND_LS) return MCOND_HI;
-    if (cc == MCOND_GE) return MCOND_LT;
-    if (cc == MCOND_LT) return MCOND_GE;
-    if (cc == MCOND_GT) return MCOND_LE;
-    if (cc == MCOND_LE) return MCOND_GT;
-    return cc;
-}
-
 static bool t2_match_cmp64_order(PirOpcode hi_op, PirOpcode lo_op,
                                  MCond *out_cc, bool *out_signed, bool *out_swap) {
     *out_swap = false;
@@ -2043,12 +2009,12 @@ static bool t2_match_cmp64(T2ISelCtx *c, uint32_t b, PirInstId root_iid, bool co
         lc->operands[1].kind == PIR_OPER_IMM_INT && hc->operands[1].kind == PIR_OPER_IMM_INT) {
         uint32_t lv = pir_isel_eval_imm_u32(&lc->operands[1]);
         uint32_t hv = pir_isel_eval_imm_u32(&hc->operands[1]);
-        if (lv < 0xFFFFFFFFu && t2_isel_is_mod_imm(lv + 1u) && t2_isel_is_mod_imm(hv)) {
+        if (lv < 0xFFFFFFFFu && t2_is_mod_imm(lv + 1u) && t2_is_mod_imm(hv)) {
             if (out_alo) *out_alo = lc->operands[0];
             if (out_blo) *out_blo = pir_op_imm_i((uint64_t)(lv + 1u), false, lc->operands[1].type);
             if (out_ahi) *out_ahi = hc->operands[0];
             if (out_bhi) *out_bhi = hc->operands[1];
-            if (out_cc)     *out_cc     = t2_invert_mcond(cc);
+            if (out_cc)     *out_cc     = pir_asm_invert_cond(cc);
             if (out_signed) *out_signed = true;
             return true;
         }
@@ -2123,7 +2089,7 @@ static bool t2_match_cmp64_br(T2ISelCtx *c, uint32_t b, PirInstId cond_iid, bool
                     c->inst_fused[cond_iid] = 1u;
                     if (ext_iid != PIR_INVALID_ID) c->inst_fused[ext_iid] = 1u;
                 }
-                if (invert && out_cc) *out_cc = t2_invert_mcond(*out_cc);
+                if (invert && out_cc) *out_cc = pir_asm_invert_cond(*out_cc);
                 return true;
             }
         }
@@ -3207,8 +3173,8 @@ static void t2_analyze_fusion(T2ISelCtx *c) {
                 PirInstId ub_shr = PIR_INVALID_ID, ub_tr = PIR_INVALID_ID;
                 if (t2_match_ubfx(c, inst, &ub_src, &ub_lsb, &ub_w, &ub_shr, &ub_tr) &&
                     !(inst->op == PIR_OP_AND && ub_w == 1u &&
-                      (c->target->arch == PIR_ARCH_ARM32 ? arm32_isel_is_imm12(1u << ub_lsb)
-                                                         : t2_isel_is_mod_imm(1u << ub_lsb)) &&
+                      (c->target->arch == PIR_ARCH_ARM32 ? arm32_is_imm12(1u << ub_lsb)
+                                                         : t2_is_mod_imm(1u << ub_lsb)) &&
                       t2_and_bit1_prefers_tst(c, b, j, inst->results[0]))) {
                     c->is_fusion_root[iid] = 3u;
                     bool tr_ok = true;
@@ -5211,7 +5177,7 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
                         if (c->target->arch == PIR_ARCH_THUMB1) {
                             blo_is_imm = (imm <= 7u);
                         } else {
-                            blo_is_imm = t2_isel_is_mod_imm(imm);
+                            blo_is_imm = t2_is_mod_imm(imm);
                         }
                         if (blo_is_imm) {
                             blo_op = mop_imm((int64_t)(int32_t)imm);
@@ -5331,7 +5297,7 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
                 uint32_t raw_lhs = 0u;
                 if (!is_add && (c->target->arch == PIR_ARCH_THUMB2 || c->target->arch == PIR_ARCH_ARM32) &&
                     t2_eval_const_u32(c, &inst->operands[0], &raw_lhs) &&
-                    t2_isel_is_mod_imm(raw_lhs)) {
+                    t2_is_mod_imm(raw_lhs)) {
                     MVReg rhs = mat_op(c, &inst->operands[1], loc);
                     MInst rsb = minst_make_3(MI_T2_ADDI, 4u, loc,
                         mop_vreg_def(dst), mop_vreg_use(rhs), mop_imm((int64_t)(uint64_t)raw_lhs));
@@ -6602,10 +6568,10 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
                         bool is_t1 = (c->target->arch == PIR_ARCH_THUMB1);
                         bool blo_imm = (o_blo.kind == PIR_OPER_IMM_INT &&
                                         (is_t1 ? (pir_isel_eval_imm_u32(&o_blo) <= 255u)
-                                               : t2_isel_is_mod_imm(pir_isel_eval_imm_u32(&o_blo))));
+                                               : t2_is_mod_imm(pir_isel_eval_imm_u32(&o_blo))));
                         bool bhi_imm = (o_bhi.kind == PIR_OPER_IMM_INT &&
                                         (is_t1 ? (pir_isel_eval_imm_u32(&o_bhi) <= 255u)
-                                               : t2_isel_is_mod_imm(pir_isel_eval_imm_u32(&o_bhi))));
+                                               : t2_is_mod_imm(pir_isel_eval_imm_u32(&o_bhi))));
                         MVReg alo = mat_op(c, &o_alo, loc);
                         MVReg ahi = mat_op(c, &o_ahi, loc);
                         MOperand op_blo = blo_imm
@@ -7001,10 +6967,10 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
                 bool use_imm = false;
                 bool is_t1 = (c->target->arch == PIR_ARCH_THUMB1);
                 if (t2_eval_const_u32(c, op_rhs, &imm) &&
-                    (is_t1 ? (imm <= 255u) : t2_isel_is_mod_imm(imm))) {
+                    (is_t1 ? (imm <= 255u) : t2_is_mod_imm(imm))) {
                     use_imm = true;
                 } else if (is_add && t2_eval_const_u32(c, op_lhs, &imm) &&
-                           (is_t1 ? (imm <= 255u) : t2_isel_is_mod_imm(imm))) {
+                           (is_t1 ? (imm <= 255u) : t2_is_mod_imm(imm))) {
                     op_lhs  = &inst->operands[1];
                     use_imm = true;
                 }

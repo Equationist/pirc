@@ -32,43 +32,15 @@
 #define Z_R15 15u /* Stack pointer */
 
 typedef struct {
-    uint64_t pos;
-    uint32_t target_b;
-    bool     is_ri16;
-} S390Fixup;
-
-typedef struct {
-    uint64_t bits;
-    uint8_t  width;
-    uint32_t sym_idx;
-} S390ConstLit;
-
-typedef struct {
-    const char *name;
-    int64_t     offset;
-    bool        is_tls;
-    uint32_t    sym_idx;
-} S390SymLit;
-
-typedef struct {
-    PirObj              *obj;
-    const PirTargetSpec *target;
-    uint32_t             cur_sec;
-    uint32_t             cur_fn_idx;
-    const uint32_t      *blk_redir;
-    S390Fixup           *fixups;
-    uint32_t             fix_len;
-    uint32_t             fix_cap;
-    S390ConstLit        *cpool;
-    uint32_t             cpool_len;
-    uint32_t             cpool_cap;
-    S390SymLit          *spool;
-    uint32_t             spool_len;
-    uint32_t             spool_cap;
-    bool                 use_short_cb;
+    PirObjBaseCtx   base;
+    uint32_t        cur_sec;
+    uint32_t        cur_fn_idx;
+    const uint32_t *blk_redir;
+    PirObjFixupVec  fixups;
+    PirObjConstPool cpool;
+    S390SymPool     spool;
+    bool            use_short_cb;
 } S390EncCtx;
-
-void pir_s390x_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
 
 /* ---- Register & Range Helpers ---- */
 
@@ -85,22 +57,22 @@ static uint32_t redir_blk(const S390EncCtx *ctx, uint32_t bid) {
 }
 
 static uint64_t cur_pos(const S390EncCtx *ctx) {
-    return ctx->obj->secs[ctx->cur_sec].len;
+    return ctx->base.obj->secs[ctx->cur_sec].len;
 }
 
 /* ---- Raw Big-Endian Instruction Stream Emitters ---- */
 
 static void emit16(S390EncCtx *ctx, uint16_t v) {
-    pir_obj_emit_u16_be(ctx->obj, ctx->cur_sec, v);
+    pir_obj_emit_u16_be(ctx->base.obj, ctx->cur_sec, v);
 }
 
 static void emit32(S390EncCtx *ctx, uint32_t v) {
-    pir_obj_emit_u32_be(ctx->obj, ctx->cur_sec, v);
+    pir_obj_emit_u32_be(ctx->base.obj, ctx->cur_sec, v);
 }
 
 static void emit48(S390EncCtx *ctx, uint16_t hi16, uint32_t lo32) {
-    pir_obj_emit_u16_be(ctx->obj, ctx->cur_sec, hi16);
-    pir_obj_emit_u32_be(ctx->obj, ctx->cur_sec, lo32);
+    pir_obj_emit_u16_be(ctx->base.obj, ctx->cur_sec, hi16);
+    pir_obj_emit_u32_be(ctx->base.obj, ctx->cur_sec, lo32);
 }
 
 /* ---- z/Architecture Instruction Format Encoders ---- */
@@ -255,21 +227,11 @@ static uint64_t enc_brcl_placeholder(S390EncCtx *ctx, uint32_t mask) {
 static void patch_brcl(S390EncCtx *ctx, uint64_t br_pos, uint64_t dst_pos) {
     int64_t diff = (int64_t)dst_pos - (int64_t)br_pos;
     int32_t ri32 = (int32_t)(diff / 2);
-    pir_obj_patch_u32_be(ctx->obj, ctx->cur_sec, br_pos + 2u, (uint32_t)ri32);
+    pir_obj_patch_u32_be(ctx->base.obj, ctx->cur_sec, br_pos + 2u, (uint32_t)ri32);
 }
 
 static void add_fixup(S390EncCtx *ctx, uint64_t pos, uint32_t target_b, bool is_ri16) {
-    if (ctx->fix_len == ctx->fix_cap) {
-        uint32_t nc = ctx->fix_cap ? ctx->fix_cap * 2u : 32u;
-        S390Fixup *nf = (S390Fixup *)realloc(ctx->fixups, (size_t)nc * sizeof(S390Fixup));
-        if (!nf) abort();
-        ctx->fixups  = nf;
-        ctx->fix_cap = nc;
-    }
-    ctx->fixups[ctx->fix_len].pos      = pos;
-    ctx->fixups[ctx->fix_len].target_b = target_b;
-    ctx->fixups[ctx->fix_len].is_ri16  = is_ri16;
-    ctx->fix_len++;
+    pir_obj_fixup_push(&ctx->fixups, is_ri16 ? 1u : 0u, ctx->cur_sec, pos, target_b, 0u);
 }
 
 static void enc_brcl_block(S390EncCtx *ctx, uint32_t mask, uint32_t target_b) {
@@ -300,69 +262,36 @@ static void enc_cb_ri_block(S390EncCtx *ctx, bool is_32, bool is_u,
 static void enc_lgrl_sym(S390EncCtx *ctx, uint32_t r1, uint32_t sym_idx) {
     uint64_t pos = cur_pos(ctx);
     enc_ril(ctx, 0xC4u, r1, 0x8u, 0u);
-    pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, pos + 2u, sym_idx, R_390_PC32DBL, 2);
+    pir_obj_add_elf_reloc(ctx->base.obj, ctx->cur_sec, pos + 2u, sym_idx, R_390_PC32DBL, 2);
 }
 
 static void enc_larl_sym(S390EncCtx *ctx, uint32_t r1, uint32_t sym_idx) {
     uint64_t pos = cur_pos(ctx);
     enc_ril(ctx, 0xC0u, r1, 0x0u, 0u);
-    pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, pos + 2u, sym_idx, R_390_PC32DBL, 2);
+    pir_obj_add_elf_reloc(ctx->base.obj, ctx->cur_sec, pos + 2u, sym_idx, R_390_PC32DBL, 2);
 }
 
 static void enc_brasl_sym(S390EncCtx *ctx, uint32_t r1, uint32_t sym_idx, int64_t sym_off) {
     uint64_t pos = cur_pos(ctx);
     enc_ril(ctx, 0xC0u, r1, 0x5u, 0u);
-    pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, pos + 2u, sym_idx, R_390_PC32DBL, sym_off + 2);
+    pir_obj_add_elf_reloc(ctx->base.obj, ctx->cur_sec, pos + 2u, sym_idx, R_390_PC32DBL, sym_off + 2);
 }
 
-/* ---- Per-Function Constant & Symbol Literal Pools ---- */
+/* ---- O(1) Constant & Symbol Literal Pools ---- */
 
 static uint32_t cpool_get_sym(S390EncCtx *ctx, uint64_t bits, uint8_t width) {
-    for (uint32_t i = 0u; i < ctx->cpool_len; ++i) {
-        if (ctx->cpool[i].bits == bits && ctx->cpool[i].width == width) {
-            return ctx->cpool[i].sym_idx;
-        }
-    }
-    if (ctx->cpool_len == ctx->cpool_cap) {
-        uint32_t nc = ctx->cpool_cap ? ctx->cpool_cap * 2u : 16u;
-        S390ConstLit *np = (S390ConstLit *)realloc(ctx->cpool, (size_t)nc * sizeof(S390ConstLit));
-        if (!np) abort();
-        ctx->cpool     = np;
-        ctx->cpool_cap = nc;
-    }
-    uint32_t id = ctx->cpool_len++;
-    char lname[64];
-    snprintf(lname, sizeof(lname), ".Lfc_%u_%u", ctx->cur_fn_idx, id);
-    uint32_t sym_idx = pir_obj_find_or_add_sym(ctx->obj, lname, true);
-    ctx->cpool[id].bits    = bits;
-    ctx->cpool[id].width   = width;
-    ctx->cpool[id].sym_idx = sym_idx;
-    return sym_idx;
+    return pir_obj_const_pool_intern(&ctx->cpool, ctx->base.obj, bits, width, width);
 }
 
 static uint32_t spool_get_sym(S390EncCtx *ctx, const char *name, int64_t offset, bool is_tls) {
-    for (uint32_t i = 0u; i < ctx->spool_len; ++i) {
-        if (ctx->spool[i].is_tls == is_tls && ctx->spool[i].offset == offset &&
-            strcmp(ctx->spool[i].name, name) == 0) {
-            return ctx->spool[i].sym_idx;
-        }
+    bool is_new = false;
+    uint32_t id = s390_sym_pool_intern(&ctx->spool, name, offset, is_tls, &is_new);
+    if (is_new) {
+        char lname[64];
+        snprintf(lname, sizeof(lname), ".Lsy_%u_%u", ctx->cur_fn_idx, id);
+        ctx->spool.data[id].sym_idx = pir_obj_find_or_add_sym(ctx->base.obj, lname, true);
     }
-    if (ctx->spool_len == ctx->spool_cap) {
-        uint32_t nc = ctx->spool_cap ? ctx->spool_cap * 2u : 16u;
-        S390SymLit *np = (S390SymLit *)realloc(ctx->spool, (size_t)nc * sizeof(S390SymLit));
-        if (!np) abort();
-        ctx->spool     = np;
-        ctx->spool_cap = nc;
-    }
-    uint32_t id = ctx->spool_len++;
-    char lname[64];
-    snprintf(lname, sizeof(lname), ".Lsy_%u_%u", ctx->cur_fn_idx, id);
-    uint32_t sym_idx = pir_obj_find_or_add_sym(ctx->obj, lname, true);
-    ctx->spool[id].name    = name;
-    ctx->spool[id].offset  = offset;
-    ctx->spool[id].is_tls  = is_tls;
-    ctx->spool[id].sym_idx = sym_idx;
-    return sym_idx;
+    return ctx->spool.data[id].sym_idx;
 }
 
 /* ---- Immediate & Address Helpers ---- */
@@ -474,7 +403,7 @@ static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t d      = gp_num(ins->ops[0].u.preg);
             const char *sym = ins->ops[1].u.sym.name;
             int64_t off     = ins->ops[1].u.sym.offset;
-            bool is_tls     = ins->ops[1].u.sym.is_tls && pir_os_is_elf_unix(ctx->target->os);
+            bool is_tls     = ins->ops[1].u.sym.is_tls && pir_os_is_elf_unix(ctx->base.target->os);
             if (is_tls) {
                 uint32_t lsym = spool_get_sym(ctx, sym, 0, true);
                 enc_rre(ctx, 0xB24Fu, Z_R0, 0u);                        /* ear %r0, %a0 */
@@ -561,98 +490,55 @@ static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             enc_rr(ctx, 0x07u, 15u, Z_R14);                             /* br %r14 */
             return true;
 
-        case MI_T2_LD: {
-            uint32_t d   = gp_num(ins->ops[0].u.preg);
-            int64_t imm  = 0;
-            uint32_t br  = enc_addr_r1(ctx, ins->ops[1].u.preg, ins->ops[2].u.imm, &imm);
-            uint8_t op2  = (ins->width == 1u) ? (ins->is_signed ? 0x77u /* lgb  */ : 0x90u /* llgc */)
-                         : (ins->width == 2u) ? (ins->is_signed ? 0x15u /* lgh  */ : 0x91u /* llgh */)
-                         : (ins->width == 4u) ? (ins->is_signed ? 0x14u /* lgf  */ : 0x16u /* llgf */)
-                                              : 0x04u /* lg */;
-            enc_rxy_rsy(ctx, 0xE3u, d, 0u, br, imm, op2);
-            return true;
-        }
-
+        case MI_T2_LD:
         case MI_T2_LD_IDX: {
-            uint32_t d   = gp_num(ins->ops[0].u.preg);
-            uint32_t br  = gp_num(ins->ops[1].u.preg);
-            uint32_t xr  = gp_num(ins->ops[2].u.preg);
-            int64_t disp = ins->ops[3].u.imm;
-            uint8_t op2  = (ins->width == 1u) ? (ins->is_signed ? 0x77u /* lgb  */ : 0x90u /* llgc */)
-                         : (ins->width == 2u) ? (ins->is_signed ? 0x15u /* lgh  */ : 0x91u /* llgh */)
-                         : (ins->width == 4u) ? (ins->is_signed ? 0x14u /* lgf  */ : 0x16u /* llgf */)
-                                              : 0x04u /* lg */;
-            enc_rxy_rsy(ctx, 0xE3u, d, xr, br, disp, op2);
-            return true;
-        }
-
-        case MI_T2_ST: {
-            uint32_t s   = gp_num(ins->ops[0].u.preg);
-            int64_t imm  = 0;
-            uint32_t br  = enc_addr_r1(ctx, ins->ops[1].u.preg, ins->ops[2].u.imm, &imm);
-            bool rx      = (imm >= 0 && imm <= 4095);
-            if (ins->width == 1u) {
-                if (rx) enc_rx_rs(ctx, 0x42u, s, 0u, br, (uint32_t)imm);         /* stc  */
-                else    enc_rxy_rsy(ctx, 0xE3u, s, 0u, br, imm, 0x72u);          /* stcy */
-            } else if (ins->width == 2u) {
-                if (rx) enc_rx_rs(ctx, 0x40u, s, 0u, br, (uint32_t)imm);         /* sth  */
-                else    enc_rxy_rsy(ctx, 0xE3u, s, 0u, br, imm, 0x70u);          /* sthy */
-            } else if (ins->width == 4u) {
-                if (rx) enc_rx_rs(ctx, 0x50u, s, 0u, br, (uint32_t)imm);         /* st   */
-                else    enc_rxy_rsy(ctx, 0xE3u, s, 0u, br, imm, 0x50u);          /* sty  */
+            uint32_t d = gp_num(ins->ops[0].u.preg);
+            S390LoadDesc ld = s390_load_desc(ins->width, ins->is_signed);
+            if (ins->op == MI_T2_LD) {
+                int64_t imm = 0;
+                uint32_t br = enc_addr_r1(ctx, ins->ops[1].u.preg, ins->ops[2].u.imm, &imm);
+                enc_rxy_rsy(ctx, 0xE3u, d, 0u, br, imm, ld.op2);
             } else {
-                enc_rxy_rsy(ctx, 0xE3u, s, 0u, br, imm, 0x24u);                  /* stg  */
+                enc_rxy_rsy(ctx, 0xE3u, d, gp_num(ins->ops[2].u.preg),
+                            gp_num(ins->ops[1].u.preg), ins->ops[3].u.imm, ld.op2);
             }
             return true;
         }
 
+        case MI_T2_ST:
         case MI_T2_ST_IDX: {
-            uint32_t s   = gp_num(ins->ops[0].u.preg);
-            uint32_t br  = gp_num(ins->ops[1].u.preg);
-            uint32_t xr  = gp_num(ins->ops[2].u.preg);
-            int64_t disp = ins->ops[3].u.imm;
-            bool rx      = (disp >= 0 && disp <= 4095);
-            if (ins->width == 1u) {
-                if (rx) enc_rx_rs(ctx, 0x42u, s, xr, br, (uint32_t)disp);        /* stc  */
-                else    enc_rxy_rsy(ctx, 0xE3u, s, xr, br, disp, 0x72u);         /* stcy */
-            } else if (ins->width == 2u) {
-                if (rx) enc_rx_rs(ctx, 0x40u, s, xr, br, (uint32_t)disp);        /* sth  */
-                else    enc_rxy_rsy(ctx, 0xE3u, s, xr, br, disp, 0x70u);         /* sthy */
-            } else if (ins->width == 4u) {
-                if (rx) enc_rx_rs(ctx, 0x50u, s, xr, br, (uint32_t)disp);        /* st   */
-                else    enc_rxy_rsy(ctx, 0xE3u, s, xr, br, disp, 0x50u);         /* sty  */
+            uint32_t s = gp_num(ins->ops[0].u.preg);
+            S390StoreDesc sd = s390_store_desc(ins->width);
+            uint32_t xr = 0u, br;
+            int64_t imm = 0;
+            if (ins->op == MI_T2_ST) {
+                br = enc_addr_r1(ctx, ins->ops[1].u.preg, ins->ops[2].u.imm, &imm);
             } else {
-                enc_rxy_rsy(ctx, 0xE3u, s, xr, br, disp, 0x24u);                 /* stg  */
+                br  = gp_num(ins->ops[1].u.preg);
+                xr  = gp_num(ins->ops[2].u.preg);
+                imm = ins->ops[3].u.imm;
+            }
+            if (sd.mn_rx && imm >= 0 && imm <= 4095) {
+                enc_rx_rs(ctx, sd.op_rx, s, xr, br, (uint32_t)imm);
+            } else {
+                enc_rxy_rsy(ctx, 0xE3u, s, xr, br, imm, sd.op_rxy);
             }
             return true;
         }
 
-        case MI_T2_VLD: {
-            uint32_t d   = fp_num(ins->ops[0].u.preg);
-            int64_t imm  = 0;
-            uint32_t br  = enc_addr_r1(ctx, ins->ops[1].u.preg, ins->ops[2].u.imm, &imm);
-            bool rx      = (imm >= 0 && imm <= 4095);
-            if (ins->width == 8u) {
-                if (rx) enc_rx_rs(ctx, 0x68u, d, 0u, br, (uint32_t)imm);         /* ld  */
-                else    enc_rxy_rsy(ctx, 0xEDu, d, 0u, br, imm, 0x65u);          /* ldy */
-            } else {
-                if (rx) enc_rx_rs(ctx, 0x78u, d, 0u, br, (uint32_t)imm);         /* le  */
-                else    enc_rxy_rsy(ctx, 0xEDu, d, 0u, br, imm, 0x64u);          /* ley */
-            }
-            return true;
-        }
-
+        case MI_T2_VLD:
         case MI_T2_VST: {
-            uint32_t s   = fp_num(ins->ops[0].u.preg);
-            int64_t imm  = 0;
-            uint32_t br  = enc_addr_r1(ctx, ins->ops[1].u.preg, ins->ops[2].u.imm, &imm);
-            bool rx      = (imm >= 0 && imm <= 4095);
-            if (ins->width == 8u) {
-                if (rx) enc_rx_rs(ctx, 0x60u, s, 0u, br, (uint32_t)imm);         /* std  */
-                else    enc_rxy_rsy(ctx, 0xEDu, s, 0u, br, imm, 0x67u);          /* stdy */
+            uint32_t r  = fp_num(ins->ops[0].u.preg);
+            int64_t imm = 0;
+            uint32_t br = enc_addr_r1(ctx, ins->ops[1].u.preg, ins->ops[2].u.imm, &imm);
+            bool is_ld  = (ins->op == MI_T2_VLD);
+            bool is_d   = (ins->width == 8u);
+            if (imm >= 0 && imm <= 4095) {
+                uint8_t op = is_ld ? (is_d ? 0x68u : 0x78u) : (is_d ? 0x60u : 0x70u);
+                enc_rx_rs(ctx, op, r, 0u, br, (uint32_t)imm);
             } else {
-                if (rx) enc_rx_rs(ctx, 0x70u, s, 0u, br, (uint32_t)imm);         /* ste  */
-                else    enc_rxy_rsy(ctx, 0xEDu, s, 0u, br, imm, 0x66u);          /* stey */
+                uint8_t op2 = is_ld ? (is_d ? 0x65u : 0x64u) : (is_d ? 0x67u : 0x66u);
+                enc_rxy_rsy(ctx, 0xEDu, r, 0u, br, imm, op2);
             }
             return true;
         }
@@ -662,27 +548,13 @@ static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_T2_AND:
         case MI_T2_OR:
         case MI_T2_XOR: {
+            const S390AluDesc *ad = s390_alu_desc(ins->op);
             uint32_t d = gp_num(ins->ops[0].u.preg);
             uint32_t a = gp_num(ins->ops[1].u.preg);
             uint32_t b = gp_num(ins->ops[2].u.preg);
-            if (d == a) {
-                uint16_t op2 = (ins->op == MI_T2_ADD) ? 0xB908u /* agr */
-                             : (ins->op == MI_T2_SUB) ? 0xB909u /* sgr */
-                             : (ins->op == MI_T2_AND) ? 0xB980u /* ngr */
-                             : (ins->op == MI_T2_OR)  ? 0xB981u /* ogr */ : 0xB982u /* xgr */;
-                enc_rre(ctx, op2, d, b);
-            } else if (d == b && ins->op != MI_T2_SUB) {
-                uint16_t op2 = (ins->op == MI_T2_ADD) ? 0xB908u /* agr */
-                             : (ins->op == MI_T2_AND) ? 0xB980u /* ngr */
-                             : (ins->op == MI_T2_OR)  ? 0xB981u /* ogr */ : 0xB982u /* xgr */;
-                enc_rre(ctx, op2, d, a);
-            } else {
-                uint16_t op3 = (ins->op == MI_T2_ADD) ? 0xB9E8u /* agrk */
-                             : (ins->op == MI_T2_SUB) ? 0xB9E9u /* sgrk */
-                             : (ins->op == MI_T2_AND) ? 0xB9E4u /* ngrk */
-                             : (ins->op == MI_T2_OR)  ? 0xB9E6u /* ogrk */ : 0xB9E7u /* xgrk */;
-                enc_rrf(ctx, op3, b, 0u, d, a);
-            }
+            if (d == a)                  enc_rre(ctx, ad->op2, d, b);
+            else if (d == b && ad->comm) enc_rre(ctx, ad->op2, d, a);
+            else                         enc_rrf(ctx, ad->op3, b, 0u, d, a);
             return true;
         }
 
@@ -808,15 +680,9 @@ static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_T2_SHL:
         case MI_T2_LSR:
         case MI_T2_ASR: {
-            uint8_t op2;
-            if (ins->op == MI_T2_LSR && ins->aux_id == 1u) {
-                op2 = (ins->width == 4u) ? 0x1Du /* rll */ : 0x1Cu /* rllg */;
-            } else {
-                op2 = (ins->op == MI_T2_SHL) ? 0x0Du /* sllg */
-                    : (ins->op == MI_T2_LSR) ? 0x0Cu /* srlg */ : 0x0Au /* srag */;
-            }
+            S390LoadDesc sd = s390_shift_desc(ins->op, ins->aux_id, ins->width);
             enc_rxy_rsy(ctx, 0xEBu, gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg),
-                        gp_num(ins->ops[2].u.preg), 0, op2);
+                        gp_num(ins->ops[2].u.preg), 0, sd.op2);
             return true;
         }
 
@@ -837,15 +703,9 @@ static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 emit48(ctx, hi, lo);
                 return true;
             }
-            uint8_t op2;
-            if (ins->op == MI_T2_LSRI && ins->aux_id == 1u) {
-                op2 = (ins->width == 4u) ? 0x1Du /* rll */ : 0x1Cu /* rllg */;
-            } else {
-                op2 = (ins->op == MI_T2_SHLI) ? 0x0Du /* sllg */
-                    : (ins->op == MI_T2_LSRI) ? 0x0Cu /* srlg */ : 0x0Au /* srag */;
-            }
+            S390LoadDesc sd = s390_shift_desc(ins->op, ins->aux_id, ins->width);
             enc_rxy_rsy(ctx, 0xEBu, gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg),
-                        0u, ins->ops[2].u.imm & 63, op2);
+                        0u, ins->ops[2].u.imm & 63, sd.op2);
             return true;
         }
 
@@ -907,17 +767,9 @@ static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_T2_EXT: {
             uint32_t d = gp_num(ins->ops[0].u.preg);
             uint32_t s = gp_num(ins->ops[1].u.preg);
-            if (ins->is_signed) {
-                if (ins->width == 1u)      enc_rre(ctx, 0xB906u, d, s); /* lgbr */
-                else if (ins->width == 2u) enc_rre(ctx, 0xB907u, d, s); /* lghr */
-                else if (ins->width == 4u) enc_rre(ctx, 0xB914u, d, s); /* lgfr */
-                else if (d != s)           enc_rre(ctx, 0xB904u, d, s); /* lgr  */
-            } else {
-                if (ins->width == 1u)      enc_rre(ctx, 0xB984u, d, s); /* llgcr */
-                else if (ins->width == 2u) enc_rre(ctx, 0xB985u, d, s); /* llghr */
-                else if (ins->width == 4u) enc_rre(ctx, 0xB916u, d, s); /* llgfr */
-                else if (d != s)           enc_rre(ctx, 0xB904u, d, s); /* lgr   */
-            }
+            S390ExtDesc ed = s390_ext_desc(ins->width, ins->is_signed);
+            if (ed.op)       enc_rre(ctx, ed.op, d, s);
+            else if (d != s) enc_rre(ctx, 0xB904u, d, s);               /* lgr */
             return true;
         }
 
@@ -1073,17 +925,14 @@ static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_T2_FSUB:
         case MI_T2_FMUL:
         case MI_T2_FDIV: {
-            bool is_d    = (ins->width == 8u);
-            uint16_t op2 = (ins->op == MI_T2_FADD) ? (is_d ? 0xB31Au : 0xB30Au) /* adbr/aebr  */
-                         : (ins->op == MI_T2_FSUB) ? (is_d ? 0xB31Bu : 0xB30Bu) /* sdbr/sebr  */
-                         : (ins->op == MI_T2_FMUL) ? (is_d ? 0xB31Cu : 0xB317u) /* mdbr/meebr */
-                                                   : (is_d ? 0xB31Du : 0xB30Du);/* ddbr/debr  */
+            const S390FpBinDesc *fd = s390_fp_bin_desc(ins->op);
+            uint16_t op2 = (ins->width == 8u) ? fd->op_d : fd->op_s;
             uint32_t d = fp_num(ins->ops[0].u.preg);
             uint32_t a = fp_num(ins->ops[1].u.preg);
             uint32_t b = fp_num(ins->ops[2].u.preg);
             if (d == a) {
                 enc_rre(ctx, op2, d, b);
-            } else if (d == b && (ins->op == MI_T2_FADD || ins->op == MI_T2_FMUL)) {
+            } else if (d == b && fd->comm) {
                 enc_rre(ctx, op2, d, a);
             } else {
                 enc_rr(ctx, 0x28u, d, a);                               /* ldr d, a */
@@ -1106,83 +955,50 @@ static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t s = gp_num(ins->ops[1].u.preg);
             if (ins->aux_id == 0u) {
                 /* CLZ via flogr %r0, rs (clobbers %r0:%r1) */
-                if (ins->width == 8u) {
+                S390ExtDesc zed = s390_ext_desc(ins->width, false);
+                if (!zed.op) {
                     enc_rre(ctx, 0xB983u, Z_R0, s);                              /* flogr %r0, s */
                 } else {
-                    uint16_t zop = (ins->width == 1u) ? 0xB984u /* llgcr */
-                                 : (ins->width == 2u) ? 0xB985u /* llghr */ : 0xB916u /* llgfr */;
-                    int16_t adj  = (ins->width == 1u) ? -56 : (ins->width == 2u) ? -48 : -32;
-                    enc_rre(ctx, zop, Z_R0, s);
+                    int16_t adj = (int16_t)(-64 + (int)ins->width * 8);
+                    enc_rre(ctx, zed.op, Z_R0, s);
                     enc_rre(ctx, 0xB983u, Z_R0, Z_R0);                           /* flogr %r0, %r0 */
                     enc_ri(ctx, 0xA7u, Z_R0, 0xBu, (uint16_t)adj);               /* aghi %r0, adj */
                 }
                 enc_rre(ctx, 0xB904u, d, Z_R0);                                  /* lgr d, %r0 */
             } else if (ins->aux_id == 4u) {
                 /* POPCNT via z13 per-byte popcnt + horizontal byte sum */
-                if (ins->width == 1u) {
-                    enc_rre(ctx, 0xB984u, Z_R0, s);                              /* llgcr %r0, s */
+                S390ExtDesc zed = s390_ext_desc(ins->width, false);
+                if (zed.op) {
+                    enc_rre(ctx, zed.op, Z_R0, s);
                     enc_rre(ctx, 0xB9E1u, Z_R0, Z_R0);                           /* popcnt %r0, %r0 */
-                    enc_rre(ctx, 0xB904u, d, Z_R0);                              /* lgr d, %r0 */
-                } else if (ins->width == 2u) {
-                    enc_rre(ctx, 0xB985u, Z_R0, s);                              /* llghr %r0, s */
-                    enc_rre(ctx, 0xB9E1u, Z_R0, Z_R0);                           /* popcnt %r0, %r0 */
-                    enc_rxy_rsy(ctx, 0xEBu, Z_R1, Z_R0, 0u, 8, 0x0Cu);           /* srlg %r1, %r0, 8 */
-                    enc_rre(ctx, 0xB90Au, Z_R0, Z_R1);                           /* algr %r0, %r1 */
-                    enc_rre(ctx, 0xB984u, Z_R0, Z_R0);                           /* llgcr %r0, %r0 */
-                    enc_rre(ctx, 0xB904u, d, Z_R0);                              /* lgr d, %r0 */
-                } else if (ins->width == 4u) {
-                    enc_rre(ctx, 0xB916u, Z_R0, s);                              /* llgfr %r0, s */
-                    enc_rre(ctx, 0xB9E1u, Z_R0, Z_R0);                           /* popcnt %r0, %r0 */
-                    enc_rxy_rsy(ctx, 0xEBu, Z_R1, Z_R0, 0u, 16, 0x0Cu);          /* srlg %r1, %r0, 16 */
-                    enc_rre(ctx, 0xB90Au, Z_R0, Z_R1);                           /* algr %r0, %r1 */
-                    enc_rxy_rsy(ctx, 0xEBu, Z_R1, Z_R0, 0u, 8, 0x0Cu);           /* srlg %r1, %r0, 8 */
-                    enc_rre(ctx, 0xB90Au, Z_R0, Z_R1);                           /* algr %r0, %r1 */
-                    enc_rre(ctx, 0xB984u, Z_R0, Z_R0);                           /* llgcr %r0, %r0 */
-                    enc_rre(ctx, 0xB904u, d, Z_R0);                              /* lgr d, %r0 */
                 } else {
                     enc_rre(ctx, 0xB9E1u, Z_R0, s);                              /* popcnt %r0, s */
-                    enc_rxy_rsy(ctx, 0xEBu, Z_R1, Z_R0, 0u, 32, 0x0Cu);          /* srlg %r1, %r0, 32 */
-                    enc_rre(ctx, 0xB90Au, Z_R0, Z_R1);                           /* algr %r0, %r1 */
-                    enc_rxy_rsy(ctx, 0xEBu, Z_R1, Z_R0, 0u, 16, 0x0Cu);          /* srlg %r1, %r0, 16 */
-                    enc_rre(ctx, 0xB90Au, Z_R0, Z_R1);                           /* algr %r0, %r1 */
-                    enc_rxy_rsy(ctx, 0xEBu, Z_R1, Z_R0, 0u, 8, 0x0Cu);           /* srlg %r1, %r0, 8 */
-                    enc_rre(ctx, 0xB90Au, Z_R0, Z_R1);                           /* algr %r0, %r1 */
-                    enc_rre(ctx, 0xB984u, Z_R0, Z_R0);                           /* llgcr %r0, %r0 */
-                    enc_rre(ctx, 0xB904u, d, Z_R0);                              /* lgr d, %r0 */
                 }
+                if (ins->width > 1u) {
+                    for (uint32_t sh = (uint32_t)ins->width * 4u; sh >= 8u; sh >>= 1u) {
+                        enc_rxy_rsy(ctx, 0xEBu, Z_R1, Z_R0, 0u, (int64_t)sh, 0x0Cu); /* srlg %r1, %r0, sh */
+                        enc_rre(ctx, 0xB90Au, Z_R0, Z_R1);                           /* algr %r0, %r1 */
+                    }
+                    enc_rre(ctx, 0xB984u, Z_R0, Z_R0);                           /* llgcr %r0, %r0 */
+                }
+                enc_rre(ctx, 0xB904u, d, Z_R0);                                  /* lgr d, %r0 */
             } else {
                 /* BSWAP via lrvgr / lrvr (+ srl 16 for i16) */
-                if (ins->width == 8u) {
-                    enc_rre(ctx, 0xB90Fu, d, s);                                 /* lrvgr d, s */
-                } else if (ins->width == 4u) {
-                    enc_rre(ctx, 0xB91Fu, d, s);                                 /* lrvr d, s */
-                } else {
-                    enc_rre(ctx, 0xB91Fu, d, s);                                 /* lrvr d, s */
-                    enc_rx_rs(ctx, 0x88u, d, 0u, 0u, 16u);                       /* srl d, 16 */
-                }
+                enc_rre(ctx, (ins->width == 8u) ? 0xB90Fu : 0xB91Fu, d, s);
+                if (ins->width == 2u) enc_rx_rs(ctx, 0x88u, d, 0u, 0u, 16u);     /* srl d, 16 */
             }
             return true;
         }
 
         case MI_T2_FNEG:
-            enc_rre(ctx, ins->width == 8u ? 0xB313u /* lcdbr */ : 0xB303u /* lcebr */,
-                    fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg));
-            return true;
-
         case MI_T2_FABS:
-            enc_rre(ctx, ins->width == 8u ? 0xB310u /* lpdbr */ : 0xB300u /* lpebr */,
-                    fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg));
-            return true;
-
         case MI_T2_FSQRT:
-            enc_rre(ctx, ins->width == 8u ? 0xB315u /* sqdbr */ : 0xB314u /* sqebr */,
+        case MI_T2_FCVT_F2F: {
+            const S390FpUnaryDesc *ud = s390_fp_unary_desc(ins->op);
+            enc_rre(ctx, (ins->width == 8u) ? ud->op_d : ud->op_s,
                     fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg));
             return true;
-
-        case MI_T2_FCVT_F2F:
-            enc_rre(ctx, ins->width == 8u ? 0xB304u /* ldebr */ : 0xB344u /* ledbr */,
-                    fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg));
-            return true;
+        }
 
         case MI_T2_FCVT_I2F: {
             uint32_t d = fp_num(ins->ops[0].u.preg);
@@ -1213,10 +1029,10 @@ static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
 
             uint16_t cmpr_op = src_d ? 0xB319u /* cdbr */ : 0xB309u /* cebr */;
             uint8_t  cmpm_op = src_d ? 0x19u   /* cdb  */ : 0x09u   /* ceb  */;
-            S390FptoiBounds b = s390_fptoi_bounds(ins->is_signed, dw, src_d);
+            PirFptoiBounds b = pir_isel_fptoi_bounds_for_src(ins->is_signed, dw, src_d);
 
-            uint32_t sym_min = cpool_get_sym(ctx, b.lo_bits, src_d ? 8u : 4u);
-            uint32_t sym_max = cpool_get_sym(ctx, b.hi_bits, src_d ? 8u : 4u);
+            uint32_t sym_min = cpool_get_sym(ctx, b.lo_f64_bits, src_d ? 8u : 4u);
+            uint32_t sym_max = cpool_get_sym(ctx, b.hi_f64_bits, src_d ? 8u : 4u);
 
             enc_rre(ctx, cmpr_op, s, s);
             uint64_t br_nan = enc_brcl_placeholder(ctx, 1u);            /* jgo l_nan */
@@ -1334,7 +1150,7 @@ static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t jtid = ins->ops[1].u.jtable_id;
             char jt_name[64];
             snprintf(jt_name, sizeof(jt_name), ".Ljt_%u_%u", ctx->cur_fn_idx, jtid);
-            uint32_t jt_sym = pir_obj_find_or_add_sym(ctx->obj, jt_name, true);
+            uint32_t jt_sym = pir_obj_find_or_add_sym(ctx->base.obj, jt_name, true);
             enc_rxy_rsy(ctx, 0xEBu, Z_R1, idx, 0u, 3, 0x0Du);           /* sllg %r1, idx, 3 */
             enc_larl_sym(ctx, Z_R0, jt_sym);                            /* larl %r0, .Ljt */
             enc_rre(ctx, 0xB908u, Z_R1, Z_R0);                          /* agr %r1, %r0 */
@@ -1344,7 +1160,7 @@ static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_T2_CALL: {
-            uint32_t csym = pir_obj_find_or_add_sym(ctx->obj, ins->ops[0].u.sym.name, false);
+            uint32_t csym = pir_obj_find_or_add_sym(ctx->base.obj, ins->ops[0].u.sym.name, false);
             enc_brasl_sym(ctx, Z_R14, csym, ins->ops[0].u.sym.offset);  /* brasl %r14, sym */
             return true;
         }
@@ -1361,29 +1177,17 @@ static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t d  = gp_num(ins->ops[0].u.preg);
             uint32_t p  = gp_num(ins->ops[1].u.preg);
             uint32_t v  = gp_num(ins->ops[2].u.preg);
-            uint32_t op = ins->aux_id;
+            const S390AluDesc *ad = s390_alu_desc_by_idx(ins->aux_id);
             enc_rr(ctx, 0x07u, 14u, 0u);                                /* bcr 14, 0 */
-            if (ins->width == 8u) {
-                enc_rxy_rsy(ctx, 0xE3u, Z_R0, 0u, p, 0, 0x04u);         /* lg %r0, 0(p) */
-            } else {
-                enc_rxy_rsy(ctx, 0xE3u, Z_R0, 0u, p, 0, 0x16u);         /* llgf %r0, 0(p) */
-            }
+            enc_rxy_rsy(ctx, 0xE3u, Z_R0, 0u, p, 0, (ins->width == 8u) ? 0x04u : 0x16u);
             uint64_t l_retry = cur_pos(ctx);
-            if (op == 0u)      enc_rrf(ctx, 0xB9E8u, v, 0u, Z_R1, Z_R0); /* agrk */
-            else if (op == 1u) enc_rrf(ctx, 0xB9E9u, v, 0u, Z_R1, Z_R0); /* sgrk */
-            else if (op == 2u) enc_rrf(ctx, 0xB9E4u, v, 0u, Z_R1, Z_R0); /* ngrk */
-            else if (op == 3u) enc_rrf(ctx, 0xB9E6u, v, 0u, Z_R1, Z_R0); /* ogrk */
-            else if (op == 4u) enc_rrf(ctx, 0xB9E7u, v, 0u, Z_R1, Z_R0); /* xgrk */
-            else               enc_rre(ctx, 0xB904u, Z_R1, v);           /* lgr  */
-            if (ins->width == 8u) {
-                enc_rxy_rsy(ctx, 0xEBu, Z_R0, Z_R1, p, 0, 0x30u);       /* csg %r0, %r1, 0(p) */
-            } else {
-                enc_rx_rs(ctx, 0xBAu, Z_R0, Z_R1, p, 0u);               /* cs %r0, %r1, 0(p) */
-            }
+            if (ad) enc_rrf(ctx, ad->op3, v, 0u, Z_R1, Z_R0);
+            else    enc_rre(ctx, 0xB904u, Z_R1, v);                     /* lgr */
+            if (ins->width == 8u) enc_rxy_rsy(ctx, 0xEBu, Z_R0, Z_R1, p, 0, 0x30u); /* csg */
+            else                  enc_rx_rs(ctx, 0xBAu, Z_R0, Z_R1, p, 0u);         /* cs  */
             uint64_t br_retry = enc_brcl_placeholder(ctx, 7u);          /* jgne l_retry */
             patch_brcl(ctx, br_retry, l_retry);
-            if (ins->width == 8u) enc_rre(ctx, 0xB904u, d, Z_R0);       /* lgr d, %r0 */
-            else                  enc_rre(ctx, 0xB916u, d, Z_R0);       /* llgfr d, %r0 */
+            enc_rre(ctx, (ins->width == 8u) ? 0xB904u : 0xB916u, d, Z_R0);
             enc_rr(ctx, 0x07u, 14u, 0u);                                /* bcr 14, 0 */
             return true;
         }
@@ -1561,12 +1365,17 @@ static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_VEC_ADD:
-        case MI_VEC_SUB: {
-            uint32_t vd = fp_num(ins->ops[0].u.preg);
-            uint32_t va = fp_num(ins->ops[1].u.preg);
-            uint32_t vb = fp_num(ins->ops[2].u.preg);
-            enc_vrr_c(ctx, vd, va, vb, s390_arr_es(ins->arr), 0u, 0u,
-                      (ins->op == MI_VEC_ADD) ? 0xF3u : 0xF7u);                 /* va* / vs* */
+        case MI_VEC_SUB:
+        case MI_VEC_AND:
+        case MI_VEC_OR:
+        case MI_VEC_XOR:
+        case MI_VEC_SHL:
+        case MI_VEC_SHR:
+        case MI_VEC_SAR: {
+            const S390Vec3Desc *vd3 = s390_vec3_desc(ins->op);
+            enc_vrr_c(ctx, fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg),
+                      fp_num(ins->ops[2].u.preg), vd3->has_es ? s390_arr_es(ins->arr) : 0u,
+                      0u, 0u, vd3->op2);
             return true;
         }
 
@@ -1596,61 +1405,19 @@ static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                       s390_arr_es(ins->arr), 0u, 0u, 0xDEu);                    /* vlc* */
             return true;
 
-        case MI_VEC_AND:
-        case MI_VEC_OR:
-        case MI_VEC_XOR: {
-            uint8_t op2 = (ins->op == MI_VEC_AND) ? 0x68u /* vn */
-                        : (ins->op == MI_VEC_OR)  ? 0x6Au /* vo */ : 0x6Du /* vx */;
-            enc_vrr_c(ctx, fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg),
-                      fp_num(ins->ops[2].u.preg), 0u, 0u, 0u, op2);
-            return true;
-        }
-
-        case MI_VEC_SHL:
-        case MI_VEC_SHR:
-        case MI_VEC_SAR: {
-            uint8_t op2 = (ins->op == MI_VEC_SHL) ? 0x70u /* veslv*  */
-                        : (ins->op == MI_VEC_SHR) ? 0x78u /* vesrlv* */ : 0x7Au /* vesrav* */;
-            enc_vrr_c(ctx, fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg),
-                      fp_num(ins->ops[2].u.preg), s390_arr_es(ins->arr), 0u, 0u, op2);
-            return true;
-        }
-
         case MI_VEC_CMP: {
             uint32_t vd = fp_num(ins->ops[0].u.preg);
             uint32_t va = fp_num(ins->ops[1].u.preg);
             uint32_t vb = fp_num(ins->ops[2].u.preg);
-            MCond mc    = ins->ops[3].u.cond;
             uint32_t es = s390_arr_es(ins->arr);
-            switch ((unsigned)mc) {
-                case MCOND_EQ: enc_vrr_c(ctx, vd, va, vb, es, 0u, 0u, 0xF8u); break; /* vceq */
-                case MCOND_NE:
-                    enc_vrr_c(ctx, 16u, va, vb, es, 0u, 0u, 0xF8u);
-                    enc_vrr_c(ctx, vd, 16u, 16u, 0u, 0u, 0u, 0x6Bu);                 /* vno */
-                    break;
-                case MCOND_GT: enc_vrr_c(ctx, vd, va, vb, es, 0u, 0u, 0xFBu); break; /* vch */
-                case MCOND_LT: enc_vrr_c(ctx, vd, vb, va, es, 0u, 0u, 0xFBu); break;
-                case MCOND_LE:
-                    enc_vrr_c(ctx, 16u, va, vb, es, 0u, 0u, 0xFBu);
-                    enc_vrr_c(ctx, vd, 16u, 16u, 0u, 0u, 0u, 0x6Bu);
-                    break;
-                case MCOND_GE:
-                    enc_vrr_c(ctx, 16u, vb, va, es, 0u, 0u, 0xFBu);
-                    enc_vrr_c(ctx, vd, 16u, 16u, 0u, 0u, 0u, 0x6Bu);
-                    break;
-                case MCOND_HI: enc_vrr_c(ctx, vd, va, vb, es, 0u, 0u, 0xF9u); break; /* vchl */
-                case MCOND_CC: enc_vrr_c(ctx, vd, vb, va, es, 0u, 0u, 0xF9u); break;
-                case MCOND_LS:
-                    enc_vrr_c(ctx, 16u, va, vb, es, 0u, 0u, 0xF9u);
-                    enc_vrr_c(ctx, vd, 16u, 16u, 0u, 0u, 0u, 0x6Bu);
-                    break;
-                case MCOND_CS:
-                    enc_vrr_c(ctx, 16u, vb, va, es, 0u, 0u, 0xF9u);
-                    enc_vrr_c(ctx, vd, 16u, 16u, 0u, 0u, 0u, 0x6Bu);
-                    break;
-                default:
-                    enc_vrr_c(ctx, vd, va, vb, es, 0u, 0u, 0xF8u);
-                    break;
+            S390VecIcmpDesc cd = s390_vec_icmp_desc(ins->ops[3].u.cond);
+            uint32_t lhs = cd.swap ? vb : va;
+            uint32_t rhs = cd.swap ? va : vb;
+            if (cd.invert) {
+                enc_vrr_c(ctx, 16u, lhs, rhs, es, 0u, 0u, cd.op2);
+                enc_vrr_c(ctx, vd, 16u, 16u, 0u, 0u, 0u, 0x6Bu);                /* vno */
+            } else {
+                enc_vrr_c(ctx, vd, lhs, rhs, es, 0u, 0u, cd.op2);
             }
             return true;
         }
@@ -1664,18 +1431,14 @@ static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_VEC_FSUB:
         case MI_VEC_FMUL:
         case MI_VEC_FDIV: {
+            const S390FpBinDesc *fd = s390_fp_bin_desc(ins->op);
             uint32_t vd = fp_num(ins->ops[0].u.preg);
             uint32_t va = fp_num(ins->ops[1].u.preg);
             uint32_t vb = fp_num(ins->ops[2].u.preg);
             if (ins->arr == MARR_2D) {
-                uint8_t op2 = (ins->op == MI_VEC_FADD) ? 0xE3u /* vfadb */
-                            : (ins->op == MI_VEC_FSUB) ? 0xE2u /* vfsdb */
-                            : (ins->op == MI_VEC_FMUL) ? 0xE7u /* vfmdb */ : 0xE5u /* vfddb */;
-                enc_vrr_c(ctx, vd, va, vb, 3u, 0u, 0u, op2);
+                enc_vrr_c(ctx, vd, va, vb, 3u, 0u, 0u, fd->vop_d);
             } else {
-                uint16_t sop = (ins->op == MI_VEC_FADD) ? 0xB30Au /* aebr  */
-                             : (ins->op == MI_VEC_FSUB) ? 0xB30Bu /* sebr  */
-                             : (ins->op == MI_VEC_FMUL) ? 0xB317u /* meebr */ : 0xB30Du /* debr */;
+                uint16_t sop = fd->op_s;
                 enc_vrr_a(ctx, 16u, va, 0u, 0u, 0u, 0x56u);
                 enc_vrr_a(ctx, 17u, vb, 0u, 0u, 0u, 0x56u);
                 if (vd != 0u) enc_vrr_a(ctx, 18u, 0u, 0u, 0u, 0u, 0x56u);
@@ -1797,56 +1560,25 @@ static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t va = fp_num(ins->ops[1].u.preg);
             uint32_t vb = fp_num(ins->ops[2].u.preg);
             MCond mc    = ins->ops[3].u.cond;
-            bool unord  = (ins->aux_id != 0u);
             if (ins->arr == MARR_2D) {
-                if (!unord) {
-                    switch ((unsigned)mc) {
-                        case MCOND_EQ: enc_vrr_c(ctx, vd, va, vb, 3u, 0u, 0u, 0xE8u); break; /* vfcedb */
-                        case MCOND_GT: enc_vrr_c(ctx, vd, va, vb, 3u, 0u, 0u, 0xEBu); break; /* vfchdb */
-                        case MCOND_GE: enc_vrr_c(ctx, vd, va, vb, 3u, 0u, 0u, 0xEAu); break; /* vfchedb */
-                        case MCOND_LT: enc_vrr_c(ctx, vd, vb, va, 3u, 0u, 0u, 0xEBu); break;
-                        case MCOND_LE: enc_vrr_c(ctx, vd, vb, va, 3u, 0u, 0u, 0xEAu); break;
-                        case MCOND_NE:
-                            enc_vrr_c(ctx, 16u, va, vb, 3u, 0u, 0u, 0xEBu);
-                            enc_vrr_c(ctx, 17u, vb, va, 3u, 0u, 0u, 0xEBu);
-                            enc_vrr_c(ctx, vd, 16u, 17u, 0u, 0u, 0u, 0x6Au);    /* vo */
-                            break;
-                        default:
-                            enc_vrr_c(ctx, vd, va, vb, 3u, 0u, 0u, 0xE8u);
-                            break;
-                    }
-                } else {
-                    switch ((unsigned)mc) {
-                        case MCOND_NE:
-                            enc_vrr_c(ctx, 16u, va, vb, 3u, 0u, 0u, 0xE8u);
-                            enc_vrr_c(ctx, vd, 16u, 16u, 0u, 0u, 0u, 0x6Bu);    /* vno */
-                            break;
-                        case MCOND_LT:
-                            enc_vrr_c(ctx, 16u, va, vb, 3u, 0u, 0u, 0xEAu);
-                            enc_vrr_c(ctx, vd, 16u, 16u, 0u, 0u, 0u, 0x6Bu);
-                            break;
-                        case MCOND_LE:
-                            enc_vrr_c(ctx, 16u, va, vb, 3u, 0u, 0u, 0xEBu);
-                            enc_vrr_c(ctx, vd, 16u, 16u, 0u, 0u, 0u, 0x6Bu);
-                            break;
-                        case MCOND_GT:
-                            enc_vrr_c(ctx, 16u, vb, va, 3u, 0u, 0u, 0xEAu);
-                            enc_vrr_c(ctx, vd, 16u, 16u, 0u, 0u, 0u, 0x6Bu);
-                            break;
-                        case MCOND_GE:
-                            enc_vrr_c(ctx, 16u, vb, va, 3u, 0u, 0u, 0xEBu);
-                            enc_vrr_c(ctx, vd, 16u, 16u, 0u, 0u, 0u, 0x6Bu);
-                            break;
-                        case MCOND_EQ:
-                            enc_vrr_c(ctx, 16u, va, vb, 3u, 0u, 0u, 0xEBu);
-                            enc_vrr_c(ctx, 17u, vb, va, 3u, 0u, 0u, 0xEBu);
-                            enc_vrr_c(ctx, vd, 16u, 17u, 0u, 0u, 0u, 0x6Bu);    /* vno */
-                            break;
-                        default:
-                            enc_vrr_c(ctx, 16u, va, vb, 3u, 0u, 0u, 0xE8u);
-                            enc_vrr_c(ctx, vd, 16u, 16u, 0u, 0u, 0u, 0x6Bu);
-                            break;
-                    }
+                S390VecFcmpDesc fd = s390_vec_fcmp_desc(mc, ins->aux_id != 0u);
+                uint32_t lhs = fd.swap ? vb : va;
+                uint32_t rhs = fd.swap ? va : vb;
+                switch (fd.mode) {
+                    case S390_VFCMP_DIRECT:
+                        enc_vrr_c(ctx, vd, lhs, rhs, 3u, 0u, 0u, fd.op2);
+                        break;
+                    case S390_VFCMP_NOT:
+                        enc_vrr_c(ctx, 16u, lhs, rhs, 3u, 0u, 0u, fd.op2);
+                        enc_vrr_c(ctx, vd, 16u, 16u, 0u, 0u, 0u, 0x6Bu);        /* vno */
+                        break;
+                    case S390_VFCMP_OR_BOTH:
+                    case S390_VFCMP_NOR_BOTH:
+                        enc_vrr_c(ctx, 16u, va, vb, 3u, 0u, 0u, fd.op2);
+                        enc_vrr_c(ctx, 17u, vb, va, 3u, 0u, 0u, fd.op2);
+                        enc_vrr_c(ctx, vd, 16u, 17u, 0u, 0u, 0u,
+                                  (fd.mode == S390_VFCMP_OR_BOTH) ? 0x6Au : 0x6Bu);
+                        break;
                 }
             } else {
                 uint32_t m  = s390_fp_mask(mc, ins->aux_id);
@@ -1874,20 +1606,16 @@ static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t vd = fp_num(ins->ops[0].u.preg);
             uint32_t vs = fp_num(ins->ops[1].u.preg);
             PirVecCvtKind ck = (PirVecCvtKind)ins->aux_id;
+            const S390VecCvtDesc *cd = s390_vec_cvt_desc(ck);
+            if (cd->kind == S390_VCVT_VRR_A || cd->kind == S390_VCVT_VRR_A_FP) {
+                enc_vrr_a(ctx, vd, vs, cd->m, 0u, cd->m5, cd->op2);
+                return true;
+            }
+            if (cd->kind == S390_VCVT_VRR_C_DUP) {
+                enc_vrr_c(ctx, vd, vs, vs, cd->m, 0u, 0u, cd->op2);
+                return true;
+            }
             switch (ck) {
-                case PIR_VCVT_SEXT_B2H: enc_vrr_a(ctx, vd, vs, 0u, 0u, 0u, 0xD7u); break; /* vuphb */
-                case PIR_VCVT_SEXT_H2W: enc_vrr_a(ctx, vd, vs, 1u, 0u, 0u, 0xD7u); break; /* vuphh */
-                case PIR_VCVT_SEXT_W2D: enc_vrr_a(ctx, vd, vs, 2u, 0u, 0u, 0xD7u); break; /* vuphf */
-                case PIR_VCVT_ZEXT_B2H: enc_vrr_a(ctx, vd, vs, 0u, 0u, 0u, 0xD5u); break; /* vuplhb */
-                case PIR_VCVT_ZEXT_H2W: enc_vrr_a(ctx, vd, vs, 1u, 0u, 0u, 0xD5u); break; /* vuplhh */
-                case PIR_VCVT_ZEXT_W2D: enc_vrr_a(ctx, vd, vs, 2u, 0u, 0u, 0xD5u); break; /* vuplhf */
-                case PIR_VCVT_TRUNC_H2B: enc_vrr_c(ctx, vd, vs, vs, 1u, 0u, 0u, 0x94u); break; /* vpkh */
-                case PIR_VCVT_TRUNC_W2H: enc_vrr_c(ctx, vd, vs, vs, 2u, 0u, 0u, 0x94u); break; /* vpkf */
-                case PIR_VCVT_TRUNC_D2W: enc_vrr_c(ctx, vd, vs, vs, 3u, 0u, 0u, 0x94u); break; /* vpkg */
-                case PIR_VCVT_SITOFP_D2D: enc_vrr_a(ctx, vd, vs, 3u, 0u, 0u, 0xC3u); break; /* vcdgb */
-                case PIR_VCVT_UITOFP_D2D: enc_vrr_a(ctx, vd, vs, 3u, 0u, 0u, 0xC1u); break; /* vcdlgb */
-                case PIR_VCVT_FPTOSI_D2D: enc_vrr_a(ctx, vd, vs, 3u, 0u, 5u, 0xC2u); break; /* vcgdb */
-                case PIR_VCVT_FPTOUI_D2D: enc_vrr_a(ctx, vd, vs, 3u, 0u, 5u, 0xC0u); break; /* vclgdb */
                 case PIR_VCVT_FPEXT_S2D:
                     enc_vrr_c(ctx, 16u, vs, vs, 2u, 0u, 0u, 0x61u);             /* vmrhf */
                     enc_vrr_a(ctx, vd, 16u, 2u, 0u, 0u, 0xC4u);                 /* vldeb */
@@ -1938,6 +1666,12 @@ static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 case PIR_VCVT_NONE:
                     if (vd != vs) enc_vrr_a(ctx, vd, vs, 0u, 0u, 0u, 0x56u);
                     break;
+                case PIR_VCVT_SEXT_B2H: case PIR_VCVT_SEXT_H2W: case PIR_VCVT_SEXT_W2D:
+                case PIR_VCVT_ZEXT_B2H: case PIR_VCVT_ZEXT_H2W: case PIR_VCVT_ZEXT_W2D:
+                case PIR_VCVT_TRUNC_H2B: case PIR_VCVT_TRUNC_W2H: case PIR_VCVT_TRUNC_D2W:
+                case PIR_VCVT_SITOFP_D2D: case PIR_VCVT_UITOFP_D2D:
+                case PIR_VCVT_FPTOSI_D2D: case PIR_VCVT_FPTOUI_D2D:
+                    break;
             }
             return true;
         }
@@ -1979,56 +1713,35 @@ static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
 
 /* ---- Emitter Vtable ---- */
 
-static PirObjSymBind s390x_bind(PirLinkage l) {
-    switch (l) {
-        case PIR_LINK_INTERNAL: return PIR_SYM_LOCAL;
-        case PIR_LINK_EXPORT:   return PIR_SYM_GLOBAL;
-        case PIR_LINK_WEAK:     return PIR_SYM_WEAK;
-        case PIR_LINK_HIDDEN:   return PIR_SYM_HIDDEN;
-        case PIR_LINK_EXTERN:   return PIR_SYM_GLOBAL;
-    }
-    return PIR_SYM_LOCAL;
-}
-
-static bool s390x_obj_emit_header(PirCodeEmitter *em, const PirModule *mod,
-                                  const PirTargetSpec *target) {
-    (void)mod;
-    (void)target;
-    S390EncCtx *ctx = (S390EncCtx *)em->ctx;
-    (void)pir_obj_get_section(ctx->obj, PIR_SEC_TEXT, NULL);
-    return true;
-}
-
 static bool s390x_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
     (void)mod;
     S390EncCtx *ctx = (S390EncCtx *)em->ctx;
+    PirObj *obj = ctx->base.obj;
     const PirFunction *fn = mf->pir_fn;
 
-    if (fn->section && fn->section[0] != '\0') {
-        ctx->cur_sec = pir_obj_get_custom_section(ctx->obj, fn->section, true, false, false, false);
-    } else {
-        ctx->cur_sec = pir_obj_get_section(ctx->obj, PIR_SEC_TEXT, NULL);
-    }
+    ctx->cur_sec    = pir_obj_begin_func_section(obj, fn, false, 8u);
     ctx->cur_fn_idx = mf->fn_index;
-    ctx->fix_len    = 0u;
-    ctx->cpool_len  = 0u;
-    ctx->spool_len  = 0u;
+    pir_obj_fixup_clear(&ctx->fixups);
+    ctx->spool.len      = 0u;
+    ctx->spool.htab_len = 0u;
 
     uint32_t *blk_redir = NULL;
     bool     *blk_skip  = NULL;
+    uint32_t *next_live = NULL;
     pir_asm_build_blk_redir(mf, MI_T2_B, &blk_redir, &blk_skip);
+    pir_asm_build_next_live(mf, blk_redir, &next_live);
     ctx->blk_redir    = blk_redir;
     ctx->use_short_cb = (s390_est_func_bytes(mf, blk_skip) < 60000u);
 
-    pir_obj_sec_align(ctx->obj, ctx->cur_sec, 8u);
     uint64_t fn_start = cur_pos(ctx);
-    uint32_t fn_sym   = pir_obj_define_sym(ctx->obj, fn->name, false, ctx->cur_sec,
-                                           fn_start, 0u, s390x_bind(fn->linkage), PIR_SYM_FUNC);
+    uint32_t fn_sym   = pir_obj_define_sym(obj, fn->name, false, ctx->cur_sec,
+                                           fn_start, 0u, pir_obj_bind_from_linkage(fn->linkage),
+                                           PIR_SYM_FUNC);
     uint32_t jt_base_sym = fn_sym;
     if (mf->jtables.len > 0u) {
         char base_name[64];
         snprintf(base_name, sizeof(base_name), ".Lfn_jt_%u", mf->fn_index);
-        jt_base_sym = pir_obj_define_sym(ctx->obj, base_name, true, ctx->cur_sec,
+        jt_base_sym = pir_obj_define_sym(obj, base_name, true, ctx->cur_sec,
                                          fn_start, 0u, PIR_SYM_LOCAL, PIR_SYM_NOTYPE);
     }
 
@@ -2039,18 +1752,12 @@ static bool s390x_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, co
     for (uint32_t b = 0u; b < mf->blocks.len && ok; ++b) {
         if (b > 0u && blk_skip && blk_skip[b]) continue;
         blk_off[b] = cur_pos(ctx);
-        uint32_t next_live = UINT32_MAX;
-        for (uint32_t nb = b + 1u; nb < mf->blocks.len; ++nb) {
-            if (!blk_skip || !blk_skip[nb]) {
-                next_live = nb;
-                break;
-            }
-        }
+        uint32_t nl = next_live[b];
         const MBlock *blk = &mf->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len && ok; ++j) {
             const MInst *ins = &blk->insts.data[j];
             if (j + 1u == blk->insts.len && ins->op == MI_T2_B &&
-                redir_blk(ctx, ins->ops[0].u.block_id) == next_live) {
+                redir_blk(ctx, ins->ops[0].u.block_id) == nl) {
                 continue;
             }
             ok = encode_inst(ctx, mf, ins);
@@ -2058,16 +1765,16 @@ static bool s390x_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, co
     }
 
     /* Resolve intra-function brcl (ri32) and compare-and-branch (ri16) fixups */
-    for (uint32_t fi = 0u; fi < ctx->fix_len && ok; ++fi) {
-        const S390Fixup *fx = &ctx->fixups[fi];
-        uint64_t dst = blk_off[fx->target_b];
+    for (uint32_t fi = 0u; fi < ctx->fixups.len && ok; ++fi) {
+        const PirObjFixup *fx = &ctx->fixups.data[fi];
+        uint64_t dst = blk_off[fx->target];
         int64_t diff = (int64_t)dst - (int64_t)fx->pos;
-        if (fx->is_ri16) {
+        if (fx->kind != 0u) {
             if ((diff & 1) != 0 || (diff / 2) < -32768 || (diff / 2) > 32767) {
                 ok = false;
                 break;
             }
-            pir_obj_patch_u16_be(ctx->obj, ctx->cur_sec, fx->pos + 2u, (uint16_t)(int16_t)(diff / 2));
+            pir_obj_patch_u16_be(obj, ctx->cur_sec, fx->pos + 2u, (uint16_t)(int16_t)(diff / 2));
         } else {
             if ((diff & 1) != 0 || (diff / 2) < -2147483648LL || (diff / 2) > 2147483647LL) {
                 ok = false;
@@ -2077,60 +1784,46 @@ static bool s390x_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, co
         }
     }
 
-    pir_obj_set_sym_size(ctx->obj, fn_sym, cur_pos(ctx) - fn_start);
+    pir_obj_set_sym_size(obj, fn_sym, cur_pos(ctx) - fn_start);
 
-    /* Emit per-function .rodata literal pools and switch jump tables */
-    if (ok && (ctx->cpool_len > 0u || ctx->spool_len > 0u || mf->jtables.len > 0u)) {
-        uint32_t ro_sec = pir_obj_get_section(ctx->obj, PIR_SEC_RODATA, NULL);
+    /* Emit per-function .rodata symbol literal pool and switch jump tables
+     * (FP constants were already emitted & interned directly via PirObjConstPool). */
+    if (ok && (ctx->spool.len > 0u || mf->jtables.len > 0u)) {
+        uint32_t ro_sec = pir_obj_get_section(obj, PIR_SEC_RODATA, NULL);
 
-        for (uint32_t i = 0u; i < ctx->cpool_len; ++i) {
-            const S390ConstLit *cl = &ctx->cpool[i];
-            pir_obj_sec_align(ctx->obj, ro_sec, 8u);
-            uint64_t off = ctx->obj->secs[ro_sec].len;
-            char lname[64];
-            snprintf(lname, sizeof(lname), ".Lfc_%u_%u", mf->fn_index, i);
-            pir_obj_define_sym(ctx->obj, lname, true, ro_sec, off, (uint64_t)cl->width,
-                               PIR_SYM_LOCAL, PIR_SYM_NOTYPE);
-            if (cl->width == 8u) {
-                pir_obj_emit_u64_be(ctx->obj, ro_sec, cl->bits);
-            } else {
-                pir_obj_emit_u32_be(ctx->obj, ro_sec, (uint32_t)(cl->bits & 0xFFFFFFFFu));
-            }
-        }
-
-        for (uint32_t i = 0u; i < ctx->spool_len; ++i) {
-            const S390SymLit *sl = &ctx->spool[i];
-            pir_obj_sec_align(ctx->obj, ro_sec, 8u);
-            uint64_t off = ctx->obj->secs[ro_sec].len;
+        for (uint32_t i = 0u; i < ctx->spool.len; ++i) {
+            const S390SymLit *sl = &ctx->spool.data[i];
+            pir_obj_sec_align(obj, ro_sec, 8u);
+            uint64_t off = obj->secs[ro_sec].len;
             char lname[64];
             snprintf(lname, sizeof(lname), ".Lsy_%u_%u", mf->fn_index, i);
-            pir_obj_define_sym(ctx->obj, lname, true, ro_sec, off, 8u,
+            pir_obj_define_sym(obj, lname, true, ro_sec, off, 8u,
                                PIR_SYM_LOCAL, PIR_SYM_NOTYPE);
-            uint32_t target_sym = pir_obj_find_or_add_sym(ctx->obj, sl->name, false);
-            pir_obj_emit_u64_be(ctx->obj, ro_sec, 0u);
+            uint32_t target_sym = pir_obj_find_or_add_sym(obj, sl->name, false);
+            pir_obj_emit_u64_be(obj, ro_sec, 0u);
             if (sl->is_tls) {
-                if (!ctx->obj->syms[target_sym].is_defined) {
-                    ctx->obj->syms[target_sym].type = PIR_SYM_TLS;
+                if (!obj->syms[target_sym].is_defined) {
+                    obj->syms[target_sym].type = PIR_SYM_TLS;
                 }
-                pir_obj_add_elf_reloc(ctx->obj, ro_sec, off, target_sym, R_390_TLS_LE64, 0);
+                pir_obj_add_elf_reloc(obj, ro_sec, off, target_sym, R_390_TLS_LE64, 0);
             } else {
-                pir_obj_add_reloc(ctx->obj, ro_sec, off, target_sym, PIR_REL_ABS64, sl->offset);
+                pir_obj_add_reloc(obj, ro_sec, off, target_sym, PIR_REL_ABS64, sl->offset);
             }
         }
 
         for (uint32_t j = 0u; j < mf->jtables.len; ++j) {
             const MJTable *jt = &mf->jtables.data[j];
-            pir_obj_sec_align(ctx->obj, ro_sec, 8u);
-            uint64_t jt_off = ctx->obj->secs[ro_sec].len;
+            pir_obj_sec_align(obj, ro_sec, 8u);
+            uint64_t jt_off = obj->secs[ro_sec].len;
             char jt_name[64];
             snprintf(jt_name, sizeof(jt_name), ".Ljt_%u_%u", mf->fn_index, j);
-            pir_obj_define_sym(ctx->obj, jt_name, true, ro_sec, jt_off,
+            pir_obj_define_sym(obj, jt_name, true, ro_sec, jt_off,
                                (uint64_t)jt->num_entries * 8u, PIR_SYM_LOCAL, PIR_SYM_NOTYPE);
             for (uint32_t e = 0u; e < jt->num_entries; ++e) {
                 uint32_t tgt       = redir_blk(ctx, jt->targets[e]);
-                uint64_t entry_off = ctx->obj->secs[ro_sec].len;
-                pir_obj_emit_u64_be(ctx->obj, ro_sec, 0u);
-                pir_obj_add_reloc(ctx->obj, ro_sec, entry_off, jt_base_sym, PIR_REL_ABS64,
+                uint64_t entry_off = obj->secs[ro_sec].len;
+                pir_obj_emit_u64_be(obj, ro_sec, 0u);
+                pir_obj_add_reloc(obj, ro_sec, entry_off, jt_base_sym, PIR_REL_ABS64,
                                   (int64_t)(blk_off[tgt] - fn_start));
             }
         }
@@ -2140,13 +1833,8 @@ static bool s390x_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, co
     ctx->blk_redir = NULL;
     free(blk_redir);
     free(blk_skip);
+    free(next_live);
     return ok;
-}
-
-static bool s390x_obj_emit_globals(PirCodeEmitter *em, const PirModule *mod,
-                                   const PirTargetSpec *target) {
-    S390EncCtx *ctx = (S390EncCtx *)em->ctx;
-    return pir_obj_emit_globals(ctx->obj, mod, target);
 }
 
 static bool s390x_obj_emit_footer(PirCodeEmitter *em, const PirModule *mod,
@@ -2154,30 +1842,15 @@ static bool s390x_obj_emit_footer(PirCodeEmitter *em, const PirModule *mod,
     (void)mod;
     (void)target;
     S390EncCtx *ctx = (S390EncCtx *)em->ctx;
-    free(ctx->fixups);
-    ctx->fixups    = NULL;
-    ctx->fix_len   = 0u;
-    ctx->fix_cap   = 0u;
-    free(ctx->cpool);
-    ctx->cpool     = NULL;
-    ctx->cpool_len = 0u;
-    ctx->cpool_cap = 0u;
-    free(ctx->spool);
-    ctx->spool     = NULL;
-    ctx->spool_len = 0u;
-    ctx->spool_cap = 0u;
+    pir_obj_fixup_free(&ctx->fixups);
+    pir_obj_const_pool_free(&ctx->cpool);
+    s390_sym_pool_free(&ctx->spool);
     return true;
 }
 
 void pir_s390x_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target) {
     S390EncCtx *ctx = (S390EncCtx *)calloc(1u, sizeof(S390EncCtx));
     if (!ctx) abort();
-    ctx->obj    = obj;
-    ctx->target = target;
-
-    em->ctx                = ctx;
-    em->emit_module_header = s390x_obj_emit_header;
-    em->emit_function      = s390x_obj_emit_function;
-    em->emit_globals       = s390x_obj_emit_globals;
+    pir_obj_std_emitter_setup(em, &ctx->base, obj, target, s390x_obj_emit_function);
     em->emit_module_footer = s390x_obj_emit_footer;
 }

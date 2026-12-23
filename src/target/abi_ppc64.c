@@ -34,11 +34,8 @@
 #include "target/abi.h"
 #include "lower/lower.h"
 
-#include <string.h>
-
 bool pir_abi_ppc64_retbuf(const PirModule *mod, const PirTargetSpec *target,
                           PirType agg_ty, PirAbiArgInfo *out) {
-    memset(out, 0, sizeof(*out));
     PirTypeLayout ly = pir_type_layout(mod, target, agg_ty);
     if (ly.size == 0u || pir_agg_is_pad_only(mod, agg_ty)) {
         out->kind      = PIR_ABI_DIRECT;
@@ -84,7 +81,6 @@ bool pir_abi_ppc64_retbuf(const PirModule *mod, const PirTargetSpec *target,
 
 bool pir_abi_ppc64_param(const PirModule *mod, const PirTargetSpec *target,
                          const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out) {
-    memset(out, 0, sizeof(*out));
     PirType ti64 = pir_type_scalar(PIR_SCALAR_I64);
 
     if (pd->abi_kind == PIR_PARAM_BYVAL) {

@@ -30,6 +30,7 @@ typedef struct {
 PirObjFormat pir_asm_obj_format(const PirTargetSpec *target);
 bool         pir_asm_is_macho(const PirTargetSpec *target);
 const char  *pir_asm_lbl_pfx(const PirTargetSpec *target);
+const char  *pir_asm_elf_type_pfx(const PirTargetSpec *target);
 uint32_t     pir_asm_log2_align(uint32_t align);
 MCond        pir_asm_invert_cond(MCond c);
 
@@ -89,9 +90,40 @@ void pir_asm_emit_func_epilogue(FILE *out, const PirModule *mod, const PirTarget
 void pir_asm_build_blk_redir(const MFunc *mf, MOpcode jmp_op,
                              uint32_t **out_redir, bool **out_skip);
 
+/* Precompute next live (blk_redir[k] == k) block index > b for every block in O(B).
+ * Entries with no subsequent live block receive mf->blocks.len. */
+void pir_asm_build_next_live(const MFunc *mf, const uint32_t *blk_redir,
+                             uint32_t **out_next_live);
+
+typedef struct {
+    uint32_t last_idx;
+    uint32_t prev_idx;
+    bool     skip_last_jmp;
+    bool     invert_br;
+    uint32_t inv_tgt_blk;
+} PirAsmTailPlan;
+
+/* Plan fallthrough JMP elision & conditional branch inversion for MI_AVR_* blocks. */
+PirAsmTailPlan pir_asm_plan_block_tail(const MBlock *blk, const uint32_t *blk_redir,
+                                       uint32_t next_b, uint32_t nb);
+
+typedef enum {
+    PIR_CMP_NORMAL = 0,
+    PIR_CMP_ALWAYS_TRUE,
+    PIR_CMP_ALWAYS_FALSE
+} PirCmpImmKind;
+
+/* Normalize 8/16-bit immediate comparisons to {EQ, NE, LT, GE, CC, CS} or constant bool. */
+PirCmpImmKind pir_asm_norm_cmp_imm16(MCond cc, uint8_t w, uint16_t raw_imm,
+                                     MCond *out_cc, uint16_t *out_imm);
+
 /* Emit PC-relative switch jump tables following a function body. */
 void pir_asm_emit_jtables(FILE *out, const PirTargetSpec *target, const MFunc *mf,
                           const uint32_t *blk_redir);
+
+/* Emit per-function unwind table (<lp>UW_<fn_index>) shared by ARM64 & x86-64. */
+void pir_asm_emit_unwind_table(FILE *out, const PirTargetSpec *target, uint32_t fn_index,
+                               const uint32_t *lpads, uint32_t lpad_count);
 
 /* Emit all non-extern module globals (data, rodata, bss, TLS). */
 bool pir_asm_emit_globals(FILE *out, const PirModule *mod, const PirTargetSpec *target,

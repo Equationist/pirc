@@ -29,240 +29,53 @@ typedef struct {
     uint32_t r_rel32;
 } ElfArchInfo;
 
+static const ElfArchInfo ELF_ARCH_TABLE[] = {
+    [PIR_ARCH_X86_64]      = { ELF_EM_X86_64,    true,  false, false, false, 0u,                       R_X86_64_64,     R_X86_64_32,   0u,            0u,            R_X86_64_PC32 },
+    [PIR_ARCH_ARM64]       = { ELF_EM_AARCH64,   true,  false, false, false, 0u,                       R_AARCH64_ABS64, R_AARCH64_ABS32, 0u,          0u,            R_AARCH64_PREL32 },
+    [PIR_ARCH_RV64]        = { ELF_EM_RISCV,     true,  false, false, false, 0x4u,                     2u,              1u,            0u,            0u,            57u },
+    [PIR_ARCH_RV32]        = { ELF_EM_RISCV,     false, false, false, false, 0u,                       0u,              1u,            0u,            0u,            57u },
+    [PIR_ARCH_RV32EC]      = { ELF_EM_RISCV,     false, false, false, false, EF_RISCV_RVC | EF_RISCV_RVE, 0u,           1u,            0u,            0u,            57u },
+    [PIR_ARCH_LOONGARCH64] = { ELF_EM_LOONGARCH, true,  false, false, false, 0x43u,                    2u,              1u,            0u,            0u,            99u },
+    [PIR_ARCH_I386]        = { ELF_EM_386,       false, true,  false, false, 0u,                       0u,              1u,            0u,            0u,            2u },
+    [PIR_ARCH_ARM32]       = { ELF_EM_ARM,       false, true,  false, false, 0x05000000u,              0u,              2u,            0u,            0u,            3u },
+    [PIR_ARCH_THUMB2]      = { ELF_EM_ARM,       false, true,  false, true,  0x05000000u,              0u,              2u,            0u,            0u,            3u },
+    [PIR_ARCH_THUMB1]      = { ELF_EM_ARM,       false, true,  false, true,  0x05000000u,              0u,              2u,            0u,            0u,            3u },
+    [PIR_ARCH_PPC64]       = { ELF_EM_PPC64,     true,  false, false, false, 2u,                       38u,             1u,            0u,            0u,            26u },
+    [PIR_ARCH_PPC32]       = { ELF_EM_PPC,       false, false, false, false, 0u,                       0u,              1u,            0u,            0u,            26u },
+    [PIR_ARCH_MIPS64]      = { ELF_EM_MIPS,      true,  false, true,  false, 0x80000000u,              18u,             2u,            0u,            0u,            248u },
+    [PIR_ARCH_MIPS32]      = { ELF_EM_MIPS,      false, true,  false, false, 0x70001000u,              0u,              2u,            0u,            0u,            248u },
+    [PIR_ARCH_SPARC64]     = { ELF_EM_SPARCV9,   true,  false, false, false, 0u,                       32u,             3u,            0u,            0u,            6u },
+    [PIR_ARCH_SPARC32]     = { ELF_EM_SPARC,     false, false, false, false, 0u,                       0u,              3u,            0u,            0u,            6u },
+    [PIR_ARCH_S390X]       = { ELF_EM_S390,      true,  false, false, false, 0u,                       22u,             4u,            0u,            0u,            5u },
+    [PIR_ARCH_M68K]        = { ELF_EM_68K,       false, false, false, false, 0u,                       0u,              1u,            0u,            0u,            4u },
+    [PIR_ARCH_AVR]         = { ELF_EM_AVR,       false, false, false, false, 0x33u,                    0u,              1u,            4u,            5u,            36u },
+    [PIR_ARCH_MSP430]      = { ELF_EM_MSP430,    false, false, false, false, 0u,                       0u,              1u,            5u,            0u,            0u },
+    [PIR_ARCH_XTENSA]      = { ELF_EM_XTENSA,    false, false, false, false, 0u,                       0u,              1u,            0u,            0u,            14u },
+    [PIR_ARCH_I8051]       = { ELF_EM_8051,      false, false, false, false, 0u,                       0u,              1u,            2u,            0u,            0u },
+    [PIR_ARCH_STM8]        = { ELF_EM_STM8,      false, false, false, false, 0u,                       0u,              4u,            2u,            0u,            0u },
+    [PIR_ARCH_PIC18]       = { ELF_EM_MCHP_PIC,  false, false, false, false, 18u,                      0u,              1u,            2u,            0u,            0u },
+    [PIR_ARCH_PIC16]       = { ELF_EM_MCHP_PIC,  false, false, false, false, 16u,                      0u,              1u,            2u,            0u,            0u },
+    [PIR_ARCH_Z80]         = { ELF_EM_Z80,       false, false, false, false, 0u,                       0u,              6u,            4u,            0u,            0u },
+    [PIR_ARCH_MOS6502]     = { ELF_EM_MOS,       false, false, false, false, 0x0001u,                  0u,              5u,            2u,            0u,            0u },
+    [PIR_ARCH_MOS65C02]    = { ELF_EM_MOS,       false, false, false, false, 0x0002u,                  0u,              5u,            2u,            0u,            0u },
+    [PIR_ARCH_MOS65816]    = { ELF_EM_MOS,       false, false, false, false, 0x0010u,                  0u,              5u,            2u,            0u,            0u },
+    [PIR_ARCH_I8086]       = { ELF_EM_386,       false, false, false, false, EF_I8086_REAL,            0u,              1u,            R_386_16,      0u,            2u },
+    [PIR_ARCH_PIC24]       = { ELF_EM_DSPIC,     false, false, false, false, 0u,                       0u,              R_DSPIC_32,    R_DSPIC_16,    R_DSPIC_16_PM, 0u },
+};
+
 static bool get_elf_arch_info(const PirTargetSpec *target, ElfArchInfo *out) {
-    memset(out, 0, sizeof(*out));
-    switch ((unsigned)target->arch) {
-        case PIR_ARCH_X86_64:
-            out->e_machine = ELF_EM_X86_64;
-            out->is_64     = true;
-            out->r_abs64   = R_X86_64_64;
-            out->r_abs32   = R_X86_64_32;
-            out->r_rel32   = R_X86_64_PC32;
-            return true;
-        case PIR_ARCH_ARM64:
-            out->e_machine = ELF_EM_AARCH64;
-            out->is_64     = true;
-            out->r_abs64   = R_AARCH64_ABS64;
-            out->r_abs32   = R_AARCH64_ABS32;
-            out->r_rel32   = R_AARCH64_PREL32;
-            return true;
-        case PIR_ARCH_RV64:
-            out->e_machine = ELF_EM_RISCV;
-            out->is_64     = true;
-            out->e_flags   = 0x4u; /* EF_RISCV_FLOAT_ABI_DOUBLE */
-            out->r_abs64   = 2u;   /* R_RISCV_64 */
-            out->r_abs32   = 1u;   /* R_RISCV_32 */
-            out->r_rel32   = 57u;  /* R_RISCV_32_PCREL */
-            return true;
-        case PIR_ARCH_RV32:
-            out->e_machine = ELF_EM_RISCV;
-            out->is_64     = false;
-            out->e_flags   = (target->caps.has_rvc ? EF_RISCV_RVC : 0u)
-                           | (target->caps.has_hw_f64 ? EF_RISCV_FLOAT_ABI_DOUBLE
-                              : (target->caps.has_hw_fp ? EF_RISCV_FLOAT_ABI_SINGLE : 0u));
-            out->r_abs32   = 1u;   /* R_RISCV_32 */
-            out->r_rel32   = 57u;  /* R_RISCV_32_PCREL */
-            return true;
-        case PIR_ARCH_RV32EC:
-            out->e_machine = ELF_EM_RISCV;
-            out->is_64     = false;
-            out->e_flags   = EF_RISCV_RVC | EF_RISCV_RVE;
-            out->r_abs32   = 1u;   /* R_RISCV_32 */
-            out->r_rel32   = 57u;  /* R_RISCV_32_PCREL */
-            return true;
-        case PIR_ARCH_LOONGARCH64:
-            out->e_machine = ELF_EM_LOONGARCH;
-            out->is_64     = true;
-            out->e_flags   = 0x43u; /* EF_LARCH_ABI_DOUBLE_FLOAT | EF_LARCH_OBJABI_V1 */
-            out->r_abs64   = 2u;    /* R_LARCH_64 */
-            out->r_abs32   = 1u;    /* R_LARCH_32 */
-            out->r_rel32   = 99u;   /* R_LARCH_32_PCREL */
-            return true;
-        case PIR_ARCH_I386:
-            out->e_machine = ELF_EM_386;
-            out->is_64     = false;
-            out->use_rel   = true;
-            out->r_abs32   = 1u;    /* R_386_32 */
-            out->r_rel32   = 2u;    /* R_386_PC32 */
-            return true;
-        case PIR_ARCH_ARM32:
-            out->e_machine = ELF_EM_ARM;
-            out->is_64     = false;
-            out->use_rel   = true;
-            out->e_flags   = 0x05000000u; /* EF_ARM_EABI_VER5 */
-            out->r_abs32   = 2u;          /* R_ARM_ABS32 */
-            out->r_rel32   = 3u;          /* R_ARM_REL32 */
-            return true;
-        case PIR_ARCH_THUMB2:
-        case PIR_ARCH_THUMB1:
-            out->e_machine = ELF_EM_ARM;
-            out->is_64     = false;
-            out->use_rel   = true;
-            out->is_thumb  = true;
-            out->e_flags   = 0x05000000u; /* EF_ARM_EABI_VER5 */
-            out->r_abs32   = 2u;          /* R_ARM_ABS32 */
-            out->r_rel32   = 3u;          /* R_ARM_REL32 */
-            return true;
-        case PIR_ARCH_PPC64:
-            out->e_machine = ELF_EM_PPC64;
-            out->is_64     = true;
-            out->e_flags   = 2u; /* EF_PPC64_ABI_V2 */
-            out->r_abs64   = 38u; /* R_PPC64_ADDR64 */
-            out->r_abs32   = 1u;  /* R_PPC64_ADDR32 */
-            out->r_rel32   = 26u; /* R_PPC64_REL32 */
-            return true;
-        case PIR_ARCH_PPC32:
-            out->e_machine = ELF_EM_PPC;
-            out->is_64     = false;
-            out->r_abs32   = 1u;  /* R_PPC_ADDR32 */
-            out->r_rel32   = 26u; /* R_PPC_REL32 */
-            return true;
-        case PIR_ARCH_MIPS64:
-            out->e_machine = ELF_EM_MIPS;
-            out->is_64     = true;
-            out->is_mips64 = true;
-            out->e_flags   = 0x80000000u; /* EF_MIPS_ARCH_64R2 */
-            out->r_abs64   = 18u;         /* R_MIPS_64 */
-            out->r_abs32   = 2u;          /* R_MIPS_32 */
-            out->r_rel32   = 248u;        /* R_MIPS_PC32 */
-            return true;
-        case PIR_ARCH_MIPS32:
-            out->e_machine = ELF_EM_MIPS;
-            out->is_64     = false;
-            out->use_rel   = true;
-            out->e_flags   = 0x70001000u; /* EF_MIPS_ARCH_32R2 | EF_MIPS_ABI_O32 */
-            out->r_abs32   = 2u;          /* R_MIPS_32 */
-            out->r_rel32   = 248u;        /* R_MIPS_PC32 */
-            return true;
-        case PIR_ARCH_SPARC64:
-            out->e_machine = ELF_EM_SPARCV9;
-            out->is_64     = true;
-            out->r_abs64   = 32u; /* R_SPARC_64 */
-            out->r_abs32   = 3u;  /* R_SPARC_32 */
-            out->r_rel32   = 6u;  /* R_SPARC_DISP32 */
-            return true;
-        case PIR_ARCH_SPARC32:
-            out->e_machine = ELF_EM_SPARC;
-            out->is_64     = false;
-            out->r_abs32   = 3u; /* R_SPARC_32 */
-            out->r_rel32   = 6u; /* R_SPARC_DISP32 */
-            return true;
-        case PIR_ARCH_S390X:
-            out->e_machine = ELF_EM_S390;
-            out->is_64     = true;
-            out->r_abs64   = 22u; /* R_390_64 */
-            out->r_abs32   = 4u;  /* R_390_32 */
-            out->r_rel32   = 5u;  /* R_390_PC32 */
-            return true;
-        case PIR_ARCH_M68K:
-            out->e_machine = ELF_EM_68K;
-            out->is_64     = false;
-            out->r_abs32   = 1u; /* R_68K_32 */
-            out->r_rel32   = 4u; /* R_68K_PC32 */
-            return true;
-        case PIR_ARCH_AVR:
-            out->e_machine  = ELF_EM_AVR;
-            out->is_64      = false;
-            out->e_flags    = 0x33u; /* EF_AVR_ARCH_AVR51 (ATmega1280) */
-            out->r_abs32    = 1u;    /* R_AVR_32 */
-            out->r_abs16    = 4u;    /* R_AVR_16 */
-            out->r_abs16_pm = 5u;    /* R_AVR_16_PM */
-            out->r_rel32    = 36u;   /* R_AVR_32_PCREL */
-            return true;
-        case PIR_ARCH_MSP430:
-            out->e_machine = ELF_EM_MSP430;
-            out->is_64     = false;
-            out->r_abs32   = 1u; /* R_MSP430_32 */
-            out->r_abs16   = 5u; /* R_MSP430_16_BYTE */
-            out->r_rel32   = 0u; /* No 32-bit PC-rel reloc on MSP430 */
-            return true;
-        case PIR_ARCH_XTENSA:
-            out->e_machine = ELF_EM_XTENSA;
-            out->is_64     = false;
-            out->r_abs32   = 1u;  /* R_XTENSA_32 */
-            out->r_rel32   = 14u; /* R_XTENSA_32_PCREL */
-            return true;
-        case PIR_ARCH_I8051:
-            out->e_machine = ELF_EM_8051;
-            out->is_64     = false;
-            out->r_abs32   = 1u;
-            out->r_abs16   = 2u;
-            out->r_rel32   = 0u;
-            return true;
-        case PIR_ARCH_STM8:
-            out->e_machine = ELF_EM_STM8;
-            out->is_64     = false;
-            out->r_abs32   = 4u; /* R_STM8_32 */
-            out->r_abs16   = 2u; /* R_STM8_16 */
-            out->r_rel32   = 0u;
-            return true;
-        case PIR_ARCH_PIC18:
-            out->e_machine = ELF_EM_MCHP_PIC;
-            out->is_64     = false;
-            out->e_flags   = 18u;
-            out->r_abs32   = 1u;
-            out->r_abs16   = 2u;
-            out->r_rel32   = 0u;
-            return true;
-        case PIR_ARCH_PIC16:
-            out->e_machine = ELF_EM_MCHP_PIC;
-            out->is_64     = false;
-            out->e_flags   = 16u;
-            out->r_abs32   = 1u;
-            out->r_abs16   = 2u;
-            out->r_rel32   = 0u;
-            return true;
-        case PIR_ARCH_Z80:
-            out->e_machine = ELF_EM_Z80;
-            out->is_64     = false;
-            out->r_abs32   = 6u; /* R_Z80_32 */
-            out->r_abs16   = 4u; /* R_Z80_16 */
-            out->r_rel32   = 0u;
-            return true;
-        case PIR_ARCH_MOS6502:
-            out->e_machine = ELF_EM_MOS;
-            out->is_64     = false;
-            out->e_flags   = 0x0001u; /* EF_MOS_ARCH_6502 */
-            out->r_abs32   = 5u;      /* R_MOS_ABS32 */
-            out->r_abs16   = 2u;      /* R_MOS_ADDR16 */
-            out->r_rel32   = 0u;
-            return true;
-        case PIR_ARCH_MOS65C02:
-            out->e_machine = ELF_EM_MOS;
-            out->is_64     = false;
-            out->e_flags   = 0x0002u; /* EF_MOS_ARCH_65C02 */
-            out->r_abs32   = 5u;
-            out->r_abs16   = 2u;
-            out->r_rel32   = 0u;
-            return true;
-        case PIR_ARCH_MOS65816:
-            out->e_machine = ELF_EM_MOS;
-            out->is_64     = false;
-            out->e_flags   = 0x0010u; /* EF_MOS_ARCH_W65816 */
-            out->r_abs32   = 5u;
-            out->r_abs16   = 2u;
-            out->r_rel32   = 0u;
-            return true;
-        case PIR_ARCH_I8086:
-            out->e_machine = ELF_EM_386;
-            out->is_64     = false;
-            out->use_rel   = false; /* SHT_RELA preserves full addends for R_386_16 / R_386_PC16 */
-            out->e_flags   = EF_I8086_REAL;
-            out->r_abs32   = 1u;          /* R_386_32 */
-            out->r_abs16   = R_386_16;    /* 20 */
-            out->r_rel32   = 2u;          /* R_386_PC32 */
-            return true;
-        case PIR_ARCH_PIC24:
-            out->e_machine  = ELF_EM_DSPIC;
-            out->is_64      = false;
-            out->r_abs32    = R_DSPIC_32;
-            out->r_abs16    = R_DSPIC_16;
-            out->r_abs16_pm = R_DSPIC_16_PM;
-            out->r_rel32    = 0u;
-            return true;
-        default:
-            return false;
+    size_t idx = (size_t)target->arch;
+    if (idx >= sizeof(ELF_ARCH_TABLE) / sizeof(ELF_ARCH_TABLE[0]) ||
+        ELF_ARCH_TABLE[idx].e_machine == 0u) {
+        return false;
     }
+    *out = ELF_ARCH_TABLE[idx];
+    if (target->arch == PIR_ARCH_RV32) {
+        out->e_flags = (target->caps.has_rvc ? EF_RISCV_RVC : 0u)
+                     | (target->caps.has_hw_f64 ? EF_RISCV_FLOAT_ABI_DOUBLE
+                        : (target->caps.has_hw_fp ? EF_RISCV_FLOAT_ABI_SINGLE : 0u));
+    }
+    return true;
 }
 
 static uint32_t strtab_add_concat(PirByteBuf *st, const char *a, const char *b) {
@@ -305,46 +118,53 @@ static void emit_elf_sym(PirByteBuf *out, PirByteBuf *shndx_out, bool is_64, boo
     }
 }
 
+static const uint32_t ELF_A64_RELOC_MAP[] = {
+    [PIR_REL_ABS64]             = R_AARCH64_ABS64,
+    [PIR_REL_ABS32]             = R_AARCH64_ABS32,
+    [PIR_REL_REL32]             = R_AARCH64_PREL32,
+    [PIR_REL_A64_CALL26]        = R_AARCH64_CALL26,
+    [PIR_REL_A64_JUMP26]        = R_AARCH64_JUMP26,
+    [PIR_REL_A64_ADR_PREL_PG21] = R_AARCH64_ADR_PREL_PG_HI21,
+    [PIR_REL_A64_ADD_LO12]      = R_AARCH64_ADD_ABS_LO12_NC,
+    [PIR_REL_A64_LDST32_LO12]   = R_AARCH64_LDST32_ABS_LO12_NC,
+    [PIR_REL_A64_LDST64_LO12]   = R_AARCH64_LDST64_ABS_LO12_NC,
+    [PIR_REL_A64_GOT_PG21]      = R_AARCH64_ADR_GOT_PAGE,
+    [PIR_REL_A64_GOT_LO12]      = R_AARCH64_LD64_GOT_LO12_NC,
+    [PIR_REL_A64_TLS_IE_PG21]   = R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21,
+    [PIR_REL_A64_TLS_IE_LO12]   = R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC,
+    [PIR_REL_A64_TLS_LE_HI12]   = R_AARCH64_TLSLE_ADD_TPREL_HI12,
+    [PIR_REL_A64_TLS_LE_LO12]   = R_AARCH64_TLSLE_ADD_TPREL_LO12_NC,
+};
+
+static const struct { uint32_t rtype; int8_t adj; } ELF_X64_RELOC_MAP[] = {
+    [PIR_REL_ABS64]        = { R_X86_64_64,            0 },
+    [PIR_REL_ABS32]        = { R_X86_64_32,            0 },
+    [PIR_REL_REL32]        = { R_X86_64_PC32,          0 },
+    [PIR_REL_X64_PC32]     = { R_X86_64_PC32,         -4 },
+    [PIR_REL_X64_PC32_1]   = { R_X86_64_PC32,         -5 },
+    [PIR_REL_X64_PC32_2]   = { R_X86_64_PC32,         -6 },
+    [PIR_REL_X64_PC32_4]   = { R_X86_64_PC32,         -8 },
+    [PIR_REL_X64_PLT32]    = { R_X86_64_PLT32,        -4 },
+    [PIR_REL_X64_GOTPCREL] = { R_X86_64_REX_GOTPCRELX,-4 },
+    [PIR_REL_X64_TPOFF32]  = { R_X86_64_TPOFF32,       0 },
+    [PIR_REL_X64_GOTTPOFF] = { R_X86_64_GOTTPOFF,     -4 },
+};
+
 static uint32_t elf_reloc_type(const ElfArchInfo *ai, PirArch arch,
                                const PirObjReloc *r, int64_t *addend_io) {
-    if (r->kind == PIR_REL_ELF_RAW) {
-        return r->raw_type;
-    }
+    if (r->kind == PIR_REL_ELF_RAW) return r->raw_type;
+    size_t k = (size_t)r->kind;
     if (arch == PIR_ARCH_ARM64) {
-        switch ((unsigned)r->kind) {
-            case PIR_REL_ABS64:             return R_AARCH64_ABS64;
-            case PIR_REL_ABS32:             return R_AARCH64_ABS32;
-            case PIR_REL_REL32:             return R_AARCH64_PREL32;
-            case PIR_REL_A64_CALL26:        return R_AARCH64_CALL26;
-            case PIR_REL_A64_JUMP26:        return R_AARCH64_JUMP26;
-            case PIR_REL_A64_ADR_PREL_PG21: return R_AARCH64_ADR_PREL_PG_HI21;
-            case PIR_REL_A64_ADD_LO12:      return R_AARCH64_ADD_ABS_LO12_NC;
-            case PIR_REL_A64_LDST32_LO12:   return R_AARCH64_LDST32_ABS_LO12_NC;
-            case PIR_REL_A64_LDST64_LO12:   return R_AARCH64_LDST64_ABS_LO12_NC;
-            case PIR_REL_A64_GOT_PG21:      return R_AARCH64_ADR_GOT_PAGE;
-            case PIR_REL_A64_GOT_LO12:      return R_AARCH64_LD64_GOT_LO12_NC;
-            case PIR_REL_A64_TLS_IE_PG21:   return R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21;
-            case PIR_REL_A64_TLS_IE_LO12:   return R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC;
-            case PIR_REL_A64_TLS_LE_HI12:   return R_AARCH64_TLSLE_ADD_TPREL_HI12;
-            case PIR_REL_A64_TLS_LE_LO12:   return R_AARCH64_TLSLE_ADD_TPREL_LO12_NC;
-            default:                        return 0u;
-        }
+        return (k < sizeof(ELF_A64_RELOC_MAP) / sizeof(ELF_A64_RELOC_MAP[0]))
+               ? ELF_A64_RELOC_MAP[k] : 0u;
     }
     if (arch == PIR_ARCH_X86_64) {
-        switch ((unsigned)r->kind) {
-            case PIR_REL_ABS64:        return R_X86_64_64;
-            case PIR_REL_ABS32:        return R_X86_64_32;
-            case PIR_REL_REL32:        return R_X86_64_PC32;
-            case PIR_REL_X64_PC32:     *addend_io -= 4; return R_X86_64_PC32;
-            case PIR_REL_X64_PC32_1:   *addend_io -= 5; return R_X86_64_PC32;
-            case PIR_REL_X64_PC32_2:   *addend_io -= 6; return R_X86_64_PC32;
-            case PIR_REL_X64_PC32_4:   *addend_io -= 8; return R_X86_64_PC32;
-            case PIR_REL_X64_PLT32:    *addend_io -= 4; return R_X86_64_PLT32;
-            case PIR_REL_X64_GOTPCREL: *addend_io -= 4; return R_X86_64_REX_GOTPCRELX;
-            case PIR_REL_X64_TPOFF32:  return R_X86_64_TPOFF32;
-            case PIR_REL_X64_GOTTPOFF: *addend_io -= 4; return R_X86_64_GOTTPOFF;
-            default:                   return 0u;
+        if (k >= sizeof(ELF_X64_RELOC_MAP) / sizeof(ELF_X64_RELOC_MAP[0]) ||
+            ELF_X64_RELOC_MAP[k].rtype == 0u) {
+            return 0u;
         }
+        *addend_io += ELF_X64_RELOC_MAP[k].adj;
+        return ELF_X64_RELOC_MAP[k].rtype;
     }
     switch ((unsigned)r->kind) {
         case PIR_REL_ABS64:    return ai->r_abs64;
@@ -392,8 +212,9 @@ bool pir_obj_write_elf(const PirObj *obj, const PirTargetSpec *target, const cha
     uint32_t ptr_al = is_64 ? 8u : 4u;
     uint32_t nsec   = obj->sec_len;
 
-    /* Copy mutable section bytes so in-place resolved REL32 / SHT_REL addends don't mutate const PirObj. */
-    uint8_t **sec_copies = pir_obj_clone_sections(obj, NULL);
+    /* Lazy copy-on-write buffers: untouched sections (e.g. all ELF64 RELA) are never cloned. */
+    uint8_t **sec_copies = (uint8_t **)calloc(nsec + 1u, sizeof(uint8_t *));
+    if (!sec_copies) abort();
 
     PirByteBuf shstrtab        = { 0 };
     PirByteBuf strtab          = { 0 };
@@ -489,8 +310,9 @@ bool pir_obj_write_elf(const PirObj *obj, const PirTargetSpec *target, const cha
             }
             int64_t addend = r->addend;
             if (r->kind == PIR_REL_REL32 && r->sub_sym_idx != UINT32_MAX) {
+                uint8_t *mut = s->is_nobits ? NULL : pir_obj_sec_mutable(obj, sec_copies, si);
                 PirObjRel32Result rr = pir_obj_resolve_rel32_sub(
-                    obj, si, sec_copies[si], r, be, ai.is_thumb, &addend);
+                    obj, si, mut, r, be, ai.is_thumb, &addend);
                 if (rr == PIR_REL32_ERROR) {
                     reloc_ok = false;
                     break;
@@ -507,7 +329,8 @@ bool pir_obj_write_elf(const PirObj *obj, const PirTargetSpec *target, const cha
             } else if (r->kind == PIR_REL_ABS16 || r->kind == PIR_REL_ABS16_PM) {
                 min_width = 2u;
             }
-            if (min_width > 0u && !pir_obj_sec_in_bounds(s, sec_copies[si], r->offset, min_width)) {
+            const uint8_t *ro_data = sec_copies[si] ? sec_copies[si] : s->data;
+            if (min_width > 0u && !pir_obj_sec_in_bounds(s, ro_data, r->offset, min_width)) {
                 reloc_ok = false;
                 break;
             }
@@ -541,15 +364,16 @@ bool pir_obj_write_elf(const PirObj *obj, const PirTargetSpec *target, const cha
                     /* ELF32 SHT_REL (8 bytes): patch explicit addend for generic 32-bit data relocs */
                     if (r->kind == PIR_REL_ABS32 || r->kind == PIR_REL_REL32) {
                         if (addend != 0) {
+                            uint8_t *mut = s->is_nobits ? NULL : pir_obj_sec_mutable(obj, sec_copies, si);
                             uint32_t cur = 0u;
                             if (addend < INT32_MIN || addend > INT32_MAX ||
-                                !pir_obj_sec_read_u32(s, sec_copies[si], r->offset, be, &cur)) {
+                                !pir_obj_sec_read_u32(s, mut, r->offset, be, &cur)) {
                                 reloc_ok = false;
                                 break;
                             }
                             int64_t sum = (int64_t)(int32_t)cur + addend;
                             if (sum < INT32_MIN || sum > INT32_MAX ||
-                                !pir_obj_patch_sec_u32(s, sec_copies[si], r->offset,
+                                !pir_obj_patch_sec_u32(s, mut, r->offset,
                                                        (uint32_t)(int32_t)sum, be)) {
                                 reloc_ok = false;
                                 break;
@@ -623,7 +447,11 @@ bool pir_obj_write_elf(const PirObj *obj, const PirTargetSpec *target, const cha
             if (!s->is_nobits) {
                 pir_bb_align(&file, s->align > 1u ? (size_t)s->align : 1u);
                 sec_file_off[i] = (uint64_t)file.len;
-                if (s->len > 0u) pir_bb_append(&file, sec_copies[i], (size_t)s->len);
+                if (s->len > 0u) {
+                    const uint8_t *sdata = sec_copies[i] ? sec_copies[i] : s->data;
+                    if (sdata) pir_bb_append(&file, sdata, (size_t)s->len);
+                    else       pir_bb_zeros(&file, (size_t)s->len);
+                }
             } else {
                 sec_file_off[i] = (uint64_t)file.len;
             }

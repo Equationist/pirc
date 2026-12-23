@@ -9,8 +9,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "backend/asm_common.h"
-
 /* =========================================================================
  * PE/COFF Relocatable Object Writer (Windows x86-64 & ARM64)
  * PE/COFF constants live in obj/obj_fmt.h.
@@ -106,90 +104,94 @@ static char *coff_make_weak_default_name(const char *sym_name, const char *ancho
 
 static void coff_sec_name_and_flags(const PirObjSec *s, const char **out_name,
                                     uint32_t *out_flags, bool *out_nobits) {
-    uint32_t p2 = pir_asm_log2_align(s->align > 0u ? s->align : 1u);
+    static const struct {
+        const char *name;
+        uint32_t    flags;
+        bool        force_init;
+    } COFF_STD_SECS[] = {
+        [PIR_SEC_TEXT]       = { ".text",    COFF_SCN_CNT_CODE | COFF_SCN_MEM_EXECUTE | COFF_SCN_MEM_READ, false },
+        [PIR_SEC_RODATA]     = { ".rdata",   COFF_SCN_CNT_INITIALIZED_DATA | COFF_SCN_MEM_READ,            false },
+        [PIR_SEC_DATA]       = { ".data",    COFF_SCN_CNT_INITIALIZED_DATA | COFF_SCN_MEM_READ | COFF_SCN_MEM_WRITE, false },
+        [PIR_SEC_BSS]        = { ".bss",     COFF_SCN_CNT_UNINITIALIZED_DATA | COFF_SCN_MEM_READ | COFF_SCN_MEM_WRITE, false },
+        [PIR_SEC_TDATA]      = { ".tls$",    COFF_SCN_CNT_INITIALIZED_DATA | COFF_SCN_MEM_READ | COFF_SCN_MEM_WRITE, true },
+        [PIR_SEC_TBSS]       = { ".tls$",    COFF_SCN_CNT_INITIALIZED_DATA | COFF_SCN_MEM_READ | COFF_SCN_MEM_WRITE, true },
+        [PIR_SEC_INIT_ARRAY] = { ".CRT$XCU", COFF_SCN_CNT_INITIALIZED_DATA | COFF_SCN_MEM_READ,            false },
+        [PIR_SEC_FINI_ARRAY] = { ".CRT$XPU", COFF_SCN_CNT_INITIALIZED_DATA | COFF_SCN_MEM_READ,            false },
+    };
+    uint32_t p2 = pir_log2_align_u32(s->align > 0u ? s->align : 1u);
     if (p2 > 13u) p2 = 13u; /* COFF max align = 8192B (14 << 20) */
     uint32_t al_bits = (p2 + 1u) << 20u;
     *out_nobits = s->is_nobits;
 
-    switch (s->kind) {
-        case PIR_SEC_TEXT:
-            *out_name  = ".text";
-            *out_flags = COFF_SCN_CNT_CODE | COFF_SCN_MEM_EXECUTE | COFF_SCN_MEM_READ | al_bits;
-            return;
-        case PIR_SEC_RODATA:
-            *out_name  = ".rdata";
-            *out_flags = COFF_SCN_CNT_INITIALIZED_DATA | COFF_SCN_MEM_READ | al_bits;
-            return;
-        case PIR_SEC_DATA:
-            *out_name  = ".data";
-            *out_flags = COFF_SCN_CNT_INITIALIZED_DATA | COFF_SCN_MEM_READ | COFF_SCN_MEM_WRITE | al_bits;
-            return;
-        case PIR_SEC_BSS:
-            *out_name  = ".bss";
-            *out_flags = COFF_SCN_CNT_UNINITIALIZED_DATA | COFF_SCN_MEM_READ | COFF_SCN_MEM_WRITE | al_bits;
-            return;
-        case PIR_SEC_TDATA:
-        case PIR_SEC_TBSS:
-            /* Windows COFF TLS variables live in initialized .tls$ section */
-            *out_name   = ".tls$";
-            *out_flags  = COFF_SCN_CNT_INITIALIZED_DATA | COFF_SCN_MEM_READ | COFF_SCN_MEM_WRITE | al_bits;
-            *out_nobits = false;
-            return;
-        case PIR_SEC_INIT_ARRAY:
-            *out_name  = ".CRT$XCU";
-            *out_flags = COFF_SCN_CNT_INITIALIZED_DATA | COFF_SCN_MEM_READ | al_bits;
-            return;
-        case PIR_SEC_FINI_ARRAY:
-            *out_name  = ".CRT$XPU";
-            *out_flags = COFF_SCN_CNT_INITIALIZED_DATA | COFF_SCN_MEM_READ | al_bits;
-            return;
-        case PIR_SEC_TLV_VARS:
-        case PIR_SEC_CUSTOM:
-            *out_name  = s->name;
-            *out_flags = (s->is_exec ? (COFF_SCN_CNT_CODE | COFF_SCN_MEM_EXECUTE)
-                                     : (s->is_nobits ? COFF_SCN_CNT_UNINITIALIZED_DATA
-                                                     : COFF_SCN_CNT_INITIALIZED_DATA))
-                       | COFF_SCN_MEM_READ
-                       | (s->is_write ? COFF_SCN_MEM_WRITE : 0u)
-                       | al_bits;
-            return;
+    if ((size_t)s->kind < sizeof(COFF_STD_SECS) / sizeof(COFF_STD_SECS[0]) &&
+        COFF_STD_SECS[s->kind].name != NULL) {
+        *out_name  = COFF_STD_SECS[s->kind].name;
+        *out_flags = COFF_STD_SECS[s->kind].flags | al_bits;
+        if (COFF_STD_SECS[s->kind].force_init) *out_nobits = false;
+        return;
     }
-    *out_name  = ".data";
-    *out_flags = COFF_SCN_CNT_INITIALIZED_DATA | COFF_SCN_MEM_READ | COFF_SCN_MEM_WRITE | al_bits;
+    *out_name  = s->name;
+    *out_flags = (s->is_exec ? (COFF_SCN_CNT_CODE | COFF_SCN_MEM_EXECUTE)
+                             : (s->is_nobits ? COFF_SCN_CNT_UNINITIALIZED_DATA
+                                             : COFF_SCN_CNT_INITIALIZED_DATA))
+               | COFF_SCN_MEM_READ
+               | (s->is_write ? COFF_SCN_MEM_WRITE : 0u)
+               | al_bits;
 }
 
 static uint16_t coff_reloc_type(PirArch arch, PirObjRelocKind kind) {
+    static const uint16_t AMD64_MAP[] = {
+        [PIR_REL_ABS64]      = IMAGE_REL_AMD64_ADDR64,
+        [PIR_REL_ABS32]      = IMAGE_REL_AMD64_ADDR32,
+        [PIR_REL_REL32]      = IMAGE_REL_AMD64_REL32,
+        [PIR_REL_X64_PC32]   = IMAGE_REL_AMD64_REL32,
+        [PIR_REL_X64_PLT32]  = IMAGE_REL_AMD64_REL32,
+        [PIR_REL_X64_PC32_1] = IMAGE_REL_AMD64_REL32_1,
+        [PIR_REL_X64_PC32_2] = IMAGE_REL_AMD64_REL32_2,
+        [PIR_REL_X64_PC32_4] = IMAGE_REL_AMD64_REL32_4,
+        [PIR_REL_X64_SECREL] = IMAGE_REL_AMD64_SECREL,
+    };
+    static const uint16_t ARM64_MAP[] = {
+        [PIR_REL_ABS64]             = IMAGE_REL_ARM64_ADDR64,
+        [PIR_REL_ABS32]             = IMAGE_REL_ARM64_ADDR32,
+        [PIR_REL_REL32]             = IMAGE_REL_ARM64_REL32,
+        [PIR_REL_A64_CALL26]        = IMAGE_REL_ARM64_BRANCH26,
+        [PIR_REL_A64_JUMP26]        = IMAGE_REL_ARM64_BRANCH26,
+        [PIR_REL_A64_ADR_PREL_PG21] = IMAGE_REL_ARM64_PAGEBASE_REL21,
+        [PIR_REL_A64_ADD_LO12]      = IMAGE_REL_ARM64_PAGEOFFSET_12A,
+        [PIR_REL_A64_LDST32_LO12]   = IMAGE_REL_ARM64_PAGEOFFSET_12L,
+        [PIR_REL_A64_LDST64_LO12]   = IMAGE_REL_ARM64_PAGEOFFSET_12L,
+        [PIR_REL_A64_SECREL_HI12]   = IMAGE_REL_ARM64_SECREL_HIGH12A,
+        [PIR_REL_A64_SECREL_LO12]   = IMAGE_REL_ARM64_SECREL_LOW12A,
+    };
+    size_t k = (size_t)kind;
     if (arch == PIR_ARCH_X86_64) {
-        switch ((unsigned)kind) {
-            case PIR_REL_ABS64:        return IMAGE_REL_AMD64_ADDR64;
-            case PIR_REL_ABS32:        return IMAGE_REL_AMD64_ADDR32;
-            case PIR_REL_REL32:
-            case PIR_REL_X64_PC32:
-            case PIR_REL_X64_PLT32:    return IMAGE_REL_AMD64_REL32;
-            case PIR_REL_X64_PC32_1:   return IMAGE_REL_AMD64_REL32_1;
-            case PIR_REL_X64_PC32_2:   return IMAGE_REL_AMD64_REL32_2;
-            case PIR_REL_X64_PC32_4:   return IMAGE_REL_AMD64_REL32_4;
-            case PIR_REL_X64_SECREL:   return IMAGE_REL_AMD64_SECREL;
-            default:                   return 0u;
-        }
+        return (k < sizeof(AMD64_MAP) / sizeof(AMD64_MAP[0])) ? AMD64_MAP[k] : 0u;
     }
     if (arch == PIR_ARCH_ARM64) {
-        switch ((unsigned)kind) {
-            case PIR_REL_ABS64:             return IMAGE_REL_ARM64_ADDR64;
-            case PIR_REL_ABS32:             return IMAGE_REL_ARM64_ADDR32;
-            case PIR_REL_REL32:             return IMAGE_REL_ARM64_REL32;
-            case PIR_REL_A64_CALL26:
-            case PIR_REL_A64_JUMP26:        return IMAGE_REL_ARM64_BRANCH26;
-            case PIR_REL_A64_ADR_PREL_PG21: return IMAGE_REL_ARM64_PAGEBASE_REL21;
-            case PIR_REL_A64_ADD_LO12:      return IMAGE_REL_ARM64_PAGEOFFSET_12A;
-            case PIR_REL_A64_LDST32_LO12:
-            case PIR_REL_A64_LDST64_LO12:   return IMAGE_REL_ARM64_PAGEOFFSET_12L;
-            case PIR_REL_A64_SECREL_HI12:   return IMAGE_REL_ARM64_SECREL_HIGH12A;
-            case PIR_REL_A64_SECREL_LO12:   return IMAGE_REL_ARM64_SECREL_LOW12A;
-            default:                        return 0u;
-        }
+        return (k < sizeof(ARM64_MAP) / sizeof(ARM64_MAP[0])) ? ARM64_MAP[k] : 0u;
     }
     return 0u;
+}
+
+static bool coff_patch_u32_cow(const PirObj *obj, uint8_t **sec_copies, const bool *sec_nobits,
+                               uint32_t si, uint64_t off, uint32_t v) {
+    const PirObjSec *s = &obj->secs[si];
+    if (sec_nobits[si] || off > s->len || 4u > s->len - off) return false;
+    const uint8_t *ro = sec_copies[si] ? sec_copies[si] : (!s->is_nobits ? s->data : NULL);
+    uint32_t cur = ro ? pir_buf_read_u32(ro + off, false) : 0u;
+    if (cur == v) return true;
+    return pir_obj_patch_sec_u32(s, pir_obj_sec_mutable(obj, sec_copies, si), off, v, false);
+}
+
+static bool coff_patch_u64_cow(const PirObj *obj, uint8_t **sec_copies, const bool *sec_nobits,
+                               uint32_t si, uint64_t off, uint64_t v) {
+    const PirObjSec *s = &obj->secs[si];
+    if (sec_nobits[si] || off > s->len || 8u > s->len - off) return false;
+    const uint8_t *ro = sec_copies[si] ? sec_copies[si] : (!s->is_nobits ? s->data : NULL);
+    uint64_t cur = ro ? pir_buf_read_u64(ro + off, false) : 0u;
+    if (cur == v) return true;
+    return pir_obj_patch_sec_u64(s, pir_obj_sec_mutable(obj, sec_copies, si), off, v, false);
 }
 
 bool pir_obj_write_coff(const PirObj *obj, const PirTargetSpec *target, const char *output_path) {
@@ -228,7 +230,8 @@ bool pir_obj_write_coff(const PirObj *obj, const PirTargetSpec *target, const ch
             memcpy(sec_hdr_names[i], tmp, (size_t)nw);
         }
     }
-    uint8_t **sec_copies = pir_obj_clone_sections(obj, sec_nobits);
+    uint8_t **sec_copies = (uint8_t **)calloc(nsec + 1u, sizeof(uint8_t *));
+    if (!sec_copies) abort();
 
     /* Find a unique per-object anchor symbol name for weak-external default aliases. */
     char fallback_anchor[32];
@@ -324,8 +327,9 @@ bool pir_obj_write_coff(const PirObj *obj, const PirTargetSpec *target, const ch
             }
             if (r->kind == PIR_REL_REL32) {
                 int64_t addend = 0;
+                uint8_t *mut = sec_nobits[si] ? NULL : pir_obj_sec_mutable(obj, sec_copies, si);
                 PirObjRel32Result rr = pir_obj_resolve_rel32_sub(
-                    obj, si, sec_copies[si], r, false, false, &addend);
+                    obj, si, mut, r, false, false, &addend);
                 if (rr == PIR_REL32_ERROR) {
                     reloc_ok = false;
                     break;
@@ -340,8 +344,8 @@ bool pir_obj_write_coff(const PirObj *obj, const PirTargetSpec *target, const ch
                 }
                 int64_t disp64 = addend + 4;
                 if (disp64 < INT32_MIN || disp64 > INT32_MAX ||
-                    !pir_obj_patch_sec_u32(s, sec_copies[si], r->offset,
-                                           (uint32_t)(int32_t)disp64, false)) {
+                    !coff_patch_u32_cow(obj, sec_copies, sec_nobits, si, r->offset,
+                                        (uint32_t)(int32_t)disp64)) {
                     reloc_ok = false;
                     break;
                 }
@@ -364,8 +368,8 @@ bool pir_obj_write_coff(const PirObj *obj, const PirTargetSpec *target, const ch
             }
             /* Patch in-place addend and validate bounds/ranges for data & instruction relocs */
             if (r->kind == PIR_REL_ABS64) {
-                if (!pir_obj_patch_sec_u64(s, sec_copies[si], r->offset,
-                                           (uint64_t)r->addend, false)) {
+                if (!coff_patch_u64_cow(obj, sec_copies, sec_nobits, si, r->offset,
+                                        (uint64_t)r->addend)) {
                     reloc_ok = false;
                     break;
                 }
@@ -374,74 +378,40 @@ bool pir_obj_write_coff(const PirObj *obj, const PirTargetSpec *target, const ch
                        r->kind == PIR_REL_X64_PC32_4 ||
                        r->kind == PIR_REL_X64_PLT32 || r->kind == PIR_REL_X64_SECREL) {
                 if (r->addend < INT32_MIN || r->addend > INT32_MAX ||
-                    !pir_obj_patch_sec_u32(s, sec_copies[si], r->offset,
-                                           (uint32_t)(int32_t)r->addend, false)) {
+                    !coff_patch_u32_cow(obj, sec_copies, sec_nobits, si, r->offset,
+                                        (uint32_t)(int32_t)r->addend)) {
                     reloc_ok = false;
                     break;
                 }
             } else if (target->arch == PIR_ARCH_ARM64) {
-                if (!pir_obj_sec_in_bounds(s, sec_copies[si], r->offset, 4u)) {
+                if (sec_nobits[si] || r->offset > s->len || 4u > s->len - r->offset) {
                     reloc_ok = false;
                     break;
                 }
                 if (r->addend != 0) {
+                    if (r->addend < -(INT64_C(1) << 20) ||
+                        r->addend > ((INT64_C(1) << 20) - 1)) {
+                        reloc_ok = false;
+                        break;
+                    }
                     if (r->kind == PIR_REL_A64_ADR_PREL_PG21) {
-                        if (r->addend < -(INT64_C(1) << 20) ||
-                            r->addend > ((INT64_C(1) << 20) - 1)) {
-                            reloc_ok = false;
-                            break;
-                        }
-                        uint32_t insn = 0u;
-                        if (!pir_obj_sec_read_u32(s, sec_copies[si], r->offset, false, &insn)) {
-                            reloc_ok = false;
-                            break;
-                        }
-                        uint32_t imm21 = (uint32_t)(int32_t)r->addend & 0x1FFFFFu;
-                        uint32_t immlo = (imm21 & 3u) << 29u;
-                        uint32_t immhi = ((imm21 >> 2u) & 0x7FFFFu) << 5u;
-                        insn = (insn & 0x9F00001Fu) | immlo | immhi;
-                        if (!pir_obj_patch_sec_u32(s, sec_copies[si], r->offset, insn, false)) {
-                            reloc_ok = false;
-                            break;
-                        }
+                        uint8_t *mut = pir_obj_sec_mutable(obj, sec_copies, si);
+                        uint32_t insn = pir_buf_read_u32(mut + r->offset, false);
+                        insn = pir_a64_encode_adrp(insn, (int64_t)((uint64_t)r->addend << 12u));
+                        pir_buf_patch_u32(mut + r->offset, insn, false);
                     } else if (r->kind == PIR_REL_A64_ADD_LO12) {
-                        if (r->addend < -(INT64_C(1) << 20) ||
-                            r->addend > ((INT64_C(1) << 20) - 1)) {
-                            reloc_ok = false;
-                            break;
-                        }
-                        uint32_t insn = 0u;
-                        if (!pir_obj_sec_read_u32(s, sec_copies[si], r->offset, false, &insn)) {
-                            reloc_ok = false;
-                            break;
-                        }
-                        uint32_t imm12 = (uint32_t)(int32_t)r->addend & 0xFFFu;
-                        insn = (insn & ~(0xFFFu << 10u)) | (imm12 << 10u);
-                        if (!pir_obj_patch_sec_u32(s, sec_copies[si], r->offset, insn, false)) {
-                            reloc_ok = false;
-                            break;
-                        }
+                        uint8_t *mut = pir_obj_sec_mutable(obj, sec_copies, si);
+                        pir_a64_patch_lo12(mut + r->offset, (uint64_t)r->addend, 0u);
                     } else if (r->kind == PIR_REL_A64_LDST32_LO12 ||
                                r->kind == PIR_REL_A64_LDST64_LO12) {
-                        uint32_t sh = (r->kind == PIR_REL_A64_LDST64_LO12) ? 3u : 2u;
+                        unsigned sh = (r->kind == PIR_REL_A64_LDST64_LO12) ? 3u : 2u;
                         int64_t align_mask = (INT64_C(1) << sh) - 1;
-                        if (r->addend < -(INT64_C(1) << 20) ||
-                            r->addend > ((INT64_C(1) << 20) - 1) ||
-                            (r->addend & align_mask) != 0) {
+                        if ((r->addend & align_mask) != 0) {
                             reloc_ok = false;
                             break;
                         }
-                        uint32_t insn = 0u;
-                        if (!pir_obj_sec_read_u32(s, sec_copies[si], r->offset, false, &insn)) {
-                            reloc_ok = false;
-                            break;
-                        }
-                        uint32_t imm12 = ((uint32_t)(int32_t)r->addend & 0xFFFu) >> sh;
-                        insn = (insn & ~(0xFFFu << 10u)) | (imm12 << 10u);
-                        if (!pir_obj_patch_sec_u32(s, sec_copies[si], r->offset, insn, false)) {
-                            reloc_ok = false;
-                            break;
-                        }
+                        uint8_t *mut = pir_obj_sec_mutable(obj, sec_copies, si);
+                        pir_a64_patch_lo12(mut + r->offset, (uint64_t)r->addend, sh);
                     } else {
                         /* BRANCH26 / GOT / SECREL COFF relocs do not support non-zero addends */
                         reloc_ok = false;
@@ -492,7 +462,10 @@ bool pir_obj_write_coff(const PirObj *obj, const PirTargetSpec *target, const ch
                     break;
                 }
                 sec_raw_off[i] = (uint32_t)off64;
-                pir_bb_append(&body, sec_copies[i], (size_t)s->len);
+                const uint8_t *sdata = sec_copies[i] ? sec_copies[i]
+                                     : (!s->is_nobits ? s->data : NULL);
+                if (sdata) pir_bb_append(&body, sdata, (size_t)s->len);
+                else       pir_bb_zeros(&body, (size_t)s->len);
             }
             if (rel_counts[i] > 0u) {
                 if (rel_counts[i] == UINT32_MAX) {

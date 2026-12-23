@@ -1495,42 +1495,30 @@ static void isel_inst(PpcISelCtx *c, uint32_t cur_blk, uint32_t inst_idx, const 
             MVReg dst = c->val_vreg[inst->results[0]];
             MVReg src = mat_op(c, &inst->operands[0], loc);
             bool is_s = (inst->op == PIR_OP_FPTOSI);
-            bool is_trap = (inst->flags & PIR_FLAG_TRAP) != 0u;
-            /* PIR default for flagless fptosi/fptoui is saturating ([sat]). */
-            bool is_sat = !is_trap && (inst->flags & PIR_FLAG_UNSAFE) == 0u;
+            PirFptoiMode mode = pir_isel_fptoi_mode(inst->flags);
             PirScalarType dsc = inst->ty.u.scalar;
+            uint8_t dst_w = (dsc == PIR_SCALAR_I8) ? 1u : (dsc == PIR_SCALAR_I16) ? 2u : 4u;
+            PirFptoiBounds fb = pir_isel_fptoi_bounds(is_s, dst_w);
+            MCond lo_cc = fb.lo_use_lt ? MCOND_LT : MCOND_LE;
 
-            int64_t  imin = is_s ? ((dsc == PIR_SCALAR_I8) ? -128 : (dsc == PIR_SCALAR_I16) ? -32768 : INT32_MIN) : 0;
-            uint64_t imax = is_s ? ((dsc == PIR_SCALAR_I8) ? 127u : (dsc == PIR_SCALAR_I16) ? 32767u : (uint64_t)INT32_MAX)
-                                 : ((dsc == PIR_SCALAR_I8) ? 255u : (dsc == PIR_SCALAR_I16) ? 65535u : UINT32_MAX);
-            double dmin = (double)imin;
-            double dmin_trap_excl = (double)imin - 1.0;
-            double dmax_excl = is_s
-                ? ((dsc == PIR_SCALAR_I8) ? 128.0 : (dsc == PIR_SCALAR_I16) ? 32768.0 : 2147483648.0)
-                : ((dsc == PIR_SCALAR_I8) ? 256.0 : (dsc == PIR_SCALAR_I16) ? 65536.0 : 4294967296.0);
-            uint64_t bmin = 0u, bmin_trap = 0u, bmax = 0u;
-            memcpy(&bmin, &dmin, 8u);
-            memcpy(&bmin_trap, &dmin_trap_excl, 8u);
-            memcpy(&bmax, &dmax_excl, 8u);
-
-            if (is_trap) {
-                /* Trap on NaN, trunc(src) < imin (i.e. src <= imin - 1.0), or >= dmax_excl */
+            if (mode == PIR_FPTOI_TRAP) {
+                /* Trap on NaN, trunc(src) < min, or >= hi_f64_bits */
                 emit(c, minst_make_2(MI_PPC_FCMPU, 8u, loc, mop_vreg_use(src), mop_vreg_use(src)));
                 emit_bc_trap(c, MCOND_VS, loc); /* unordered = NaN */
 
                 MVReg fmin = new_fp(c, 8u);
-                emit_imm_fp(c, fmin, bmin_trap, 8u, loc);
+                emit_imm_fp(c, fmin, fb.lo_f64_bits, 8u, loc);
                 emit(c, minst_make_2(MI_PPC_FCMPU, 8u, loc, mop_vreg_use(src), mop_vreg_use(fmin)));
-                emit_bc_trap(c, MCOND_LE, loc);
+                emit_bc_trap(c, lo_cc, loc);
 
                 MVReg fmax = new_fp(c, 8u);
-                emit_imm_fp(c, fmax, bmax, 8u, loc);
+                emit_imm_fp(c, fmax, fb.hi_f64_bits, 8u, loc);
                 emit(c, minst_make_2(MI_PPC_FCMPU, 8u, loc, mop_vreg_use(src), mop_vreg_use(fmax)));
                 emit_bc_trap(c, MCOND_GE, loc);
             }
 
-            if (is_sat) {
-                /* Saturating: NaN -> 0, < dmin -> imin, >= dmax_excl -> imax */
+            if (mode == PIR_FPTOI_SAT) {
+                /* Saturating: NaN -> 0, <= lo_f64_bits -> sat_min, >= hi_f64_bits -> sat_max */
                 uint32_t nan_b  = mfunc_new_block(c->mf, "fsat_nan");
                 uint32_t chk_lo = mfunc_new_block(c->mf, "fsat_lo");
                 uint32_t lo_b   = mfunc_new_block(c->mf, "fsat_min");
@@ -1552,21 +1540,21 @@ static void isel_inst(PpcISelCtx *c, uint32_t cur_blk, uint32_t inst_idx, const 
 
                 c->cur_mblk = chk_lo;
                 MVReg fmin = new_fp(c, 8u);
-                emit_imm_fp(c, fmin, bmin, 8u, loc);
+                emit_imm_fp(c, fmin, fb.lo_f64_bits, 8u, loc);
                 emit(c, minst_make_2(MI_PPC_FCMPU, 8u, loc, mop_vreg_use(src), mop_vreg_use(fmin)));
-                emit(c, minst_make_2(MI_PPC_BC, 4u, loc, mop_cond(MCOND_LT), mop_block(lo_b)));
+                emit(c, minst_make_2(MI_PPC_BC, 4u, loc, mop_cond(lo_cc), mop_block(lo_b)));
                 emit(c, minst_make_1(MI_PPC_B, 4u, loc, mop_block(chk_hi)));
                 mfunc_add_edge(c->mf, chk_lo, lo_b);
                 mfunc_add_edge(c->mf, chk_lo, chk_hi);
 
                 c->cur_mblk = lo_b;
-                emit_li(c, dst, (int32_t)imin, loc);
+                emit_li(c, dst, (int32_t)(uint32_t)fb.sat_min, loc);
                 emit(c, minst_make_1(MI_PPC_B, 4u, loc, mop_block(done_b)));
                 mfunc_add_edge(c->mf, lo_b, done_b);
 
                 c->cur_mblk = chk_hi;
                 MVReg fmax = new_fp(c, 8u);
-                emit_imm_fp(c, fmax, bmax, 8u, loc);
+                emit_imm_fp(c, fmax, fb.hi_f64_bits, 8u, loc);
                 emit(c, minst_make_2(MI_PPC_FCMPU, 8u, loc, mop_vreg_use(src), mop_vreg_use(fmax)));
                 emit(c, minst_make_2(MI_PPC_BC, 4u, loc, mop_cond(MCOND_GE), mop_block(hi_b)));
                 emit(c, minst_make_1(MI_PPC_B, 4u, loc, mop_block(conv_b)));
@@ -1574,7 +1562,7 @@ static void isel_inst(PpcISelCtx *c, uint32_t cur_blk, uint32_t inst_idx, const 
                 mfunc_add_edge(c->mf, chk_hi, conv_b);
 
                 c->cur_mblk = hi_b;
-                emit_li(c, dst, (int32_t)(uint32_t)imax, loc);
+                emit_li(c, dst, (int32_t)(uint32_t)fb.sat_max, loc);
                 emit(c, minst_make_1(MI_PPC_B, 4u, loc, mop_block(done_b)));
                 mfunc_add_edge(c->mf, hi_b, done_b);
 

@@ -106,9 +106,7 @@ static void walk_sparc64_slices(const PirModule *mod, const PirTargetSpec *targe
     uint64_t pos = 0u;
     for (uint32_t i = 0u; i < agg->field_count; ++i) {
         PirTypeLayout fl = pir_type_layout(mod, target, agg->fields[i]);
-        uint64_t foff = (agg->kind == PIR_AGG_LAYOUT)
-                        ? (agg->field_offsets ? agg->field_offsets[i] : 0u)
-                        : (is_packed ? pos : pir_abi_align_up(pos, fl.align));
+        uint64_t foff = pir_abi_agg_field_offset(agg, i, pos, fl.align, is_packed);
         walk_sparc64_slices(mod, target, agg->fields[i], base_off + foff, slices, nslices);
         pos = foff + fl.size;
     }
@@ -226,8 +224,6 @@ static void classify_sparc64_agg(const PirModule *mod, const PirTargetSpec *targ
 
 bool pir_abi_sparc64_param(const PirModule *mod, const PirTargetSpec *target,
                            const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out) {
-    memset(out, 0, sizeof(*out));
-
     if (pd->abi_kind == PIR_PARAM_BYVAL) {
         PirTypeLayout ly = pir_type_layout(mod, target, pd->abi_type);
         if (ly.size == 0u || pir_agg_is_pad_only(mod, pd->abi_type)) {
@@ -299,7 +295,6 @@ bool pir_abi_sparc64_param(const PirModule *mod, const PirTargetSpec *target,
 
 bool pir_abi_sparc64_retbuf(const PirModule *mod, const PirTargetSpec *target,
                             PirType agg_ty, PirAbiArgInfo *out) {
-    memset(out, 0, sizeof(*out));
     PirTypeLayout ly = pir_type_layout(mod, target, agg_ty);
     if (ly.size == 0u || pir_agg_is_pad_only(mod, agg_ty)) {
         out->kind      = PIR_ABI_DIRECT;

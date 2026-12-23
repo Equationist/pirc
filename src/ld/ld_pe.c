@@ -439,21 +439,78 @@ static uint64_t pe_resolve_sym_depth(PirLdCtx *ctx, const PirLdObj *o, uint32_t 
     return 0u;
 }
 
-static uint64_t pe_reloc_width(bool is_arm64, uint32_t rtype) {
+static void pe_push_basereloc(uint64_t **arr, uint32_t *len, uint32_t *cap, uint64_t rva) {
+    if (*len == *cap) {
+        *cap = *cap ? (*cap * 2u) : 32u;
+        *arr = (uint64_t *)realloc(*arr, (size_t)(*cap) * sizeof(uint64_t));
+        if (!*arr) abort();
+    }
+    (*arr)[(*len)++] = rva;
+}
+
+typedef enum {
+    PE_CREL_NONE = 0,
+    PE_CREL_ABSOLUTE,
+    PE_CREL_ADDR64,
+    PE_CREL_ADDR32,
+    PE_CREL_ADDR32NB,
+    PE_CREL_REL32,
+    PE_CREL_SECTION,
+    PE_CREL_SECREL,
+} PeCommonRelKind;
+
+static PeCommonRelKind pe_classify_common_reloc(bool is_arm64, uint32_t rtype, uint64_t *out_extra) {
+    *out_extra = 0u;
     if (!is_arm64) {
         switch (rtype) {
-            case IMAGE_REL_AMD64_ABSOLUTE: return 0u;
-            case IMAGE_REL_AMD64_ADDR64:   return 8u;
-            case IMAGE_REL_AMD64_SECTION:  return 2u;
-            default:                       return 4u;
+            case IMAGE_REL_AMD64_ABSOLUTE: return PE_CREL_ABSOLUTE;
+            case IMAGE_REL_AMD64_ADDR64:   return PE_CREL_ADDR64;
+            case IMAGE_REL_AMD64_ADDR32:   return PE_CREL_ADDR32;
+            case IMAGE_REL_AMD64_ADDR32NB: return PE_CREL_ADDR32NB;
+            case IMAGE_REL_AMD64_REL32:
+            case IMAGE_REL_AMD64_REL32_1:
+            case IMAGE_REL_AMD64_REL32_2:
+            case IMAGE_REL_AMD64_REL32_3:
+            case IMAGE_REL_AMD64_REL32_4:
+            case IMAGE_REL_AMD64_REL32_5:
+                *out_extra = (uint64_t)(rtype - IMAGE_REL_AMD64_REL32);
+                return PE_CREL_REL32;
+            case IMAGE_REL_AMD64_SECTION:  return PE_CREL_SECTION;
+            case IMAGE_REL_AMD64_SECREL:   return PE_CREL_SECREL;
+            default:                       return PE_CREL_NONE;
         }
     }
     switch (rtype) {
-        case IMAGE_REL_ARM64_ABSOLUTE: return 0u;
-        case IMAGE_REL_ARM64_ADDR64:   return 8u;
-        case IMAGE_REL_ARM64_SECTION:  return 2u;
-        default:                       return 4u;
+        case IMAGE_REL_ARM64_ABSOLUTE: return PE_CREL_ABSOLUTE;
+        case IMAGE_REL_ARM64_ADDR64:   return PE_CREL_ADDR64;
+        case IMAGE_REL_ARM64_ADDR32:   return PE_CREL_ADDR32;
+        case IMAGE_REL_ARM64_ADDR32NB: return PE_CREL_ADDR32NB;
+        case IMAGE_REL_ARM64_REL32:    return PE_CREL_REL32;
+        case IMAGE_REL_ARM64_SECTION:  return PE_CREL_SECTION;
+        case IMAGE_REL_ARM64_SECREL:   return PE_CREL_SECREL;
+        default:                       return PE_CREL_NONE;
     }
+}
+
+static uint64_t pe_reloc_width(bool is_arm64, uint32_t rtype) {
+    uint64_t extra = 0u;
+    switch (pe_classify_common_reloc(is_arm64, rtype, &extra)) {
+        case PE_CREL_ABSOLUTE: return 0u;
+        case PE_CREL_ADDR64:   return 8u;
+        case PE_CREL_SECTION:  return 2u;
+        case PE_CREL_ADDR32:
+        case PE_CREL_ADDR32NB:
+        case PE_CREL_REL32:
+        case PE_CREL_SECREL:
+        case PE_CREL_NONE:     return 4u;
+    }
+    return 4u;
+}
+
+static unsigned pe_a64_ldst_shift(uint32_t insn) {
+    unsigned shift = (insn >> 30u) & 3u;
+    if (((insn >> 26u) & 1u) != 0u && ((insn >> 23u) & 1u) != 0u && shift == 0u) shift = 4u;
+    return shift;
 }
 
 bool pir_ld_pe_link(PirLdCtx *ctx) {
@@ -741,19 +798,8 @@ bool pir_ld_pe_link(PirLdCtx *ctx) {
             uint64_t soff = (uint64_t)g->stub_slot;
             uint64_t stub_va = ctx->out_secs[o_text].vaddr + soff;
             uint8_t *p = ctx->out_secs[o_text].buf + soff;
-            if (is_arm64) {
-                int64_t pd = (int64_t)(iat_va & ~UINT64_C(0xFFF)) - (int64_t)(stub_va & ~UINT64_C(0xFFF));
-                uint32_t imm21 = (uint32_t)(pd >> 12) & 0x1FFFFFu;
-                uint32_t adrp  = 0x90000010u | ((imm21 & 3u) << 29u) | (((imm21 >> 2u) & 0x7FFFFu) << 5u);
-                uint32_t ldr   = 0xF9400210u | ((uint32_t)((iat_va & 0xFFFu) >> 3u) << 10u);
-                uint32_t br    = 0xD61F0200u;
-                pir_buf_patch_u32(p + 0u, adrp, false);
-                pir_buf_patch_u32(p + 4u, ldr,  false);
-                pir_buf_patch_u32(p + 8u, br,   false);
-            } else {
-                p[0] = 0xFFu; p[1] = 0x25u;
-                pir_buf_patch_u32(p + 2u, (uint32_t)((int64_t)iat_va - (int64_t)(stub_va + 6u)), false);
-            }
+            if (is_arm64) pir_emit_ind_stub_a64(p, stub_va, iat_va);
+            else          pir_emit_ind_stub_x64(p, stub_va, iat_va);
             g->value = stub_va;
         } else {
             g->value = iat_va;
@@ -785,12 +831,7 @@ bool pir_ld_pe_link(PirLdCtx *ctx) {
         pir_buf_patch_u32(td + 36u, 0u,         false); /* Characteristics */
         uint64_t first_rel = has_tls_data ? 0u : 2u;
         for (uint64_t k = first_rel; k < 3u; ++k) {
-            if (brel_len == brel_cap) {
-                brel_cap = brel_cap ? brel_cap * 2u : 32u;
-                baserelocs = (uint64_t *)realloc(baserelocs, (size_t)brel_cap * sizeof(uint64_t));
-                if (!baserelocs) abort();
-            }
-            baserelocs[brel_len++] = (uint64_t)tls_dir_rva + k * 8u;
+            pe_push_basereloc(&baserelocs, &brel_len, &brel_cap, (uint64_t)tls_dir_rva + k * 8u);
         }
     }
 
@@ -821,181 +862,118 @@ bool pir_ld_pe_link(PirLdCtx *ctx) {
                 uint8_t *loc = os->buf + ts->out_off + r->offset;
                 (void)is_imp; (void)gi;
 
+                uint64_t rel_extra = 0u;
+                PeCommonRelKind ck = pe_classify_common_reloc(is_arm64, r->type, &rel_extra);
+                if (ck != PE_CREL_NONE) {
+                    switch (ck) {
+                        case PE_CREL_ABSOLUTE: break;
+                        case PE_CREL_ADDR64: {
+                            uint64_t add = pir_buf_read_u64(loc, false);
+                            pir_buf_patch_u64(loc, S + add, false);
+                            if (S != 0u && !is_abs) {
+                                pe_push_basereloc(&baserelocs, &brel_len, &brel_cap, P - image_base);
+                            }
+                            break;
+                        }
+                        case PE_CREL_ADDR32: {
+                            int64_t add = (int64_t)(int32_t)pir_buf_read_u32(loc, false);
+                            uint64_t val = S + (uint64_t)add;
+                            if (!pir_ld_check_urange(ctx, o, val, 32u, 0u)) { ok = false; break; }
+                            pir_buf_patch_u32(loc, (uint32_t)val, false);
+                            break;
+                        }
+                        case PE_CREL_ADDR32NB: {
+                            int64_t add = (int64_t)(int32_t)pir_buf_read_u32(loc, false);
+                            uint64_t val = (S - image_base) + (uint64_t)add;
+                            if (!pir_ld_check_urange(ctx, o, val, 32u, 0u)) { ok = false; break; }
+                            pir_buf_patch_u32(loc, (uint32_t)val, false);
+                            break;
+                        }
+                        case PE_CREL_REL32: {
+                            int64_t add = (int64_t)(int32_t)pir_buf_read_u32(loc, false);
+                            int64_t diff = (int64_t)S + add - (int64_t)(P + 4u + rel_extra);
+                            if (!pir_ld_check_srange(ctx, o, diff, 32u, 0u)) { ok = false; break; }
+                            pir_buf_patch_u32(loc, (uint32_t)diff, false);
+                            break;
+                        }
+                        case PE_CREL_SECTION:
+                            pir_buf_patch_u16(loc, (uint16_t)sec_num, false);
+                            break;
+                        case PE_CREL_SECREL: {
+                            uint32_t add = pir_buf_read_u32(loc, false);
+                            pir_buf_patch_u32(loc, (uint32_t)((S - sec_base) + add), false);
+                            break;
+                        }
+                        case PE_CREL_NONE: break;
+                    }
+                    continue;
+                }
+
                 if (!is_arm64) {
-                    /* AMD64 COFF relocations */
-                    switch (r->type) {
-                        case IMAGE_REL_AMD64_ABSOLUTE: break;
-                        case IMAGE_REL_AMD64_ADDR64: {
-                            uint64_t add = pir_buf_read_u64(loc, false);
-                            pir_buf_patch_u64(loc, S + add, false);
-                            if (S != 0u && !is_abs) {
-                                if (brel_len == brel_cap) {
-                                    brel_cap = brel_cap ? brel_cap * 2u : 32u;
-                                    baserelocs = (uint64_t *)realloc(baserelocs, (size_t)brel_cap * sizeof(uint64_t));
-                                    if (!baserelocs) abort();
-                                }
-                                baserelocs[brel_len++] = P - image_base;
-                            }
-                            break;
-                        }
-                        case IMAGE_REL_AMD64_ADDR32: {
-                            int64_t add = (int64_t)(int32_t)pir_buf_read_u32(loc, false);
-                            uint64_t val = S + (uint64_t)add;
-                            if (!pir_ld_check_urange(ctx, o, val, 32u, 0u)) { ok = false; break; }
-                            pir_buf_patch_u32(loc, (uint32_t)val, false);
-                            break;
-                        }
-                        case IMAGE_REL_AMD64_ADDR32NB: {
-                            int64_t add = (int64_t)(int32_t)pir_buf_read_u32(loc, false);
-                            uint64_t val = (S - image_base) + (uint64_t)add;
-                            if (!pir_ld_check_urange(ctx, o, val, 32u, 0u)) { ok = false; break; }
-                            pir_buf_patch_u32(loc, (uint32_t)val, false);
-                            break;
-                        }
-                        case IMAGE_REL_AMD64_REL32:
-                        case IMAGE_REL_AMD64_REL32_1:
-                        case IMAGE_REL_AMD64_REL32_2:
-                        case IMAGE_REL_AMD64_REL32_3:
-                        case IMAGE_REL_AMD64_REL32_4:
-                        case IMAGE_REL_AMD64_REL32_5: {
-                            uint64_t extra = (uint64_t)(r->type - IMAGE_REL_AMD64_REL32);
-                            int64_t add = (int64_t)(int32_t)pir_buf_read_u32(loc, false);
-                            int64_t diff = (int64_t)S + add - (int64_t)(P + 4u + extra);
-                            if (!pir_ld_check_srange(ctx, o, diff, 32u, 0u)) { ok = false; break; }
-                            pir_buf_patch_u32(loc, (uint32_t)diff, false);
-                            break;
-                        }
-                        case IMAGE_REL_AMD64_SECTION:
-                            pir_buf_patch_u16(loc, (uint16_t)sec_num, false);
-                            break;
-                        case IMAGE_REL_AMD64_SECREL: {
-                            uint32_t add = pir_buf_read_u32(loc, false);
-                            pir_buf_patch_u32(loc, (uint32_t)((S - sec_base) + add), false);
-                            break;
-                        }
-                        default:
-                            pir_ld_error(ctx, "'%s': unsupported AMD64 COFF reloc %u", o->path, r->type);
-                            ok = false;
-                            break;
+                    pir_ld_error(ctx, "'%s': unsupported AMD64 COFF reloc %u", o->path, r->type);
+                    ok = false;
+                    continue;
+                }
+
+                /* ARM64 COFF instruction relocations */
+                switch (r->type) {
+                    case IMAGE_REL_ARM64_BRANCH26: {
+                        int64_t diff_b = (int64_t)S - (int64_t)P;
+                        if (!pir_ld_check_srange(ctx, o, diff_b, 28u, 3u)) { ok = false; break; }
+                        pir_a64_patch_branch26(loc, diff_b);
+                        break;
                     }
-                } else {
-                    /* ARM64 COFF relocations */
-                    switch (r->type) {
-                        case IMAGE_REL_ARM64_ABSOLUTE: break;
-                        case IMAGE_REL_ARM64_ADDR64: {
-                            uint64_t add = pir_buf_read_u64(loc, false);
-                            pir_buf_patch_u64(loc, S + add, false);
-                            if (S != 0u && !is_abs) {
-                                if (brel_len == brel_cap) {
-                                    brel_cap = brel_cap ? brel_cap * 2u : 32u;
-                                    baserelocs = (uint64_t *)realloc(baserelocs, (size_t)brel_cap * sizeof(uint64_t));
-                                    if (!baserelocs) abort();
-                                }
-                                baserelocs[brel_len++] = P - image_base;
-                            }
-                            break;
-                        }
-                        case IMAGE_REL_ARM64_ADDR32: {
-                            int64_t add = (int64_t)(int32_t)pir_buf_read_u32(loc, false);
-                            uint64_t val = S + (uint64_t)add;
-                            if (!pir_ld_check_urange(ctx, o, val, 32u, 0u)) { ok = false; break; }
-                            pir_buf_patch_u32(loc, (uint32_t)val, false);
-                            break;
-                        }
-                        case IMAGE_REL_ARM64_ADDR32NB: {
-                            int64_t add = (int64_t)(int32_t)pir_buf_read_u32(loc, false);
-                            uint64_t val = (S - image_base) + (uint64_t)add;
-                            if (!pir_ld_check_urange(ctx, o, val, 32u, 0u)) { ok = false; break; }
-                            pir_buf_patch_u32(loc, (uint32_t)val, false);
-                            break;
-                        }
-                        case IMAGE_REL_ARM64_REL32: {
-                            int64_t add = (int64_t)(int32_t)pir_buf_read_u32(loc, false);
-                            int64_t diff = (int64_t)S + add - (int64_t)(P + 4u);
-                            if (!pir_ld_check_srange(ctx, o, diff, 32u, 0u)) { ok = false; break; }
-                            pir_buf_patch_u32(loc, (uint32_t)diff, false);
-                            break;
-                        }
-                        case IMAGE_REL_ARM64_BRANCH26: {
-                            int64_t diff_b = (int64_t)S - (int64_t)P;
-                            if (!pir_ld_check_srange(ctx, o, diff_b, 28u, 3u)) { ok = false; break; }
-                            uint32_t insn = pir_buf_read_u32(loc, false);
-                            int64_t diff = diff_b >> 2;
-                            pir_buf_patch_u32(loc, (insn & 0xFC000000u) | ((uint32_t)diff & 0x03FFFFFFu), false);
-                            break;
-                        }
-                        case IMAGE_REL_ARM64_BRANCH19: {
-                            int64_t diff_b = (int64_t)S - (int64_t)P;
-                            if (!pir_ld_check_srange(ctx, o, diff_b, 21u, 3u)) { ok = false; break; }
-                            uint32_t insn = pir_buf_read_u32(loc, false);
-                            int64_t diff = diff_b >> 2;
-                            pir_buf_patch_u32(loc, (insn & 0xFF00001Fu) | (((uint32_t)diff & 0x7FFFFu) << 5u), false);
-                            break;
-                        }
-                        case IMAGE_REL_ARM64_PAGEBASE_REL21: {
-                            uint32_t insn = pir_buf_read_u32(loc, false);
-                            uint32_t old21 = ((insn >> 29u) & 3u) | (((insn >> 5u) & 0x7FFFFu) << 2u);
-                            int64_t add = (old21 & 0x100000u) ? (int64_t)(int32_t)(old21 | 0xFFE00000u) : (int64_t)old21;
-                            uint64_t target = (uint64_t)((int64_t)S + add);
-                            int64_t d = (int64_t)(target & ~UINT64_C(0xFFF)) - (int64_t)(P & ~UINT64_C(0xFFF));
-                            if (!pir_ld_check_srange(ctx, o, d, 33u, 0xFFFu)) { ok = false; break; }
-                            uint32_t imm21 = (uint32_t)(d >> 12) & 0x1FFFFFu;
-                            insn = (insn & 0x9F00001Fu) | ((imm21 & 3u) << 29u) | (((imm21 >> 2u) & 0x7FFFFu) << 5u);
-                            pir_buf_patch_u32(loc, insn, false);
-                            break;
-                        }
-                        case IMAGE_REL_ARM64_PAGEOFFSET_12A: {
-                            uint32_t insn = pir_buf_read_u32(loc, false);
-                            uint32_t add = (insn >> 10u) & 0xFFFu;
-                            uint32_t imm12 = (uint32_t)((S + add) & 0xFFFu);
-                            pir_buf_patch_u32(loc, (insn & ~(0xFFFu << 10u)) | (imm12 << 10u), false);
-                            break;
-                        }
-                        case IMAGE_REL_ARM64_PAGEOFFSET_12L: {
-                            uint32_t insn = pir_buf_read_u32(loc, false);
-                            unsigned shift = (insn >> 30u) & 3u;
-                            if (((insn >> 26u) & 1u) != 0u && ((insn >> 23u) & 1u) != 0u && shift == 0u) shift = 4u;
-                            uint32_t add = ((insn >> 10u) & 0xFFFu) << shift;
-                            uint32_t imm12 = (uint32_t)(((S + add) & 0xFFFu) >> shift);
-                            pir_buf_patch_u32(loc, (insn & ~(0xFFFu << 10u)) | (imm12 << 10u), false);
-                            break;
-                        }
-                        case IMAGE_REL_ARM64_SECREL: {
-                            uint32_t add = pir_buf_read_u32(loc, false);
-                            pir_buf_patch_u32(loc, (uint32_t)((S - sec_base) + add), false);
-                            break;
-                        }
-                        case IMAGE_REL_ARM64_SECREL_LOW12A: {
-                            uint32_t insn = pir_buf_read_u32(loc, false);
-                            uint32_t add = (insn >> 10u) & 0xFFFu;
-                            uint32_t imm12 = (uint32_t)(((S - sec_base) + add) & 0xFFFu);
-                            pir_buf_patch_u32(loc, (insn & ~(0xFFFu << 10u)) | (imm12 << 10u), false);
-                            break;
-                        }
-                        case IMAGE_REL_ARM64_SECREL_HIGH12A: {
-                            uint32_t insn = pir_buf_read_u32(loc, false);
-                            uint32_t add = ((insn >> 10u) & 0xFFFu) << 12u;
-                            uint32_t imm12 = (uint32_t)((((S - sec_base) + add) >> 12u) & 0xFFFu);
-                            pir_buf_patch_u32(loc, (insn & ~(0xFFFu << 10u)) | (imm12 << 10u), false);
-                            break;
-                        }
-                        case IMAGE_REL_ARM64_SECREL_LOW12L: {
-                            uint32_t insn = pir_buf_read_u32(loc, false);
-                            unsigned shift = (insn >> 30u) & 3u;
-                            if (((insn >> 26u) & 1u) != 0u && ((insn >> 23u) & 1u) != 0u && shift == 0u) shift = 4u;
-                            uint32_t add = ((insn >> 10u) & 0xFFFu) << shift;
-                            uint32_t imm12 = (uint32_t)((((S - sec_base) + add) & 0xFFFu) >> shift);
-                            pir_buf_patch_u32(loc, (insn & ~(0xFFFu << 10u)) | (imm12 << 10u), false);
-                            break;
-                        }
-                        case IMAGE_REL_ARM64_SECTION:
-                            pir_buf_patch_u16(loc, (uint16_t)sec_num, false);
-                            break;
-                        default:
-                            pir_ld_error(ctx, "'%s': unsupported ARM64 COFF reloc %u", o->path, r->type);
-                            ok = false;
-                            break;
+                    case IMAGE_REL_ARM64_BRANCH19: {
+                        int64_t diff_b = (int64_t)S - (int64_t)P;
+                        if (!pir_ld_check_srange(ctx, o, diff_b, 21u, 3u)) { ok = false; break; }
+                        uint32_t insn = pir_buf_read_u32(loc, false);
+                        int64_t diff = diff_b >> 2;
+                        pir_buf_patch_u32(loc, (insn & 0xFF00001Fu) | (((uint32_t)diff & 0x7FFFFu) << 5u), false);
+                        break;
                     }
+                    case IMAGE_REL_ARM64_PAGEBASE_REL21: {
+                        uint32_t insn = pir_buf_read_u32(loc, false);
+                        uint32_t old21 = ((insn >> 29u) & 3u) | (((insn >> 5u) & 0x7FFFFu) << 2u);
+                        int64_t add = (old21 & 0x100000u) ? (int64_t)(int32_t)(old21 | 0xFFE00000u) : (int64_t)old21;
+                        uint64_t target = (uint64_t)((int64_t)S + add);
+                        int64_t d = (int64_t)(target & ~UINT64_C(0xFFF)) - (int64_t)(P & ~UINT64_C(0xFFF));
+                        if (!pir_ld_check_srange(ctx, o, d, 33u, 0xFFFu)) { ok = false; break; }
+                        pir_buf_patch_u32(loc, pir_a64_encode_adrp(insn, d), false);
+                        break;
+                    }
+                    case IMAGE_REL_ARM64_PAGEOFFSET_12A: {
+                        uint32_t add = (pir_buf_read_u32(loc, false) >> 10u) & 0xFFFu;
+                        pir_a64_patch_lo12(loc, S + add, 0u);
+                        break;
+                    }
+                    case IMAGE_REL_ARM64_PAGEOFFSET_12L: {
+                        uint32_t insn = pir_buf_read_u32(loc, false);
+                        unsigned shift = pe_a64_ldst_shift(insn);
+                        uint32_t add = ((insn >> 10u) & 0xFFFu) << shift;
+                        pir_a64_patch_lo12(loc, S + add, shift);
+                        break;
+                    }
+                    case IMAGE_REL_ARM64_SECREL_LOW12A: {
+                        uint32_t add = (pir_buf_read_u32(loc, false) >> 10u) & 0xFFFu;
+                        pir_a64_patch_lo12(loc, (S - sec_base) + add, 0u);
+                        break;
+                    }
+                    case IMAGE_REL_ARM64_SECREL_HIGH12A: {
+                        uint32_t add = ((pir_buf_read_u32(loc, false) >> 10u) & 0xFFFu) << 12u;
+                        pir_a64_patch_lo12(loc, ((S - sec_base) + add) >> 12u, 0u);
+                        break;
+                    }
+                    case IMAGE_REL_ARM64_SECREL_LOW12L: {
+                        uint32_t insn = pir_buf_read_u32(loc, false);
+                        unsigned shift = pe_a64_ldst_shift(insn);
+                        uint32_t add = ((insn >> 10u) & 0xFFFu) << shift;
+                        pir_a64_patch_lo12(loc, (S - sec_base) + add, shift);
+                        break;
+                    }
+                    default:
+                        pir_ld_error(ctx, "'%s': unsupported ARM64 COFF reloc %u", o->path, r->type);
+                        ok = false;
+                        break;
                 }
             }
         }
@@ -1045,26 +1023,14 @@ bool pir_ld_pe_link(PirLdCtx *ctx) {
                    ctx->pe_subsystem <= PE_SUBSYSTEM_EFI_ROM);
     uint32_t entry_rva = (ctx->out_secs[o_text].len > 0u)
                          ? (uint32_t)(ctx->out_secs[o_text].vaddr - image_base) : (uint32_t)sec_align;
-    static const char *const DEF_ENTRIES[] = { "mainCRTStartup", "main", "_start", "WinMainCRTStartup" };
-    static const char *const EFI_ENTRIES[] = { "efi_main", "EfiMain", "_start", "main" };
-    const char *const *def_entries = is_efi ? EFI_ENTRIES : DEF_ENTRIES;
-    if (ctx->entry_name) {
-        uint32_t egi = pir_ld_global_find(ctx, ctx->entry_name);
-        if (egi == UINT32_MAX || ctx->globals[egi].state != LD_G_DEFINED) {
-            pir_ld_error(ctx, "undefined PE entry symbol '%s'", ctx->entry_name);
-            free(imps);
-            free(baserelocs);
-            return false;
-        }
+    uint32_t egi = pir_ld_find_entry_global(ctx, true);
+    if (egi != UINT32_MAX) {
         entry_rva = (uint32_t)(ctx->globals[egi].value - image_base);
-    } else {
-        for (size_t k = 0u; k < 4u; ++k) {
-            uint32_t egi = pir_ld_global_find(ctx, def_entries[k]);
-            if (egi != UINT32_MAX && ctx->globals[egi].state == LD_G_DEFINED) {
-                entry_rva = (uint32_t)(ctx->globals[egi].value - image_base);
-                break;
-            }
-        }
+    } else if (ctx->entry_name) {
+        pir_ld_error(ctx, "undefined PE entry symbol '%s'", ctx->entry_name);
+        free(imps);
+        free(baserelocs);
+        return false;
     }
 
     /* 9. Emit PE32+ Executable Image */

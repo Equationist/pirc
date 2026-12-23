@@ -242,15 +242,27 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         case MI_X64_ADD_RR:
             fprintf(out, "\tadd %s, %s\n", gp32(ins->ops[0].u.preg), gp32(ins->ops[1].u.preg));
             return;
-        case MI_X64_ADD_RI:
-            fprintf(out, "\tadd %s, %" PRId32 "\n", gp32(ins->ops[0].u.preg), (int32_t)ins->ops[1].u.imm);
+        case MI_X64_ADD_RI: {
+            int32_t imm = (int32_t)ins->ops[1].u.imm;
+            if (ins->aux_id == 1u && (imm == 1 || imm == -1)) {
+                fprintf(out, "\t%s %s\n", (imm == 1) ? "inc" : "dec", gp32(ins->ops[0].u.preg));
+            } else {
+                fprintf(out, "\tadd %s, %" PRId32 "\n", gp32(ins->ops[0].u.preg), imm);
+            }
             return;
+        }
         case MI_X64_SUB_RR:
             fprintf(out, "\tsub %s, %s\n", gp32(ins->ops[0].u.preg), gp32(ins->ops[1].u.preg));
             return;
-        case MI_X64_SUB_RI:
-            fprintf(out, "\tsub %s, %" PRId32 "\n", gp32(ins->ops[0].u.preg), (int32_t)ins->ops[1].u.imm);
+        case MI_X64_SUB_RI: {
+            int32_t imm = (int32_t)ins->ops[1].u.imm;
+            if (ins->aux_id == 1u && (imm == 1 || imm == -1)) {
+                fprintf(out, "\t%s %s\n", (imm == -1) ? "inc" : "dec", gp32(ins->ops[0].u.preg));
+            } else {
+                fprintf(out, "\tsub %s, %" PRId32 "\n", gp32(ins->ops[0].u.preg), imm);
+            }
             return;
+        }
         case MI_X64_ADC_RR:
             fprintf(out, "\tadc %s, %s\n", gp32(ins->ops[0].u.preg), gp32(ins->ops[1].u.preg));
             return;
@@ -655,313 +667,6 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
     }
 }
 
-static bool i386_asm_writes_flags(const MInst *ins) {
-    switch ((unsigned)ins->op) {
-        case MI_X64_ADD_RR: case MI_X64_ADD_RI: case MI_X64_SUB_RR: case MI_X64_SUB_RI:
-        case MI_X64_ADC_RR: case MI_X64_SBB_RR:
-        case MI_X64_IMUL_RR: case MI_X64_IMUL_RRI: case MI_X64_MUL_1: case MI_X64_IMUL_1:
-        case MI_X64_IDIV: case MI_X64_DIV:
-        case MI_X64_AND_RR: case MI_X64_AND_RI: case MI_X64_OR_RR: case MI_X64_OR_RI:
-        case MI_X64_XOR_RR: case MI_X64_XOR_RI: case MI_X64_NEG:
-        case MI_X64_SHL_RI: case MI_X64_SHR_RI: case MI_X64_SAR_RI: case MI_X64_ROR_RI:
-        case MI_X64_SHL_CL: case MI_X64_SHR_CL: case MI_X64_SAR_CL: case MI_X64_ROR_CL:
-        case MI_X64_BSR: case MI_X64_BSF:
-        case MI_X64_CMP_RR: case MI_X64_CMP_RI: case MI_X64_TEST_RR: case MI_X64_TEST_RI:
-        case MI_X64_ALU_RM: case MI_X64_ALU_RM_IDX: case MI_X64_ALU_MI:
-        case MI_X64_CMP_RM: case MI_X64_CMP_RM_IDX: case MI_X64_CMP_MI:
-        case MI_X64_UCOMISS: case MI_X64_UCOMISD:
-        case MI_X64_ATOMIC_CAS:
-        case MI_X64_CALL: case MI_X64_CALL_IND:
-            return true;
-        case MI_X64_FP_RM: case MI_X64_FP_RM_IDX:
-            return ins->aux_id == (uint32_t)MI_X64_UCOMISS ||
-                   ins->aux_id == (uint32_t)MI_X64_UCOMISD;
-        case MI_X64_ATOMIC_RMW:
-            /* xchg [mem], reg does not modify EFLAGS; xadd/cmpxchg do. */
-            return (PirRmwOp)ins->aux_id != PIR_RMW_XCHG;
-        case MI_X64_MOV_RI:
-            return (uint32_t)ins->ops[1].u.imm == 0u && ins->aux_id == 1u;
-        default:
-            return false;
-    }
-}
-
-/* True only if ins unconditionally overwrites EFLAGS (safe to treat prior flags as dead). */
-static bool i386_asm_kills_flags(const MInst *ins) {
-    switch ((unsigned)ins->op) {
-        case MI_X64_SHL_CL: case MI_X64_SHR_CL: case MI_X64_SAR_CL:
-        case MI_X64_ROR_CL: case MI_X64_ROR_RI:
-            /* Variable count may be 0 (flags untouched), and ROR leaves ZF/SF untouched. */
-            return false;
-        case MI_X64_SHL_RI: case MI_X64_SHR_RI: case MI_X64_SAR_RI:
-            return ((uint32_t)ins->ops[1].u.imm & 31u) != 0u;
-        default:
-            return i386_asm_writes_flags(ins);
-    }
-}
-
-static bool i386_asm_reads_flags(const MInst *ins) {
-    switch ((unsigned)ins->op) {
-        case MI_X64_JCC: case MI_X64_SETCC: case MI_X64_CMOVCC:
-        case MI_X64_ADC_RR: case MI_X64_SBB_RR:
-            return true;
-        default:
-            return false;
-    }
-}
-
-static bool i386_asm_flags_live_after(const MBlock *blk, uint32_t pos,
-                                      bool *out_needs_cf, bool *out_needs_of) {
-    if (out_needs_cf) *out_needs_cf = false;
-    if (out_needs_of) *out_needs_of = false;
-    bool live = false;
-    for (uint32_t k = pos + 1u; k < blk->insts.len; ++k) {
-        const MInst *nx = &blk->insts.data[k];
-        if (nx->op == MI_NOP) continue;
-        if (i386_asm_reads_flags(nx)) {
-            live = true;
-            if (nx->op == MI_X64_ADC_RR || nx->op == MI_X64_SBB_RR) {
-                if (out_needs_cf) *out_needs_cf = true;
-            } else {
-                MCond cc = (nx->op == MI_X64_JCC)   ? nx->ops[0].u.cond
-                         : (nx->op == MI_X64_SETCC) ? nx->ops[1].u.cond
-                                                    : nx->ops[2].u.cond;
-                if (cc == MCOND_CC || cc == MCOND_CS || cc == MCOND_HI || cc == MCOND_LS) {
-                    if (out_needs_cf) *out_needs_cf = true;
-                }
-                if (cc == MCOND_VS || cc == MCOND_VC ||
-                    cc == MCOND_LT || cc == MCOND_GE || cc == MCOND_LE || cc == MCOND_GT) {
-                    if (out_needs_of) *out_needs_of = true;
-                }
-            }
-            if ((!out_needs_cf || *out_needs_cf) && (!out_needs_of || *out_needs_of)) {
-                return true;
-            }
-        }
-        if (i386_asm_kills_flags(nx)) break;
-        if (nx->op == MI_X64_JMP || nx->op == MI_X64_RET || nx->op == MI_X64_UD2 ||
-            nx->op == MI_X64_SWITCH_TBL) break;
-    }
-    return live;
-}
-
-static bool i386_asm_reg_dead_after(const MFunc *mf, const MBlock *blk, uint32_t pos, MPReg r) {
-    bool edi_used = (mf != NULL && (mf->used_callee_gp_mask & (1u << x64_reg_num(X64_RDI))) != 0u);
-    bool is_scr = (r == I386_SCRATCH_GP0) || (!edi_used && r == I386_SCRATCH_GP1);
-    for (uint32_t k = pos + 1u; k < blk->insts.len; ++k) {
-        const MInst *nx = &blk->insts.data[k];
-        if (nx->op == MI_NOP) continue;
-        for (uint8_t o = 0u; o < nx->op_count; ++o) {
-            if (nx->ops[o].kind == MOP_PREG && !x64_is_fp_preg(nx->ops[o].u.preg) &&
-                nx->ops[o].u.preg == r && nx->ops[o].is_use) {
-                return false;
-            }
-        }
-        for (uint8_t o = 0u; o < nx->op_count; ++o) {
-            if (nx->ops[o].kind == MOP_PREG && !x64_is_fp_preg(nx->ops[o].u.preg) &&
-                nx->ops[o].u.preg == r && nx->ops[o].is_def) {
-                return true;
-            }
-        }
-        if (nx->op == MI_X64_JCC) {
-            return false;
-        }
-        if (nx->op == MI_X64_JMP || nx->op == MI_X64_RET ||
-            nx->op == MI_X64_UD2 || nx->op == MI_X64_CALL || nx->op == MI_X64_CALL_IND ||
-            nx->op == MI_X64_SWITCH_TBL) {
-            return is_scr;
-        }
-    }
-    return is_scr;
-}
-
-static const char *i386_mem_alu_mn(MOpcode op) {
-    switch ((unsigned)op) {
-        case MI_X64_ADD_RR:  return "add";
-        case MI_X64_SUB_RR:  return "sub";
-        case MI_X64_AND_RR:  return "and";
-        case MI_X64_OR_RR:   return "or";
-        case MI_X64_XOR_RR:  return "xor";
-        case MI_X64_IMUL_RR: return "imul";
-        case MI_X64_CMP_RR:  return "cmp";
-        default:             return NULL;
-    }
-}
-
-static void i386_emit_blocks(I386AsmCtx *ctx, const PirModule *mod, const MFunc *mf,
-                             const uint32_t *blk_redir, const bool *blk_skip) {
-    FILE *out = ctx->base.out;
-    const PirTargetSpec *target = ctx->base.target;
-    const PirFunction *fn = mf->pir_fn;
-    const char *lp = pir_asm_lbl_pfx(target);
-    uint32_t nb = mf->blocks.len;
-    PirDwarfLocState loc_st;
-    memset(&loc_st, 0, sizeof(loc_st));
-
-    for (uint32_t b = 0u; b < nb; ++b) {
-        if (blk_skip[b]) continue;
-        const MBlock *blk = &mf->blocks.data[b];
-        if (b > 0u) fprintf(out, "%sF%u_B%u:\n", lp, mf->fn_index, b);
-
-        uint32_t next_b = b + 1u;
-        while (next_b < nb && blk_skip[next_b]) next_b++;
-
-        MPReg flags_reg = MREG_NONE;
-        bool  flags_cf_of_zero = false;
-
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            const MInst *ins = &blk->insts.data[j];
-            if (ins->op == MI_NOP) continue;
-            pir_asm_emit_dwarf_loc(out, mod, fn, &loc_st, ins->loc_idx);
-
-            /* 1. Branch inversion & fallthrough elision for trailing JCC + JMP pair. */
-            if (ins->op == MI_X64_JCC && j + 2u == blk->insts.len &&
-                blk->insts.data[j + 1u].op == MI_X64_JMP) {
-                const MInst *jmp = &blk->insts.data[j + 1u];
-                uint32_t t_r = blk_redir[ins->ops[1].u.block_id];
-                uint32_t f_r = blk_redir[jmp->ops[0].u.block_id];
-                bool want_inv = (t_r == next_b) || (f_r != next_b && f_r <= b && t_r > b);
-                if (want_inv) {
-                    MCond inv_cc = pir_asm_invert_cond(ins->ops[0].u.cond);
-                    fprintf(out, "\tj%s %sF%u_B%u\n", pir_asm_x86_cc_str(inv_cc),
-                            lp, mf->fn_index, f_r);
-                    if (t_r != next_b) {
-                        fprintf(out, "\tjmp %sF%u_B%u\n", lp, mf->fn_index, t_r);
-                    }
-                    break;
-                }
-            }
-            if (ins->op == MI_X64_JMP && j + 1u == blk->insts.len &&
-                blk_redir[ins->ops[0].u.block_id] == next_b) {
-                break;
-            }
-
-            /* 2. Memory-operand folding: mov tmp, dword ptr [base+disp]; <alu/cmp> dst, tmp. */
-            if (ins->op == MI_X64_MOV_RM && ins->width == 4u && !ins->is_volatile &&
-                j + 1u < blk->insts.len) {
-                MPReg tmp = ins->ops[0].u.preg;
-                MPReg bas = ins->ops[1].u.preg;
-                int64_t disp = ins->ops[2].u.imm;
-                const MInst *nx = &blk->insts.data[j + 1u];
-                const char *mn = i386_mem_alu_mn(nx->op);
-                if (mn && nx->op_count >= 2u && nx->ops[1].kind == MOP_PREG &&
-                    nx->ops[1].u.preg == tmp && nx->ops[0].u.preg != tmp &&
-                    i386_asm_reg_dead_after(mf, blk, j + 1u, tmp)) {
-                    pir_asm_emit_dwarf_loc(out, mod, fn, &loc_st, nx->loc_idx);
-                    fprintf(out, "\t%s %s, dword ptr ", mn, gp32(nx->ops[0].u.preg));
-                    emit_mem_disp(out, bas, disp);
-                    fputc('\n', out);
-                    if (nx->op == MI_X64_AND_RR || nx->op == MI_X64_OR_RR || nx->op == MI_X64_XOR_RR) {
-                        flags_reg = nx->ops[0].u.preg;
-                        flags_cf_of_zero = true;
-                    } else if (nx->op == MI_X64_ADD_RR || nx->op == MI_X64_SUB_RR) {
-                        flags_reg = nx->ops[0].u.preg;
-                        flags_cf_of_zero = false;
-                    } else {
-                        flags_reg = MREG_NONE;
-                        flags_cf_of_zero = false;
-                    }
-                    j++;
-                    continue;
-                }
-                if (nx->op == MI_X64_TEST_RR && nx->ops[0].u.preg == tmp && nx->ops[1].u.preg == tmp &&
-                    i386_asm_reg_dead_after(mf, blk, j + 1u, tmp)) {
-                    pir_asm_emit_dwarf_loc(out, mod, fn, &loc_st, nx->loc_idx);
-                    fprintf(out, "\tcmp dword ptr ");
-                    emit_mem_disp(out, bas, disp);
-                    fprintf(out, ", 0\n");
-                    flags_reg = MREG_NONE;
-                    flags_cf_of_zero = false;
-                    j++;
-                    continue;
-                }
-            }
-
-            /* 3. Redundant `test r, r` elision when flags already match `test r, r`.
-             * Bitwise ops (AND/OR/XOR) clear CF=0 and OF=0, matching `test r, r` on all flags.
-             * Arithmetic ops (ADD/SUB/INC/DEC) set ZF/SF/PF accurately but may set CF or OF,
-             * so `test r, r` may only be elided when no subsequent reader consumes CF or OF. */
-            if (ins->op == MI_X64_TEST_RR && ins->ops[0].u.preg == ins->ops[1].u.preg &&
-                flags_reg == ins->ops[0].u.preg) {
-                bool needs_cf = false;
-                bool needs_of = false;
-                i386_asm_flags_live_after(blk, j, &needs_cf, &needs_of);
-                if (flags_cf_of_zero || (!needs_cf && !needs_of)) {
-                    continue;
-                }
-            }
-
-            /* 4. Zero-idiom `xor reg, reg` when flags aren't live. */
-            if (ins->op == MI_X64_MOV_RI && (uint32_t)ins->ops[1].u.imm == 0u && ins->aux_id == 0u) {
-                if (!i386_asm_flags_live_after(blk, j, NULL, NULL)) {
-                    MPReg d = ins->ops[0].u.preg;
-                    fprintf(out, "\txor %s, %s\n", gp32(d), gp32(d));
-                    flags_reg = d;
-                    flags_cf_of_zero = true;
-                    continue;
-                }
-            }
-
-            /* 5. `inc`/`dec` for ADD_RI/SUB_RI +/-1 (when CF not needed) and LEA [r +/- 1] (when flags not live). */
-            if ((ins->op == MI_X64_ADD_RI || ins->op == MI_X64_SUB_RI) &&
-                (ins->ops[1].u.imm == 1 || ins->ops[1].u.imm == -1)) {
-                bool needs_cf = false;
-                i386_asm_flags_live_after(blk, j, &needs_cf, NULL);
-                if (!needs_cf) {
-                    bool is_inc = (ins->op == MI_X64_ADD_RI) ? (ins->ops[1].u.imm == 1)
-                                                             : (ins->ops[1].u.imm == -1);
-                    MPReg d = ins->ops[0].u.preg;
-                    fprintf(out, "\t%s %s\n", is_inc ? "inc" : "dec", gp32(d));
-                    flags_reg = d;
-                    flags_cf_of_zero = false;
-                    continue;
-                }
-            }
-            if (ins->op == MI_X64_LEA && ins->aux_id == 0u &&
-                ins->ops[0].u.preg == ins->ops[1].u.preg &&
-                (ins->ops[2].u.imm == 1 || ins->ops[2].u.imm == -1)) {
-                if (!i386_asm_flags_live_after(blk, j, NULL, NULL)) {
-                    MPReg d = ins->ops[0].u.preg;
-                    fprintf(out, "\t%s %s\n", ins->ops[2].u.imm == 1 ? "inc" : "dec", gp32(d));
-                    flags_reg = d;
-                    flags_cf_of_zero = false;
-                    continue;
-                }
-            }
-
-            emit_inst(ctx, mf, ins);
-
-            /* Update flags_reg tracking. */
-            if (ins->op == MI_X64_AND_RR || ins->op == MI_X64_AND_RI ||
-                ins->op == MI_X64_OR_RR  || ins->op == MI_X64_OR_RI  ||
-                ins->op == MI_X64_XOR_RR || ins->op == MI_X64_XOR_RI) {
-                flags_reg = ins->ops[0].u.preg;
-                flags_cf_of_zero = true;
-            } else if (ins->op == MI_X64_TEST_RR && ins->ops[0].u.preg == ins->ops[1].u.preg) {
-                flags_reg = ins->ops[0].u.preg;
-                flags_cf_of_zero = true;
-            } else if (ins->op == MI_X64_ADD_RR || ins->op == MI_X64_ADD_RI ||
-                       ins->op == MI_X64_SUB_RR || ins->op == MI_X64_SUB_RI) {
-                flags_reg = ins->ops[0].u.preg;
-                flags_cf_of_zero = false;
-            } else if (i386_asm_writes_flags(ins)) {
-                flags_reg = MREG_NONE;
-                flags_cf_of_zero = false;
-            } else if (flags_reg != MREG_NONE) {
-                /* If ins modifies flags_reg without setting flags (e.g. mov/lea), clear flags_reg. */
-                for (uint8_t o = 0u; o < ins->op_count; ++o) {
-                    if (ins->ops[o].kind == MOP_PREG && ins->ops[o].is_def &&
-                        ins->ops[o].u.preg == flags_reg) {
-                        flags_reg = MREG_NONE;
-                        flags_cf_of_zero = false;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-}
-
 static bool i386_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
     I386AsmCtx *ctx = (I386AsmCtx *)em->ctx;
     FILE *out = ctx->base.out;
@@ -975,7 +680,7 @@ static bool i386_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
     ctx->blk_redir = blk_redir;
 
     pir_asm_emit_func_prologue(out, mod, target, mf, 4u, "@", pir_asm_x86_needs_sym_quote);
-    i386_emit_blocks(ctx, mod, mf, blk_redir, blk_skip);
+    pir_asm_emit_blocks(out, mod, target, mf, blk_redir, blk_skip, MI_X64_JMP, false, emit_inst, ctx);
     pir_asm_emit_func_epilogue(out, mod, target, mf, pir_asm_x86_needs_sym_quote);
     if (mf->jtables.len > 0u) {
         const char *lp = pir_asm_lbl_pfx(target);

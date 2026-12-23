@@ -132,16 +132,7 @@ static bool reloc_x86_64(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
 static void a64_patch_adrp(uint8_t *loc, uint64_t target, uint64_t P) {
     uint32_t insn = pir_buf_read_u32(loc, false);
     int64_t delta = (int64_t)(target & ~UINT64_C(0xFFF)) - (int64_t)(P & ~UINT64_C(0xFFF));
-    uint32_t imm21 = (uint32_t)(delta >> 12) & 0x1FFFFFu;
-    insn = (insn & 0x9F00001Fu) | ((imm21 & 3u) << 29u) | (((imm21 >> 2u) & 0x7FFFFu) << 5u);
-    pir_buf_patch_u32(loc, insn, false);
-}
-
-static void a64_patch_lo12(uint8_t *loc, uint64_t val, unsigned shift) {
-    uint32_t insn = pir_buf_read_u32(loc, false);
-    uint32_t imm12 = (uint32_t)((val & 0xFFFu) >> shift);
-    insn = (insn & ~(0xFFFu << 10u)) | (imm12 << 10u);
-    pir_buf_patch_u32(loc, insn, false);
+    pir_buf_patch_u32(loc, pir_a64_encode_adrp(insn, delta), false);
 }
 
 static bool reloc_aarch64(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
@@ -187,9 +178,7 @@ static bool reloc_aarch64(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
             int64_t diff = (int64_t)SA - (int64_t)P;
             if (!pir_ld_check_srange(ctx, obj, diff, 21u, 0u)) return false;
             uint32_t insn = pir_buf_read_u32(loc, false);
-            uint32_t imm21 = (uint32_t)diff & 0x1FFFFFu;
-            insn = (insn & 0x9F00001Fu) | ((imm21 & 3u) << 29u) | (((imm21 >> 2u) & 0x7FFFFu) << 5u);
-            pir_buf_patch_u32(loc, insn, false);
+            pir_buf_patch_u32(loc, pir_a64_encode_adrp(insn, (int64_t)((uint64_t)diff << 12u)), false);
             return true;
         }
         case R_AARCH64_ADR_PREL_PG_HI21: {
@@ -206,33 +195,30 @@ static bool reloc_aarch64(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
         case R_AARCH64_ADD_ABS_LO12_NC:
         case R_AARCH64_LDST8_ABS_LO12_NC:
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
-            a64_patch_lo12(loc, SA, 0u);
+            pir_a64_patch_lo12(loc, SA, 0u);
             return true;
         case R_AARCH64_LDST16_ABS_LO12_NC:
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
-            a64_patch_lo12(loc, SA, 1u);
+            pir_a64_patch_lo12(loc, SA, 1u);
             return true;
         case R_AARCH64_LDST32_ABS_LO12_NC:
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
-            a64_patch_lo12(loc, SA, 2u);
+            pir_a64_patch_lo12(loc, SA, 2u);
             return true;
         case R_AARCH64_LDST64_ABS_LO12_NC:
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
-            a64_patch_lo12(loc, SA, 3u);
+            pir_a64_patch_lo12(loc, SA, 3u);
             return true;
         case R_AARCH64_LDST128_ABS_LO12_NC:
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
-            a64_patch_lo12(loc, SA, 4u);
+            pir_a64_patch_lo12(loc, SA, 4u);
             return true;
         case R_AARCH64_JUMP26:
         case R_AARCH64_CALL26: {
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
             int64_t diff_b = (int64_t)SA - (int64_t)P;
             if (!pir_ld_check_srange(ctx, obj, diff_b, 28u, 3u)) return false;
-            uint32_t insn = pir_buf_read_u32(loc, false);
-            int64_t diff = diff_b >> 2;
-            insn = (insn & 0xFC000000u) | ((uint32_t)diff & 0x03FFFFFFu);
-            pir_buf_patch_u32(loc, insn, false);
+            pir_a64_patch_branch26(loc, diff_b);
             return true;
         }
         case R_AARCH64_CONDBR19: {
@@ -253,22 +239,19 @@ static bool reloc_aarch64(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
         case R_AARCH64_LD64_GOT_LO12_NC:
         case R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC:
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
-            a64_patch_lo12(loc, G, 3u);
+            pir_a64_patch_lo12(loc, G, 3u);
             return true;
         case R_AARCH64_TLSLE_ADD_TPREL_HI12: {
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
             uint64_t tpoff = (uint64_t)((int64_t)SA - (int64_t)TP);
-            uint32_t insn = pir_buf_read_u32(loc, false);
-            uint32_t imm12 = (uint32_t)((tpoff >> 12u) & 0xFFFu);
-            insn = (insn & ~(0xFFFu << 10u)) | (imm12 << 10u);
-            pir_buf_patch_u32(loc, insn, false);
+            pir_a64_patch_lo12(loc, tpoff >> 12u, 0u);
             return true;
         }
         case R_AARCH64_TLSLE_ADD_TPREL_LO12:
         case R_AARCH64_TLSLE_ADD_TPREL_LO12_NC: {
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
             uint64_t tpoff = (uint64_t)((int64_t)SA - (int64_t)TP);
-            a64_patch_lo12(loc, tpoff, 0u);
+            pir_a64_patch_lo12(loc, tpoff, 0u);
             return true;
         }
         default:
@@ -1309,28 +1292,136 @@ static bool reloc_sparc(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
     }
 }
 
+/* ---- Table-Driven Simple Data & Embedded Relocations ---- */
+typedef enum {
+    SREL_NONE = 0,
+    SREL_ABS8_LO,     /* loc[0] = SA & 0xFF */
+    SREL_ABS8_HI,     /* loc[0] = (SA >> 8) & 0xFF */
+    SREL_ABS16_LE,    /* 16-bit LE SA */
+    SREL_ABS16_BE,    /* 16-bit BE SA */
+    SREL_ABS24_BE,    /* 24-bit BE SA */
+    SREL_ABS32_LE,    /* 32-bit LE SA */
+    SREL_ABS32_BE,    /* 32-bit BE SA */
+    SREL_ABS64_BE,    /* 64-bit BE SA */
+    SREL_PCREL8_P1,   /* signed 8-bit SA - (P + 1) */
+    SREL_PCREL16_P2,  /* signed 16-bit LE SA - (P + 2) */
+    SREL_PCREL16_LE,  /* 16-bit LE SA - P */
+    SREL_PCREL16_BE,  /* 16-bit BE SA - P */
+    SREL_PCREL32_BE,  /* 32-bit BE SA - P */
+    SREL_PCREL64_BE,  /* 64-bit BE SA - P */
+    SREL_TPREL32_BE,  /* 32-bit BE SA - TP */
+    SREL_TPREL64_BE,  /* 64-bit BE SA - TP */
+} SimpleRelKind;
+
+typedef struct {
+    uint32_t      rtype;
+    SimpleRelKind kind;
+} SimpleRelMap;
+
+static bool apply_simple_reloc(PirLdCtx *ctx, const PirLdObj *obj, SimpleRelKind kind,
+                               uint64_t SA, uint64_t P, uint64_t TP,
+                               uint8_t *loc, uint64_t loc_max) {
+    switch (kind) {
+        case SREL_NONE: return true;
+        case SREL_ABS8_LO:
+            if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
+            loc[0] = (uint8_t)(SA & 0xFFu);
+            return true;
+        case SREL_ABS8_HI:
+            if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
+            loc[0] = (uint8_t)((SA >> 8u) & 0xFFu);
+            return true;
+        case SREL_ABS16_LE:
+        case SREL_ABS16_BE:
+            if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
+            pir_buf_patch_u16(loc, (uint16_t)SA, kind == SREL_ABS16_BE);
+            return true;
+        case SREL_ABS24_BE:
+            if (!need_bytes(ctx, obj, loc_max, 3u)) return false;
+            loc[0] = (uint8_t)((SA >> 16u) & 0xFFu);
+            loc[1] = (uint8_t)((SA >> 8u)  & 0xFFu);
+            loc[2] = (uint8_t)(SA & 0xFFu);
+            return true;
+        case SREL_ABS32_LE:
+        case SREL_ABS32_BE:
+            if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
+            pir_buf_patch_u32(loc, (uint32_t)SA, kind == SREL_ABS32_BE);
+            return true;
+        case SREL_ABS64_BE:
+            if (!need_bytes(ctx, obj, loc_max, 8u)) return false;
+            pir_buf_patch_u64(loc, SA, true);
+            return true;
+        case SREL_PCREL8_P1: {
+            if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
+            int64_t d = (int64_t)SA - (int64_t)(P + 1u);
+            if (!pir_ld_check_srange(ctx, obj, d, 8u, 0u)) return false;
+            loc[0] = (uint8_t)(int8_t)d;
+            return true;
+        }
+        case SREL_PCREL16_P2: {
+            if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
+            int64_t d = (int64_t)SA - (int64_t)(P + 2u);
+            if (!pir_ld_check_srange(ctx, obj, d, 16u, 0u)) return false;
+            pir_buf_patch_u16(loc, (uint16_t)(int16_t)d, false);
+            return true;
+        }
+        case SREL_PCREL16_LE:
+        case SREL_PCREL16_BE:
+            if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
+            pir_buf_patch_u16(loc, (uint16_t)((int64_t)SA - (int64_t)P), kind == SREL_PCREL16_BE);
+            return true;
+        case SREL_PCREL32_BE:
+            if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
+            pir_buf_patch_u32(loc, (uint32_t)((int64_t)SA - (int64_t)P), true);
+            return true;
+        case SREL_PCREL64_BE:
+            if (!need_bytes(ctx, obj, loc_max, 8u)) return false;
+            pir_buf_patch_u64(loc, (uint64_t)((int64_t)SA - (int64_t)P), true);
+            return true;
+        case SREL_TPREL32_BE:
+            if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
+            pir_buf_patch_u32(loc, (uint32_t)((int64_t)SA - (int64_t)TP), true);
+            return true;
+        case SREL_TPREL64_BE:
+            if (!need_bytes(ctx, obj, loc_max, 8u)) return false;
+            pir_buf_patch_u64(loc, (uint64_t)((int64_t)SA - (int64_t)TP), true);
+            return true;
+    }
+    return false;
+}
+
+/* Returns: 1 = matched & applied, -1 = matched & failed, 0 = not in table. */
+static int apply_simple_reloc_table(PirLdCtx *ctx, const PirLdObj *obj,
+                                    const SimpleRelMap *tab, size_t n, uint32_t rtype,
+                                    uint64_t S, uint64_t P, int64_t A, uint64_t TP,
+                                    uint8_t *loc, uint64_t loc_max) {
+    uint64_t SA = (uint64_t)((int64_t)S + A);
+    for (size_t i = 0u; i < n; ++i) {
+        if (tab[i].rtype == rtype) {
+            return apply_simple_reloc(ctx, obj, tab[i].kind, SA, P, TP, loc, loc_max) ? 1 : -1;
+        }
+    }
+    return 0;
+}
+
 /* ---- IBM s390x (EM_S390 = 22) ---- */
 static bool reloc_s390x(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
                         uint64_t S, uint64_t P, int64_t A, uint64_t TP,
                         uint8_t *loc, uint64_t loc_max) {
+    static const SimpleRelMap TAB[] = {
+        { 0u,  SREL_NONE },
+        { 3u,  SREL_ABS16_BE },
+        { 4u,  SREL_ABS32_BE },
+        { 5u,  SREL_PCREL32_BE },
+        { 16u, SREL_PCREL16_BE },
+        { 22u, SREL_ABS64_BE },
+        { 23u, SREL_PCREL64_BE },
+        { 51u, SREL_TPREL64_BE },
+    };
+    int sr = apply_simple_reloc_table(ctx, obj, TAB, sizeof(TAB) / sizeof(TAB[0]),
+                                      rtype, S, P, A, TP, loc, loc_max);
+    if (sr != 0) return sr > 0;
     switch (rtype) {
-        case 0u: return true;
-        case 3u: /* R_390_16 */
-            if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
-            pir_buf_patch_u16(loc, (uint16_t)((int64_t)S + A), true);
-            return true;
-        case 4u: /* R_390_32 */
-            if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
-            pir_buf_patch_u32(loc, (uint32_t)((int64_t)S + A), true);
-            return true;
-        case 5u: /* R_390_PC32 */
-            if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
-            pir_buf_patch_u32(loc, (uint32_t)((int64_t)S + A - (int64_t)P), true);
-            return true;
-        case 16u: /* R_390_PC16 */
-            if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
-            pir_buf_patch_u16(loc, (uint16_t)((int64_t)S + A - (int64_t)P), true);
-            return true;
         case 17u: /* R_390_PC16DBL */ {
             if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
             int64_t diff = (int64_t)S + A - (int64_t)P;
@@ -1346,18 +1437,6 @@ static bool reloc_s390x(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
             pir_buf_patch_u32(loc, (uint32_t)(diff >> 1), true);
             return true;
         }
-        case 22u: /* R_390_64 */
-            if (!need_bytes(ctx, obj, loc_max, 8u)) return false;
-            pir_buf_patch_u64(loc, (uint64_t)((int64_t)S + A), true);
-            return true;
-        case 23u: /* R_390_PC64 */
-            if (!need_bytes(ctx, obj, loc_max, 8u)) return false;
-            pir_buf_patch_u64(loc, (uint64_t)((int64_t)S + A - (int64_t)P), true);
-            return true;
-        case 51u: /* R_390_TLS_LE64 */
-            if (!need_bytes(ctx, obj, loc_max, 8u)) return false;
-            pir_buf_patch_u64(loc, (uint64_t)((int64_t)S + A - (int64_t)TP), true);
-            return true;
         default:
             pir_ld_error(ctx, "unsupported s390x reloc %u in '%s'", rtype, obj->path);
             return false;
@@ -1368,32 +1447,19 @@ static bool reloc_s390x(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
 static bool reloc_m68k(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
                        uint64_t S, uint64_t P, int64_t A, uint64_t TP,
                        uint8_t *loc, uint64_t loc_max) {
-    switch (rtype) {
-        case 0u: return true;
-        case 1u: /* R_68K_32 */
-            if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
-            pir_buf_patch_u32(loc, (uint32_t)((int64_t)S + A), true);
-            return true;
-        case 2u: /* R_68K_16 */
-            if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
-            pir_buf_patch_u16(loc, (uint16_t)((int64_t)S + A), true);
-            return true;
-        case 4u: /* R_68K_PC32 */
-            if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
-            pir_buf_patch_u32(loc, (uint32_t)((int64_t)S + A - (int64_t)P), true);
-            return true;
-        case 5u: /* R_68K_PC16 */
-            if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
-            pir_buf_patch_u16(loc, (uint16_t)((int64_t)S + A - (int64_t)P), true);
-            return true;
-        case 37u: /* R_68K_TLS_LE32 */
-            if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
-            pir_buf_patch_u32(loc, (uint32_t)((int64_t)S + A - (int64_t)TP), true);
-            return true;
-        default:
-            pir_ld_error(ctx, "unsupported m68k reloc %u in '%s'", rtype, obj->path);
-            return false;
-    }
+    static const SimpleRelMap TAB[] = {
+        { 0u,  SREL_NONE },
+        { 1u,  SREL_ABS32_BE },
+        { 2u,  SREL_ABS16_BE },
+        { 4u,  SREL_PCREL32_BE },
+        { 5u,  SREL_PCREL16_BE },
+        { 37u, SREL_TPREL32_BE },
+    };
+    int sr = apply_simple_reloc_table(ctx, obj, TAB, sizeof(TAB) / sizeof(TAB[0]),
+                                      rtype, S, P, A, TP, loc, loc_max);
+    if (sr != 0) return sr > 0;
+    pir_ld_error(ctx, "unsupported m68k reloc %u in '%s'", rtype, obj->path);
+    return false;
 }
 
 /* ---- AVR (EM_AVR = 83) ---- */
@@ -1488,36 +1554,29 @@ static bool reloc_avr(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
 /* ---- MSP430 (EM_MSP430 = 105) ---- */
 static bool reloc_msp430(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
                          uint64_t S, uint64_t P, int64_t A, uint8_t *loc, uint64_t loc_max) {
-    uint64_t SA = (uint64_t)((int64_t)S + A);
-    switch (rtype) {
-        case 0u: return true;
-        case 1u: /* R_MSP430_32 */
-            if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
-            pir_buf_patch_u32(loc, (uint32_t)SA, false);
-            return true;
-        case 2u: /* R_MSP430_10_PCREL */ {
-            if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
-            int64_t diff = ((int64_t)SA - (int64_t)P) - 2;
-            if (!pir_ld_check_srange(ctx, obj, diff, 11u, 1u)) return false;
-            uint16_t insn = pir_buf_read_u16(loc, false);
-            int64_t off = diff >> 1;
-            pir_buf_patch_u16(loc, (uint16_t)((insn & 0xFC00u) | ((uint16_t)off & 0x03FFu)), false);
-            return true;
-        }
-        case 3u: /* R_MSP430_16 */
-        case 5u: /* R_MSP430_16_BYTE */
-            if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
-            pir_buf_patch_u16(loc, (uint16_t)SA, false);
-            return true;
-        case 4u: /* R_MSP430_16_PCREL */
-        case 6u: /* R_MSP430_16_PCREL_BYTE */
-            if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
-            pir_buf_patch_u16(loc, (uint16_t)((int64_t)SA - (int64_t)P), false);
-            return true;
-        default:
-            pir_ld_error(ctx, "unsupported MSP430 reloc %u in '%s'", rtype, obj->path);
-            return false;
+    static const SimpleRelMap TAB[] = {
+        { 0u, SREL_NONE },
+        { 1u, SREL_ABS32_LE },
+        { 3u, SREL_ABS16_LE },
+        { 4u, SREL_PCREL16_LE },
+        { 5u, SREL_ABS16_LE },
+        { 6u, SREL_PCREL16_LE },
+    };
+    int sr = apply_simple_reloc_table(ctx, obj, TAB, sizeof(TAB) / sizeof(TAB[0]),
+                                      rtype, S, P, A, 0u, loc, loc_max);
+    if (sr != 0) return sr > 0;
+    if (rtype == 2u) { /* R_MSP430_10_PCREL */
+        if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
+        uint64_t SA = (uint64_t)((int64_t)S + A);
+        int64_t diff = ((int64_t)SA - (int64_t)P) - 2;
+        if (!pir_ld_check_srange(ctx, obj, diff, 11u, 1u)) return false;
+        uint16_t insn = pir_buf_read_u16(loc, false);
+        int64_t off = diff >> 1;
+        pir_buf_patch_u16(loc, (uint16_t)((insn & 0xFC00u) | ((uint16_t)off & 0x03FFu)), false);
+        return true;
     }
+    pir_ld_error(ctx, "unsupported MSP430 reloc %u in '%s'", rtype, obj->path);
+    return false;
 }
 
 /* ---- Xtensa (EM_XTENSA = 94) ---- */
@@ -1638,175 +1697,77 @@ static bool reloc_pic(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
 /* ---- Intel 8051 (EM_8051 = 165) ---- */
 static bool reloc_i8051(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
                         uint64_t S, int64_t A, uint8_t *loc, uint64_t loc_max) {
-    uint64_t SA = (uint64_t)((int64_t)S + A);
-    switch (rtype) {
-        case 0u: return true;
-        case 1u: /* ABS32 */
-            if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
-            pir_buf_patch_u32(loc, (uint32_t)SA, false);
-            return true;
-        case 2u: /* ABS16 LE */
-            if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
-            pir_buf_patch_u16(loc, (uint16_t)SA, false);
-            return true;
-        case 10u: /* R_8051_16_BE */
-            if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
-            pir_buf_patch_u16(loc, (uint16_t)SA, true);
-            return true;
-        case 11u: /* R_8051_LO8 */
-            if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
-            loc[0] = (uint8_t)(SA & 0xFFu);
-            return true;
-        case 12u: /* R_8051_HI8 */
-            if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
-            loc[0] = (uint8_t)((SA >> 8u) & 0xFFu);
-            return true;
-        default:
-            pir_ld_error(ctx, "unsupported 8051 reloc %u in '%s'", rtype, obj->path);
-            return false;
-    }
+    static const SimpleRelMap TAB[] = {
+        { 0u,  SREL_NONE },
+        { 1u,  SREL_ABS32_LE },
+        { 2u,  SREL_ABS16_LE },
+        { 10u, SREL_ABS16_BE },
+        { 11u, SREL_ABS8_LO },
+        { 12u, SREL_ABS8_HI },
+    };
+    int sr = apply_simple_reloc_table(ctx, obj, TAB, sizeof(TAB) / sizeof(TAB[0]),
+                                      rtype, S, 0u, A, 0u, loc, loc_max);
+    if (sr != 0) return sr > 0;
+    pir_ld_error(ctx, "unsupported 8051 reloc %u in '%s'", rtype, obj->path);
+    return false;
 }
 
 /* ---- STMicroelectronics STM8 (EM_STM8 = 186, Big-Endian) ---- */
 static bool reloc_stm8(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
                        uint64_t S, uint64_t P, int64_t A, uint8_t *loc, uint64_t loc_max) {
-    uint64_t SA = (uint64_t)((int64_t)S + A);
-    switch (rtype) {
-        case 0u: /* R_STM8_NONE */
-            return true;
-        case 1u: /* R_STM8_8 */
-            if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
-            loc[0] = (uint8_t)(SA & 0xFFu);
-            return true;
-        case 2u: /* R_STM8_16 (big-endian) */
-            if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
-            pir_buf_patch_u16(loc, (uint16_t)SA, true);
-            return true;
-        case 3u: /* R_STM8_24 (big-endian) */
-            if (!need_bytes(ctx, obj, loc_max, 3u)) return false;
-            loc[0] = (uint8_t)((SA >> 16u) & 0xFFu);
-            loc[1] = (uint8_t)((SA >> 8u)  & 0xFFu);
-            loc[2] = (uint8_t)(SA & 0xFFu);
-            return true;
-        case 4u: /* R_STM8_32 (big-endian) */
-            if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
-            pir_buf_patch_u32(loc, (uint32_t)SA, true);
-            return true;
-        case 7u: /* R_STM8_PCREL8 */ {
-            if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
-            int64_t rel = (int64_t)SA - (int64_t)(P + 1u);
-            if (rel < -128 || rel > 127) {
-                pir_ld_error(ctx, "STM8 PCREL8 out of range (%" PRId64 ") in '%s'", rel, obj->path);
-                return false;
-            }
-            loc[0] = (uint8_t)(int8_t)rel;
-            return true;
-        }
-        default:
-            pir_ld_error(ctx, "unsupported STM8 reloc %u in '%s'", rtype, obj->path);
-            return false;
-    }
+    static const SimpleRelMap TAB[] = {
+        { 0u, SREL_NONE },
+        { 1u, SREL_ABS8_LO },
+        { 2u, SREL_ABS16_BE },
+        { 3u, SREL_ABS24_BE },
+        { 4u, SREL_ABS32_BE },
+        { 7u, SREL_PCREL8_P1 },
+    };
+    int sr = apply_simple_reloc_table(ctx, obj, TAB, sizeof(TAB) / sizeof(TAB[0]),
+                                      rtype, S, P, A, 0u, loc, loc_max);
+    if (sr != 0) return sr > 0;
+    pir_ld_error(ctx, "unsupported STM8 reloc %u in '%s'", rtype, obj->path);
+    return false;
 }
 
 /* ---- Zilog Z80 (EM_Z80 = 220) ---- */
 static bool reloc_z80(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
                       uint64_t S, uint64_t P, int64_t A, uint8_t *loc, uint64_t loc_max) {
-    uint64_t SA = (uint64_t)((int64_t)S + A);
-    switch (rtype) {
-        case 0u: return true; /* R_Z80_NONE */
-        case 1u: /* R_Z80_8 */
-            if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
-            loc[0] = (uint8_t)(SA & 0xFFu);
-            return true;
-        case 2u: /* R_Z80_8_DIS */
-            if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
-            loc[0] = (uint8_t)(SA & 0xFFu);
-            return true;
-        case 3u: /* R_Z80_8_PCREL */ {
-            if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
-            int64_t d = (int64_t)SA - (int64_t)(P + 1u);
-            if (d < -128 || d > 127) {
-                pir_ld_error(ctx, "R_Z80_8_PCREL overflow (%lld) in '%s'",
-                             (long long)d, obj->path);
-                return false;
-            }
-            loc[0] = (uint8_t)(int8_t)d;
-            return true;
-        }
-        case 4u: /* R_Z80_16 (LE) */
-            if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
-            pir_buf_patch_u16(loc, (uint16_t)SA, false);
-            return true;
-        case 6u: /* R_Z80_32 (LE) */
-            if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
-            pir_buf_patch_u32(loc, (uint32_t)SA, false);
-            return true;
-        case 7u: /* R_Z80_BYTE0 (LO8) */
-            if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
-            loc[0] = (uint8_t)(SA & 0xFFu);
-            return true;
-        case 8u: /* R_Z80_BYTE1 (HI8) */
-            if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
-            loc[0] = (uint8_t)((SA >> 8u) & 0xFFu);
-            return true;
-        default:
-            pir_ld_error(ctx, "unsupported Z80 reloc %u in '%s'", rtype, obj->path);
-            return false;
-    }
+    static const SimpleRelMap TAB[] = {
+        { 0u, SREL_NONE },
+        { 1u, SREL_ABS8_LO },
+        { 2u, SREL_ABS8_LO },
+        { 3u, SREL_PCREL8_P1 },
+        { 4u, SREL_ABS16_LE },
+        { 6u, SREL_ABS32_LE },
+        { 7u, SREL_ABS8_LO },
+        { 8u, SREL_ABS8_HI },
+    };
+    int sr = apply_simple_reloc_table(ctx, obj, TAB, sizeof(TAB) / sizeof(TAB[0]),
+                                      rtype, S, P, A, 0u, loc, loc_max);
+    if (sr != 0) return sr > 0;
+    pir_ld_error(ctx, "unsupported Z80 reloc %u in '%s'", rtype, obj->path);
+    return false;
 }
 
 /* ---- MOS 6502 / 65C02 / 65816 (EM_MOS = 6502) ---- */
 static bool reloc_mos65(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
                         uint64_t S, uint64_t P, int64_t A, uint8_t *loc, uint64_t loc_max) {
-    uint64_t SA = (uint64_t)((int64_t)S + A);
-    switch (rtype) {
-        case 0u: return true; /* R_MOS_NONE */
-        case 1u: /* R_MOS_IMM8 / ADDR8 */
-            if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
-            loc[0] = (uint8_t)(SA & 0xFFu);
-            return true;
-        case 2u: /* R_MOS_ADDR16 (LE) */
-            if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
-            pir_buf_patch_u16(loc, (uint16_t)SA, false);
-            return true;
-        case 3u: /* R_MOS_ADDR16_LO */
-            if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
-            loc[0] = (uint8_t)(SA & 0xFFu);
-            return true;
-        case 4u: /* R_MOS_ADDR16_HI */
-            if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
-            loc[0] = (uint8_t)((SA >> 8u) & 0xFFu);
-            return true;
-        case 5u: /* R_MOS_ABS32 (LE) */
-            if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
-            pir_buf_patch_u32(loc, (uint32_t)SA, false);
-            return true;
-        case 6u: /* R_MOS_PCREL_8 */ {
-            if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
-            int64_t d = (int64_t)SA - (int64_t)(P + 1u);
-            if (d < -128 || d > 127) {
-                pir_ld_error(ctx, "R_MOS_PCREL_8 overflow (%lld) in '%s'",
-                             (long long)d, obj->path);
-                return false;
-            }
-            loc[0] = (uint8_t)(int8_t)d;
-            return true;
-        }
-        case 7u: /* R_MOS_PCREL_16 */ {
-            if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
-            int64_t d = (int64_t)SA - (int64_t)(P + 2u);
-            if (d < -32768 || d > 32767) {
-                pir_ld_error(ctx, "R_MOS_PCREL_16 overflow (%lld) in '%s'",
-                             (long long)d, obj->path);
-                return false;
-            }
-            pir_buf_patch_u16(loc, (uint16_t)(int16_t)d, false);
-            return true;
-        }
-        default:
-            pir_ld_error(ctx, "unsupported MOS 65xx reloc %u in '%s'", rtype, obj->path);
-            return false;
-    }
+    static const SimpleRelMap TAB[] = {
+        { 0u, SREL_NONE },
+        { 1u, SREL_ABS8_LO },
+        { 2u, SREL_ABS16_LE },
+        { 3u, SREL_ABS8_LO },
+        { 4u, SREL_ABS8_HI },
+        { 5u, SREL_ABS32_LE },
+        { 6u, SREL_PCREL8_P1 },
+        { 7u, SREL_PCREL16_P2 },
+    };
+    int sr = apply_simple_reloc_table(ctx, obj, TAB, sizeof(TAB) / sizeof(TAB[0]),
+                                      rtype, S, P, A, 0u, loc, loc_max);
+    if (sr != 0) return sr > 0;
+    pir_ld_error(ctx, "unsupported MOS 65xx reloc %u in '%s'", rtype, obj->path);
+    return false;
 }
 
 /* ---- Microchip PIC24 / dsPIC (EM_DSPIC = 118) ---- */

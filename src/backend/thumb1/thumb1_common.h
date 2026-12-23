@@ -16,6 +16,7 @@
  */
 
 #include "backend/mir.h"
+#include "backend/thumb2/arm_common.h"
 
 #include <stdlib.h>
 
@@ -25,140 +26,6 @@ static inline bool t1_is_lo(MPReg r) {
 
 static inline uint32_t t1_reg_bit(MPReg r) {
     return 1u << (t2_reg_num(r) & 15u);
-}
-
-static inline uint32_t t1_ret_live_mask(const MFunc *mf) {
-    /* Callee-saved r4..r11 + sp(13) + lr(14) = 0x6FF0, plus actual return regs in r0..r3. */
-    uint32_t base = 0x6FF0u;
-    if (!mf->pir_fn || mf->pir_fn->ret_count >= 2u ||
-        mf->pir_fn->cabi_ret.kind != PIR_CABI_RET_NONE) {
-        return base | 0x000Fu;
-    }
-    PirType rt = mf->pir_fn->ret_type;
-    if (rt.kind == PIR_TYPE_SCALAR) {
-        switch (rt.u.scalar) {
-            case PIR_SCALAR_VOID: return base;
-            case PIR_SCALAR_I8: case PIR_SCALAR_I16: case PIR_SCALAR_I32:
-            case PIR_SCALAR_F16: case PIR_SCALAR_F32: case PIR_SCALAR_PTR:
-            case PIR_SCALAR_IPTR: case PIR_SCALAR_VALIST:
-                return base | 0x0001u; /* r0 only */
-            case PIR_SCALAR_I64: case PIR_SCALAR_F64:
-                return base | 0x0003u; /* r0, r1 */
-            case PIR_SCALAR_I128:
-                return base | 0x000Fu; /* r0..r3 */
-        }
-    }
-    return base | 0x000Fu;
-}
-
-static inline uint32_t t1_live_step_inst(const MInst *ins, uint32_t live, uint32_t ret_live) {
-    const uint32_t call_clob = 0x500Fu; /* r0..r3, r12, lr */
-    const uint32_t call_use  = 0x200Fu; /* r0..r3, sp */
-    switch ((unsigned)ins->op) {
-        case MI_T2_RET:
-            return live | ret_live;
-        case MI_T2_TRAP:
-            return 0xFFFFu;
-        case MI_T2_POP: {
-            uint32_t m = (uint32_t)ins->ops[0].u.imm;
-            if (m & (1u << 15u)) live |= ret_live;
-            live &= ~(m & 0xFFFFu);
-            return live | (1u << 13u);
-        }
-        case MI_T2_PUSH: {
-            uint32_t m = (uint32_t)ins->ops[0].u.imm;
-            return live | (m & 0xFFFFu) | (1u << 13u);
-        }
-        case MI_T2_CALL:
-        case MI_T2_CALL_IND:
-            live = (live & ~call_clob) | call_use;
-            if (ins->op == MI_T2_CALL_IND && ins->op_count >= 1u &&
-                ins->ops[0].kind == MOP_PREG) {
-                live |= t1_reg_bit(ins->ops[0].u.preg);
-            }
-            return live;
-        case MI_T2_ADJ_SP:
-            return live | (1u << 13u);
-        default: {
-            for (uint8_t k = 0u; k < ins->op_count; ++k) {
-                if (ins->ops[k].kind == MOP_PREG && ins->ops[k].is_def && !ins->ops[k].is_use) {
-                    live &= ~t1_reg_bit(ins->ops[k].u.preg);
-                }
-            }
-            for (uint8_t k = 0u; k < ins->op_count; ++k) {
-                if (ins->ops[k].kind == MOP_PREG && ins->ops[k].is_use) {
-                    live |= t1_reg_bit(ins->ops[k].u.preg);
-                }
-            }
-            return live;
-        }
-    }
-}
-
-static inline uint32_t *t1_compute_live_in(const MFunc *mf, uint32_t ret_live) {
-    uint32_t nb = mf->blocks.len;
-    uint32_t *live_in = (uint32_t *)calloc((size_t)nb + 1u, sizeof(uint32_t));
-    if (!live_in) abort();
-
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        for (uint32_t b = nb; b-- > 0u; ) {
-            const MBlock *blk = &mf->blocks.data[b];
-            uint32_t live = 0u;
-            for (uint32_t s = 0u; s < blk->succs.len; ++s) {
-                uint32_t sb = blk->succs.data[s];
-                if (sb < nb) live |= live_in[sb];
-            }
-            for (uint32_t j = blk->insts.len; j-- > 0u; ) {
-                const MInst *ins = &blk->insts.data[j];
-                if (ins->op == MI_T2_SWITCH_TBL && ins->op_count >= 2u &&
-                    ins->ops[1].kind == MOP_JTABLE) {
-                    const MJTable *jt = &mf->jtables.data[ins->ops[1].u.jtable_id];
-                    if (jt->default_blk < nb) live |= live_in[jt->default_blk];
-                    for (uint32_t k = 0u; k < jt->num_entries; ++k) {
-                        if (jt->targets[k] < nb) live |= live_in[jt->targets[k]];
-                    }
-                }
-                live = t1_live_step_inst(ins, live, ret_live);
-            }
-            if (live != live_in[b]) {
-                live_in[b] = live;
-                changed = true;
-            }
-        }
-    }
-    return live_in;
-}
-
-static inline bool t1_is_pure_def_op(MOpcode op) {
-    switch ((unsigned)op) {
-        case MI_T2_LI: case MI_T2_MOV: case MI_T2_SYM_ADDR:
-        case MI_T2_ADD: case MI_T2_ADDI: case MI_T2_SUB: case MI_T2_NEG:
-        case MI_T2_MUL: case MI_T2_AND: case MI_T2_OR: case MI_T2_XOR:
-        case MI_T2_ANDI: case MI_T2_ORI: case MI_T2_XORI:
-        case MI_T2_SHL: case MI_T2_LSR: case MI_T2_ASR:
-        case MI_T2_SHLI: case MI_T2_LSRI: case MI_T2_ASRI:
-        case MI_T2_EXT:
-        case MI_T2_CMP_SET: case MI_T2_CMPI_SET:
-        case MI_T2_SELECT: case MI_T2_CMP_SELECT:
-            return true;
-        default:
-            return false;
-    }
-}
-
-static inline bool t1_is_cond_br(MOpcode op, uint8_t *out_tgt_idx) {
-    switch ((unsigned)op) {
-        case MI_T2_BC: case MI_T2_BCI: case MI_T2_TST_BR:
-            *out_tgt_idx = 3u;
-            return true;
-        case MI_T2_BR_Z: case MI_T2_BR_NZ:
-            *out_tgt_idx = 1u;
-            return true;
-        default:
-            return false;
-    }
 }
 
 /* Verify whether r7 (FP) maintains a fixed known offset from sp across the function body. */

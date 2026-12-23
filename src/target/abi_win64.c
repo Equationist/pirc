@@ -5,17 +5,13 @@
 
 #include "target/abi.h"
 
-#include <string.h>
-
 #include "lower/lower.h"
 
 static void classify_win64_agg(const PirModule *mod, const PirTargetSpec *target,
                                PirType agg_ty, PirAbiArgInfo *out) {
-    memset(out, 0, sizeof(*out));
     PirTypeLayout ly = pir_type_layout(mod, target, agg_ty);
     if (ly.size == 0u || pir_agg_is_pad_only(mod, agg_ty)) {
-        out->kind      = PIR_ABI_DIRECT;
-        out->reg_count = 0u;
+        pir_abi_set_empty(out);
         return;
     }
     if (pir_abi_is_forced_memory(mod, agg_ty)) {
@@ -27,10 +23,8 @@ static void classify_win64_agg(const PirModule *mod, const PirTargetSpec *target
         PirScalarType sc = (ly.size == 1u) ? PIR_SCALAR_I8
                          : (ly.size == 2u) ? PIR_SCALAR_I16
                          : (ly.size == 4u) ? PIR_SCALAR_I32 : PIR_SCALAR_I64;
-        out->kind      = PIR_ABI_DIRECT;
-        out->reg_count = 1u;
-        out->regs[0]   = pir_type_scalar(sc);
-        out->gp_used   = 1u;
+        pir_abi_set_direct1(out, pir_type_scalar(sc));
+        out->gp_used = 1u;
         return;
     }
     out->kind    = PIR_ABI_INDIRECT;
@@ -39,7 +33,6 @@ static void classify_win64_agg(const PirModule *mod, const PirTargetSpec *target
 
 bool pir_abi_win64_param(const PirModule *mod, const PirTargetSpec *target,
                          const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out) {
-    memset(out, 0, sizeof(*out));
     if (pd->abi_kind == PIR_PARAM_BYVAL) {
         classify_win64_agg(mod, target, pd->abi_type, out);
         if (out->kind == PIR_ABI_DIRECT && out->reg_count == 0u) {

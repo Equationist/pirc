@@ -156,202 +156,250 @@ static void pir_print_type(const PirModule *mod, PirType ty, FILE *out) {
     }
 }
 
-static const char *order_name(PirMemOrder o) {
-    switch (o) {
-        case PIR_ORDER_NONE:    return "none";
-        case PIR_ORDER_RELAXED: return "relaxed";
-        case PIR_ORDER_ACQUIRE: return "acquire";
-        case PIR_ORDER_RELEASE: return "release";
-        case PIR_ORDER_ACQ_REL: return "acq_rel";
-        case PIR_ORDER_SEQ_CST: return "seq_cst";
-    }
-    return "none";
-}
+/* =========================================================================
+ * Authoritative Declarative Vector, Opcode & Enum Metadata Tables
+ * ========================================================================= */
 
-static const char *rmw_name(PirRmwOp r) {
-    switch (r) {
-        case PIR_RMW_ADD:   return "add";
-        case PIR_RMW_SUB:   return "sub";
-        case PIR_RMW_AND:   return "and";
-        case PIR_RMW_OR:    return "or";
-        case PIR_RMW_XOR:   return "xor";
-        case PIR_RMW_XCHG:  return "xchg";
-        case PIR_RMW_NAND:  return "nand";
-        case PIR_RMW_MIN_S: return "min_s";
-        case PIR_RMW_MIN_U: return "min_u";
-        case PIR_RMW_MAX_S: return "max_s";
-        case PIR_RMW_MAX_U: return "max_u";
-    }
-    return "add";
-}
+const PirVecInfo PIR_VEC_INFO[PIR_VEC_COUNT] = {
+    [PIR_VEC_NONE]   = { "none",   PIR_SCALAR_VOID,  0u,   0u, PIR_VEC_NONE   },
+    [PIR_VEC_V8I8]   = { "v8i8",   PIR_SCALAR_I8,    8u,  64u, PIR_VEC_V8I8   },
+    [PIR_VEC_V4I16]  = { "v4i16",  PIR_SCALAR_I16,   4u,  64u, PIR_VEC_V4I16  },
+    [PIR_VEC_V2I32]  = { "v2i32",  PIR_SCALAR_I32,   2u,  64u, PIR_VEC_V2I32  },
+    [PIR_VEC_V2F32]  = { "v2f32",  PIR_SCALAR_F32,   2u,  64u, PIR_VEC_V2I32  },
+    [PIR_VEC_V16I8]  = { "v16i8",  PIR_SCALAR_I8,   16u, 128u, PIR_VEC_V16I8  },
+    [PIR_VEC_V8I16]  = { "v8i16",  PIR_SCALAR_I16,   8u, 128u, PIR_VEC_V8I16  },
+    [PIR_VEC_V4I32]  = { "v4i32",  PIR_SCALAR_I32,   4u, 128u, PIR_VEC_V4I32  },
+    [PIR_VEC_V2I64]  = { "v2i64",  PIR_SCALAR_I64,   2u, 128u, PIR_VEC_V2I64  },
+    [PIR_VEC_V4F32]  = { "v4f32",  PIR_SCALAR_F32,   4u, 128u, PIR_VEC_V4I32  },
+    [PIR_VEC_V2F64]  = { "v2f64",  PIR_SCALAR_F64,   2u, 128u, PIR_VEC_V2I64  },
+    [PIR_VEC_V32I8]  = { "v32i8",  PIR_SCALAR_I8,   32u, 256u, PIR_VEC_V32I8  },
+    [PIR_VEC_V16I16] = { "v16i16", PIR_SCALAR_I16,  16u, 256u, PIR_VEC_V16I16 },
+    [PIR_VEC_V8I32]  = { "v8i32",  PIR_SCALAR_I32,   8u, 256u, PIR_VEC_V8I32  },
+    [PIR_VEC_V4I64]  = { "v4i64",  PIR_SCALAR_I64,   4u, 256u, PIR_VEC_V4I64  },
+    [PIR_VEC_V8F32]  = { "v8f32",  PIR_SCALAR_F32,   8u, 256u, PIR_VEC_V8I32  },
+    [PIR_VEC_V4F64]  = { "v4f64",  PIR_SCALAR_F64,   4u, 256u, PIR_VEC_V4I64  },
+    [PIR_VEC_V64I8]  = { "v64i8",  PIR_SCALAR_I8,   64u, 512u, PIR_VEC_V64I8  },
+    [PIR_VEC_V32I16] = { "v32i16", PIR_SCALAR_I16,  32u, 512u, PIR_VEC_V32I16 },
+    [PIR_VEC_V16I32] = { "v16i32", PIR_SCALAR_I32,  16u, 512u, PIR_VEC_V16I32 },
+    [PIR_VEC_V8I64]  = { "v8i64",  PIR_SCALAR_I64,   8u, 512u, PIR_VEC_V8I64  },
+    [PIR_VEC_V16F32] = { "v16f32", PIR_SCALAR_F32,  16u, 512u, PIR_VEC_V16I32 },
+    [PIR_VEC_V8F64]  = { "v8f64",  PIR_SCALAR_F64,   8u, 512u, PIR_VEC_V8I64  }
+};
 
-static const char *opcode_name(PirOpcode op) {
-    switch (op) {
-        case PIR_OP_CONST:             return "const";
-        case PIR_OP_COPY:              return "copy";
-        case PIR_OP_ADDR:              return "addr";
-        case PIR_OP_ADD:               return "add";
-        case PIR_OP_SUB:               return "sub";
-        case PIR_OP_MUL:               return "mul";
-        case PIR_OP_DIV_S:             return "div_s";
-        case PIR_OP_DIV_U:             return "div_u";
-        case PIR_OP_REM_S:             return "rem_s";
-        case PIR_OP_REM_U:             return "rem_u";
-        case PIR_OP_NEG:               return "neg";
-        case PIR_OP_NOT:               return "not";
-        case PIR_OP_ABS:               return "abs";
-        case PIR_OP_MIN_S:             return "min_s";
-        case PIR_OP_MIN_U:             return "min_u";
-        case PIR_OP_MAX_S:             return "max_s";
-        case PIR_OP_MAX_U:             return "max_u";
-        case PIR_OP_ADD_SAT_S:         return "add_sat_s";
-        case PIR_OP_ADD_SAT_U:         return "add_sat_u";
-        case PIR_OP_SUB_SAT_S:         return "sub_sat_s";
-        case PIR_OP_SUB_SAT_U:         return "sub_sat_u";
-        case PIR_OP_ADD_OVF_S:         return "add_ovf_s";
-        case PIR_OP_ADD_OVF_U:         return "add_ovf_u";
-        case PIR_OP_SUB_OVF_S:         return "sub_ovf_s";
-        case PIR_OP_SUB_OVF_U:         return "sub_ovf_u";
-        case PIR_OP_MUL_OVF_S:         return "mul_ovf_s";
-        case PIR_OP_MUL_OVF_U:         return "mul_ovf_u";
-        case PIR_OP_MUL_WIDE_U:        return "mul_wide_u";
-        case PIR_OP_MUL_WIDE_S:        return "mul_wide_s";
-        case PIR_OP_ADD_CARRY:         return "add_carry";
-        case PIR_OP_SUB_BORROW:        return "sub_borrow";
-        case PIR_OP_AND:               return "and";
-        case PIR_OP_OR:                return "or";
-        case PIR_OP_XOR:               return "xor";
-        case PIR_OP_SHL:               return "shl";
-        case PIR_OP_SHR:               return "shr";
-        case PIR_OP_SAR:               return "sar";
-        case PIR_OP_ROTL:              return "rotl";
-        case PIR_OP_ROTR:              return "rotr";
-        case PIR_OP_CLZ:               return "clz";
-        case PIR_OP_CTZ:               return "ctz";
-        case PIR_OP_POPCNT:            return "popcnt";
-        case PIR_OP_BSWAP:             return "bswap";
-        case PIR_OP_BITREV:            return "bitrev";
-        case PIR_OP_FADD:              return "fadd";
-        case PIR_OP_FSUB:              return "fsub";
-        case PIR_OP_FMUL:              return "fmul";
-        case PIR_OP_FDIV:              return "fdiv";
-        case PIR_OP_FNEG:              return "fneg";
-        case PIR_OP_FABS:              return "fabs";
-        case PIR_OP_FMIN:              return "fmin";
-        case PIR_OP_FMAX:              return "fmax";
-        case PIR_OP_FSQRT:             return "fsqrt";
-        case PIR_OP_FMA:               return "fma";
-        case PIR_OP_FLOOR:             return "floor";
-        case PIR_OP_CEIL:              return "ceil";
-        case PIR_OP_FTRUNC:            return "ftrunc";
-        case PIR_OP_ROUND:             return "round";
-        case PIR_OP_CMP_EQ:            return "cmp_eq";
-        case PIR_OP_CMP_NE:            return "cmp_ne";
-        case PIR_OP_CMP_LT_S:          return "cmp_lt_s";
-        case PIR_OP_CMP_LT_U:          return "cmp_lt_u";
-        case PIR_OP_CMP_LE_S:          return "cmp_le_s";
-        case PIR_OP_CMP_LE_U:          return "cmp_le_u";
-        case PIR_OP_CMP_GT_S:          return "cmp_gt_s";
-        case PIR_OP_CMP_GT_U:          return "cmp_gt_u";
-        case PIR_OP_CMP_GE_S:          return "cmp_ge_s";
-        case PIR_OP_CMP_GE_U:          return "cmp_ge_u";
-        case PIR_OP_FCMP_OEQ:          return "fcmp_oeq";
-        case PIR_OP_FCMP_ONE:          return "fcmp_one";
-        case PIR_OP_FCMP_OLT:          return "fcmp_olt";
-        case PIR_OP_FCMP_OLE:          return "fcmp_ole";
-        case PIR_OP_FCMP_OGT:          return "fcmp_ogt";
-        case PIR_OP_FCMP_OGE:          return "fcmp_oge";
-        case PIR_OP_FCMP_UEQ:          return "fcmp_ueq";
-        case PIR_OP_FCMP_UNE:          return "fcmp_une";
-        case PIR_OP_FCMP_ULT:          return "fcmp_ult";
-        case PIR_OP_FCMP_ULE:          return "fcmp_ule";
-        case PIR_OP_FCMP_UGT:          return "fcmp_ugt";
-        case PIR_OP_FCMP_UGE:          return "fcmp_uge";
-        case PIR_OP_SELECT:            return "select";
-        case PIR_OP_ZEXT:              return "zext";
-        case PIR_OP_SEXT:              return "sext";
-        case PIR_OP_TRUNC:             return "trunc";
-        case PIR_OP_ICVT_S:            return "icvt_s";
-        case PIR_OP_ICVT_U:            return "icvt_u";
-        case PIR_OP_FPTOSI:            return "fptosi";
-        case PIR_OP_FPTOUI:            return "fptoui";
-        case PIR_OP_SITOFP:            return "sitofp";
-        case PIR_OP_UITOFP:            return "uitofp";
-        case PIR_OP_FPEXT:             return "fpext";
-        case PIR_OP_FPTRUNC:           return "fptrunc";
-        case PIR_OP_BITCAST:           return "bitcast";
-        case PIR_OP_PTRTOINT:          return "ptrtoint";
-        case PIR_OP_INTTOPTR:          return "inttoptr";
-        case PIR_OP_ADDRSPACECAST:     return "addrspacecast";
-        case PIR_OP_SPLAT:             return "splat";
-        case PIR_OP_EXTRACT:           return "extract";
-        case PIR_OP_INSERT:            return "insert";
-        case PIR_OP_SHUFFLE:           return "shuffle";
-        case PIR_OP_ALLOCA:            return "alloca";
-        case PIR_OP_ALLOCA_PTR:        return "alloca.ptr";
-        case PIR_OP_ALLOCA_DYN:        return "alloca_dyn";
-        case PIR_OP_STACKSAVE:         return "stacksave";
-        case PIR_OP_STACKRESTORE:      return "stackrestore";
-        case PIR_OP_FIELD_PTR:         return "field_ptr";
-        case PIR_OP_ELEM_PTR:          return "elem_ptr";
-        case PIR_OP_PTR_ADD:           return "ptr_add";
-        case PIR_OP_LOAD:              return "load";
-        case PIR_OP_STORE:             return "store";
-        case PIR_OP_MEMCPY:            return "memcpy";
-        case PIR_OP_MEMMOVE:           return "memmove";
-        case PIR_OP_MEMSET:            return "memset";
-        case PIR_OP_ATOMIC_LOAD:       return "atomic_load";
-        case PIR_OP_ATOMIC_STORE:      return "atomic_store";
-        case PIR_OP_ATOMIC_RMW:        return "atomic_rmw";
-        case PIR_OP_ATOMIC_CMPXCHG:    return "atomic_cmpxchg";
-        case PIR_OP_FENCE:             return "fence";
-        case PIR_OP_VA_START:          return "va_start";
-        case PIR_OP_VA_ARG:            return "va_arg";
-        case PIR_OP_VA_ARG_BUF:        return "va_arg_buf";
-        case PIR_OP_VA_COPY:           return "va_copy";
-        case PIR_OP_VA_END:            return "va_end";
-        case PIR_OP_CALL:              return "call";
-        case PIR_OP_CALL_INDIRECT:     return "call_indirect";
-        case PIR_OP_TRAP_IF:           return "trap_if";
-        case PIR_OP_DBG_DECLARE:       return ".dbg_declare";
-        case PIR_OP_DBG_VALUE:         return ".dbg_value";
-        case PIR_OP_JMP:               return "jmp";
-        case PIR_OP_BR:                return "br";
-        case PIR_OP_SWITCH:            return "switch";
-        case PIR_OP_INVOKE:            return "invoke";
-        case PIR_OP_INVOKE_INDIRECT:   return "invoke_indirect";
-        case PIR_OP_RESUME:            return "resume";
-        case PIR_OP_RET:               return "ret";
-        case PIR_OP_TAILCALL:          return "tailcall";
-        case PIR_OP_TAILCALL_INDIRECT: return "tailcall_indirect";
-        case PIR_OP_TRAP:              return "trap";
-        case PIR_OP_UNREACHABLE:       return "unreachable";
-    }
-    return "unknown";
-}
+const char *const PIR_MEM_ORDER_NAMES[PIR_MEM_ORDER_COUNT] = {
+    [PIR_ORDER_NONE]    = "none",
+    [PIR_ORDER_RELAXED] = "relaxed",
+    [PIR_ORDER_ACQUIRE] = "acquire",
+    [PIR_ORDER_RELEASE] = "release",
+    [PIR_ORDER_ACQ_REL] = "acq_rel",
+    [PIR_ORDER_SEQ_CST] = "seq_cst"
+};
+
+const char *const PIR_RMW_OP_NAMES[PIR_RMW_OP_COUNT] = {
+    [PIR_RMW_ADD]   = "add",
+    [PIR_RMW_SUB]   = "sub",
+    [PIR_RMW_AND]   = "and",
+    [PIR_RMW_OR]    = "or",
+    [PIR_RMW_XOR]   = "xor",
+    [PIR_RMW_XCHG]  = "xchg",
+    [PIR_RMW_NAND]  = "nand",
+    [PIR_RMW_MIN_S] = "min_s",
+    [PIR_RMW_MIN_U] = "min_u",
+    [PIR_RMW_MAX_S] = "max_s",
+    [PIR_RMW_MAX_U] = "max_u"
+};
+
+const PirFlagName PIR_SEM_FLAG_NAMES[PIR_SEM_FLAG_COUNT] = {
+    { "wrap",     PIR_FLAG_WRAP     },
+    { "trap",     PIR_FLAG_TRAP     },
+    { "trap_s",   PIR_FLAG_TRAP_S   },
+    { "trap_u",   PIR_FLAG_TRAP_U   },
+    { "unsafe",   PIR_FLAG_UNSAFE   },
+    { "unsafe_s", PIR_FLAG_UNSAFE_S },
+    { "unsafe_u", PIR_FLAG_UNSAFE_U },
+    { "fast",     PIR_FLAG_FAST     },
+    { "inbounds", PIR_FLAG_INBOUNDS },
+    { "volatile", PIR_FLAG_VOLATILE },
+    { "nounwind", PIR_FLAG_NOUNWIND },
+    { "nonzero",  PIR_FLAG_NONZERO  }
+};
+
+const PirFlagName PIR_FUNC_ATTR_NAMES[PIR_FUNC_ATTR_COUNT] = {
+    { "nounwind",      PIR_FATTR_NOUNWIND      },
+    { "noreturn",      PIR_FATTR_NORETURN      },
+    { "readonly",      PIR_FATTR_READONLY      },
+    { "inline",        PIR_FATTR_INLINE        },
+    { "noinline",      PIR_FATTR_NOINLINE      },
+    { "naked",         PIR_FATTR_NAKED         },
+    { "returns_twice", PIR_FATTR_RETURNS_TWICE },
+    { "signext",       PIR_FATTR_RET_SIGNEXT   },
+    { "zeroext",       PIR_FATTR_RET_ZEROEXT   }
+};
+
+#define OP_TY   ((uint8_t)PIR_OP_PROP_HAS_TYPE_SUFFIX)
+#define OP_TERM ((uint8_t)PIR_OP_PROP_IS_TERMINATOR)
+#define OP_CAST ((uint8_t)(PIR_OP_PROP_HAS_TYPE_SUFFIX | PIR_OP_PROP_IS_CAST))
+#define F_ARITH ((uint16_t)(PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U | PIR_FLAG_UNSAFE_S | PIR_FLAG_UNSAFE_U))
+#define F_SDIV  ((uint16_t)(PIR_FLAG_WRAP | PIR_FLAG_UNSAFE))
+#define F_SHFT  ((uint16_t)(PIR_FLAG_TRAP | PIR_FLAG_UNSAFE))
+
+const PirOpInfo PIR_OP_INFO[PIR_OP_COUNT] = {
+    [PIR_OP_CONST]             = { "const",             PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_COPY]              = { "copy",              PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_ADDR]              = { "addr",              PIR_RES0_PTR,      0u,                 0u              },
+    [PIR_OP_ADD]               = { "add",               PIR_RES0_TY,       F_ARITH,            OP_TY           },
+    [PIR_OP_SUB]               = { "sub",               PIR_RES0_TY,       F_ARITH,            OP_TY           },
+    [PIR_OP_MUL]               = { "mul",               PIR_RES0_TY,       F_ARITH,            OP_TY           },
+    [PIR_OP_DIV_S]             = { "div_s",             PIR_RES0_TY,       F_SDIV,             OP_TY           },
+    [PIR_OP_DIV_U]             = { "div_u",             PIR_RES0_TY,       PIR_FLAG_UNSAFE,    OP_TY           },
+    [PIR_OP_REM_S]             = { "rem_s",             PIR_RES0_TY,       F_SDIV,             OP_TY           },
+    [PIR_OP_REM_U]             = { "rem_u",             PIR_RES0_TY,       PIR_FLAG_UNSAFE,    OP_TY           },
+    [PIR_OP_NEG]               = { "neg",               PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_NOT]               = { "not",               PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_ABS]               = { "abs",               PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_MIN_S]             = { "min_s",             PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_MIN_U]             = { "min_u",             PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_MAX_S]             = { "max_s",             PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_MAX_U]             = { "max_u",             PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_ADD_SAT_S]         = { "add_sat_s",         PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_ADD_SAT_U]         = { "add_sat_u",         PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_SUB_SAT_S]         = { "sub_sat_s",         PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_SUB_SAT_U]         = { "sub_sat_u",         PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_ADD_OVF_S]         = { "add_ovf_s",         PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_ADD_OVF_U]         = { "add_ovf_u",         PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_SUB_OVF_S]         = { "sub_ovf_s",         PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_SUB_OVF_U]         = { "sub_ovf_u",         PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_MUL_OVF_S]         = { "mul_ovf_s",         PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_MUL_OVF_U]         = { "mul_ovf_u",         PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_MUL_WIDE_U]        = { "mul_wide_u",        PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_MUL_WIDE_S]        = { "mul_wide_s",        PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_ADD_CARRY]         = { "add_carry",         PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_SUB_BORROW]        = { "sub_borrow",        PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_AND]               = { "and",               PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_OR]                = { "or",                PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_XOR]               = { "xor",               PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_SHL]               = { "shl",               PIR_RES0_TY,       F_SHFT,             OP_TY           },
+    [PIR_OP_SHR]               = { "shr",               PIR_RES0_TY,       F_SHFT,             OP_TY           },
+    [PIR_OP_SAR]               = { "sar",               PIR_RES0_TY,       F_SHFT,             OP_TY           },
+    [PIR_OP_ROTL]              = { "rotl",              PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_ROTR]              = { "rotr",              PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_CLZ]               = { "clz",               PIR_RES0_TY,       PIR_FLAG_NONZERO,   OP_TY           },
+    [PIR_OP_CTZ]               = { "ctz",               PIR_RES0_TY,       PIR_FLAG_NONZERO,   OP_TY           },
+    [PIR_OP_POPCNT]            = { "popcnt",            PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_BSWAP]             = { "bswap",             PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_BITREV]            = { "bitrev",            PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_FADD]              = { "fadd",              PIR_RES0_TY,       PIR_FLAG_FAST,      OP_TY           },
+    [PIR_OP_FSUB]              = { "fsub",              PIR_RES0_TY,       PIR_FLAG_FAST,      OP_TY           },
+    [PIR_OP_FMUL]              = { "fmul",              PIR_RES0_TY,       PIR_FLAG_FAST,      OP_TY           },
+    [PIR_OP_FDIV]              = { "fdiv",              PIR_RES0_TY,       PIR_FLAG_FAST,      OP_TY           },
+    [PIR_OP_FNEG]              = { "fneg",              PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_FABS]              = { "fabs",              PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_FMIN]              = { "fmin",              PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_FMAX]              = { "fmax",              PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_FSQRT]             = { "fsqrt",             PIR_RES0_TY,       PIR_FLAG_FAST,      OP_TY           },
+    [PIR_OP_FMA]               = { "fma",               PIR_RES0_TY,       PIR_FLAG_FAST,      OP_TY           },
+    [PIR_OP_FLOOR]             = { "floor",             PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_CEIL]              = { "ceil",              PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_FTRUNC]            = { "ftrunc",            PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_ROUND]             = { "round",             PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_CMP_EQ]            = { "cmp_eq",            PIR_RES0_CMP,      0u,                 OP_TY           },
+    [PIR_OP_CMP_NE]            = { "cmp_ne",            PIR_RES0_CMP,      0u,                 OP_TY           },
+    [PIR_OP_CMP_LT_S]          = { "cmp_lt_s",          PIR_RES0_CMP,      0u,                 OP_TY           },
+    [PIR_OP_CMP_LT_U]          = { "cmp_lt_u",          PIR_RES0_CMP,      0u,                 OP_TY           },
+    [PIR_OP_CMP_LE_S]          = { "cmp_le_s",          PIR_RES0_CMP,      0u,                 OP_TY           },
+    [PIR_OP_CMP_LE_U]          = { "cmp_le_u",          PIR_RES0_CMP,      0u,                 OP_TY           },
+    [PIR_OP_CMP_GT_S]          = { "cmp_gt_s",          PIR_RES0_CMP,      0u,                 OP_TY           },
+    [PIR_OP_CMP_GT_U]          = { "cmp_gt_u",          PIR_RES0_CMP,      0u,                 OP_TY           },
+    [PIR_OP_CMP_GE_S]          = { "cmp_ge_s",          PIR_RES0_CMP,      0u,                 OP_TY           },
+    [PIR_OP_CMP_GE_U]          = { "cmp_ge_u",          PIR_RES0_CMP,      0u,                 OP_TY           },
+    [PIR_OP_FCMP_OEQ]          = { "fcmp_oeq",          PIR_RES0_CMP,      0u,                 OP_TY           },
+    [PIR_OP_FCMP_ONE]          = { "fcmp_one",          PIR_RES0_CMP,      0u,                 OP_TY           },
+    [PIR_OP_FCMP_OLT]          = { "fcmp_olt",          PIR_RES0_CMP,      0u,                 OP_TY           },
+    [PIR_OP_FCMP_OLE]          = { "fcmp_ole",          PIR_RES0_CMP,      0u,                 OP_TY           },
+    [PIR_OP_FCMP_OGT]          = { "fcmp_ogt",          PIR_RES0_CMP,      0u,                 OP_TY           },
+    [PIR_OP_FCMP_OGE]          = { "fcmp_oge",          PIR_RES0_CMP,      0u,                 OP_TY           },
+    [PIR_OP_FCMP_UEQ]          = { "fcmp_ueq",          PIR_RES0_CMP,      0u,                 OP_TY           },
+    [PIR_OP_FCMP_UNE]          = { "fcmp_une",          PIR_RES0_CMP,      0u,                 OP_TY           },
+    [PIR_OP_FCMP_ULT]          = { "fcmp_ult",          PIR_RES0_CMP,      0u,                 OP_TY           },
+    [PIR_OP_FCMP_ULE]          = { "fcmp_ule",          PIR_RES0_CMP,      0u,                 OP_TY           },
+    [PIR_OP_FCMP_UGT]          = { "fcmp_ugt",          PIR_RES0_CMP,      0u,                 OP_TY           },
+    [PIR_OP_FCMP_UGE]          = { "fcmp_uge",          PIR_RES0_CMP,      0u,                 OP_TY           },
+    [PIR_OP_SELECT]            = { "select",            PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_ZEXT]              = { "zext",              PIR_RES0_TY,       0u,                 OP_CAST         },
+    [PIR_OP_SEXT]              = { "sext",              PIR_RES0_TY,       0u,                 OP_CAST         },
+    [PIR_OP_TRUNC]             = { "trunc",             PIR_RES0_TY,       0u,                 OP_CAST         },
+    [PIR_OP_ICVT_S]            = { "icvt_s",            PIR_RES0_TY,       0u,                 OP_CAST         },
+    [PIR_OP_ICVT_U]            = { "icvt_u",            PIR_RES0_TY,       0u,                 OP_CAST         },
+    [PIR_OP_FPTOSI]            = { "fptosi",            PIR_RES0_TY,       F_SHFT,             OP_CAST         },
+    [PIR_OP_FPTOUI]            = { "fptoui",            PIR_RES0_TY,       F_SHFT,             OP_CAST         },
+    [PIR_OP_SITOFP]            = { "sitofp",            PIR_RES0_TY,       0u,                 OP_CAST         },
+    [PIR_OP_UITOFP]            = { "uitofp",            PIR_RES0_TY,       0u,                 OP_CAST         },
+    [PIR_OP_FPEXT]             = { "fpext",             PIR_RES0_TY,       0u,                 OP_CAST         },
+    [PIR_OP_FPTRUNC]           = { "fptrunc",           PIR_RES0_TY,       0u,                 OP_CAST         },
+    [PIR_OP_BITCAST]           = { "bitcast",           PIR_RES0_TY,       0u,                 OP_CAST         },
+    [PIR_OP_PTRTOINT]          = { "ptrtoint",          PIR_RES0_TY,       0u,                 OP_CAST         },
+    [PIR_OP_INTTOPTR]          = { "inttoptr",          PIR_RES0_TY,       0u,                 OP_CAST         },
+    [PIR_OP_ADDRSPACECAST]     = { "addrspacecast",     PIR_RES0_TY,       0u,                 OP_CAST         },
+    [PIR_OP_SPLAT]             = { "splat",             PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_EXTRACT]           = { "extract",           PIR_RES0_VEC_ELEM, 0u,                 OP_TY           },
+    [PIR_OP_INSERT]            = { "insert",            PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_SHUFFLE]           = { "shuffle",           PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_ALLOCA]            = { "alloca",            PIR_RES0_PTR,      0u,                 0u              },
+    [PIR_OP_ALLOCA_PTR]        = { "alloca.ptr",        PIR_RES0_PTR,      0u,                 0u              },
+    [PIR_OP_ALLOCA_DYN]        = { "alloca_dyn",        PIR_RES0_PTR,      0u,                 0u              },
+    [PIR_OP_STACKSAVE]         = { "stacksave",         PIR_RES0_PTR,      0u,                 0u              },
+    [PIR_OP_STACKRESTORE]      = { "stackrestore",      PIR_RES0_VOID,     0u,                 0u              },
+    [PIR_OP_FIELD_PTR]         = { "field_ptr",         PIR_RES0_PTR,      0u,                 0u              },
+    [PIR_OP_ELEM_PTR]          = { "elem_ptr",          PIR_RES0_PTR,      0u,                 0u              },
+    [PIR_OP_PTR_ADD]           = { "ptr_add",           PIR_RES0_PTR,      PIR_FLAG_INBOUNDS,  OP_TY           },
+    [PIR_OP_LOAD]              = { "load",              PIR_RES0_TY,       PIR_FLAG_VOLATILE,  OP_TY           },
+    [PIR_OP_STORE]             = { "store",             PIR_RES0_VOID,     PIR_FLAG_VOLATILE,  OP_TY           },
+    [PIR_OP_MEMCPY]            = { "memcpy",            PIR_RES0_VOID,     PIR_FLAG_VOLATILE,  0u              },
+    [PIR_OP_MEMMOVE]           = { "memmove",           PIR_RES0_VOID,     PIR_FLAG_VOLATILE,  0u              },
+    [PIR_OP_MEMSET]            = { "memset",            PIR_RES0_VOID,     PIR_FLAG_VOLATILE,  0u              },
+    [PIR_OP_ATOMIC_LOAD]       = { "atomic_load",       PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_ATOMIC_STORE]      = { "atomic_store",      PIR_RES0_VOID,     0u,                 OP_TY           },
+    [PIR_OP_ATOMIC_RMW]        = { "atomic_rmw",        PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_ATOMIC_CMPXCHG]    = { "atomic_cmpxchg",    PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_FENCE]             = { "fence",             PIR_RES0_VOID,     0u,                 0u              },
+    [PIR_OP_VA_START]          = { "va_start",          PIR_RES0_VOID,     0u,                 0u              },
+    [PIR_OP_VA_ARG]            = { "va_arg",            PIR_RES0_TY,       0u,                 OP_TY           },
+    [PIR_OP_VA_ARG_BUF]        = { "va_arg_buf",        PIR_RES0_VOID,     0u,                 0u              },
+    [PIR_OP_VA_COPY]           = { "va_copy",           PIR_RES0_VOID,     0u,                 0u              },
+    [PIR_OP_VA_END]            = { "va_end",            PIR_RES0_VOID,     0u,                 0u              },
+    [PIR_OP_CALL]              = { "call",              PIR_RES0_VOID,     PIR_FLAG_NOUNWIND,  0u              },
+    [PIR_OP_CALL_INDIRECT]     = { "call_indirect",     PIR_RES0_VOID,     PIR_FLAG_NOUNWIND,  0u              },
+    [PIR_OP_TRAP_IF]           = { "trap_if",           PIR_RES0_VOID,     0u,                 0u              },
+    [PIR_OP_DBG_DECLARE]       = { ".dbg_declare",      PIR_RES0_VOID,     0u,                 0u              },
+    [PIR_OP_DBG_VALUE]         = { ".dbg_value",        PIR_RES0_VOID,     0u,                 0u              },
+    [PIR_OP_JMP]               = { "jmp",               PIR_RES0_VOID,     0u,                 OP_TERM         },
+    [PIR_OP_BR]                = { "br",                PIR_RES0_VOID,     0u,                 OP_TERM         },
+    [PIR_OP_SWITCH]            = { "switch",            PIR_RES0_VOID,     0u,                 (uint8_t)(OP_TY | OP_TERM) },
+    [PIR_OP_INVOKE]            = { "invoke",            PIR_RES0_VOID,     0u,                 OP_TERM         },
+    [PIR_OP_INVOKE_INDIRECT]   = { "invoke_indirect",   PIR_RES0_VOID,     0u,                 OP_TERM         },
+    [PIR_OP_RESUME]            = { "resume",            PIR_RES0_VOID,     0u,                 OP_TERM         },
+    [PIR_OP_RET]               = { "ret",               PIR_RES0_VOID,     0u,                 OP_TERM         },
+    [PIR_OP_TAILCALL]          = { "tailcall",          PIR_RES0_VOID,     PIR_FLAG_NOUNWIND,  OP_TERM         },
+    [PIR_OP_TAILCALL_INDIRECT] = { "tailcall_indirect", PIR_RES0_VOID,     PIR_FLAG_NOUNWIND,  OP_TERM         },
+    [PIR_OP_TRAP]              = { "trap",              PIR_RES0_VOID,     0u,                 OP_TERM         },
+    [PIR_OP_UNREACHABLE]       = { "unreachable",       PIR_RES0_VOID,     0u,                 OP_TERM         }
+};
+
+#undef OP_TY
+#undef OP_TERM
+#undef OP_CAST
+#undef F_ARITH
+#undef F_SDIV
+#undef F_SHFT
 
 static void print_flags(uint32_t flags, FILE *out) {
     if (flags == PIR_FLAG_NONE) return;
-    static const struct { uint32_t bit; const char *name; } tbl[] = {
-        { PIR_FLAG_WRAP,     "wrap"     },
-        { PIR_FLAG_TRAP,     "trap"     },
-        { PIR_FLAG_TRAP_S,   "trap_s"   },
-        { PIR_FLAG_TRAP_U,   "trap_u"   },
-        { PIR_FLAG_UNSAFE,   "unsafe"   },
-        { PIR_FLAG_UNSAFE_S, "unsafe_s" },
-        { PIR_FLAG_UNSAFE_U, "unsafe_u" },
-        { PIR_FLAG_FAST,     "fast"     },
-        { PIR_FLAG_INBOUNDS, "inbounds" },
-        { PIR_FLAG_VOLATILE, "volatile" },
-        { PIR_FLAG_NOUNWIND, "nounwind" },
-        { PIR_FLAG_NONZERO,  "nonzero"  }
-    };
     fputs(" [", out);
     bool first = true;
-    for (size_t i = 0u; i < sizeof(tbl) / sizeof(tbl[0]); ++i) {
-        if (flags & tbl[i].bit) {
+    for (uint32_t i = 0u; i < PIR_SEM_FLAG_COUNT; ++i) {
+        if (flags & PIR_SEM_FLAG_NAMES[i].bit) {
             if (!first) fputs(", ", out);
-            fputs(tbl[i].name, out);
+            fputs(PIR_SEM_FLAG_NAMES[i].name, out);
             first = false;
         }
     }
@@ -538,19 +586,10 @@ static void print_proc_attrs(PirCallingConv cc, uint32_t attrs,
         fputs(", section ", out);
         print_escaped_cstr(sec, out);
     }
-    static const struct { uint32_t bit; const char *text; } ATTR_STRS[] = {
-        { PIR_FATTR_NOUNWIND,      ", nounwind"      },
-        { PIR_FATTR_NORETURN,      ", noreturn"      },
-        { PIR_FATTR_READONLY,      ", readonly"      },
-        { PIR_FATTR_INLINE,        ", inline"        },
-        { PIR_FATTR_NOINLINE,      ", noinline"      },
-        { PIR_FATTR_NAKED,         ", naked"         },
-        { PIR_FATTR_RETURNS_TWICE, ", returns_twice" },
-        { PIR_FATTR_RET_SIGNEXT,   ", signext"       },
-        { PIR_FATTR_RET_ZEROEXT,   ", zeroext"       }
-    };
-    for (size_t i = 0u; i < sizeof(ATTR_STRS) / sizeof(ATTR_STRS[0]); ++i) {
-        if (attrs & ATTR_STRS[i].bit) fputs(ATTR_STRS[i].text, out);
+    for (uint32_t i = 0u; i < PIR_FUNC_ATTR_COUNT; ++i) {
+        if (attrs & PIR_FUNC_ATTR_NAMES[i].bit) {
+            fprintf(out, ", %s", PIR_FUNC_ATTR_NAMES[i].name);
+        }
     }
     if (cabi_ret) {
         switch (cabi_ret->kind) {
@@ -809,72 +848,15 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
         fputs(" = ", out);
     }
 
-    fputs(opcode_name(inst->op), out);
+    fputs(pir_op_name(inst->op), out);
 
     /* Print opcode sub-op / type suffix where syntactically expected. */
-    switch (inst->op) {
-        case PIR_OP_ATOMIC_RMW:
-            fprintf(out, ".%s.", rmw_name(inst->rmw_op));
-            pir_print_type(mod, inst->ty, out);
-            break;
-        case PIR_OP_CONST:
-        case PIR_OP_COPY:
-        case PIR_OP_ADD: case PIR_OP_SUB: case PIR_OP_MUL:
-        case PIR_OP_DIV_S: case PIR_OP_DIV_U: case PIR_OP_REM_S: case PIR_OP_REM_U:
-        case PIR_OP_NEG: case PIR_OP_NOT: case PIR_OP_ABS:
-        case PIR_OP_MIN_S: case PIR_OP_MIN_U: case PIR_OP_MAX_S: case PIR_OP_MAX_U:
-        case PIR_OP_ADD_SAT_S: case PIR_OP_ADD_SAT_U:
-        case PIR_OP_SUB_SAT_S: case PIR_OP_SUB_SAT_U:
-        case PIR_OP_ADD_OVF_S: case PIR_OP_ADD_OVF_U:
-        case PIR_OP_SUB_OVF_S: case PIR_OP_SUB_OVF_U:
-        case PIR_OP_MUL_OVF_S: case PIR_OP_MUL_OVF_U:
-        case PIR_OP_MUL_WIDE_U: case PIR_OP_MUL_WIDE_S:
-        case PIR_OP_ADD_CARRY: case PIR_OP_SUB_BORROW:
-        case PIR_OP_AND: case PIR_OP_OR: case PIR_OP_XOR:
-        case PIR_OP_SHL: case PIR_OP_SHR: case PIR_OP_SAR:
-        case PIR_OP_ROTL: case PIR_OP_ROTR:
-        case PIR_OP_CLZ: case PIR_OP_CTZ: case PIR_OP_POPCNT: case PIR_OP_BSWAP: case PIR_OP_BITREV:
-        case PIR_OP_FADD: case PIR_OP_FSUB: case PIR_OP_FMUL: case PIR_OP_FDIV: case PIR_OP_FNEG:
-        case PIR_OP_FABS: case PIR_OP_FMIN: case PIR_OP_FMAX:
-        case PIR_OP_FSQRT: case PIR_OP_FMA:
-        case PIR_OP_FLOOR: case PIR_OP_CEIL: case PIR_OP_FTRUNC: case PIR_OP_ROUND:
-        case PIR_OP_CMP_EQ: case PIR_OP_CMP_NE:
-        case PIR_OP_CMP_LT_S: case PIR_OP_CMP_LT_U: case PIR_OP_CMP_LE_S: case PIR_OP_CMP_LE_U:
-        case PIR_OP_CMP_GT_S: case PIR_OP_CMP_GT_U: case PIR_OP_CMP_GE_S: case PIR_OP_CMP_GE_U:
-        case PIR_OP_FCMP_OEQ: case PIR_OP_FCMP_ONE: case PIR_OP_FCMP_OLT:
-        case PIR_OP_FCMP_OLE: case PIR_OP_FCMP_OGT: case PIR_OP_FCMP_OGE:
-        case PIR_OP_FCMP_UEQ: case PIR_OP_FCMP_UNE: case PIR_OP_FCMP_ULT:
-        case PIR_OP_FCMP_ULE: case PIR_OP_FCMP_UGT: case PIR_OP_FCMP_UGE:
-        case PIR_OP_SELECT:
-        case PIR_OP_ZEXT: case PIR_OP_SEXT: case PIR_OP_TRUNC:
-        case PIR_OP_ICVT_S: case PIR_OP_ICVT_U:
-        case PIR_OP_FPTOSI: case PIR_OP_FPTOUI: case PIR_OP_SITOFP: case PIR_OP_UITOFP:
-        case PIR_OP_FPEXT: case PIR_OP_FPTRUNC: case PIR_OP_BITCAST:
-        case PIR_OP_PTRTOINT: case PIR_OP_INTTOPTR: case PIR_OP_ADDRSPACECAST:
-        case PIR_OP_SPLAT: case PIR_OP_EXTRACT: case PIR_OP_INSERT: case PIR_OP_SHUFFLE:
-        case PIR_OP_PTR_ADD:
-        case PIR_OP_LOAD: case PIR_OP_STORE:
-        case PIR_OP_ATOMIC_LOAD: case PIR_OP_ATOMIC_STORE: case PIR_OP_ATOMIC_CMPXCHG:
-        case PIR_OP_VA_ARG:
-        case PIR_OP_SWITCH:
-            fputc('.', out);
-            pir_print_type(mod, inst->ty, out);
-            break;
-        case PIR_OP_ADDR:
-        case PIR_OP_ALLOCA: case PIR_OP_ALLOCA_PTR: case PIR_OP_ALLOCA_DYN:
-        case PIR_OP_STACKSAVE: case PIR_OP_STACKRESTORE:
-        case PIR_OP_FIELD_PTR: case PIR_OP_ELEM_PTR:
-        case PIR_OP_MEMCPY: case PIR_OP_MEMMOVE: case PIR_OP_MEMSET:
-        case PIR_OP_FENCE:
-        case PIR_OP_VA_START: case PIR_OP_VA_ARG_BUF: case PIR_OP_VA_COPY: case PIR_OP_VA_END:
-        case PIR_OP_CALL: case PIR_OP_CALL_INDIRECT:
-        case PIR_OP_TRAP_IF:
-        case PIR_OP_DBG_DECLARE: case PIR_OP_DBG_VALUE:
-        case PIR_OP_JMP: case PIR_OP_BR:
-        case PIR_OP_INVOKE: case PIR_OP_INVOKE_INDIRECT: case PIR_OP_RESUME:
-        case PIR_OP_RET: case PIR_OP_TAILCALL: case PIR_OP_TAILCALL_INDIRECT:
-        case PIR_OP_TRAP: case PIR_OP_UNREACHABLE:
-            break;
+    if (inst->op == PIR_OP_ATOMIC_RMW) {
+        fprintf(out, ".%s.", pir_rmw_op_name(inst->rmw_op));
+        pir_print_type(mod, inst->ty, out);
+    } else if ((pir_op_info(inst->op)->props & PIR_OP_PROP_HAS_TYPE_SUFFIX) != 0u) {
+        fputc('.', out);
+        pir_print_type(mod, inst->ty, out);
     }
 
     /* Print instruction-specific operands & metadata. */
@@ -948,7 +930,7 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
         case PIR_OP_ATOMIC_LOAD:
             fputc(' ', out);
             print_operand(mod, fn, &inst->operands[0], out);
-            fprintf(out, " [%s]", order_name(inst->order));
+            fprintf(out, " [%s]", pir_mem_order_name(inst->order));
             break;
         case PIR_OP_ATOMIC_STORE:
         case PIR_OP_ATOMIC_RMW:
@@ -956,7 +938,7 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
             print_operand(mod, fn, &inst->operands[0], out);
             fputs(", ", out);
             print_operand(mod, fn, &inst->operands[1], out);
-            fprintf(out, " [%s]", order_name(inst->order));
+            fprintf(out, " [%s]", pir_mem_order_name(inst->order));
             break;
         case PIR_OP_ATOMIC_CMPXCHG:
             fputc(' ', out);
@@ -965,10 +947,11 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
             print_operand(mod, fn, &inst->operands[1], out);
             fputs(", ", out);
             print_operand(mod, fn, &inst->operands[2], out);
-            fprintf(out, " [%s, %s]", order_name(inst->order), order_name(inst->fail_order));
+            fprintf(out, " [%s, %s]", pir_mem_order_name(inst->order),
+                    pir_mem_order_name(inst->fail_order));
             break;
         case PIR_OP_FENCE:
-            fprintf(out, " [%s]", order_name(inst->order));
+            fprintf(out, " [%s]", pir_mem_order_name(inst->order));
             break;
         case PIR_OP_VA_ARG_BUF:
             fputc(' ', out);

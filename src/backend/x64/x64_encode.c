@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "backend/asm_common.h"
+#include "backend/x64/x86_common.h"
 #include "obj/obj.h"
 
 /* =========================================================================
@@ -24,30 +25,11 @@ typedef enum {
 } X64FixKind;
 
 typedef struct {
-    X64FixKind kind;
-    uint64_t   pos;      /* Byte offset of the 4-byte displacement slot */
-    uint32_t   target;   /* Block id or jtable id */
-    uint64_t   jt_base;  /* For JT_ENTRY */
-} X64Fixup;
-
-typedef struct {
-    uint64_t bits;
-    uint8_t  width;      /* 4, 8, 16, 32, or 64 */
-    uint8_t  elem_w;     /* 4 or 8 */
-    uint32_t sym_idx;    /* Local symbol in .rodata */
-} X64ObjFpConst;
-
-typedef struct {
-    PirObj              *obj;
-    const PirTargetSpec *target;
+    PirObjBaseCtx        base;
     uint32_t             cur_sec;
     const uint32_t      *blk_redir;
-    X64Fixup            *fixups;
-    uint32_t             fix_len;
-    uint32_t             fix_cap;
-    X64ObjFpConst       *fp_pool;
-    uint32_t             fp_len;
-    uint32_t             fp_cap;
+    PirObjFixupVec       fixups;
+    PirObjConstPool      fp_pool;
 } X64EncCtx;
 
 static uint32_t x64_redir(const X64EncCtx *ctx, uint32_t bid) {
@@ -55,43 +37,22 @@ static uint32_t x64_redir(const X64EncCtx *ctx, uint32_t bid) {
 }
 
 static uint64_t x64_pos(const X64EncCtx *ctx) {
-    return ctx->obj->secs[ctx->cur_sec].len;
+    return ctx->base.obj->secs[ctx->cur_sec].len;
 }
 
-static void b1(X64EncCtx *ctx, uint8_t v)  { pir_obj_emit_u8(ctx->obj, ctx->cur_sec, v); }
-static void b2(X64EncCtx *ctx, uint16_t v) { pir_obj_emit_u16_le(ctx->obj, ctx->cur_sec, v); }
-static void b4(X64EncCtx *ctx, uint32_t v) { pir_obj_emit_u32_le(ctx->obj, ctx->cur_sec, v); }
-static void b8(X64EncCtx *ctx, uint64_t v) { pir_obj_emit_u64_le(ctx->obj, ctx->cur_sec, v); }
+static void b1(X64EncCtx *ctx, uint8_t v)  { pir_obj_emit_u8(ctx->base.obj, ctx->cur_sec, v); }
+static void b2(X64EncCtx *ctx, uint16_t v) { pir_obj_emit_u16_le(ctx->base.obj, ctx->cur_sec, v); }
+static void b4(X64EncCtx *ctx, uint32_t v) { pir_obj_emit_u32_le(ctx->base.obj, ctx->cur_sec, v); }
+static void b8(X64EncCtx *ctx, uint64_t v) { pir_obj_emit_u64_le(ctx->base.obj, ctx->cur_sec, v); }
 
 static void x64_add_fixup(X64EncCtx *ctx, X64FixKind kind, uint64_t pos,
                           uint32_t target, uint64_t jt_base) {
-    if (ctx->fix_len == ctx->fix_cap) {
-        uint32_t nc = ctx->fix_cap ? ctx->fix_cap * 2u : 32u;
-        X64Fixup *nf = (X64Fixup *)realloc(ctx->fixups, (size_t)nc * sizeof(X64Fixup));
-        if (!nf) abort();
-        ctx->fixups  = nf;
-        ctx->fix_cap = nc;
-    }
-    X64Fixup *f = &ctx->fixups[ctx->fix_len++];
-    f->kind    = kind;
-    f->pos     = pos;
-    f->target  = target;
-    f->jt_base = jt_base;
+    pir_obj_fixup_push(&ctx->fixups, (uint32_t)kind, ctx->cur_sec, pos, target, jt_base);
 }
 
 static uint32_t rnum(MPReg p) { return x64_reg_num(p) & 15u; }
-
-static uint8_t x64_cc(MCond c) {
-    static const uint8_t CC[16] = {
-        [MCOND_EQ] = 0x4u, [MCOND_NE] = 0x5u, [MCOND_CS] = 0x3u, [MCOND_CC] = 0x2u,
-        [MCOND_MI] = 0x8u, [MCOND_PL] = 0x9u, [MCOND_VS] = 0x0u, [MCOND_VC] = 0x1u,
-        [MCOND_HI] = 0x7u, [MCOND_LS] = 0x6u, [MCOND_GE] = 0xDu, [MCOND_LT] = 0xCu,
-        [MCOND_GT] = 0xFu, [MCOND_LE] = 0xEu, [MCOND_P]  = 0xAu, [MCOND_NP] = 0xBu,
-    };
-    return ((unsigned)c < 16u) ? CC[(unsigned)c] : 0x4u;
-}
-
-static bool fits_i8(int64_t v) { return v >= -128 && v <= 127; }
+static uint8_t x64_cc(MCond c) { return pir_x86_cc_code(c); }
+static bool fits_i8(int64_t v) { return pir_x86_fits_i8(v); }
 
 /* Emit REX prefix if needed (or forced for 8-bit spl/bpl/sil/dil). */
 static void emit_rex(X64EncCtx *ctx, bool w, uint32_t r, uint32_t x, uint32_t b, bool force) {
@@ -106,7 +67,7 @@ static void emit_rex(X64EncCtx *ctx, bool w, uint32_t r, uint32_t x, uint32_t b,
 static bool needs_byte_rex(uint32_t reg) { return reg >= 4u && reg <= 7u; }
 
 static void emit_modrm_reg(X64EncCtx *ctx, uint32_t reg, uint32_t rm) {
-    b1(ctx, (uint8_t)(0xC0u | ((reg & 7u) << 3u) | (rm & 7u)));
+    b1(ctx, pir_x86_modrm_reg(reg, rm));
 }
 
 /* Memory operand descriptor for ModRM/SIB emission */
@@ -158,7 +119,7 @@ static void emit_modrm_mem_scaled(X64EncCtx *ctx, uint32_t reg, const X64Mem *m,
                                   int32_t disp8_scale) {
     uint32_t r3 = reg & 7u;
     if (m->is_rip_sym) {
-        uint32_t sym_idx = pir_obj_find_or_add_sym(ctx->obj, m->sym_name, false);
+        uint32_t sym_idx = pir_obj_find_or_add_sym(ctx->base.obj, m->sym_name, false);
         PirObjRelocKind rk = (m->rip_imm_bytes == 1u) ? PIR_REL_X64_PC32_1
                            : (m->rip_imm_bytes == 2u) ? PIR_REL_X64_PC32_2
                            : (m->rip_imm_bytes == 4u) ? PIR_REL_X64_PC32_4
@@ -166,7 +127,7 @@ static void emit_modrm_mem_scaled(X64EncCtx *ctx, uint32_t reg, const X64Mem *m,
         b1(ctx, (uint8_t)((r3 << 3u) | 5u));
         uint64_t pos = x64_pos(ctx);
         b4(ctx, 0u);
-        pir_obj_add_reloc(ctx->obj, ctx->cur_sec, pos, sym_idx, rk, (int64_t)m->disp);
+        pir_obj_add_reloc(ctx->base.obj, ctx->cur_sec, pos, sym_idx, rk, (int64_t)m->disp);
         return;
     }
     if (!m->has_base && m->has_idx) {
@@ -246,41 +207,8 @@ static void emit_evex(X64EncCtx *ctx, uint8_t mm, uint8_t pp, uint8_t ll, bool W
     b1(ctx, p2);
 }
 
-static uint32_t intern_fp_const(X64EncCtx *ctx, uint32_t fn_index, uint64_t bits,
-                                uint8_t width, uint8_t elem_w) {
-    if (elem_w == 4u) bits &= 0xFFFFFFFFULL;
-    for (uint32_t i = 0u; i < ctx->fp_len; ++i) {
-        if (ctx->fp_pool[i].width == width &&
-            ctx->fp_pool[i].elem_w == elem_w &&
-            ctx->fp_pool[i].bits == bits) {
-            return ctx->fp_pool[i].sym_idx;
-        }
-    }
-    if (ctx->fp_len == ctx->fp_cap) {
-        uint32_t nc = ctx->fp_cap ? ctx->fp_cap * 2u : 16u;
-        X64ObjFpConst *nf = (X64ObjFpConst *)realloc(ctx->fp_pool, (size_t)nc * sizeof(X64ObjFpConst));
-        if (!nf) abort();
-        ctx->fp_pool = nf;
-        ctx->fp_cap  = nc;
-    }
-    uint32_t idx = ctx->fp_len++;
-    uint32_t ro_sec = pir_obj_get_section(ctx->obj, PIR_SEC_RODATA, NULL);
-    pir_obj_sec_align(ctx->obj, ro_sec, width);
-    uint64_t off = ctx->obj->secs[ro_sec].len;
-    uint32_t reps = (uint32_t)(width / elem_w);
-    for (uint32_t r = 0u; r < reps; ++r) {
-        if (elem_w == 4u) pir_obj_emit_u32_le(ctx->obj, ro_sec, (uint32_t)bits);
-        else              pir_obj_emit_u64_le(ctx->obj, ro_sec, bits);
-    }
-    char cname[64];
-    snprintf(cname, sizeof(cname), "l_pir_fp_%u_%u", fn_index, idx);
-    uint32_t sym = pir_obj_define_sym(ctx->obj, cname, true, ro_sec, off, width,
-                                      PIR_SYM_LOCAL, PIR_SYM_OBJECT);
-    ctx->fp_pool[idx].bits    = bits;
-    ctx->fp_pool[idx].width   = width;
-    ctx->fp_pool[idx].elem_w  = elem_w;
-    ctx->fp_pool[idx].sym_idx = sym;
-    return sym;
+static uint32_t intern_fp_const(X64EncCtx *ctx, uint64_t bits, uint8_t width, uint8_t elem_w) {
+    return pir_obj_const_pool_intern(&ctx->fp_pool, ctx->base.obj, bits, width, elem_w);
 }
 
 /* ---- Reusable GP & SSE helpers ---- */
@@ -352,33 +280,13 @@ static void enc_alu_rr(X64EncCtx *ctx, uint8_t op8, uint8_t op_r, uint8_t width,
 static void enc_alu_ri(X64EncCtx *ctx, uint32_t ext, uint8_t width, uint32_t dst, int64_t imm) {
     if (width == 2u) b1(ctx, 0x66u);
     emit_rex(ctx, width == 8u, 0u, 0u, dst, width == 1u && needs_byte_rex(dst));
-    if (width == 1u) {
-        b1(ctx, 0x80u);
-        emit_modrm_reg(ctx, ext, dst);
-        b1(ctx, (uint8_t)imm);
-    } else if (fits_i8(imm)) {
-        b1(ctx, 0x83u);
-        emit_modrm_reg(ctx, ext, dst);
-        b1(ctx, (uint8_t)(int8_t)imm);
-    } else {
-        b1(ctx, 0x81u);
-        emit_modrm_reg(ctx, ext, dst);
-        if (width == 2u) b2(ctx, (uint16_t)imm);
-        else             b4(ctx, (uint32_t)imm);
-    }
+    pir_x86_emit_alu_ri_core(ctx->base.obj, ctx->cur_sec, ext, width, dst, imm);
 }
 
 static void enc_shift_ri(X64EncCtx *ctx, uint32_t ext, uint8_t width, uint32_t dst, uint8_t cnt) {
     if (width == 2u) b1(ctx, 0x66u);
     emit_rex(ctx, width == 8u, 0u, 0u, dst, width == 1u && needs_byte_rex(dst));
-    if (cnt == 1u) {
-        b1(ctx, width == 1u ? 0xD0u : 0xD1u);
-        emit_modrm_reg(ctx, ext, dst);
-    } else {
-        b1(ctx, width == 1u ? 0xC0u : 0xC1u);
-        emit_modrm_reg(ctx, ext, dst);
-        b1(ctx, cnt);
-    }
+    pir_x86_emit_shift_ri_core(ctx->base.obj, ctx->cur_sec, ext, width, dst, cnt);
 }
 
 static void enc_xmm_load_store(X64EncCtx *ctx, bool is_load, uint32_t reg,
@@ -397,7 +305,7 @@ static void enc_xmm_load_store(X64EncCtx *ctx, bool is_load, uint32_t reg,
         emit_modrm_mem(ctx, reg, m);
         return;
     }
-    if (pir_x64_use_vex(ctx->target)) {
+    if (pir_x64_use_vex(ctx->base.target)) {
         uint8_t pp = (width == 4u) ? 2u : (width == 8u) ? 3u : 0u; /* F3=vmovss, F2=vmovsd, none=vmovups */
         emit_vex3(ctx, 1u, pp, false, false, reg, 0u,
                   m->has_idx ? m->idx : 0u, m->has_base ? m->base : 0u);
@@ -460,7 +368,8 @@ static void enc_jcc_block(X64EncCtx *ctx, MCond c, uint32_t dst_blk) {
 /* ---- Per-instruction x86-64 binary encoder ---- */
 
 static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
-    const PirTargetSpec *target = ctx->target;
+    PirObj *obj = ctx->base.obj;
+    const PirTargetSpec *target = ctx->base.target;
     const bool use_vex = pir_x64_use_vex(target);
     uint8_t w = ins->width;
 
@@ -616,7 +525,7 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 int8_t back = (int8_t)((int64_t)loop1 - (int64_t)(x64_pos(ctx) + 2u));
                 b1(ctx, 0xEBu); b1(ctx, (uint8_t)back);
                 uint64_t lbl2 = x64_pos(ctx);
-                ctx->obj->secs[ctx->cur_sec].data[jbe_pos] = (uint8_t)(int8_t)((int64_t)lbl2 - (int64_t)(jbe_pos + 1u));
+                obj->secs[ctx->cur_sec].data[jbe_pos] = (uint8_t)(int8_t)((int64_t)lbl2 - (int64_t)(jbe_pos + 1u));
                 enc_alu_rr(ctx, 0x28u, 0x29u, 8u, 4u, 11u); /* sub rsp, r11 */
                 enc_gp_load(ctx, 10u, &sp0, 8u, false, false); /* mov r10, [rsp] */
                 return true;
@@ -639,11 +548,11 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 int8_t back = (int8_t)((int64_t)lbl1 - (int64_t)(x64_pos(ctx) + 2u));
                 b1(ctx, 0xEBu); b1(ctx, (uint8_t)back);
                 uint64_t lbl2 = x64_pos(ctx);
-                ctx->obj->secs[ctx->cur_sec].data[j2] = (uint8_t)(int8_t)((int64_t)lbl2 - (int64_t)(j2 + 1u));
+                obj->secs[ctx->cur_sec].data[j2] = (uint8_t)(int8_t)((int64_t)lbl2 - (int64_t)(j2 + 1u));
                 enc_mov_rr(ctx, 8u, 4u, r0);                   /* mov rsp, r0 */
                 emit_rex_mem(ctx, true, 1u, &sp0, false); b1(ctx, 0x83u); emit_modrm_mem(ctx, 1u, &sp0); b1(ctx, 0u);
                 uint64_t lbl3 = x64_pos(ctx);
-                ctx->obj->secs[ctx->cur_sec].data[j3] = (uint8_t)(int8_t)((int64_t)lbl3 - (int64_t)(j3 + 1u));
+                obj->secs[ctx->cur_sec].data[j3] = (uint8_t)(int8_t)((int64_t)lbl3 - (int64_t)(j3 + 1u));
                 enc_mov_rr(ctx, 8u, 4u, r0);                   /* mov rsp, r0 */
             } else {
                 enc_mov_rr(ctx, 8u, 4u, r0);
@@ -659,7 +568,7 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 return false;
             }
             bool use_got     = ins->ops[1].u.sym.use_got;
-            uint32_t sym_idx = pir_obj_find_or_add_sym(ctx->obj, name, false);
+            uint32_t sym_idx = pir_obj_find_or_add_sym(obj, name, false);
             PirObjFormat fmt = pir_asm_obj_format(target);
             emit_rex(ctx, true, dst, 0u, 0u, false);
             if (use_got && fmt != PIR_OBJ_COFF) {
@@ -667,13 +576,13 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 b1(ctx, (uint8_t)(((dst & 7u) << 3u) | 5u));
                 uint64_t pos = x64_pos(ctx);
                 b4(ctx, 0u);
-                pir_obj_add_reloc(ctx->obj, ctx->cur_sec, pos, sym_idx, PIR_REL_X64_GOTPCREL, 0);
+                pir_obj_add_reloc(obj, ctx->cur_sec, pos, sym_idx, PIR_REL_X64_GOTPCREL, 0);
             } else {
                 b1(ctx, 0x8Du); /* lea dst, [rip + sym (+ off)] */
                 b1(ctx, (uint8_t)(((dst & 7u) << 3u) | 5u));
                 uint64_t pos = x64_pos(ctx);
                 b4(ctx, 0u);
-                pir_obj_add_reloc(ctx->obj, ctx->cur_sec, pos, sym_idx, PIR_REL_X64_PC32,
+                pir_obj_add_reloc(obj, ctx->cur_sec, pos, sym_idx, PIR_REL_X64_PC32,
                                   ins->ops[1].u.sym.offset);
             }
             return true;
@@ -681,7 +590,7 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_X64_TLS_ADDR: {
             const char *name = ins->ops[1].u.sym.name;
-            uint32_t sym_idx = pir_obj_find_or_add_sym(ctx->obj, name, false);
+            uint32_t sym_idx = pir_obj_find_or_add_sym(obj, name, false);
             PirObjFormat fmt = pir_asm_obj_format(target);
             if (fmt == PIR_OBJ_MACHO) {
                 /* mov rdi, [rip + sym@TLVP]; call [rdi] */
@@ -690,16 +599,16 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 b1(ctx, (uint8_t)((7u << 3u) | 5u));
                 uint64_t pos = x64_pos(ctx);
                 b4(ctx, 0u);
-                pir_obj_add_reloc(ctx->obj, ctx->cur_sec, pos, sym_idx, PIR_REL_X64_TLV, 0);
+                pir_obj_add_reloc(obj, ctx->cur_sec, pos, sym_idx, PIR_REL_X64_TLV, 0);
                 b1(ctx, 0xFFu); b1(ctx, 0x17u); /* call qword ptr [rdi] */
             } else if (fmt == PIR_OBJ_COFF) {
                 uint32_t dst = rnum(ins->ops[0].u.preg);
-                uint32_t ti  = pir_obj_find_or_add_sym(ctx->obj, "_tls_index", false);
+                uint32_t ti  = pir_obj_find_or_add_sym(obj, "_tls_index", false);
                 /* mov r11d, dword ptr [rip + _tls_index] */
                 emit_rex(ctx, false, 11u, 0u, 0u, false);
                 b1(ctx, 0x8Bu); b1(ctx, (uint8_t)((3u << 3u) | 5u));
                 uint64_t p0 = x64_pos(ctx); b4(ctx, 0u);
-                pir_obj_add_reloc(ctx->obj, ctx->cur_sec, p0, ti, PIR_REL_X64_PC32, 0);
+                pir_obj_add_reloc(obj, ctx->cur_sec, p0, ti, PIR_REL_X64_PC32, 0);
                 /* mov r10, qword ptr gs:[88]: 65 4C 8B 14 25 58 00 00 00 */
                 b1(ctx, 0x65u); emit_rex(ctx, true, 10u, 0u, 0u, false);
                 b1(ctx, 0x8Bu); b1(ctx, 0x14u); b1(ctx, 0x25u); b4(ctx, 88u);
@@ -710,7 +619,7 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 emit_rex(ctx, true, dst, 0u, 10u, false);
                 b1(ctx, 0x8Du); b1(ctx, (uint8_t)(0x80u | ((dst & 7u) << 3u) | (10u & 7u)));
                 uint64_t p1 = x64_pos(ctx); b4(ctx, 0u);
-                pir_obj_add_reloc(ctx->obj, ctx->cur_sec, p1, sym_idx, PIR_REL_X64_SECREL, 0);
+                pir_obj_add_reloc(obj, ctx->cur_sec, p1, sym_idx, PIR_REL_X64_SECREL, 0);
             } else {
                 /* ELF: mov dst, qword ptr fs:[0] -> 64 REX.W 8B modrm(0,dst,4) SIB(25) disp32(0) */
                 uint32_t dst = rnum(ins->ops[0].u.preg);
@@ -726,7 +635,7 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                     b1(ctx, 0x03u);
                     b1(ctx, (uint8_t)(((dst & 7u) << 3u) | 5u));
                     uint64_t pos = x64_pos(ctx); b4(ctx, 0u);
-                    pir_obj_add_reloc(ctx->obj, ctx->cur_sec, pos, sym_idx, PIR_REL_X64_GOTTPOFF, 0);
+                    pir_obj_add_reloc(obj, ctx->cur_sec, pos, sym_idx, PIR_REL_X64_GOTTPOFF, 0);
                 } else {
                     /* lea dst, [dst + sym@TPOFF] (mod=10, disp32) */
                     emit_rex(ctx, true, dst, 0u, dst, false);
@@ -738,7 +647,7 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                         b1(ctx, (uint8_t)(0x80u | ((dst & 7u) << 3u) | (dst & 7u)));
                     }
                     uint64_t pos = x64_pos(ctx); b4(ctx, 0u);
-                    pir_obj_add_reloc(ctx->obj, ctx->cur_sec, pos, sym_idx, PIR_REL_X64_TPOFF32, 0);
+                    pir_obj_add_reloc(obj, ctx->cur_sec, pos, sym_idx, PIR_REL_X64_TPOFF32, 0);
                 }
             }
             return true;
@@ -1147,7 +1056,7 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                     }
                     return true;
                 }
-                uint32_t sym = intern_fp_const(ctx, mf->fn_index, bits, vw, ew);
+                uint32_t sym = intern_fp_const(ctx, bits, vw, ew);
                 if (vw == 64u) {
                     emit_evex(ctx, 1u, 2u, 2u, false, dst, 0u, 0u, 0u);
                     b1(ctx, 0x6Fu);
@@ -1163,7 +1072,7 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 }
                 b1(ctx, (uint8_t)(((dst & 7u) << 3u) | 5u));
                 uint64_t pos = x64_pos(ctx); b4(ctx, 0u);
-                pir_obj_add_reloc(ctx->obj, ctx->cur_sec, pos, sym, PIR_REL_X64_PC32, 0);
+                pir_obj_add_reloc(obj, ctx->cur_sec, pos, sym, PIR_REL_X64_PC32, 0);
                 return true;
             }
             uint8_t fw = (w <= 4u) ? 4u : 8u;
@@ -1171,7 +1080,7 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 enc_vec_rr(ctx, 16u, use_vex, 1u, 0u, false, 0x57u, dst, dst, dst);
                 return true;
             }
-            uint32_t sym = intern_fp_const(ctx, mf->fn_index, bits, fw, fw);
+            uint32_t sym = intern_fp_const(ctx, bits, fw, fw);
             if (use_vex) {
                 emit_vex3(ctx, 1u, fw == 4u ? 2u : 3u, false, false, dst, 0u, 0u, 0u);
                 b1(ctx, 0x10u);
@@ -1183,7 +1092,7 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 b1(ctx, (uint8_t)(((dst & 7u) << 3u) | 5u));
             }
             uint64_t pos = x64_pos(ctx); b4(ctx, 0u);
-            pir_obj_add_reloc(ctx->obj, ctx->cur_sec, pos, sym, PIR_REL_X64_PC32, 0);
+            pir_obj_add_reloc(obj, ctx->cur_sec, pos, sym, PIR_REL_X64_PC32, 0);
             return true;
         }
 
@@ -1260,7 +1169,7 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 uint8_t ew = (ins->aux_width == 4u) ? 4u : 8u;
                 uint64_t imm_v = (uint64_t)ins->ops[is_imm3 ? 2u : 1u].u.imm;
                 uint32_t v = is_imm3 ? rnum(ins->ops[1].u.preg) : d;
-                uint32_t sym = intern_fp_const(ctx, mf->fn_index, imm_v, pool_w, ew);
+                uint32_t sym = intern_fp_const(ctx, imm_v, pool_w, ew);
                 uint8_t op2 = (pool_w == 64u) ? (ins->op == MI_X64_ANDPS ? 0xDBu : 0xEFu)
                                               : (ins->op == MI_X64_ANDPS ? 0x54u : 0x57u);
                 if (pool_w == 64u) {
@@ -1274,7 +1183,7 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 b1(ctx, op2);
                 b1(ctx, (uint8_t)(((d & 7u) << 3u) | 5u));
                 uint64_t pos = x64_pos(ctx); b4(ctx, 0u);
-                pir_obj_add_reloc(ctx->obj, ctx->cur_sec, pos, sym, PIR_REL_X64_PC32, 0);
+                pir_obj_add_reloc(obj, ctx->cur_sec, pos, sym, PIR_REL_X64_PC32, 0);
                 return true;
             }
             bool is_3r = (ins->op_count == 3u);
@@ -1726,10 +1635,10 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_X64_CALL: {
             if (ins->aux_id > 0u) return false; /* Unwind landing-pad LSDA requires asm path */
-            uint32_t sym_idx = pir_obj_find_or_add_sym(ctx->obj, ins->ops[0].u.sym.name, false);
+            uint32_t sym_idx = pir_obj_find_or_add_sym(obj, ins->ops[0].u.sym.name, false);
             b1(ctx, 0xE8u);
             uint64_t pos = x64_pos(ctx); b4(ctx, 0u);
-            pir_obj_add_reloc(ctx->obj, ctx->cur_sec, pos, sym_idx, PIR_REL_X64_PLT32, 0);
+            pir_obj_add_reloc(obj, ctx->cur_sec, pos, sym_idx, PIR_REL_X64_PLT32, 0);
             return true;
         }
 
@@ -1742,10 +1651,10 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_X64_TAIL_JMP: {
-            uint32_t sym_idx = pir_obj_find_or_add_sym(ctx->obj, ins->ops[0].u.sym.name, false);
+            uint32_t sym_idx = pir_obj_find_or_add_sym(obj, ins->ops[0].u.sym.name, false);
             b1(ctx, 0xE9u);
             uint64_t pos = x64_pos(ctx); b4(ctx, 0u);
-            pir_obj_add_reloc(ctx->obj, ctx->cur_sec, pos, sym_idx, PIR_REL_X64_PLT32, 0);
+            pir_obj_add_reloc(obj, ctx->cur_sec, pos, sym_idx, PIR_REL_X64_PLT32, 0);
             return true;
         }
 
@@ -1810,48 +1719,26 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
 
 /* ---- PirCodeEmitter vtable callbacks for x86-64 Direct Object Emission ---- */
 
-static PirObjSymBind x64_bind(PirLinkage l) {
-    switch (l) {
-        case PIR_LINK_INTERNAL: return PIR_SYM_LOCAL;
-        case PIR_LINK_EXPORT:   return PIR_SYM_GLOBAL;
-        case PIR_LINK_WEAK:     return PIR_SYM_WEAK;
-        case PIR_LINK_HIDDEN:   return PIR_SYM_HIDDEN;
-        case PIR_LINK_EXTERN:   return PIR_SYM_GLOBAL;
-    }
-    return PIR_SYM_LOCAL;
-}
-
-static bool x64_obj_emit_header(PirCodeEmitter *em, const PirModule *mod,
-                                const PirTargetSpec *target) {
-    (void)mod; (void)target;
-    X64EncCtx *ctx = (X64EncCtx *)em->ctx;
-    (void)pir_obj_get_section(ctx->obj, PIR_SEC_TEXT, NULL);
-    return true;
-}
-
 static bool x64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
     (void)mod;
     X64EncCtx *ctx = (X64EncCtx *)em->ctx;
+    PirObj *obj = ctx->base.obj;
     const PirFunction *fn = mf->pir_fn;
 
-    if (fn->section && fn->section[0] != '\0') {
-        ctx->cur_sec = pir_obj_get_custom_section(ctx->obj, fn->section, true, false, false, false);
-    } else {
-        ctx->cur_sec = pir_obj_get_section(ctx->obj, PIR_SEC_TEXT, NULL);
-    }
-
-    pir_obj_sec_align(ctx->obj, ctx->cur_sec, 16u);
+    ctx->cur_sec = pir_obj_begin_func_section(obj, fn, false, 16u);
     uint64_t fn_start = x64_pos(ctx);
-    uint32_t fn_sym = pir_obj_define_sym(ctx->obj, fn->name, false, ctx->cur_sec, fn_start, 0u,
-                                         x64_bind(fn->linkage), PIR_SYM_FUNC);
+    uint32_t fn_sym = pir_obj_define_sym(obj, fn->name, false, ctx->cur_sec, fn_start, 0u,
+                                         pir_obj_bind_from_linkage(fn->linkage), PIR_SYM_FUNC);
 
     uint32_t nblks = mf->blocks.len;
     uint32_t *blk_redir = NULL;
     bool     *blk_skip  = NULL;
+    uint32_t *next_live = NULL;
     pir_asm_build_blk_redir(mf, MI_X64_JMP, &blk_redir, &blk_skip);
+    pir_asm_build_next_live(mf, blk_redir, &next_live);
     ctx->blk_redir = blk_redir;
-    ctx->fix_len   = 0u;
-    ctx->fp_len    = 0u;
+    pir_obj_fixup_clear(&ctx->fixups);
+    pir_obj_const_pool_clear(&ctx->fp_pool);
 
     /* Identify loop-header blocks for 16B alignment */
     bool *is_loop_hdr = (bool *)calloc((size_t)nblks + 1u, sizeof(bool));
@@ -1875,14 +1762,11 @@ static bool x64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
     for (uint32_t b = 0u; b < nblks && ok; ++b) {
         if (blk_skip[b]) continue;
         if (b > 0u && is_loop_hdr[b]) {
-            pir_obj_sec_align(ctx->obj, ctx->cur_sec, 16u);
+            pir_obj_sec_align(obj, ctx->cur_sec, 16u);
         }
         blk_off[b] = x64_pos(ctx);
         const MBlock *blk = &mf->blocks.data[b];
-        uint32_t next_live = nblks;
-        for (uint32_t nb = b + 1u; nb < nblks; ++nb) {
-            if (!blk_skip[nb]) { next_live = nb; break; }
-        }
+        uint32_t nl = next_live ? next_live[b] : nblks;
         for (uint32_t j = 0u; j < blk->insts.len && ok; ++j) {
             const MInst *ins = &blk->insts.data[j];
             if (j + 2u == blk->insts.len &&
@@ -1890,8 +1774,8 @@ static bool x64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
                 blk->insts.data[j + 1u].op == MI_X64_JMP) {
                 uint32_t tdst = x64_redir(ctx, ins->ops[1].u.block_id);
                 uint32_t fdst = x64_redir(ctx, blk->insts.data[j + 1u].ops[0].u.block_id);
-                if (tdst == next_live) {
-                    if (fdst != next_live) {
+                if (tdst == nl) {
+                    if (fdst != nl) {
                         enc_jcc_block(ctx, pir_asm_invert_cond(ins->ops[0].u.cond), fdst);
                     }
                     break;
@@ -1902,7 +1786,7 @@ static bool x64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
                     break;
                 }
             }
-            if (ins->op == MI_X64_JMP && x64_redir(ctx, ins->ops[0].u.block_id) == next_live) {
+            if (ins->op == MI_X64_JMP && x64_redir(ctx, ins->ops[0].u.block_id) == nl) {
                 continue;
             }
             ok = x64_encode_inst(ctx, mf, ins);
@@ -1914,7 +1798,7 @@ static bool x64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
     if (mf->jtables.len && !jt_offs) abort();
     for (uint32_t j = 0u; j < mf->jtables.len && ok; ++j) {
         const MJTable *jt = &mf->jtables.data[j];
-        pir_obj_sec_align(ctx->obj, ctx->cur_sec, 4u);
+        pir_obj_sec_align(obj, ctx->cur_sec, 4u);
         uint64_t jt_base = x64_pos(ctx);
         jt_offs[j] = jt_base;
         for (uint32_t k = 0u; k < jt->num_entries; ++k) {
@@ -1926,63 +1810,39 @@ static bool x64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
     }
 
     /* Resolve intra-function branch & jump-table fixups with strict 32-bit range checks */
-    for (uint32_t fi = 0u; fi < ctx->fix_len && ok; ++fi) {
-        const X64Fixup *fx = &ctx->fixups[fi];
-        if (fx->kind == X64_FIX_REL32) {
+    for (uint32_t fi = 0u; fi < ctx->fixups.len && ok; ++fi) {
+        const PirObjFixup *fx = &ctx->fixups.data[fi];
+        if ((X64FixKind)fx->kind == X64_FIX_REL32) {
             int64_t rel64 = (int64_t)blk_off[fx->target] - (int64_t)(fx->pos + 4u);
             if (rel64 < INT32_MIN || rel64 > INT32_MAX) { ok = false; break; }
-            pir_obj_patch_u32_le(ctx->obj, ctx->cur_sec, fx->pos, (uint32_t)(int32_t)rel64);
-        } else if (fx->kind == X64_FIX_JT_RIP) {
+            pir_obj_patch_u32_le(obj, ctx->cur_sec, fx->pos, (uint32_t)(int32_t)rel64);
+        } else if ((X64FixKind)fx->kind == X64_FIX_JT_RIP) {
             int64_t rel64 = (int64_t)jt_offs[fx->target] - (int64_t)(fx->pos + 4u);
             if (rel64 < INT32_MIN || rel64 > INT32_MAX) { ok = false; break; }
-            pir_obj_patch_u32_le(ctx->obj, ctx->cur_sec, fx->pos, (uint32_t)(int32_t)rel64);
-        } else if (fx->kind == X64_FIX_JT_ENTRY) {
-            int64_t delta64 = (int64_t)blk_off[fx->target] - (int64_t)fx->jt_base;
+            pir_obj_patch_u32_le(obj, ctx->cur_sec, fx->pos, (uint32_t)(int32_t)rel64);
+        } else if ((X64FixKind)fx->kind == X64_FIX_JT_ENTRY) {
+            int64_t delta64 = (int64_t)blk_off[fx->target] - (int64_t)fx->aux;
             if (delta64 < INT32_MIN || delta64 > INT32_MAX) { ok = false; break; }
-            pir_obj_patch_u32_le(ctx->obj, ctx->cur_sec, fx->pos, (uint32_t)(int32_t)delta64);
+            pir_obj_patch_u32_le(obj, ctx->cur_sec, fx->pos, (uint32_t)(int32_t)delta64);
         }
     }
 
-    pir_obj_set_sym_size(ctx->obj, fn_sym, x64_pos(ctx) - fn_start);
+    pir_obj_set_sym_size(obj, fn_sym, x64_pos(ctx) - fn_start);
 
+    pir_obj_fixup_free(&ctx->fixups);
+    pir_obj_const_pool_free(&ctx->fp_pool);
     free(jt_offs);
     free(blk_off);
     free(is_loop_hdr);
     ctx->blk_redir = NULL;
+    free(next_live);
     free(blk_redir);
     free(blk_skip);
     return ok;
 }
 
-static bool x64_obj_emit_globals(PirCodeEmitter *em, const PirModule *mod,
-                                 const PirTargetSpec *target) {
-    X64EncCtx *ctx = (X64EncCtx *)em->ctx;
-    return pir_obj_emit_globals(ctx->obj, mod, target);
-}
-
-static bool x64_obj_emit_footer(PirCodeEmitter *em, const PirModule *mod,
-                                const PirTargetSpec *target) {
-    (void)mod; (void)target;
-    X64EncCtx *ctx = (X64EncCtx *)em->ctx;
-    free(ctx->fixups);
-    free(ctx->fp_pool);
-    ctx->fixups  = NULL;
-    ctx->fp_pool = NULL;
-    ctx->fix_len = 0u;
-    ctx->fix_cap = 0u;
-    ctx->fp_len  = 0u;
-    ctx->fp_cap  = 0u;
-    return true;
-}
-
 void pir_x64_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target) {
     X64EncCtx *ctx = (X64EncCtx *)calloc(1u, sizeof(X64EncCtx));
     if (!ctx) abort();
-    ctx->obj    = obj;
-    ctx->target = target;
-    em->ctx                = ctx;
-    em->emit_module_header = x64_obj_emit_header;
-    em->emit_function      = x64_obj_emit_function;
-    em->emit_globals       = x64_obj_emit_globals;
-    em->emit_module_footer = x64_obj_emit_footer;
+    pir_obj_std_emitter_setup(em, &ctx->base, obj, target, x64_obj_emit_function);
 }

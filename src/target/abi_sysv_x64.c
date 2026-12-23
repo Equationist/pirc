@@ -146,9 +146,7 @@ static void walk_sysv(const PirModule *mod, const PirTargetSpec *target,
         uint64_t pos = 0u;
         for (uint32_t i = 0u; i < agg->field_count && !w->unaligned; ++i) {
             PirTypeLayout fl = pir_type_layout(mod, target, agg->fields[i]);
-            uint64_t foff = (agg->kind == PIR_AGG_LAYOUT)
-                            ? (agg->field_offsets ? agg->field_offsets[i] : 0u)
-                            : ((agg->kind == PIR_AGG_STRUCT) ? pir_abi_align_up(pos, fl.align) : pos);
+            uint64_t foff = pir_abi_agg_field_offset(agg, i, pos, fl.align, agg->kind != PIR_AGG_STRUCT);
             walk_sysv(mod, target, agg->fields[i], base_off + foff, w, seen_off);
             pos = foff + fl.size;
         }
@@ -205,7 +203,6 @@ static void run_walk_sysv(const PirModule *mod, const PirTargetSpec *target,
 
 static void classify_sysv_agg(const PirModule *mod, const PirTargetSpec *target,
                               PirType agg_ty, PirAbiArgInfo *out) {
-    memset(out, 0, sizeof(*out));
     PirTypeLayout ly = pir_type_layout(mod, target, agg_ty);
     if (ly.size == 0u) {
         out->kind      = PIR_ABI_DIRECT;
@@ -305,7 +302,6 @@ static void classify_sysv_agg(const PirModule *mod, const PirTargetSpec *target,
 
 bool pir_abi_sysv_x64_param(const PirModule *mod, const PirTargetSpec *target,
                             const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out) {
-    memset(out, 0, sizeof(*out));
     if (pd->abi_kind == PIR_PARAM_BYVAL) {
         classify_sysv_agg(mod, target, pd->abi_type, out);
         PirTypeLayout ly = pir_type_layout(mod, target, pd->abi_type);

@@ -143,11 +143,10 @@ static void exc_prepare_runtime(PirModule *mod,
         if (!fn->is_defined) continue;
         for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
             const PirBlock *blk = &fn->blocks.data[b];
-            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-                const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
-                if (invoke_is_throwing(mod, ins)) any_throwing = true;
-                else if (ins->op == PIR_OP_RESUME) any_resume = true;
-            }
+            if (blk->insts.len == 0u) continue;
+            const PirInst *ins = &fn->insts.data[blk->insts.data[blk->insts.len - 1u]];
+            if (invoke_is_throwing(mod, ins)) any_throwing = true;
+            else if (ins->op == PIR_OP_RESUME) any_resume = true;
         }
     }
     *setjmp_out = PIR_INVALID_ID;
@@ -248,43 +247,6 @@ static uint64_t exc_jmpbuf_bytes(const PirTargetSpec *target) {
     }
     if (target->arch == PIR_ARCH_PPC64) return 656u;
     return 384u;
-}
-
-static bool exc_operand_eq(const PirOperand *a, const PirOperand *b) {
-    if (a->kind != b->kind) return false;
-    if (!pir_type_eq(a->type, b->type)) return false;
-    switch (a->kind) {
-        case PIR_OPER_VAL:
-            return a->u.val == b->u.val;
-        case PIR_OPER_IMM_INT:
-            return a->u.imm_int.lo == b->u.imm_int.lo &&
-                   a->u.imm_int.hi == b->u.imm_int.hi &&
-                   a->u.imm_int.is_negative == b->u.imm_int.is_negative;
-        case PIR_OPER_IMM_FLOAT:
-            return pir_imm_float_bits(a) == pir_imm_float_bits(b);
-        case PIR_OPER_SYM:
-            if (a->u.sym.id != b->u.sym.id || a->u.sym.offset != b->u.sym.offset ||
-                a->u.sym.is_func != b->u.sym.is_func) {
-                return false;
-            }
-            if (a->u.sym.name == b->u.sym.name) return true;
-            return a->u.sym.name && b->u.sym.name &&
-                   strcmp(a->u.sym.name, b->u.sym.name) == 0;
-        case PIR_OPER_INVOKE_RET:
-            return a->u.invoke_ret.index == b->u.invoke_ret.index;
-        case PIR_OPER_INVOKE_EXN:
-        case PIR_OPER_UNDEF:
-            return true;
-    }
-    return false;
-}
-
-static bool exc_bt_eq(const PirBranchTarget *a, const PirBranchTarget *b) {
-    if (a->target != b->target || a->arg_count != b->arg_count) return false;
-    for (uint32_t k = 0u; k < a->arg_count; ++k) {
-        if (!exc_operand_eq(&a->args[k], &b->args[k])) return false;
-    }
-    return true;
 }
 
 static bool exc_call_can_unwind(const PirModule *mod, const PirInst *ins) {
@@ -645,7 +607,7 @@ static void coalesce_shadow_stack_regions(PirModule *mod, const PirTargetSpec *t
                 if (inv_grp[j] != UINT32_MAX) continue;
                 const PirBlock *bj = &fn->blocks.data[inv_blks[j]];
                 const PirBranchTarget *uwj = &fn->insts.data[bj->insts.data[bj->insts.len - 1u]].targets[1];
-                if (exc_bt_eq(uwi, uwj)) {
+                if (pir_branch_target_equal(uwi, uwj)) {
                     inv_grp[j] = gid;
                 }
             }
@@ -1390,20 +1352,6 @@ static void exc_infer_nounwind(PirModule *mod, const PirTargetSpec *target) {
     uint32_t nf = mod->funcs.len;
     if (nf == 0u) return;
 
-    /* Skip inference if no invoke exists anywhere in the module. */
-    bool any_invoke = false;
-    for (uint32_t fi = 0u; fi < nf && !any_invoke; ++fi) {
-        const PirFunction *fn = &mod->funcs.data[fi];
-        if (!fn->is_defined) continue;
-        for (uint32_t b = 0u; b < fn->blocks.len && !any_invoke; ++b) {
-            const PirBlock *blk = &fn->blocks.data[b];
-            if (blk->insts.len == 0u) continue;
-            PirOpcode op = fn->insts.data[blk->insts.data[blk->insts.len - 1u]].op;
-            if (op == PIR_OP_INVOKE || op == PIR_OP_INVOKE_INDIRECT) any_invoke = true;
-        }
-    }
-    if (!any_invoke) return;
-
     uint32_t max_blks = 0u;
     for (uint32_t fi = 0u; fi < nf; ++fi) {
         if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].blocks.len > max_blks) {
@@ -1547,7 +1495,22 @@ static void exc_infer_nounwind(PirModule *mod, const PirTargetSpec *target) {
 }
 
 bool pir_lower_exceptions(PirModule *mod, const PirTargetSpec *target, PirDiag *diag) {
-    exc_infer_nounwind(mod, target);
+    bool any_invoke = false;
+    bool any_resume = false;
+    for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
+        const PirFunction *fn = &mod->funcs.data[fi];
+        if (!fn->is_defined) continue;
+        for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+            const PirBlock *blk = &fn->blocks.data[b];
+            if (blk->insts.len == 0u) continue;
+            PirOpcode op = fn->insts.data[blk->insts.data[blk->insts.len - 1u]].op;
+            if (op == PIR_OP_INVOKE || op == PIR_OP_INVOKE_INDIRECT) any_invoke = true;
+            else if (op == PIR_OP_RESUME) any_resume = true;
+        }
+    }
+    if (!any_invoke && !any_resume) return true;
+
+    if (any_invoke) exc_infer_nounwind(mod, target);
     PirExceptionLowerer lowerer = (target->caps.unwind_model == PIR_UNWIND_TABLE)
                                       ? lower_exceptions_table
                                       : lower_exceptions_shadow_stack;

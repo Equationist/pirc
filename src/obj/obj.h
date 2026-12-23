@@ -9,9 +9,13 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
+#include "backend/mir.h"
 #include "ir/ir.h"
 #include "obj/obj_fmt.h"
+
+struct PirCodeEmitter;
 
 /* =========================================================================
  * Architecture-Independent Relocatable Object Builder (ELF / Mach-O / COFF)
@@ -164,6 +168,7 @@ void     pir_obj_patch_u32_le(PirObj *obj, uint32_t sec_idx, uint64_t offset, ui
 void     pir_obj_patch_u32_be(PirObj *obj, uint32_t sec_idx, uint64_t offset, uint32_t v);
 
 /* Symbol management */
+PirObjSymBind pir_obj_bind_from_linkage(PirLinkage linkage);
 uint32_t pir_obj_find_or_add_sym(PirObj *obj, const char *name, bool raw_name);
 uint32_t pir_obj_define_sym(PirObj *obj, const char *name, bool raw_name,
                             uint32_t sec_idx, uint64_t offset, uint64_t size,
@@ -215,12 +220,95 @@ PirObjRel32Result pir_obj_resolve_rel32_sub(const PirObj *obj, uint32_t sec_idx,
                                             bool be, bool is_thumb, int64_t *out_addend);
 
 bool      pir_obj_has_sym_name(const PirObj *obj, const char *name);
-uint8_t **pir_obj_clone_sections(const PirObj *obj, const bool *override_nobits);
+uint8_t  *pir_obj_sec_mutable(const PirObj *obj, uint8_t **sec_copies, uint32_t si);
 void      pir_obj_free_section_clones(uint8_t **clones, uint32_t nsec);
 
 /* Returns true if sec equals pfx or starts with "<pfx>." */
 bool     pir_obj_sec_is_prefix(const char *sec, const char *pfx);
 /* Returns true if name refers to a function in mod (following PirAlias chains). */
 bool     pir_obj_mod_is_func_sym(const PirModule *mod, const char *name);
+
+/* =========================================================================
+ * Shared Direct-Object Emitter Base Helpers (for Backend *_encode.c)
+ * ========================================================================= */
+
+typedef struct {
+    PirObj              *obj;
+    const PirModule     *mod;
+    const PirTargetSpec *target;
+    FILE                *out;
+} PirObjBaseCtx;
+
+void pir_obj_std_emitter_setup(struct PirCodeEmitter *em, PirObjBaseCtx *base,
+                               PirObj *obj, const PirTargetSpec *target,
+                               bool (*emit_func)(struct PirCodeEmitter *, const PirModule *,
+                                                 const MFunc *));
+bool pir_obj_std_emit_header(struct PirCodeEmitter *em, const PirModule *mod,
+                             const PirTargetSpec *target);
+bool pir_obj_std_emit_globals(struct PirCodeEmitter *em, const PirModule *mod,
+                              const PirTargetSpec *target);
+bool pir_obj_std_emit_footer(struct PirCodeEmitter *em, const PirModule *mod,
+                             const PirTargetSpec *target);
+
+/* Select/create the text section for fn (honoring fn->section or optional .text.<name>
+ * split for --gc-sections) and align it if align > 1. */
+uint32_t pir_obj_begin_func_section(PirObj *obj, const PirFunction *fn,
+                                    bool split_text_sections, uint32_t align);
+
+/* Snapshot & rollback for .text / .rodata lengths and reloc counts on branch-relax retry. */
+typedef struct {
+    uint32_t text_sec;
+    uint64_t text_len;
+    uint32_t text_reloc_len;
+    uint32_t ro_sec;        /* UINT32_MAX if .rodata did not yet exist */
+    uint64_t ro_len;
+    uint32_t ro_reloc_len;
+} PirObjSecSnap;
+
+PirObjSecSnap pir_obj_snap_take(const PirObj *obj, uint32_t text_sec);
+void          pir_obj_snap_restore(PirObj *obj, const PirObjSecSnap *snap);
+
+/* Growable intra-function branch / jump-table fixup vector. */
+typedef struct {
+    uint32_t kind;
+    uint32_t sec_idx;
+    uint64_t pos;
+    uint32_t target;
+    uint64_t aux;
+} PirObjFixup;
+
+typedef struct {
+    PirObjFixup *data;
+    uint32_t     len;
+    uint32_t     cap;
+} PirObjFixupVec;
+
+void pir_obj_fixup_push(PirObjFixupVec *v, uint32_t kind, uint32_t sec_idx,
+                        uint64_t pos, uint32_t target, uint64_t aux);
+void pir_obj_fixup_clear(PirObjFixupVec *v);
+void pir_obj_fixup_free(PirObjFixupVec *v);
+
+/* O(1) interned .rodata constant pool (open-addressed hash table once len > 16). */
+typedef struct {
+    uint64_t bits;
+    uint8_t  width;   /* Total byte size (4, 8, 16, 32, 64) */
+    uint8_t  elem_w;  /* Element byte size (4 or 8) */
+    uint32_t sym_idx; /* Local symbol index in .rodata */
+} PirObjConstEntry;
+
+typedef struct {
+    PirObjConstEntry *data;
+    uint32_t          len;
+    uint32_t          cap;
+    uint32_t         *htab;     /* Open-addressed index table (idx + 1, 0 = empty) */
+    uint32_t          htab_cap;
+    uint32_t          htab_len;
+    uint32_t          seq;      /* Monotonic label suffix counter across resets */
+} PirObjConstPool;
+
+uint32_t pir_obj_const_pool_intern(PirObjConstPool *pool, PirObj *obj,
+                                   uint64_t bits, uint8_t width, uint8_t elem_w);
+void     pir_obj_const_pool_clear(PirObjConstPool *pool);
+void     pir_obj_const_pool_free(PirObjConstPool *pool);
 
 #endif /* PIR_OBJ_OBJ_H */

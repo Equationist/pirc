@@ -293,24 +293,6 @@ static void emit_bit_cond_blk(FILE *out, I8051AsmCtx *ctx, bool jump_if_set, uin
     }
 }
 
-static MCond i8051_swap_cond_asm(MCond cc) {
-    switch (cc) {
-        case MCOND_GT: return MCOND_LT;
-        case MCOND_LE: return MCOND_GE;
-        case MCOND_HI: return MCOND_CC;
-        case MCOND_LS: return MCOND_CS;
-        case MCOND_LT: return MCOND_GT;
-        case MCOND_GE: return MCOND_LE;
-        case MCOND_CC: return MCOND_HI;
-        case MCOND_CS: return MCOND_LS;
-        case MCOND_EQ: case MCOND_NE:
-        case MCOND_MI: case MCOND_PL: case MCOND_VS: case MCOND_VC:
-        case MCOND_P:  case MCOND_NP:
-            return cc;
-    }
-    return cc;
-}
-
 /* Emit compare-and-branch for lhs <cc> rhs_op (width 1 or 2). */
 static void emit_cmp_br(FILE *out, I8051AsmCtx *ctx, uint8_t w, MPReg lhs,
                         const MOperand *rhs_op, MCond cc,
@@ -320,9 +302,9 @@ static void emit_cmp_br(FILE *out, I8051AsmCtx *ctx, uint8_t w, MPReg lhs,
     MPReg rhs = I8051_R0;
 
     if (is_imm) {
-        I8051CmpKind ck = i8051_norm_cmp_imm(cc, w, (uint16_t)(rhs_op->u.imm & 0xFFFF), &cc, &imm);
-        if (ck == I8051_CMP_ALWAYS_FALSE) return;
-        if (ck == I8051_CMP_ALWAYS_TRUE) {
+        PirCmpImmKind ck = pir_asm_norm_cmp_imm16(cc, w, (uint16_t)(rhs_op->u.imm & 0xFFFF), &cc, &imm);
+        if (ck == PIR_CMP_ALWAYS_FALSE) return;
+        if (ck == PIR_CMP_ALWAYS_TRUE) {
             emit_jmp_blk(out, ctx, lp, fn_idx, tgt_blk);
             return;
         }
@@ -330,7 +312,7 @@ static void emit_cmp_br(FILE *out, I8051AsmCtx *ctx, uint8_t w, MPReg lhs,
         rhs = rhs_op->u.preg;
         if (cc == MCOND_GT || cc == MCOND_LE || cc == MCOND_HI || cc == MCOND_LS) {
             MPReg t = lhs; lhs = rhs; rhs = t;
-            cc = i8051_swap_cond_asm(cc);
+            cc = pir_cond_swap(cc);
         }
     }
 
@@ -461,12 +443,12 @@ static void emit_cmp_set(FILE *out, I8051AsmCtx *ctx, uint8_t w, MPReg dst, MPRe
     MPReg rhs = I8051_R0;
 
     if (is_imm) {
-        I8051CmpKind ck = i8051_norm_cmp_imm(cc, w, (uint16_t)(rhs_op->u.imm & 0xFFFF), &cc, &imm);
-        if (ck == I8051_CMP_ALWAYS_FALSE) {
+        PirCmpImmKind ck = pir_asm_norm_cmp_imm16(cc, w, (uint16_t)(rhs_op->u.imm & 0xFFFF), &cc, &imm);
+        if (ck == PIR_CMP_ALWAYS_FALSE) {
             fprintf(out, "\tMOV %s, #0\n\tMOV %s, #0\n", reg_op(dst, false), reg_op(dst, true));
             return;
         }
-        if (ck == I8051_CMP_ALWAYS_TRUE) {
+        if (ck == PIR_CMP_ALWAYS_TRUE) {
             fprintf(out, "\tMOV %s, #1\n\tMOV %s, #0\n", reg_op(dst, false), reg_op(dst, true));
             return;
         }
@@ -474,7 +456,7 @@ static void emit_cmp_set(FILE *out, I8051AsmCtx *ctx, uint8_t w, MPReg dst, MPRe
         rhs = rhs_op->u.preg;
         if (cc == MCOND_GT || cc == MCOND_LE || cc == MCOND_HI || cc == MCOND_LS) {
             MPReg t = lhs; lhs = rhs; rhs = t;
-            cc = i8051_swap_cond_asm(cc);
+            cc = pir_cond_swap(cc);
         }
     }
 
@@ -1753,29 +1735,12 @@ static bool i8051_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
         uint32_t n = blk->insts.len;
         if (n == 0u) continue;
 
-        uint32_t last_idx = UINT32_MAX, prev_idx = UINT32_MAX;
-        i8051_find_tail_insts(blk, &last_idx, &prev_idx);
-
-        bool invert_br = false;
-        bool skip_last_jmp = false;
-        uint32_t inv_tgt_blk = UINT32_MAX;
-        if (last_idx != UINT32_MAX && blk->insts.data[last_idx].op == MI_AVR_JMP) {
-            uint32_t f_b = redir_blk(ctx, blk->insts.data[last_idx].ops[0].u.block_id);
-            if (f_b == next_b) {
-                skip_last_jmp = true;
-            } else if (prev_idx != UINT32_MAX) {
-                MOpcode pop = blk->insts.data[prev_idx].op;
-                if (pop == MI_AVR_BR_CMP || pop == MI_AVR_BR_NZ || pop == MI_AVR_BR_Z) {
-                    uint32_t t_op_idx = (pop == MI_AVR_BR_CMP) ? 3u : 1u;
-                    uint32_t t_b = redir_blk(ctx, blk->insts.data[prev_idx].ops[t_op_idx].u.block_id);
-                    if (t_b == next_b) {
-                        invert_br = true;
-                        inv_tgt_blk = f_b;
-                        skip_last_jmp = true;
-                    }
-                }
-            }
-        }
+        PirAsmTailPlan tp = pir_asm_plan_block_tail(blk, blk_redir, next_b, nb);
+        uint32_t last_idx      = tp.last_idx;
+        uint32_t prev_idx      = tp.prev_idx;
+        bool     invert_br     = tp.invert_br;
+        bool     skip_last_jmp = tp.skip_last_jmp;
+        uint32_t inv_tgt_blk   = tp.inv_tgt_blk;
 
         for (uint32_t j = 0u; j < n; ++j) {
             const MInst *ins = &blk->insts.data[j];

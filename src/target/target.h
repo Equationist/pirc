@@ -30,7 +30,21 @@ uint32_t    pir_target_ptr_align(const PirTargetSpec *spec);
 bool        pir_target_has_native_tls(const PirTargetSpec *target);
 bool        pir_target_has_hw_cmov(const PirTargetSpec *target);
 bool        pir_target_has_scaled_indexed_mem(const PirTargetSpec *target);
+bool        pir_target_mem_disp_fits(const PirTargetSpec *target, int64_t off,
+                                     uint32_t mem_bytes, bool is_fp,
+                                     uint32_t align, uint16_t addrspace);
+bool        pir_target_has_base_index_disp_mem(const PirTargetSpec *target);
+bool        pir_target_imm_fits_op(const PirTargetSpec *target, PirOpcode op,
+                                   uint32_t bits, int64_t sval, uint64_t uval);
+bool        pir_target_ptr_add_imm_fits(const PirTargetSpec *target, int64_t off);
+bool        pir_target_store_imm_fits(const PirTargetSpec *target, uint32_t bits, int64_t sval);
+bool        pir_target_has_hw_mul32(const PirTargetSpec *target);
+bool        pir_target_has_free_sub_zero_imm(const PirTargetSpec *target);
+uint32_t    pir_target_unsigned_add_sub_imm_max(const PirTargetSpec *target);
+bool        pir_target_uses_group_words(const PirTargetSpec *target);
 bool        pir_target_prefer_ptr_iv_sr(const PirTargetSpec *target);
+bool        pir_target_prefer_byte_ptr_iv_sr(const PirTargetSpec *target);
+uint32_t    pir_target_max_stride2_vec_bytes(const PirTargetSpec *target);
 bool        pir_target_is_wide_regs(const PirTargetSpec *target);
 bool        pir_target_is_tight_regs(const PirTargetSpec *target);
 uint32_t    pir_target_unswitch_inst_limit(const PirTargetSpec *target);

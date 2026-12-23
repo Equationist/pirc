@@ -248,6 +248,21 @@ static void rv64_td_invert_cond_br(MInst *ins) {
     ins->ops[2].u.cond = pir_asm_invert_cond(ins->ops[2].u.cond);
 }
 
+static bool rv64_post_ra_is_pure(const MInst *ins) {
+    if (ins->op_count < 2u || ins->ops[0].kind != MOP_PREG || !ins->ops[0].is_def) return false;
+    MPReg rd = ins->ops[0].u.preg;
+    if (rd == RV32_SP || rd == RV32_ZERO) return false;
+    if (ins->op == MI_RV32_MV) return ins->op_count == 2u; /* Exclude 5-op Zicond conditional MV */
+    return ins->op == MI_RV32_LI   || ins->op == MI_RV32_FMV_RR ||
+           ins->op == MI_RV32_ADDI || ins->op == MI_RV32_ADD    || ins->op == MI_RV32_SUB  ||
+           ins->op == MI_RV32_SLLI || ins->op == MI_RV32_SRLI   || ins->op == MI_RV32_SRAI ||
+           ins->op == MI_RV32_ANDI || ins->op == MI_RV32_ORI    || ins->op == MI_RV32_XORI ||
+           ins->op == MI_RV32_AND  || ins->op == MI_RV32_OR     || ins->op == MI_RV32_XOR  ||
+           ins->op == MI_RV32_SLT  || ins->op == MI_RV32_SLTI   ||
+           ins->op == MI_RV32_SLTU || ins->op == MI_RV32_SLTIU  ||
+           ins->op == MI_RV32_SEQZ || ins->op == MI_RV32_SNEZ;
+}
+
 bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
     (void)diag;
     if (mf->blocks.len == 0u) return true;
@@ -778,93 +793,22 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
             }
             m0->op = MI_NOP;
         }
-
-        /* Pass C: Eliminate pure defs whose destination preg is overwritten before any read in this block. */
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            MInst *ins = &blk->insts.data[j];
-            if (ins->op != MI_RV32_LI && !(ins->op == MI_RV32_MV && ins->op_count == 2u) &&
-                ins->op != MI_RV32_FMV_RR &&
-                ins->op != MI_RV32_ADDI && ins->op != MI_RV32_ADD && ins->op != MI_RV32_SUB &&
-                ins->op != MI_RV32_SLLI && ins->op != MI_RV32_SRLI && ins->op != MI_RV32_SRAI &&
-                ins->op != MI_RV32_ANDI && ins->op != MI_RV32_ORI && ins->op != MI_RV32_XORI &&
-                ins->op != MI_RV32_AND && ins->op != MI_RV32_OR && ins->op != MI_RV32_XOR &&
-                ins->op != MI_RV32_SLT && ins->op != MI_RV32_SLTI &&
-                ins->op != MI_RV32_SLTU && ins->op != MI_RV32_SLTIU &&
-                ins->op != MI_RV32_SEQZ && ins->op != MI_RV32_SNEZ) continue;
-            if (ins->op_count < 2u || ins->ops[0].kind != MOP_PREG || !ins->ops[0].is_def) continue;
-            MPReg rd = ins->ops[0].u.preg;
-            if (rd == RV32_SP || rd == RV32_ZERO) continue;
-            bool overwritten = false;
-            for (uint32_t k = j + 1u; k < blk->insts.len; ++k) {
-                const MInst *ni = &blk->insts.data[k];
-                if (ni->op == MI_NOP) continue;
-                if (ni->is_call || ni->op == MI_RV32_BCC || ni->op == MI_RV32_J ||
-                    ni->op == MI_RV32_RET || ni->op == MI_RV32_SWITCH_TBL ||
-                    ni->op == MI_RV32_ATOMIC_RMW || ni->op == MI_RV32_ATOMIC_CAS) {
-                    break;
-                }
-                bool reads_rd = false, writes_rd = false;
-                for (uint32_t opi = 0u; opi < ni->op_count; ++opi) {
-                    if (ni->ops[opi].kind == MOP_PREG && ni->ops[opi].u.preg == rd) {
-                        if (ni->ops[opi].is_use) reads_rd = true;
-                        if (ni->ops[opi].is_def) writes_rd = true;
-                    }
-                }
-                if (reads_rd) break;
-                if (writes_rd) { overwritten = true; break; }
-            }
-            if (overwritten) ins->op = MI_NOP;
-        }
-
-        /* Compact MI_NOPs out of block so branch-inversion sees adjacent BCC + J. */
-        uint32_t wpos = 0u;
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            if (blk->insts.data[j].op != MI_NOP) {
-                blk->insts.data[wpos++] = blk->insts.data[j];
-            }
-        }
-        blk->insts.len = wpos;
     }
 
-    /* Branch inversion: fallthrough to next_live block, or invert loop latches so hot backedge
-     * is taken directly by BCC (skipping unconditional J on every loop iteration). */
-    uint32_t *blk_redir = NULL;
-    bool     *blk_skip  = NULL;
-    pir_asm_build_blk_redir(mf, MI_RV32_J, &blk_redir, &blk_skip);
-    uint32_t nb = mf->blocks.len;
-    for (uint32_t b = 0u; b < nb; ++b) {
-        if (b > 0u && blk_skip[b]) continue;
-        MBlock *blk = &mf->blocks.data[b];
-        if (blk->insts.len < 2u) continue;
-        MInst *bcc = &blk->insts.data[blk->insts.len - 2u];
-        MInst *jmp = &blk->insts.data[blk->insts.len - 1u];
-        if (bcc->op != MI_RV32_BCC || jmp->op != MI_RV32_J ||
-            bcc->op_count < 4u || jmp->op_count < 1u) continue;
-        uint32_t t_raw = bcc->ops[3].u.block_id;
-        uint32_t f_raw = jmp->ops[0].u.block_id;
-        uint32_t rt = blk_redir[t_raw];
-        uint32_t rf = blk_redir[f_raw];
-        if (rt == rf) {
-            bcc->op = MI_NOP;
-            continue;
-        }
-        uint32_t next_live = b + 1u;
-        while (next_live < nb && blk_skip[next_live]) next_live++;
-        bool want_invert = false;
-        if (rt == next_live && rf != next_live) {
-            want_invert = true;
-        } else if (rt != next_live && rf != next_live &&
-                   ((rf <= b && rt > b) || (rf == b && rt != b))) {
-            want_invert = true;
-        }
-        if (want_invert) {
-            bcc->ops[2].u.cond     = pir_asm_invert_cond(bcc->ops[2].u.cond);
-            bcc->ops[3].u.block_id = f_raw;
-            jmp->ops[0].u.block_id = t_raw;
-        }
-    }
-    free(blk_redir);
-    free(blk_skip);
+    static const PirPostRaOps RV64_POST_RA_OPS = {
+        .op_j        = MI_RV32_J,
+        .op_bcc      = MI_RV32_BCC,
+        .bcc_cond_op = 2u,
+        .bcc_tgt_op  = 3u,
+        .op_bci      = MI_NOP,
+        .op_br_z     = MI_NOP,
+        .op_br_nz    = MI_NOP,
+        .op_mov      = MI_RV32_MV,
+        .op_addi     = MI_RV32_ADDI,
+        .ptr_width   = 8u,
+        .is_pure     = rv64_post_ra_is_pure,
+    };
+    pir_mir_post_ra_opt(mf, &RV64_POST_RA_OPS);
 
     static const PirMirTailDupOps RV64_TAIL_DUP_OPS = {
         .op_jmp                = MI_RV32_J,

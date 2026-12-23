@@ -1524,27 +1524,56 @@ static bool lv_is_vec_fallback_label(const char *lbl) {
            strncmp(lbl, "on_tail", 7) == 0;
 }
 
-static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetSpec *target,
-                               const PirCfg *cfg, const PirLoop *loop) {
-    if (loop->blocks.len != 2u && loop->blocks.len != 1u) return false;
-    bool is_rotated_1blk = (loop->blocks.len == 1u);
+typedef struct {
+    PirBlockId      hdr_bid;
+    PirBlockId      body_bid;
+    PirBlockId      entry_pred;
+    PirBlockId      exit_bid;
+    PirInstId       ep_term_id;
+    uint32_t        ep_tidx;
+    uint32_t        hdr_nparams;
+    uint32_t        hdr_real;
+    uint32_t        body_real;
+    uint32_t        hcmp_idx;
+    const PirInst  *hcmp;
+    const PirInst  *hbr;
+    const PirInst  *ep_term;
+    const PirInst  *bterm;
+    bool            is_rotated_1blk;
+    bool            is_signed;
+    bool            is_inclusive;
+} LvCountedLoop;
+
+static bool lv_match_counted_loop(const PirFunction *fn, const PirCfg *cfg, const PirLoop *loop,
+                                  bool allow_1blk, bool allow_br_entry,
+                                  uint32_t min_params, uint32_t max_params,
+                                  uint32_t min_hdr_real, uint32_t max_hdr_real,
+                                  uint32_t min_body_real, uint32_t max_body_real,
+                                  LvCountedLoop *out) {
+    memset(out, 0, sizeof(*out));
+    if (loop->blocks.len != 2u && !(allow_1blk && loop->blocks.len == 1u)) return false;
+    bool is_rot = (loop->blocks.len == 1u);
     PirBlockId hdr_bid  = loop->header;
-    PirBlockId body_bid = is_rotated_1blk
+    PirBlockId body_bid = is_rot
                           ? hdr_bid
                           : ((loop->blocks.data[0] == hdr_bid) ? loop->blocks.data[1] : loop->blocks.data[0]);
 
     const PirBlock *hdr  = &fn->blocks.data[hdr_bid];
     const PirBlock *body = &fn->blocks.data[body_bid];
+    uint32_t nparams   = hdr->params.len;
+    uint32_t hdr_real  = pir_block_non_dbg_count(fn, hdr);
+    uint32_t body_real = is_rot ? hdr_real : pir_block_non_dbg_count(fn, body);
 
-    if ((hdr->params.len != 1u && !( !is_rotated_1blk && hdr->params.len == 2u )) ||
-        cfg->preds[hdr_bid].len != 2u) return false;
-    uint32_t hdr_real = pir_block_non_dbg_count(fn, hdr);
-    if (is_rotated_1blk) {
-        if (hdr_real < 4u) return false;
+    if (cfg->preds[hdr_bid].len != 2u) return false;
+    if (is_rot) {
+        if (nparams != 1u || hdr_real < 4u) return false;
     } else {
-        if (hdr_real != 2u) return false;
-        if (body->params.len != 0u || pir_block_non_dbg_count(fn, body) < 3u ||
-            cfg->preds[body_bid].len != 1u || cfg->preds[body_bid].data[0] != hdr_bid) return false;
+        if (nparams < min_params || nparams > max_params) return false;
+        if (hdr_real < min_hdr_real || hdr_real > max_hdr_real) return false;
+        if (body->params.len != 0u || body_real < min_body_real || body_real > max_body_real ||
+            cfg->preds[body_bid].len != 1u || cfg->preds[body_bid].data[0] != hdr_bid) {
+            return false;
+        }
     }
 
     PirBlockId entry_pred = (cfg->preds[hdr_bid].data[0] == body_bid)
@@ -1552,45 +1581,89 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                             : cfg->preds[hdr_bid].data[0];
     if (entry_pred == body_bid || loop->in_loop[entry_pred]) return false;
 
-    const uint32_t hdr_nparams = hdr->params.len;
-    /* Entry predecessor must jump or conditionally branch uniquely to header,
-     * and must NOT be a scalar tail entry from a prior loop vectorization pass. */
     const PirBlock *ep_blk = &fn->blocks.data[entry_pred];
-    if (ep_blk->insts.len == 0u) return false;
-    if (lv_is_vec_fallback_label(ep_blk->label)) {
-        return false;
-    }
+    if (ep_blk->insts.len == 0u || lv_is_vec_fallback_label(ep_blk->label)) return false;
     PirInstId ep_term_id = ep_blk->insts.data[ep_blk->insts.len - 1u];
     const PirInst *ep_term = &fn->insts.data[ep_term_id];
     uint32_t ep_tidx = 0u;
     if (ep_term->op == PIR_OP_JMP) {
         if (ep_term->targets[0].target != hdr_bid ||
-            ep_term->targets[0].arg_count != hdr_nparams) return false;
+            ep_term->targets[0].arg_count != nparams) return false;
         ep_tidx = 0u;
-    } else if (ep_term->op == PIR_OP_BR) {
+    } else if (allow_br_entry && ep_term->op == PIR_OP_BR) {
         bool m0 = (ep_term->targets[0].target == hdr_bid);
         bool m1 = (ep_term->targets[1].target == hdr_bid);
         if (m0 == m1) return false;
         ep_tidx = m0 ? 0u : 1u;
-        if (ep_term->targets[ep_tidx].arg_count != hdr_nparams) return false;
+        if (ep_term->targets[ep_tidx].arg_count != nparams) return false;
     } else {
         return false;
     }
 
-    /* Match header/latch compare & branch and backedge IV step (`%iv_next = add %iv, 1|2`). */
+    const PirInst *bterm = NULL;
+    if (!is_rot) {
+        bterm = &fn->insts.data[body->insts.data[body->insts.len - 1u]];
+        if (bterm->op != PIR_OP_JMP || bterm->targets[0].target != hdr_bid ||
+            bterm->targets[0].arg_count != nparams) {
+            return false;
+        }
+    }
+
     uint32_t hcmp_idx = 0u;
     if (!lv_find_last_non_dbg_before_term(fn, hdr, &hcmp_idx)) return false;
     const PirInst *hcmp = &fn->insts.data[hdr->insts.data[hcmp_idx]];
     const PirInst *hbr  = &fn->insts.data[hdr->insts.data[hdr->insts.len - 1u]];
-    bool is_signed    = false;
-    bool is_inclusive = false;
+    bool is_signed = false, is_inclusive = false;
     PirBlockId exit_bid = PIR_INVALID_ID;
-    if (!match_header_cmp(hcmp, hbr, body_bid, is_rotated_1blk ? 1u : 0u,
+    if (!match_header_cmp(hcmp, hbr, body_bid, is_rot ? 1u : 0u,
                           &is_signed, &is_inclusive, &exit_bid)) {
         return false;
     }
-    PirOperand limit_op = hcmp->operands[1];
     if (exit_bid == PIR_INVALID_ID || loop->in_loop[exit_bid]) return false;
+
+    out->hdr_bid         = hdr_bid;
+    out->body_bid        = body_bid;
+    out->entry_pred      = entry_pred;
+    out->exit_bid        = exit_bid;
+    out->ep_term_id      = ep_term_id;
+    out->ep_tidx         = ep_tidx;
+    out->hdr_nparams     = nparams;
+    out->hdr_real        = hdr_real;
+    out->body_real       = body_real;
+    out->hcmp_idx        = hcmp_idx;
+    out->hcmp            = hcmp;
+    out->hbr             = hbr;
+    out->ep_term         = ep_term;
+    out->bterm           = bterm;
+    out->is_rotated_1blk = is_rot;
+    out->is_signed       = is_signed;
+    out->is_inclusive    = is_inclusive;
+    return true;
+}
+
+static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetSpec *target,
+                               const PirCfg *cfg, const PirLoop *loop) {
+    LvCountedLoop cl;
+    if (!lv_match_counted_loop(fn, cfg, loop, true, true, 1u, 2u, 2u, 2u, 3u, UINT32_MAX, &cl)) {
+        return false;
+    }
+    bool is_rotated_1blk   = cl.is_rotated_1blk;
+    PirBlockId hdr_bid     = cl.hdr_bid;
+    PirBlockId body_bid    = cl.body_bid;
+    PirBlockId exit_bid    = cl.exit_bid;
+    PirInstId  ep_term_id  = cl.ep_term_id;
+    uint32_t   ep_tidx     = cl.ep_tidx;
+    uint32_t   hdr_nparams = cl.hdr_nparams;
+    uint32_t   hcmp_idx    = cl.hcmp_idx;
+    const PirBlock *hdr    = &fn->blocks.data[hdr_bid];
+    const PirBlock *body   = &fn->blocks.data[body_bid];
+    const PirInst  *ep_term = cl.ep_term;
+    const PirInst  *hcmp    = cl.hcmp;
+    const PirInst  *hbr     = cl.hbr;
+    bool is_signed         = cl.is_signed;
+    bool is_inclusive      = cl.is_inclusive;
+
+    PirOperand limit_op = hcmp->operands[1];
     if (!operand_outside_loop(fn, loop, limit_op)) return false;
 
     uint32_t iv_idx = 0u;
@@ -2206,9 +2279,11 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                                  ? (uint32_t)target->caps.alloc_fpr : 12u;
         uint32_t est_vregs   = (load_cnt > 0u ? load_cnt : 1u) + 1u;
         bool fits_4x_regs    = (4u * est_vregs + 2u <= avail_vregs);
-        if (loop_stride == 2u && target->arch == PIR_ARCH_X86_64 && vf * max_elem_bytes > 32u) {
-            /* Keep stride-2 <= 256-bit YMM on x64 (AVX2 vshufps+vpermq / vunpck+vperm2i128). */
-            vf = 32u / max_elem_bytes;
+        if (loop_stride == 2u) {
+            uint32_t max_s2 = pir_target_max_stride2_vec_bytes(target);
+            if (max_s2 > 0u && vf * max_elem_bytes > max_s2) {
+                vf = max_s2 / max_elem_bytes;
+            }
         }
         uint32_t init_vec_bytes = vf * max_elem_bytes;
         bool is_stencil_2x = (target->caps.alloc_fpr >= 24u) &&
@@ -3749,47 +3824,24 @@ static PirValueId lv_emit_horiz_reduce(PirModule *mod, PirFunction *fn, PirBlock
 static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
                                          const PirTargetSpec *target,
                                          const PirCfg *cfg, const PirLoop *loop) {
-    if (loop->blocks.len != 2u) return false;
-    PirBlockId hdr_bid  = loop->header;
-    PirBlockId body_bid = (loop->blocks.data[0] == hdr_bid) ? loop->blocks.data[1] : loop->blocks.data[0];
-
-    const PirBlock *hdr  = &fn->blocks.data[hdr_bid];
-    const PirBlock *body = &fn->blocks.data[body_bid];
-    uint32_t hdr_real  = pir_block_non_dbg_count(fn, hdr);
-    uint32_t body_real = pir_block_non_dbg_count(fn, body);
-    const uint32_t hdr_nparams = hdr->params.len;
-    if ((hdr_nparams != 2u && hdr_nparams != 3u) || hdr_real < 2u || hdr_real > 5u) return false;
-    if (cfg->preds[hdr_bid].len != 2u) return false;
-    if (body->params.len != 0u || body_real < 4u || body_real > 48u ||
-        cfg->preds[body_bid].len != 1u || cfg->preds[body_bid].data[0] != hdr_bid) return false;
-
-    PirBlockId entry_pred = (cfg->preds[hdr_bid].data[0] == body_bid)
-                            ? cfg->preds[hdr_bid].data[1]
-                            : cfg->preds[hdr_bid].data[0];
-    if (entry_pred == body_bid || loop->in_loop[entry_pred]) return false;
-    const PirBlock *ep_blk = &fn->blocks.data[entry_pred];
-    if (ep_blk->insts.len == 0u) return false;
-    if (lv_is_vec_fallback_label(ep_blk->label)) return false;
-    PirInstId ep_term_id = ep_blk->insts.data[ep_blk->insts.len - 1u];
-    const PirInst *ep_term = &fn->insts.data[ep_term_id];
-    if (ep_term->op != PIR_OP_JMP || ep_term->targets[0].target != hdr_bid ||
-        ep_term->targets[0].arg_count != hdr_nparams) return false;
-
-    const PirInst *bterm = &fn->insts.data[body->insts.data[body->insts.len - 1u]];
-    if (bterm->op != PIR_OP_JMP || bterm->targets[0].target != hdr_bid ||
-        bterm->targets[0].arg_count != hdr_nparams) return false;
-
-    /* Match header terminator `cmp + br` (preceded optionally by zext for u16 IV). */
-    uint32_t hcmp_idx = 0u;
-    if (!lv_find_last_non_dbg_before_term(fn, hdr, &hcmp_idx)) return false;
-    const PirInst *hbr  = &fn->insts.data[hdr->insts.data[hdr->insts.len - 1u]];
-    const PirInst *hcmp = &fn->insts.data[hdr->insts.data[hcmp_idx]];
-    bool is_signed = false, is_inclusive = false;
-    PirBlockId exit_bid = PIR_INVALID_ID;
-    if (!match_header_cmp(hcmp, hbr, body_bid, 0u, &is_signed, &is_inclusive, &exit_bid)) {
+    LvCountedLoop cl;
+    if (!lv_match_counted_loop(fn, cfg, loop, false, false, 2u, 3u, 2u, 5u, 4u, 48u, &cl)) {
         return false;
     }
-    if (exit_bid == PIR_INVALID_ID || loop->in_loop[exit_bid]) return false;
+    PirBlockId hdr_bid     = cl.hdr_bid;
+    PirBlockId body_bid    = cl.body_bid;
+    PirBlockId exit_bid    = cl.exit_bid;
+    PirInstId  ep_term_id  = cl.ep_term_id;
+    uint32_t   hdr_nparams = cl.hdr_nparams;
+    uint32_t   hcmp_idx    = cl.hcmp_idx;
+    const PirBlock *hdr    = &fn->blocks.data[hdr_bid];
+    const PirBlock *body   = &fn->blocks.data[body_bid];
+    const PirInst  *ep_term = cl.ep_term;
+    const PirInst  *bterm   = cl.bterm;
+    const PirInst  *hbr     = cl.hbr;
+    const PirInst  *hcmp    = cl.hcmp;
+    bool is_signed         = cl.is_signed;
+    bool is_inclusive      = cl.is_inclusive;
 
     /* Identify which header param is the IV and whether it's a counted u16 IV or i32/i64 IV. */
     PirValueId cmp_lhs = hcmp->operands[0].u.val;
@@ -5080,42 +5132,22 @@ static PirValueId lv_emit_u8_sad_chunk(PirModule *mod, PirFunction *fn, PirBlock
 static bool try_vectorize_u8_sad_loop(PirModule *mod, PirFunction *fn,
                                       const PirTargetSpec *target,
                                       const PirCfg *cfg, const PirLoop *loop) {
-    if (loop->blocks.len != 2u) return false;
-    PirBlockId hdr_bid  = loop->header;
-    PirBlockId body_bid = (loop->blocks.data[0] == hdr_bid) ? loop->blocks.data[1] : loop->blocks.data[0];
-
-    const PirBlock *hdr  = &fn->blocks.data[hdr_bid];
-    const PirBlock *body = &fn->blocks.data[body_bid];
-    uint32_t body_real = pir_block_non_dbg_count(fn, body);
-    if (hdr->params.len != 2u || pir_block_non_dbg_count(fn, hdr) != 2u) return false;
-    if (cfg->preds[hdr_bid].len != 2u) return false;
-    if (body->params.len != 0u || body_real < 8u || body_real > 28u ||
-        cfg->preds[body_bid].len != 1u || cfg->preds[body_bid].data[0] != hdr_bid) return false;
-
-    PirBlockId entry_pred = (cfg->preds[hdr_bid].data[0] == body_bid)
-                            ? cfg->preds[hdr_bid].data[1]
-                            : cfg->preds[hdr_bid].data[0];
-    if (entry_pred == body_bid || loop->in_loop[entry_pred]) return false;
-    const PirBlock *ep_blk = &fn->blocks.data[entry_pred];
-    if (ep_blk->insts.len == 0u) return false;
-    if (lv_is_vec_fallback_label(ep_blk->label)) return false;
-    PirInstId ep_term_id = ep_blk->insts.data[ep_blk->insts.len - 1u];
-    const PirInst *ep_term = &fn->insts.data[ep_term_id];
-    if (ep_term->op != PIR_OP_JMP || ep_term->targets[0].target != hdr_bid ||
-        ep_term->targets[0].arg_count != 2u) return false;
-
-    const PirInst *bterm = &fn->insts.data[body->insts.data[body->insts.len - 1u]];
-    if (bterm->op != PIR_OP_JMP || bterm->targets[0].target != hdr_bid ||
-        bterm->targets[0].arg_count != 2u) return false;
-
-    uint32_t hcmp_idx = 0u;
-    if (!lv_find_last_non_dbg_before_term(fn, hdr, &hcmp_idx)) return false;
-    const PirInst *hbr  = &fn->insts.data[hdr->insts.data[hdr->insts.len - 1u]];
-    const PirInst *hcmp = &fn->insts.data[hdr->insts.data[hcmp_idx]];
-    bool is_signed = false, is_inclusive = false;
-    PirBlockId exit_bid = PIR_INVALID_ID;
-    if (!match_header_cmp(hcmp, hbr, body_bid, 0u, &is_signed, &is_inclusive, &exit_bid)) return false;
-    if (exit_bid == PIR_INVALID_ID || loop->in_loop[exit_bid]) return false;
+    LvCountedLoop cl;
+    if (!lv_match_counted_loop(fn, cfg, loop, false, false, 2u, 2u, 2u, 2u, 8u, 28u, &cl)) {
+        return false;
+    }
+    PirBlockId hdr_bid     = cl.hdr_bid;
+    PirBlockId body_bid    = cl.body_bid;
+    PirBlockId exit_bid    = cl.exit_bid;
+    PirInstId  ep_term_id  = cl.ep_term_id;
+    const PirBlock *hdr    = &fn->blocks.data[hdr_bid];
+    const PirBlock *body   = &fn->blocks.data[body_bid];
+    const PirInst  *ep_term = cl.ep_term;
+    const PirInst  *bterm   = cl.bterm;
+    const PirInst  *hbr     = cl.hbr;
+    const PirInst  *hcmp    = cl.hcmp;
+    bool is_signed         = cl.is_signed;
+    bool is_inclusive      = cl.is_inclusive;
 
     uint32_t iv_idx = UINT32_MAX;
     for (uint32_t k = 0u; k < 2u; ++k) {
@@ -7067,9 +7099,13 @@ bool pir_opt_loop_vec_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *t
     /* Vectorize up to 32 loops per function (rebuild CFG/loops cleanly after each). */
     for (uint32_t round = 0u; round < 32u; ++round) {
         PirCfg cfg;
+        pir_cfg_build(&cfg, fn);
+        if (!pir_cfg_has_backedge(&cfg)) {
+            pir_cfg_destroy(&cfg);
+            break;
+        }
         PirDom dom;
         PirLoopInfo li;
-        pir_cfg_build(&cfg, fn);
         pir_dom_build(&dom, &cfg);
         pir_loops_build(&li, &cfg, &dom);
 

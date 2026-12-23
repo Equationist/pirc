@@ -29,10 +29,7 @@
 #include "target/abi.h"
 #include "lower/lower.h"
 
-#include <string.h>
-
 static void pack_avr_words(uint64_t size, PirAbiArgInfo *out) {
-    memset(out, 0, sizeof(*out));
     out->kind = PIR_ABI_DIRECT;
     if (size == 0u) {
         out->reg_count = 0u;
@@ -56,8 +53,6 @@ static void pack_avr_words(uint64_t size, PirAbiArgInfo *out) {
 
 bool pir_abi_avr_param(const PirModule *mod, const PirTargetSpec *target,
                        const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out) {
-    memset(out, 0, sizeof(*out));
-
     if (pd->abi_kind == PIR_PARAM_BYVAL) {
         PirTypeLayout ly = pir_type_layout(mod, target, pd->abi_type);
         if (ly.size == 0u) {
@@ -158,15 +153,12 @@ bool pir_abi_avr_param(const PirModule *mod, const PirTargetSpec *target,
         pairs = (uint32_t)((ly.size + 1u) / 2u);
     }
     if (pairs == 0u) pairs = 1u;
-    uint32_t rem = (st->gp_used < 9u) ? (9u - st->gp_used) : 0u;
-    out->gp_used = (pairs < rem) ? pairs : rem;
-    st->gp_used += out->gp_used;
+    out->gp_used = pir_abi_take_gp(st, pairs, 9u);
     return true;
 }
 
 bool pir_abi_avr_retbuf(const PirModule *mod, const PirTargetSpec *target,
                         PirType agg_ty, PirAbiArgInfo *out) {
-    memset(out, 0, sizeof(*out));
     PirTypeLayout ly = pir_type_layout(mod, target, agg_ty);
     if (ly.size == 0u) {
         out->kind      = PIR_ABI_DIRECT;

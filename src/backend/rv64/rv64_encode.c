@@ -26,16 +26,7 @@ typedef enum {
 } Rv64FixKind;
 
 typedef struct {
-    Rv64FixKind kind;
-    uint32_t    sec_idx;
-    uint64_t    pos;
-    uint32_t    target_b;
-    uint32_t    jt_sym;   /* for REL32 jump tables in .rodata */
-} Rv64Fixup;
-
-typedef struct {
-    PirObj              *obj;
-    const PirTargetSpec *target;
+    PirObjBaseCtx        base;
     uint32_t             cur_sec;
     uint32_t             cur_fn_idx;
     const uint32_t      *blk_redir;
@@ -44,9 +35,7 @@ typedef struct {
     uint32_t             cur_blk;
     bool                 need_branch_relax;
     uint32_t             local_seq;
-    Rv64Fixup           *fixups;
-    uint32_t             fix_len;
-    uint32_t             fix_cap;
+    PirObjFixupVec       fixups;
     Rv64VState           vstate;
     const Rv64VState    *blk_in_vstate;
     uint32_t            *jt_syms;
@@ -55,24 +44,12 @@ typedef struct {
 
 static uint32_t rnum(MPReg r) { return rv_rnum(r); }
 static uint32_t redir_blk(const Rv64EncCtx *ctx, uint32_t b) { return ctx->blk_redir ? ctx->blk_redir[b] : b; }
-static uint64_t cur_pos(const Rv64EncCtx *ctx) { return ctx->obj->secs[ctx->cur_sec].len; }
-static void emit32(Rv64EncCtx *ctx, uint32_t w) { pir_obj_emit_u32_le(ctx->obj, ctx->cur_sec, w); }
+static uint64_t cur_pos(const Rv64EncCtx *ctx) { return ctx->base.obj->secs[ctx->cur_sec].len; }
+static void emit32(Rv64EncCtx *ctx, uint32_t w) { pir_obj_emit_u32_le(ctx->base.obj, ctx->cur_sec, w); }
 
 static void add_fixup(Rv64EncCtx *ctx, Rv64FixKind k, uint32_t sec_idx,
                       uint64_t pos, uint32_t target_b, uint32_t jt_sym) {
-    if (ctx->fix_len == ctx->fix_cap) {
-        uint32_t nc = ctx->fix_cap ? ctx->fix_cap * 2u : 32u;
-        Rv64Fixup *nf = (Rv64Fixup *)realloc(ctx->fixups, (size_t)nc * sizeof(Rv64Fixup));
-        if (!nf) abort();
-        ctx->fixups  = nf;
-        ctx->fix_cap = nc;
-    }
-    Rv64Fixup *fx = &ctx->fixups[ctx->fix_len++];
-    fx->kind     = k;
-    fx->sec_idx  = sec_idx;
-    fx->pos      = pos;
-    fx->target_b = target_b;
-    fx->jt_sym   = jt_sym;
+    pir_obj_fixup_push(&ctx->fixups, (uint32_t)k, sec_idx, pos, target_b, (uint64_t)jt_sym);
 }
 
 /* ---- RVV 1.0 (Vector Extension) 32-bit instruction encoders ---- */
@@ -179,7 +156,7 @@ static void enc_li64(Rv64EncCtx *ctx, uint32_t rd, int64_t val) {
 }
 
 static uint32_t make_pcrel_anchor(Rv64EncCtx *ctx, uint64_t pos) {
-    return rv_make_pcrel_anchor(ctx->obj, ctx->cur_sec, ctx->cur_fn_idx, &ctx->local_seq, pos);
+    return rv_make_pcrel_anchor(ctx->base.obj, ctx->cur_sec, ctx->cur_fn_idx, &ctx->local_seq, pos);
 }
 
 static void enc_bcc_block(Rv64EncCtx *ctx, uint32_t rs1, uint32_t rs2, MCond cc, uint32_t tgt_blk) {
@@ -205,7 +182,8 @@ static void enc_bcc_block(Rv64EncCtx *ctx, uint32_t rs1, uint32_t rs2, MCond cc,
 }
 
 static bool encode_inst(Rv64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
-    const PirTargetSpec *target = ctx->target;
+    PirObj *obj = ctx->base.obj;
+    const PirTargetSpec *target = ctx->base.target;
 
     switch ((unsigned)ins->op) {
         case MI_NOP:
@@ -251,7 +229,7 @@ static bool encode_inst(Rv64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                     emit32(ctx, rv_i(0, rnum(ins->ops[1].u.preg), 0u, d, 0x13u));
                 }
                 int32_t delta = (int32_t)((int64_t)cur_pos(ctx) - (int64_t)b_pos);
-                pir_obj_patch_u32_le(ctx->obj, ctx->cur_sec, b_pos, rv_b(delta, bb, ba, f3));
+                pir_obj_patch_u32_le(obj, ctx->cur_sec, b_pos, rv_b(delta, bb, ba, f3));
                 return true;
             }
             /* fallthrough */
@@ -265,16 +243,16 @@ static bool encode_inst(Rv64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             MPReg dr = ins->ops[0].u.preg;
             uint32_t d = rnum(dr);
             int64_t off = ins->ops[1].u.sym.offset;
-            uint32_t sym = pir_obj_find_or_add_sym(ctx->obj, ins->ops[1].u.sym.name, false);
+            uint32_t sym = pir_obj_find_or_add_sym(obj, ins->ops[1].u.sym.name, false);
             if (pir_os_is_elf_unix(target->os)) {
                 /* la d, sym -> auipc d, %got_pcrel_hi(sym); ld d, %pcrel_lo(anchor)(d) */
                 uint64_t ap = cur_pos(ctx);
                 uint32_t anc = make_pcrel_anchor(ctx, ap);
                 emit32(ctx, rv_u(0u, d, 0x17u));
-                pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, ap, sym, R_RISCV_GOT_HI20, 0);
+                pir_obj_add_elf_reloc(obj, ctx->cur_sec, ap, sym, R_RISCV_GOT_HI20, 0);
                 uint64_t lp2 = cur_pos(ctx);
                 emit32(ctx, rv_i(0, d, 3u, d, 0x03u)); /* ld d, 0(d) */
-                pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, lp2, anc, R_RISCV_PCREL_LO12_I, 0);
+                pir_obj_add_elf_reloc(obj, ctx->cur_sec, lp2, anc, R_RISCV_PCREL_LO12_I, 0);
                 if (off != 0) {
                     if (off >= -2048 && off <= 2047) {
                         emit32(ctx, rv_i((int32_t)off, d, 0u, d, 0x13u));
@@ -289,44 +267,39 @@ static bool encode_inst(Rv64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 uint64_t ap = cur_pos(ctx);
                 uint32_t anc = make_pcrel_anchor(ctx, ap);
                 emit32(ctx, rv_u(0u, d, 0x17u));
-                pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, ap, sym, R_RISCV_PCREL_HI20, off);
+                pir_obj_add_elf_reloc(obj, ctx->cur_sec, ap, sym, R_RISCV_PCREL_HI20, off);
                 uint64_t lp2 = cur_pos(ctx);
                 emit32(ctx, rv_i(0, d, 0u, d, 0x13u));
-                pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, lp2, anc, R_RISCV_PCREL_LO12_I, 0);
+                pir_obj_add_elf_reloc(obj, ctx->cur_sec, lp2, anc, R_RISCV_PCREL_LO12_I, 0);
             }
             return true;
         }
 
         case MI_RV32_TLS_ADDR: {
             uint32_t d = rnum(ins->ops[0].u.preg);
-            uint32_t sym = pir_obj_find_or_add_sym(ctx->obj, ins->ops[1].u.sym.name, false);
+            uint32_t sym = pir_obj_find_or_add_sym(obj, ins->ops[1].u.sym.name, false);
             uint64_t p0 = cur_pos(ctx);
             emit32(ctx, rv_u(0u, d, 0x37u)); /* lui d, %tprel_hi(sym) */
-            pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, p0, sym, R_RISCV_TPREL_HI20, 0);
+            pir_obj_add_elf_reloc(obj, ctx->cur_sec, p0, sym, R_RISCV_TPREL_HI20, 0);
             uint64_t p1 = cur_pos(ctx);
             emit32(ctx, rv_r(0u, 4u, d, 0u, d, 0x33u)); /* add d, d, tp */
-            pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, p1, sym, R_RISCV_TPREL_ADD, 0);
+            pir_obj_add_elf_reloc(obj, ctx->cur_sec, p1, sym, R_RISCV_TPREL_ADD, 0);
             uint64_t p2 = cur_pos(ctx);
             emit32(ctx, rv_i(0, d, 0u, d, 0x13u)); /* addi d, d, %tprel_lo(sym) */
-            pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, p2, sym, R_RISCV_TPREL_LO12_I, 0);
+            pir_obj_add_elf_reloc(obj, ctx->cur_sec, p2, sym, R_RISCV_TPREL_LO12_I, 0);
             return true;
         }
 
-        case MI_RV32_LD: {
-            uint32_t f3 = (ins->width == 1u) ? (ins->is_signed ? 0u : 4u)
-                        : (ins->width == 2u) ? (ins->is_signed ? 1u : 5u)
-                        : (ins->width == 4u) ? (ins->is_signed ? 2u : 6u) : 3u;
+        case MI_RV32_LD:
             emit32(ctx, rv_i((int32_t)ins->ops[2].u.imm, rnum(ins->ops[1].u.preg),
-                             f3, rnum(ins->ops[0].u.preg), 0x03u));
+                             rv_ld_f3(ins->width, ins->is_signed, true),
+                             rnum(ins->ops[0].u.preg), 0x03u));
             return true;
-        }
 
-        case MI_RV32_ST: {
-            uint32_t f3 = (ins->width == 1u) ? 0u : (ins->width == 2u) ? 1u : (ins->width == 4u) ? 2u : 3u;
+        case MI_RV32_ST:
             emit32(ctx, rv_s((int32_t)ins->ops[2].u.imm, rnum(ins->ops[0].u.preg),
-                             rnum(ins->ops[1].u.preg), f3, 0x23u));
+                             rnum(ins->ops[1].u.preg), rv_st_f3(ins->width), 0x23u));
             return true;
-        }
 
         case MI_RV32_FLD:
             emit32(ctx, rv_i((int32_t)ins->ops[2].u.imm, rnum(ins->ops[1].u.preg),
@@ -338,103 +311,19 @@ static bool encode_inst(Rv64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                              rnum(ins->ops[1].u.preg), (ins->width == 4u) ? 2u : 3u, 0x27u));
             return true;
 
-        case MI_RV32_ADD:
-            emit32(ctx, rv_r(0x00u, rnum(ins->ops[2].u.preg), rnum(ins->ops[1].u.preg),
-                             0u, rnum(ins->ops[0].u.preg), (ins->width == 4u) ? 0x3Bu : 0x33u));
-            return true;
-        case MI_RV32_ADDI:
-            emit32(ctx, rv_i((int32_t)ins->ops[2].u.imm, rnum(ins->ops[1].u.preg),
-                             0u, rnum(ins->ops[0].u.preg), (ins->width == 4u) ? 0x1Bu : 0x13u));
-            return true;
-        case MI_RV32_SUB:
-            emit32(ctx, rv_r(0x20u, rnum(ins->ops[2].u.preg), rnum(ins->ops[1].u.preg),
-                             0u, rnum(ins->ops[0].u.preg), (ins->width == 4u) ? 0x3Bu : 0x33u));
-            return true;
-        case MI_RV32_MUL:
-            emit32(ctx, rv_r(0x01u, rnum(ins->ops[2].u.preg), rnum(ins->ops[1].u.preg),
-                             0u, rnum(ins->ops[0].u.preg), (ins->width == 4u) ? 0x3Bu : 0x33u));
-            return true;
-        case MI_RV32_MULH:
-            emit32(ctx, rv_r(0x01u, rnum(ins->ops[2].u.preg), rnum(ins->ops[1].u.preg),
-                             1u, rnum(ins->ops[0].u.preg), 0x33u));
-            return true;
-        case MI_RV32_MULHU:
-            emit32(ctx, rv_r(0x01u, rnum(ins->ops[2].u.preg), rnum(ins->ops[1].u.preg),
-                             3u, rnum(ins->ops[0].u.preg), 0x33u));
-            return true;
-        case MI_RV32_DIV:
-            emit32(ctx, rv_r(0x01u, rnum(ins->ops[2].u.preg), rnum(ins->ops[1].u.preg),
-                             4u, rnum(ins->ops[0].u.preg), (ins->width == 4u) ? 0x3Bu : 0x33u));
-            return true;
-        case MI_RV32_DIVU:
-            emit32(ctx, rv_r(0x01u, rnum(ins->ops[2].u.preg), rnum(ins->ops[1].u.preg),
-                             5u, rnum(ins->ops[0].u.preg), (ins->width == 4u) ? 0x3Bu : 0x33u));
-            return true;
-        case MI_RV32_REM:
-            emit32(ctx, rv_r(0x01u, rnum(ins->ops[2].u.preg), rnum(ins->ops[1].u.preg),
-                             6u, rnum(ins->ops[0].u.preg), (ins->width == 4u) ? 0x3Bu : 0x33u));
-            return true;
-        case MI_RV32_REMU:
-            emit32(ctx, rv_r(0x01u, rnum(ins->ops[2].u.preg), rnum(ins->ops[1].u.preg),
-                             7u, rnum(ins->ops[0].u.preg), (ins->width == 4u) ? 0x3Bu : 0x33u));
-            return true;
-
-        case MI_RV32_AND:
-            emit32(ctx, rv_r(0x00u, rnum(ins->ops[2].u.preg), rnum(ins->ops[1].u.preg), 7u, rnum(ins->ops[0].u.preg), 0x33u));
-            return true;
-        case MI_RV32_ANDI:
-            emit32(ctx, rv_i((int32_t)ins->ops[2].u.imm, rnum(ins->ops[1].u.preg), 7u, rnum(ins->ops[0].u.preg), 0x13u));
-            return true;
-        case MI_RV32_OR:
-            emit32(ctx, rv_r(0x00u, rnum(ins->ops[2].u.preg), rnum(ins->ops[1].u.preg), 6u, rnum(ins->ops[0].u.preg), 0x33u));
-            return true;
-        case MI_RV32_ORI:
-            emit32(ctx, rv_i((int32_t)ins->ops[2].u.imm, rnum(ins->ops[1].u.preg), 6u, rnum(ins->ops[0].u.preg), 0x13u));
-            return true;
-        case MI_RV32_XOR:
-            emit32(ctx, rv_r(0x00u, rnum(ins->ops[2].u.preg), rnum(ins->ops[1].u.preg), 4u, rnum(ins->ops[0].u.preg), 0x33u));
-            return true;
-        case MI_RV32_XORI:
-            emit32(ctx, rv_i((int32_t)ins->ops[2].u.imm, rnum(ins->ops[1].u.preg), 4u, rnum(ins->ops[0].u.preg), 0x13u));
-            return true;
-
-        case MI_RV32_SLL:
-            emit32(ctx, rv_r(0x00u, rnum(ins->ops[2].u.preg), rnum(ins->ops[1].u.preg), 1u, rnum(ins->ops[0].u.preg), (ins->width == 4u) ? 0x3Bu : 0x33u));
-            return true;
-        case MI_RV32_SLLI: {
-            uint32_t sh = (uint32_t)ins->ops[2].u.imm & ((ins->width == 4u) ? 31u : 63u);
-            emit32(ctx, rv_i((int32_t)sh, rnum(ins->ops[1].u.preg), 1u, rnum(ins->ops[0].u.preg), (ins->width == 4u) ? 0x1Bu : 0x13u));
+        case MI_RV32_ADD:   case MI_RV32_ADDI:  case MI_RV32_SUB:
+        case MI_RV32_MUL:   case MI_RV32_MULH:  case MI_RV32_MULHU:
+        case MI_RV32_DIV:   case MI_RV32_DIVU:  case MI_RV32_REM:   case MI_RV32_REMU:
+        case MI_RV32_AND:   case MI_RV32_ANDI:  case MI_RV32_OR:    case MI_RV32_ORI:
+        case MI_RV32_XOR:   case MI_RV32_XORI:  case MI_RV32_SLL:   case MI_RV32_SLLI:
+        case MI_RV32_SRL:   case MI_RV32_SRLI:  case MI_RV32_SRA:   case MI_RV32_SRAI:
+        case MI_RV32_SLT:   case MI_RV32_SLTI:  case MI_RV32_SLTU:  case MI_RV32_SLTIU: {
+            const RvAluDesc *d = rv_alu_desc(ins->op);
+            uint32_t rhs = d->is_imm ? (uint32_t)(int32_t)ins->ops[2].u.imm : rnum(ins->ops[2].u.preg);
+            emit32(ctx, rv_enc_alu_word(d, true, ins->width, rnum(ins->ops[0].u.preg),
+                                        rnum(ins->ops[1].u.preg), rhs));
             return true;
         }
-        case MI_RV32_SRL:
-            emit32(ctx, rv_r(0x00u, rnum(ins->ops[2].u.preg), rnum(ins->ops[1].u.preg), 5u, rnum(ins->ops[0].u.preg), (ins->width == 4u) ? 0x3Bu : 0x33u));
-            return true;
-        case MI_RV32_SRLI: {
-            uint32_t sh = (uint32_t)ins->ops[2].u.imm & ((ins->width == 4u) ? 31u : 63u);
-            emit32(ctx, rv_i((int32_t)sh, rnum(ins->ops[1].u.preg), 5u, rnum(ins->ops[0].u.preg), (ins->width == 4u) ? 0x1Bu : 0x13u));
-            return true;
-        }
-        case MI_RV32_SRA:
-            emit32(ctx, rv_r(0x20u, rnum(ins->ops[2].u.preg), rnum(ins->ops[1].u.preg), 5u, rnum(ins->ops[0].u.preg), (ins->width == 4u) ? 0x3Bu : 0x33u));
-            return true;
-        case MI_RV32_SRAI: {
-            uint32_t sh = (uint32_t)ins->ops[2].u.imm & ((ins->width == 4u) ? 31u : 63u);
-            emit32(ctx, rv_i((int32_t)(0x400u | sh), rnum(ins->ops[1].u.preg), 5u, rnum(ins->ops[0].u.preg), (ins->width == 4u) ? 0x1Bu : 0x13u));
-            return true;
-        }
-
-        case MI_RV32_SLT:
-            emit32(ctx, rv_r(0x00u, rnum(ins->ops[2].u.preg), rnum(ins->ops[1].u.preg), 2u, rnum(ins->ops[0].u.preg), 0x33u));
-            return true;
-        case MI_RV32_SLTI:
-            emit32(ctx, rv_i((int32_t)ins->ops[2].u.imm, rnum(ins->ops[1].u.preg), 2u, rnum(ins->ops[0].u.preg), 0x13u));
-            return true;
-        case MI_RV32_SLTU:
-            emit32(ctx, rv_r(0x00u, rnum(ins->ops[2].u.preg), rnum(ins->ops[1].u.preg), 3u, rnum(ins->ops[0].u.preg), 0x33u));
-            return true;
-        case MI_RV32_SLTIU:
-            emit32(ctx, rv_i((int32_t)ins->ops[2].u.imm, rnum(ins->ops[1].u.preg), 3u, rnum(ins->ops[0].u.preg), 0x13u));
-            return true;
         case MI_RV32_SEQZ:
             emit32(ctx, rv_i(1, rnum(ins->ops[1].u.preg), 3u, rnum(ins->ops[0].u.preg), 0x13u)); /* sltiu d, s, 1 */
             return true;
@@ -448,7 +337,7 @@ static bool encode_inst(Rv64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 if (vd != vs) emit32(ctx, rv_vmv1r(vd, vs));
             } else {
                 uint32_t d = rnum(ins->ops[0].u.preg), s = rnum(ins->ops[1].u.preg);
-                if (d != s) emit32(ctx, rv_r(0x10u | ((ins->width == 4u) ? 0u : 1u), s, s, 0u, d, 0x53u));
+                if (d != s) emit32(ctx, rv_fp_fmv(ins->width, d, s));
             }
             return true;
         }
@@ -463,13 +352,11 @@ static bool encode_inst(Rv64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_RV32_FSUB:
         case MI_RV32_FMUL:
         case MI_RV32_FDIV: {
-            uint32_t fmt = (ins->width == 4u) ? 0u : 1u;
             if (ins->op == MI_RV32_FADD && ins->op_count == 4u) {
-                uint32_t op = (ins->aux_id == 2u) ? 0x47u
-                            : (ins->aux_id == 3u) ? 0x4Bu
-                            : (ins->aux_id == 4u) ? 0x4Fu : 0x43u;
+                uint32_t fmt = (ins->width == 4u) ? 0u : 1u;
                 emit32(ctx, rv_r4(rnum(ins->ops[3].u.preg), fmt, rnum(ins->ops[2].u.preg),
-                                  rnum(ins->ops[1].u.preg), 7u, rnum(ins->ops[0].u.preg), op));
+                                  rnum(ins->ops[1].u.preg), 7u, rnum(ins->ops[0].u.preg),
+                                  rv_fma_opcode(ins->aux_id)));
                 return true;
             }
             emit32(ctx, rv_fp_arith(ins->op, ins->width, rnum(ins->ops[0].u.preg),
@@ -557,15 +444,8 @@ static bool encode_inst(Rv64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 emit32(ctx, rv_r(0x00u, t_sh, d, 5u, 15u, 0x3Bu));   /* srlw a5, d, t_sh */
                 enc_li64(ctx, 16u, (int64_t)raw_mask);               /* li a6, raw_mask */
                 emit32(ctx, rv_r(0x00u, 16u, 15u, 7u, 15u, 0x33u));  /* and a5, a5, a6 */
-                switch ((unsigned)rop) {
-                    case PIR_RMW_XCHG: emit32(ctx, rv_i(0, v, 0u, 17u, 0x13u)); break;
-                    case PIR_RMW_ADD:  emit32(ctx, rv_r(0x00u, v, 15u, 0u, 17u, 0x3Bu)); break;
-                    case PIR_RMW_SUB:  emit32(ctx, rv_r(0x20u, v, 15u, 0u, 17u, 0x3Bu)); break;
-                    case PIR_RMW_AND:  emit32(ctx, rv_r(0x00u, v, 15u, 7u, 17u, 0x33u)); break;
-                    case PIR_RMW_OR:   emit32(ctx, rv_r(0x00u, v, 15u, 6u, 17u, 0x33u)); break;
-                    case PIR_RMW_XOR:  emit32(ctx, rv_r(0x00u, v, 15u, 4u, 17u, 0x33u)); break;
-                    default: break;
-                }
+                uint32_t rw = rv_rmw_alu_word(rop, true, 17u, 15u, v);
+                if (rw != 0u) emit32(ctx, rw);
                 emit32(ctx, rv_r(0x00u, 16u, 17u, 7u, 17u, 0x33u));  /* and a7, a7, a6 */
                 emit32(ctx, rv_r(0x00u, t_sh, 17u, 1u, 17u, 0x3Bu)); /* sllw a7, a7, t_sh */
                 emit32(ctx, rv_i(-1, t_mk, 4u, 16u, 0x13u));         /* not a6, t_mk */
@@ -603,7 +483,7 @@ static bool encode_inst(Rv64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 emit32(ctx, rv_i(1, 0u, 0u, d_ok, 0x13u));
                 emit32(ctx, rv_j(8, 0u));             /* j done (+8) */
                 uint64_t fail_pos = cur_pos(ctx);
-                pir_obj_patch_u32_le(ctx->obj, ctx->cur_sec, bne_pos,
+                pir_obj_patch_u32_le(obj, ctx->cur_sec, bne_pos,
                                      rv_b((int32_t)((int64_t)fail_pos - (int64_t)bne_pos), exp, d_old, 1u));
                 emit32(ctx, rv_i(0, 0u, 0u, d_ok, 0x13u));
             } else {
@@ -638,7 +518,7 @@ static bool encode_inst(Rv64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 emit32(ctx, rv_i(1, 0u, 0u, d_ok, 0x13u));
                 emit32(ctx, rv_j(8, 0u));
                 uint64_t fail_pos = cur_pos(ctx);
-                pir_obj_patch_u32_le(ctx->obj, ctx->cur_sec, bne_pos,
+                pir_obj_patch_u32_le(obj, ctx->cur_sec, bne_pos,
                                      rv_b((int32_t)((int64_t)fail_pos - (int64_t)bne_pos), exp, d_old, 1u));
                 emit32(ctx, rv_i(0, 0u, 0u, d_ok, 0x13u));
                 emit32(ctx, rv_i(0, 2u, 3u, 15u, 0x03u));
@@ -663,11 +543,11 @@ static bool encode_inst(Rv64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_RV32_CALL: {
             rv64_vstate_reset(&ctx->vstate);
-            uint32_t sym = pir_obj_find_or_add_sym(ctx->obj, ins->ops[0].u.sym.name, false);
+            uint32_t sym = pir_obj_find_or_add_sym(obj, ins->ops[0].u.sym.name, false);
             uint64_t p = cur_pos(ctx);
             emit32(ctx, rv_u(0u, 1u, 0x17u));      /* auipc ra, 0 */
             emit32(ctx, rv_i(0, 1u, 0u, 1u, 0x67u)); /* jalr ra, 0(ra) */
-            pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, p, sym, R_RISCV_CALL_PLT, 0);
+            pir_obj_add_elf_reloc(obj, ctx->cur_sec, p, sym, R_RISCV_CALL_PLT, 0);
             return true;
         }
 
@@ -693,17 +573,17 @@ static bool encode_inst(Rv64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             /* Emit jump table in .rodata once per jtid (32-bit PC-relative entries, PIC-safe) */
             uint32_t jt_sym = (jtid < ctx->jt_count) ? ctx->jt_syms[jtid] : UINT32_MAX;
             if (jt_sym == UINT32_MAX) {
-                uint32_t ro_sec = pir_obj_get_section(ctx->obj, PIR_SEC_RODATA, NULL);
-                pir_obj_sec_align(ctx->obj, ro_sec, 4u);
-                uint64_t jt_off = ctx->obj->secs[ro_sec].len;
+                uint32_t ro_sec = pir_obj_get_section(obj, PIR_SEC_RODATA, NULL);
+                pir_obj_sec_align(obj, ro_sec, 4u);
+                uint64_t jt_off = obj->secs[ro_sec].len;
                 char jt_name[64];
                 snprintf(jt_name, sizeof(jt_name), ".LJT_%u_%u", ctx->cur_fn_idx, jtid);
-                jt_sym = pir_obj_define_sym(ctx->obj, jt_name, true, ro_sec, jt_off,
+                jt_sym = pir_obj_define_sym(obj, jt_name, true, ro_sec, jt_off,
                                             (uint64_t)jt->num_entries * 4u,
                                             PIR_SYM_LOCAL, PIR_SYM_OBJECT);
                 for (uint32_t k = 0u; k < jt->num_entries; ++k) {
-                    uint64_t ep = ctx->obj->secs[ro_sec].len;
-                    pir_obj_emit_u32_le(ctx->obj, ro_sec, 0u);
+                    uint64_t ep = obj->secs[ro_sec].len;
+                    pir_obj_emit_u32_le(obj, ro_sec, 0u);
                     add_fixup(ctx, RV64_FIX_JT_ENTRY_REL32, ro_sec, ep,
                               redir_blk(ctx, jt->targets[k]), jt_sym);
                 }
@@ -715,10 +595,10 @@ static bool encode_inst(Rv64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint64_t ap = cur_pos(ctx);
             uint32_t anc = make_pcrel_anchor(ctx, ap);
             emit32(ctx, rv_u(0u, t1, 0x17u));
-            pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, ap, jt_sym, R_RISCV_PCREL_HI20, 0);
+            pir_obj_add_elf_reloc(obj, ctx->cur_sec, ap, jt_sym, R_RISCV_PCREL_HI20, 0);
             uint64_t lp2 = cur_pos(ctx);
             emit32(ctx, rv_i(0, t1, 0u, t1, 0x13u));
-            pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, lp2, anc, R_RISCV_PCREL_LO12_I, 0);
+            pir_obj_add_elf_reloc(obj, ctx->cur_sec, lp2, anc, R_RISCV_PCREL_LO12_I, 0);
             emit32(ctx, rv_r(0x00u, t0, t1, 0u, t0, 0x33u));
             emit32(ctx, rv_i(0, t0, 2u, t0, 0x03u)); /* lw t0, 0(t0) (sign-extends 32->64) */
             emit32(ctx, rv_r(0x00u, t0, t1, 0u, t0, 0x33u));
@@ -1025,21 +905,21 @@ static bool encode_inst(Rv64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             rv64_pick_shuffle_tmps(dst, va, vb, &t_res, &t_idx, &save_res, &save_idx);
 
             /* Emit 16/32/64-byte shuffle index table in .rodata */
-            uint32_t ro_sec = pir_obj_get_section(ctx->obj, PIR_SEC_RODATA, NULL);
-            pir_obj_sec_align(ctx->obj, ro_sec, 16u);
-            uint64_t vs_off = ctx->obj->secs[ro_sec].len;
+            uint32_t ro_sec = pir_obj_get_section(obj, PIR_SEC_RODATA, NULL);
+            pir_obj_sec_align(obj, ro_sec, 16u);
+            uint64_t vs_off = obj->secs[ro_sec].len;
             char vs_name[64];
             snprintf(vs_name, sizeof(vs_name), ".LVS_%u_%u", ctx->cur_fn_idx, ctx->local_seq++);
-            uint32_t vs_sym = pir_obj_define_sym(ctx->obj, vs_name, true, ro_sec, vs_off,
+            uint32_t vs_sym = pir_obj_define_sym(obj, vs_name, true, ro_sec, vs_off,
                                                  nb, PIR_SYM_LOCAL, PIR_SYM_OBJECT);
             if (nb <= 16u) {
                 uint64_t lo = (uint64_t)ins->ops[3].u.imm;
                 uint64_t hi = (uint64_t)ins->ops[4].u.imm;
-                pir_obj_emit_u64_le(ctx->obj, ro_sec, lo);
-                pir_obj_emit_u64_le(ctx->obj, ro_sec, hi);
+                pir_obj_emit_u64_le(obj, ro_sec, lo);
+                pir_obj_emit_u64_le(obj, ro_sec, hi);
             } else {
                 const MVecShufMask *sm = &mf->vec_shuf_masks.data[ins->aux_id];
-                pir_obj_emit_bytes(ctx->obj, ro_sec, sm->bytes, nb);
+                pir_obj_emit_bytes(obj, ro_sec, sm->bytes, nb);
             }
 
             enc_vsetvl(ctx, nb, 8u, false, false, RV32_SCRATCH_GP2);
@@ -1055,10 +935,10 @@ static bool encode_inst(Rv64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint64_t ap = cur_pos(ctx);
             uint32_t anc = make_pcrel_anchor(ctx, ap);
             emit32(ctx, rv_u(0u, gp_t, 0x17u));
-            pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, ap, vs_sym, R_RISCV_PCREL_HI20, 0);
+            pir_obj_add_elf_reloc(obj, ctx->cur_sec, ap, vs_sym, R_RISCV_PCREL_HI20, 0);
             uint64_t lp2 = cur_pos(ctx);
             emit32(ctx, rv_i(0, gp_t, 0u, gp_t, 0x13u));
-            pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, lp2, anc, R_RISCV_PCREL_LO12_I, 0);
+            pir_obj_add_elf_reloc(obj, ctx->cur_sec, lp2, anc, R_RISCV_PCREL_LO12_I, 0);
 
             emit32(ctx, rv_vle8(t_idx, gp_t));
             emit32(ctx, rv_v(0x0Cu, 1u, va, t_idx, 0u, t_res));    /* vrgather.vv t_res, va, t_idx */
@@ -1156,22 +1036,9 @@ static bool encode_inst(Rv64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t rhs = rv64_vnum(ins->ops[2].u.preg);
             uint32_t vl  = pir_isel_vec_arr_lanes(ins->arr);
             uint32_t sew = (uint32_t)pir_isel_vec_arr_elem_bytes(ins->arr) * 8u;
-            uint32_t f6 = 0x00u, f3 = 0u;
-            switch ((unsigned)ins->op) {
-                case MI_VEC_ADD:  f6 = 0x00u; f3 = 0u; break;
-                case MI_VEC_SUB:  f6 = 0x02u; f3 = 0u; break;
-                case MI_VEC_MUL:  f6 = 0x25u; f3 = 2u; break;
-                case MI_VEC_SHL:  f6 = 0x25u; f3 = 0u; break;
-                case MI_VEC_SHR:  f6 = 0x28u; f3 = 0u; break;
-                case MI_VEC_SAR:  f6 = 0x29u; f3 = 0u; break;
-                case MI_VEC_FADD: f6 = 0x00u; f3 = 1u; break;
-                case MI_VEC_FSUB: f6 = 0x02u; f3 = 1u; break;
-                case MI_VEC_FMUL: f6 = 0x24u; f3 = 1u; break;
-                case MI_VEC_FDIV: f6 = 0x20u; f3 = 1u; break;
-                default: break;
-            }
+            Rv64VecBinopDesc bd = rv64_vec_binop_desc(ins->op);
             enc_vsetvl(ctx, vl, sew, false, false, MREG_NONE);
-            emit32(ctx, rv_v(f6, 1u, lhs, rhs, f3, vd));
+            emit32(ctx, rv_v(bd.f6, 1u, lhs, rhs, bd.f3, vd));
             return true;
         }
 
@@ -1220,28 +1087,13 @@ static bool encode_inst(Rv64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t vd  = rv64_vnum(ins->ops[0].u.preg);
             uint32_t lhs = rv64_vnum(ins->ops[1].u.preg);
             uint32_t rhs = rv64_vnum(ins->ops[2].u.preg);
-            MCond cc     = ins->ops[3].u.cond;
             uint32_t vl  = pir_isel_vec_arr_lanes(ins->arr);
             uint32_t sew = (uint32_t)pir_isel_vec_arr_elem_bytes(ins->arr) * 8u;
-            uint32_t f6 = 0x18u;
-            bool swap = false;
-            switch ((unsigned)cc) {
-                case MCOND_EQ: f6 = 0x18u; break; /* vmseq.vv */
-                case MCOND_NE: f6 = 0x19u; break; /* vmsne.vv */
-                case MCOND_LT: f6 = 0x1Bu; break; /* vmslt.vv */
-                case MCOND_LE: f6 = 0x1Du; break; /* vmsle.vv */
-                case MCOND_GT: f6 = 0x1Bu; swap = true; break;
-                case MCOND_GE: f6 = 0x1Du; swap = true; break;
-                case MCOND_CC: f6 = 0x1Au; break; /* vmsltu.vv */
-                case MCOND_LS: f6 = 0x1Cu; break; /* vmsleu.vv */
-                case MCOND_HI: f6 = 0x1Au; swap = true; break;
-                case MCOND_CS: f6 = 0x1Cu; swap = true; break;
-                default:       f6 = 0x18u; break;
-            }
-            uint32_t a = swap ? rhs : lhs;
-            uint32_t b = swap ? lhs : rhs;
+            Rv64VecCmpDesc cd = rv64_vec_icmp_desc(ins->ops[3].u.cond);
+            uint32_t a = cd.swap ? rhs : lhs;
+            uint32_t b = cd.swap ? lhs : rhs;
             enc_vsetvl(ctx, vl, sew, false, false, MREG_NONE);
-            emit32(ctx, rv_v(f6, 1u, a, b, 0u, 0u));       /* vms*.vv v0, a, b */
+            emit32(ctx, rv_v(cd.f6, 1u, a, b, 0u, 0u));    /* vms*.vv v0, a, b */
             emit32(ctx, rv_v(0x17u, 1u, 0u, 0u, 3u, vd));  /* vmv.v.i vd, 0 */
             emit32(ctx, rv_v(0x17u, 0u, vd, 31u, 3u, vd)); /* vmerge.vim vd, vd, -1, v0 */
             return true;
@@ -1272,25 +1124,11 @@ static bool encode_inst(Rv64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 uint32_t vl  = pir_isel_vec_arr_lanes(ins->arr);
                 uint32_t eb  = pir_isel_vec_arr_elem_bytes(ins->arr);
                 bool mf2     = (eb * vl == 8u);
-                uint32_t f6 = 0x18u;
-                bool swap = false;
-                switch ((unsigned)cc) {
-                    case MCOND_EQ: f6 = 0x18u; break;
-                    case MCOND_NE: f6 = 0x19u; break;
-                    case MCOND_LT: f6 = 0x1Bu; break;
-                    case MCOND_LE: f6 = 0x1Du; break;
-                    case MCOND_GT: f6 = 0x1Bu; swap = true; break;
-                    case MCOND_GE: f6 = 0x1Du; swap = true; break;
-                    case MCOND_CC: f6 = 0x1Au; break;
-                    case MCOND_LS: f6 = 0x1Cu; break;
-                    case MCOND_HI: f6 = 0x1Au; swap = true; break;
-                    case MCOND_CS: f6 = 0x1Cu; swap = true; break;
-                    default:       f6 = 0x18u; break;
-                }
-                uint32_t a = swap ? rhs : lhs;
-                uint32_t b = swap ? lhs : rhs;
+                Rv64VecCmpDesc cd = rv64_vec_icmp_desc(cc);
+                uint32_t a = cd.swap ? rhs : lhs;
+                uint32_t b = cd.swap ? lhs : rhs;
                 enc_vsetvl(ctx, vl, eb * 8u, mf2, false, MREG_NONE);
-                emit32(ctx, rv_v(f6, 1u, a, b, 0u, 0u));       /* vms*.vv v0, a, b */
+                emit32(ctx, rv_v(cd.f6, 1u, a, b, 0u, 0u));    /* vms*.vv v0, a, b */
                 emit32(ctx, rv_v(0x17u, 0u, fv, tv, 0u, dst)); /* vmerge.vvm dst, fv, tv, v0 */
                 return true;
             }
@@ -1367,34 +1205,13 @@ static bool encode_inst(Rv64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 return true;
             }
 
-            uint32_t f6 = 0x18u;
-            bool swap = false;
-            bool inv  = false;
-            if (!unord) {
-                switch ((unsigned)cc) {
-                    case MCOND_EQ: f6 = 0x18u; break; /* vmfeq.vv */
-                    case MCOND_LT: f6 = 0x1Bu; break; /* vmflt.vv */
-                    case MCOND_LE: f6 = 0x19u; break; /* vmfle.vv */
-                    case MCOND_GT: f6 = 0x1Bu; swap = true; break;
-                    case MCOND_GE: f6 = 0x19u; swap = true; break;
-                    default:       f6 = 0x18u; break;
-                }
-            } else {
-                switch ((unsigned)cc) {
-                    case MCOND_NE: f6 = 0x1Cu; break; /* vmfne.vv */
-                    case MCOND_LT: f6 = 0x19u; swap = true; inv = true; break;
-                    case MCOND_LE: f6 = 0x1Bu; swap = true; inv = true; break;
-                    case MCOND_GT: f6 = 0x19u; inv = true; break;
-                    case MCOND_GE: f6 = 0x1Bu; inv = true; break;
-                    default:       f6 = 0x1Cu; break;
-                }
-            }
-            uint32_t a = swap ? rhs : lhs;
-            uint32_t b = swap ? lhs : rhs;
+            Rv64VecCmpDesc cd = rv64_vec_fcmp_desc(cc, unord);
+            uint32_t a = cd.swap ? rhs : lhs;
+            uint32_t b = cd.swap ? lhs : rhs;
             enc_vsetvl(ctx, vl, sew, false, false, MREG_NONE);
-            emit32(ctx, rv_v(f6, 1u, a, b, 1u, 0u));
-            emit32(ctx, rv_v(0x17u, 1u, 0u, inv ? 31u : 0u, 3u, vd));
-            emit32(ctx, rv_v(0x17u, 0u, vd, inv ? 0u : 31u, 3u, vd));
+            emit32(ctx, rv_v(cd.f6, 1u, a, b, 1u, 0u));
+            emit32(ctx, rv_v(0x17u, 1u, 0u, cd.inv ? 31u : 0u, 3u, vd));
+            emit32(ctx, rv_v(0x17u, 0u, vd, cd.inv ? 0u : 31u, 3u, vd));
             return true;
         }
 
@@ -1517,25 +1334,15 @@ static bool encode_inst(Rv64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
     }
 }
 
-static bool rv64_obj_emit_header(PirCodeEmitter *em, const PirModule *mod, const PirTargetSpec *target) {
-    (void)mod; (void)target;
-    Rv64EncCtx *ctx = (Rv64EncCtx *)em->ctx;
-    (void)pir_obj_get_section(ctx->obj, PIR_SEC_TEXT, NULL);
-    return true;
-}
-
 static bool rv64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
     (void)mod;
     Rv64EncCtx *ctx = (Rv64EncCtx *)em->ctx;
+    PirObj *obj = ctx->base.obj;
     const PirFunction *fn = mf->pir_fn;
 
-    if (fn->section && fn->section[0] != '\0') {
-        ctx->cur_sec = pir_obj_get_custom_section(ctx->obj, fn->section, true, false, false, false);
-    } else {
-        ctx->cur_sec = pir_obj_get_section(ctx->obj, PIR_SEC_TEXT, NULL);
-    }
+    ctx->cur_sec    = pir_obj_begin_func_section(obj, fn, false, 4u);
     ctx->cur_fn_idx = mf->fn_index;
-    ctx->fix_len    = 0u;
+    pir_obj_fixup_clear(&ctx->fixups);
 
     uint64_t *blk_est_word = (uint64_t *)calloc((size_t)mf->blocks.len + 1u, sizeof(uint64_t));
     if (!blk_est_word) abort();
@@ -1555,7 +1362,9 @@ static bool rv64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, con
 
     uint32_t *blk_redir = NULL;
     bool     *blk_skip  = NULL;
+    uint32_t *next_live = NULL;
     pir_asm_build_blk_redir(mf, MI_RV32_J, &blk_redir, &blk_skip);
+    pir_asm_build_next_live(mf, blk_redir, &next_live);
     ctx->blk_redir = blk_redir;
 
     bool has_vec = mf->has_vec;
@@ -1568,30 +1377,18 @@ static bool rv64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, con
     Rv64VState *blk_in_vstate = has_vec ? rv64_vstate_compute_entry(mf, blk_redir) : NULL;
     ctx->blk_in_vstate = blk_in_vstate;
 
-    pir_obj_sec_align(ctx->obj, ctx->cur_sec, 4u);
     uint64_t fn_start = cur_pos(ctx);
-    uint32_t cur_sec_reloc_snap = ctx->obj->secs[ctx->cur_sec].reloc_len;
-    uint32_t ro_sec_snap = UINT32_MAX;
-    uint64_t ro_len_snap = 0u;
-    uint32_t ro_reloc_snap = 0u;
-    for (uint32_t si = 0u; si < ctx->obj->sec_len; ++si) {
-        if (ctx->obj->secs[si].kind == PIR_SEC_RODATA) {
-            ro_sec_snap   = si;
-            ro_len_snap   = ctx->obj->secs[si].len;
-            ro_reloc_snap = ctx->obj->secs[si].reloc_len;
-            break;
-        }
-    }
+    PirObjSecSnap snap = pir_obj_snap_take(obj, ctx->cur_sec);
     uint32_t local_seq_snap = ctx->local_seq;
 
-    uint32_t fn_sym = pir_obj_define_sym(ctx->obj, fn->name, false, ctx->cur_sec,
-                                         fn_start, 0u, rv_obj_bind(fn->linkage), PIR_SYM_FUNC);
+    uint32_t fn_sym = pir_obj_define_sym(obj, fn->name, false, ctx->cur_sec,
+                                         fn_start, 0u, pir_obj_bind_from_linkage(fn->linkage), PIR_SYM_FUNC);
     /* Private non-preemptible local anchor for cross-section .rodata jump-table relocs. */
     uint32_t fn_anchor_sym = fn_sym;
     if (mf->jtables.len > 0u) {
         char anchor_name[64];
         snprintf(anchor_name, sizeof(anchor_name), ".Lfn_base_%u", mf->fn_index);
-        fn_anchor_sym = pir_obj_define_sym(ctx->obj, anchor_name, true, ctx->cur_sec,
+        fn_anchor_sym = pir_obj_define_sym(obj, anchor_name, true, ctx->cur_sec,
                                            fn_start, 0u, PIR_SYM_LOCAL, PIR_SYM_NOTYPE);
     }
 
@@ -1604,25 +1401,12 @@ static bool rv64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, con
     bool ok = true;
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (attempt > 0) {
-            ctx->obj->secs[ctx->cur_sec].len       = fn_start;
-            ctx->obj->secs[ctx->cur_sec].reloc_len = cur_sec_reloc_snap;
-            if (ro_sec_snap != UINT32_MAX) {
-                ctx->obj->secs[ro_sec_snap].len       = ro_len_snap;
-                ctx->obj->secs[ro_sec_snap].reloc_len = ro_reloc_snap;
-            } else {
-                for (uint32_t si = 0u; si < ctx->obj->sec_len; ++si) {
-                    if (ctx->obj->secs[si].kind == PIR_SEC_RODATA) {
-                        ctx->obj->secs[si].len       = 0u;
-                        ctx->obj->secs[si].reloc_len = 0u;
-                        break;
-                    }
-                }
-            }
+            pir_obj_snap_restore(obj, &snap);
             ctx->local_seq         = local_seq_snap;
             ctx->need_branch_relax = true;
         }
         for (uint32_t j = 0u; j < ctx->jt_count; ++j) ctx->jt_syms[j] = UINT32_MAX;
-        ctx->fix_len = 0u;
+        pir_obj_fixup_clear(&ctx->fixups);
         ok = true;
 
         for (uint32_t b = 0u; b < mf->blocks.len && ok; ++b) {
@@ -1634,15 +1418,12 @@ static bool rv64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, con
                 rv64_vstate_reset(&ctx->vstate);
             }
             blk_off[b] = cur_pos(ctx);
-            uint32_t next_live = UINT32_MAX;
-            for (uint32_t nb = b + 1u; nb < mf->blocks.len; ++nb) {
-                if (!blk_skip || !blk_skip[nb]) { next_live = nb; break; }
-            }
+            uint32_t nl = next_live ? next_live[b] : mf->blocks.len;
             const MBlock *blk = &mf->blocks.data[b];
             for (uint32_t j = 0u; j < blk->insts.len && ok; ++j) {
                 const MInst *ins = &blk->insts.data[j];
                 if (j + 1u == blk->insts.len && ins->op == MI_RV32_J &&
-                    redir_blk(ctx, ins->ops[0].u.block_id) == next_live) {
+                    redir_blk(ctx, ins->ops[0].u.block_id) == nl) {
                     continue;
                 }
                 ok = encode_inst(ctx, mf, ins);
@@ -1651,10 +1432,10 @@ static bool rv64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, con
 
         /* Resolve intra-function branch fixups and .rodata jump-table relocations */
         bool need_retry = false;
-        for (uint32_t fi = 0u; fi < ctx->fix_len && ok; ++fi) {
-            const Rv64Fixup *fx = &ctx->fixups[fi];
-            uint64_t dst = blk_off[fx->target_b];
-            switch (fx->kind) {
+        for (uint32_t fi = 0u; fi < ctx->fixups.len && ok; ++fi) {
+            const PirObjFixup *fx = &ctx->fixups.data[fi];
+            uint64_t dst = blk_off[fx->target];
+            switch ((Rv64FixKind)fx->kind) {
                 case RV64_FIX_B12: {
                     int64_t delta64 = (int64_t)dst - (int64_t)fx->pos;
                     if ((delta64 & 1) != 0 || delta64 < -4096 || delta64 > 4094) {
@@ -1668,7 +1449,7 @@ static bool rv64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, con
                         ok = false;
                         break;
                     }
-                    rv_patch_b12(ctx->obj, fx->sec_idx, fx->pos, (int32_t)delta64);
+                    rv_patch_b12(obj, fx->sec_idx, fx->pos, (int32_t)delta64);
                     break;
                 }
                 case RV64_FIX_J20: {
@@ -1680,15 +1461,15 @@ static bool rv64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, con
                         ok = false;
                         break;
                     }
-                    pir_obj_patch_u32_le(ctx->obj, fx->sec_idx, fx->pos,
+                    pir_obj_patch_u32_le(obj, fx->sec_idx, fx->pos,
                                          rv_j((int32_t)delta64, 0u));
                     break;
                 }
                 case RV64_FIX_JT_ENTRY_REL32: {
                     /* Emit cross-section REL32: (fn_anchor_sym + (dst - fn_start)) - jt_sym */
                     int64_t add = (int64_t)(dst - fn_start);
-                    pir_obj_add_reloc_sub(ctx->obj, fx->sec_idx, fx->pos,
-                                          fn_anchor_sym, fx->jt_sym, PIR_REL_REL32, add);
+                    pir_obj_add_reloc_sub(obj, fx->sec_idx, fx->pos,
+                                          fn_anchor_sym, (uint32_t)fx->aux, PIR_REL_REL32, add);
                     break;
                 }
             }
@@ -1697,12 +1478,9 @@ static bool rv64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, con
         if (!need_retry) break;
     }
 
-    pir_obj_set_sym_size(ctx->obj, fn_sym, cur_pos(ctx) - fn_start);
+    pir_obj_set_sym_size(obj, fn_sym, cur_pos(ctx) - fn_start);
 
-    free(ctx->fixups);
-    ctx->fixups    = NULL;
-    ctx->fix_len   = 0u;
-    ctx->fix_cap   = 0u;
+    pir_obj_fixup_free(&ctx->fixups);
     free(ctx->jt_syms);
     ctx->jt_syms  = NULL;
     ctx->jt_count = 0u;
@@ -1712,34 +1490,14 @@ static bool rv64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, con
     ctx->blk_redir    = NULL;
     ctx->blk_est_word = NULL;
     free(blk_est_word);
+    free(next_live);
     free(blk_redir);
     free(blk_skip);
     return ok;
 }
 
-static bool rv64_obj_emit_globals(PirCodeEmitter *em, const PirModule *mod, const PirTargetSpec *target) {
-    Rv64EncCtx *ctx = (Rv64EncCtx *)em->ctx;
-    return pir_obj_emit_globals(ctx->obj, mod, target);
-}
-
-static bool rv64_obj_emit_footer(PirCodeEmitter *em, const PirModule *mod, const PirTargetSpec *target) {
-    (void)mod; (void)target;
-    Rv64EncCtx *ctx = (Rv64EncCtx *)em->ctx;
-    free(ctx->fixups);
-    ctx->fixups  = NULL;
-    ctx->fix_len = 0u;
-    ctx->fix_cap = 0u;
-    return true;
-}
-
 void pir_rv64_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target) {
     Rv64EncCtx *ctx = (Rv64EncCtx *)calloc(1u, sizeof(Rv64EncCtx));
     if (!ctx) abort();
-    ctx->obj    = obj;
-    ctx->target = target;
-    em->ctx                = ctx;
-    em->emit_module_header = rv64_obj_emit_header;
-    em->emit_function      = rv64_obj_emit_function;
-    em->emit_globals       = rv64_obj_emit_globals;
-    em->emit_module_footer = rv64_obj_emit_footer;
+    pir_obj_std_emitter_setup(em, &ctx->base, obj, target, rv64_obj_emit_function);
 }

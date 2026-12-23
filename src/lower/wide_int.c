@@ -111,10 +111,32 @@ typedef struct {
 typedef PIR_VEC(PirAliasPair) AliasPairVec;
 
 typedef struct {
+    const char *names[16];
+    PirFuncId   ids[16];
+    uint32_t    count;
+} WideHelperCache;
+
+static PirFuncId wide_cache_find(const WideHelperCache *hc, const char *name) {
+    if (!hc) return PIR_INVALID_ID;
+    for (uint32_t i = 0u; i < hc->count; ++i) {
+        if (strcmp(hc->names[i], name) == 0) return hc->ids[i];
+    }
+    return PIR_INVALID_ID;
+}
+
+static void wide_cache_put(WideHelperCache *hc, const char *name, PirFuncId id) {
+    if (!hc || id == PIR_INVALID_ID || hc->count >= 16u) return;
+    hc->names[hc->count] = name;
+    hc->ids[hc->count]   = id;
+    hc->count++;
+}
+
+typedef struct {
     PirModule           *mod;
     const PirTargetSpec *target;
     const WideIntSpec   *spec;
     PirDiag             *diag;
+    WideHelperCache     *hcache;
     PirFunction         *fn;
     PirFuncId            fi;
     PirBlockId           blk;
@@ -1443,19 +1465,22 @@ static bool emit_div_rem_wide(WideCtx *ctx, const PirInst *copy,
     bool div_sret = (ctx->spec->kind == WIDE_KIND_I128) ||
                     (ctx->spec->kind == WIDE_KIND_I64 &&
                      !wide_ret_uses_multiret(ctx->target, ctx->spec, PIR_CC_C, 1u));
-    PirFuncId hid;
-    if (div_sret) {
-        PirType ptys[5] = { ctx->tptr, th, th, th, th };
-        hid = pir_ensure_verified_extern_func(ctx->mod, hname, ptys, 5u, ctx->tvoid,
-                                              ctx->ln, "wide division lowering", ctx->diag);
-        if (hid != PIR_INVALID_ID && ctx->spec->kind == WIDE_KIND_I64 &&
-            is_16bit_mcu(ctx->target->arch)) {
-            PirFunction *h = &ctx->mod->funcs.data[hid];
-            h->params[1].abi_group_words = 2u;
-            h->params[3].abi_group_words = 2u;
+    PirFuncId hid = wide_cache_find(ctx->hcache, hname);
+    if (hid == PIR_INVALID_ID) {
+        if (div_sret) {
+            PirType ptys[5] = { ctx->tptr, th, th, th, th };
+            hid = pir_ensure_verified_extern_func(ctx->mod, hname, ptys, 5u, ctx->tvoid,
+                                                  ctx->ln, "wide division lowering", ctx->diag);
+            if (hid != PIR_INVALID_ID && ctx->spec->kind == WIDE_KIND_I64 &&
+                is_16bit_mcu(ctx->target->arch)) {
+                PirFunction *h = &ctx->mod->funcs.data[hid];
+                h->params[1].abi_group_words = 2u;
+                h->params[3].abi_group_words = 2u;
+            }
+        } else {
+            hid = ensure_div_pair_helper(ctx->mod, ctx->target, ctx->spec, hname, ctx->ln, ctx->diag);
         }
-    } else {
-        hid = ensure_div_pair_helper(ctx->mod, ctx->target, ctx->spec, hname, ctx->ln, ctx->diag);
+        wide_cache_put(ctx->hcache, hname, hid);
     }
     if (hid == PIR_INVALID_ID) return false;
     ctx->fn = &ctx->mod->funcs.data[ctx->fi]; /* Re-fetch after potential realloc */
@@ -1716,8 +1741,12 @@ static void emit_fp_to_wide(WideCtx *ctx, const PirInst *copy,
 static bool emit_runtime_call(WideCtx *ctx, const char *name, const PirType *ptys,
                               uint32_t nparams, PirType ret_ty, const PirOperand *args,
                               PirValueId res_id, const char *pass_ctx) {
-    PirFuncId cid = pir_ensure_verified_extern_func(ctx->mod, name, ptys, nparams,
-                                                    ret_ty, ctx->ln, pass_ctx, ctx->diag);
+    PirFuncId cid = wide_cache_find(ctx->hcache, name);
+    if (cid == PIR_INVALID_ID) {
+        cid = pir_ensure_verified_extern_func(ctx->mod, name, ptys, nparams,
+                                              ret_ty, ctx->ln, pass_ctx, ctx->diag);
+        wide_cache_put(ctx->hcache, name, cid);
+    }
     if (cid == PIR_INVALID_ID) return false;
     ctx->fn = &ctx->mod->funcs.data[ctx->fi];
     PirInst cl = pir_make_inst(PIR_OP_CALL, ret_ty, ctx->ln, ctx->lc);
@@ -2016,7 +2045,7 @@ static void emit_wide_switch(WideCtx *ctx, PirInst sw_copy, PirInstIdVec *orig_o
 static bool legalize_wide_func(PirModule *mod, const PirTargetSpec *target,
                                const WideIntSpec *spec, PirFuncId fi,
                                const WideRetSnapshot *fn_snaps, const WideRetSnapshot *sig_snaps,
-                               uint32_t orig_funcs, PirDiag *diag) {
+                               uint32_t orig_funcs, WideHelperCache *hcache, PirDiag *diag) {
     PirFunction *fn = &mod->funcs.data[fi];
     if (!fn->is_defined) return true;
 
@@ -2089,6 +2118,7 @@ static bool legalize_wide_func(PirModule *mod, const PirTargetSpec *target,
     ctx.target        = target;
     ctx.spec          = spec;
     ctx.diag          = diag;
+    ctx.hcache        = hcache;
     ctx.fn            = fn;
     ctx.fi            = fi;
     ctx.entry_allocas = &entry_allocas;
@@ -2112,6 +2142,7 @@ static bool legalize_wide_func(PirModule *mod, const PirTargetSpec *target,
     for (uint32_t b = 0u; b < num_blocks && ok; ++b) {
         PirInstIdVec new_insts = {0};
         uint32_t old_len = mod->funcs.data[fi].blocks.data[b].insts.len;
+        pir_inst_vec_reserve(&new_insts, old_len);
         ctx.blk = b;
         ctx.out = &new_insts;
 
@@ -2680,10 +2711,12 @@ static bool pir_legalize_wide_int(PirModule *mod, const PirTargetSpec *target,
         }
     }
 
+    WideHelperCache hcache;
+    memset(&hcache, 0, sizeof(hcache));
     bool ok = true;
     for (uint32_t fi = 0u; fi < orig_funcs; ++fi) {
         if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm == NULL) {
-            if (!legalize_wide_func(mod, target, spec, fi, fn_snaps, sig_snaps, orig_funcs, diag)) {
+            if (!legalize_wide_func(mod, target, spec, fi, fn_snaps, sig_snaps, orig_funcs, &hcache, diag)) {
                 ok = false;
             }
         } else {

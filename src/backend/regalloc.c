@@ -56,13 +56,6 @@ static const MPReg X64_GP_REGS[] = {
 };
 #define NUM_X64_GP_REGS ((uint32_t)(sizeof(X64_GP_REGS) / sizeof(X64_GP_REGS[0])))
 
-static const MPReg X64_GP_REGS_NOFP[] = {
-    /* Frameless SysV x86-64: rbp reclaimed as 6th callee-saved GP register (13 GPRs total!) */
-    X64_R8, X64_R9, X64_RSI, X64_RDI, X64_RAX, X64_RDX, X64_RCX,
-    X64_RBX, X64_R12, X64_R13, X64_R14, X64_R15, X64_RBP
-};
-#define NUM_X64_GP_REGS_NOFP ((uint32_t)(sizeof(X64_GP_REGS_NOFP) / sizeof(X64_GP_REGS_NOFP[0])))
-
 static const MPReg X64_WIN_GP_REGS[] = {
     /* Win64 caller-saved first (r10, r11 reserved scratch) */
     X64_R8, X64_R9, X64_RAX, X64_RDX, X64_RCX,
@@ -70,13 +63,6 @@ static const MPReg X64_WIN_GP_REGS[] = {
     X64_RBX, X64_RSI, X64_RDI, X64_R12, X64_R13, X64_R14, X64_R15
 };
 #define NUM_X64_WIN_GP_REGS ((uint32_t)(sizeof(X64_WIN_GP_REGS) / sizeof(X64_WIN_GP_REGS[0])))
-
-static const MPReg X64_WIN_GP_REGS_NOFP[] = {
-    /* Frameless Win64 x86-64: rbp reclaimed as 8th callee-saved GP register (13 GPRs total!) */
-    X64_R8, X64_R9, X64_RAX, X64_RDX, X64_RCX,
-    X64_RBX, X64_RSI, X64_RDI, X64_R12, X64_R13, X64_R14, X64_R15, X64_RBP
-};
-#define NUM_X64_WIN_GP_REGS_NOFP ((uint32_t)(sizeof(X64_WIN_GP_REGS_NOFP) / sizeof(X64_WIN_GP_REGS_NOFP[0])))
 
 static const MPReg X64_FP_REGS[] = {
     /* xmm0..xmm13 allocatable (xmm14..xmm15 reserved scratch) */
@@ -165,15 +151,6 @@ static const MPReg PPC_GP_REGS[] = {
 };
 #define NUM_PPC_GP_REGS ((uint32_t)(sizeof(PPC_GP_REGS) / sizeof(PPC_GP_REGS[0])))
 
-static const MPReg PPC_GP_REGS_NOFP[] = {
-    /* Frameless PPC32/PPC64: caller-saved r3..r10; callee-saved r14..r29, r31 (FP reclaimed, 25 GP regs) */
-    PPC_R3, PPC_R4, PPC_R5, PPC_R6, PPC_R7, PPC_R8, PPC_R9, PPC_R10,
-    PPC_GP(14), PPC_GP(15), PPC_GP(16), PPC_GP(17), PPC_GP(18), PPC_GP(19),
-    PPC_GP(20), PPC_GP(21), PPC_GP(22), PPC_GP(23), PPC_GP(24), PPC_GP(25),
-    PPC_GP(26), PPC_GP(27), PPC_GP(28), PPC_GP(29), PPC_FP_REG
-};
-#define NUM_PPC_GP_REGS_NOFP ((uint32_t)(sizeof(PPC_GP_REGS_NOFP) / sizeof(PPC_GP_REGS_NOFP[0])))
-
 static const MPReg PPC_FP_REGS[] = {
     /* Caller-saved first: f1..f10 (f0=asm tmp, f11..f13=scratch) */
     PPC_FP(1),  PPC_FP(2),  PPC_FP(3),  PPC_FP(4),  PPC_FP(5),
@@ -229,79 +206,12 @@ static const MPReg T2_GP_REGS[] = {
 };
 #define NUM_T2_GP_REGS ((uint32_t)(sizeof(T2_GP_REGS) / sizeof(T2_GP_REGS[0])))
 
-static const MPReg ARM32_GP_REGS_R7[] = {
-    T2_R0, T2_R1, T2_R2, T2_R3,
-    T2_R4, T2_R5, T2_R6, T2_FP_REG, T2_R8, T2_R9
-};
-#define NUM_ARM32_GP_REGS_R7 ((uint32_t)(sizeof(ARM32_GP_REGS_R7) / sizeof(ARM32_GP_REGS_R7[0])))
-
-static const MPReg ARM32_GP_REGS_LR[] = {
-    T2_R0, T2_R1, T2_R2, T2_R3,
-    T2_R4, T2_R5, T2_R6, T2_R8, T2_R9, T2_LR
-};
-#define NUM_ARM32_GP_REGS_LR ((uint32_t)(sizeof(ARM32_GP_REGS_LR) / sizeof(ARM32_GP_REGS_LR[0])))
-
-static const MPReg ARM32_GP_REGS_R7_LR[] = {
-    /* ARM32 leaf without FP: r0..r9, lr (11 GP regs; r10..r12 scratch) */
-    T2_R0, T2_R1, T2_R2, T2_R3,
-    T2_R4, T2_R5, T2_R6, T2_FP_REG, T2_R8, T2_R9, T2_LR
-};
-#define NUM_ARM32_GP_REGS_R7_LR ((uint32_t)(sizeof(ARM32_GP_REGS_R7_LR) / sizeof(ARM32_GP_REGS_R7_LR[0])))
-
-static const MPReg ARM32_GP_REGS_CALL_LR[] = {
-    T2_R0, T2_R1, T2_R2, T2_R3, T2_LR,
-    T2_R4, T2_R5, T2_R6, T2_R8, T2_R9
-};
-#define NUM_ARM32_GP_REGS_CALL_LR ((uint32_t)(sizeof(ARM32_GP_REGS_CALL_LR) / sizeof(ARM32_GP_REGS_CALL_LR[0])))
-
-static const MPReg ARM32_GP_REGS_CALL_R7_LR[] = {
-    /* ARM32 non-leaf without FP: caller-saved r0..r3, lr first, then r4..r9 (11 GP regs!) */
-    T2_R0, T2_R1, T2_R2, T2_R3, T2_LR,
-    T2_R4, T2_R5, T2_R6, T2_FP_REG, T2_R8, T2_R9
-};
-#define NUM_ARM32_GP_REGS_CALL_R7_LR ((uint32_t)(sizeof(ARM32_GP_REGS_CALL_R7_LR) / sizeof(ARM32_GP_REGS_CALL_R7_LR[0])))
-
 static const MPReg T2_GP_REGS_T2[] = {
     /* Thumb-2 2-scratch pool (r12=scratch0, r11=scratch1; r10 reclaimed!): r0..r6, r8..r10 */
     T2_R0, T2_R1, T2_R2, T2_R3,
     T2_R4, T2_R5, T2_R6, T2_R8, T2_R9, T2_R10
 };
 #define NUM_T2_GP_REGS_T2 ((uint32_t)(sizeof(T2_GP_REGS_T2) / sizeof(T2_GP_REGS_T2[0])))
-
-static const MPReg T2_GP_REGS_R7[] = {
-    /* Low regs r0..r7 first for maximum 16-bit Thumb-2 density, then r8..r10 (11 GP regs) */
-    T2_R0, T2_R1, T2_R2, T2_R3,
-    T2_R4, T2_R5, T2_R6, T2_FP_REG, T2_R8, T2_R9, T2_R10
-};
-#define NUM_T2_GP_REGS_R7 ((uint32_t)(sizeof(T2_GP_REGS_R7) / sizeof(T2_GP_REGS_R7[0])))
-
-static const MPReg T2_GP_REGS_LR[] = {
-    /* Leaf function with FP (r7 reserved): r0..r6, r8..r10, lr (11 GP regs) */
-    T2_R0, T2_R1, T2_R2, T2_R3,
-    T2_R4, T2_R5, T2_R6, T2_R8, T2_R9, T2_R10, T2_LR
-};
-#define NUM_T2_GP_REGS_LR ((uint32_t)(sizeof(T2_GP_REGS_LR) / sizeof(T2_GP_REGS_LR[0])))
-
-static const MPReg T2_GP_REGS_R7_LR[] = {
-    /* Leaf function without FP: all 8 low regs r0..r7 first, then r8..r10, lr (12 GP regs!) */
-    T2_R0, T2_R1, T2_R2, T2_R3,
-    T2_R4, T2_R5, T2_R6, T2_FP_REG, T2_R8, T2_R9, T2_R10, T2_LR
-};
-#define NUM_T2_GP_REGS_R7_LR ((uint32_t)(sizeof(T2_GP_REGS_R7_LR) / sizeof(T2_GP_REGS_R7_LR[0])))
-
-static const MPReg T2_GP_REGS_CALL_LR[] = {
-    /* Non-leaf function with FP: caller-saved r0..r3, lr (already pushed!), then r4..r6, r8..r10 */
-    T2_R0, T2_R1, T2_R2, T2_R3, T2_LR,
-    T2_R4, T2_R5, T2_R6, T2_R8, T2_R9, T2_R10
-};
-#define NUM_T2_GP_REGS_CALL_LR ((uint32_t)(sizeof(T2_GP_REGS_CALL_LR) / sizeof(T2_GP_REGS_CALL_LR[0])))
-
-static const MPReg T2_GP_REGS_CALL_R7_LR[] = {
-    /* Non-leaf function without FP: caller-saved r0..r3, lr first, then callee-saved r4..r10 (12 GP regs!) */
-    T2_R0, T2_R1, T2_R2, T2_R3, T2_LR,
-    T2_R4, T2_R5, T2_R6, T2_FP_REG, T2_R8, T2_R9, T2_R10
-};
-#define NUM_T2_GP_REGS_CALL_R7_LR ((uint32_t)(sizeof(T2_GP_REGS_CALL_R7_LR) / sizeof(T2_GP_REGS_CALL_R7_LR[0])))
 
 static const MPReg T1_GP_REGS[] = {
     /* ARMv6-M Thumb-1 low registers only (with FP r7 reserved): caller-saved r0..r3, callee-saved r4..r6
@@ -310,13 +220,6 @@ static const MPReg T1_GP_REGS[] = {
     T2_R4, T2_R5, T2_R6
 };
 #define NUM_T1_GP_REGS ((uint32_t)(sizeof(T1_GP_REGS) / sizeof(T1_GP_REGS[0])))
-
-static const MPReg T1_GP_REGS_R7[] = {
-    /* ARMv6-M Thumb-1 frameless pool (all 8 low regs r0..r7!) */
-    T2_R0, T2_R1, T2_R2, T2_R3,
-    T2_R4, T2_R5, T2_R6, T2_FP_REG
-};
-#define NUM_T1_GP_REGS_R7 ((uint32_t)(sizeof(T1_GP_REGS_R7) / sizeof(T1_GP_REGS_R7[0])))
 
 static const MPReg T1_SPILL_GP_REGS[] = {
     /* ARMv6-M Thumb-1 secondary high-register spill pool (r8..r10):
@@ -332,13 +235,6 @@ static const MPReg XT_GP_REGS[] = {
     XT_A12, XT_A13, XT_A14
 };
 #define NUM_XT_GP_REGS ((uint32_t)(sizeof(XT_GP_REGS) / sizeof(XT_GP_REGS[0])))
-
-static const MPReg XT_GP_REGS_NOFP[] = {
-    /* Frameless Xtensa Call0 (!has_alloca_dyn && !is_variadic): a15 (FP) reclaimed (10 GP regs). */
-    XT_A2, XT_A3, XT_A4, XT_A5, XT_A6, XT_A7,
-    XT_A12, XT_A13, XT_A14, XT_FP
-};
-#define NUM_XT_GP_REGS_NOFP ((uint32_t)(sizeof(XT_GP_REGS_NOFP) / sizeof(XT_GP_REGS_NOFP[0])))
 
 static const MPReg I8051_GP_REGS[] = {
     /* Intel 8051 / MCS-51: caller-saved Bank 0 r0..r3 + IRAM r10 first;
@@ -465,15 +361,6 @@ static const MPReg MIPS32_GP_REGS[] = {
 };
 #define NUM_MIPS32_GP_REGS ((uint32_t)(sizeof(MIPS32_GP_REGS) / sizeof(MIPS32_GP_REGS[0])))
 
-static const MPReg MIPS64_GP_REGS_NOFP[] = {
-    /* Frameless MIPS64 N64 (!has_alloca_dyn && !is_variadic && !has_reg_byval_home): $30 (FP) reclaimed (20 GP regs). */
-    MIPS_V0, MIPS_V1, MIPS_A0, MIPS_A1, MIPS_A2, MIPS_A3,
-    MIPS_T0, MIPS_T1, MIPS_T2, MIPS_T3, MIPS_T4, MIPS_T5,
-    MIPS_GP(16), MIPS_GP(17), MIPS_GP(18), MIPS_GP(19),
-    MIPS_GP(20), MIPS_GP(21), MIPS_GP(22), MIPS_FP_REG
-};
-#define NUM_MIPS64_GP_REGS_NOFP ((uint32_t)(sizeof(MIPS64_GP_REGS_NOFP) / sizeof(MIPS64_GP_REGS_NOFP[0])))
-
 static const MPReg MIPS32_FP_REGS[] = {
     /* Even FP pairs (O32): caller-saved $f0,$f2,$f4,$f6,$f8,$f12,$f14; callee-saved $f20..$f30
      * ($f10, $f16, $f18 reserved caller-saved scratches) */
@@ -502,13 +389,6 @@ static const MPReg S390_GP_REGS[] = {
     S390_R6, S390_GP(7u), S390_GP(8u), S390_GP(9u), S390_R10
 };
 #define NUM_S390_GP_REGS ((uint32_t)(sizeof(S390_GP_REGS) / sizeof(S390_GP_REGS[0])))
-
-static const MPReg S390_GP_REGS_NOFP[] = {
-    /* When !has_alloca_dyn && !is_variadic, %r11 (FP) is also free for GP allocation (10 GP regs). */
-    S390_R2, S390_R3, S390_R4, S390_R5,
-    S390_R6, S390_GP(7u), S390_GP(8u), S390_GP(9u), S390_R10, S390_FP_REG
-};
-#define NUM_S390_GP_REGS_NOFP ((uint32_t)(sizeof(S390_GP_REGS_NOFP) / sizeof(S390_GP_REGS_NOFP[0])))
 
 static const MPReg S390_FP_REGS[] = {
     /* Caller-saved first: %f0..%f7; callee-saved: %f8..%f12 (%f13..%f15 scratches) */
@@ -541,11 +421,52 @@ typedef enum {
     FP_IMM_DIRECT_F64_ONLY  /* Direct fp_imm_op for f64; GP load + g2f_op for f32 (RV32, MIPS32) */
 } FpImmKind;
 
+typedef enum {
+    FP_OMIT_NONE = 0,
+    FP_OMIT_X64,        /* pir_x64_can_omit_fp(mf) -> append fp_reclaim_reg + CS */
+    FP_OMIT_PPC,        /* ppc_can_omit_fp_safe(mf) -> append fp_reclaim_reg + CS */
+    FP_OMIT_MIPS64,     /* !dyn && !va && !mips64_has_reg_byval_home(mf) -> append fp_reclaim_reg + CS */
+    FP_OMIT_NO_DYN_VA,  /* !dyn && !va -> append fp_reclaim_reg + CS */
+    FP_OMIT_RV32_SMALL, /* !dyn && !va && est <= 1800 -> gp_pool_nofp */
+    FP_OMIT_ARM_T2      /* ARM32/Thumb-2 dynamic r7/lr insertion (+ Thumb-2 f32-only FP pool) */
+} FpOmitRule;
+
+typedef enum {
+    REMAT_IMM_NONE = 0,
+    REMAT_IMM_A64,      /* ARM64 MI_A64_MOVZ / MI_A64_MOVN */
+    REMAT_IMM_X64,      /* x86-64 MI_X64_MOV_RI (cost2 for 64-bit movabs) */
+    REMAT_IMM_ANY,      /* Any imm matching desc->imm_op */
+    REMAT_IMM_MIPS,     /* MIPS32/64 MI_RV32_LI: s16/u16 or shifted hi16 */
+    REMAT_IMM_RV,       /* RV32/32EC/64 MI_RV32_LI: s32 (cost2 if non-s12 & lo12!=0) */
+    REMAT_IMM_S12,      /* LoongArch64/Xtensa MI_RV32_LI: [-2048, 2047] */
+    REMAT_IMM_U8,       /* Thumb-1 MI_T2_LI: u32 <= 255 */
+    REMAT_IMM_T2,       /* Thumb-2/ARM32 MI_T2_LI: u16 or >= 0xFFFFFF00 */
+    REMAT_IMM_S390X,    /* s390x MI_T2_LI: s32 or u32 */
+    REMAT_IMM_SPARC32,  /* SPARC32 MI_T2_LI: s13 or sethi */
+    REMAT_IMM_SPARC64,  /* SPARC64 MI_T2_LI: s13 or u32 sethi */
+    REMAT_IMM_PPC       /* PPC32/64 MI_PPC_LI: s16 or shifted hi16 */
+} RematImmRule;
+
+typedef enum {
+    FP_ALIAS_NONE = 0,
+    FP_ALIAS_EVEN_PAIR, /* SPARC32/64, MIPS32: even/odd pair aliasing (a & ~1u) */
+    FP_ALIAS_LOW16      /* Thumb-2/ARM32: sN/dN low-16 aliasing (a & 15u) */
+} FpAliasMode;
+
+#define SLOT_DIR_NO_DYN_OVERALIGN 0x01u
+#define SLOT_DIR_NO_DYN_VA_255    0x02u
+#define SLOT_DIR_NO_FP_VEC16      0x04u
+#define SLOT_DIR_XTENSA_SUBW      0x08u
+
 typedef struct {
     const MPReg *gp_pool;
     uint32_t     gp_pool_len;
+    const MPReg *gp_pool_nofp;
+    uint32_t     gp_pool_nofp_len;
     const MPReg *fp_pool;
     uint32_t     fp_pool_len;
+    MPReg        fp_reclaim_reg;
+    FpOmitRule   fp_omit;
 
     uint64_t     callee_saved_gp_mask;  /* Raw MPReg bitmask */
     uint64_t     callee_saved_fp_mask;  /* Raw MPReg bitmask */
@@ -568,578 +489,580 @@ typedef struct {
     MOpcode      g2f_op;
 
     uint8_t      min_spill_size;
+    uint8_t      min_gp_spill_bytes;        /* 8 for PPC64; 0 => natural vi->byte_size */
     uint8_t      fixed_spill_align;         /* 0 => natural alignment (== spill size) */
     uint8_t      cs_fp_max_preserved_bytes; /* Max FP reg bytes preserved across calls (8=AAPCS64/FP64, 16=Win64 x64, 0=none) */
-    uint32_t     direct_slot_disp_max;      /* Max est frame bytes for direct GP spill load/store without scratch clobber (UINT32_MAX=always, 0=never) */
-    uint32_t     direct_fp_slot_disp_max;   /* Max est frame bytes for direct FP spill load/store without GP scratch clobber (UINT32_MAX=always, 0=never) */
+    uint32_t     direct_slot_disp_max;      /* Max est frame bytes for direct GP spill load/store without scratch clobber */
+    uint32_t     direct_fp_slot_disp_max;   /* Max est frame bytes for direct FP spill load/store without GP scratch clobber */
+    uint32_t     direct_subword_disp_max;   /* Tighter direct disp limit for width < 4 (0 = none) */
+    uint8_t      slot_direct_flags;         /* SLOT_DIR_* flags */
+    FpAliasMode  fp_alias_mode;
+    uint8_t      prime_cs_prefix;           /* Leading compressed caller-saved GP tier (6=RVC, 4=Thumb-2, 0=none) */
 
     /* Declarative per-architecture register-capacity & rematerialization tunings */
+    RematImmRule imm_remat_rule;
+    MOpcode      sym_addr_remat_op;         /* MI_NOP => no SYM_ADDR remat */
+    int32_t      sym_addr_remat_off_max;    /* <0 => any offset, 0 => zero only, >0 => [-(max+1), max] */
+    bool         allow_fp_imm_remat;
+    bool         fp_imm_remat_cost2;
     uint8_t      sym_addr_remat_use_max;        /* Max uses for SYM_ADDR remat (0 = unlimited) */
     uint16_t     frame_addr_cost2_lim;          /* Est frame bytes above which MI_FRAME_ADDR remat is cost 2 (0 = never) */
     bool         sym_addr_remat_cost2;          /* True if SYM_ADDR remat is 2-insn/mem (cost 2); false if 1-insn (e.g. s390x larl) */
     bool         preserve_hoisted_cost2_remat;  /* True on ample-GP ISAs (>8 GP regs): keep hoisted cost-2 remats at cost 0 */
     bool         allow_cold_call_split;         /* True on wide 64-bit ISAs with ample caller-saved regs */
 
-    /* Optional secondary GP spill-register pool for split-regfile ISAs (e.g. Thumb-1 r8..r10).
-     * Non-overlapping spilled GP intervals are promoted into these registers via 1-cycle MI_COPY
-     * before falling back to stack slots. */
+    /* Optional secondary GP spill-register pool for split-regfile ISAs (e.g. Thumb-1 r8..r10). */
     const MPReg *spill_gp_regs;
     uint32_t     spill_gp_regs_len;
 } ArchRegDesc;
 
 static const ArchRegDesc DESC_ARM64 = {
-    A64_GP_REGS, NUM_A64_GP_REGS, A64_FP_REGS, NUM_A64_FP_REGS,
-    REG_RANGE(A64_GP(19), A64_GP(28)),
-    REG_RANGE(A64_FP(8), A64_FP(15)),
-    REG_RANGE(A64_GP(0), A64_GP(15)) | REG_RANGE(A64_FP(0), A64_FP(7)) | REG_RANGE(A64_FP(16), A64_FP(31)),
-    UINT64_MAX,
-    { A64_SCRATCH_GP0, A64_SCRATCH_GP1, A64_SCRATCH_GP2 }, 3u,
-    { A64_SCRATCH_FP0, A64_SCRATCH_FP1, A64_SCRATCH_FP2 },
-    A64_SCRATCH_GP1, A64_SCRATCH_GP0, A64_SCRATCH_GP2, A64_SCRATCH_FP2, A64_SCRATCH_FP1,
-    IMM_LOAD_A64, MI_NOP, FP_IMM_G2F, MI_NOP, MI_A64_FMOV_G2F,
-    4u, 0u, 8u, 15800u, 15800u,
-    0u, 0u, false, true, true,
-    NULL, 0u
+    .gp_pool = A64_GP_REGS, .gp_pool_len = NUM_A64_GP_REGS,
+    .fp_pool = A64_FP_REGS, .fp_pool_len = NUM_A64_FP_REGS,
+    .fp_reclaim_reg = MREG_NONE,
+    .callee_saved_gp_mask = REG_RANGE(A64_GP(19), A64_GP(28)),
+    .callee_saved_fp_mask = REG_RANGE(A64_FP(8), A64_FP(15)),
+    .call_clobber_mask = REG_RANGE(A64_GP(0), A64_GP(15)) | REG_RANGE(A64_FP(0), A64_FP(7)) | REG_RANGE(A64_FP(16), A64_FP(31)),
+    .valid_preg_mask = UINT64_MAX,
+    .gp_scratch = { A64_SCRATCH_GP0, A64_SCRATCH_GP1, A64_SCRATCH_GP2 }, .gp_scratch_count = 3u,
+    .fp_scratch = { A64_SCRATCH_FP0, A64_SCRATCH_FP1, A64_SCRATCH_FP2 },
+    .addr_tmp_gp = A64_SCRATCH_GP1, .pcopy_cyc_gp = A64_SCRATCH_GP0, .pcopy_slot_gp = A64_SCRATCH_GP2,
+    .pcopy_cyc_fp = A64_SCRATCH_FP2, .pcopy_slot_fp = A64_SCRATCH_FP1,
+    .imm_kind = IMM_LOAD_A64, .imm_op = MI_NOP, .fp_imm_kind = FP_IMM_G2F, .fp_imm_op = MI_NOP, .g2f_op = MI_A64_FMOV_G2F,
+    .min_spill_size = 4u, .cs_fp_max_preserved_bytes = 8u,
+    .direct_slot_disp_max = 15800u, .direct_fp_slot_disp_max = 15800u,
+    .direct_subword_disp_max = 3700u, .slot_direct_flags = SLOT_DIR_NO_DYN_OVERALIGN,
+    .imm_remat_rule = REMAT_IMM_A64,
+    .preserve_hoisted_cost2_remat = true, .allow_cold_call_split = true
 };
 
 static const ArchRegDesc DESC_X64_SYSV = {
-    X64_GP_REGS, NUM_X64_GP_REGS, X64_FP_REGS, NUM_X64_FP_REGS,
-    REG_BIT(X64_RBX) | REG_RANGE(X64_R12, X64_R15),
-    0u,
-    REG_BIT(X64_RAX) | REG_BIT(X64_RCX) | REG_BIT(X64_RDX) | REG_BIT(X64_RSI) | REG_BIT(X64_RDI) |
+    .gp_pool = X64_GP_REGS, .gp_pool_len = NUM_X64_GP_REGS,
+    .fp_pool = X64_FP_REGS, .fp_pool_len = NUM_X64_FP_REGS,
+    .fp_reclaim_reg = X64_RBP, .fp_omit = FP_OMIT_X64,
+    .callee_saved_gp_mask = REG_BIT(X64_RBX) | REG_RANGE(X64_R12, X64_R15),
+    .call_clobber_mask = REG_BIT(X64_RAX) | REG_BIT(X64_RCX) | REG_BIT(X64_RDX) | REG_BIT(X64_RSI) | REG_BIT(X64_RDI) |
         REG_RANGE(X64_R8, X64_R11) | REG_RANGE(X64_XMM(0), X64_XMM(15)),
-    REG_RANGE(0, 15) | REG_RANGE(32, 47),
-    { X64_SCRATCH_GP0, X64_SCRATCH_GP1, MREG_NONE }, 2u,
-    { X64_SCRATCH_FP1, X64_SCRATCH_FP2, MREG_NONE },
-    X64_SCRATCH_GP1, X64_SCRATCH_GP1, X64_SCRATCH_GP0, X64_SCRATCH_FP2, X64_SCRATCH_FP1,
-    IMM_LOAD_OP_U32_OR_64, MI_X64_MOV_RI, FP_IMM_DIRECT, MI_X64_MOVX_RI, MI_NOP,
-    4u, 0u, 0u, UINT32_MAX, UINT32_MAX,
-    0u, 0u, true, true, true,
-    NULL, 0u
-};
-
-static const ArchRegDesc DESC_X64_SYSV_NOFP = {
-    X64_GP_REGS_NOFP, NUM_X64_GP_REGS_NOFP, X64_FP_REGS, NUM_X64_FP_REGS,
-    REG_BIT(X64_RBX) | REG_BIT(X64_RBP) | REG_RANGE(X64_R12, X64_R15),
-    0u,
-    REG_BIT(X64_RAX) | REG_BIT(X64_RCX) | REG_BIT(X64_RDX) | REG_BIT(X64_RSI) | REG_BIT(X64_RDI) |
-        REG_RANGE(X64_R8, X64_R11) | REG_RANGE(X64_XMM(0), X64_XMM(15)),
-    REG_RANGE(0, 15) | REG_RANGE(32, 47),
-    { X64_SCRATCH_GP0, X64_SCRATCH_GP1, MREG_NONE }, 2u,
-    { X64_SCRATCH_FP1, X64_SCRATCH_FP2, MREG_NONE },
-    X64_SCRATCH_GP1, X64_SCRATCH_GP1, X64_SCRATCH_GP0, X64_SCRATCH_FP2, X64_SCRATCH_FP1,
-    IMM_LOAD_OP_U32_OR_64, MI_X64_MOV_RI, FP_IMM_DIRECT, MI_X64_MOVX_RI, MI_NOP,
-    4u, 0u, 0u, UINT32_MAX, UINT32_MAX,
-    0u, 0u, true, true, true,
-    NULL, 0u
+    .valid_preg_mask = REG_RANGE(0, 15) | REG_RANGE(32, 47),
+    .gp_scratch = { X64_SCRATCH_GP0, X64_SCRATCH_GP1, MREG_NONE }, .gp_scratch_count = 2u,
+    .fp_scratch = { X64_SCRATCH_FP1, X64_SCRATCH_FP2, MREG_NONE },
+    .addr_tmp_gp = X64_SCRATCH_GP1, .pcopy_cyc_gp = X64_SCRATCH_GP1, .pcopy_slot_gp = X64_SCRATCH_GP0,
+    .pcopy_cyc_fp = X64_SCRATCH_FP2, .pcopy_slot_fp = X64_SCRATCH_FP1,
+    .imm_kind = IMM_LOAD_OP_U32_OR_64, .imm_op = MI_X64_MOV_RI, .fp_imm_kind = FP_IMM_DIRECT, .fp_imm_op = MI_X64_MOVX_RI,
+    .min_spill_size = 4u, .direct_slot_disp_max = UINT32_MAX, .direct_fp_slot_disp_max = UINT32_MAX,
+    .imm_remat_rule = REMAT_IMM_X64, .sym_addr_remat_op = MI_X64_SYM_ADDR, .sym_addr_remat_off_max = -1,
+    .allow_fp_imm_remat = true, .fp_imm_remat_cost2 = true,
+    .sym_addr_remat_cost2 = true, .preserve_hoisted_cost2_remat = true, .allow_cold_call_split = true
 };
 
 static const ArchRegDesc DESC_X64_WIN = {
-    X64_WIN_GP_REGS, NUM_X64_WIN_GP_REGS, X64_FP_REGS, NUM_X64_FP_REGS,
-    REG_BIT(X64_RBX) | REG_BIT(X64_RSI) | REG_BIT(X64_RDI) | REG_RANGE(X64_R12, X64_R15),
-    REG_RANGE(X64_XMM(6), X64_XMM(15)),
-    REG_BIT(X64_RAX) | REG_BIT(X64_RCX) | REG_BIT(X64_RDX) |
+    .gp_pool = X64_WIN_GP_REGS, .gp_pool_len = NUM_X64_WIN_GP_REGS,
+    .fp_pool = X64_FP_REGS, .fp_pool_len = NUM_X64_FP_REGS,
+    .fp_reclaim_reg = X64_RBP, .fp_omit = FP_OMIT_X64,
+    .callee_saved_gp_mask = REG_BIT(X64_RBX) | REG_BIT(X64_RSI) | REG_BIT(X64_RDI) | REG_RANGE(X64_R12, X64_R15),
+    .callee_saved_fp_mask = REG_RANGE(X64_XMM(6), X64_XMM(15)),
+    .call_clobber_mask = REG_BIT(X64_RAX) | REG_BIT(X64_RCX) | REG_BIT(X64_RDX) |
         REG_RANGE(X64_R8, X64_R11) | REG_RANGE(X64_XMM(0), X64_XMM(5)),
-    REG_RANGE(0, 15) | REG_RANGE(32, 47),
-    { X64_SCRATCH_GP0, X64_SCRATCH_GP1, MREG_NONE }, 2u,
-    { X64_SCRATCH_FP1, X64_SCRATCH_FP2, MREG_NONE },
-    X64_SCRATCH_GP1, X64_SCRATCH_GP1, X64_SCRATCH_GP0, X64_SCRATCH_FP2, X64_SCRATCH_FP1,
-    IMM_LOAD_OP_U32_OR_64, MI_X64_MOV_RI, FP_IMM_DIRECT, MI_X64_MOVX_RI, MI_NOP,
-    4u, 0u, 16u, UINT32_MAX, UINT32_MAX,
-    0u, 0u, true, true, true,
-    NULL, 0u
-};
-
-static const ArchRegDesc DESC_X64_WIN_NOFP = {
-    X64_WIN_GP_REGS_NOFP, NUM_X64_WIN_GP_REGS_NOFP, X64_FP_REGS, NUM_X64_FP_REGS,
-    REG_BIT(X64_RBX) | REG_BIT(X64_RBP) | REG_BIT(X64_RSI) | REG_BIT(X64_RDI) | REG_RANGE(X64_R12, X64_R15),
-    REG_RANGE(X64_XMM(6), X64_XMM(15)),
-    REG_BIT(X64_RAX) | REG_BIT(X64_RCX) | REG_BIT(X64_RDX) |
-        REG_RANGE(X64_R8, X64_R11) | REG_RANGE(X64_XMM(0), X64_XMM(5)),
-    REG_RANGE(0, 15) | REG_RANGE(32, 47),
-    { X64_SCRATCH_GP0, X64_SCRATCH_GP1, MREG_NONE }, 2u,
-    { X64_SCRATCH_FP1, X64_SCRATCH_FP2, MREG_NONE },
-    X64_SCRATCH_GP1, X64_SCRATCH_GP1, X64_SCRATCH_GP0, X64_SCRATCH_FP2, X64_SCRATCH_FP1,
-    IMM_LOAD_OP_U32_OR_64, MI_X64_MOV_RI, FP_IMM_DIRECT, MI_X64_MOVX_RI, MI_NOP,
-    4u, 0u, 16u, UINT32_MAX, UINT32_MAX,
-    0u, 0u, true, true, true,
-    NULL, 0u
+    .valid_preg_mask = REG_RANGE(0, 15) | REG_RANGE(32, 47),
+    .gp_scratch = { X64_SCRATCH_GP0, X64_SCRATCH_GP1, MREG_NONE }, .gp_scratch_count = 2u,
+    .fp_scratch = { X64_SCRATCH_FP1, X64_SCRATCH_FP2, MREG_NONE },
+    .addr_tmp_gp = X64_SCRATCH_GP1, .pcopy_cyc_gp = X64_SCRATCH_GP1, .pcopy_slot_gp = X64_SCRATCH_GP0,
+    .pcopy_cyc_fp = X64_SCRATCH_FP2, .pcopy_slot_fp = X64_SCRATCH_FP1,
+    .imm_kind = IMM_LOAD_OP_U32_OR_64, .imm_op = MI_X64_MOV_RI, .fp_imm_kind = FP_IMM_DIRECT, .fp_imm_op = MI_X64_MOVX_RI,
+    .min_spill_size = 4u, .cs_fp_max_preserved_bytes = 16u,
+    .direct_slot_disp_max = UINT32_MAX, .direct_fp_slot_disp_max = UINT32_MAX,
+    .imm_remat_rule = REMAT_IMM_X64, .sym_addr_remat_op = MI_X64_SYM_ADDR, .sym_addr_remat_off_max = -1,
+    .allow_fp_imm_remat = true, .fp_imm_remat_cost2 = true,
+    .sym_addr_remat_cost2 = true, .preserve_hoisted_cost2_remat = true, .allow_cold_call_split = true
 };
 
 static const ArchRegDesc DESC_I386 = {
-    I386_GP_REGS, NUM_I386_GP_REGS, I386_FP_REGS, NUM_I386_FP_REGS,
-    REG_BIT(X64_RBX) | REG_BIT(X64_RSI) | REG_BIT(X64_RDI),
-    0u,
-    REG_BIT(X64_RAX) | REG_BIT(X64_RCX) | REG_BIT(X64_RDX) | REG_RANGE(X64_XMM(0), X64_XMM(7)),
-    REG_RANGE(0, 7) | REG_RANGE(32, 39),
-    { I386_SCRATCH_GP0, I386_SCRATCH_GP1, MREG_NONE }, 2u,
-    { I386_SCRATCH_FP0, I386_SCRATCH_FP1, I386_SCRATCH_FP2 },
-    I386_SCRATCH_GP1, I386_SCRATCH_GP0, I386_SCRATCH_GP1, I386_SCRATCH_FP2, I386_SCRATCH_FP1,
-    IMM_LOAD_OP_U32, MI_X64_MOV_RI, FP_IMM_DIRECT, MI_RV32_LOAD_IMM_F64, MI_NOP,
-    4u, 0u, 0u, UINT32_MAX, UINT32_MAX,
-    0u, 0u, true, false, false,
-    NULL, 0u
+    .gp_pool = I386_GP_REGS, .gp_pool_len = NUM_I386_GP_REGS,
+    .fp_pool = I386_FP_REGS, .fp_pool_len = NUM_I386_FP_REGS,
+    .fp_reclaim_reg = MREG_NONE,
+    .callee_saved_gp_mask = REG_BIT(X64_RBX) | REG_BIT(X64_RSI) | REG_BIT(X64_RDI),
+    .call_clobber_mask = REG_BIT(X64_RAX) | REG_BIT(X64_RCX) | REG_BIT(X64_RDX) | REG_RANGE(X64_XMM(0), X64_XMM(7)),
+    .valid_preg_mask = REG_RANGE(0, 7) | REG_RANGE(32, 39),
+    .gp_scratch = { I386_SCRATCH_GP0, I386_SCRATCH_GP1, MREG_NONE }, .gp_scratch_count = 2u,
+    .fp_scratch = { I386_SCRATCH_FP0, I386_SCRATCH_FP1, I386_SCRATCH_FP2 },
+    .addr_tmp_gp = I386_SCRATCH_GP1, .pcopy_cyc_gp = I386_SCRATCH_GP0, .pcopy_slot_gp = I386_SCRATCH_GP1,
+    .pcopy_cyc_fp = I386_SCRATCH_FP2, .pcopy_slot_fp = I386_SCRATCH_FP1,
+    .imm_kind = IMM_LOAD_OP_U32, .imm_op = MI_X64_MOV_RI, .fp_imm_kind = FP_IMM_DIRECT, .fp_imm_op = MI_RV32_LOAD_IMM_F64,
+    .min_spill_size = 4u, .direct_slot_disp_max = UINT32_MAX, .direct_fp_slot_disp_max = UINT32_MAX,
+    .imm_remat_rule = REMAT_IMM_ANY, .sym_addr_remat_op = MI_X64_SYM_ADDR, .sym_addr_remat_off_max = -1,
+    .sym_addr_remat_cost2 = true
 };
 
 static const ArchRegDesc DESC_RV32 = {
-    RV32_GP_REGS, NUM_RV32_GP_REGS, RV32_FP_REGS, NUM_RV32_FP_REGS,
-    REG_BIT(RV32_S0) | REG_BIT(RV32_S1) | REG_RANGE(RV32_GP(18), RV32_GP(27)),
-    REG_BIT(RV32_FP(8)) | REG_BIT(RV32_FP(9)) | REG_RANGE(RV32_FP(18), RV32_FP(27)),
-    REG_BIT(RV32_RA) | REG_RANGE(RV32_T0, RV32_T2) | REG_RANGE(RV32_A0, RV32_A7) | REG_RANGE(RV32_T3, RV32_T6) |
+    .gp_pool = RV32_GP_REGS, .gp_pool_len = NUM_RV32_GP_REGS,
+    .gp_pool_nofp = RV32_GP_REGS_S0, .gp_pool_nofp_len = NUM_RV32_GP_REGS_S0,
+    .fp_pool = RV32_FP_REGS, .fp_pool_len = NUM_RV32_FP_REGS,
+    .fp_reclaim_reg = RV32_S0, .fp_omit = FP_OMIT_RV32_SMALL,
+    .callee_saved_gp_mask = REG_BIT(RV32_S0) | REG_BIT(RV32_S1) | REG_RANGE(RV32_GP(18), RV32_GP(27)),
+    .callee_saved_fp_mask = REG_BIT(RV32_FP(8)) | REG_BIT(RV32_FP(9)) | REG_RANGE(RV32_FP(18), RV32_FP(27)),
+    .call_clobber_mask = REG_BIT(RV32_RA) | REG_RANGE(RV32_T0, RV32_T2) | REG_RANGE(RV32_A0, RV32_A7) | REG_RANGE(RV32_T3, RV32_T6) |
         REG_RANGE(RV32_FP(0), RV32_FP(7)) | REG_RANGE(RV32_FP(10), RV32_FP(17)) | REG_RANGE(RV32_FP(28), RV32_FP(31)),
-    UINT64_MAX,
-    { RV32_SCRATCH_GP0, RV32_SCRATCH_GP1, RV32_SCRATCH_GP2 }, 3u,
-    { RV32_SCRATCH_FP0, RV32_SCRATCH_FP1, RV32_SCRATCH_FP2 },
-    RV32_SCRATCH_GP1, RV32_SCRATCH_GP0, RV32_SCRATCH_GP2, RV32_SCRATCH_FP2, RV32_SCRATCH_FP1,
-    IMM_LOAD_OP_SEXT32, MI_RV32_LI, FP_IMM_DIRECT_F64_ONLY, MI_RV32_LOAD_IMM_F64, MI_RV32_FMV_W_X,
-    4u, 0u, 8u, 1800u, 1800u,
-    8u, 2000u, true, true, false,
-    NULL, 0u
+    .valid_preg_mask = UINT64_MAX,
+    .gp_scratch = { RV32_SCRATCH_GP0, RV32_SCRATCH_GP1, RV32_SCRATCH_GP2 }, .gp_scratch_count = 3u,
+    .fp_scratch = { RV32_SCRATCH_FP0, RV32_SCRATCH_FP1, RV32_SCRATCH_FP2 },
+    .addr_tmp_gp = RV32_SCRATCH_GP1, .pcopy_cyc_gp = RV32_SCRATCH_GP0, .pcopy_slot_gp = RV32_SCRATCH_GP2,
+    .pcopy_cyc_fp = RV32_SCRATCH_FP2, .pcopy_slot_fp = RV32_SCRATCH_FP1,
+    .imm_kind = IMM_LOAD_OP_SEXT32, .imm_op = MI_RV32_LI,
+    .fp_imm_kind = FP_IMM_DIRECT_F64_ONLY, .fp_imm_op = MI_RV32_LOAD_IMM_F64, .g2f_op = MI_RV32_FMV_W_X,
+    .min_spill_size = 4u, .cs_fp_max_preserved_bytes = 8u,
+    .direct_slot_disp_max = 1800u, .direct_fp_slot_disp_max = 1800u, .prime_cs_prefix = 6u,
+    .imm_remat_rule = REMAT_IMM_RV, .sym_addr_remat_op = MI_RV32_SYM_ADDR,
+    .sym_addr_remat_use_max = 8u, .frame_addr_cost2_lim = 2000u,
+    .sym_addr_remat_cost2 = true, .preserve_hoisted_cost2_remat = true
 };
 
 static const ArchRegDesc DESC_RV32EC = {
-    RV32EC_GP_REGS, NUM_RV32EC_GP_REGS, NULL, 0u,
-    REG_BIT(RV32_S0) | REG_BIT(RV32_S1),
-    0u,
-    REG_BIT(RV32_RA) | REG_RANGE(RV32_T0, RV32_T2) | REG_RANGE(RV32_A0, RV32_A5),
-    REG_RANGE(0, 15),
-    { RV32_T0, RV32_T1, RV32_T2 }, 3u,
-    { MREG_NONE, MREG_NONE, MREG_NONE },
-    RV32_T1, RV32_T0, RV32_T2, MREG_NONE, MREG_NONE,
-    IMM_LOAD_OP_SEXT32, MI_RV32_LI, FP_IMM_G2F, MI_NOP, MI_NOP,
-    4u, 0u, 0u, 1950u, 0u,
-    8u, 2000u, true, false, false,
-    NULL, 0u
+    .gp_pool = RV32EC_GP_REGS, .gp_pool_len = NUM_RV32EC_GP_REGS,
+    .gp_pool_nofp = RV32EC_GP_REGS_S0, .gp_pool_nofp_len = NUM_RV32EC_GP_REGS_S0,
+    .fp_reclaim_reg = RV32_S0, .fp_omit = FP_OMIT_RV32_SMALL,
+    .callee_saved_gp_mask = REG_BIT(RV32_S0) | REG_BIT(RV32_S1),
+    .call_clobber_mask = REG_BIT(RV32_RA) | REG_RANGE(RV32_T0, RV32_T2) | REG_RANGE(RV32_A0, RV32_A5),
+    .valid_preg_mask = REG_RANGE(0, 15),
+    .gp_scratch = { RV32_T0, RV32_T1, RV32_T2 }, .gp_scratch_count = 3u,
+    .fp_scratch = { MREG_NONE, MREG_NONE, MREG_NONE },
+    .addr_tmp_gp = RV32_T1, .pcopy_cyc_gp = RV32_T0, .pcopy_slot_gp = RV32_T2,
+    .pcopy_cyc_fp = MREG_NONE, .pcopy_slot_fp = MREG_NONE,
+    .imm_kind = IMM_LOAD_OP_SEXT32, .imm_op = MI_RV32_LI,
+    .min_spill_size = 4u, .direct_slot_disp_max = 1950u,
+    .imm_remat_rule = REMAT_IMM_RV, .sym_addr_remat_op = MI_RV32_SYM_ADDR,
+    .sym_addr_remat_use_max = 8u, .frame_addr_cost2_lim = 2000u, .sym_addr_remat_cost2 = true
 };
 
 static const ArchRegDesc DESC_RV64 = {
-    RV32_GP_REGS, NUM_RV32_GP_REGS, RV32_FP_REGS, NUM_RV32_FP_REGS,
-    REG_BIT(RV32_S1) | REG_RANGE(RV32_GP(18), RV32_GP(27)),
-    REG_BIT(RV32_FP(8)) | REG_BIT(RV32_FP(9)) | REG_RANGE(RV32_FP(18), RV32_FP(27)),
-    REG_BIT(RV32_RA) | REG_RANGE(RV32_T0, RV32_T2) | REG_RANGE(RV32_A0, RV32_A7) | REG_RANGE(RV32_T3, RV32_T6) |
+    .gp_pool = RV32_GP_REGS, .gp_pool_len = NUM_RV32_GP_REGS,
+    .fp_pool = RV32_FP_REGS, .fp_pool_len = NUM_RV32_FP_REGS,
+    .fp_reclaim_reg = MREG_NONE,
+    .callee_saved_gp_mask = REG_BIT(RV32_S1) | REG_RANGE(RV32_GP(18), RV32_GP(27)),
+    .callee_saved_fp_mask = REG_BIT(RV32_FP(8)) | REG_BIT(RV32_FP(9)) | REG_RANGE(RV32_FP(18), RV32_FP(27)),
+    .call_clobber_mask = REG_BIT(RV32_RA) | REG_RANGE(RV32_T0, RV32_T2) | REG_RANGE(RV32_A0, RV32_A7) | REG_RANGE(RV32_T3, RV32_T6) |
         REG_RANGE(RV32_FP(0), RV32_FP(7)) | REG_RANGE(RV32_FP(10), RV32_FP(17)) | REG_RANGE(RV32_FP(28), RV32_FP(31)),
-    UINT64_MAX,
-    { RV32_SCRATCH_GP0, RV32_SCRATCH_GP1, RV32_SCRATCH_GP2 }, 3u,
-    { RV32_SCRATCH_FP0, RV32_SCRATCH_FP1, RV32_SCRATCH_FP2 },
-    RV32_SCRATCH_GP1, RV32_SCRATCH_GP0, RV32_SCRATCH_GP2, RV32_SCRATCH_FP2, RV32_SCRATCH_FP1,
-    IMM_LOAD_OP_SEXT32_64, MI_RV32_LI, FP_IMM_G2F, MI_NOP, MI_RV32_FMV_W_X,
-    4u, 0u, 8u, 1700u, 1700u,
-    8u, 0u, true, true, true,
-    NULL, 0u
+    .valid_preg_mask = UINT64_MAX,
+    .gp_scratch = { RV32_SCRATCH_GP0, RV32_SCRATCH_GP1, RV32_SCRATCH_GP2 }, .gp_scratch_count = 3u,
+    .fp_scratch = { RV32_SCRATCH_FP0, RV32_SCRATCH_FP1, RV32_SCRATCH_FP2 },
+    .addr_tmp_gp = RV32_SCRATCH_GP1, .pcopy_cyc_gp = RV32_SCRATCH_GP0, .pcopy_slot_gp = RV32_SCRATCH_GP2,
+    .pcopy_cyc_fp = RV32_SCRATCH_FP2, .pcopy_slot_fp = RV32_SCRATCH_FP1,
+    .imm_kind = IMM_LOAD_OP_SEXT32_64, .imm_op = MI_RV32_LI, .g2f_op = MI_RV32_FMV_W_X,
+    .min_spill_size = 4u, .cs_fp_max_preserved_bytes = 8u,
+    .direct_slot_disp_max = 1700u, .direct_fp_slot_disp_max = 1700u, .prime_cs_prefix = 6u,
+    .imm_remat_rule = REMAT_IMM_RV, .sym_addr_remat_op = MI_RV32_SYM_ADDR,
+    .sym_addr_remat_use_max = 8u, .sym_addr_remat_cost2 = true,
+    .preserve_hoisted_cost2_remat = true, .allow_cold_call_split = true
 };
 
 static const ArchRegDesc DESC_LOONGARCH64 = {
-    LA64_GP_REGS, NUM_LA64_GP_REGS, LA64_FP_REGS, NUM_LA64_FP_REGS,
-    REG_BIT(RV32_S1) | REG_RANGE(RV32_GP(18), RV32_GP(25)),
-    REG_BIT(RV32_FP(8)) | REG_BIT(RV32_FP(9)) | REG_RANGE(RV32_FP(18), RV32_FP(23)),
-    REG_BIT(RV32_RA) | REG_RANGE(RV32_T0, RV32_T2) | REG_RANGE(RV32_A0, RV32_A7) | REG_RANGE(RV32_T3, RV32_T6) |
+    .gp_pool = LA64_GP_REGS, .gp_pool_len = NUM_LA64_GP_REGS,
+    .fp_pool = LA64_FP_REGS, .fp_pool_len = NUM_LA64_FP_REGS,
+    .fp_reclaim_reg = MREG_NONE,
+    .callee_saved_gp_mask = REG_BIT(RV32_S1) | REG_RANGE(RV32_GP(18), RV32_GP(25)),
+    .callee_saved_fp_mask = REG_BIT(RV32_FP(8)) | REG_BIT(RV32_FP(9)) | REG_RANGE(RV32_FP(18), RV32_FP(23)),
+    .call_clobber_mask = REG_BIT(RV32_RA) | REG_RANGE(RV32_T0, RV32_T2) | REG_RANGE(RV32_A0, RV32_A7) | REG_RANGE(RV32_T3, RV32_T6) |
         REG_RANGE(RV32_FP(0), RV32_FP(7)) | REG_RANGE(RV32_FP(10), RV32_FP(17)) | REG_RANGE(RV32_FP(28), RV32_FP(31)),
-    UINT64_MAX,
-    { RV32_SCRATCH_GP0, RV32_SCRATCH_GP1, RV32_SCRATCH_GP2 }, 3u,
-    { RV32_SCRATCH_FP0, RV32_SCRATCH_FP1, RV32_SCRATCH_FP2 },
-    RV32_SCRATCH_GP1, RV32_SCRATCH_GP0, RV32_SCRATCH_GP2, RV32_SCRATCH_FP2, RV32_SCRATCH_FP1,
-    IMM_LOAD_OP_SEXT32_64, MI_RV32_LI, FP_IMM_G2F, MI_NOP, MI_RV32_FMV_W_X,
-    4u, 0u, 8u, 1700u, 1700u,
-    0u, 0u, true, true, true,
-    NULL, 0u
+    .valid_preg_mask = UINT64_MAX,
+    .gp_scratch = { RV32_SCRATCH_GP0, RV32_SCRATCH_GP1, RV32_SCRATCH_GP2 }, .gp_scratch_count = 3u,
+    .fp_scratch = { RV32_SCRATCH_FP0, RV32_SCRATCH_FP1, RV32_SCRATCH_FP2 },
+    .addr_tmp_gp = RV32_SCRATCH_GP1, .pcopy_cyc_gp = RV32_SCRATCH_GP0, .pcopy_slot_gp = RV32_SCRATCH_GP2,
+    .pcopy_cyc_fp = RV32_SCRATCH_FP2, .pcopy_slot_fp = RV32_SCRATCH_FP1,
+    .imm_kind = IMM_LOAD_OP_SEXT32_64, .imm_op = MI_RV32_LI, .g2f_op = MI_RV32_FMV_W_X,
+    .min_spill_size = 4u, .cs_fp_max_preserved_bytes = 8u,
+    .direct_slot_disp_max = 1700u, .direct_fp_slot_disp_max = 1700u,
+    .imm_remat_rule = REMAT_IMM_S12,
+    .sym_addr_remat_cost2 = true, .preserve_hoisted_cost2_remat = true, .allow_cold_call_split = true
 };
 
 static const ArchRegDesc DESC_PPC32 = {
-    PPC_GP_REGS, NUM_PPC_GP_REGS, PPC_FP_REGS, NUM_PPC_FP_REGS,
-    REG_RANGE(PPC_GP(14), PPC_GP(30)),
-    REG_RANGE(PPC_FP(14), PPC_FP(31)),
-    REG_BIT(PPC_R0) | REG_RANGE(PPC_R3, PPC_R12) | REG_RANGE(PPC_FP(0), PPC_FP(13)),
-    UINT64_MAX,
-    { PPC_SCRATCH_GP0, PPC_SCRATCH_GP1, PPC_SCRATCH_GP2 }, 3u,
-    { PPC_SCRATCH_FP0, PPC_SCRATCH_FP1, PPC_SCRATCH_FP2 },
-    PPC_SCRATCH_GP1, PPC_SCRATCH_GP0, PPC_SCRATCH_GP1, PPC_SCRATCH_FP2, PPC_SCRATCH_FP1,
-    IMM_LOAD_OP_SEXT32, MI_PPC_LI, FP_IMM_DIRECT, MI_PPC_LOAD_IMM_FP, MI_NOP,
-    4u, 0u, 8u, 32000u, 32000u,
-    0u, 0u, false, true, false,
-    NULL, 0u
-};
-
-static const ArchRegDesc DESC_PPC32_NOFP = {
-    PPC_GP_REGS_NOFP, NUM_PPC_GP_REGS_NOFP, PPC_FP_REGS, NUM_PPC_FP_REGS,
-    REG_RANGE(PPC_GP(14), PPC_FP_REG),
-    REG_RANGE(PPC_FP(14), PPC_FP(31)),
-    REG_BIT(PPC_R0) | REG_RANGE(PPC_R3, PPC_R12) | REG_RANGE(PPC_FP(0), PPC_FP(13)),
-    UINT64_MAX,
-    { PPC_SCRATCH_GP0, PPC_SCRATCH_GP1, PPC_SCRATCH_GP2 }, 3u,
-    { PPC_SCRATCH_FP0, PPC_SCRATCH_FP1, PPC_SCRATCH_FP2 },
-    PPC_SCRATCH_GP1, PPC_SCRATCH_GP0, PPC_SCRATCH_GP1, PPC_SCRATCH_FP2, PPC_SCRATCH_FP1,
-    IMM_LOAD_OP_SEXT32, MI_PPC_LI, FP_IMM_DIRECT, MI_PPC_LOAD_IMM_FP, MI_NOP,
-    4u, 0u, 8u, 32000u, 32000u,
-    0u, 0u, false, true, false,
-    NULL, 0u
+    .gp_pool = PPC_GP_REGS, .gp_pool_len = NUM_PPC_GP_REGS,
+    .fp_pool = PPC_FP_REGS, .fp_pool_len = NUM_PPC_FP_REGS,
+    .fp_reclaim_reg = PPC_FP_REG, .fp_omit = FP_OMIT_PPC,
+    .callee_saved_gp_mask = REG_RANGE(PPC_GP(14), PPC_GP(30)),
+    .callee_saved_fp_mask = REG_RANGE(PPC_FP(14), PPC_FP(31)),
+    .call_clobber_mask = REG_BIT(PPC_R0) | REG_RANGE(PPC_R3, PPC_R12) | REG_RANGE(PPC_FP(0), PPC_FP(13)),
+    .valid_preg_mask = UINT64_MAX,
+    .gp_scratch = { PPC_SCRATCH_GP0, PPC_SCRATCH_GP1, PPC_SCRATCH_GP2 }, .gp_scratch_count = 3u,
+    .fp_scratch = { PPC_SCRATCH_FP0, PPC_SCRATCH_FP1, PPC_SCRATCH_FP2 },
+    .addr_tmp_gp = PPC_SCRATCH_GP1, .pcopy_cyc_gp = PPC_SCRATCH_GP0, .pcopy_slot_gp = PPC_SCRATCH_GP1,
+    .pcopy_cyc_fp = PPC_SCRATCH_FP2, .pcopy_slot_fp = PPC_SCRATCH_FP1,
+    .imm_kind = IMM_LOAD_OP_SEXT32, .imm_op = MI_PPC_LI, .fp_imm_kind = FP_IMM_DIRECT, .fp_imm_op = MI_PPC_LOAD_IMM_FP,
+    .min_spill_size = 4u, .cs_fp_max_preserved_bytes = 8u,
+    .direct_slot_disp_max = 32000u, .direct_fp_slot_disp_max = 32000u,
+    .imm_remat_rule = REMAT_IMM_PPC, .preserve_hoisted_cost2_remat = true
 };
 
 static const ArchRegDesc DESC_PPC64 = {
-    PPC_GP_REGS, NUM_PPC_GP_REGS, PPC64_FP_REGS, NUM_PPC64_FP_REGS,
-    REG_RANGE(PPC_GP(14), PPC_GP(30)),
-    REG_RANGE(PPC_FP(14), PPC_FP(31)),
-    REG_BIT(PPC_R0) | REG_RANGE(PPC_R3, PPC_R12) | REG_RANGE(PPC_FP(0), PPC_FP(13)),
-    UINT64_MAX,
-    { PPC_SCRATCH_GP0, PPC_SCRATCH_GP1, PPC_SCRATCH_GP2 }, 3u,
-    { PPC64_SCRATCH_FP0, PPC64_SCRATCH_FP1, PPC64_SCRATCH_FP2 },
-    PPC_SCRATCH_GP1, PPC_SCRATCH_GP0, PPC_SCRATCH_GP1, PPC64_SCRATCH_FP2, PPC64_SCRATCH_FP1,
-    IMM_LOAD_OP_SEXT32_64, MI_PPC_LI, FP_IMM_DIRECT, MI_PPC_LOAD_IMM_FP, MI_NOP,
-    4u, 0u, 8u, 32000u, 32000u,
-    0u, 0u, false, true, true,
-    NULL, 0u
-};
-
-static const ArchRegDesc DESC_PPC64_NOFP = {
-    PPC_GP_REGS_NOFP, NUM_PPC_GP_REGS_NOFP, PPC64_FP_REGS, NUM_PPC64_FP_REGS,
-    REG_RANGE(PPC_GP(14), PPC_FP_REG),
-    REG_RANGE(PPC_FP(14), PPC_FP(31)),
-    REG_BIT(PPC_R0) | REG_RANGE(PPC_R3, PPC_R12) | REG_RANGE(PPC_FP(0), PPC_FP(13)),
-    UINT64_MAX,
-    { PPC_SCRATCH_GP0, PPC_SCRATCH_GP1, PPC_SCRATCH_GP2 }, 3u,
-    { PPC64_SCRATCH_FP0, PPC64_SCRATCH_FP1, PPC64_SCRATCH_FP2 },
-    PPC_SCRATCH_GP1, PPC_SCRATCH_GP0, PPC_SCRATCH_GP1, PPC64_SCRATCH_FP2, PPC64_SCRATCH_FP1,
-    IMM_LOAD_OP_SEXT32_64, MI_PPC_LI, FP_IMM_DIRECT, MI_PPC_LOAD_IMM_FP, MI_NOP,
-    4u, 0u, 8u, 32000u, 32000u,
-    0u, 0u, false, true, true,
-    NULL, 0u
+    .gp_pool = PPC_GP_REGS, .gp_pool_len = NUM_PPC_GP_REGS,
+    .fp_pool = PPC64_FP_REGS, .fp_pool_len = NUM_PPC64_FP_REGS,
+    .fp_reclaim_reg = PPC_FP_REG, .fp_omit = FP_OMIT_PPC,
+    .callee_saved_gp_mask = REG_RANGE(PPC_GP(14), PPC_GP(30)),
+    .callee_saved_fp_mask = REG_RANGE(PPC_FP(14), PPC_FP(31)),
+    .call_clobber_mask = REG_BIT(PPC_R0) | REG_RANGE(PPC_R3, PPC_R12) | REG_RANGE(PPC_FP(0), PPC_FP(13)),
+    .valid_preg_mask = UINT64_MAX,
+    .gp_scratch = { PPC_SCRATCH_GP0, PPC_SCRATCH_GP1, PPC_SCRATCH_GP2 }, .gp_scratch_count = 3u,
+    .fp_scratch = { PPC64_SCRATCH_FP0, PPC64_SCRATCH_FP1, PPC64_SCRATCH_FP2 },
+    .addr_tmp_gp = PPC_SCRATCH_GP1, .pcopy_cyc_gp = PPC_SCRATCH_GP0, .pcopy_slot_gp = PPC_SCRATCH_GP1,
+    .pcopy_cyc_fp = PPC64_SCRATCH_FP2, .pcopy_slot_fp = PPC64_SCRATCH_FP1,
+    .imm_kind = IMM_LOAD_OP_SEXT32_64, .imm_op = MI_PPC_LI, .fp_imm_kind = FP_IMM_DIRECT, .fp_imm_op = MI_PPC_LOAD_IMM_FP,
+    .min_spill_size = 4u, .min_gp_spill_bytes = 8u, .cs_fp_max_preserved_bytes = 8u,
+    .direct_slot_disp_max = 32000u, .direct_fp_slot_disp_max = 32000u, .slot_direct_flags = SLOT_DIR_NO_FP_VEC16,
+    .imm_remat_rule = REMAT_IMM_PPC, .preserve_hoisted_cost2_remat = true, .allow_cold_call_split = true
 };
 
 static const ArchRegDesc DESC_AVR = {
-    AVR_GP_REGS, NUM_AVR_GP_REGS, NULL, 0u,
-    REG_RANGE(AVR_PAIR(1), AVR_PAIR(8)),
-    0u,
-    REG_BIT(AVR_R0R1) | REG_RANGE(AVR_R18R19, AVR_R24R25) | REG_BIT(AVR_X) | REG_BIT(AVR_Z),
-    REG_RANGE(0, 15),
-    { AVR_SCRATCH_GP0, AVR_SCRATCH_GP1, AVR_SCRATCH_GP2 }, 3u,
-    { MREG_NONE, MREG_NONE, MREG_NONE },
-    AVR_SCRATCH_GP1, AVR_SCRATCH_GP0, AVR_SCRATCH_GP1, MREG_NONE, MREG_NONE,
-    IMM_LOAD_OP_U16, MI_AVR_LI, FP_IMM_G2F, MI_NOP, MI_NOP,
-    2u, 1u, 0u, 60u, 0u,
-    0u, 0u, false, false, false,
-    NULL, 0u
+    .gp_pool = AVR_GP_REGS, .gp_pool_len = NUM_AVR_GP_REGS, .fp_reclaim_reg = MREG_NONE,
+    .callee_saved_gp_mask = REG_RANGE(AVR_PAIR(1), AVR_PAIR(8)),
+    .call_clobber_mask = REG_BIT(AVR_R0R1) | REG_RANGE(AVR_R18R19, AVR_R24R25) | REG_BIT(AVR_X) | REG_BIT(AVR_Z),
+    .valid_preg_mask = REG_RANGE(0, 15),
+    .gp_scratch = { AVR_SCRATCH_GP0, AVR_SCRATCH_GP1, AVR_SCRATCH_GP2 }, .gp_scratch_count = 3u,
+    .fp_scratch = { MREG_NONE, MREG_NONE, MREG_NONE },
+    .addr_tmp_gp = AVR_SCRATCH_GP1, .pcopy_cyc_gp = AVR_SCRATCH_GP0, .pcopy_slot_gp = AVR_SCRATCH_GP1,
+    .pcopy_cyc_fp = MREG_NONE, .pcopy_slot_fp = MREG_NONE,
+    .imm_kind = IMM_LOAD_OP_U16, .imm_op = MI_AVR_LI,
+    .min_spill_size = 2u, .fixed_spill_align = 1u, .direct_slot_disp_max = 60u,
+    .imm_remat_rule = REMAT_IMM_ANY
 };
 
 static const ArchRegDesc DESC_MSP430 = {
-    MSP_GP_REGS, NUM_MSP_GP_REGS, NULL, 0u,
-    REG_RANGE(MSP_R5, MSP_R10),
-    0u,
-    REG_RANGE(MSP_R11, MSP_R15),
-    REG_RANGE(0, 15),
-    { MSP_SCRATCH_GP0, MSP_SCRATCH_GP1, MSP_SCRATCH_GP2 }, 3u,
-    { MREG_NONE, MREG_NONE, MREG_NONE },
-    MSP_SCRATCH_GP1, MSP_SCRATCH_GP0, MSP_SCRATCH_GP1, MREG_NONE, MREG_NONE,
-    IMM_LOAD_OP_U16, MI_AVR_LI, FP_IMM_G2F, MI_NOP, MI_NOP,
-    2u, 2u, 0u, UINT32_MAX, 0u,
-    0u, 0u, false, false, false,
-    NULL, 0u
+    .gp_pool = MSP_GP_REGS, .gp_pool_len = NUM_MSP_GP_REGS, .fp_reclaim_reg = MREG_NONE,
+    .callee_saved_gp_mask = REG_RANGE(MSP_R5, MSP_R10),
+    .call_clobber_mask = REG_RANGE(MSP_R11, MSP_R15),
+    .valid_preg_mask = REG_RANGE(0, 15),
+    .gp_scratch = { MSP_SCRATCH_GP0, MSP_SCRATCH_GP1, MSP_SCRATCH_GP2 }, .gp_scratch_count = 3u,
+    .fp_scratch = { MREG_NONE, MREG_NONE, MREG_NONE },
+    .addr_tmp_gp = MSP_SCRATCH_GP1, .pcopy_cyc_gp = MSP_SCRATCH_GP0, .pcopy_slot_gp = MSP_SCRATCH_GP1,
+    .pcopy_cyc_fp = MREG_NONE, .pcopy_slot_fp = MREG_NONE,
+    .imm_kind = IMM_LOAD_OP_U16, .imm_op = MI_AVR_LI,
+    .min_spill_size = 2u, .fixed_spill_align = 2u, .direct_slot_disp_max = UINT32_MAX,
+    .imm_remat_rule = REMAT_IMM_ANY
 };
 
 static const ArchRegDesc DESC_M68K = {
-    M68K_GP_REGS, NUM_M68K_GP_REGS, M68K_FP_REGS, NUM_M68K_FP_REGS,
-    REG_RANGE(M68K_D2, M68K_D7),
-    REG_RANGE(M68K_FP(2), M68K_FP(7)),
-    REG_BIT(M68K_D0) | REG_BIT(M68K_D1) | REG_BIT(M68K_A0) | REG_BIT(M68K_A1) |
+    .gp_pool = M68K_GP_REGS, .gp_pool_len = NUM_M68K_GP_REGS,
+    .fp_pool = M68K_FP_REGS, .fp_pool_len = NUM_M68K_FP_REGS, .fp_reclaim_reg = MREG_NONE,
+    .callee_saved_gp_mask = REG_RANGE(M68K_D2, M68K_D7),
+    .callee_saved_fp_mask = REG_RANGE(M68K_FP(2), M68K_FP(7)),
+    .call_clobber_mask = REG_BIT(M68K_D0) | REG_BIT(M68K_D1) | REG_BIT(M68K_A0) | REG_BIT(M68K_A1) |
         REG_BIT(M68K_FP(0)) | REG_BIT(M68K_FP(1)),
-    REG_RANGE(0, 15) | REG_RANGE(32, 39),
-    { M68K_SCRATCH_GP0, M68K_SCRATCH_GP1, M68K_SCRATCH_GP2 }, 3u,
-    { M68K_SCRATCH_FP0, M68K_SCRATCH_FP1, M68K_SCRATCH_FP2 },
-    M68K_SCRATCH_GP1, M68K_SCRATCH_GP0, M68K_SCRATCH_GP1, M68K_SCRATCH_FP2, M68K_SCRATCH_FP1,
-    IMM_LOAD_OP_SEXT32, MI_T2_LI, FP_IMM_DIRECT, MI_T2_LOAD_IMM_FP, MI_NOP,
-    4u, 0u, 8u, 32000u, 32000u,
-    0u, 0u, false, false, false,
-    NULL, 0u
+    .valid_preg_mask = REG_RANGE(0, 15) | REG_RANGE(32, 39),
+    .gp_scratch = { M68K_SCRATCH_GP0, M68K_SCRATCH_GP1, M68K_SCRATCH_GP2 }, .gp_scratch_count = 3u,
+    .fp_scratch = { M68K_SCRATCH_FP0, M68K_SCRATCH_FP1, M68K_SCRATCH_FP2 },
+    .addr_tmp_gp = M68K_SCRATCH_GP1, .pcopy_cyc_gp = M68K_SCRATCH_GP0, .pcopy_slot_gp = M68K_SCRATCH_GP1,
+    .pcopy_cyc_fp = M68K_SCRATCH_FP2, .pcopy_slot_fp = M68K_SCRATCH_FP1,
+    .imm_kind = IMM_LOAD_OP_SEXT32, .imm_op = MI_T2_LI, .fp_imm_kind = FP_IMM_DIRECT, .fp_imm_op = MI_T2_LOAD_IMM_FP,
+    .min_spill_size = 4u, .cs_fp_max_preserved_bytes = 8u,
+    .direct_slot_disp_max = 32000u, .direct_fp_slot_disp_max = 32000u,
+    .imm_remat_rule = REMAT_IMM_ANY
 };
 
 static const ArchRegDesc DESC_SPARC32 = {
-    SPARC_GP_REGS, NUM_SPARC_GP_REGS, SPARC_FP_REGS, NUM_SPARC_FP_REGS,
-    0u, /* Register windows save %l* and %i* automatically via save/restore */
-    0u,
-    REG_RANGE(SPARC_G1, SPARC_G4) | REG_RANGE(SPARC_O(0), SPARC_O(5)) | REG_BIT(SPARC_O7) |
+    .gp_pool = SPARC_GP_REGS, .gp_pool_len = NUM_SPARC_GP_REGS,
+    .fp_pool = SPARC_FP_REGS, .fp_pool_len = NUM_SPARC_FP_REGS, .fp_reclaim_reg = MREG_NONE,
+    .call_clobber_mask = REG_RANGE(SPARC_G1, SPARC_G4) | REG_RANGE(SPARC_O(0), SPARC_O(5)) | REG_BIT(SPARC_O7) |
         REG_EVEN_MASK(SPARC_F(0), SPARC_F(30)),
-    UINT64_MAX,
-    { SPARC_SCRATCH_GP0, SPARC_SCRATCH_GP1, SPARC_SCRATCH_GP2 }, 3u,
-    { SPARC_SCRATCH_FP0, SPARC_SCRATCH_FP1, SPARC_SCRATCH_FP2 },
-    SPARC_SCRATCH_GP1, SPARC_SCRATCH_GP0, SPARC_SCRATCH_GP1, SPARC_SCRATCH_FP2, SPARC_SCRATCH_FP1,
-    IMM_LOAD_OP_SEXT32, MI_T2_LI, FP_IMM_DIRECT, MI_T2_LOAD_IMM_FP, MI_NOP,
-    4u, 0u, 0u, 3900u, 3900u,
-    0u, 0u, false, true, false,
-    NULL, 0u
+    .valid_preg_mask = UINT64_MAX,
+    .gp_scratch = { SPARC_SCRATCH_GP0, SPARC_SCRATCH_GP1, SPARC_SCRATCH_GP2 }, .gp_scratch_count = 3u,
+    .fp_scratch = { SPARC_SCRATCH_FP0, SPARC_SCRATCH_FP1, SPARC_SCRATCH_FP2 },
+    .addr_tmp_gp = SPARC_SCRATCH_GP1, .pcopy_cyc_gp = SPARC_SCRATCH_GP0, .pcopy_slot_gp = SPARC_SCRATCH_GP1,
+    .pcopy_cyc_fp = SPARC_SCRATCH_FP2, .pcopy_slot_fp = SPARC_SCRATCH_FP1,
+    .imm_kind = IMM_LOAD_OP_SEXT32, .imm_op = MI_T2_LI, .fp_imm_kind = FP_IMM_DIRECT, .fp_imm_op = MI_T2_LOAD_IMM_FP,
+    .min_spill_size = 4u, .direct_slot_disp_max = 3900u, .direct_fp_slot_disp_max = 3900u,
+    .fp_alias_mode = FP_ALIAS_EVEN_PAIR,
+    .imm_remat_rule = REMAT_IMM_SPARC32, .preserve_hoisted_cost2_remat = true
 };
 
 static const ArchRegDesc DESC_SPARC64 = {
-    SPARC_GP_REGS, NUM_SPARC_GP_REGS, SPARC_FP_REGS, NUM_SPARC_FP_REGS,
-    0u,
-    0u,
-    REG_RANGE(SPARC_G1, SPARC_G4) | REG_RANGE(SPARC_O(0), SPARC_O(5)) | REG_BIT(SPARC_O7) |
+    .gp_pool = SPARC_GP_REGS, .gp_pool_len = NUM_SPARC_GP_REGS,
+    .fp_pool = SPARC_FP_REGS, .fp_pool_len = NUM_SPARC_FP_REGS, .fp_reclaim_reg = MREG_NONE,
+    .call_clobber_mask = REG_RANGE(SPARC_G1, SPARC_G4) | REG_RANGE(SPARC_O(0), SPARC_O(5)) | REG_BIT(SPARC_O7) |
         REG_EVEN_MASK(SPARC_F(0), SPARC_F(30)),
-    UINT64_MAX,
-    { SPARC_SCRATCH_GP0, SPARC_SCRATCH_GP1, SPARC_SCRATCH_GP2 }, 3u,
-    { SPARC_SCRATCH_FP0, SPARC_SCRATCH_FP1, SPARC_SCRATCH_FP2 },
-    SPARC_SCRATCH_GP1, SPARC_SCRATCH_GP0, SPARC_SCRATCH_GP1, SPARC_SCRATCH_FP2, SPARC_SCRATCH_FP1,
-    IMM_LOAD_OP_SEXT32_64, MI_T2_LI, FP_IMM_DIRECT, MI_T2_LOAD_IMM_FP, MI_NOP,
-    4u, 0u, 0u, 1800u, 1800u,
-    0u, 0u, false, true, true,
-    NULL, 0u
+    .valid_preg_mask = UINT64_MAX,
+    .gp_scratch = { SPARC_SCRATCH_GP0, SPARC_SCRATCH_GP1, SPARC_SCRATCH_GP2 }, .gp_scratch_count = 3u,
+    .fp_scratch = { SPARC_SCRATCH_FP0, SPARC_SCRATCH_FP1, SPARC_SCRATCH_FP2 },
+    .addr_tmp_gp = SPARC_SCRATCH_GP1, .pcopy_cyc_gp = SPARC_SCRATCH_GP0, .pcopy_slot_gp = SPARC_SCRATCH_GP1,
+    .pcopy_cyc_fp = SPARC_SCRATCH_FP2, .pcopy_slot_fp = SPARC_SCRATCH_FP1,
+    .imm_kind = IMM_LOAD_OP_SEXT32_64, .imm_op = MI_T2_LI, .fp_imm_kind = FP_IMM_DIRECT, .fp_imm_op = MI_T2_LOAD_IMM_FP,
+    .min_spill_size = 4u, .direct_slot_disp_max = 1800u, .direct_fp_slot_disp_max = 1800u,
+    .fp_alias_mode = FP_ALIAS_EVEN_PAIR,
+    .imm_remat_rule = REMAT_IMM_SPARC64, .preserve_hoisted_cost2_remat = true, .allow_cold_call_split = true
 };
 
 static const ArchRegDesc DESC_MIPS32 = {
-    MIPS32_GP_REGS, NUM_MIPS32_GP_REGS, MIPS32_FP_REGS, NUM_MIPS32_FP_REGS,
-    REG_RANGE(MIPS_GP(16), MIPS_GP(23)),
-    REG_RANGE(MIPS_FP(20), MIPS_FP(30)),
-    REG_BIT(MIPS_AT) | REG_RANGE(MIPS_V0, MIPS_SCRATCH_GP1) | REG_BIT(MIPS_T8) | REG_BIT(MIPS_T9) |
+    .gp_pool = MIPS32_GP_REGS, .gp_pool_len = NUM_MIPS32_GP_REGS,
+    .fp_pool = MIPS32_FP_REGS, .fp_pool_len = NUM_MIPS32_FP_REGS, .fp_reclaim_reg = MREG_NONE,
+    .callee_saved_gp_mask = REG_RANGE(MIPS_GP(16), MIPS_GP(23)),
+    .callee_saved_fp_mask = REG_RANGE(MIPS_FP(20), MIPS_FP(30)),
+    .call_clobber_mask = REG_BIT(MIPS_AT) | REG_RANGE(MIPS_V0, MIPS_SCRATCH_GP1) | REG_BIT(MIPS_T8) | REG_BIT(MIPS_T9) |
         REG_BIT(MIPS_RA) | REG_EVEN_MASK(MIPS_FP(0), MIPS_FP(18)),
-    UINT64_MAX,
-    { MIPS_SCRATCH_GP0, MIPS_SCRATCH_GP1, MIPS_SCRATCH_GP2 }, 3u,
-    { MIPS_SCRATCH_FP0, MIPS_SCRATCH_FP1, MIPS_SCRATCH_FP2 },
-    MIPS_SCRATCH_GP1, MIPS_SCRATCH_GP0, MIPS_SCRATCH_GP1, MIPS_SCRATCH_FP2, MIPS_SCRATCH_FP1,
-    IMM_LOAD_OP_SEXT32, MI_RV32_LI, FP_IMM_DIRECT_F64_ONLY, MI_RV32_LOAD_IMM_F64, MI_RV32_FMV_W_X,
-    4u, 0u, 8u, 32000u, 32000u,
-    0u, 0u, false, true, false,
-    NULL, 0u
+    .valid_preg_mask = UINT64_MAX,
+    .gp_scratch = { MIPS_SCRATCH_GP0, MIPS_SCRATCH_GP1, MIPS_SCRATCH_GP2 }, .gp_scratch_count = 3u,
+    .fp_scratch = { MIPS_SCRATCH_FP0, MIPS_SCRATCH_FP1, MIPS_SCRATCH_FP2 },
+    .addr_tmp_gp = MIPS_SCRATCH_GP1, .pcopy_cyc_gp = MIPS_SCRATCH_GP0, .pcopy_slot_gp = MIPS_SCRATCH_GP1,
+    .pcopy_cyc_fp = MIPS_SCRATCH_FP2, .pcopy_slot_fp = MIPS_SCRATCH_FP1,
+    .imm_kind = IMM_LOAD_OP_SEXT32, .imm_op = MI_RV32_LI,
+    .fp_imm_kind = FP_IMM_DIRECT_F64_ONLY, .fp_imm_op = MI_RV32_LOAD_IMM_F64, .g2f_op = MI_RV32_FMV_W_X,
+    .min_spill_size = 4u, .cs_fp_max_preserved_bytes = 8u,
+    .direct_slot_disp_max = 32000u, .direct_fp_slot_disp_max = 32000u,
+    .fp_alias_mode = FP_ALIAS_EVEN_PAIR,
+    .imm_remat_rule = REMAT_IMM_MIPS, .preserve_hoisted_cost2_remat = true
 };
 
 static const ArchRegDesc DESC_MIPS64 = {
-    MIPS32_GP_REGS, NUM_MIPS32_GP_REGS, MIPS64_FP_REGS, NUM_MIPS64_FP_REGS,
-    REG_RANGE(MIPS_GP(16), MIPS_GP(23)),
-    REG_RANGE(MIPS_FP(24), MIPS_FP(31)),
-    REG_BIT(MIPS_AT) | REG_RANGE(MIPS_V0, MIPS_SCRATCH_GP1) | REG_BIT(MIPS_T8) | REG_BIT(MIPS_T9) |
+    .gp_pool = MIPS32_GP_REGS, .gp_pool_len = NUM_MIPS32_GP_REGS,
+    .fp_pool = MIPS64_FP_REGS, .fp_pool_len = NUM_MIPS64_FP_REGS,
+    .fp_reclaim_reg = MIPS_FP_REG, .fp_omit = FP_OMIT_MIPS64,
+    .callee_saved_gp_mask = REG_RANGE(MIPS_GP(16), MIPS_GP(23)),
+    .callee_saved_fp_mask = REG_RANGE(MIPS_FP(24), MIPS_FP(31)),
+    .call_clobber_mask = REG_BIT(MIPS_AT) | REG_RANGE(MIPS_V0, MIPS_SCRATCH_GP1) | REG_BIT(MIPS_T8) | REG_BIT(MIPS_T9) |
         REG_BIT(MIPS_RA) | REG_RANGE(MIPS_FP(0), MIPS_FP(23)),
-    UINT64_MAX,
-    { MIPS_SCRATCH_GP0, MIPS_SCRATCH_GP1, MIPS_SCRATCH_GP2 }, 3u,
-    { MIPS64_SCRATCH_FP0, MIPS64_SCRATCH_FP1, MIPS64_SCRATCH_FP2 },
-    MIPS_SCRATCH_GP1, MIPS_SCRATCH_GP0, MIPS_SCRATCH_GP1, MIPS64_SCRATCH_FP2, MIPS64_SCRATCH_FP1,
-    IMM_LOAD_OP_SEXT32_64, MI_RV32_LI, FP_IMM_G2F, MI_NOP, MI_RV32_FMV_W_X,
-    4u, 0u, 8u, 32000u, 3700u,
-    0u, 0u, false, true, true,
-    NULL, 0u
-};
-
-static const ArchRegDesc DESC_MIPS64_NOFP = {
-    MIPS64_GP_REGS_NOFP, NUM_MIPS64_GP_REGS_NOFP, MIPS64_FP_REGS, NUM_MIPS64_FP_REGS,
-    REG_RANGE(MIPS_GP(16), MIPS_GP(23)) | REG_BIT(MIPS_FP_REG),
-    REG_RANGE(MIPS_FP(24), MIPS_FP(31)),
-    REG_BIT(MIPS_AT) | REG_RANGE(MIPS_V0, MIPS_SCRATCH_GP1) | REG_BIT(MIPS_T8) | REG_BIT(MIPS_T9) |
-        REG_BIT(MIPS_RA) | REG_RANGE(MIPS_FP(0), MIPS_FP(23)),
-    UINT64_MAX,
-    { MIPS_SCRATCH_GP0, MIPS_SCRATCH_GP1, MIPS_SCRATCH_GP2 }, 3u,
-    { MIPS64_SCRATCH_FP0, MIPS64_SCRATCH_FP1, MIPS64_SCRATCH_FP2 },
-    MIPS_SCRATCH_GP1, MIPS_SCRATCH_GP0, MIPS_SCRATCH_GP1, MIPS64_SCRATCH_FP2, MIPS64_SCRATCH_FP1,
-    IMM_LOAD_OP_SEXT32_64, MI_RV32_LI, FP_IMM_G2F, MI_NOP, MI_RV32_FMV_W_X,
-    4u, 0u, 8u, 32000u, 3700u,
-    0u, 0u, false, true, true,
-    NULL, 0u
+    .valid_preg_mask = UINT64_MAX,
+    .gp_scratch = { MIPS_SCRATCH_GP0, MIPS_SCRATCH_GP1, MIPS_SCRATCH_GP2 }, .gp_scratch_count = 3u,
+    .fp_scratch = { MIPS64_SCRATCH_FP0, MIPS64_SCRATCH_FP1, MIPS64_SCRATCH_FP2 },
+    .addr_tmp_gp = MIPS_SCRATCH_GP1, .pcopy_cyc_gp = MIPS_SCRATCH_GP0, .pcopy_slot_gp = MIPS_SCRATCH_GP1,
+    .pcopy_cyc_fp = MIPS64_SCRATCH_FP2, .pcopy_slot_fp = MIPS64_SCRATCH_FP1,
+    .imm_kind = IMM_LOAD_OP_SEXT32_64, .imm_op = MI_RV32_LI, .g2f_op = MI_RV32_FMV_W_X,
+    .min_spill_size = 4u, .cs_fp_max_preserved_bytes = 8u,
+    .direct_slot_disp_max = 32000u, .direct_fp_slot_disp_max = 3700u,
+    .imm_remat_rule = REMAT_IMM_MIPS, .preserve_hoisted_cost2_remat = true, .allow_cold_call_split = true
 };
 
 static const ArchRegDesc DESC_S390X = {
-    S390_GP_REGS, NUM_S390_GP_REGS, S390_FP_REGS, NUM_S390_FP_REGS,
-    REG_RANGE(S390_GP(6), S390_GP(13)),
-    REG_RANGE(S390_FP(8), S390_FP(15)),
-    REG_RANGE(S390_R0, S390_R5) | REG_BIT(S390_LR) | REG_RANGE(S390_FP(0), S390_FP(7)),
-    REG_RANGE(0, 15) | REG_RANGE(32, 47),
-    { S390_SCRATCH_GP0, S390_SCRATCH_GP1, MREG_NONE }, 2u,
-    { S390_SCRATCH_FP0, S390_SCRATCH_FP1, S390_SCRATCH_FP2 },
-    S390_SCRATCH_GP1, S390_SCRATCH_GP0, S390_SCRATCH_GP1, S390_SCRATCH_FP2, S390_SCRATCH_FP1,
-    IMM_LOAD_OP_SEXT32_64, MI_T2_LI, FP_IMM_DIRECT, MI_T2_LOAD_IMM_FP, MI_NOP,
-    4u, 0u, 8u, 524000u, 3800u,
-    0u, 0u, false, true, false,
-    NULL, 0u
-};
-
-static const ArchRegDesc DESC_S390X_NOFP = {
-    S390_GP_REGS_NOFP, NUM_S390_GP_REGS_NOFP, S390_FP_REGS, NUM_S390_FP_REGS,
-    REG_RANGE(S390_GP(6), S390_GP(13)),
-    REG_RANGE(S390_FP(8), S390_FP(15)),
-    REG_RANGE(S390_R0, S390_R5) | REG_BIT(S390_LR) | REG_RANGE(S390_FP(0), S390_FP(7)),
-    REG_RANGE(0, 15) | REG_RANGE(32, 47),
-    { S390_SCRATCH_GP0, S390_SCRATCH_GP1, MREG_NONE }, 2u,
-    { S390_SCRATCH_FP0, S390_SCRATCH_FP1, S390_SCRATCH_FP2 },
-    S390_SCRATCH_GP1, S390_SCRATCH_GP0, S390_SCRATCH_GP1, S390_SCRATCH_FP2, S390_SCRATCH_FP1,
-    IMM_LOAD_OP_SEXT32_64, MI_T2_LI, FP_IMM_DIRECT, MI_T2_LOAD_IMM_FP, MI_NOP,
-    4u, 0u, 8u, 524000u, 3800u,
-    0u, 0u, false, true, false,
-    NULL, 0u
+    .gp_pool = S390_GP_REGS, .gp_pool_len = NUM_S390_GP_REGS,
+    .fp_pool = S390_FP_REGS, .fp_pool_len = NUM_S390_FP_REGS,
+    .fp_reclaim_reg = S390_FP_REG, .fp_omit = FP_OMIT_NO_DYN_VA,
+    .callee_saved_gp_mask = REG_RANGE(S390_GP(6), S390_GP(13)),
+    .callee_saved_fp_mask = REG_RANGE(S390_FP(8), S390_FP(15)),
+    .call_clobber_mask = REG_RANGE(S390_R0, S390_R5) | REG_BIT(S390_LR) | REG_RANGE(S390_FP(0), S390_FP(7)),
+    .valid_preg_mask = REG_RANGE(0, 15) | REG_RANGE(32, 47),
+    .gp_scratch = { S390_SCRATCH_GP0, S390_SCRATCH_GP1, MREG_NONE }, .gp_scratch_count = 2u,
+    .fp_scratch = { S390_SCRATCH_FP0, S390_SCRATCH_FP1, S390_SCRATCH_FP2 },
+    .addr_tmp_gp = S390_SCRATCH_GP1, .pcopy_cyc_gp = S390_SCRATCH_GP0, .pcopy_slot_gp = S390_SCRATCH_GP1,
+    .pcopy_cyc_fp = S390_SCRATCH_FP2, .pcopy_slot_fp = S390_SCRATCH_FP1,
+    .imm_kind = IMM_LOAD_OP_SEXT32_64, .imm_op = MI_T2_LI, .fp_imm_kind = FP_IMM_DIRECT, .fp_imm_op = MI_T2_LOAD_IMM_FP,
+    .min_spill_size = 4u, .cs_fp_max_preserved_bytes = 8u,
+    .direct_slot_disp_max = 524000u, .direct_fp_slot_disp_max = 3800u,
+    .imm_remat_rule = REMAT_IMM_S390X, .sym_addr_remat_op = MI_T2_SYM_ADDR, .sym_addr_remat_off_max = -1,
+    .preserve_hoisted_cost2_remat = true
 };
 
 static const ArchRegDesc DESC_THUMB2 = {
-    T2_GP_REGS_T2, NUM_T2_GP_REGS_T2, T2_FP_REGS_T2, NUM_T2_FP_REGS_T2,
-    REG_RANGE(T2_R4, T2_R11) | REG_BIT(T2_LR),
-    REG_RANGE(T2_D(8), T2_D(15)) | REG_RANGE(56, 63),
-    REG_RANGE(T2_R0, T2_R3) | REG_BIT(T2_R12) | REG_BIT(T2_LR) |
+    .gp_pool = T2_GP_REGS_T2, .gp_pool_len = NUM_T2_GP_REGS_T2,
+    .fp_pool = T2_FP_REGS_T2, .fp_pool_len = NUM_T2_FP_REGS_T2,
+    .fp_reclaim_reg = T2_FP_REG, .fp_omit = FP_OMIT_ARM_T2,
+    .callee_saved_gp_mask = REG_RANGE(T2_R4, T2_R11) | REG_BIT(T2_LR),
+    .callee_saved_fp_mask = REG_RANGE(T2_D(8), T2_D(15)) | REG_RANGE(56, 63),
+    .call_clobber_mask = REG_RANGE(T2_R0, T2_R3) | REG_BIT(T2_R12) | REG_BIT(T2_LR) |
         REG_RANGE(T2_D(0), T2_D(7)) | REG_RANGE(48, 55),
-    REG_RANGE(0, 15) | REG_RANGE(32, 63),
-    { T2_SCRATCH_GP0, T2_SCRATCH_GP1, MREG_NONE }, 2u,
-    { T2_SCRATCH_FP1, T2_SCRATCH_FP2, MREG_NONE },
-    T2_SCRATCH_GP0, T2_SCRATCH_GP0, T2_SCRATCH_GP1, T2_SCRATCH_FP2, T2_SCRATCH_FP1,
-    IMM_LOAD_OP_SEXT32, MI_T2_LI, FP_IMM_DIRECT, MI_T2_LOAD_IMM_FP, MI_NOP,
-    4u, 0u, 8u, 4095u, 1020u,
-    4u, 1000u, true, true, false,
-    NULL, 0u
+    .valid_preg_mask = REG_RANGE(0, 15) | REG_RANGE(32, 63),
+    .gp_scratch = { T2_SCRATCH_GP0, T2_SCRATCH_GP1, MREG_NONE }, .gp_scratch_count = 2u,
+    .fp_scratch = { T2_SCRATCH_FP1, T2_SCRATCH_FP2, MREG_NONE },
+    .addr_tmp_gp = T2_SCRATCH_GP0, .pcopy_cyc_gp = T2_SCRATCH_GP0, .pcopy_slot_gp = T2_SCRATCH_GP1,
+    .pcopy_cyc_fp = T2_SCRATCH_FP2, .pcopy_slot_fp = T2_SCRATCH_FP1,
+    .imm_kind = IMM_LOAD_OP_SEXT32, .imm_op = MI_T2_LI, .fp_imm_kind = FP_IMM_DIRECT, .fp_imm_op = MI_T2_LOAD_IMM_FP,
+    .min_spill_size = 4u, .cs_fp_max_preserved_bytes = 8u,
+    .direct_slot_disp_max = 4095u, .direct_fp_slot_disp_max = 1020u,
+    .slot_direct_flags = SLOT_DIR_NO_DYN_VA_255, .fp_alias_mode = FP_ALIAS_LOW16, .prime_cs_prefix = 4u,
+    .imm_remat_rule = REMAT_IMM_T2, .sym_addr_remat_op = MI_T2_SYM_ADDR, .sym_addr_remat_off_max = 32767,
+    .allow_fp_imm_remat = true, .sym_addr_remat_use_max = 4u, .frame_addr_cost2_lim = 1000u,
+    .sym_addr_remat_cost2 = true, .preserve_hoisted_cost2_remat = true
 };
 
 static const ArchRegDesc DESC_ARM32 = {
-    T2_GP_REGS, NUM_T2_GP_REGS, T2_FP_REGS, NUM_T2_FP_REGS,
-    REG_RANGE(T2_R4, T2_R11) | REG_BIT(T2_LR),
-    REG_RANGE(T2_D(8), T2_D(15)),
-    REG_RANGE(T2_R0, T2_R3) | REG_BIT(T2_R12) | REG_BIT(T2_LR) | REG_RANGE(T2_D(0), T2_D(7)),
-    REG_RANGE(0, 15) | REG_RANGE(32, 47),
-    { T2_SCRATCH_GP0, T2_SCRATCH_GP1, T2_SCRATCH_GP2 }, 3u,
-    { T2_SCRATCH_FP0, T2_SCRATCH_FP1, T2_SCRATCH_FP2 },
-    T2_SCRATCH_GP0, T2_SCRATCH_GP1, T2_SCRATCH_GP2, T2_SCRATCH_FP2, T2_SCRATCH_FP1,
-    IMM_LOAD_OP_SEXT32, MI_T2_LI, FP_IMM_DIRECT, MI_T2_LOAD_IMM_FP, MI_NOP,
-    4u, 0u, 8u, 4095u, 1020u,
-    0u, 0u, true, true, false,
-    NULL, 0u
+    .gp_pool = T2_GP_REGS, .gp_pool_len = NUM_T2_GP_REGS,
+    .fp_pool = T2_FP_REGS, .fp_pool_len = NUM_T2_FP_REGS,
+    .fp_reclaim_reg = T2_FP_REG, .fp_omit = FP_OMIT_ARM_T2,
+    .callee_saved_gp_mask = REG_RANGE(T2_R4, T2_R11) | REG_BIT(T2_LR),
+    .callee_saved_fp_mask = REG_RANGE(T2_D(8), T2_D(15)),
+    .call_clobber_mask = REG_RANGE(T2_R0, T2_R3) | REG_BIT(T2_R12) | REG_BIT(T2_LR) | REG_RANGE(T2_D(0), T2_D(7)),
+    .valid_preg_mask = REG_RANGE(0, 15) | REG_RANGE(32, 47),
+    .gp_scratch = { T2_SCRATCH_GP0, T2_SCRATCH_GP1, T2_SCRATCH_GP2 }, .gp_scratch_count = 3u,
+    .fp_scratch = { T2_SCRATCH_FP0, T2_SCRATCH_FP1, T2_SCRATCH_FP2 },
+    .addr_tmp_gp = T2_SCRATCH_GP0, .pcopy_cyc_gp = T2_SCRATCH_GP1, .pcopy_slot_gp = T2_SCRATCH_GP2,
+    .pcopy_cyc_fp = T2_SCRATCH_FP2, .pcopy_slot_fp = T2_SCRATCH_FP1,
+    .imm_kind = IMM_LOAD_OP_SEXT32, .imm_op = MI_T2_LI, .fp_imm_kind = FP_IMM_DIRECT, .fp_imm_op = MI_T2_LOAD_IMM_FP,
+    .min_spill_size = 4u, .cs_fp_max_preserved_bytes = 8u,
+    .direct_slot_disp_max = 4095u, .direct_fp_slot_disp_max = 1020u,
+    .direct_subword_disp_max = 255u, .fp_alias_mode = FP_ALIAS_LOW16,
+    .imm_remat_rule = REMAT_IMM_T2, .allow_fp_imm_remat = true, .fp_imm_remat_cost2 = true,
+    .sym_addr_remat_cost2 = true, .preserve_hoisted_cost2_remat = true
 };
 
 static const ArchRegDesc DESC_THUMB1 = {
-    T1_GP_REGS, NUM_T1_GP_REGS, NULL, 0u,
-    REG_RANGE(T2_R4, T2_R11),
-    0u,
-    REG_RANGE(T2_R0, T2_R3) | REG_BIT(T2_R12),
-    REG_RANGE(0, 15),
-    { T2_SCRATCH_GP0, T2_SCRATCH_GP1, MREG_NONE }, 2u,
-    { MREG_NONE, MREG_NONE, MREG_NONE },
-    T2_SCRATCH_GP0, T2_SCRATCH_GP0, T2_SCRATCH_GP1, MREG_NONE, MREG_NONE,
-    IMM_LOAD_OP_SEXT32, MI_T2_LI, FP_IMM_DIRECT, MI_T2_LOAD_IMM_FP, MI_NOP,
-    4u, 0u, 0u, 0u, 0u,
-    8u, 1000u, true, false, false,
-    T1_SPILL_GP_REGS, NUM_T1_SPILL_GP_REGS
+    .gp_pool = T1_GP_REGS, .gp_pool_len = NUM_T1_GP_REGS,
+    .fp_reclaim_reg = T2_FP_REG, .fp_omit = FP_OMIT_NO_DYN_VA,
+    .callee_saved_gp_mask = REG_RANGE(T2_R4, T2_R11),
+    .call_clobber_mask = REG_RANGE(T2_R0, T2_R3) | REG_BIT(T2_R12),
+    .valid_preg_mask = REG_RANGE(0, 15),
+    .gp_scratch = { T2_SCRATCH_GP0, T2_SCRATCH_GP1, MREG_NONE }, .gp_scratch_count = 2u,
+    .fp_scratch = { MREG_NONE, MREG_NONE, MREG_NONE },
+    .addr_tmp_gp = T2_SCRATCH_GP0, .pcopy_cyc_gp = T2_SCRATCH_GP0, .pcopy_slot_gp = T2_SCRATCH_GP1,
+    .pcopy_cyc_fp = MREG_NONE, .pcopy_slot_fp = MREG_NONE,
+    .imm_kind = IMM_LOAD_OP_SEXT32, .imm_op = MI_T2_LI, .fp_imm_kind = FP_IMM_DIRECT, .fp_imm_op = MI_T2_LOAD_IMM_FP,
+    .min_spill_size = 4u,
+    .imm_remat_rule = REMAT_IMM_U8, .sym_addr_remat_op = MI_T2_SYM_ADDR, .sym_addr_remat_off_max = 32767,
+    .sym_addr_remat_use_max = 8u, .frame_addr_cost2_lim = 1000u, .sym_addr_remat_cost2 = true,
+    .spill_gp_regs = T1_SPILL_GP_REGS, .spill_gp_regs_len = NUM_T1_SPILL_GP_REGS
 };
 
 static const ArchRegDesc DESC_XTENSA = {
-    XT_GP_REGS, NUM_XT_GP_REGS, NULL, 0u,
-    REG_RANGE(XT_A12, XT_A14),
-    0u,
-    REG_BIT(XT_RA) | REG_RANGE(XT_A2, XT_SCRATCH_GP2),
-    REG_RANGE(0, 15),
-    { XT_SCRATCH_GP0, XT_SCRATCH_GP1, XT_SCRATCH_GP2 }, 3u,
-    { MREG_NONE, MREG_NONE, MREG_NONE },
-    XT_SCRATCH_GP1, XT_SCRATCH_GP0, XT_SCRATCH_GP2, MREG_NONE, MREG_NONE,
-    IMM_LOAD_OP_SEXT32, MI_RV32_LI, FP_IMM_G2F, MI_NOP, MI_NOP,
-    4u, 0u, 0u, 960u, 0u,
-    0u, 0u, false, true, false,
-    NULL, 0u
-};
-
-static const ArchRegDesc DESC_XTENSA_NOFP = {
-    XT_GP_REGS_NOFP, NUM_XT_GP_REGS_NOFP, NULL, 0u,
-    REG_RANGE(XT_A12, XT_FP),
-    0u,
-    REG_BIT(XT_RA) | REG_RANGE(XT_A2, XT_SCRATCH_GP2),
-    REG_RANGE(0, 15),
-    { XT_SCRATCH_GP0, XT_SCRATCH_GP1, XT_SCRATCH_GP2 }, 3u,
-    { MREG_NONE, MREG_NONE, MREG_NONE },
-    XT_SCRATCH_GP1, XT_SCRATCH_GP0, XT_SCRATCH_GP2, MREG_NONE, MREG_NONE,
-    IMM_LOAD_OP_SEXT32, MI_RV32_LI, FP_IMM_G2F, MI_NOP, MI_NOP,
-    4u, 0u, 0u, 960u, 0u,
-    0u, 0u, false, true, false,
-    NULL, 0u
+    .gp_pool = XT_GP_REGS, .gp_pool_len = NUM_XT_GP_REGS,
+    .fp_reclaim_reg = XT_FP, .fp_omit = FP_OMIT_NO_DYN_VA,
+    .callee_saved_gp_mask = REG_RANGE(XT_A12, XT_A14),
+    .call_clobber_mask = REG_BIT(XT_RA) | REG_RANGE(XT_A2, XT_SCRATCH_GP2),
+    .valid_preg_mask = REG_RANGE(0, 15),
+    .gp_scratch = { XT_SCRATCH_GP0, XT_SCRATCH_GP1, XT_SCRATCH_GP2 }, .gp_scratch_count = 3u,
+    .fp_scratch = { MREG_NONE, MREG_NONE, MREG_NONE },
+    .addr_tmp_gp = XT_SCRATCH_GP1, .pcopy_cyc_gp = XT_SCRATCH_GP0, .pcopy_slot_gp = XT_SCRATCH_GP2,
+    .pcopy_cyc_fp = MREG_NONE, .pcopy_slot_fp = MREG_NONE,
+    .imm_kind = IMM_LOAD_OP_SEXT32, .imm_op = MI_RV32_LI,
+    .min_spill_size = 4u, .direct_slot_disp_max = 960u,
+    .direct_subword_disp_max = 450u, .slot_direct_flags = SLOT_DIR_XTENSA_SUBW,
+    .imm_remat_rule = REMAT_IMM_S12, .preserve_hoisted_cost2_remat = true
 };
 
 static const ArchRegDesc DESC_PIC = {
-    PIC_GP_REGS, NUM_PIC_GP_REGS, NULL, 0u,
-    REG_RANGE(PIC_R4, PIC_R7),
-    0u,
-    REG_RANGE(PIC_R0, PIC_R3) | REG_RANGE(PIC_T0, PIC_T2),
-    REG_RANGE(0, 15),
-    { PIC_SCRATCH_GP0, PIC_SCRATCH_GP1, PIC_SCRATCH_GP2 }, 3u,
-    { MREG_NONE, MREG_NONE, MREG_NONE },
-    PIC_SCRATCH_GP1, PIC_SCRATCH_GP0, PIC_SCRATCH_GP2, MREG_NONE, MREG_NONE,
-    IMM_LOAD_OP_U16, MI_AVR_LI, FP_IMM_G2F, MI_NOP, MI_NOP,
-    2u, 2u, 0u, 0u, 0u,
-    0u, 0u, false, false, false,
-    NULL, 0u
+    .gp_pool = PIC_GP_REGS, .gp_pool_len = NUM_PIC_GP_REGS, .fp_reclaim_reg = MREG_NONE,
+    .callee_saved_gp_mask = REG_RANGE(PIC_R4, PIC_R7),
+    .call_clobber_mask = REG_RANGE(PIC_R0, PIC_R3) | REG_RANGE(PIC_T0, PIC_T2),
+    .valid_preg_mask = REG_RANGE(0, 15),
+    .gp_scratch = { PIC_SCRATCH_GP0, PIC_SCRATCH_GP1, PIC_SCRATCH_GP2 }, .gp_scratch_count = 3u,
+    .fp_scratch = { MREG_NONE, MREG_NONE, MREG_NONE },
+    .addr_tmp_gp = PIC_SCRATCH_GP1, .pcopy_cyc_gp = PIC_SCRATCH_GP0, .pcopy_slot_gp = PIC_SCRATCH_GP2,
+    .pcopy_cyc_fp = MREG_NONE, .pcopy_slot_fp = MREG_NONE,
+    .imm_kind = IMM_LOAD_OP_U16, .imm_op = MI_AVR_LI,
+    .min_spill_size = 2u, .fixed_spill_align = 2u, .imm_remat_rule = REMAT_IMM_ANY
 };
 
 static const ArchRegDesc DESC_I8051 = {
-    I8051_GP_REGS, NUM_I8051_GP_REGS, NULL, 0u,
-    REG_RANGE(I8051_R4, I8051_R9) | REG_BIT(I8051_R13),
-    0u,
-    REG_RANGE(I8051_R0, I8051_R3) | REG_RANGE(I8051_R10, I8051_R12),
-    REG_RANGE(0, 15),
-    { I8051_SCRATCH_GP0, I8051_SCRATCH_GP1, I8051_SCRATCH_GP2 }, 3u,
-    { MREG_NONE, MREG_NONE, MREG_NONE },
-    I8051_SCRATCH_GP1, I8051_SCRATCH_GP0, I8051_SCRATCH_GP1, MREG_NONE, MREG_NONE,
-    IMM_LOAD_OP_U16, MI_AVR_LI, FP_IMM_G2F, MI_NOP, MI_NOP,
-    2u, 2u, 0u, 0u, 0u,
-    0u, 0u, false, false, false,
-    NULL, 0u
+    .gp_pool = I8051_GP_REGS, .gp_pool_len = NUM_I8051_GP_REGS, .fp_reclaim_reg = MREG_NONE,
+    .callee_saved_gp_mask = REG_RANGE(I8051_R4, I8051_R9) | REG_BIT(I8051_R13),
+    .call_clobber_mask = REG_RANGE(I8051_R0, I8051_R3) | REG_RANGE(I8051_R10, I8051_R12),
+    .valid_preg_mask = REG_RANGE(0, 15),
+    .gp_scratch = { I8051_SCRATCH_GP0, I8051_SCRATCH_GP1, I8051_SCRATCH_GP2 }, .gp_scratch_count = 3u,
+    .fp_scratch = { MREG_NONE, MREG_NONE, MREG_NONE },
+    .addr_tmp_gp = I8051_SCRATCH_GP1, .pcopy_cyc_gp = I8051_SCRATCH_GP0, .pcopy_slot_gp = I8051_SCRATCH_GP1,
+    .pcopy_cyc_fp = MREG_NONE, .pcopy_slot_fp = MREG_NONE,
+    .imm_kind = IMM_LOAD_OP_U16, .imm_op = MI_AVR_LI,
+    .min_spill_size = 2u, .fixed_spill_align = 2u, .imm_remat_rule = REMAT_IMM_ANY
 };
 
 static const ArchRegDesc DESC_Z80 = {
-    Z80_GP_REGS, NUM_Z80_GP_REGS, NULL, 0u,
-    REG_RANGE(Z80_R4, Z80_R9),
-    0u,
-    REG_RANGE(Z80_R0, Z80_R3) | REG_RANGE(Z80_T0, Z80_T2),
-    REG_RANGE(0, 14),
-    { Z80_SCRATCH_GP0, Z80_SCRATCH_GP1, Z80_SCRATCH_GP2 }, 3u,
-    { MREG_NONE, MREG_NONE, MREG_NONE },
-    Z80_SCRATCH_GP1, Z80_SCRATCH_GP0, Z80_SCRATCH_GP2, MREG_NONE, MREG_NONE,
-    IMM_LOAD_OP_U16, MI_AVR_LI, FP_IMM_G2F, MI_NOP, MI_NOP,
-    2u, 2u, 0u, 0u, 0u,
-    0u, 0u, false, false, false,
-    NULL, 0u
+    .gp_pool = Z80_GP_REGS, .gp_pool_len = NUM_Z80_GP_REGS, .fp_reclaim_reg = MREG_NONE,
+    .callee_saved_gp_mask = REG_RANGE(Z80_R4, Z80_R9),
+    .call_clobber_mask = REG_RANGE(Z80_R0, Z80_R3) | REG_RANGE(Z80_T0, Z80_T2),
+    .valid_preg_mask = REG_RANGE(0, 14),
+    .gp_scratch = { Z80_SCRATCH_GP0, Z80_SCRATCH_GP1, Z80_SCRATCH_GP2 }, .gp_scratch_count = 3u,
+    .fp_scratch = { MREG_NONE, MREG_NONE, MREG_NONE },
+    .addr_tmp_gp = Z80_SCRATCH_GP1, .pcopy_cyc_gp = Z80_SCRATCH_GP0, .pcopy_slot_gp = Z80_SCRATCH_GP2,
+    .pcopy_cyc_fp = MREG_NONE, .pcopy_slot_fp = MREG_NONE,
+    .imm_kind = IMM_LOAD_OP_U16, .imm_op = MI_AVR_LI,
+    .min_spill_size = 2u, .fixed_spill_align = 2u, .imm_remat_rule = REMAT_IMM_ANY
 };
 
 static const ArchRegDesc DESC_STM8 = {
-    STM8_GP_REGS, NUM_STM8_GP_REGS, NULL, 0u,
-    REG_RANGE(STM8_R4, STM8_R9) | REG_BIT(STM8_R13),
-    0u,
-    REG_RANGE(STM8_R0, STM8_R3) | REG_RANGE(STM8_R10, STM8_R12),
-    REG_RANGE(0, 15),
-    { STM8_SCRATCH_GP0, STM8_SCRATCH_GP1, STM8_SCRATCH_GP2 }, 3u,
-    { MREG_NONE, MREG_NONE, MREG_NONE },
-    STM8_SCRATCH_GP1, STM8_SCRATCH_GP0, STM8_SCRATCH_GP1, MREG_NONE, MREG_NONE,
-    IMM_LOAD_OP_U16, MI_AVR_LI, FP_IMM_G2F, MI_NOP, MI_NOP,
-    2u, 2u, 0u, 0u, 0u,
-    0u, 0u, false, false, false,
-    NULL, 0u
+    .gp_pool = STM8_GP_REGS, .gp_pool_len = NUM_STM8_GP_REGS, .fp_reclaim_reg = MREG_NONE,
+    .callee_saved_gp_mask = REG_RANGE(STM8_R4, STM8_R9) | REG_BIT(STM8_R13),
+    .call_clobber_mask = REG_RANGE(STM8_R0, STM8_R3) | REG_RANGE(STM8_R10, STM8_R12),
+    .valid_preg_mask = REG_RANGE(0, 15),
+    .gp_scratch = { STM8_SCRATCH_GP0, STM8_SCRATCH_GP1, STM8_SCRATCH_GP2 }, .gp_scratch_count = 3u,
+    .fp_scratch = { MREG_NONE, MREG_NONE, MREG_NONE },
+    .addr_tmp_gp = STM8_SCRATCH_GP1, .pcopy_cyc_gp = STM8_SCRATCH_GP0, .pcopy_slot_gp = STM8_SCRATCH_GP1,
+    .pcopy_cyc_fp = MREG_NONE, .pcopy_slot_fp = MREG_NONE,
+    .imm_kind = IMM_LOAD_OP_U16, .imm_op = MI_AVR_LI,
+    .min_spill_size = 2u, .fixed_spill_align = 2u, .imm_remat_rule = REMAT_IMM_ANY
 };
 
 static const ArchRegDesc DESC_MOS65 = {
-    MOS65_GP_REGS, NUM_MOS65_GP_REGS, NULL, 0u,
-    REG_RANGE(MOS65_R4, MOS65_R9),
-    0u,
-    REG_RANGE(MOS65_R0, MOS65_R3) | REG_BIT(MOS65_R10) | REG_RANGE(MOS65_T0, MOS65_T2),
-    REG_RANGE(0, 15),
-    { MOS65_SCRATCH_GP0, MOS65_SCRATCH_GP1, MOS65_SCRATCH_GP2 }, 3u,
-    { MREG_NONE, MREG_NONE, MREG_NONE },
-    MOS65_SCRATCH_GP1, MOS65_SCRATCH_GP0, MOS65_SCRATCH_GP2, MREG_NONE, MREG_NONE,
-    IMM_LOAD_OP_U16, MI_AVR_LI, FP_IMM_G2F, MI_NOP, MI_NOP,
-    2u, 2u, 0u, 0u, 0u,
-    0u, 0u, false, false, false,
-    NULL, 0u
+    .gp_pool = MOS65_GP_REGS, .gp_pool_len = NUM_MOS65_GP_REGS, .fp_reclaim_reg = MREG_NONE,
+    .callee_saved_gp_mask = REG_RANGE(MOS65_R4, MOS65_R9),
+    .call_clobber_mask = REG_RANGE(MOS65_R0, MOS65_R3) | REG_BIT(MOS65_R10) | REG_RANGE(MOS65_T0, MOS65_T2),
+    .valid_preg_mask = REG_RANGE(0, 15),
+    .gp_scratch = { MOS65_SCRATCH_GP0, MOS65_SCRATCH_GP1, MOS65_SCRATCH_GP2 }, .gp_scratch_count = 3u,
+    .fp_scratch = { MREG_NONE, MREG_NONE, MREG_NONE },
+    .addr_tmp_gp = MOS65_SCRATCH_GP1, .pcopy_cyc_gp = MOS65_SCRATCH_GP0, .pcopy_slot_gp = MOS65_SCRATCH_GP2,
+    .pcopy_cyc_fp = MREG_NONE, .pcopy_slot_fp = MREG_NONE,
+    .imm_kind = IMM_LOAD_OP_U16, .imm_op = MI_AVR_LI,
+    .min_spill_size = 2u, .fixed_spill_align = 2u, .imm_remat_rule = REMAT_IMM_ANY
 };
 
 static const ArchRegDesc DESC_I8086 = {
-    I8086_GP_REGS, NUM_I8086_GP_REGS, NULL, 0u,
-    REG_BIT(I8086_BX) | REG_BIT(I8086_SI) | REG_BIT(I8086_DI),
-    0u,
-    REG_BIT(I8086_AX) | REG_BIT(I8086_CX) | REG_BIT(I8086_DX),
-    REG_RANGE(0, 7),
-    { I8086_SCRATCH_GP0, I8086_SCRATCH_GP1, MREG_NONE }, 2u,
-    { MREG_NONE, MREG_NONE, MREG_NONE },
-    I8086_SCRATCH_GP1, I8086_SCRATCH_GP0, I8086_SCRATCH_GP1, MREG_NONE, MREG_NONE,
-    IMM_LOAD_OP_U16, MI_X64_MOV_RI, FP_IMM_G2F, MI_NOP, MI_NOP,
-    2u, 2u, 0u, UINT32_MAX, 0u,
-    0u, 0u, false, false, false,
-    NULL, 0u
+    .gp_pool = I8086_GP_REGS, .gp_pool_len = NUM_I8086_GP_REGS, .fp_reclaim_reg = MREG_NONE,
+    .callee_saved_gp_mask = REG_BIT(I8086_BX) | REG_BIT(I8086_SI) | REG_BIT(I8086_DI),
+    .call_clobber_mask = REG_BIT(I8086_AX) | REG_BIT(I8086_CX) | REG_BIT(I8086_DX),
+    .valid_preg_mask = REG_RANGE(0, 7),
+    .gp_scratch = { I8086_SCRATCH_GP0, I8086_SCRATCH_GP1, MREG_NONE }, .gp_scratch_count = 2u,
+    .fp_scratch = { MREG_NONE, MREG_NONE, MREG_NONE },
+    .addr_tmp_gp = I8086_SCRATCH_GP1, .pcopy_cyc_gp = I8086_SCRATCH_GP0, .pcopy_slot_gp = I8086_SCRATCH_GP1,
+    .pcopy_cyc_fp = MREG_NONE, .pcopy_slot_fp = MREG_NONE,
+    .imm_kind = IMM_LOAD_OP_U16, .imm_op = MI_X64_MOV_RI,
+    .min_spill_size = 2u, .fixed_spill_align = 2u, .direct_slot_disp_max = UINT32_MAX,
+    .imm_remat_rule = REMAT_IMM_ANY, .sym_addr_remat_op = MI_X64_SYM_ADDR, .sym_addr_remat_off_max = -1
 };
 
 static const ArchRegDesc DESC_PIC24 = {
-    PIC24_GP_REGS, NUM_PIC24_GP_REGS, NULL, 0u,
-    REG_RANGE(PIC24_W8, PIC24_W12),
-    0u,
-    REG_RANGE(PIC24_W0, PIC24_W7),
-    REG_RANGE(0, 15),
-    { PIC24_SCRATCH_GP0, PIC24_SCRATCH_GP1, PIC24_SCRATCH_GP2 }, 3u,
-    { MREG_NONE, MREG_NONE, MREG_NONE },
-    PIC24_SCRATCH_GP1, PIC24_SCRATCH_GP0, PIC24_SCRATCH_GP2, MREG_NONE, MREG_NONE,
-    IMM_LOAD_OP_U16, MI_AVR_LI, FP_IMM_G2F, MI_NOP, MI_NOP,
-    2u, 2u, 0u, 0u, 0u,
-    0u, 0u, false, true, false,
-    NULL, 0u
+    .gp_pool = PIC24_GP_REGS, .gp_pool_len = NUM_PIC24_GP_REGS, .fp_reclaim_reg = MREG_NONE,
+    .callee_saved_gp_mask = REG_RANGE(PIC24_W8, PIC24_W12),
+    .call_clobber_mask = REG_RANGE(PIC24_W0, PIC24_W7),
+    .valid_preg_mask = REG_RANGE(0, 15),
+    .gp_scratch = { PIC24_SCRATCH_GP0, PIC24_SCRATCH_GP1, PIC24_SCRATCH_GP2 }, .gp_scratch_count = 3u,
+    .fp_scratch = { MREG_NONE, MREG_NONE, MREG_NONE },
+    .addr_tmp_gp = PIC24_SCRATCH_GP1, .pcopy_cyc_gp = PIC24_SCRATCH_GP0, .pcopy_slot_gp = PIC24_SCRATCH_GP2,
+    .pcopy_cyc_fp = MREG_NONE, .pcopy_slot_fp = MREG_NONE,
+    .imm_kind = IMM_LOAD_OP_U16, .imm_op = MI_AVR_LI,
+    .min_spill_size = 2u, .fixed_spill_align = 2u,
+    .imm_remat_rule = REMAT_IMM_ANY, .sym_addr_remat_op = MI_AVR_SYM_ADDR, .sym_addr_remat_off_max = -1,
+    .preserve_hoisted_cost2_remat = true
 };
+
+static const ArchRegDesc *const ARCH_REG_DESC_TABLE[] = {
+    [PIR_ARCH_UNKNOWN]     = &DESC_ARM64,
+    [PIR_ARCH_ARM64]       = &DESC_ARM64,
+    [PIR_ARCH_X86_64]      = &DESC_X64_SYSV,
+    [PIR_ARCH_I386]        = &DESC_I386,
+    [PIR_ARCH_RV32]        = &DESC_RV32,
+    [PIR_ARCH_RV32EC]      = &DESC_RV32EC,
+    [PIR_ARCH_RV64]        = &DESC_RV64,
+    [PIR_ARCH_LOONGARCH64] = &DESC_LOONGARCH64,
+    [PIR_ARCH_PPC32]       = &DESC_PPC32,
+    [PIR_ARCH_PPC64]       = &DESC_PPC64,
+    [PIR_ARCH_AVR]         = &DESC_AVR,
+    [PIR_ARCH_MSP430]      = &DESC_MSP430,
+    [PIR_ARCH_M68K]        = &DESC_M68K,
+    [PIR_ARCH_SPARC32]     = &DESC_SPARC32,
+    [PIR_ARCH_SPARC64]     = &DESC_SPARC64,
+    [PIR_ARCH_MIPS32]      = &DESC_MIPS32,
+    [PIR_ARCH_MIPS64]      = &DESC_MIPS64,
+    [PIR_ARCH_S390X]       = &DESC_S390X,
+    [PIR_ARCH_THUMB2]      = &DESC_THUMB2,
+    [PIR_ARCH_ARM32]       = &DESC_ARM32,
+    [PIR_ARCH_THUMB1]      = &DESC_THUMB1,
+    [PIR_ARCH_XTENSA]      = &DESC_XTENSA,
+    [PIR_ARCH_PIC18]       = &DESC_PIC,
+    [PIR_ARCH_PIC16]       = &DESC_PIC,
+    [PIR_ARCH_I8051]       = &DESC_I8051,
+    [PIR_ARCH_Z80]         = &DESC_Z80,
+    [PIR_ARCH_STM8]        = &DESC_STM8,
+    [PIR_ARCH_MOS6502]     = &DESC_MOS65,
+    [PIR_ARCH_MOS65C02]    = &DESC_MOS65,
+    [PIR_ARCH_MOS65816]    = &DESC_MOS65,
+    [PIR_ARCH_I8086]       = &DESC_I8086,
+    [PIR_ARCH_PIC24]       = &DESC_PIC24
+};
+
+static const ArchRegDesc *get_base_arch_reg_desc(const MFunc *mf) {
+    const PirTargetSpec *target = mf ? mf->target : NULL;
+    if (!target) return &DESC_ARM64;
+    if (target->arch == PIR_ARCH_X86_64 && pir_os_is_win_abi(target->os)) {
+        return &DESC_X64_WIN;
+    }
+    size_t idx = (size_t)target->arch;
+    if (idx < sizeof(ARCH_REG_DESC_TABLE) / sizeof(ARCH_REG_DESC_TABLE[0]) &&
+        ARCH_REG_DESC_TABLE[idx] != NULL) {
+        return ARCH_REG_DESC_TABLE[idx];
+    }
+    return &DESC_ARM64;
+}
 
 static bool ppc_can_omit_fp_safe(const MFunc *mf) {
     if (!mf || mf->has_alloca_dyn || mf->is_variadic) return false;
@@ -1166,67 +1089,6 @@ static bool mips64_has_reg_byval_home(const MFunc *mf) {
         }
     }
     return false;
-}
-
-static const ArchRegDesc *get_arch_reg_desc(const MFunc *mf) {
-    const PirTargetSpec *target = mf ? mf->target : NULL;
-    if (!target) return &DESC_ARM64;
-    switch (target->arch) {
-        case PIR_ARCH_ARM64:       return &DESC_ARM64;
-        case PIR_ARCH_X86_64: {
-            bool nofp = pir_x64_can_omit_fp(mf);
-            if (pir_os_is_win_abi(target->os)) return nofp ? &DESC_X64_WIN_NOFP : &DESC_X64_WIN;
-            return nofp ? &DESC_X64_SYSV_NOFP : &DESC_X64_SYSV;
-        }
-        case PIR_ARCH_I386:        return &DESC_I386;
-        case PIR_ARCH_RV32:        return &DESC_RV32;
-        case PIR_ARCH_RV32EC:      return &DESC_RV32EC;
-        case PIR_ARCH_RV64:        return &DESC_RV64;
-        case PIR_ARCH_LOONGARCH64: return &DESC_LOONGARCH64;
-        case PIR_ARCH_PPC32:       return ppc_can_omit_fp_safe(mf) ? &DESC_PPC32_NOFP : &DESC_PPC32;
-        case PIR_ARCH_PPC64:       return ppc_can_omit_fp_safe(mf) ? &DESC_PPC64_NOFP : &DESC_PPC64;
-        case PIR_ARCH_AVR:         return &DESC_AVR;
-        case PIR_ARCH_MSP430:      return &DESC_MSP430;
-        case PIR_ARCH_M68K:        return &DESC_M68K;
-        case PIR_ARCH_SPARC32:     return &DESC_SPARC32;
-        case PIR_ARCH_SPARC64:     return &DESC_SPARC64;
-        case PIR_ARCH_MIPS32:      return &DESC_MIPS32;
-        case PIR_ARCH_MIPS64:      return (mf && !mf->has_alloca_dyn && !mf->is_variadic &&
-                                           !mips64_has_reg_byval_home(mf))
-                                          ? &DESC_MIPS64_NOFP : &DESC_MIPS64;
-        case PIR_ARCH_S390X:       return (mf && !mf->has_alloca_dyn && !mf->is_variadic) ? &DESC_S390X_NOFP : &DESC_S390X;
-        case PIR_ARCH_THUMB2:      return &DESC_THUMB2;
-        case PIR_ARCH_ARM32:       return &DESC_ARM32;
-        case PIR_ARCH_THUMB1:      return &DESC_THUMB1;
-        case PIR_ARCH_XTENSA:      return (mf && !mf->has_alloca_dyn && !mf->is_variadic) ? &DESC_XTENSA_NOFP : &DESC_XTENSA;
-        case PIR_ARCH_PIC18:
-        case PIR_ARCH_PIC16:       return &DESC_PIC;
-        case PIR_ARCH_I8051:       return &DESC_I8051;
-        case PIR_ARCH_Z80:         return &DESC_Z80;
-        case PIR_ARCH_STM8:        return &DESC_STM8;
-        case PIR_ARCH_MOS6502:
-        case PIR_ARCH_MOS65C02:
-        case PIR_ARCH_MOS65816:    return &DESC_MOS65;
-        case PIR_ARCH_I8086:       return &DESC_I8086;
-        case PIR_ARCH_PIC24:       return &DESC_PIC24;
-        case PIR_ARCH_UNKNOWN:     return &DESC_ARM64;
-    }
-    return &DESC_ARM64;
-}
-
-static inline bool is_callee_saved_gp(const ArchRegDesc *desc, MPReg p) {
-    return p < 64u && (desc->callee_saved_gp_mask & REG_BIT(p)) != 0u;
-}
-
-static inline bool is_callee_saved_fp(const ArchRegDesc *desc, MPReg p) {
-    return p < 64u && (desc->callee_saved_fp_mask & REG_BIT(p)) != 0u;
-}
-
-static inline uint32_t callee_fp_bit_num(const MFunc *mf, MPReg p) {
-    if (mf->target && mf->target->arch == PIR_ARCH_THUMB2 && p >= 48u) {
-        return (uint32_t)(p - 48u);
-    }
-    return mreg_num(p);
 }
 
 static bool t2_is_f32_only(const MFunc *mf) {
@@ -1256,112 +1118,98 @@ static bool t2_is_f32_only(const MFunc *mf) {
     return true;
 }
 
-static inline void get_reg_pool(const MFunc *mf, const ArchRegDesc *desc, MRegClass rc,
-                                const MPReg **out_pool, uint32_t *out_len) {
-    if (mf && mf->target && mf->target->arch == PIR_ARCH_THUMB2) {
-        if (rc == MREG_CLASS_GP) {
+static void resolve_arch_reg_desc(const MFunc *mf, ArchRegDesc *eff, MPReg gp_pool_buf[32]) {
+    *eff = *get_base_arch_reg_desc(mf);
+    if (eff->prime_cs_prefix == 6u && !(mf && mf->target && mf->target->caps.has_rvc)) {
+        eff->prime_cs_prefix = 0u;
+    }
+    if (!mf) return;
+
+    bool append_reclaim = false;
+    switch (eff->fp_omit) {
+        case FP_OMIT_NONE:
+            break;
+        case FP_OMIT_X64:
+            append_reclaim = pir_x64_can_omit_fp(mf);
+            break;
+        case FP_OMIT_PPC:
+            append_reclaim = ppc_can_omit_fp_safe(mf);
+            break;
+        case FP_OMIT_MIPS64:
+            append_reclaim = !mf->has_alloca_dyn && !mf->is_variadic && !mips64_has_reg_byval_home(mf);
+            break;
+        case FP_OMIT_NO_DYN_VA:
+            append_reclaim = !mf->has_alloca_dyn && !mf->is_variadic;
+            break;
+        case FP_OMIT_RV32_SMALL:
+            if (!mf->has_alloca_dyn && !mf->is_variadic && eff->gp_pool_nofp != NULL) {
+                uint64_t est = mf->max_out_args_bytes + 64u;
+                for (uint32_t s = 0u; s < mf->slots.len && est <= 1800u; ++s) {
+                    est += mf->slots.data[s].size + 8u;
+                }
+                if (est <= 1800u) {
+                    eff->gp_pool     = eff->gp_pool_nofp;
+                    eff->gp_pool_len = eff->gp_pool_nofp_len;
+                }
+            }
+            break;
+        case FP_OMIT_ARM_T2: {
             bool can_r7 = !mf->has_alloca_dyn && !mf->is_variadic;
             bool can_lr = !mf->is_variadic;
-            if (can_r7 && can_lr) {
-                if (mf->has_calls) {
-                    *out_pool = T2_GP_REGS_CALL_R7_LR;
-                    *out_len  = NUM_T2_GP_REGS_CALL_R7_LR;
-                } else {
-                    *out_pool = T2_GP_REGS_R7_LR;
-                    *out_len  = NUM_T2_GP_REGS_R7_LR;
-                }
-                return;
+            if (can_r7 || can_lr) {
+                uint32_t n = 0u;
+                for (uint32_t i = 0u; i < 4u; ++i) gp_pool_buf[n++] = eff->gp_pool[i];
+                if (can_lr && mf->has_calls) gp_pool_buf[n++] = T2_LR;
+                for (uint32_t i = 4u; i < 7u; ++i) gp_pool_buf[n++] = eff->gp_pool[i];
+                if (can_r7) gp_pool_buf[n++] = T2_FP_REG;
+                for (uint32_t i = 7u; i < eff->gp_pool_len; ++i) gp_pool_buf[n++] = eff->gp_pool[i];
+                if (can_lr && !mf->has_calls) gp_pool_buf[n++] = T2_LR;
+                eff->gp_pool     = gp_pool_buf;
+                eff->gp_pool_len = n;
             }
-            if (can_lr) {
-                if (mf->has_calls) {
-                    *out_pool = T2_GP_REGS_CALL_LR;
-                    *out_len  = NUM_T2_GP_REGS_CALL_LR;
-                } else {
-                    *out_pool = T2_GP_REGS_LR;
-                    *out_len  = NUM_T2_GP_REGS_LR;
-                }
-                return;
+            if (t2_is_f32_only(mf)) {
+                eff->fp_pool     = T2_FP_REGS_F32;
+                eff->fp_pool_len = NUM_T2_FP_REGS_F32;
             }
-            if (can_r7) {
-                *out_pool = T2_GP_REGS_R7;
-                *out_len  = NUM_T2_GP_REGS_R7;
-                return;
-            }
-        } else if (t2_is_f32_only(mf)) {
-            *out_pool = T2_FP_REGS_F32;
-            *out_len  = NUM_T2_FP_REGS_F32;
-            return;
+            break;
         }
     }
-    if (mf && mf->target && mf->target->arch == PIR_ARCH_THUMB1 && rc == MREG_CLASS_GP) {
-        if (!mf->has_alloca_dyn && !mf->is_variadic) {
-            *out_pool = T1_GP_REGS_R7;
-            *out_len  = NUM_T1_GP_REGS_R7;
-            return;
-        }
-    }
-    if (mf && mf->target && rc == MREG_CLASS_GP && !mf->has_alloca_dyn && !mf->is_variadic &&
-        (mf->target->arch == PIR_ARCH_RV32 || mf->target->arch == PIR_ARCH_RV32EC)) {
-        /* Only reclaim s0 (FP) when local slots fit within 12-bit sp-relative offsets (<= 2047B);
-         * otherwise keeping s0 as FP keeps spill slots reachable in a single lw/sw off(s0). */
-        uint64_t est = mf->max_out_args_bytes + 64u;
-        for (uint32_t s = 0u; s < mf->slots.len && est <= 1800u; ++s) {
-            est += mf->slots.data[s].size + 8u;
-        }
-        if (est <= 1800u) {
-            if (mf->target->arch == PIR_ARCH_RV32) {
-                *out_pool = RV32_GP_REGS_S0;
-                *out_len  = NUM_RV32_GP_REGS_S0;
-            } else {
-                *out_pool = RV32EC_GP_REGS_S0;
-                *out_len  = NUM_RV32EC_GP_REGS_S0;
-            }
-            return;
-        }
-    }
-    if (mf && mf->target && mf->target->arch == PIR_ARCH_ARM32 && rc == MREG_CLASS_GP) {
-        bool can_r7 = !mf->has_alloca_dyn && !mf->is_variadic;
-        bool can_lr = !mf->is_variadic;
-        if (can_r7 && can_lr) {
-            if (mf->has_calls) {
-                *out_pool = ARM32_GP_REGS_CALL_R7_LR;
-                *out_len  = NUM_ARM32_GP_REGS_CALL_R7_LR;
-            } else {
-                *out_pool = ARM32_GP_REGS_R7_LR;
-                *out_len  = NUM_ARM32_GP_REGS_R7_LR;
-            }
-            return;
-        }
-        if (can_lr) {
-            if (mf->has_calls) {
-                *out_pool = ARM32_GP_REGS_CALL_LR;
-                *out_len  = NUM_ARM32_GP_REGS_CALL_LR;
-            } else {
-                *out_pool = ARM32_GP_REGS_LR;
-                *out_len  = NUM_ARM32_GP_REGS_LR;
-            }
-            return;
-        }
-        if (can_r7) {
-            *out_pool = ARM32_GP_REGS_R7;
-            *out_len  = NUM_ARM32_GP_REGS_R7;
-            return;
-        }
-    }
-    if (rc == MREG_CLASS_GP) {
-        *out_pool = desc->gp_pool;
-        *out_len  = desc->gp_pool_len;
-    } else {
-        *out_pool = desc->fp_pool;
-        *out_len  = desc->fp_pool_len;
+
+    if (append_reclaim && eff->fp_reclaim_reg != MREG_NONE && eff->gp_pool_len < 32u) {
+        memcpy(gp_pool_buf, eff->gp_pool, (size_t)eff->gp_pool_len * sizeof(MPReg));
+        gp_pool_buf[eff->gp_pool_len] = eff->fp_reclaim_reg;
+        eff->gp_pool     = gp_pool_buf;
+        eff->gp_pool_len = eff->gp_pool_len + 1u;
+        eff->callee_saved_gp_mask |= REG_BIT(eff->fp_reclaim_reg);
     }
 }
 
-static bool is_preg_in_pool(const MPReg *pool, uint32_t len, MPReg p) {
-    for (uint32_t i = 0u; i < len; ++i) {
-        if (pool[i] == p) return true;
+static inline bool is_callee_saved_gp(const ArchRegDesc *desc, MPReg p) {
+    return p < 64u && (desc->callee_saved_gp_mask & REG_BIT(p)) != 0u;
+}
+
+static inline bool is_callee_saved_fp(const ArchRegDesc *desc, MPReg p) {
+    return p < 64u && (desc->callee_saved_fp_mask & REG_BIT(p)) != 0u;
+}
+
+static inline bool is_callee_saved_rc(const ArchRegDesc *desc, MRegClass rc, MPReg p) {
+    return (rc == MREG_CLASS_GP) ? is_callee_saved_gp(desc, p)
+                                 : is_callee_saved_fp(desc, p);
+}
+
+static inline uint32_t callee_fp_bit_num(const MFunc *mf, MPReg p) {
+    if (mf->target && mf->target->arch == PIR_ARCH_THUMB2 && p >= 48u) {
+        return (uint32_t)(p - 48u);
     }
-    return false;
+    return mreg_num(p);
+}
+
+static inline void record_callee_saved_use(MFunc *mf, const ArchRegDesc *desc, MPReg p) {
+    if (is_callee_saved_gp(desc, p)) {
+        mf->used_callee_gp_mask |= (1u << mreg_num(p));
+    } else if (is_callee_saved_fp(desc, p)) {
+        mf->used_callee_fp_mask |= (1u << callee_fp_bit_num(mf, p));
+    }
 }
 
 /* =========================================================================
@@ -1613,6 +1461,23 @@ static void compute_block_weights(const MFunc *mf, uint32_t *blk_weight) {
     uint32_t nb = mf->blocks.len;
     if (nb == 0u) return;
 
+    /* Acyclic fast path: if no block h has a predecessor b >= h, no natural loop exists. */
+    bool has_backedge = false;
+    for (uint32_t h = 0u; h < nb && !has_backedge; ++h) {
+        const MBlock *hblk = &mf->blocks.data[h];
+        for (uint32_t pi_h = 0u; pi_h < hblk->preds.len; ++pi_h) {
+            uint32_t b = hblk->preds.data[pi_h];
+            if (b >= h && b < nb) {
+                has_backedge = true;
+                break;
+            }
+        }
+    }
+    if (!has_backedge) {
+        for (uint32_t b = 0u; b < nb; ++b) blk_weight[b] = 1u;
+        return;
+    }
+
     uint8_t  *reach    = (uint8_t *)calloc(nb, sizeof(uint8_t));
     uint8_t  *in_loop  = (uint8_t *)calloc(nb, sizeof(uint8_t));
     uint8_t  *tmp_loop = (uint8_t *)calloc(nb, sizeof(uint8_t));
@@ -1858,10 +1723,7 @@ static void compute_intervals(const MFunc *mf, const ArchRegDesc *desc,
     if (!blk_start || !blk_end || !b_use || !b_def || !b_in || !b_out) abort();
 
     bool track_cold = (cold != NULL && cold->enabled && explicit_fixed_ivs != NULL);
-    bool pair_fp_explicit = track_cold && mf->target &&
-                            (mf->target->arch == PIR_ARCH_SPARC64 ||
-                             mf->target->arch == PIR_ARCH_SPARC32 ||
-                             mf->target->arch == PIR_ARCH_MIPS32);
+    bool pair_fp_explicit = track_cold && desc->fp_alias_mode == FP_ALIAS_EVEN_PAIR;
     uint64_t *cur_live      = NULL;
     uint8_t  *v_call_cnt    = NULL;
     uint8_t  *v_call_unsafe = NULL;
@@ -2361,73 +2223,25 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
                                   const LiveInterval *explicit_fixed_ivs,
                                   const LiveInterval *call_iv,
                                   const ColdCallCtx *cold) {
-    const MPReg *pool = NULL;
-    uint32_t pool_len = 0u;
-    get_reg_pool(mf, desc, rc, &pool, &pool_len);
+    const MPReg *pool     = (rc == MREG_CLASS_GP) ? desc->gp_pool : desc->fp_pool;
+    uint32_t     pool_len = (rc == MREG_CLASS_GP) ? desc->gp_pool_len : desc->fp_pool_len;
     if (pool_len == 0u) return;
     uint32_t nv = mf->vregs.len;
     bool use_cold = (cold != NULL && cold->enabled && explicit_fixed_ivs != NULL);
 
-    uint32_t  *order    = (uint32_t *)malloc(((size_t)nv + 1u) * sizeof(uint32_t));
-    uint32_t  *active   = (uint32_t *)malloc(((size_t)nv + 1u) * sizeof(uint32_t));
-    uint32_t  *inactive = (uint32_t *)malloc(((size_t)nv + 1u) * sizeof(uint32_t));
-    CopyHints *hints    = (CopyHints *)calloc((size_t)nv + 1u, sizeof(CopyHints));
-    if (!order || !active || !inactive || !hints) abort();
-
-    /* Collect MI_PCOPY and MI_COPY coalescing affinities for this register class. */
-    for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
-        const MBlock *blk = &mf->blocks.data[b];
-        uint32_t bw = blk_weight[b];
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            const MInst *ins = &blk->insts.data[j];
-            if (ins->op == MI_PCOPY) {
-                const MPCopyBundle *pc = &mf->pcopies.data[ins->aux_id];
-                uint32_t pw = (bw <= UINT32_MAX / 2u) ? (bw * 2u) : bw;
-                for (uint32_t k = 0u; k < pc->count; ++k) {
-                    if (pc->entries[k].src_is_imm) continue;
-                    MVReg dv = pc->entries[k].dst;
-                    MVReg sv = pc->entries[k].src;
-                    if (dv < nv && sv < nv && dv != sv &&
-                        mf->vregs.data[dv].rclass == rc &&
-                        mf->vregs.data[sv].rclass == rc) {
-                        add_copy_hint(&hints[dv], sv, pw);
-                        add_copy_hint(&hints[sv], dv, pw);
-                    }
-                }
-            } else if (ins->op == MI_COPY && ins->op_count == 2u &&
-                       ins->ops[0].kind == MOP_VREG && ins->ops[1].kind == MOP_VREG) {
-                MVReg dv = ins->ops[0].u.vreg;
-                MVReg sv = ins->ops[1].u.vreg;
-                if (dv < nv && sv < nv && dv != sv &&
-                    mf->vregs.data[dv].rclass == rc &&
-                    mf->vregs.data[sv].rclass == rc) {
-                    add_copy_hint(&hints[dv], sv, bw);
-                    add_copy_hint(&hints[sv], dv, bw);
-                }
-            } else if (((ins->op == MI_T2_SELECT || ins->op == MI_T2_FSELECT ||
-                         ins->op == MI_T2_CMP_SELECT) && ins->op_count >= 4u) ||
-                       (ins->op == MI_PPC_ISEL && ins->op_count >= 3u)) {
-                /* Coalescing dst with either select arm eliminates a copy across all SELECT
-                 * backends (Thumb-2/ARM32 `ite`->`it`, SPARC32/64, s390x, MIPS32/64, M68k, PPC64 isel). */
-                if (ins->ops[0].kind == MOP_VREG) {
-                    MVReg dv = ins->ops[0].u.vreg;
-                    uint32_t sw = (bw > 1u) ? (bw / 2u) : 1u;
-                    uint8_t arm0 = (ins->op == MI_T2_CMP_SELECT) ? 3u
-                                 : (ins->op == MI_PPC_ISEL)      ? 1u : 2u;
-                    for (uint8_t k = arm0; k < arm0 + 2u && k < ins->op_count; ++k) {
-                        if (ins->ops[k].kind != MOP_VREG) continue;
-                        MVReg sv = ins->ops[k].u.vreg;
-                        if (dv < nv && sv < nv && dv != sv &&
-                            mf->vregs.data[dv].rclass == rc &&
-                            mf->vregs.data[sv].rclass == rc) {
-                            add_copy_hint(&hints[dv], sv, sw);
-                            add_copy_hint(&hints[sv], dv, sw);
-                        }
-                    }
-                }
-            }
+    uint64_t pool_mask = 0u;
+    uint8_t  preg_to_idx[64];
+    memset(preg_to_idx, 0xFF, sizeof(preg_to_idx));
+    for (uint32_t pi = 0u; pi < pool_len; ++pi) {
+        MPReg p = pool[pi];
+        if (p < 64u) {
+            pool_mask |= REG_BIT(p);
+            preg_to_idx[p] = (uint8_t)pi;
         }
     }
+
+    uint32_t *order = (uint32_t *)malloc(((size_t)nv + 1u) * sizeof(uint32_t));
+    if (!order) abort();
 
     uint32_t norder = 0u;
     uint64_t used_pool_mask = 0u;
@@ -2436,8 +2250,8 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
         if (mf->vregs.data[v].fixed_preg != MREG_NONE) {
             MPReg fp = mf->vregs.data[v].fixed_preg;
             v_ivs[v].assigned = fp;
-            for (uint32_t pi = 0u; pi < pool_len && pi < 64u; ++pi) {
-                if (pool[pi] == fp) { used_pool_mask |= (UINT64_C(1) << pi); break; }
+            if (fp < 64u && preg_to_idx[fp] < 64u) {
+                used_pool_mask |= (UINT64_C(1) << preg_to_idx[fp]);
             }
             continue;
         }
@@ -2449,9 +2263,79 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
         order[norder++] = v;
     }
 
-    g_sort_ivs = v_ivs;
-    qsort(order, norder, sizeof(uint32_t), cmp_iv_order);
-    g_sort_ivs = NULL;
+    if (norder == 0u) {
+        free(order);
+        return;
+    }
+
+    uint32_t  *active   = (uint32_t *)malloc(((size_t)nv + 1u) * sizeof(uint32_t));
+    uint32_t  *inactive = (uint32_t *)malloc(((size_t)nv + 1u) * sizeof(uint32_t));
+    CopyHints *hints    = NULL;
+    if (!active || !inactive) abort();
+
+    if (norder > 1u) {
+        hints = (CopyHints *)calloc((size_t)nv + 1u, sizeof(CopyHints));
+        if (!hints) abort();
+
+        /* Collect MI_PCOPY and MI_COPY coalescing affinities for this register class. */
+        for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
+            const MBlock *blk = &mf->blocks.data[b];
+            uint32_t bw = blk_weight[b];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                const MInst *ins = &blk->insts.data[j];
+                if (ins->op == MI_PCOPY) {
+                    const MPCopyBundle *pc = &mf->pcopies.data[ins->aux_id];
+                    uint32_t pw = (bw <= UINT32_MAX / 2u) ? (bw * 2u) : bw;
+                    for (uint32_t k = 0u; k < pc->count; ++k) {
+                        if (pc->entries[k].src_is_imm) continue;
+                        MVReg dv = pc->entries[k].dst;
+                        MVReg sv = pc->entries[k].src;
+                        if (dv < nv && sv < nv && dv != sv &&
+                            mf->vregs.data[dv].rclass == rc &&
+                            mf->vregs.data[sv].rclass == rc) {
+                            add_copy_hint(&hints[dv], sv, pw);
+                            add_copy_hint(&hints[sv], dv, pw);
+                        }
+                    }
+                } else if (ins->op == MI_COPY && ins->op_count == 2u &&
+                           ins->ops[0].kind == MOP_VREG && ins->ops[1].kind == MOP_VREG) {
+                    MVReg dv = ins->ops[0].u.vreg;
+                    MVReg sv = ins->ops[1].u.vreg;
+                    if (dv < nv && sv < nv && dv != sv &&
+                        mf->vregs.data[dv].rclass == rc &&
+                        mf->vregs.data[sv].rclass == rc) {
+                        add_copy_hint(&hints[dv], sv, bw);
+                        add_copy_hint(&hints[sv], dv, bw);
+                    }
+                } else if (((ins->op == MI_T2_SELECT || ins->op == MI_T2_FSELECT ||
+                             ins->op == MI_T2_CMP_SELECT) && ins->op_count >= 4u) ||
+                           (ins->op == MI_PPC_ISEL && ins->op_count >= 3u)) {
+                    /* Coalescing dst with either select arm eliminates a copy across all SELECT
+                     * backends (Thumb-2/ARM32 `ite`->`it`, SPARC32/64, s390x, MIPS32/64, M68k, PPC64 isel). */
+                    if (ins->ops[0].kind == MOP_VREG) {
+                        MVReg dv = ins->ops[0].u.vreg;
+                        uint32_t sw = (bw > 1u) ? (bw / 2u) : 1u;
+                        uint8_t arm0 = (ins->op == MI_T2_CMP_SELECT) ? 3u
+                                     : (ins->op == MI_PPC_ISEL)      ? 1u : 2u;
+                        for (uint8_t k = arm0; k < arm0 + 2u && k < ins->op_count; ++k) {
+                            if (ins->ops[k].kind != MOP_VREG) continue;
+                            MVReg sv = ins->ops[k].u.vreg;
+                            if (dv < nv && sv < nv && dv != sv &&
+                                mf->vregs.data[dv].rclass == rc &&
+                                mf->vregs.data[sv].rclass == rc) {
+                                add_copy_hint(&hints[dv], sv, sw);
+                                add_copy_hint(&hints[sv], dv, sw);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        g_sort_ivs = v_ivs;
+        qsort(order, norder, sizeof(uint32_t), cmp_iv_order);
+        g_sort_ivs = NULL;
+    }
 
     uint32_t nactive = 0u, ninactive = 0u;
     uint32_t fixed_cursor[64];
@@ -2460,30 +2344,14 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
     memset(explicit_fixed_cursor, 0, sizeof(explicit_fixed_cursor));
     uint32_t call_cursor = 0u;
 
-    /* Count leading caller-saved prefix in pool for round-robin temp allocation
-     * (breaks artificial WAR/WAW register reuse so post-RA scheduling can pipeline
-     * consecutive loads/multiplies without touching extra callee-saved registers).
-     * On compressed ISAs (RV32C/RV64C and Thumb-2), track the leading compressed-reg
-     * caller-saved tier (`a0..a5` on RVC, `r0..r3` on Thumb-2) so we rotate within
-     * compact encodings first whenever enough compressed caller-saved regs are free. */
+    /* Count leading caller-saved prefix in pool for round-robin temp allocation. */
     uint32_t cs_prefix = 0u;
-    while (cs_prefix < pool_len) {
-        MPReg p = pool[cs_prefix];
-        bool is_cs = (rc == MREG_CLASS_GP) ? is_callee_saved_gp(desc, p)
-                                           : is_callee_saved_fp(desc, p);
-        if (is_cs) break;
+    while (cs_prefix < pool_len && !is_callee_saved_rc(desc, rc, pool[cs_prefix])) {
         cs_prefix++;
     }
-    uint32_t prime_cs_prefix = 0u;
-    if (rc == MREG_CLASS_GP && mf->target) {
-        PirArch arch = mf->target->arch;
-        if ((arch == PIR_ARCH_RV32 || arch == PIR_ARCH_RV64) &&
-            mf->target->caps.has_rvc && cs_prefix > 6u) {
-            prime_cs_prefix = 6u; /* a0..a5 (x10..x15): RVC prime caller-saved regs */
-        } else if (arch == PIR_ARCH_THUMB2 && cs_prefix > 4u) {
-            prime_cs_prefix = 4u; /* r0..r3: 16-bit Thumb-2 low caller-saved regs */
-        }
-    }
+    uint32_t prime_cs_prefix = (rc == MREG_CLASS_GP && desc->prime_cs_prefix != 0u &&
+                                cs_prefix > (uint32_t)desc->prime_cs_prefix)
+                               ? (uint32_t)desc->prime_cs_prefix : 0u;
     uint32_t rr_cursor = 0u;
 
     for (uint32_t oi = 0u; oi < norder; ++oi) {
@@ -2552,8 +2420,7 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
             uint32_t inter = iv_next_intersect_from(cur, &fixed_ivs[p], &fixed_cursor[p]);
             fixed_inter[p] = inter;
             if (inter < free_until[p]) free_until[p] = inter;
-            /* Callee-saved FP regs only preserve cs_fp_max_preserved_bytes across calls
-             * (e.g. AAPCS64 d8..d15 = 8B -> 16B NEON clobbered; Win64 xmm6..xmm15 = 16B -> 32B AVX2 clobbered). */
+            /* Callee-saved FP regs only preserve cs_fp_max_preserved_bytes across calls. */
             if (wide_cs_fp_clob && is_callee_saved_fp(desc, p) && call_inter < free_until[p]) {
                 free_until[p] = call_inter;
             }
@@ -2563,28 +2430,24 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
          *    then first free register in pool order (caller-saved first). */
         MPReg chosen = MREG_NONE;
         MPReg hint = mf->vregs.data[cur_v].hint_preg;
-        if (hint != MREG_NONE && is_preg_in_pool(pool, pool_len, hint) && free_until[hint] >= cur_e) {
+        if (hint != MREG_NONE && hint < 64u && (pool_mask & REG_BIT(hint)) != 0u &&
+            free_until[hint] >= cur_e) {
             chosen = hint;
         }
-        if (chosen == MREG_NONE && hints[cur_v].count > 0u) {
+        if (chosen == MREG_NONE && hints != NULL && hints[cur_v].count > 0u) {
             uint32_t best_w = 0u;
             for (uint8_t hi = 0u; hi < hints[cur_v].count; ++hi) {
                 MVReg pv = hints[cur_v].partner[hi];
                 uint32_t pw = hints[cur_v].weight[hi];
                 MPReg p = v_ivs[pv].assigned;
-                if (p != MREG_NONE && pw > best_w &&
-                    is_preg_in_pool(pool, pool_len, p) && free_until[p] >= cur_e) {
+                if (p != MREG_NONE && p < 64u && pw > best_w &&
+                    (pool_mask & REG_BIT(p)) != 0u && free_until[p] >= cur_e) {
                     best_w = pw;
                     chosen = p;
                 }
             }
         }
         if (chosen == MREG_NONE) {
-            /* Rotate strictly within compressed caller-saved tier first when ample
-             * compressed caller-saved registers are free (preserves 16-bit RVC/Thumb-2
-             * density while still breaking WAR/WAW chains). Otherwise rotate across
-             * all free caller-saved regs (if >= 2 free), or the unified zero-cost ring
-             * (caller-saved + already-dirty callee-saved) without waking fresh callee-saved. */
             if (prime_cs_prefix >= 2u) {
                 uint32_t free_prime = 0u;
                 for (uint32_t pi = 0u; pi < prime_cs_prefix; ++pi) {
@@ -2649,25 +2512,21 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
         if (chosen != MREG_NONE) {
             cur->assigned   = chosen;
             cur->cold_split = false;
-            for (uint32_t pi = 0u; pi < pool_len && pi < 64u; ++pi) {
-                if (pool[pi] == chosen) { used_pool_mask |= (UINT64_C(1) << pi); break; }
+            if (chosen < 64u && preg_to_idx[chosen] < 64u) {
+                used_pool_mask |= (UINT64_C(1) << preg_to_idx[chosen]);
             }
             active[nactive++] = cur_v;
             continue;
         }
 
-        /* 4b. Cold-call live-range splitting: when no callee-saved register is free for a
-         *     hot interval that only crosses infrequent cold calls, allocate a free caller-saved
-         *     register (disjoint from all active/inactive intervals and explicit fixed arg/ret
-         *     windows) and save/reload it around those cold calls instead of spilling in the
-         *     hot loop or evicting another hot register. */
+        /* 4b. Cold-call live-range splitting: allocate a free caller-saved register
+         *     and save/reload it around infrequent cold calls. */
         uint32_t explicit_inter[64];
         if (cur_cold_ok) {
             for (uint32_t pi = 0u; pi < pool_len; ++pi) {
                 MPReg p = pool[pi];
-                bool is_cs = (rc == MREG_CLASS_GP) ? is_callee_saved_gp(desc, p)
-                                                   : is_callee_saved_fp(desc, p);
-                if (!is_cs && (desc->call_clobber_mask & REG_BIT(p)) != 0u) {
+                if (!is_callee_saved_rc(desc, rc, p) &&
+                    (desc->call_clobber_mask & REG_BIT(p)) != 0u) {
                     explicit_inter[p] = iv_next_intersect_from(cur, &explicit_fixed_ivs[p],
                                                                &explicit_fixed_cursor[p]);
                 } else {
@@ -2675,24 +2534,22 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
                 }
             }
             MPReg cold_p = MREG_NONE;
-            if (hint != MREG_NONE && is_preg_in_pool(pool, pool_len, hint)) {
-                bool is_cs_h = (rc == MREG_CLASS_GP) ? is_callee_saved_gp(desc, hint)
-                                                     : is_callee_saved_fp(desc, hint);
-                if (!is_cs_h && (desc->call_clobber_mask & REG_BIT(hint)) != 0u &&
-                    reg_free_until[hint] >= cur_e && explicit_inter[hint] >= cur_e) {
-                    cold_p = hint;
-                }
+            if (hint != MREG_NONE && hint < 64u && (pool_mask & REG_BIT(hint)) != 0u &&
+                !is_callee_saved_rc(desc, rc, hint) &&
+                (desc->call_clobber_mask & REG_BIT(hint)) != 0u &&
+                reg_free_until[hint] >= cur_e && explicit_inter[hint] >= cur_e) {
+                cold_p = hint;
             }
-            if (cold_p == MREG_NONE && hints[cur_v].count > 0u) {
+            if (cold_p == MREG_NONE && hints != NULL && hints[cur_v].count > 0u) {
                 uint32_t best_hw = 0u;
                 for (uint8_t hi = 0u; hi < hints[cur_v].count; ++hi) {
                     MVReg pv = hints[cur_v].partner[hi];
                     uint32_t pw = hints[cur_v].weight[hi];
                     MPReg p = v_ivs[pv].assigned;
-                    if (p == MREG_NONE || pw <= best_hw || !is_preg_in_pool(pool, pool_len, p)) continue;
-                    bool is_cs_p = (rc == MREG_CLASS_GP) ? is_callee_saved_gp(desc, p)
-                                                         : is_callee_saved_fp(desc, p);
-                    if (!is_cs_p && (desc->call_clobber_mask & REG_BIT(p)) != 0u &&
+                    if (p == MREG_NONE || p >= 64u || pw <= best_hw ||
+                        (pool_mask & REG_BIT(p)) == 0u) continue;
+                    if (!is_callee_saved_rc(desc, rc, p) &&
+                        (desc->call_clobber_mask & REG_BIT(p)) != 0u &&
                         reg_free_until[p] >= cur_e && explicit_inter[p] >= cur_e) {
                         best_hw = pw;
                         cold_p  = p;
@@ -2700,14 +2557,11 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
                 }
             }
             if (cold_p == MREG_NONE) {
-                /* Prefer the caller-saved reg with fewest explicit fixed-reg constraints
-                 * across the function (automatically avoids arg/ret/idiv regs on all ISAs). */
                 uint32_t best_fixed_len = UINT32_MAX;
                 for (uint32_t pi = 0u; pi < pool_len; ++pi) {
                     MPReg p = pool[pi];
-                    bool is_cs_p = (rc == MREG_CLASS_GP) ? is_callee_saved_gp(desc, p)
-                                                         : is_callee_saved_fp(desc, p);
-                    if (is_cs_p || (desc->call_clobber_mask & REG_BIT(p)) == 0u) continue;
+                    if (is_callee_saved_rc(desc, rc, p) ||
+                        (desc->call_clobber_mask & REG_BIT(p)) == 0u) continue;
                     if (reg_free_until[p] >= cur_e && explicit_inter[p] >= cur_e) {
                         uint32_t flen = explicit_fixed_ivs[p].len;
                         if (flen < best_fixed_len) {
@@ -2720,83 +2574,98 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
             if (cold_p != MREG_NONE) {
                 cur->assigned   = cold_p;
                 cur->cold_split = true;
-                for (uint32_t pi = 0u; pi < pool_len && pi < 64u; ++pi) {
-                    if (pool[pi] == cold_p) { used_pool_mask |= (UINT64_C(1) << pi); break; }
+                if (cold_p < 64u && preg_to_idx[cold_p] < 64u) {
+                    used_pool_mask |= (UINT64_C(1) << preg_to_idx[cold_p]);
                 }
                 active[nactive++] = cur_v;
                 continue;
             }
         }
 
-        /* 5. No register free for full interval: pick the register p in pool whose total
-         *    evicted spill-density (clashing active + inactive intervals on p) is minimal
-         *    and strictly cheaper than cur (or equal for a single interval ending strictly
-         *    later). Evicting inactive intervals in lifetime holes prevents cold outer-scope
-         *    variables from starving hot loop variables. */
+        /* 5. No register free for full interval: accumulate clashing active/inactive spill
+         *    density per physical register in one pass over active + one over inactive,
+         *    then select the best eviction victim in O(pool_len). */
+        uint64_t cand_mask = 0u;
+        for (uint32_t pi = 0u; pi < pool_len; ++pi) {
+            MPReg p = pool[pi];
+            if (p >= 64u) continue;
+            bool ok0 = (fixed_inter[p] >= cur_e) &&
+                       !(wide_cs_fp_clob && is_callee_saved_fp(desc, p) && call_inter < cur_e);
+            bool ok1 = cur_cold_ok && !is_callee_saved_rc(desc, rc, p) &&
+                       (desc->call_clobber_mask & REG_BIT(p)) != 0u &&
+                       explicit_inter[p] >= cur_e;
+            if (ok0 || ok1) cand_mask |= REG_BIT(p);
+        }
+
+        uint64_t total_w[64];
+        uint64_t total_raw_w[64];
+        uint32_t max_end[64];
+        uint32_t n_clash[64];
+        uint8_t  over[64];
+        if (cand_mask != 0u) {
+            memset(total_w,     0, sizeof(total_w));
+            memset(total_raw_w, 0, sizeof(total_raw_w));
+            memset(max_end,     0, sizeof(max_end));
+            memset(n_clash,     0, sizeof(n_clash));
+            memset(over,        0, sizeof(over));
+            for (uint32_t i = 0u; i < nactive; ++i) {
+                uint32_t av = active[i];
+                MPReg p = v_ivs[av].assigned;
+                if (p >= 64u || (cand_mask & REG_BIT(p)) == 0u || over[p]) continue;
+                uint64_t w = iv_spill_score(&v_ivs[av]);
+                uint32_t e = iv_end(&v_ivs[av]);
+                if (w > UINT64_MAX - total_w[p]) { over[p] = 1u; continue; }
+                total_w[p]     += w;
+                total_raw_w[p] += (uint64_t)v_ivs[av].spill_weight;
+                if (e > max_end[p]) max_end[p] = e;
+                n_clash[p]++;
+            }
+            for (uint32_t k = 0u; k < ninactive; ++k) {
+                uint32_t iv_v = inactive[k];
+                MPReg p = v_ivs[iv_v].assigned;
+                if (p >= 64u || (cand_mask & REG_BIT(p)) == 0u || over[p]) continue;
+                if (iv_next_intersect(cur, &v_ivs[iv_v]) >= cur_e) continue;
+                uint64_t w = iv_spill_score(&v_ivs[iv_v]);
+                uint32_t e = iv_end(&v_ivs[iv_v]);
+                if (w > UINT64_MAX - total_w[p]) { over[p] = 1u; continue; }
+                total_w[p]     += w;
+                total_raw_w[p] += (uint64_t)v_ivs[iv_v].spill_weight;
+                if (e > max_end[p]) max_end[p] = e;
+                n_clash[p]++;
+            }
+        }
+
         uint64_t cur_w     = iv_spill_score(cur);
         MPReg    evict_p   = MREG_NONE;
         bool     evict_cs  = false;
         uint64_t best_w    = UINT64_MAX;
         uint32_t best_end  = 0u;
-        for (uint32_t ev_pass = 0u; ev_pass < (cur_cold_ok ? 2u : 1u) && evict_p == MREG_NONE; ++ev_pass) {
+        for (uint32_t ev_pass = 0u; cand_mask != 0u && ev_pass < (cur_cold_ok ? 2u : 1u) && evict_p == MREG_NONE; ++ev_pass) {
             bool allow_cold_evict = (ev_pass == 1u);
             for (uint32_t pi = 0u; pi < pool_len; ++pi) {
                 MPReg p = pool[pi];
-                if (p >= 64u) continue;
-                bool is_cs_p = (rc == MREG_CLASS_GP) ? is_callee_saved_gp(desc, p)
-                                                     : is_callee_saved_fp(desc, p);
+                if (p >= 64u || over[p] || n_clash[p] == 0u) continue;
                 if (!allow_cold_evict) {
                     if (fixed_inter[p] < cur_e) continue;
                     if (wide_cs_fp_clob && is_callee_saved_fp(desc, p) && call_inter < cur_e) continue;
                 } else {
-                    if (is_cs_p || (desc->call_clobber_mask & REG_BIT(p)) == 0u) continue;
+                    if (is_callee_saved_rc(desc, rc, p) ||
+                        (desc->call_clobber_mask & REG_BIT(p)) == 0u) continue;
                     if (explicit_inter[p] < cur_e) continue;
                 }
-
-                uint64_t total_w     = 0u;
-                uint64_t total_raw_w = 0u;
-                uint32_t max_end     = 0u;
-                uint32_t n_clash     = 0u;
-                bool     over        = false;
-                for (uint32_t i = 0u; i < nactive; ++i) {
-                    uint32_t av = active[i];
-                    if (v_ivs[av].assigned != p) continue;
-                    uint64_t w = iv_spill_score(&v_ivs[av]);
-                    uint32_t e = iv_end(&v_ivs[av]);
-                    if (w > UINT64_MAX - total_w) { over = true; break; }
-                    total_w     += w;
-                    total_raw_w += (uint64_t)v_ivs[av].spill_weight;
-                    if (e > max_end) max_end = e;
-                    n_clash++;
-                }
-                if (!over) {
-                    for (uint32_t k = 0u; k < ninactive; ++k) {
-                        uint32_t iv_v = inactive[k];
-                        if (v_ivs[iv_v].assigned != p) continue;
-                        if (iv_next_intersect(cur, &v_ivs[iv_v]) >= cur_e) continue;
-                        uint64_t w = iv_spill_score(&v_ivs[iv_v]);
-                        uint32_t e = iv_end(&v_ivs[iv_v]);
-                        if (w > UINT64_MAX - total_w) { over = true; break; }
-                        total_w     += w;
-                        total_raw_w += (uint64_t)v_ivs[iv_v].spill_weight;
-                        if (e > max_end) max_end = e;
-                        n_clash++;
-                    }
-                }
-                if (over || n_clash == 0u) continue;
-                if (n_clash > 1u && total_raw_w > (uint64_t)cur->spill_weight) continue;
+                if (n_clash[p] > 1u && total_raw_w[p] > (uint64_t)cur->spill_weight) continue;
                 if (allow_cold_evict) {
-                    if (total_w > cur_w / 2u) continue;
+                    if (total_w[p] > cur_w / 2u) continue;
                 } else {
-                    if (total_w > cur_w) continue;
-                    if (total_w == cur_w && (n_clash > 1u || max_end <= cur_e)) continue;
+                    if (total_w[p] > cur_w) continue;
+                    if (total_w[p] == cur_w && (n_clash[p] > 1u || max_end[p] <= cur_e)) continue;
                 }
                 if (evict_p != MREG_NONE) {
-                    if (total_w > best_w) continue;
-                    if (total_w == best_w && max_end <= best_end) continue;
+                    if (total_w[p] > best_w) continue;
+                    if (total_w[p] == best_w && max_end[p] <= best_end) continue;
                 }
-                best_w   = total_w;
-                best_end = max_end;
+                best_w   = total_w[p];
+                best_end = max_end[p];
                 evict_p  = p;
                 evict_cs = allow_cold_evict;
             }
@@ -2838,9 +2707,7 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
 
     /* Post-RA copy-partner recoloring: eliminate high-weight MI_PCOPY/MI_COPY moves
      * caused by linear scan allocating an earlier caller-saved partner before a later
-     * call-crossing callee-saved partner (e.g. loop-header phi vs body phi across cold call).
-     * Only moves to registers ALREADY assigned to a copy partner (zero extra callee-saved
-     * prologue spills) and strictly increases total coalesced copy weight. */
+     * call-crossing callee-saved partner. */
     if (norder > 1u) {
         uint32_t reg_head[64];
         for (uint32_t r = 0u; r < 64u; ++r) reg_head[r] = UINT32_MAX;
@@ -2885,7 +2752,7 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
                 for (uint8_t hi = 0u; hi < hints[v].count; ++hi) {
                     MPReg cand_p = v_ivs[hints[v].partner[hi]].assigned;
                     if (cand_p == MREG_NONE || cand_p >= 64u || cand_p == cur_p) continue;
-                    if (!is_preg_in_pool(pool, pool_len, cand_p)) continue;
+                    if ((pool_mask & REG_BIT(cand_p)) == 0u) continue;
 
                     uint64_t cand_score = (mf->vregs.data[v].hint_preg == cand_p) ? 1u : 0u;
                     for (uint8_t hj = 0u; hj < hints[v].count; ++hj) {
@@ -2915,7 +2782,6 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
                 }
 
                 if (best_p != MREG_NONE) {
-                    /* Unlink v from reg_head[cur_p] and prepend to reg_head[best_p]. */
                     uint32_t *pp = &reg_head[cur_p];
                     while (*pp != UINT32_MAX) {
                         if (*pp == v) { *pp = reg_next[v]; break; }
@@ -2961,22 +2827,22 @@ static bool pcloc_eq(PCLoc a, PCLoc b) {
     return a.slot_id == b.slot_id;
 }
 
-static inline uint8_t vreg_spill_bytes(const MFunc *mf, const MVRegInfo *vi) {
+static inline uint8_t vreg_spill_bytes(const ArchRegDesc *desc, const MVRegInfo *vi) {
     /* On PPC64, i8/i16/i32 GP vregs have byte_size == 4u but carry 64-bit
-     * sign/zero-extended values (and may alias elided sext.i64/zext.i64);
-     * always spill/reload and materialize PCOPY imms at full 64-bit width. */
-    if (vi->rclass == MREG_CLASS_GP && mf->target && mf->target->arch == PIR_ARCH_PPC64) {
-        return 8u;
+     * sign/zero-extended values; always spill/reload at min_gp_spill_bytes (8u). */
+    if (vi->rclass == MREG_CLASS_GP && desc->min_gp_spill_bytes > vi->byte_size) {
+        return desc->min_gp_spill_bytes;
     }
     return vi->byte_size;
 }
 
-static PCLoc vreg_to_pcloc(const MFunc *mf, const MPReg *spill_preg, MVReg v) {
+static PCLoc vreg_to_pcloc(const MFunc *mf, const ArchRegDesc *desc,
+                           const MPReg *spill_preg, MVReg v) {
     const MVRegInfo *vi = &mf->vregs.data[v];
     PCLoc loc;
     memset(&loc, 0, sizeof(loc));
     loc.rclass    = vi->rclass;
-    loc.byte_size = vreg_spill_bytes(mf, vi);
+    loc.byte_size = vreg_spill_bytes(desc, vi);
     if (vi->assigned_preg != MREG_NONE) {
         loc.kind = PC_LOC_REG;
         loc.preg = vi->assigned_preg;
@@ -3070,8 +2936,8 @@ static void lower_pcopy_bundle(const MFunc *mf, const ArchRegDesc *desc,
             mf->vregs.data[sv].assigned_preg == MREG_NONE) {
             continue; /* Emitted directly below after reg/slot copies */
         }
-        PCLoc d = vreg_to_pcloc(mf, spill_preg, pc->entries[i].dst);
-        PCLoc s = vreg_to_pcloc(mf, spill_preg, sv);
+        PCLoc d = vreg_to_pcloc(mf, desc, spill_preg, pc->entries[i].dst);
+        PCLoc s = vreg_to_pcloc(mf, desc, spill_preg, sv);
         if (pcloc_eq(d, s)) continue;
         copies[ncopies].dst  = d;
         copies[ncopies].src  = s;
@@ -3151,7 +3017,7 @@ static void lower_pcopy_bundle(const MFunc *mf, const ArchRegDesc *desc,
             MVReg sv = pc->entries[i].src;
             if (sv < nv && remat_ok && remat_ok[sv] &&
                 mf->vregs.data[sv].assigned_preg == MREG_NONE) {
-                PCLoc d = vreg_to_pcloc(mf, spill_preg, pc->entries[i].dst);
+                PCLoc d = vreg_to_pcloc(mf, desc, spill_preg, pc->entries[i].dst);
                 MPReg target_reg = (d.kind == PC_LOC_REG) ? d.preg
                                  : (d.rclass == MREG_CLASS_FP ? cyc_fp : cyc_gp);
                 MInst rm = remat_inst[sv];
@@ -3165,7 +3031,7 @@ static void lower_pcopy_bundle(const MFunc *mf, const ArchRegDesc *desc,
             }
             continue;
         }
-        PCLoc d = vreg_to_pcloc(mf, spill_preg, pc->entries[i].dst);
+        PCLoc d = vreg_to_pcloc(mf, desc, spill_preg, pc->entries[i].dst);
         uint64_t bits = pc->entries[i].imm_bits;
         if (d.rclass == MREG_CLASS_GP) {
             MPReg target_reg = (d.kind == PC_LOC_REG) ? d.preg : cyc_gp;
@@ -3200,7 +3066,7 @@ static void lower_pcopy_bundle(const MFunc *mf, const ArchRegDesc *desc,
  * Post-Allocation Rewriting (Spill Reloads/Stores + VReg -> PReg)
  * ========================================================================= */
 
-static void emit_spill_reload(MInstVec *out, const MFunc *mf,
+static void emit_spill_reload(MInstVec *out, const MFunc *mf, const ArchRegDesc *desc,
                               const uint8_t *remat_ok, const MInst *remat_inst,
                               const MPReg *spill_preg, MVReg v, MPReg dst, uint32_t loc) {
     const MVRegInfo *vi = &mf->vregs.data[v];
@@ -3211,29 +3077,77 @@ static void emit_spill_reload(MInstVec *out, const MFunc *mf,
         PIR_VEC_PUSH(out, rm);
     } else if (spill_preg && spill_preg[v] != MREG_NONE) {
         if (dst != spill_preg[v]) {
-            PIR_VEC_PUSH(out, minst_make_2(MI_COPY, vreg_spill_bytes(mf, vi), loc,
+            PIR_VEC_PUSH(out, minst_make_2(MI_COPY, vreg_spill_bytes(desc, vi), loc,
                 mop_preg_def(dst), mop_preg_use(spill_preg[v])));
         }
     } else {
-        uint8_t w = (vi->rclass == MREG_CLASS_FP) ? vi->byte_size : vreg_spill_bytes(mf, vi);
+        uint8_t w = (vi->rclass == MREG_CLASS_FP) ? vi->byte_size : vreg_spill_bytes(desc, vi);
         PIR_VEC_PUSH(out, minst_make_2(MI_LOAD_SLOT, w, loc,
             mop_preg_def(dst), mop_slot((uint32_t)vi->spill_slot)));
     }
 }
 
-static void emit_spill_store(MInstVec *out, const MFunc *mf,
+static void emit_spill_store(MInstVec *out, const MFunc *mf, const ArchRegDesc *desc,
                              const MPReg *spill_preg, MVReg v, MPReg src, uint32_t loc) {
     const MVRegInfo *vi = &mf->vregs.data[v];
     if (spill_preg && spill_preg[v] != MREG_NONE) {
         if (src != spill_preg[v]) {
-            PIR_VEC_PUSH(out, minst_make_2(MI_COPY, vreg_spill_bytes(mf, vi), loc,
+            PIR_VEC_PUSH(out, minst_make_2(MI_COPY, vreg_spill_bytes(desc, vi), loc,
                 mop_preg_def(spill_preg[v]), mop_preg_use(src)));
         }
     } else {
-        uint8_t w = (vi->rclass == MREG_CLASS_FP) ? vi->byte_size : vreg_spill_bytes(mf, vi);
+        uint8_t w = (vi->rclass == MREG_CLASS_FP) ? vi->byte_size : vreg_spill_bytes(desc, vi);
         PIR_VEC_PUSH(out, minst_make_2(MI_STORE_SLOT, w, loc,
             mop_preg_use(src), mop_slot((uint32_t)vi->spill_slot)));
     }
+}
+
+static uint32_t count_distinct_spilled_vregs(const MFunc *mf, const MInst *ins,
+                                             const uint8_t *idx, uint32_t count) {
+    MVReg seen[MINST_MAX_OPS];
+    uint32_t nsp = 0u;
+    for (uint32_t ci = 0u; ci < count; ++ci) {
+        uint8_t k = idx[ci];
+        if (ins->ops[k].kind != MOP_VREG) continue;
+        MVReg uv = ins->ops[k].u.vreg;
+        if (mf->vregs.data[uv].assigned_preg != MREG_NONE) continue;
+        bool dup = false;
+        for (uint32_t q = 0u; q < nsp; ++q) {
+            if (seen[q] == uv) { dup = true; break; }
+        }
+        if (!dup) seen[nsp++] = uv;
+    }
+    return nsp;
+}
+
+static void t2_emit_branchless_select_spilled(MFunc *mf, const ArchRegDesc *desc,
+                                              const uint8_t *remat_ok, const MInst *remat_inst,
+                                              const MPReg *spill_preg,
+                                              MVReg v_dst, MVReg v_tv, MVReg v_fv,
+                                              MPReg s0, MPReg s1, uint8_t ptr_w, uint32_t loc,
+                                              MInstVec *out, uint32_t *tmp_slot_io) {
+    uint8_t dsz = mf->vregs.data[v_dst].byte_size;
+    uint32_t dslot;
+    if (spill_preg && spill_preg[v_dst] != MREG_NONE) {
+        if (*tmp_slot_io == UINT32_MAX) *tmp_slot_io = mfunc_add_slot(mf, ptr_w, ptr_w, true);
+        dslot = *tmp_slot_io;
+    } else {
+        dslot = (uint32_t)mf->vregs.data[v_dst].spill_slot;
+    }
+    PIR_VEC_PUSH(out, minst_make_2(MI_T2_NEG, ptr_w, loc, mop_preg_def(s0), mop_preg_use(s0)));
+    emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_tv, s1, loc);
+    PIR_VEC_PUSH(out, minst_make_3(MI_T2_AND, ptr_w, loc,
+        mop_preg_def(s1), mop_preg_use(s1), mop_preg_use(s0)));
+    PIR_VEC_PUSH(out, minst_make_2(MI_STORE_SLOT, dsz, loc, mop_preg_use(s1), mop_slot(dslot)));
+    PIR_VEC_PUSH(out, minst_make_3(MI_T2_XORI, ptr_w, loc,
+        mop_preg_def(s0), mop_preg_use(s0), mop_imm(-1)));
+    emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_fv, s1, loc);
+    PIR_VEC_PUSH(out, minst_make_3(MI_T2_AND, ptr_w, loc,
+        mop_preg_def(s0), mop_preg_use(s1), mop_preg_use(s0)));
+    PIR_VEC_PUSH(out, minst_make_2(MI_LOAD_SLOT, dsz, loc, mop_preg_def(s1), mop_slot(dslot)));
+    PIR_VEC_PUSH(out, minst_make_3(MI_T2_OR, ptr_w, loc,
+        mop_preg_def(s0), mop_preg_use(s0), mop_preg_use(s1)));
+    emit_spill_store(out, mf, desc, spill_preg, v_dst, s0, loc);
 }
 
 /* Thumb-2 / Thumb-1 / s390x 2-scratch support (r12=s0, r11=s1):
@@ -3272,22 +3186,22 @@ static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
             MPReg f1 = (ins->width == 4u) ? (MPReg)62u : T2_SCRATCH_FP2; /* s29 / d15 */
             MPReg f2 = (ins->width == 4u) ? T2_SCRATCH_FP2 : T2_D(13);   /* s30 / d13 */
             uint32_t save_slot = 0u;
-            if (is_callee_saved_fp(desc, T2_SCRATCH_FP1)) mf->used_callee_fp_mask |= (1u << callee_fp_bit_num(mf, T2_SCRATCH_FP1));
-            if (is_callee_saved_fp(desc, T2_SCRATCH_FP2)) mf->used_callee_fp_mask |= (1u << callee_fp_bit_num(mf, T2_SCRATCH_FP2));
+            record_callee_saved_use(mf, desc, T2_SCRATCH_FP1);
+            record_callee_saved_use(mf, desc, T2_SCRATCH_FP2);
             if (ins->width == 8u) {
-                if (is_callee_saved_fp(desc, f2)) mf->used_callee_fp_mask |= (1u << callee_fp_bit_num(mf, f2));
+                record_callee_saved_use(mf, desc, f2);
                 save_slot = mfunc_add_slot(mf, 8u, 8u, true);
                 PIR_VEC_PUSH(out, minst_make_2(MI_STORE_SLOT, 8u, loc, mop_preg_use(f2), mop_slot(save_slot)));
             }
-            emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v0, f0, loc);
-            emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v1, f1, loc);
-            emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v2, f2, loc);
+            emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v0, f0, loc);
+            emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v1, f1, loc);
+            emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v2, f2, loc);
             MInst fm = *ins;
             fm.ops[0] = mop_preg_defuse(f0);
             fm.ops[1] = mop_preg_use(f1);
             fm.ops[2] = mop_preg_use(f2);
             PIR_VEC_PUSH(out, fm);
-            emit_spill_store(out, mf, spill_preg, v0, f0, loc);
+            emit_spill_store(out, mf, desc, spill_preg, v0, f0, loc);
             if (ins->width == 8u) {
                 PIR_VEC_PUSH(out, minst_make_2(MI_LOAD_SLOT, 8u, loc, mop_preg_def(f2), mop_slot(save_slot)));
             }
@@ -3307,10 +3221,10 @@ static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
             mf->vregs.data[v_idx].assigned_preg != MREG_NONE) {
             return false;
         }
-        if (is_callee_saved_gp(desc, s0)) mf->used_callee_gp_mask |= (1u << mreg_num(s0));
-        if (is_callee_saved_gp(desc, s1)) mf->used_callee_gp_mask |= (1u << mreg_num(s1));
-        emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_base, s0, loc);
-        emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_idx,  s1, loc);
+        record_callee_saved_use(mf, desc, s0);
+        record_callee_saved_use(mf, desc, s1);
+        emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_base, s0, loc);
+        emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_idx,  s1, loc);
         uint32_t sh = (uint32_t)ins->ops[3].u.imm;
         if (mf->target->arch == PIR_ARCH_S390X || mf->target->arch == PIR_ARCH_THUMB1) {
             if (sh > 0u) {
@@ -3328,7 +3242,7 @@ static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
             }
             PIR_VEC_PUSH(out, add);
         }
-        emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_src, s1, loc);
+        emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_src, s1, loc);
         PIR_VEC_PUSH(out, minst_make_3(MI_T2_ST, ins->width, loc,
             mop_preg_use(s1), mop_preg_use(s0), mop_imm(0)));
         return true;
@@ -3347,10 +3261,10 @@ static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
             mf->vregs.data[v_acc].assigned_preg != MREG_NONE) {
             return false;
         }
-        if (is_callee_saved_gp(desc, s0)) mf->used_callee_gp_mask |= (1u << mreg_num(s0));
-        if (is_callee_saved_gp(desc, s1)) mf->used_callee_gp_mask |= (1u << mreg_num(s1));
-        emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_a, s0, loc);
-        emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_b, s1, loc);
+        record_callee_saved_use(mf, desc, s0);
+        record_callee_saved_use(mf, desc, s1);
+        emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_a, s0, loc);
+        emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_b, s1, loc);
         if (ins->op == MI_T2_MLA && ins->aux_id == 1u) {
             /* smlabb multiplies sign-extended low 16 bits of a and b, ignoring upper 16 bits. */
             MInst ea = minst_make_2(MI_T2_EXT, 2u, loc, mop_preg_def(s0), mop_preg_use(s0));
@@ -3362,13 +3276,13 @@ static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
         }
         PIR_VEC_PUSH(out, minst_make_3(MI_T2_MUL, ptr_w, loc,
             mop_preg_def(s0), mop_preg_use(s0), mop_preg_use(s1)));
-        emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_acc, s1, loc);
+        emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_acc, s1, loc);
         MPReg dp = mf->vregs.data[v_dst].assigned_preg;
         MPReg out_r = (dp != MREG_NONE) ? dp : s0;
         PIR_VEC_PUSH(out, minst_make_3(ins->op == MI_T2_MLA ? MI_T2_ADD : MI_T2_SUB, ptr_w, loc,
             mop_preg_def(out_r), mop_preg_use(s1), mop_preg_use(s0)));
         if (dp == MREG_NONE) {
-            emit_spill_store(out, mf, spill_preg, v_dst, s0, loc);
+            emit_spill_store(out, mf, desc, spill_preg, v_dst, s0, loc);
         }
         return true;
     }
@@ -3386,25 +3300,17 @@ static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
             mf->vregs.data[v_fv].assigned_preg != MREG_NONE) {
             return false;
         }
-        if (is_callee_saved_gp(desc, s0)) mf->used_callee_gp_mask |= (1u << mreg_num(s0));
-        if (is_callee_saved_gp(desc, s1)) mf->used_callee_gp_mask |= (1u << mreg_num(s1));
+        record_callee_saved_use(mf, desc, s0);
+        record_callee_saved_use(mf, desc, s1);
         MPReg dp = mf->vregs.data[v_dst].assigned_preg;
         if (dp != MREG_NONE) {
-            emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_fv,   dp, loc);
-            emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_cond, s0, loc);
-            emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_tv,   s1, loc);
+            emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_fv,   dp, loc);
+            emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_cond, s0, loc);
+            emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_tv,   s1, loc);
             PIR_VEC_PUSH(out, minst_make_4(MI_T2_SELECT, ptr_w, loc,
                 mop_preg_def(dp), mop_preg_use(s0), mop_preg_use(s1), mop_preg_use(dp)));
         } else {
-            uint8_t dsz = mf->vregs.data[v_dst].byte_size;
-            uint32_t dslot;
-            if (spill_preg && spill_preg[v_dst] != MREG_NONE) {
-                if (*tmp_slot_io == UINT32_MAX) *tmp_slot_io = mfunc_add_slot(mf, ptr_w, ptr_w, true);
-                dslot = *tmp_slot_io;
-            } else {
-                dslot = (uint32_t)mf->vregs.data[v_dst].spill_slot;
-            }
-            emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_cond, s0, loc);
+            emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_cond, s0, loc);
             if (mf->target->arch == PIR_ARCH_S390X) {
                 /* Mask off dirty upper 56 bits from elided i8 trunc, matching tmll r, 255. */
                 PIR_VEC_PUSH(out, minst_make_3(MI_T2_ANDI, ptr_w, loc,
@@ -3412,20 +3318,9 @@ static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
             }
             PIR_VEC_PUSH(out, minst_make_4(MI_T2_CMPI_SET, ptr_w, loc,
                 mop_preg_def(s0), mop_preg_use(s0), mop_imm(0), mop_cond(MCOND_NE)));
-            PIR_VEC_PUSH(out, minst_make_2(MI_T2_NEG, ptr_w, loc, mop_preg_def(s0), mop_preg_use(s0)));
-            emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_tv, s1, loc);
-            PIR_VEC_PUSH(out, minst_make_3(MI_T2_AND, ptr_w, loc,
-                mop_preg_def(s1), mop_preg_use(s1), mop_preg_use(s0)));
-            PIR_VEC_PUSH(out, minst_make_2(MI_STORE_SLOT, dsz, loc, mop_preg_use(s1), mop_slot(dslot)));
-            PIR_VEC_PUSH(out, minst_make_3(MI_T2_XORI, ptr_w, loc,
-                mop_preg_def(s0), mop_preg_use(s0), mop_imm(-1)));
-            emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_fv, s1, loc);
-            PIR_VEC_PUSH(out, minst_make_3(MI_T2_AND, ptr_w, loc,
-                mop_preg_def(s0), mop_preg_use(s1), mop_preg_use(s0)));
-            PIR_VEC_PUSH(out, minst_make_2(MI_LOAD_SLOT, dsz, loc, mop_preg_def(s1), mop_slot(dslot)));
-            PIR_VEC_PUSH(out, minst_make_3(MI_T2_OR, ptr_w, loc,
-                mop_preg_def(s0), mop_preg_use(s0), mop_preg_use(s1)));
-            emit_spill_store(out, mf, spill_preg, v_dst, s0, loc);
+            t2_emit_branchless_select_spilled(mf, desc, remat_ok, remat_inst, spill_preg,
+                                              v_dst, v_tv, v_fv, s0, s1, ptr_w, loc,
+                                              out, tmp_slot_io);
         }
         return true;
     }
@@ -3434,28 +3329,17 @@ static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
         ins->ops[0].kind == MOP_VREG && ins->ops[1].kind == MOP_VREG &&
         (ins->ops[3].kind == MOP_VREG || ins->ops[3].kind == MOP_IMM) &&
         (ins->ops[4].kind == MOP_VREG || ins->ops[4].kind == MOP_IMM)) {
-        MVReg seen[4];
-        uint32_t nsp = 0u;
-        for (uint8_t k = 1u; k < 5u; ++k) {
-            if (ins->ops[k].kind != MOP_VREG) continue;
-            MVReg uv = ins->ops[k].u.vreg;
-            if (mf->vregs.data[uv].assigned_preg != MREG_NONE) continue;
-            bool dup = false;
-            for (uint32_t q = 0u; q < nsp; ++q) {
-                if (seen[q] == uv) { dup = true; break; }
-            }
-            if (!dup) seen[nsp++] = uv;
-        }
-        if (nsp < 3u) return false;
+        const uint8_t check_idx[4] = { 1u, 2u, 3u, 4u };
+        if (count_distinct_spilled_vregs(mf, ins, check_idx, 4u) < 3u) return false;
 
-        if (is_callee_saved_gp(desc, s0)) mf->used_callee_gp_mask |= (1u << mreg_num(s0));
-        if (is_callee_saved_gp(desc, s1)) mf->used_callee_gp_mask |= (1u << mreg_num(s1));
+        record_callee_saved_use(mf, desc, s0);
+        record_callee_saved_use(mf, desc, s1);
         MCond cc = (MCond)ins->aux_id;
         MVReg v_dst = ins->ops[0].u.vreg;
         MVReg v_lhs = ins->ops[1].u.vreg;
         MPReg lp = mf->vregs.data[v_lhs].assigned_preg;
         if (lp == MREG_NONE) {
-            emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_lhs, s0, loc);
+            emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_lhs, s0, loc);
             lp = s0;
         }
         if (ins->ops[2].kind == MOP_IMM) {
@@ -3468,7 +3352,7 @@ static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
                 if (v_rhs == v_lhs) {
                     rp = lp;
                 } else {
-                    emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_rhs, s1, loc);
+                    emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_rhs, s1, loc);
                     rp = s1;
                 }
             }
@@ -3484,7 +3368,7 @@ static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
                 MVReg v_tv = tv_op.u.vreg;
                 MPReg tp = mf->vregs.data[v_tv].assigned_preg;
                 if (tp == MREG_NONE) {
-                    emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_tv, s1, loc);
+                    emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_tv, s1, loc);
                     tp = s1;
                 }
                 tv_op = mop_preg_use(tp);
@@ -3493,7 +3377,7 @@ static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
                 MVReg v_fv = fv_op.u.vreg;
                 MPReg fp = mf->vregs.data[v_fv].assigned_preg;
                 if (fp == MREG_NONE) {
-                    emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_fv, s1, loc);
+                    emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_fv, s1, loc);
                     fp = s1;
                 }
                 fv_op = mop_preg_use(fp);
@@ -3510,7 +3394,7 @@ static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
             cs.ops[4]   = fv_op;
             PIR_VEC_PUSH(out, cs);
             if (dp == MREG_NONE) {
-                emit_spill_store(out, mf, spill_preg, v_dst, s0, loc);
+                emit_spill_store(out, mf, desc, spill_preg, v_dst, s0, loc);
             }
             return true;
         }
@@ -3523,14 +3407,14 @@ static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
 
         if (tp != MREG_NONE || fp != MREG_NONE || v_tv == v_fv) {
             if (tp == MREG_NONE) {
-                emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_tv, s1, loc);
+                emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_tv, s1, loc);
                 tp = s1;
             }
             if (fp == MREG_NONE) {
                 if (v_fv == v_tv) {
                     fp = tp;
                 } else {
-                    emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_fv, s1, loc);
+                    emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_fv, s1, loc);
                     fp = s1;
                 }
             }
@@ -3538,36 +3422,17 @@ static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
             PIR_VEC_PUSH(out, minst_make_4(MI_T2_SELECT, ptr_w, loc,
                 mop_preg_def(out_r), mop_preg_use(s0), mop_preg_use(tp), mop_preg_use(fp)));
             if (dp == MREG_NONE) {
-                emit_spill_store(out, mf, spill_preg, v_dst, s0, loc);
+                emit_spill_store(out, mf, desc, spill_preg, v_dst, s0, loc);
             }
         } else if (dp != MREG_NONE) {
-            emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_fv, dp, loc);
-            emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_tv, s1, loc);
+            emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_fv, dp, loc);
+            emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_tv, s1, loc);
             PIR_VEC_PUSH(out, minst_make_4(MI_T2_SELECT, ptr_w, loc,
                 mop_preg_def(dp), mop_preg_use(s0), mop_preg_use(s1), mop_preg_use(dp)));
         } else {
-            uint8_t dsz = mf->vregs.data[v_dst].byte_size;
-            uint32_t dslot;
-            if (spill_preg && spill_preg[v_dst] != MREG_NONE) {
-                if (*tmp_slot_io == UINT32_MAX) *tmp_slot_io = mfunc_add_slot(mf, ptr_w, ptr_w, true);
-                dslot = *tmp_slot_io;
-            } else {
-                dslot = (uint32_t)mf->vregs.data[v_dst].spill_slot;
-            }
-            PIR_VEC_PUSH(out, minst_make_2(MI_T2_NEG, ptr_w, loc, mop_preg_def(s0), mop_preg_use(s0)));
-            emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_tv, s1, loc);
-            PIR_VEC_PUSH(out, minst_make_3(MI_T2_AND, ptr_w, loc,
-                mop_preg_def(s1), mop_preg_use(s1), mop_preg_use(s0)));
-            PIR_VEC_PUSH(out, minst_make_2(MI_STORE_SLOT, dsz, loc, mop_preg_use(s1), mop_slot(dslot)));
-            PIR_VEC_PUSH(out, minst_make_3(MI_T2_XORI, ptr_w, loc,
-                mop_preg_def(s0), mop_preg_use(s0), mop_imm(-1)));
-            emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_fv, s1, loc);
-            PIR_VEC_PUSH(out, minst_make_3(MI_T2_AND, ptr_w, loc,
-                mop_preg_def(s0), mop_preg_use(s1), mop_preg_use(s0)));
-            PIR_VEC_PUSH(out, minst_make_2(MI_LOAD_SLOT, dsz, loc, mop_preg_def(s1), mop_slot(dslot)));
-            PIR_VEC_PUSH(out, minst_make_3(MI_T2_OR, ptr_w, loc,
-                mop_preg_def(s0), mop_preg_use(s0), mop_preg_use(s1)));
-            emit_spill_store(out, mf, spill_preg, v_dst, s0, loc);
+            t2_emit_branchless_select_spilled(mf, desc, remat_ok, remat_inst, spill_preg,
+                                              v_dst, v_tv, v_fv, s0, s1, ptr_w, loc,
+                                              out, tmp_slot_io);
         }
         return true;
     }
@@ -3589,13 +3454,13 @@ static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
             mf->vregs.data[v_des].assigned_preg != MREG_NONE) {
             return false;
         }
-        if (is_callee_saved_gp(desc, s0)) mf->used_callee_gp_mask |= (1u << mreg_num(s0));
-        if (is_callee_saved_gp(desc, s1)) mf->used_callee_gp_mask |= (1u << mreg_num(s1));
+        record_callee_saved_use(mf, desc, s0);
+        record_callee_saved_use(mf, desc, s1);
         /* Load ptr -> s0 (%r13), des -> s1 (%r12), exp -> %r0 (last, so no frame load
          * can clobber %r0; s390x cs/csg reads %r0 directly via lgr %r0, exp). */
-        emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_ptr, s0, loc);
-        emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_des, s1, loc);
-        emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_exp, S390_R0, loc);
+        emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_ptr, s0, loc);
+        emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_des, s1, loc);
+        emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_exp, S390_R0, loc);
         MPReg dp_old = mf->vregs.data[v_old].assigned_preg;
         MPReg dp_ok  = mf->vregs.data[v_ok].assigned_preg;
         MPReg old_r  = (dp_old != MREG_NONE) ? dp_old : s0;
@@ -3608,10 +3473,10 @@ static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
         cas.ops[4] = mop_preg_use(s1);
         PIR_VEC_PUSH(out, cas);
         if (dp_old == MREG_NONE) {
-            emit_spill_store(out, mf, spill_preg, v_old, old_r, loc);
+            emit_spill_store(out, mf, desc, spill_preg, v_old, old_r, loc);
         }
         if (dp_ok == MREG_NONE) {
-            emit_spill_store(out, mf, spill_preg, v_ok, ok_r, loc);
+            emit_spill_store(out, mf, desc, spill_preg, v_ok, ok_r, loc);
         }
         return true;
     }
@@ -3624,23 +3489,12 @@ static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
         ins->ops[4].kind == MOP_VREG) {
         /* 64-bit ADDC64/SUBC64: ops[0]=def_ec(dlo), ops[1]=def(dhi),
          * ops[2]=use(alo), ops[3]=use(blo)|imm, ops[4]=use(ahi), ops[5]=use(bhi)|imm(0). */
-        MVReg seen[6];
-        uint32_t nsp = 0u;
         const uint8_t check_idx[5] = { 0u, 2u, 3u, 4u, 5u };
-        for (uint32_t ci = 0u; ci < 5u; ++ci) {
-            uint8_t k = check_idx[ci];
-            if (ins->ops[k].kind != MOP_VREG) continue;
-            MVReg uv = ins->ops[k].u.vreg;
-            if (mf->vregs.data[uv].assigned_preg != MREG_NONE) continue;
-            bool dup = false;
-            for (uint32_t q = 0u; q < nsp; ++q) {
-                if (seen[q] == uv) { dup = true; break; }
-            }
-            if (!dup) seen[nsp++] = uv;
+        if (count_distinct_spilled_vregs(mf, ins, check_idx, 5u) <= desc->gp_scratch_count) {
+            return false;
         }
-        if (nsp <= desc->gp_scratch_count) return false;
 
-        if (is_callee_saved_gp(desc, s1)) mf->used_callee_gp_mask |= (1u << mreg_num(s1));
+        record_callee_saved_use(mf, desc, s1);
         if (*tmp_slot_io == UINT32_MAX) *tmp_slot_io = mfunc_add_slot(mf, 4u, 4u, true);
         uint32_t tmp_slot = *tmp_slot_io;
         bool is_add = (ins->op == MI_T2_ADD);
@@ -3654,7 +3508,7 @@ static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
         MPReg ap_lo = mf->vregs.data[v_alo].assigned_preg;
         MPReg bp_lo = blo_is_reg ? mf->vregs.data[v_blo].assigned_preg : MREG_NONE;
         MPReg al = (ap_lo != MREG_NONE) ? ap_lo : s0;
-        if (ap_lo == MREG_NONE) emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_alo, s0, loc);
+        if (ap_lo == MREG_NONE) emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_alo, s0, loc);
         MPReg bl;
         if (!blo_is_reg) {
             bl = s1;
@@ -3662,7 +3516,7 @@ static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
         } else {
             bl = (bp_lo != MREG_NONE) ? bp_lo : ((v_blo == v_alo) ? al : s1);
             if (bp_lo == MREG_NONE && v_blo != v_alo) {
-                emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_blo, s1, loc);
+                emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_blo, s1, loc);
             }
         }
         if (!is_add) {
@@ -3670,7 +3524,7 @@ static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
                 mop_preg_def(s0), mop_preg_use(al), mop_preg_use(bl), mop_cond(MCOND_CC)));
             PIR_VEC_PUSH(out, minst_make_2(MI_STORE_SLOT, 4u, loc, mop_preg_use(s0), mop_slot(tmp_slot)));
             if (ap_lo == MREG_NONE) {
-                emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_alo, s0, loc);
+                emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_alo, s0, loc);
                 al = s0;
                 if (v_blo == v_alo) bl = s0;
             }
@@ -3678,18 +3532,18 @@ static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
             PIR_VEC_PUSH(out, minst_make_3(MI_T2_SUB, 4u, loc,
                 mop_preg_def(lo_dst), mop_preg_use(al), mop_preg_use(bl)));
             if (dp_lo == MREG_NONE) {
-                emit_spill_store(out, mf, spill_preg, v_dlo, s0, loc);
+                emit_spill_store(out, mf, desc, spill_preg, v_dlo, s0, loc);
             }
         } else {
             MPReg lo_dst = (dp_lo != MREG_NONE) ? dp_lo : s0;
             PIR_VEC_PUSH(out, minst_make_3(MI_T2_ADD, 4u, loc,
                 mop_preg_def(lo_dst), mop_preg_use(al), mop_preg_use(bl)));
             if (dp_lo == MREG_NONE) {
-                emit_spill_store(out, mf, spill_preg, v_dlo, s0, loc);
+                emit_spill_store(out, mf, desc, spill_preg, v_dlo, s0, loc);
             }
             MPReg al2 = (ap_lo != MREG_NONE) ? ap_lo : s1;
             if (ap_lo == MREG_NONE) {
-                emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_alo, s1, loc);
+                emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_alo, s1, loc);
             }
             PIR_VEC_PUSH(out, minst_make_4(MI_T2_CMP_SET, 4u, loc,
                 mop_preg_def(s0), mop_preg_use(lo_dst), mop_preg_use(al2), mop_cond(MCOND_CC)));
@@ -3697,13 +3551,13 @@ static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
         }
         MPReg ap_hi = mf->vregs.data[v_ahi].assigned_preg;
         MPReg ah = (ap_hi != MREG_NONE) ? ap_hi : s0;
-        if (ap_hi == MREG_NONE) emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_ahi, s0, loc);
+        if (ap_hi == MREG_NONE) emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_ahi, s0, loc);
         if (ins->ops[5].kind == MOP_VREG) {
             MVReg v_bhi = ins->ops[5].u.vreg;
             MPReg bp_hi = mf->vregs.data[v_bhi].assigned_preg;
             MPReg bh = (bp_hi != MREG_NONE) ? bp_hi : ((v_bhi == v_ahi) ? ah : s1);
             if (bp_hi == MREG_NONE && v_bhi != v_ahi) {
-                emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_bhi, s1, loc);
+                emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_bhi, s1, loc);
             }
             PIR_VEC_PUSH(out, minst_make_3(is_add ? MI_T2_ADD : MI_T2_SUB, 4u, loc,
                 mop_preg_def(s0), mop_preg_use(ah), mop_preg_use(bh)));
@@ -3715,7 +3569,7 @@ static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
         PIR_VEC_PUSH(out, minst_make_3(is_add ? MI_T2_ADD : MI_T2_SUB, 4u, loc,
             mop_preg_def(hi_dst), mop_preg_use(s0), mop_preg_use(s1)));
         if (dp_hi == MREG_NONE) {
-            emit_spill_store(out, mf, spill_preg, v_dhi, s0, loc);
+            emit_spill_store(out, mf, desc, spill_preg, v_dhi, s0, loc);
         }
         return true;
     }
@@ -3726,22 +3580,12 @@ static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
         (ins->ops[1].kind == MOP_VREG || ins->ops[1].kind == MOP_IMM) &&
         ins->ops[4].kind == MOP_VREG &&
         (ins->ops[5].kind == MOP_VREG || ins->ops[5].kind == MOP_IMM)) {
-        MVReg seen[4];
-        uint32_t nsp = 0u;
         const uint8_t check_idx[4] = { 0u, 1u, 4u, 5u };
-        for (uint32_t ci = 0u; ci < 4u; ++ci) {
-            if (ins->ops[check_idx[ci]].kind != MOP_VREG) continue;
-            MVReg uv = ins->ops[check_idx[ci]].u.vreg;
-            if (mf->vregs.data[uv].assigned_preg != MREG_NONE) continue;
-            bool dup = false;
-            for (uint32_t q = 0u; q < nsp; ++q) {
-                if (seen[q] == uv) { dup = true; break; }
-            }
-            if (!dup) seen[nsp++] = uv;
+        if (count_distinct_spilled_vregs(mf, ins, check_idx, 4u) <= desc->gp_scratch_count) {
+            return false;
         }
-        if (nsp <= desc->gp_scratch_count) return false;
 
-        if (is_callee_saved_gp(desc, s1)) mf->used_callee_gp_mask |= (1u << mreg_num(s1));
+        record_callee_saved_use(mf, desc, s1);
         if (*tmp_slot_io == UINT32_MAX) *tmp_slot_io = mfunc_add_slot(mf, 4u, 4u, true);
         uint32_t tmp_slot = *tmp_slot_io;
         MVReg v_alo = ins->ops[0].u.vreg;
@@ -3756,7 +3600,7 @@ static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
         MPReg ap_lo = mf->vregs.data[v_alo].assigned_preg;
         MPReg bp_lo = blo_is_reg ? mf->vregs.data[v_blo].assigned_preg : MREG_NONE;
         MPReg al = (ap_lo != MREG_NONE) ? ap_lo : s0;
-        if (ap_lo == MREG_NONE) emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_alo, s0, loc);
+        if (ap_lo == MREG_NONE) emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_alo, s0, loc);
         MPReg bl;
         if (!blo_is_reg) {
             bl = s1;
@@ -3764,7 +3608,7 @@ static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
         } else {
             bl = (bp_lo != MREG_NONE) ? bp_lo : ((v_blo == v_alo) ? al : s1);
             if (bp_lo == MREG_NONE && v_blo != v_alo) {
-                emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_blo, s1, loc);
+                emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_blo, s1, loc);
             }
         }
 
@@ -3776,7 +3620,7 @@ static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
         MPReg ap_hi = mf->vregs.data[v_ahi].assigned_preg;
         MPReg bp_hi = bhi_is_reg ? mf->vregs.data[v_bhi].assigned_preg : MREG_NONE;
         MPReg ah = (ap_hi != MREG_NONE) ? ap_hi : s0;
-        if (ap_hi == MREG_NONE) emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_ahi, s0, loc);
+        if (ap_hi == MREG_NONE) emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_ahi, s0, loc);
         MPReg bh;
         if (!bhi_is_reg) {
             bh = s1;
@@ -3784,7 +3628,7 @@ static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
         } else {
             bh = (bp_hi != MREG_NONE) ? bp_hi : ((v_bhi == v_ahi) ? ah : s1);
             if (bp_hi == MREG_NONE && v_bhi != v_ahi) {
-                emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_bhi, s1, loc);
+                emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_bhi, s1, loc);
             }
         }
 
@@ -3805,14 +3649,14 @@ static bool t2_try_lower_2scratch(MFunc *mf, const ArchRegDesc *desc,
                 mop_preg_def(s0), mop_preg_use(s0), mop_preg_use(s1)));
             PIR_VEC_PUSH(out, minst_make_2(MI_STORE_SLOT, 4u, loc, mop_preg_use(s0), mop_slot(tmp_slot)));
             ah = (ap_hi != MREG_NONE) ? ap_hi : s0;
-            if (ap_hi == MREG_NONE) emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_ahi, s0, loc);
+            if (ap_hi == MREG_NONE) emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_ahi, s0, loc);
             if (!bhi_is_reg) {
                 bh = s1;
                 PIR_VEC_PUSH(out, minst_make_2(MI_T2_LI, 4u, loc, mop_preg_def(s1), ins->ops[5]));
             } else {
                 bh = (bp_hi != MREG_NONE) ? bp_hi : ((v_bhi == v_ahi) ? ah : s1);
                 if (bp_hi == MREG_NONE && v_bhi != v_ahi) {
-                    emit_spill_reload(out, mf, remat_ok, remat_inst, spill_preg, v_bhi, s1, loc);
+                    emit_spill_reload(out, mf, desc, remat_ok, remat_inst, spill_preg, v_bhi, s1, loc);
                 }
             }
             PIR_VEC_PUSH(out, minst_make_4(MI_T2_CMP_SET, 4u, loc,
@@ -4001,15 +3845,11 @@ static bool minst_clobbers_scratches(const MInst *mi, const PirTargetSpec *targe
     }
 }
 
-static bool spill_cache_regs_overlap(PirArch arch, MPReg a, MPReg b) {
+static bool spill_cache_regs_overlap(FpAliasMode mode, MPReg a, MPReg b) {
     if (a == b) return true;
     if (a >= 32u && b >= 32u) {
-        if (arch == PIR_ARCH_SPARC32 || arch == PIR_ARCH_SPARC64 || arch == PIR_ARCH_MIPS32) {
-            return (a & ~1u) == (b & ~1u);
-        }
-        if (arch == PIR_ARCH_THUMB2 || arch == PIR_ARCH_ARM32) {
-            return (a & 15u) == (b & 15u);
-        }
+        if (mode == FP_ALIAS_EVEN_PAIR) return (a & ~1u) == (b & ~1u);
+        if (mode == FP_ALIAS_LOW16)     return (a & 15u) == (b & 15u);
     }
     return false;
 }
@@ -4020,18 +3860,23 @@ static bool slot_access_is_direct(const MFunc *mf, const ArchRegDesc *desc,
     uint32_t lim = is_fp ? desc->direct_fp_slot_disp_max : desc->direct_slot_disp_max;
     if (lim == UINT32_MAX) return true;
     if (lim == 0u) return false;
-    PirArch arch = mf->target ? mf->target->arch : PIR_ARCH_UNKNOWN;
-    if (arch == PIR_ARCH_ARM64) {
-        if (mf->has_alloca_dyn || has_overaligned_slot) return false;
-        if (width < 4u && lim > 3700u) lim = 3700u;
-    } else if (arch == PIR_ARCH_THUMB2) {
-        if (!is_fp && (mf->has_alloca_dyn || mf->is_variadic)) lim = 255u;
-    } else if (arch == PIR_ARCH_ARM32) {
-        if (!is_fp && width < 4u) lim = 255u;
-    } else if (arch == PIR_ARCH_PPC64) {
-        if (is_fp && width == 16u) return false;
-    } else if (arch == PIR_ARCH_XTENSA) {
-        if (width < 4u) lim = (width == 2u) ? 450u : 200u;
+    if ((desc->slot_direct_flags & SLOT_DIR_NO_DYN_OVERALIGN) != 0u &&
+        (mf->has_alloca_dyn || has_overaligned_slot)) {
+        return false;
+    }
+    if ((desc->slot_direct_flags & SLOT_DIR_NO_FP_VEC16) != 0u && is_fp && width == 16u) {
+        return false;
+    }
+    if ((desc->slot_direct_flags & SLOT_DIR_NO_DYN_VA_255) != 0u &&
+        !is_fp && (mf->has_alloca_dyn || mf->is_variadic)) {
+        lim = 255u;
+    }
+    if (width < 4u && desc->direct_subword_disp_max != 0u) {
+        if ((desc->slot_direct_flags & SLOT_DIR_XTENSA_SUBW) != 0u) {
+            lim = (width == 2u) ? desc->direct_subword_disp_max : 200u;
+        } else if (!is_fp || (desc->slot_direct_flags & SLOT_DIR_NO_DYN_OVERALIGN) != 0u) {
+            if (lim > desc->direct_subword_disp_max) lim = desc->direct_subword_disp_max;
+        }
     }
     return frame_est <= (uint64_t)lim;
 }
@@ -4048,11 +3893,13 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                            const ColdCallCtx *cold, PirDiag *diag) {
     const MPReg *GP_SCRATCH = desc->gp_scratch;
     const MPReg *FP_SCRATCH = desc->fp_scratch;
-    const MPReg *gp_pool    = NULL;
-    uint32_t     gp_pool_len = 0u;
-    get_reg_pool(mf, desc, MREG_CLASS_GP, &gp_pool, &gp_pool_len);
+    uint64_t     gp_pool_mask = 0u;
+    for (uint32_t pi = 0u; pi < desc->gp_pool_len; ++pi) {
+        if (desc->gp_pool[pi] < 64u) gp_pool_mask |= REG_BIT(desc->gp_pool[pi]);
+    }
     MPReg addr_tmp_gp       = desc->addr_tmp_gp;
     uint32_t t2_tmp_slot    = UINT32_MAX;
+    bool track_cs           = (desc->callee_saved_gp_mask != 0u || desc->callee_saved_fp_mask != 0u);
 
     bool do_cold_split = (cold != NULL && cold->num_cold_split > 0u && cold->b_out != NULL);
     uint64_t     *cs_live    = NULL;
@@ -4182,16 +4029,11 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                 }
             }
             /* Skip the original defining instruction of a spilled rematerializable vreg. */
-            if ((ins.op == MI_A64_MOVZ || ins.op == MI_A64_MOVN ||
-                 ins.op == MI_FRAME_ADDR ||
-                 ins.op == MI_X64_MOV_RI || ins.op == MI_X64_SYM_ADDR || ins.op == MI_X64_MOVX_RI ||
-                 ins.op == MI_RV32_LI || ins.op == MI_RV32_SYM_ADDR ||
-                 ins.op == MI_T2_LI || ins.op == MI_T2_SYM_ADDR || ins.op == MI_T2_LOAD_IMM_FP ||
-                 ins.op == MI_PPC_LI || ins.op == MI_AVR_LI || ins.op == MI_AVR_SYM_ADDR) &&
-                ins.op_count >= 2u && ins.ops[0].kind == MOP_VREG &&
+            if (ins.op_count >= 2u && ins.ops[0].kind == MOP_VREG &&
                 ins.ops[0].is_def && !ins.ops[0].is_use) {
                 MVReg dv = ins.ops[0].u.vreg;
                 if (dv < mf->vregs.len && remat_ok[dv] &&
+                    ins.op == remat_inst[dv].op &&
                     mf->vregs.data[dv].assigned_preg == MREG_NONE) {
                     continue;
                 }
@@ -4215,25 +4057,8 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                     mf->vregs.data[v2].assigned_preg == MREG_NONE) {
                     MPReg s0 = GP_SCRATCH[0];
                     MPReg s1 = GP_SCRATCH[1];
-                    /* Load base -> s0, idx -> s1 (remat if possible). */
-                    if (remat_ok[v1]) {
-                        MInst rm = remat_inst[v1];
-                        rm.loc_idx = ins.loc_idx;
-                        rm.ops[0]  = mop_preg_def(s0);
-                        PIR_VEC_PUSH(&out, rm);
-                    } else {
-                        PIR_VEC_PUSH(&out, minst_make_2(MI_LOAD_SLOT, mf->vregs.data[v1].byte_size,
-                            ins.loc_idx, mop_preg_def(s0), mop_slot((uint32_t)mf->vregs.data[v1].spill_slot)));
-                    }
-                    if (remat_ok[v2]) {
-                        MInst rm = remat_inst[v2];
-                        rm.loc_idx = ins.loc_idx;
-                        rm.ops[0]  = mop_preg_def(s1);
-                        PIR_VEC_PUSH(&out, rm);
-                    } else {
-                        PIR_VEC_PUSH(&out, minst_make_2(MI_LOAD_SLOT, mf->vregs.data[v2].byte_size,
-                            ins.loc_idx, mop_preg_def(s1), mop_slot((uint32_t)mf->vregs.data[v2].spill_slot)));
-                    }
+                    emit_spill_reload(&out, mf, desc, remat_ok, remat_inst, spill_preg, v1, s0, ins.loc_idx);
+                    emit_spill_reload(&out, mf, desc, remat_ok, remat_inst, spill_preg, v2, s1, ins.loc_idx);
                     MInst lea = minst_make_4(MI_X64_LEA_IDX, mf->target ? mf->target->ptr_bytes : 8u, ins.loc_idx,
                         mop_preg_def(s0), mop_preg_use(s0), mop_preg_use(s1), ins.ops[3]);
                     lea.aux_width = ins.aux_width;
@@ -4244,23 +4069,13 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                     ins.op_count = 3u;
                     ins.ops[1]   = mop_preg_use(s0);
                     ins.ops[2]   = mop_imm(0);
-                    /* Reload v0 into s1 directly so s0 (address) is never clobbered! */
-                    if (remat_ok[v0]) {
-                        MInst rm = remat_inst[v0];
-                        rm.loc_idx = ins.loc_idx;
-                        rm.ops[0]  = mop_preg_def(s1);
-                        PIR_VEC_PUSH(&out, rm);
-                    } else {
-                        PIR_VEC_PUSH(&out, minst_make_2(MI_LOAD_SLOT, mf->vregs.data[v0].byte_size,
-                            ins.loc_idx, mop_preg_def(s1), mop_slot((uint32_t)mf->vregs.data[v0].spill_slot)));
-                    }
+                    emit_spill_reload(&out, mf, desc, remat_ok, remat_inst, spill_preg, v0, s1, ins.loc_idx);
                     bool need_st = ins.ops[0].is_def;
                     ins.ops[0].kind   = MOP_PREG;
                     ins.ops[0].u.preg = s1;
                     PIR_VEC_PUSH(&out, ins);
                     if (need_st) {
-                        PIR_VEC_PUSH(&out, minst_make_2(MI_STORE_SLOT, mf->vregs.data[v0].byte_size,
-                            ins.loc_idx, mop_preg_use(s1), mop_slot((uint32_t)mf->vregs.data[v0].spill_slot)));
+                        emit_spill_store(&out, mf, desc, spill_preg, v0, s1, ins.loc_idx);
                     }
                     continue;
                 }
@@ -4279,39 +4094,26 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                      * so only the 2 reserved x64 FP scratches (xmm14, xmm15) are needed! */
                     MPReg f0 = FP_SCRATCH[0];
                     MPReg f1 = FP_SCRATCH[1];
-                    if (is_callee_saved_fp(desc, f0)) mf->used_callee_fp_mask |= (1u << callee_fp_bit_num(mf, f0));
-                    if (is_callee_saved_fp(desc, f1)) mf->used_callee_fp_mask |= (1u << callee_fp_bit_num(mf, f1));
+                    record_callee_saved_use(mf, desc, f0);
+                    record_callee_saved_use(mf, desc, f1);
                     uint32_t c_slot = (uint32_t)mf->vregs.data[v2].spill_slot;
                     if (remat_ok[v2]) {
                         if (t2_tmp_slot == UINT32_MAX) {
                             t2_tmp_slot = mfunc_add_slot(mf, 8u, 8u, true);
                         }
                         c_slot = t2_tmp_slot;
-                        MInst rm2 = remat_inst[v2];
-                        rm2.loc_idx = ins.loc_idx;
-                        rm2.ops[0]  = mop_preg_def(f1);
-                        PIR_VEC_PUSH(&out, rm2);
+                        emit_spill_reload(&out, mf, desc, remat_ok, remat_inst, spill_preg, v2, f1, ins.loc_idx);
                         PIR_VEC_PUSH(&out, minst_make_2(MI_STORE_SLOT, mf->vregs.data[v2].byte_size,
                             ins.loc_idx, mop_preg_use(f1), mop_slot(c_slot)));
                     }
-                    PIR_VEC_PUSH(&out, minst_make_2(MI_LOAD_SLOT, mf->vregs.data[v0].byte_size,
-                        ins.loc_idx, mop_preg_def(f0), mop_slot((uint32_t)mf->vregs.data[v0].spill_slot)));
-                    if (remat_ok[v1]) {
-                        MInst rm1 = remat_inst[v1];
-                        rm1.loc_idx = ins.loc_idx;
-                        rm1.ops[0]  = mop_preg_def(f1);
-                        PIR_VEC_PUSH(&out, rm1);
-                    } else {
-                        PIR_VEC_PUSH(&out, minst_make_2(MI_LOAD_SLOT, mf->vregs.data[v1].byte_size,
-                            ins.loc_idx, mop_preg_def(f1), mop_slot((uint32_t)mf->vregs.data[v1].spill_slot)));
-                    }
+                    emit_spill_reload(&out, mf, desc, remat_ok, remat_inst, spill_preg, v0, f0, ins.loc_idx);
+                    emit_spill_reload(&out, mf, desc, remat_ok, remat_inst, spill_preg, v1, f1, ins.loc_idx);
                     MInst fma_m = minst_make_4(MI_X64_VFMADD213_RM, ins.width, ins.loc_idx,
                         mop_preg_defuse(f0), mop_preg_use(f1), mop_slot(c_slot), mop_imm(0));
                     fma_m.aux_width = ins.aux_width;
                     fma_m.aux_id    = ins.aux_id;
                     PIR_VEC_PUSH(&out, fma_m);
-                    PIR_VEC_PUSH(&out, minst_make_2(MI_STORE_SLOT, mf->vregs.data[v0].byte_size,
-                        ins.loc_idx, mop_preg_use(f0), mop_slot((uint32_t)mf->vregs.data[v0].spill_slot)));
+                    emit_spill_store(&out, mf, desc, spill_preg, v0, f0, ins.loc_idx);
                     continue;
                 }
             }
@@ -4321,10 +4123,7 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                 continue;
             }
 
-            /* Direct spill-reload / remat folding for MI_COPY dst_preg, spilled_vreg:
-             * Reload (or rematerialize) directly into dst_preg instead of staging through
-             * a scratch register and copying. Eliminates a copy on every architecture and
-             * prevents FP scratch clobbering of ABI arg registers (e.g. SPARC64 %f26 = arg 13). */
+            /* Direct spill-reload / remat folding for MI_COPY dst_preg, spilled_vreg. */
             if (ins.op == MI_COPY && ins.op_count == 2u &&
                 ins.ops[0].kind == MOP_PREG && ins.ops[0].is_def && !ins.ops[0].is_use &&
                 ins.ops[1].kind == MOP_VREG && ins.ops[1].is_use && !ins.ops[1].is_def) {
@@ -4336,16 +4135,16 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                     bool v_is_fp   = (vi->rclass == MREG_CLASS_FP);
                     if (dst_is_fp == v_is_fp) {
                         bool dst_ok = v_is_fp
-                            ? (dst < 64u && (desc->valid_preg_mask & (UINT64_C(1) << dst)) != 0u)
-                            : is_preg_in_pool(gp_pool, gp_pool_len, dst);
-                        uint8_t load_w = v_is_fp ? vi->byte_size : vreg_spill_bytes(mf, vi);
+                            ? (dst < 64u && (desc->valid_preg_mask & REG_BIT(dst)) != 0u)
+                            : (dst < 64u && (gp_pool_mask & REG_BIT(dst)) != 0u);
+                        uint8_t load_w = v_is_fp ? vi->byte_size : vreg_spill_bytes(desc, vi);
                         bool width_ok = remat_ok[v]
                             ? (v_is_fp ? (ins.width == remat_inst[v].width)
                                        : (ins.width >= remat_inst[v].width))
                             : (v_is_fp ? (ins.width == load_w)
                                        : (ins.width >= load_w));
                         if (dst_ok && width_ok) {
-                            emit_spill_reload(&out, mf, remat_ok, remat_inst, spill_preg,
+                            emit_spill_reload(&out, mf, desc, remat_ok, remat_inst, spill_preg,
                                               v, dst, ins.loc_idx);
                             continue;
                         }
@@ -4353,9 +4152,7 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                 }
             }
 
-            /* Direct spill-store folding for MI_COPY spilled_vreg, src_preg:
-             * Store directly from src_preg into the spill slot/reg without clobbering a scratch
-             * register (critical on SPARC64 callee entry when >= 14 FP params occupy %f26..%f30). */
+            /* Direct spill-store folding for MI_COPY spilled_vreg, src_preg. */
             if (ins.op == MI_COPY && ins.op_count == 2u &&
                 ins.ops[0].kind == MOP_VREG && ins.ops[0].is_def && !ins.ops[0].is_use &&
                 ins.ops[1].kind == MOP_PREG && ins.ops[1].is_use && !ins.ops[1].is_def) {
@@ -4368,12 +4165,12 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                     bool v_is_fp   = (vi->rclass == MREG_CLASS_FP);
                     if (src_is_fp == v_is_fp) {
                         bool src_ok = v_is_fp
-                            ? (src < 64u && (desc->valid_preg_mask & (UINT64_C(1) << src)) != 0u)
-                            : is_preg_in_pool(gp_pool, gp_pool_len, src);
-                        uint8_t store_w = v_is_fp ? vi->byte_size : vreg_spill_bytes(mf, vi);
+                            ? (src < 64u && (desc->valid_preg_mask & REG_BIT(src)) != 0u)
+                            : (src < 64u && (gp_pool_mask & REG_BIT(src)) != 0u);
+                        uint8_t store_w = v_is_fp ? vi->byte_size : vreg_spill_bytes(desc, vi);
                         bool width_ok = v_is_fp ? (ins.width == store_w) : (ins.width >= store_w);
                         if (src_ok && width_ok) {
-                            emit_spill_store(&out, mf, spill_preg, v, src, ins.loc_idx);
+                            emit_spill_store(&out, mf, desc, spill_preg, v, src, ins.loc_idx);
                             continue;
                         }
                     }
@@ -4459,11 +4256,7 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                         *def_mask |= (1u << sidx);
                     }
                     mapped_p[m] = pool[sidx];
-                    if (is_callee_saved_gp(desc, mapped_p[m])) {
-                        mf->used_callee_gp_mask |= (1u << mreg_num(mapped_p[m]));
-                    } else if (is_callee_saved_fp(desc, mapped_p[m])) {
-                        mf->used_callee_fp_mask |= (1u << callee_fp_bit_num(mf, mapped_p[m]));
-                    }
+                    record_callee_saved_use(mf, desc, mapped_p[m]);
                 }
             }
 
@@ -4495,7 +4288,7 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                     MVReg sv = csaves[ci].vreg;
                     const MVRegInfo *svi = &mf->vregs.data[sv];
                     uint8_t sw = (svi->rclass == MREG_CLASS_GP)
-                                 ? vreg_spill_bytes(mf, svi) : svi->byte_size;
+                                 ? vreg_spill_bytes(desc, svi) : svi->byte_size;
                     PIR_VEC_PUSH(&out, minst_make_2(MI_STORE_SLOT, sw, ins.loc_idx,
                         mop_preg_use(svi->assigned_preg),
                         mop_slot((uint32_t)cold->cold_slot[sv])));
@@ -4507,27 +4300,18 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
              * of earlier reloads cannot clobber an already-reloaded addr_tmp_gp. */
             for (uint32_t m = 0u; m < nmapped; ++m) {
                 MVReg mv = mapped_v[m];
-                const MVRegInfo *vi = &mf->vregs.data[mv];
-                if (mapped_need_load[m] && vi->rclass == MREG_CLASS_FP) {
-                    if (remat_ok[mv]) {
-                        MInst rm = remat_inst[mv];
-                        rm.loc_idx = ins.loc_idx;
-                        rm.ops[0]  = mop_preg_def(mapped_p[m]);
-                        PIR_VEC_PUSH(&out, rm);
-                    } else {
-                        PIR_VEC_PUSH(&out, minst_make_2(MI_LOAD_SLOT, vi->byte_size, ins.loc_idx,
-                            mop_preg_def(mapped_p[m]), mop_slot((uint32_t)vi->spill_slot)));
-                    }
+                if (mapped_need_load[m] && mf->vregs.data[mv].rclass == MREG_CLASS_FP) {
+                    emit_spill_reload(&out, mf, desc, remat_ok, remat_inst, spill_preg,
+                                      mv, mapped_p[m], ins.loc_idx);
                 }
             }
             for (uint32_t phase = 0u; phase < 2u; ++phase) {
                 for (uint32_t m = 0u; m < nmapped; ++m) {
                     MVReg mv = mapped_v[m];
-                    const MVRegInfo *vi = &mf->vregs.data[mv];
-                    if (!mapped_need_load[m] || vi->rclass != MREG_CLASS_GP) continue;
+                    if (!mapped_need_load[m] || mf->vregs.data[mv].rclass != MREG_CLASS_GP) continue;
                     bool is_addr_tmp = (mapped_p[m] == addr_tmp_gp);
                     if ((phase == 1u) != is_addr_tmp) continue;
-                    emit_spill_reload(&out, mf, remat_ok, remat_inst, spill_preg,
+                    emit_spill_reload(&out, mf, desc, remat_ok, remat_inst, spill_preg,
                                       mv, mapped_p[m], ins.loc_idx);
                 }
             }
@@ -4543,18 +4327,15 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
              * large-offset frame lowering cannot clobber it), then FP stores. */
             for (uint32_t phase = 0u; phase < 2u; ++phase) {
                 for (uint32_t m = 0u; m < nmapped; ++m) {
-                    const MVRegInfo *vi = &mf->vregs.data[mapped_v[m]];
-                    if (!mapped_need_store[m] || vi->rclass != MREG_CLASS_GP) continue;
+                    if (!mapped_need_store[m] || mf->vregs.data[mapped_v[m]].rclass != MREG_CLASS_GP) continue;
                     bool is_addr_tmp = (mapped_p[m] == addr_tmp_gp);
                     if ((phase == 0u) != is_addr_tmp) continue;
-                    emit_spill_store(&out, mf, spill_preg, mapped_v[m], mapped_p[m], ins.loc_idx);
+                    emit_spill_store(&out, mf, desc, spill_preg, mapped_v[m], mapped_p[m], ins.loc_idx);
                 }
             }
             for (uint32_t m = 0u; m < nmapped; ++m) {
-                const MVRegInfo *vi = &mf->vregs.data[mapped_v[m]];
-                if (mapped_need_store[m] && vi->rclass == MREG_CLASS_FP) {
-                    PIR_VEC_PUSH(&out, minst_make_2(MI_STORE_SLOT, vi->byte_size, ins.loc_idx,
-                        mop_preg_use(mapped_p[m]), mop_slot((uint32_t)vi->spill_slot)));
+                if (mapped_need_store[m] && mf->vregs.data[mapped_v[m]].rclass == MREG_CLASS_FP) {
+                    emit_spill_store(&out, mf, desc, spill_preg, mapped_v[m], mapped_p[m], ins.loc_idx);
                 }
             }
 
@@ -4564,7 +4345,7 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                     MVReg sv = csaves[ci].vreg;
                     const MVRegInfo *svi = &mf->vregs.data[sv];
                     uint8_t sw = (svi->rclass == MREG_CLASS_GP)
-                                 ? vreg_spill_bytes(mf, svi) : svi->byte_size;
+                                 ? vreg_spill_bytes(desc, svi) : svi->byte_size;
                     PIR_VEC_PUSH(&out, minst_make_2(MI_LOAD_SLOT, sw, ins.loc_idx,
                         mop_preg_def(svi->assigned_preg),
                         mop_slot((uint32_t)cold->cold_slot[sv])));
@@ -4573,11 +4354,11 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
             }
         }
 
-        /* Unified intra-block spill-slot store-to-reload forwarding cache and dead-spill-store
-         * elimination: eliminates redundant spill reloads (and STLF stalls) as well as dead
-         * intermediate stores to non-address-taken spill slots (e.g. two-address copy+op). */
+        /* Unified intra-block spill-slot store-to-reload forwarding cache, dead-spill-store
+         * elimination, and explicit callee-saved physical register def tracking. */
         if (mf->target && mf->target->arch != PIR_ARCH_UNKNOWN) {
             PirArch fw_arch = mf->target->arch;
+            FpAliasMode fp_alias = desc->fp_alias_mode;
             bool is_x86 = (fw_arch == PIR_ARCH_X86_64 || fw_arch == PIR_ARCH_I386 || fw_arch == PIR_ARCH_I8086);
             struct { bool valid; uint32_t slot_id; MPReg reg; uint8_t width; } sc[2];
             struct { bool valid; uint32_t slot_id; uint32_t inst_idx; uint8_t width; } pst[4];
@@ -4607,8 +4388,9 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                                 MPReg src = sc[e].reg;
                                 *mi = minst_make_2(MI_COPY, mi->width, mi->loc_idx,
                                     mop_preg_def(dst), mop_preg_use(src));
+                                if (track_cs) record_callee_saved_use(mf, desc, dst);
                                 for (uint32_t u = 0u; u < 2u; ++u) {
-                                    if (sc[u].valid && spill_cache_regs_overlap(fw_arch, sc[u].reg, dst)) {
+                                    if (sc[u].valid && spill_cache_regs_overlap(fp_alias, sc[u].reg, dst)) {
                                         sc[u].valid = false;
                                     }
                                 }
@@ -4618,18 +4400,16 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                         }
                     }
                     if (hit) continue;
-                    /* Cache miss: this load actually reads memory from sid, so any earlier
-                     * pending store to sid is live and must not be eliminated. */
+                    if (track_cs) record_callee_saved_use(mf, desc, dst);
                     for (uint32_t p = 0u; p < 4u; ++p) {
                         if (pst[p].valid && pst[p].slot_id == sid) pst[p].valid = false;
                     }
-                    /* Large-offset MI_LOAD_SLOT in RISC frame lowering may clobber GP scratches. */
                     bool dst_is_fp = is_x86 ? x64_is_fp_preg(dst) : (dst >= 32u);
                     bool safe_ld = slot_access_is_direct(mf, desc, frame_est,
                                                          has_overaligned_slot, dst_is_fp, mi->width);
                     for (uint32_t u = 0u; u < 2u; ++u) {
                         if (sc[u].valid &&
-                            (spill_cache_regs_overlap(fw_arch, sc[u].reg, dst) ||
+                            (spill_cache_regs_overlap(fp_alias, sc[u].reg, dst) ||
                              (!safe_ld &&
                               (sc[u].reg == GP_SCRATCH[0] || sc[u].reg == GP_SCRATCH[1] ||
                                sc[u].reg == GP_SCRATCH[2])))) {
@@ -4649,8 +4429,6 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                     mf->slots.data[mi->ops[1].u.slot_id].is_spill) {
                     uint32_t sid = mi->ops[1].u.slot_id;
                     MPReg src = mi->ops[0].u.preg;
-                    /* If an earlier store to the same non-address-taken spill slot was never
-                     * read from memory before being completely overwritten here, kill it! */
                     uint32_t ptgt = UINT32_MAX;
                     for (uint32_t p = 0u; p < 4u; ++p) {
                         if (pst[p].valid && pst[p].slot_id == sid) {
@@ -4702,9 +4480,6 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                     sc[tgt].width   = mi->width;
                     continue;
                 }
-                /* Any other instruction referencing MOP_SLOT (e.g. VFMADD213_RM, signed load)
-                 * may read that spill slot from memory -> mark any pending store live.
-                 * Any branch/jump/jtable instruction clears all pending stores defensively. */
                 bool has_cf_op = false;
                 for (uint8_t k = 0u; k < mi->op_count; ++k) {
                     if (mi->ops[k].kind == MOP_SLOT) {
@@ -4714,6 +4489,8 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                         }
                     } else if (mi->ops[k].kind == MOP_BLOCK || mi->ops[k].kind == MOP_JTABLE) {
                         has_cf_op = true;
+                    } else if (track_cs && mi->ops[k].kind == MOP_PREG && mi->ops[k].is_def) {
+                        record_callee_saved_use(mf, desc, mi->ops[k].u.preg);
                     }
                 }
                 if (mi->is_call || has_cf_op || minst_invalidates_spill_cache(mi, fw_arch)) {
@@ -4737,10 +4514,19 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                     if (mi->ops[k].kind == MOP_PREG && mi->ops[k].is_def) {
                         MPReg dp = mi->ops[k].u.preg;
                         for (uint32_t u = 0u; u < 2u; ++u) {
-                            if (sc[u].valid && spill_cache_regs_overlap(fw_arch, sc[u].reg, dp)) {
+                            if (sc[u].valid && spill_cache_regs_overlap(fp_alias, sc[u].reg, dp)) {
                                 sc[u].valid = false;
                             }
                         }
+                    }
+                }
+            }
+        } else if (track_cs) {
+            for (uint32_t i = 0u; i < out.len; ++i) {
+                const MInst *mi = &out.data[i];
+                for (uint8_t k = 0u; k < mi->op_count; ++k) {
+                    if (mi->ops[k].kind == MOP_PREG && mi->ops[k].is_def) {
+                        record_callee_saved_use(mf, desc, mi->ops[k].u.preg);
                     }
                 }
             }
@@ -4756,7 +4542,7 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
 
 #ifdef PIR_VERIFY_ALL
 static bool verify_mir_common(const MFunc *mf, bool post_ra, PirDiag *diag) {
-    const ArchRegDesc *vdesc = get_arch_reg_desc(mf);
+    const ArchRegDesc *vdesc = get_base_arch_reg_desc(mf);
     uint32_t nb = mf->blocks.len;
     uint32_t nv = mf->vregs.len;
     uint32_t ns = mf->slots.len;
@@ -4902,27 +4688,7 @@ static bool t2_is_vfp_imm32(uint64_t bits) {
 
 static bool mblk_is_cold_trap(const MBlock *blk) {
     if (blk->succs.len != 0u || blk->insts.len == 0u) return false;
-    MOpcode op = blk->insts.data[blk->insts.len - 1u].op;
-    return op == MI_A64_UDF || op == MI_X64_UD2 || op == MI_RV32_UNIMP ||
-           op == MI_PPC_TRAP || op == MI_AVR_TRAP || op == MI_T2_TRAP;
-}
-
-static bool mblk_uncond_fwd_target(const MBlock *blk, uint32_t *out_dst) {
-    const MInst *only = NULL;
-    for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-        const MInst *ins = &blk->insts.data[j];
-        if (ins->op == MI_NOP) continue;
-        if (only != NULL) return false;
-        only = ins;
-    }
-    if (!only || only->op_count < 1u || only->ops[0].kind != MOP_BLOCK) return false;
-    MOpcode op = only->op;
-    if (op == MI_A64_B || op == MI_X64_JMP || op == MI_RV32_J ||
-        op == MI_PPC_B || op == MI_AVR_JMP || op == MI_T2_B) {
-        *out_dst = only->ops[0].u.block_id;
-        return true;
-    }
-    return false;
+    return mopcode_is_trap(blk->insts.data[blk->insts.len - 1u].op);
 }
 
 /* Post-RA block layout:
@@ -4939,39 +4705,12 @@ static void mfunc_layout_blocks(MFunc *mf) {
     uint8_t  *is_hdr     = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
     uint32_t *pre_hdr    = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
     uint8_t  *is_cold    = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
-    uint32_t *redir      = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
-    uint32_t *vis_mark   = (uint32_t *)calloc((size_t)nb, sizeof(uint32_t));
     uint32_t *back_preds = (uint32_t *)calloc((size_t)nb, sizeof(uint32_t));
-    if (!order || !placed || !is_hdr || !pre_hdr || !is_cold ||
-        !redir || !vis_mark || !back_preds) abort();
-    for (uint32_t b = 0u; b < nb; ++b) {
-        pre_hdr[b] = UINT32_MAX;
-        redir[b]   = b;
-    }
+    uint32_t *redir      = NULL;
+    if (!order || !placed || !is_hdr || !pre_hdr || !is_cold || !back_preds) abort();
+    for (uint32_t b = 0u; b < nb; ++b) pre_hdr[b] = UINT32_MAX;
 
-    /* Resolve single-jump empty forwarding blocks (created by edge-splitting/copy coalescing)
-     * so loop headers, backedges, and header->latch edges are visible before asm/encode redir. */
-    for (uint32_t b = 1u; b < nb; ++b) {
-        uint32_t dst = 0u;
-        if (mblk_uncond_fwd_target(&mf->blocks.data[b], &dst) && dst < nb && dst != b) {
-            redir[b] = dst;
-        }
-    }
-    for (uint32_t b = 1u; b < nb; ++b) {
-        uint32_t cur = b;
-        while (cur < nb && redir[cur] != cur) {
-            if (vis_mark[cur] == b) { redir[cur] = cur; break; }
-            if (vis_mark[cur] != 0u) break;
-            vis_mark[cur] = b;
-            cur = redir[cur];
-        }
-    }
-    free(vis_mark);
-    for (uint32_t b = 1u; b < nb; ++b) {
-        uint32_t cur = redir[b];
-        while (cur < nb && redir[cur] != cur) cur = redir[cur];
-        redir[b] = (cur < nb) ? cur : b;
-    }
+    mfunc_build_blk_redir(mf, MI_NOP, true, &redir);
 
     /* Identify loop headers and count distinct live backedge predecessors via resolved targets. */
     for (uint32_t b = 1u; b < nb; ++b) {
@@ -5114,10 +4853,93 @@ static void mfunc_layout_blocks(MFunc *mf) {
     free(back_preds);
 }
 
+static bool remat_imm_matches(const ArchRegDesc *desc, const MInst *ins) {
+    if (ins->op_count != 2u || ins->ops[1].kind != MOP_IMM) return false;
+    if (desc->allow_fp_imm_remat && ins->op == desc->fp_imm_op) {
+        if (ins->op == MI_T2_LOAD_IMM_FP) {
+            return ins->width == 4u && t2_is_vfp_imm32((uint64_t)ins->ops[1].u.imm);
+        }
+        return true;
+    }
+    if (desc->imm_remat_rule == REMAT_IMM_A64) {
+        return ins->op == MI_A64_MOVZ || ins->op == MI_A64_MOVN;
+    }
+    if (desc->imm_remat_rule == REMAT_IMM_NONE || ins->op != desc->imm_op) {
+        return false;
+    }
+    int64_t siv = ins->ops[1].u.imm;
+    uint32_t u32 = (uint32_t)siv;
+    switch (desc->imm_remat_rule) {
+        case REMAT_IMM_NONE:
+        case REMAT_IMM_A64:
+            return false;
+        case REMAT_IMM_ANY:
+        case REMAT_IMM_X64:
+            return true;
+        case REMAT_IMM_MIPS:
+            return (siv >= -32768 && siv <= 65535) ||
+                   ((siv & 0xFFFF) == 0 && siv >= INT32_MIN && siv <= INT32_MAX);
+        case REMAT_IMM_RV:
+            return siv >= -2147483648LL && siv <= 2147483647LL;
+        case REMAT_IMM_S12:
+            return siv >= -2048 && siv <= 2047;
+        case REMAT_IMM_U8:
+            return u32 <= 255u;
+        case REMAT_IMM_T2:
+            return u32 <= 65535u || u32 >= 0xFFFFFF00u;
+        case REMAT_IMM_S390X:
+            return (siv >= INT32_MIN && siv <= INT32_MAX) || ((uint64_t)siv <= 0xFFFFFFFFULL);
+        case REMAT_IMM_SPARC32:
+            return (siv >= -4096 && siv <= 4095) || ((u32 & 0x3FFu) == 0u);
+        case REMAT_IMM_SPARC64:
+            return (siv >= -4096 && siv <= 4095) ||
+                   ((uint64_t)siv <= 0xFFFFFFFFULL && ((uint64_t)siv & 0x3FFULL) == 0u);
+        case REMAT_IMM_PPC:
+            return (siv >= -32768 && siv <= 32767) ||
+                   ((siv & 0xFFFF) == 0 && siv >= INT32_MIN && siv <= INT32_MAX);
+    }
+    return false;
+}
+
+static bool remat_sym_matches(const ArchRegDesc *desc, const MInst *ins) {
+    if (desc->sym_addr_remat_op == MI_NOP || ins->op != desc->sym_addr_remat_op ||
+        ins->op_count != 2u || ins->ops[1].kind != MOP_SYM) {
+        return false;
+    }
+    if (ins->ops[1].u.sym.use_got || ins->ops[1].u.sym.is_tls) return false;
+    if (desc->sym_addr_remat_off_max < 0) return true;
+    int64_t off = ins->ops[1].u.sym.offset;
+    if (desc->sym_addr_remat_off_max == 0) return off == 0;
+    return off >= -((int64_t)desc->sym_addr_remat_off_max + 1) &&
+           off <= (int64_t)desc->sym_addr_remat_off_max;
+}
+
+static bool remat_is_cost2(const ArchRegDesc *desc, const MInst *ins, bool large_frame_remat) {
+    if (ins->op == MI_FRAME_ADDR) return large_frame_remat;
+    if (desc->sym_addr_remat_op != MI_NOP && ins->op == desc->sym_addr_remat_op) {
+        return desc->sym_addr_remat_cost2;
+    }
+    if (desc->allow_fp_imm_remat && ins->op == desc->fp_imm_op) {
+        return desc->fp_imm_remat_cost2;
+    }
+    if (desc->imm_remat_rule == REMAT_IMM_RV && ins->op == desc->imm_op) {
+        int64_t iv = ins->ops[1].u.imm;
+        return !(iv >= -2048 && iv <= 2047) && (iv & 0xFFF) != 0;
+    }
+    if (desc->imm_remat_rule == REMAT_IMM_X64 && ins->op == desc->imm_op) {
+        int64_t iv = ins->ops[1].u.imm;
+        return ins->width == 8u && (iv < INT32_MIN || iv > (int64_t)UINT32_MAX);
+    }
+    return false;
+}
+
 bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
-    /* Resolve ArchRegDesc ONCE before regalloc adds spill slots (ensures consistent
-     * FP reclamation / callee-saved masks across interval building, scan, and rewrite). */
-    const ArchRegDesc *desc = get_arch_reg_desc(mf);
+    /* Resolve effective ArchRegDesc + dynamic GP/FP pools ONCE before regalloc adds spill slots. */
+    ArchRegDesc eff;
+    MPReg gp_pool_buf[32];
+    resolve_arch_reg_desc(mf, &eff, gp_pool_buf);
+    const ArchRegDesc *desc = &eff;
+
     uint32_t nv = mf->vregs.len;
     uint32_t nb = mf->blocks.len;
     LiveInterval *v_ivs = (LiveInterval *)calloc((size_t)nv + 1u, sizeof(LiveInterval));
@@ -5141,25 +4963,9 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
     compute_block_weights(mf, blk_weight);
 
     /* Identify single-def constant/symbol/frame-addr materializations that are not
-     * MI_PCOPY dsts so they can be rematerialized cheaply if spilled (including as MI_PCOPY srcs). */
+     * MI_PCOPY dsts so they can be rematerialized cheaply if spilled. */
     PirArch ra_arch = mf->target ? mf->target->arch : PIR_ARCH_UNKNOWN;
     bool allow_frame_remat = (ra_arch != PIR_ARCH_UNKNOWN);
-    bool allow_rv_li_remat = (ra_arch == PIR_ARCH_RV32 || ra_arch == PIR_ARCH_RV32EC ||
-                              ra_arch == PIR_ARCH_RV64 ||
-                              ra_arch == PIR_ARCH_LOONGARCH64 ||
-                              ra_arch == PIR_ARCH_MIPS32 || ra_arch == PIR_ARCH_MIPS64 ||
-                              ra_arch == PIR_ARCH_XTENSA);
-    bool allow_t2_li_remat = (ra_arch == PIR_ARCH_THUMB2 || ra_arch == PIR_ARCH_ARM32 ||
-                              ra_arch == PIR_ARCH_THUMB1 ||
-                              ra_arch == PIR_ARCH_S390X ||
-                              ra_arch == PIR_ARCH_SPARC32 || ra_arch == PIR_ARCH_SPARC64 ||
-                              ra_arch == PIR_ARCH_M68K);
-    bool allow_ppc_li_remat = (ra_arch == PIR_ARCH_PPC32 || ra_arch == PIR_ARCH_PPC64);
-    bool allow_avr_li_remat = (ra_arch == PIR_ARCH_MSP430 || ra_arch == PIR_ARCH_AVR ||
-                               ra_arch == PIR_ARCH_PIC18 || ra_arch == PIR_ARCH_PIC16 ||
-                               ra_arch == PIR_ARCH_PIC24 ||
-                               ra_arch == PIR_ARCH_I8051 || ra_arch == PIR_ARCH_Z80 ||
-                               ra_arch == PIR_ARCH_STM8 || pir_arch_is_mos65(ra_arch));
     for (uint32_t b = 0u; b < nb; ++b) {
         const MBlock *blk = &mf->blocks.data[b];
         uint32_t bw = blk_weight[b];
@@ -5190,99 +4996,16 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
                     if (v < nv && def_cnt[v] < 2u) {
                         def_cnt[v]++;
                         if (def_cnt[v] == 1u) def_bw[v] = bw;
-                        bool is_mov_imm = ((ins->op == MI_A64_MOVZ || ins->op == MI_A64_MOVN ||
-                                            ins->op == MI_X64_MOV_RI || ins->op == MI_X64_MOVX_RI) &&
-                                           ins->op_count == 2u && k == 0u && !ins->ops[0].is_use &&
-                                           ins->ops[1].kind == MOP_IMM);
-                        if (!is_mov_imm && allow_rv_li_remat && ins->op == MI_RV32_LI &&
-                            ins->op_count == 2u && k == 0u && !ins->ops[0].is_use &&
-                            ins->ops[1].kind == MOP_IMM) {
-                            int64_t iv = ins->ops[1].u.imm;
-                            if (ra_arch == PIR_ARCH_MIPS32 || ra_arch == PIR_ARCH_MIPS64) {
-                                is_mov_imm = (iv >= -32768 && iv <= 65535) ||
-                                             ((iv & 0xFFFF) == 0 && iv >= INT32_MIN && iv <= INT32_MAX);
-                            } else if (ra_arch == PIR_ARCH_RV32 || ra_arch == PIR_ARCH_RV32EC ||
-                                       ra_arch == PIR_ARCH_RV64) {
-                                is_mov_imm = (iv >= -2147483648LL && iv <= 2147483647LL);
-                            } else {
-                                is_mov_imm = (iv >= -2048 && iv <= 2047);
-                            }
+                        bool can_remat = false;
+                        if (def_cnt[v] == 1u && k == 0u && !ins->ops[0].is_use) {
+                            can_remat = remat_imm_matches(desc, ins) ||
+                                        remat_sym_matches(desc, ins) ||
+                                        (allow_frame_remat && ins->op == MI_FRAME_ADDR &&
+                                         ins->op_count >= 2u && ins->op_count <= 3u &&
+                                         ins->ops[1].kind == MOP_SLOT &&
+                                         (ins->op_count == 2u || ins->ops[2].kind == MOP_IMM));
                         }
-                        if (!is_mov_imm &&
-                            (ra_arch == PIR_ARCH_THUMB2 || ra_arch == PIR_ARCH_ARM32) &&
-                            ins->op == MI_T2_LOAD_IMM_FP && ins->width == 4u &&
-                            ins->op_count == 2u && k == 0u && !ins->ops[0].is_use &&
-                            ins->ops[1].kind == MOP_IMM &&
-                            t2_is_vfp_imm32((uint64_t)ins->ops[1].u.imm)) {
-                            is_mov_imm = true;
-                        }
-                        if (!is_mov_imm && allow_t2_li_remat && ins->op == MI_T2_LI &&
-                            ins->op_count == 2u && k == 0u && !ins->ops[0].is_use &&
-                            ins->ops[1].kind == MOP_IMM) {
-                            int64_t siv = ins->ops[1].u.imm;
-                            uint32_t iv = (uint32_t)siv;
-                            if (ra_arch == PIR_ARCH_THUMB1) {
-                                is_mov_imm = (iv <= 255u);
-                            } else if (ra_arch == PIR_ARCH_THUMB2 || ra_arch == PIR_ARCH_ARM32) {
-                                is_mov_imm = (iv <= 65535u || iv >= 0xFFFFFF00u);
-                            } else if (ra_arch == PIR_ARCH_S390X) {
-                                is_mov_imm = (siv >= INT32_MIN && siv <= INT32_MAX) ||
-                                             ((uint64_t)siv <= 0xFFFFFFFFULL);
-                            } else if (ra_arch == PIR_ARCH_SPARC32) {
-                                is_mov_imm = (siv >= -4096 && siv <= 4095) || ((iv & 0x3FFu) == 0u);
-                            } else if (ra_arch == PIR_ARCH_SPARC64) {
-                                is_mov_imm = (siv >= -4096 && siv <= 4095) ||
-                                             ((uint64_t)siv <= 0xFFFFFFFFULL &&
-                                              ((uint64_t)siv & 0x3FFULL) == 0u);
-                            } else if (ra_arch == PIR_ARCH_M68K) {
-                                is_mov_imm = true; /* moveq #s8 or 1-insn move.l #imm32, dN (0 scratches) */
-                            }
-                        }
-                        if (!is_mov_imm && allow_ppc_li_remat && ins->op == MI_PPC_LI &&
-                            ins->op_count == 2u && k == 0u && !ins->ops[0].is_use &&
-                            ins->ops[1].kind == MOP_IMM) {
-                            int64_t iv = ins->ops[1].u.imm;
-                            is_mov_imm = (iv >= -32768 && iv <= 32767) ||
-                                         ((iv & 0xFFFF) == 0 && iv >= INT32_MIN && iv <= INT32_MAX);
-                        }
-                        if (!is_mov_imm && allow_avr_li_remat && ins->op == MI_AVR_LI &&
-                            ins->op_count == 2u && k == 0u && !ins->ops[0].is_use &&
-                            ins->ops[1].kind == MOP_IMM) {
-                            is_mov_imm = true;
-                        }
-                        bool is_sym_lea = ((ins->op == MI_X64_SYM_ADDR &&
-                                            ins->op_count == 2u && k == 0u && !ins->ops[0].is_use &&
-                                            ins->ops[1].kind == MOP_SYM && !ins->ops[1].u.sym.use_got) ||
-                                           ((ra_arch == PIR_ARCH_THUMB2 || ra_arch == PIR_ARCH_THUMB1) &&
-                                            ins->op == MI_T2_SYM_ADDR &&
-                                            ins->op_count == 2u && k == 0u && !ins->ops[0].is_use &&
-                                            ins->ops[1].kind == MOP_SYM &&
-                                            !ins->ops[1].u.sym.is_tls && !ins->ops[1].u.sym.use_got &&
-                                            ins->ops[1].u.sym.offset >= -32768 &&
-                                            ins->ops[1].u.sym.offset <= 32767) ||
-                                           (ra_arch == PIR_ARCH_S390X &&
-                                            ins->op == MI_T2_SYM_ADDR &&
-                                            ins->op_count == 2u && k == 0u && !ins->ops[0].is_use &&
-                                            ins->ops[1].kind == MOP_SYM &&
-                                            !ins->ops[1].u.sym.is_tls && !ins->ops[1].u.sym.use_got) ||
-                                           ((ra_arch == PIR_ARCH_RV32 || ra_arch == PIR_ARCH_RV32EC ||
-                                             ra_arch == PIR_ARCH_RV64) &&
-                                            ins->op == MI_RV32_SYM_ADDR &&
-                                            ins->op_count == 2u && k == 0u && !ins->ops[0].is_use &&
-                                            ins->ops[1].kind == MOP_SYM &&
-                                            !ins->ops[1].u.sym.is_tls && !ins->ops[1].u.sym.use_got &&
-                                            ins->ops[1].u.sym.offset == 0) ||
-                                           (ra_arch == PIR_ARCH_PIC24 &&
-                                            ins->op == MI_AVR_SYM_ADDR &&
-                                            ins->op_count == 2u && k == 0u && !ins->ops[0].is_use &&
-                                            ins->ops[1].kind == MOP_SYM &&
-                                            !ins->ops[1].u.sym.is_tls && !ins->ops[1].u.sym.use_got));
-                        bool is_faddr   = (allow_frame_remat && ins->op == MI_FRAME_ADDR &&
-                                           ins->op_count >= 2u && ins->op_count <= 3u &&
-                                           k == 0u && !ins->ops[0].is_use &&
-                                           ins->ops[1].kind == MOP_SLOT &&
-                                           (ins->op_count == 2u || ins->ops[2].kind == MOP_IMM));
-                        if (def_cnt[v] == 1u && (is_mov_imm || is_sym_lea || is_faddr)) {
+                        if (can_remat) {
                             remat_ok[v]   = 1u;
                             remat_inst[v] = *ins;
                             /* Ensure rematerialized x64 MOV_RI preserves EFLAGS (never xor!). */
@@ -5306,21 +5029,15 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
     }
 
     for (uint32_t v = 0u; v < nv; ++v) {
-        bool fp_remat = (remat_ok[v] &&
-                         (remat_inst[v].op == MI_X64_MOVX_RI ||
-                          ((ra_arch == PIR_ARCH_THUMB2 || ra_arch == PIR_ARCH_ARM32) &&
-                           remat_inst[v].op == MI_T2_LOAD_IMM_FP)));
+        bool fp_remat = (remat_ok[v] && desc->allow_fp_imm_remat &&
+                         remat_inst[v].op == desc->fp_imm_op);
         if (def_cnt[v] != 1u || in_pcopy[v] ||
             mf->vregs.data[v].fixed_preg != MREG_NONE ||
             (mf->vregs.data[v].rclass != MREG_CLASS_GP && !fp_remat)) {
             remat_ok[v] = 0u;
         }
-        bool is_sym_addr_remat = (remat_inst[v].op == MI_T2_SYM_ADDR ||
-                                  remat_inst[v].op == MI_RV32_SYM_ADDR ||
-                                  remat_inst[v].op == MI_X64_SYM_ADDR ||
-                                  remat_inst[v].op == MI_AVR_SYM_ADDR);
-        /* Cap SYM_ADDR rematerialization per ArchRegDesc (e.g. Thumb-2 <= 4, Thumb-1/RV <= 8)
-         * so heavily reused symbol addresses stay in a single stack slot instead of bloating code. */
+        bool is_sym_addr_remat = (desc->sym_addr_remat_op != MI_NOP &&
+                                  remat_inst[v].op == desc->sym_addr_remat_op);
         if (remat_ok[v] && desc->sym_addr_remat_use_max != 0u &&
             is_sym_addr_remat && use_cnt[v] > desc->sym_addr_remat_use_max) {
             remat_ok[v] = 0u;
@@ -5330,28 +5047,7 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
         v_ivs[v].byte_size = mf->vregs.data[v].byte_size;
         v_ivs[v].assigned  = MREG_NONE;
         if (remat_ok[v]) {
-            bool large_frame = (remat_inst[v].op == MI_FRAME_ADDR) && large_frame_remat;
-            bool rv_li_cost2 = ((ra_arch == PIR_ARCH_RV32 || ra_arch == PIR_ARCH_RV32EC ||
-                                 ra_arch == PIR_ARCH_RV64) &&
-                                remat_inst[v].op == MI_RV32_LI &&
-                                !(remat_inst[v].ops[1].u.imm >= -2048 &&
-                                  remat_inst[v].ops[1].u.imm <= 2047) &&
-                                (remat_inst[v].ops[1].u.imm & 0xFFF) != 0);
-            bool x64_movabs_cost2 = (ra_arch == PIR_ARCH_X86_64 &&
-                                     remat_inst[v].op == MI_X64_MOV_RI &&
-                                     remat_inst[v].width == 8u &&
-                                     (remat_inst[v].ops[1].u.imm < INT32_MIN ||
-                                      remat_inst[v].ops[1].u.imm > (int64_t)UINT32_MAX));
-            bool cost2 = ((desc->sym_addr_remat_cost2 && is_sym_addr_remat) ||
-                          remat_inst[v].op == MI_X64_MOVX_RI ||
-                          (ra_arch == PIR_ARCH_ARM32 && remat_inst[v].op == MI_T2_LOAD_IMM_FP) ||
-                          rv_li_cost2 ||
-                          x64_movabs_cost2 ||
-                          large_frame);
-            if (cost2) {
-                /* Declarative per-ISA register-capacity policy: on ample-GP ISAs (> 8 GP regs),
-                 * keep hoisted cost-2 remats at cost 0; on tight-register ISAs (<= 8 GP regs),
-                 * let them yield to live loop-carried values to avoid spilling real variables. */
+            if (remat_is_cost2(desc, &remat_inst[v], large_frame_remat)) {
                 v_ivs[v].remat_cost = (desc->preserve_hoisted_cost2_remat &&
                                        max_use_bw[v] > def_bw[v]) ? 0u : 2u;
             } else {
@@ -5390,30 +5086,32 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
                           v_ivs, fixed_ivs, explicit_fixed_ivs, &call_iv, &cold);
 
     /* Commit assignments & allocate spill slots, coloring non-overlapping spill intervals
-     * on all targets when returns_twice / setjmp / vfork / getcontext is absent to shrink
-     * stack frames and keep slots within short-offset load/store ranges. */
+     * on all targets when returns_twice / setjmp / vfork / getcontext is absent. */
     bool reuse_spill_slots = (ra_arch != PIR_ARCH_UNKNOWN) &&
                              !mf->has_returns_twice_call &&
                              !(mf->pir_fn && (mf->pir_fn->attrs & PIR_FATTR_RETURNS_TWICE) != 0u);
-    uint32_t *spill_slot_ids  = NULL;
-    uint32_t *spill_slot_sz   = NULL;
-    uint32_t *spill_slot_al   = NULL;
-    uint32_t *spill_slot_head = NULL;
-    uint32_t *spill_v_next    = NULL;
-    uint32_t  num_spill_slots = 0u;
+    uint32_t *spill_slot_ids       = NULL;
+    uint32_t *spill_slot_sz        = NULL;
+    uint32_t *spill_slot_al        = NULL;
+    uint32_t *spill_slot_head      = NULL;
+    uint32_t *spill_slot_min_start = NULL;
+    uint32_t *spill_slot_max_end   = NULL;
+    uint32_t *spill_v_next         = NULL;
+    uint32_t  num_spill_slots      = 0u;
     if (reuse_spill_slots && nv > 0u) {
-        spill_slot_ids  = (uint32_t *)malloc((size_t)nv * sizeof(uint32_t));
-        spill_slot_sz   = (uint32_t *)malloc((size_t)nv * sizeof(uint32_t));
-        spill_slot_al   = (uint32_t *)malloc((size_t)nv * sizeof(uint32_t));
-        spill_slot_head = (uint32_t *)malloc((size_t)nv * sizeof(uint32_t));
-        spill_v_next    = (uint32_t *)malloc((size_t)nv * sizeof(uint32_t));
-        if (!spill_slot_ids || !spill_slot_sz || !spill_slot_al || !spill_slot_head || !spill_v_next) abort();
+        spill_slot_ids       = (uint32_t *)malloc((size_t)nv * sizeof(uint32_t));
+        spill_slot_sz        = (uint32_t *)malloc((size_t)nv * sizeof(uint32_t));
+        spill_slot_al        = (uint32_t *)malloc((size_t)nv * sizeof(uint32_t));
+        spill_slot_head      = (uint32_t *)malloc((size_t)nv * sizeof(uint32_t));
+        spill_slot_min_start = (uint32_t *)malloc((size_t)nv * sizeof(uint32_t));
+        spill_slot_max_end   = (uint32_t *)malloc((size_t)nv * sizeof(uint32_t));
+        spill_v_next         = (uint32_t *)malloc((size_t)nv * sizeof(uint32_t));
+        if (!spill_slot_ids || !spill_slot_sz || !spill_slot_al || !spill_slot_head ||
+            !spill_slot_min_start || !spill_slot_max_end || !spill_v_next) abort();
         for (uint32_t i = 0u; i < nv; ++i) spill_v_next[i] = UINT32_MAX;
     }
 
-    /* Secondary GP spill-register promotion for split-regfile ISAs (e.g. Thumb-1 r8..r10):
-     * Greedily color highest-weight spilled non-remat GP intervals into desc->spill_gp_regs
-     * before allocating stack slots, paying prologue save/restore only when profitable. */
+    /* Secondary GP spill-register promotion for split-regfile ISAs (e.g. Thumb-1 r8..r10). */
     MPReg *spill_preg = NULL;
     if (desc->spill_gp_regs_len > 0u && nv > 0u && reuse_spill_slots) {
         uint32_t max_gp_bytes = mf->target ? mf->target->ptr_bytes : 4u;
@@ -5425,11 +5123,10 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
             if (!(v_ivs[v].spilled || v_ivs[v].assigned == MREG_NONE)) continue;
             if (remat_ok[v] || vi->rclass != MREG_CLASS_GP || vi->fixed_preg != MREG_NONE) continue;
             if (v_ivs[v].len == 0u || v_ivs[v].spill_weight == 0u) continue;
-            if ((uint32_t)vreg_spill_bytes(mf, vi) > max_gp_bytes) continue;
+            if ((uint32_t)vreg_spill_bytes(desc, vi) > max_gp_bytes) continue;
             cands[ncands++] = v;
         }
         if (ncands > 0u) {
-            /* Deterministic descending sort by spill_weight (tie-break by ascending vreg). */
             for (uint32_t i = 1u; i < ncands; ++i) {
                 uint32_t key = cands[i];
                 uint32_t kw  = v_ivs[key].spill_weight;
@@ -5454,7 +5151,6 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
             for (uint32_t ci = 0u; ci < ncands; ++ci) {
                 uint32_t v = cands[ci];
                 uint32_t chosen = UINT32_MAX;
-                /* Prefer packing into an already-opened secondary spill reg first. */
                 for (uint32_t pass = 0u; pass < 2u && chosen == UINT32_MAX; ++pass) {
                     for (uint32_t ri = 0u; ri < nsp_regs; ++ri) {
                         bool opened = (sp_head[ri] != UINT32_MAX);
@@ -5518,39 +5214,45 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
                 vi->spill_slot = -1;
             } else if (spill_preg && spill_preg[v] != MREG_NONE) {
                 vi->spill_slot = -1;
-                if (is_callee_saved_gp(desc, spill_preg[v])) {
-                    mf->used_callee_gp_mask |= (1u << mreg_num(spill_preg[v]));
-                }
+                record_callee_saved_use(mf, desc, spill_preg[v]);
             } else {
                 uint32_t min_sz = (uint32_t)desc->min_spill_size;
-                uint32_t vbytes = (uint32_t)vreg_spill_bytes(mf, vi);
+                uint32_t vbytes = (uint32_t)vreg_spill_bytes(desc, vi);
                 uint32_t sz = vbytes >= min_sz ? vbytes : min_sz;
                 uint32_t al = (desc->fixed_spill_align != 0u) ? (uint32_t)desc->fixed_spill_align : sz;
                 int32_t chosen_slot = -1;
                 if (reuse_spill_slots && v_ivs[v].len > 0u) {
+                    uint32_t v_start = iv_start(&v_ivs[v]);
+                    uint32_t v_end   = iv_end(&v_ivs[v]);
                     for (uint32_t s = 0u; s < num_spill_slots; ++s) {
                         if (spill_slot_sz[s] != sz || spill_slot_al[s] != al) continue;
                         bool clash = false;
-                        for (uint32_t u = spill_slot_head[s]; u != UINT32_MAX; u = spill_v_next[u]) {
-                            if (iv_overlap_closed(&v_ivs[v], &v_ivs[u])) {
-                                clash = true;
-                                break;
+                        if (!(v_end < spill_slot_min_start[s] || v_start > spill_slot_max_end[s])) {
+                            for (uint32_t u = spill_slot_head[s]; u != UINT32_MAX; u = spill_v_next[u]) {
+                                if (iv_overlap_closed(&v_ivs[v], &v_ivs[u])) {
+                                    clash = true;
+                                    break;
+                                }
                             }
                         }
                         if (!clash) {
                             chosen_slot = (int32_t)spill_slot_ids[s];
                             spill_v_next[v] = spill_slot_head[s];
                             spill_slot_head[s] = v;
+                            if (v_start < spill_slot_min_start[s]) spill_slot_min_start[s] = v_start;
+                            if (v_end > spill_slot_max_end[s])     spill_slot_max_end[s]   = v_end;
                             break;
                         }
                     }
                     if (chosen_slot < 0) {
                         uint32_t sid = mfunc_add_slot(mf, sz, al, true);
                         chosen_slot = (int32_t)sid;
-                        spill_slot_ids[num_spill_slots]  = sid;
-                        spill_slot_sz[num_spill_slots]   = sz;
-                        spill_slot_al[num_spill_slots]   = al;
-                        spill_slot_head[num_spill_slots] = v;
+                        spill_slot_ids[num_spill_slots]       = sid;
+                        spill_slot_sz[num_spill_slots]        = sz;
+                        spill_slot_al[num_spill_slots]        = al;
+                        spill_slot_head[num_spill_slots]      = v;
+                        spill_slot_min_start[num_spill_slots] = v_start;
+                        spill_slot_max_end[num_spill_slots]   = v_end;
                         spill_v_next[v] = UINT32_MAX;
                         num_spill_slots++;
                     }
@@ -5562,15 +5264,11 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
         } else {
             vi->assigned_preg = v_ivs[v].assigned;
             vi->spill_slot    = -1;
-            if (is_callee_saved_gp(desc, vi->assigned_preg)) {
-                mf->used_callee_gp_mask |= (1u << mreg_num(vi->assigned_preg));
-            } else if (is_callee_saved_fp(desc, vi->assigned_preg)) {
-                mf->used_callee_fp_mask |= (1u << callee_fp_bit_num(mf, vi->assigned_preg));
-            }
+            record_callee_saved_use(mf, desc, vi->assigned_preg);
             if (cold.enabled && v_ivs[v].cold_split) {
                 uint32_t min_sz = (uint32_t)desc->min_spill_size;
                 uint32_t vbytes = (vi->rclass == MREG_CLASS_GP)
-                                  ? (uint32_t)vreg_spill_bytes(mf, vi) : (uint32_t)vi->byte_size;
+                                  ? (uint32_t)vreg_spill_bytes(desc, vi) : (uint32_t)vi->byte_size;
                 uint32_t sz = vbytes >= min_sz ? vbytes : min_sz;
                 uint32_t al = (desc->fixed_spill_align != 0u) ? (uint32_t)desc->fixed_spill_align : sz;
                 cold.cold_slot[v] = (int32_t)mfunc_add_slot(mf, sz, al, true);
@@ -5582,6 +5280,8 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
     free(spill_slot_sz);
     free(spill_slot_al);
     free(spill_slot_head);
+    free(spill_slot_min_start);
+    free(spill_slot_max_end);
     free(spill_v_next);
 
     if (cold.num_cold_split == 0u && cold.b_out != NULL) {
@@ -5591,27 +5291,6 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
 
     bool ok = rewrite_blocks(mf, desc, v_ivs, remat_ok, remat_inst, spill_preg, &cold, diag);
     free(spill_preg);
-
-    /* Ensure any explicit callee-saved physical register defs (e.g. AVR call args in r8..r17,
-     * Thumb-2/M68k/s390x/Win64/MIPS callee-saved scratch regs) are recorded for frame lowering. */
-    if (ok && (desc->callee_saved_gp_mask != 0u || desc->callee_saved_fp_mask != 0u)) {
-        for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
-            const MBlock *blk = &mf->blocks.data[b];
-            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-                const MInst *ins = &blk->insts.data[j];
-                for (uint8_t k = 0u; k < ins->op_count; ++k) {
-                    if (ins->ops[k].kind == MOP_PREG && ins->ops[k].is_def) {
-                        MPReg p = ins->ops[k].u.preg;
-                        if (is_callee_saved_gp(desc, p)) {
-                            mf->used_callee_gp_mask |= (1u << mreg_num(p));
-                        } else if (is_callee_saved_fp(desc, p)) {
-                            mf->used_callee_fp_mask |= (1u << callee_fp_bit_num(mf, p));
-                        }
-                    }
-                }
-            }
-        }
-    }
 
     if (ok) {
         mfunc_layout_blocks(mf);

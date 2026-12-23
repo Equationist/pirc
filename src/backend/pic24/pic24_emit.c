@@ -1176,36 +1176,10 @@ static void emit_mir_inst(Pic24Ctx *c, const MFunc *mf, const MInst *ins,
 static void emit_block(Pic24Ctx *c, const MFunc *mf, uint32_t b, uint32_t next_b, uint32_t nb) {
     const MBlock *blk = &mf->blocks.data[b];
     uint32_t n = blk->insts.len;
-
-    /* Find last two non-NOP instructions for fallthrough elimination / branch inversion */
-    uint32_t last_idx = UINT32_MAX, prev_idx = UINT32_MAX;
-    for (uint32_t j = n; j-- > 0u; ) {
-        if (blk->insts.data[j].op == MI_NOP) continue;
-        if (last_idx == UINT32_MAX) last_idx = j;
-        else { prev_idx = j; break; }
-    }
-    bool skip_last = false, invert_br = false;
-    uint32_t inv_tgt = 0u;
-    if (last_idx != UINT32_MAX && blk->insts.data[last_idx].op == MI_AVR_JMP) {
-        uint32_t jtgt = redir_blk(c, blk->insts.data[last_idx].ops[0].u.block_id);
-        if (next_b < nb && jtgt == redir_blk(c, next_b)) {
-            skip_last = true;
-        } else if (prev_idx != UINT32_MAX) {
-            MOpcode pop = blk->insts.data[prev_idx].op;
-            if (pop == MI_AVR_BR_NZ || pop == MI_AVR_BR_Z || pop == MI_AVR_BR_CMP) {
-                uint32_t bt_op = (pop == MI_AVR_BR_CMP) ? 3u : 1u;
-                uint32_t btgt = redir_blk(c, blk->insts.data[prev_idx].ops[bt_op].u.block_id);
-                if (next_b < nb && btgt == redir_blk(c, next_b)) {
-                    skip_last = true;
-                    invert_br = true;
-                    inv_tgt   = jtgt;
-                }
-            }
-        }
-    }
+    PirAsmTailPlan tp = pir_asm_plan_block_tail(blk, c->blk_redir, next_b, nb);
 
     for (uint32_t j = 0u; j < n && !c->encode_err; ++j) {
-        if (skip_last && j == last_idx) continue;
+        if (tp.skip_last_jmp && j == tp.last_idx) continue;
         const MInst *ins = &blk->insts.data[j];
         if (ins->op == MI_NOP) continue;
 
@@ -1232,8 +1206,8 @@ static void emit_block(Pic24Ctx *c, const MFunc *mf, uint32_t b, uint32_t next_b
             }
         }
 
-        bool inv = (invert_br && j == prev_idx);
-        emit_mir_inst(c, mf, ins, inv, inv_tgt);
+        bool inv = (tp.invert_br && j == tp.prev_idx);
+        emit_mir_inst(c, mf, ins, inv, tp.inv_tgt_blk);
     }
 }
 
@@ -1276,27 +1250,11 @@ static bool pic24_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
         pir_asm_emit_func_epilogue(c->out, mod, c->target, mf, NULL);
     } else {
         const PirFunction *fn = mf->pir_fn;
-        uint32_t sec;
-        if (fn->section && fn->section[0]) {
-            sec = pir_obj_get_custom_section(c->obj, fn->section, true, false, false, false);
-        } else {
-            /* Emit each function in its own .text.<name> section for pirld --gc-sections. */
-            size_t nlen = strlen(fn->name);
-            char *sec_name = (char *)malloc(nlen + 8u);
-            if (!sec_name) abort();
-            memcpy(sec_name, ".text.", 6u);
-            memcpy(sec_name + 6u, fn->name, nlen + 1u);
-            sec = pir_obj_get_custom_section(c->obj, sec_name, true, false, false, false);
-            free(sec_name);
-        }
-        if (c->obj->secs[sec].len == 0u) c->obj->secs[sec].align = 4u;
+        uint32_t sec = pir_obj_begin_func_section(c->obj, fn, true, 4u);
         c->cur_sec = sec;
-        pir_obj_sec_align(c->obj, sec, 4u);
         uint64_t fn_start = cur_pos(c);
-        PirObjSymBind bind = (fn->linkage == PIR_LINK_INTERNAL) ? PIR_SYM_LOCAL
-                           : (fn->linkage == PIR_LINK_WEAK)     ? PIR_SYM_WEAK
-                                                                : PIR_SYM_GLOBAL;
-        uint32_t fn_sym = pir_obj_define_sym(c->obj, fn->name, false, sec, fn_start, 0u, bind, PIR_SYM_FUNC);
+        uint32_t fn_sym = pir_obj_define_sym(c->obj, fn->name, false, sec, fn_start, 0u,
+                                             pir_obj_bind_from_linkage(fn->linkage), PIR_SYM_FUNC);
         uint64_t *blk_off = (uint64_t *)calloc((size_t)nb + 1u, sizeof(uint64_t));
         if (!blk_off) abort();
 

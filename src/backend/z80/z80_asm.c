@@ -337,12 +337,12 @@ static void emit_br_cmp_imm(const Z80LowSink *s, MPReg lhs, uint16_t raw_imm,
                             MCond raw_cc, uint8_t w, uint32_t target_b) {
     MCond cc;
     uint16_t imm;
-    Z80CmpKind kind = z80_norm_cmp_imm(raw_cc, w, raw_imm, &cc, &imm);
-    if (kind == Z80_CMP_ALWAYS_TRUE) {
+    PirCmpImmKind kind = pir_asm_norm_cmp_imm16(raw_cc, w, raw_imm, &cc, &imm);
+    if (kind == PIR_CMP_ALWAYS_TRUE) {
         s->br_blk(s->ctx, Z80_CC_AL, target_b);
         return;
     }
-    if (kind == Z80_CMP_ALWAYS_FALSE) {
+    if (kind == PIR_CMP_ALWAYS_FALSE) {
         return;
     }
 
@@ -519,12 +519,12 @@ static void emit_cmp_set(const Z80LowSink *s, const MInst *ins) {
     if (ins->ops[2].kind == MOP_IMM) {
         MCond cc;
         uint16_t imm;
-        Z80CmpKind kind = z80_norm_cmp_imm(raw_cc, w, (uint16_t)ins->ops[2].u.imm, &cc, &imm);
-        if (kind == Z80_CMP_ALWAYS_TRUE) {
+        PirCmpImmKind kind = pir_asm_norm_cmp_imm16(raw_cc, w, (uint16_t)ins->ops[2].u.imm, &cc, &imm);
+        if (kind == PIR_CMP_ALWAYS_TRUE) {
             emit_li_imm16(s, dst, 1u, 2u);
             return;
         }
-        if (kind == Z80_CMP_ALWAYS_FALSE) {
+        if (kind == PIR_CMP_ALWAYS_FALSE) {
             emit_li_imm16(s, dst, 0u, 2u);
             return;
         }
@@ -1317,7 +1317,7 @@ bool pir_z80_emit_mir_inst(const Z80LowSink *s, const MFunc *mf, const uint32_t 
             uint32_t tb = ins->ops[3].u.block_id;
             if (blk_redir) tb = blk_redir[tb];
             if (invert_br) {
-                cc = z80_inv_cond(cc);
+                cc = pir_asm_invert_cond(cc);
                 tb = inv_tgt_blk;
             }
             if (ins->ops[1].kind == MOP_IMM) {
@@ -2037,7 +2037,7 @@ static bool z80_asm_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
         while (next_b < nb && blk_skip && blk_skip[next_b]) next_b++;
 
         const MBlock *blk = &mf->blocks.data[b];
-        Z80TailPlan tp = z80_plan_block_tail(blk, blk_redir, next_b, nb);
+        PirAsmTailPlan tp = pir_asm_plan_block_tail(blk, blk_redir, next_b, nb);
 
         for (uint32_t j = 0u; j < blk->insts.len && ok; ++j) {
             if (tp.skip_last_jmp && j == tp.last_idx) continue;

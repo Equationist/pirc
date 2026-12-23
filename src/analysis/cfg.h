@@ -24,4 +24,19 @@ typedef struct {
 void pir_cfg_build(PirCfg *cfg, const PirFunction *fn);
 void pir_cfg_destroy(PirCfg *cfg);
 
+static inline bool pir_cfg_has_backedge(const PirCfg *cfg) {
+    for (uint32_t ri = 0u; ri < cfg->rpo_len; ++ri) {
+        PirBlockId u = cfg->rpo[ri];
+        uint32_t u_rpo = cfg->rpo_num[u];
+        const PirBlockIdVec *sv = &cfg->succs[u];
+        for (uint32_t s = 0u; s < sv->len; ++s) {
+            PirBlockId v = sv->data[s];
+            if (cfg->rpo_num[v] <= u_rpo) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 #endif /* PIR_ANALYSIS_CFG_H */

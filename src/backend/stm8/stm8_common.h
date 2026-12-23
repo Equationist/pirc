@@ -4,8 +4,7 @@
  */
 
 /*
- * Shared internal helpers for STMicroelectronics STM8 text assembly and binary
- * ELF32 emitters. Strictly header-only (static inline) to prevent asm/encode drift.
+ * Shared internal helpers for STMicroelectronics STM8 unified ASM / ELF32 emitter.
  */
 
 #ifndef PIR_BACKEND_STM8_COMMON_H
@@ -43,116 +42,30 @@ static inline uint8_t stm8_zp_lo(MPReg r) {
     return (uint8_t)(stm8_zp_hi(r) + 1u);
 }
 
-/* STM8 short conditional branch opcode for MCond (verified against sdasstm8). */
-static inline uint8_t stm8_jr_opcode(MCond cc) {
-    switch (cc) {
-        case MCOND_EQ: return 0x27u; /* jreq  */
-        case MCOND_NE: return 0x26u; /* jrne  */
-        case MCOND_LT: return 0x2Fu; /* jrslt */
-        case MCOND_GE: return 0x2Eu; /* jrsge */
-        case MCOND_GT: return 0x2Cu; /* jrsgt */
-        case MCOND_LE: return 0x2Du; /* jrsle */
-        case MCOND_CC: return 0x25u; /* jrult / jrc  */
-        case MCOND_CS: return 0x24u; /* jruge / jrnc */
-        case MCOND_HI: return 0x22u; /* jrugt */
-        case MCOND_LS: return 0x23u; /* jrule */
-        case MCOND_MI: return 0x2Bu; /* jrmi  */
-        case MCOND_PL: return 0x2Au; /* jrpl  */
-        case MCOND_VS: return 0x29u; /* jrv   */
-        case MCOND_VC: return 0x28u; /* jrnv  */
-        case MCOND_P:  return 0x27u;
-        case MCOND_NP: return 0x26u;
-    }
-    return 0x27u;
-}
-
-static inline const char *stm8_jr_mnem(MCond cc) {
-    switch (cc) {
-        case MCOND_EQ: return "jreq";
-        case MCOND_NE: return "jrne";
-        case MCOND_LT: return "jrslt";
-        case MCOND_GE: return "jrsge";
-        case MCOND_GT: return "jrsgt";
-        case MCOND_LE: return "jrsle";
-        case MCOND_CC: return "jrult";
-        case MCOND_CS: return "jruge";
-        case MCOND_HI: return "jrugt";
-        case MCOND_LS: return "jrule";
-        case MCOND_MI: return "jrmi";
-        case MCOND_PL: return "jrpl";
-        case MCOND_VS: return "jrv";
-        case MCOND_VC: return "jrnv";
-        case MCOND_P:  return "jreq";
-        case MCOND_NP: return "jrne";
-    }
-    return "jreq";
-}
-
+/* Paired STM8 short conditional branch opcode & mnemonic table indexed by MCond. */
 typedef struct {
-    uint32_t last_idx;
-    uint32_t prev_idx;
-    bool     skip_last_jmp;
-    bool     invert_br;
-    uint32_t inv_tgt_blk;
-} Stm8TailPlan;
+    uint8_t     opc;
+    const char *mnem;
+} Stm8JrCc;
 
-/* Find the last two non-NOP instruction indices in a block. */
-static inline void stm8_find_tail_insts(const MBlock *blk,
-                                        uint32_t *out_last,
-                                        uint32_t *out_prev) {
-    uint32_t last_idx = UINT32_MAX;
-    uint32_t prev_idx = UINT32_MAX;
-    for (uint32_t j = blk->insts.len; j-- > 0u; ) {
-        if (blk->insts.data[j].op == MI_NOP) continue;
-        if (last_idx == UINT32_MAX) last_idx = j;
-        else { prev_idx = j; break; }
-    }
-    *out_last = last_idx;
-    *out_prev = prev_idx;
+static inline Stm8JrCc stm8_jr_cc(MCond cc) {
+    static const Stm8JrCc T[16] = {
+        [MCOND_EQ] = { 0x27u, "jreq"  }, [MCOND_NE] = { 0x26u, "jrne"  },
+        [MCOND_CS] = { 0x24u, "jruge" }, [MCOND_CC] = { 0x25u, "jrult" },
+        [MCOND_MI] = { 0x2Bu, "jrmi"  }, [MCOND_PL] = { 0x2Au, "jrpl"  },
+        [MCOND_VS] = { 0x29u, "jrv"   }, [MCOND_VC] = { 0x28u, "jrnv"  },
+        [MCOND_HI] = { 0x22u, "jrugt" }, [MCOND_LS] = { 0x23u, "jrule" },
+        [MCOND_GE] = { 0x2Eu, "jrsge" }, [MCOND_LT] = { 0x2Fu, "jrslt" },
+        [MCOND_GT] = { 0x2Cu, "jrsgt" }, [MCOND_LE] = { 0x2Du, "jrsle" },
+        [MCOND_P]  = { 0x27u, "jreq"  }, [MCOND_NP] = { 0x26u, "jrne"  },
+    };
+    return T[(uint32_t)cc & 15u];
 }
 
-/* Plan fallthrough JMP elision and conditional branch inversion skipping MI_NOPs. */
-static inline Stm8TailPlan stm8_plan_block_tail(const MBlock *blk,
-                                                const uint32_t *blk_redir,
-                                                uint32_t next_b,
-                                                uint32_t nb) {
-    Stm8TailPlan p;
-    p.last_idx      = UINT32_MAX;
-    p.prev_idx      = UINT32_MAX;
-    p.skip_last_jmp = false;
-    p.invert_br     = false;
-    p.inv_tgt_blk   = UINT32_MAX;
+static inline uint8_t stm8_jr_opcode(MCond cc)    { return stm8_jr_cc(cc).opc; }
+static inline const char *stm8_jr_mnem(MCond cc)  { return stm8_jr_cc(cc).mnem; }
 
-    stm8_find_tail_insts(blk, &p.last_idx, &p.prev_idx);
-    if (p.last_idx == UINT32_MAX || next_b >= nb) return p;
-
-    const MInst *last = &blk->insts.data[p.last_idx];
-    if (last->op != MI_AVR_JMP) return p;
-
-    uint32_t raw_fb = last->ops[0].u.block_id;
-    uint32_t f_b    = blk_redir ? blk_redir[raw_fb] : raw_fb;
-    if (f_b == next_b) {
-        p.skip_last_jmp = true;
-        return p;
-    }
-    if (p.prev_idx != UINT32_MAX) {
-        const MInst *prev = &blk->insts.data[p.prev_idx];
-        MOpcode pop = prev->op;
-        if (pop == MI_AVR_BR_CMP || pop == MI_AVR_BR_NZ || pop == MI_AVR_BR_Z) {
-            uint32_t t_op_idx = (pop == MI_AVR_BR_CMP) ? 3u : 1u;
-            uint32_t raw_tb   = prev->ops[t_op_idx].u.block_id;
-            uint32_t t_b      = blk_redir ? blk_redir[raw_tb] : raw_tb;
-            if (t_b == next_b) {
-                p.invert_br     = true;
-                p.inv_tgt_blk   = f_b;
-                p.skip_last_jmp = true;
-            }
-        }
-    }
-    return p;
-}
-
-/* Intra-block X-register, constant & symbol-address cache shared by asm & encode emitters. */
+/* Intra-block X-register, constant & symbol-address cache. */
 typedef struct {
     bool        x_has_reg;
     MPReg       x_reg;
@@ -217,58 +130,42 @@ static inline void stm8_cache_set_sym(Stm8Cache *st, MPReg r, const char *sym, i
     st->reg_sym_off[idx] = off;
 }
 
-/* Conservative upper-bound byte estimate per MIR instruction for short-branch safety. */
+/* Declarative upper-bound byte estimate per MIR instruction for short-branch safety. */
 static inline uint32_t stm8_est_inst_bytes(const MInst *ins) {
-    switch ((unsigned)ins->op) {
-        case MI_NOP:             return 0u;
-        case MI_AVR_RET:         return 1u;
-        case MI_AVR_TRAP:
-        case MI_AVR_JMP:
-        case MI_AVR_CALL:
-        case MI_AVR_ICALL:
-        case MI_AVR_PUSH:
-        case MI_AVR_POP:
-        case MI_AVR_IN_SP:
-        case MI_AVR_OUT_SP:      return 4u;
-        case MI_AVR_LI:
-        case MI_AVR_MOV:
-        case MI_COPY:
-        case MI_AVR_SYM_ADDR:
-        case MI_AVR_ADJ_SP:
-        case MI_AVR_ZEXT8:       return 6u;
-        case MI_AVR_SEXT8:       return 12u;
-        case MI_AVR_ADD:
-        case MI_AVR_SUB:
-        case MI_AVR_ADDI:        return 8u;
-        case MI_AVR_AND:
-        case MI_AVR_OR:
-        case MI_AVR_XOR:
-        case MI_AVR_ANDI:
-        case MI_AVR_ORI:
-        case MI_AVR_XORI:        return 12u;
-        case MI_AVR_LD:          return (ins->width == 1u && ins->is_signed) ? 16u : 10u;
-        case MI_AVR_ST:          return 12u;
-        case MI_AVR_BR_NZ:
-        case MI_AVR_BR_Z:        return 8u;
-        case MI_AVR_BR_CMP:      return 12u;
-        case MI_AVR_CMP_SET:     return 16u;
-        case MI_AVR_SELECT:      return 14u;
-        case MI_AVR_UDIV:        return 12u;
-        case MI_AVR_MUL:         return (ins->width == 1u) ? 10u : 34u;
-        case MI_AVR_MUL_WIDE:    return 104u;
-        case MI_AVR_SHLI:
-        case MI_AVR_SHRI:
-        case MI_AVR_SARI:        return 20u;
-        case MI_AVR_SHL:
-        case MI_AVR_SHR:
-        case MI_AVR_SAR:         return 20u;
-        case MI_AVR_SWITCH_TBL:  return 16u;
-        case MI_AVR_ATOMIC_LD:
-        case MI_AVR_ATOMIC_ST:   return 16u;
-        case MI_AVR_ATOMIC_RMW:  return 44u;
-        case MI_AVR_ATOMIC_CAS:  return 48u;
-        default:                 return 24u;
+    static const uint8_t SZ[MI_AVR_TRAP - MI_AVR_LI + 1u] = {
+        [MI_AVR_LI         - MI_AVR_LI] =   6u, [MI_AVR_MOV        - MI_AVR_LI] =   6u,
+        [MI_AVR_SYM_ADDR   - MI_AVR_LI] =   6u, [MI_AVR_LD         - MI_AVR_LI] =  10u,
+        [MI_AVR_ST         - MI_AVR_LI] =  12u, [MI_AVR_PUSH       - MI_AVR_LI] =   4u,
+        [MI_AVR_POP        - MI_AVR_LI] =   4u, [MI_AVR_IN_SP      - MI_AVR_LI] =   4u,
+        [MI_AVR_OUT_SP     - MI_AVR_LI] =   4u, [MI_AVR_ADJ_SP     - MI_AVR_LI] =   6u,
+        [MI_AVR_ADD        - MI_AVR_LI] =   8u, [MI_AVR_ADDI       - MI_AVR_LI] =   8u,
+        [MI_AVR_SUB        - MI_AVR_LI] =   8u, [MI_AVR_MUL        - MI_AVR_LI] =  34u,
+        [MI_AVR_MUL_WIDE   - MI_AVR_LI] = 104u, [MI_AVR_UDIV       - MI_AVR_LI] =  12u,
+        [MI_AVR_AND        - MI_AVR_LI] =  12u, [MI_AVR_ANDI       - MI_AVR_LI] =  12u,
+        [MI_AVR_OR         - MI_AVR_LI] =  12u, [MI_AVR_ORI        - MI_AVR_LI] =  12u,
+        [MI_AVR_XOR        - MI_AVR_LI] =  12u, [MI_AVR_XORI       - MI_AVR_LI] =  12u,
+        [MI_AVR_SHL        - MI_AVR_LI] =  20u, [MI_AVR_SHLI       - MI_AVR_LI] =  20u,
+        [MI_AVR_SHR        - MI_AVR_LI] =  20u, [MI_AVR_SHRI       - MI_AVR_LI] =  20u,
+        [MI_AVR_SAR        - MI_AVR_LI] =  20u, [MI_AVR_SARI       - MI_AVR_LI] =  20u,
+        [MI_AVR_SEXT8      - MI_AVR_LI] =  12u, [MI_AVR_ZEXT8      - MI_AVR_LI] =   6u,
+        [MI_AVR_CMP_SET    - MI_AVR_LI] =  16u, [MI_AVR_SELECT     - MI_AVR_LI] =  14u,
+        [MI_AVR_ATOMIC_LD  - MI_AVR_LI] =  16u, [MI_AVR_ATOMIC_ST  - MI_AVR_LI] =  16u,
+        [MI_AVR_ATOMIC_RMW - MI_AVR_LI] =  44u, [MI_AVR_ATOMIC_CAS - MI_AVR_LI] =  48u,
+        [MI_AVR_JMP        - MI_AVR_LI] =   4u, [MI_AVR_BR_NZ      - MI_AVR_LI] =   8u,
+        [MI_AVR_BR_Z       - MI_AVR_LI] =   8u, [MI_AVR_BR_CMP     - MI_AVR_LI] =  12u,
+        [MI_AVR_CALL       - MI_AVR_LI] =   4u, [MI_AVR_ICALL      - MI_AVR_LI] =   4u,
+        [MI_AVR_SWITCH_TBL - MI_AVR_LI] =  16u, [MI_AVR_RET        - MI_AVR_LI] =   1u,
+        [MI_AVR_TRAP       - MI_AVR_LI] =   4u,
+    };
+    if (ins->op == MI_NOP)  return 0u;
+    if (ins->op == MI_COPY) return 6u;
+    if (ins->op == MI_AVR_LD && ins->width == 1u && ins->is_signed) return 16u;
+    if (ins->op == MI_AVR_MUL && ins->width == 1u) return 10u;
+    if (ins->op >= MI_AVR_LI && ins->op <= MI_AVR_TRAP) {
+        uint8_t s = SZ[ins->op - MI_AVR_LI];
+        if (s != 0u) return s;
     }
+    return 24u;
 }
 
 #endif /* PIR_BACKEND_STM8_COMMON_H */

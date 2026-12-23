@@ -1412,52 +1412,129 @@ static bool slp_try_reduction_seeds(SlpCtx *ctx) {
     return false;
 }
 
+static bool slp_block_has_candidates(const PirFunction *fn, const PirBlock *blk,
+                                     bool *has_store_out, bool *has_red_out) {
+    uint32_t real_ninst = 0u;
+    uint32_t n_store = 0u;
+    uint32_t n_add = 0u;
+    uint32_t n_add64_both_val = 0u;
+    for (uint32_t p = 0u; p < blk->insts.len; ++p) {
+        const PirInst *ins = &fn->insts.data[blk->insts.data[p]];
+        if (pir_inst_is_dbg(ins)) continue;
+        real_ninst++;
+        if (ins->op == PIR_OP_STORE && (ins->flags & PIR_FLAG_VOLATILE) == 0u) {
+            n_store++;
+        } else if (ins->op == PIR_OP_ADD ||
+                   (ins->op == PIR_OP_FADD && (ins->flags & PIR_FLAG_FAST) != 0u)) {
+            n_add++;
+            if (ins->operand_count == 2u &&
+                ins->operands[0].kind == PIR_OPER_VAL &&
+                ins->operands[1].kind == PIR_OPER_VAL &&
+                ins->ty.kind == PIR_TYPE_SCALAR &&
+                (ins->ty.u.scalar == PIR_SCALAR_F64 || ins->ty.u.scalar == PIR_SCALAR_I64)) {
+                n_add64_both_val++;
+            }
+        }
+    }
+    if (real_ninst < 4u || real_ninst > 1024u) {
+        *has_store_out = false;
+        *has_red_out   = false;
+        return false;
+    }
+    *has_store_out = (n_store >= 2u);
+    *has_red_out   = (n_add >= 2u || n_add64_both_val >= 1u);
+    return *has_store_out || *has_red_out;
+}
+
+typedef struct {
+    int32_t  *val_def_pos;
+    uint32_t  val_def_cap;
+    uint32_t *use_cnt;
+    bool      use_cnt_valid;
+    bool     *pos_in_tree;
+    bool     *pos_replaced;
+    uint32_t  pos_cap;
+} SlpFnBufs;
+
 static bool slp_optimize_block(PirModule *mod, PirFunction *fn, const PirTargetSpec *target,
-                               PirBlockId bid) {
+                               PirBlockId bid, SlpFnBufs *bufs) {
     bool any = false;
     for (uint32_t iter = 0u; iter < 16u; ++iter) {
         const PirBlock *blk = &fn->blocks.data[bid];
+        bool has_store = false, has_red = false;
+        if (!slp_block_has_candidates(fn, blk, &has_store, &has_red)) break;
+
         uint32_t ninst = blk->insts.len;
-        uint32_t real_ninst = pir_block_non_dbg_count(fn, blk);
-        if (real_ninst < 4u || real_ninst > 1024u) break;
+        uint32_t nvals = fn->values.len;
+        if (nvals + 1u > bufs->val_def_cap) {
+            uint32_t new_cap = nvals + 1u;
+            int32_t *nv = (int32_t *)realloc(bufs->val_def_pos, new_cap * sizeof(int32_t));
+            if (!nv) abort();
+            for (uint32_t v = bufs->val_def_cap; v < new_cap; ++v) nv[v] = -1;
+            bufs->val_def_pos = nv;
+            bufs->val_def_cap = new_cap;
+        }
+        if (!bufs->use_cnt_valid) {
+            free(bufs->use_cnt);
+            bufs->use_cnt       = pir_fn_build_use_counts(fn);
+            bufs->use_cnt_valid = true;
+        }
+        if (ninst > bufs->pos_cap) {
+            free(bufs->pos_in_tree);
+            free(bufs->pos_replaced);
+            bufs->pos_in_tree  = (bool *)malloc(ninst * sizeof(bool));
+            bufs->pos_replaced = (bool *)malloc(ninst * sizeof(bool));
+            if (!bufs->pos_in_tree || !bufs->pos_replaced) abort();
+            bufs->pos_cap = ninst;
+        }
 
         SlpCtx ctx;
         memset(&ctx, 0, sizeof(ctx));
-        ctx.mod   = mod;
-        ctx.fn    = fn;
-        ctx.target = target;
-        ctx.bid   = bid;
-        ctx.ninst = ninst;
-        ctx.nvals = fn->values.len;
-        ctx.val_def_pos  = (int32_t *)malloc((ctx.nvals + 1u) * sizeof(int32_t));
-        ctx.use_cnt      = pir_fn_build_use_counts(fn);
-        ctx.pos_in_tree  = (bool *)calloc(ninst, sizeof(bool));
-        ctx.pos_replaced = (bool *)calloc(ninst, sizeof(bool));
-        if (!ctx.val_def_pos || !ctx.use_cnt || !ctx.pos_in_tree || !ctx.pos_replaced) abort();
+        ctx.mod          = mod;
+        ctx.fn           = fn;
+        ctx.target       = target;
+        ctx.bid          = bid;
+        ctx.ninst        = ninst;
+        ctx.nvals        = nvals;
+        ctx.val_def_pos  = bufs->val_def_pos;
+        ctx.use_cnt      = bufs->use_cnt;
+        ctx.pos_in_tree  = bufs->pos_in_tree;
+        ctx.pos_replaced = bufs->pos_replaced;
 
-        for (uint32_t v = 0u; v < ctx.nvals; ++v) ctx.val_def_pos[v] = -1;
         for (uint32_t p = 0u; p < ninst; ++p) {
             const PirInst *ins = &fn->insts.data[blk->insts.data[p]];
             for (uint32_t r = 0u; r < pir_inst_result_count(ins); ++r) {
                 PirValueId rv = pir_inst_result(ins, r);
-                if (rv != PIR_INVALID_ID && rv < ctx.nvals) {
+                if (rv != PIR_INVALID_ID && rv < nvals) {
                     ctx.val_def_pos[rv] = (int32_t)p;
                 }
             }
         }
 
-        bool changed = slp_try_store_seeds(&ctx);
-        if (!changed) {
+        bool changed = false;
+        if (has_store) {
+            changed = slp_try_store_seeds(&ctx);
+        }
+        if (!changed && has_red) {
             changed = slp_try_reduction_seeds(&ctx);
         }
 
-        free(ctx.val_def_pos);
-        free(ctx.use_cnt);
-        free(ctx.pos_in_tree);
-        free(ctx.pos_replaced);
-
-        if (!changed) break;
-        any = true;
+        if (changed) {
+            for (uint32_t v = 0u; v < bufs->val_def_cap; ++v) bufs->val_def_pos[v] = -1;
+            bufs->use_cnt_valid = false;
+            any = true;
+        } else {
+            for (uint32_t p = 0u; p < ninst; ++p) {
+                const PirInst *ins = &fn->insts.data[blk->insts.data[p]];
+                for (uint32_t r = 0u; r < pir_inst_result_count(ins); ++r) {
+                    PirValueId rv = pir_inst_result(ins, r);
+                    if (rv != PIR_INVALID_ID && rv < nvals) {
+                        bufs->val_def_pos[rv] = -1;
+                    }
+                }
+            }
+            break;
+        }
     }
     return any;
 }
@@ -1468,11 +1545,17 @@ bool pir_opt_slp_vec(PirModule *mod, PirFunction *fn, const PirTargetSpec *targe
     }
     if (fn->blocks.len == 0u || fn->values.len == 0u) return false;
 
+    SlpFnBufs bufs;
+    memset(&bufs, 0, sizeof(bufs));
     bool any = false;
     for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
-        if (slp_optimize_block(mod, fn, target, b)) {
+        if (slp_optimize_block(mod, fn, target, b, &bufs)) {
             any = true;
         }
     }
+    free(bufs.val_def_pos);
+    free(bufs.use_cnt);
+    free(bufs.pos_in_tree);
+    free(bufs.pos_replaced);
     return any;
 }

@@ -92,6 +92,10 @@ static void *arena_alloc_raw(PirArena *arena, size_t size, size_t align) {
     return ptr;
 }
 
+void *pir_arena_alloc_uninit(PirArena *arena, size_t size, size_t align) {
+    return arena_alloc_raw(arena, size, align);
+}
+
 void *pir_arena_alloc_aligned(PirArena *arena, size_t size, size_t align) {
     size_t zsize = (size == 0u) ? 1u : size;
     void  *ptr   = arena_alloc_raw(arena, zsize, align);
@@ -105,6 +109,14 @@ void *pir_arena_alloc_array(PirArena *arena, size_t count, size_t elem_size, siz
         abort();
     }
     return pir_arena_alloc_aligned(arena, count * elem_size, align);
+}
+
+void *pir_arena_alloc_array_uninit(PirArena *arena, size_t count, size_t elem_size, size_t align) {
+    if (elem_size != 0u && count > SIZE_MAX / elem_size) {
+        fprintf(stderr, "pirc: arena array allocation overflow (%zu * %zu)\n", count, elem_size);
+        abort();
+    }
+    return pir_arena_alloc_uninit(arena, count * elem_size, align);
 }
 
 typedef union {

@@ -30,6 +30,10 @@ typedef enum {
     MREG_CLASS_FP       /* Floating-point & SIMD vector registers */
 } MRegClass;
 
+static inline uint32_t mreg_num(MPReg r) {
+    return (r >= 32u) ? (uint32_t)(r - 32u) : (uint32_t)r;
+}
+
 /* ARM64 physical register numbering:
  *   0..30  : x0..x30  (w0..w30)
  *   31     : sp / xzr (special)
@@ -55,7 +59,7 @@ static inline bool a64_is_fp_preg(MPReg r) {
 }
 
 static inline uint32_t a64_reg_num(MPReg r) {
-    return (r >= 32u) ? (uint32_t)(r - 32u) : (uint32_t)r;
+    return mreg_num(r);
 }
 
 /* x86-64 physical register numbering:
@@ -102,7 +106,7 @@ static inline bool x64_is_fp_preg(MPReg r) {
 }
 
 static inline uint32_t x64_reg_num(MPReg r) {
-    return (r >= 32u) ? (uint32_t)(r - 32u) : (uint32_t)r;
+    return mreg_num(r);
 }
 
 /* RISC-V 32-bit (RV32IMAFD) physical register numbering:
@@ -148,7 +152,7 @@ static inline bool rv32_is_fp_preg(MPReg r) {
 }
 
 static inline uint32_t rv32_reg_num(MPReg r) {
-    return (r >= 32u) ? (uint32_t)(r - 32u) : (uint32_t)r;
+    return mreg_num(r);
 }
 
 /* PowerPC 32-bit Big-Endian (SysV SVR4) physical register numbering:
@@ -195,7 +199,7 @@ static inline bool ppc_is_fp_preg(MPReg r) {
 }
 
 static inline uint32_t ppc_reg_num(MPReg r) {
-    return (r >= 32u) ? (uint32_t)(r - 32u) : (uint32_t)r;
+    return mreg_num(r);
 }
 
 /* AVR 8-bit / 16-bit-pair physical register numbering:
@@ -397,7 +401,7 @@ static inline bool mips_is_fp_preg(MPReg r) {
 }
 
 static inline uint32_t mips_reg_num(MPReg r) {
-    return (r >= 32u) ? (uint32_t)(r - 32u) : (uint32_t)r;
+    return mreg_num(r);
 }
 
 /* IBM s390x (SystemZ z13, 64-bit Big-Endian) physical register numbering:
@@ -434,7 +438,7 @@ static inline bool s390_is_fp_preg(MPReg r) {
 }
 
 static inline uint32_t s390_reg_num(MPReg r) {
-    return (r >= 32u) ? (uint32_t)(r - 32u) : (uint32_t)r;
+    return mreg_num(r);
 }
 
 /* Xtensa (32-bit LE, Call0 ABI, soft-float) physical register numbering:
@@ -687,7 +691,7 @@ static inline uint32_t s390_reg_num(MPReg r) {
 #define T2_SCRATCH_FP2  T2_D(15u)
 
 static inline uint32_t t2_reg_num(MPReg r) {
-    return (r >= 32u) ? (uint32_t)(r - 32u) : (uint32_t)r;
+    return mreg_num(r);
 }
 
 static inline uint32_t t2_s_lo(MPReg d) {
@@ -696,10 +700,6 @@ static inline uint32_t t2_s_lo(MPReg d) {
 
 static inline uint32_t t2_s_hi(MPReg d) {
     return t2_reg_num(d) * 2u + 1u;
-}
-
-static inline uint32_t mreg_num(MPReg r) {
-    return (r >= 32u) ? (uint32_t)(r - 32u) : (uint32_t)r;
 }
 
 /* =========================================================================
@@ -1487,6 +1487,34 @@ typedef enum {
     MI_VEC_ABI_COPY         /* dst_v or src_v (aux_id = fixed ABI vec reg 0..31, aux_width = 0:abi->v / 1:v->abi) */
 } MOpcode;
 
+static inline bool mopcode_is_uncond_jmp(MOpcode op) {
+    return op == MI_A64_B || op == MI_X64_JMP || op == MI_RV32_J ||
+           op == MI_PPC_B || op == MI_AVR_JMP || op == MI_T2_B;
+}
+
+static inline bool mopcode_is_ret(MOpcode op) {
+    return op == MI_A64_RET || op == MI_X64_RET || op == MI_RV32_RET ||
+           op == MI_PPC_RET || op == MI_AVR_RET || op == MI_T2_RET ||
+           op == MI_A64_TAIL_B || op == MI_A64_TAIL_BR ||
+           op == MI_X64_TAIL_JMP || op == MI_X64_TAIL_JMP_IND;
+}
+
+static inline bool mopcode_is_trap(MOpcode op) {
+    return op == MI_A64_UDF || op == MI_X64_UD2 || op == MI_RV32_UNIMP ||
+           op == MI_PPC_TRAP || op == MI_AVR_TRAP || op == MI_T2_TRAP;
+}
+
+static inline bool mopcode_is_switch_tbl(MOpcode op) {
+    return op == MI_A64_SWITCH_TBL || op == MI_X64_SWITCH_TBL ||
+           op == MI_RV32_SWITCH_TBL || op == MI_PPC_SWITCH_TBL ||
+           op == MI_AVR_SWITCH_TBL || op == MI_T2_SWITCH_TBL;
+}
+
+static inline bool mopcode_is_uncond_term(MOpcode op) {
+    return mopcode_is_uncond_jmp(op) || mopcode_is_ret(op) ||
+           mopcode_is_trap(op) || mopcode_is_switch_tbl(op);
+}
+
 /* =========================================================================
  * 3. Operands, Parallel Copies, Stack Slots, Jump Tables, Instructions
  * ========================================================================= */
@@ -1679,6 +1707,12 @@ uint32_t mfunc_add_vec_shuf_mask(MFunc *mf, const uint8_t *bytes, uint8_t nbytes
 void     mfunc_add_dbg_var(MFunc *mf, MVarBinding binding);
 void     mfunc_add_edge(MFunc *mf, uint32_t from_blk, uint32_t to_blk);
 void     mblock_push(MBlock *blk, MInst inst);
+
+/* Build cycle-safe, path-compressed trampoline block redirection table.
+ * When jmp_op == MI_NOP, matches any unconditional jump (mopcode_is_uncond_jmp).
+ * When skip_nops is true, ignores MI_NOP instructions when identifying single-jump blocks. */
+void     mfunc_build_blk_redir(const MFunc *mf, MOpcode jmp_op, bool skip_nops,
+                               uint32_t **out_redir);
 
 /* Operand & Instruction constructors */
 MInst    minst_make(MOpcode op, uint8_t width, uint32_t loc_idx);

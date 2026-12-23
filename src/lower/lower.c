@@ -752,6 +752,52 @@ PirBlockId pir_lower_split_block_tail(PirModule *mod, PirFunction *fn, PirBlockI
     return cont_b;
 }
 
+bool pir_ptr_add_const_offset(const PirInst *pa, int64_t *out_off) {
+    if (pa->op != PIR_OP_PTR_ADD || pa->operand_count != 2u ||
+        pa->operands[0].kind != PIR_OPER_VAL ||
+        pa->operands[1].kind != PIR_OPER_IMM_INT) {
+        return false;
+    }
+    uint32_t bits = pir_scalar_int_bits(pa->ty);
+    if (bits == 0u || bits > 64u) return false;
+    uint64_t raw = pa->operands[1].u.imm_int.is_negative
+                   ? (UINT64_C(0) - pa->operands[1].u.imm_int.lo)
+                   : pa->operands[1].u.imm_int.lo;
+    *out_off = pir_sext_bits(raw, bits);
+    return true;
+}
+
+PirValueId pir_lower_emit_vec_lane_build(PirModule *mod, PirFunction *fn, PirBlockId b,
+                                         PirInstIdVec *out, PirType vty, PirType ety,
+                                         PirValueId cur_v, PirValueId lane_v,
+                                         uint32_t lane, uint32_t total_lanes,
+                                         PirValueId final_dst, uint32_t ln, uint32_t lc) {
+    PirValueId dst = (lane + 1u == total_lanes)
+                     ? final_dst
+                     : pir_fn_new_val(mod, fn, "vb", vty, b, PIR_INVALID_ID, 0u);
+    if (lane == 0u) {
+        return pir_lower_emit_un(mod, fn, b, out, PIR_OP_SPLAT, vty,
+                                 pir_op_val(lane_v, ety), ln, lc, dst);
+    }
+    PirInst ins = pir_make_inst(PIR_OP_INSERT, vty, ln, lc);
+    ins.imm_u64 = lane;
+    ins.operand_count = 2u; ins.operands = pir_alloc_ops(mod, 2u);
+    ins.operands[0] = pir_op_val(cur_v, vty);
+    ins.operands[1] = pir_op_val(lane_v, ety);
+    ins.results[0]  = dst;
+    pir_fn_append_inst(fn, out, ins);
+    return dst;
+}
+
+uint32_t pir_lower_clamp_offset_align(uint32_t base_al, uint64_t off, uint32_t want_al) {
+    uint32_t al = want_al > 0u ? want_al : 1u;
+    if (base_al > 0u && base_al < al) al = base_al;
+    while (al > 1u && (off % al) != 0u) {
+        al >>= 1u;
+    }
+    return al;
+}
+
 /* =========================================================================
  * Master Lowering Orchestrator (Strict Order per PIR.md §6.2)
  * ========================================================================= */
@@ -800,6 +846,14 @@ static void pir_sanitize_dbg_insts(PirModule *mod) {
         }
         free(val_defined);
     }
+}
+
+static void maybe_sanitize_dbg(PirModule *mod) {
+#ifdef PIR_VERIFY_ALL
+    pir_sanitize_dbg_insts(mod);
+#else
+    (void)mod;
+#endif
 }
 
 static bool maybe_verify(const PirModule *mod, PirVerifyMode mode,
@@ -1012,12 +1066,24 @@ bool pir_lower_iptr(PirModule *mod, const PirTargetSpec *target, PirDiag *diag) 
     (void)diag;
     PirScalarType ptr_int = pir_ptr_int_scalar(target->ptr_bytes);
 
+    bool agg_changed = false;
     for (uint32_t i = 0u; i < mod->agg_types.len; ++i) {
         PirAggDef *a = &mod->agg_types.data[i];
-        a->elem_type = map_iptr_type(a->elem_type, ptr_int);
-        for (uint32_t f = 0u; f < a->field_count; ++f) {
-            a->fields[f] = map_iptr_type(a->fields[f], ptr_int);
+        PirType new_elem = map_iptr_type(a->elem_type, ptr_int);
+        if (!pir_type_eq(new_elem, a->elem_type)) {
+            a->elem_type = new_elem;
+            agg_changed = true;
         }
+        for (uint32_t f = 0u; f < a->field_count; ++f) {
+            PirType new_f = map_iptr_type(a->fields[f], ptr_int);
+            if (!pir_type_eq(new_f, a->fields[f])) {
+                a->fields[f] = new_f;
+                agg_changed = true;
+            }
+        }
+    }
+    if (agg_changed) {
+        pir_layout_cache_invalidate(mod);
     }
     for (uint32_t i = 0u; i < mod->sigs.len; ++i) {
         PirSigDef *s = &mod->sigs.data[i];
@@ -1066,8 +1132,25 @@ bool pir_lower_iptr(PirModule *mod, const PirTargetSpec *target, PirDiag *diag) 
         /* Lower HIR-only icvt_s / icvt_u and fold identity zext/sext/trunc once iptr resolves. */
         PIR_VEC(PirAliasPair) aliases = {0};
         for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+            uint32_t old_len = fn->blocks.data[b].insts.len;
+            bool blk_needs = false;
+            for (uint32_t j = 0u; j < old_len; ++j) {
+                const PirInst *ins = &fn->insts.data[fn->blocks.data[b].insts.data[j]];
+                if ((ins->op == PIR_OP_ICVT_S || ins->op == PIR_OP_ICVT_U) &&
+                    ins->operand_count == 1u) {
+                    blk_needs = true;
+                    break;
+                }
+                if ((ins->op == PIR_OP_ZEXT || ins->op == PIR_OP_SEXT || ins->op == PIR_OP_TRUNC) &&
+                    ins->operand_count == 1u && pir_type_eq(ins->ty, ins->operands[0].type)) {
+                    blk_needs = true;
+                    break;
+                }
+            }
+            if (!blk_needs) continue;
             PirInstIdVec out = {0};
-            for (uint32_t j = 0u; j < fn->blocks.data[b].insts.len; ++j) {
+            pir_inst_vec_reserve(&out, old_len);
+            for (uint32_t j = 0u; j < old_len; ++j) {
                 PirInstId iid = fn->blocks.data[b].insts.data[j];
                 PirInst *ins = &fn->insts.data[iid];
                 if ((ins->op == PIR_OP_ICVT_S || ins->op == PIR_OP_ICVT_U) &&
@@ -1686,6 +1769,8 @@ static bool pir_lower_tailcalls(PirModule *mod, const PirTargetSpec *target, Pir
 }
 
 bool pir_lower_module_ex(PirModule *mod, const PirTargetSpec *target, int opt_level, PirDiag *diag) {
+    pir_layout_cache_ensure(mod);
+
     /* Pass 0: Resolve portable iptr -> target i16/i32/i64 before layout/ABI/lowering. */
     if (!pir_lower_iptr(mod, target, diag)) return false;
 
@@ -1721,32 +1806,29 @@ bool pir_lower_module_ex(PirModule *mod, const PirTargetSpec *target, int opt_le
     if (!maybe_verify(mod, PIR_VERIFY_MID, target, diag)) return false;
 
     if (!pir_legalize_f16(mod, target, diag))     return false;
-    pir_sanitize_dbg_insts(mod);
+    maybe_sanitize_dbg(mod);
     if (!maybe_verify(mod, PIR_VERIFY_MID, target, diag)) return false;
 
     if (!pir_legalize_i128(mod, target, diag))    return false;
-    pir_sanitize_dbg_insts(mod);
+    maybe_sanitize_dbg(mod);
     if (!maybe_verify(mod, PIR_VERIFY_MID, target, diag)) return false;
 
     if (!pir_legalize_simd(mod, target, diag))    return false;
-    pir_sanitize_dbg_insts(mod);
+    maybe_sanitize_dbg(mod);
     if (!maybe_verify(mod, PIR_VERIFY_MID, target, diag)) return false;
 
     if (!pir_legalize_optional_ops(mod, target, diag)) return false;
-#ifdef PIR_VERIFY_ALL
     if (!maybe_verify(mod, PIR_VERIFY_MID, target, diag)) return false;
-#endif
 
     if (!pir_legalize_soft_float(mod, target, diag))   return false;
-    pir_sanitize_dbg_insts(mod);
-#ifdef PIR_VERIFY_ALL
+    maybe_sanitize_dbg(mod);
     if (!maybe_verify(mod, PIR_VERIFY_MID, target, diag)) return false;
-#endif
 
     /* Pre-i64 optimization on 32-bit targets at -O2/-O3: promote i64 allocas and fold
      * 64-bit array bounds/range checks (e.g. Ada/Algol 68 descriptors and counted loop IVs)
      * BEFORE pir_legalize_i64 splits every i64 value into (lo, hi) i32 pairs. */
     if (opt_level >= 2 && target->caps.max_int_bits == 32u) {
+        pir_sanitize_dbg_insts(mod);
         PirTargetSpec pre_i64_t = *target;
         pre_i64_t.caps.max_int_bits = 64u;
         pre_i64_t.caps.has_ovf_ops  = true;
@@ -1812,27 +1894,25 @@ bool pir_lower_module_ex(PirModule *mod, const PirTargetSpec *target, int opt_le
                 }
             }
         }
-        pir_sanitize_dbg_insts(mod);
-#ifdef PIR_VERIFY_ALL
+        maybe_sanitize_dbg(mod);
         if (!maybe_verify(mod, PIR_VERIFY_MID, target, diag)) return false;
-#endif
     }
 
     if (!pir_legalize_i64(mod, target, diag))          return false;
     if (!target->caps.has_trap_arith && !pir_legalize_optional_ops(mod, target, diag)) return false;
-    pir_sanitize_dbg_insts(mod);
-#ifdef PIR_VERIFY_ALL
-    if (target->caps.max_int_bits >= 32u || target->caps.max_int_bits == 0u) {
-        if (!pir_verify_module(mod, PIR_VERIFY_LIR, target, diag)) return false;
-    } else {
-        if (!maybe_verify(mod, PIR_VERIFY_MID, target, diag)) return false;
+    maybe_sanitize_dbg(mod);
+    if (!maybe_verify(mod,
+                      (target->caps.max_int_bits >= 32u || target->caps.max_int_bits == 0u)
+                          ? PIR_VERIFY_LIR : PIR_VERIFY_MID,
+                      target, diag)) {
+        return false;
     }
-#endif
 
     /* Pre-i32 inlining & cleanup AFTER i64 legalization so i64 soft-float/math helpers
      * reflect their real code size (avoiding 64 KiB MCU ROM overflow) while small i32 helpers
      * like rotr32 still inline cleanly before i32 legalization! */
     if (opt_level >= 2 && target->caps.max_int_bits > 0u && target->caps.max_int_bits <= 16u) {
+        pir_sanitize_dbg_insts(mod);
         pir_opt_inline(mod, target);
         for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
             PirFunction *fn = &mod->funcs.data[fi];
@@ -1842,18 +1922,14 @@ bool pir_lower_module_ex(PirModule *mod, const PirTargetSpec *target, int opt_le
             pir_opt_gvn(mod, fn, target, true);
             pir_opt_dce(mod, fn);
         }
-        pir_sanitize_dbg_insts(mod);
-#ifdef PIR_VERIFY_ALL
+        maybe_sanitize_dbg(mod);
         if (!maybe_verify(mod, PIR_VERIFY_MID, target, diag)) return false;
-#endif
     }
 
     if (!pir_legalize_i32(mod, target, diag))          return false;
     if (!target->caps.has_trap_arith && !pir_legalize_optional_ops(mod, target, diag)) return false;
-    pir_sanitize_dbg_insts(mod);
-#ifdef PIR_VERIFY_ALL
-    if (!pir_verify_module(mod, PIR_VERIFY_LIR, target, diag)) return false;
-#endif
+    maybe_sanitize_dbg(mod);
+    if (!maybe_verify(mod, PIR_VERIFY_LIR, target, diag)) return false;
 
     if (!pir_legalize_overaligned_allocas(mod, target, diag)) return false;
     pir_sanitize_dbg_insts(mod);

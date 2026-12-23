@@ -352,6 +352,7 @@ bool  pir_ld_check_urange(PirLdCtx *ctx, const PirLdObj *obj,
 /* Global symbol table management */
 uint32_t     pir_ld_global_find(const PirLdCtx *ctx, const char *name);
 uint32_t     pir_ld_global_get_or_add(PirLdCtx *ctx, const char *name);
+uint32_t     pir_ld_find_entry_global(const PirLdCtx *ctx, bool defined_only);
 PirLdGlobal *pir_ld_define_linker_sym(PirLdCtx *ctx, const char *name, uint64_t val, bool provide_only);
 void         pir_ld_finalize_global_addrs(PirLdCtx *ctx, bool update_insec_vaddr);
 

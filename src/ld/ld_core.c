@@ -559,47 +559,52 @@ static const char *ld_resolve_wrap_undef(const PirLdCtx *ctx, const char *name, 
     return name;
 }
 
+static char *ld_make_imp_name(const char *sym_name) {
+    size_t slen = strlen(sym_name);
+    char *imp_n = (char *)malloc(6u + slen + 1u);
+    if (!imp_n) abort();
+    memcpy(imp_n, "__imp_", 6u);
+    memcpy(imp_n + 6u, sym_name, slen + 1u);
+    return imp_n;
+}
+
+static void ld_add_dll_import_pair(PirLdCtx *ctx, uint32_t dylib_idx,
+                                   const char *sym_name, const char *ext_name,
+                                   uint16_t hint, bool by_ordinal, bool is_data,
+                                   bool update_globals) {
+    char *imp_n = ld_make_imp_name(sym_name);
+    pir_ld_add_dylib_export(ctx, sym_name, dylib_idx, hint, by_ordinal, is_data);
+    pir_ld_add_dylib_export(ctx, imp_n,    dylib_idx, hint, by_ordinal, true);
+
+    if (update_globals) {
+        const char *en = ext_name ? ext_name : sym_name;
+        const char *names[2] = { sym_name, imp_n };
+        bool data_flags[2]   = { is_data, true };
+        for (int k = 0; k < 2; ++k) {
+            uint32_t gi = pir_ld_global_get_or_add(ctx, names[k]);
+            PirLdGlobal *g = &ctx->globals[gi];
+            if (g->state == LD_G_UNDEF) {
+                g->state          = LD_G_DYLIB;
+                g->dylib_idx      = dylib_idx;
+                g->import_name    = pir_ld_strdup(en);
+                g->import_hint    = hint;
+                g->import_by_ord  = by_ordinal;
+                g->import_is_data = data_flags[k];
+                if (k == 0) g->is_func = !is_data;
+            }
+        }
+    }
+    free(imp_n);
+}
+
 bool pir_ld_register_obj_symbols(PirLdCtx *ctx, uint32_t obj_idx) {
     PirLdObj *obj = &ctx->objs[obj_idx];
 
     /* Special case: COFF short import library member */
     if (obj->is_import_stub && obj->imp_dll && obj->imp_sym) {
         uint32_t dylib_idx = pir_ld_add_dylib(ctx, obj->imp_dll, 0u, 0u);
-        const char *ext_name = obj->imp_ext_name ? obj->imp_ext_name : obj->imp_sym;
-        /* Register both direct symbol (foo) and __imp_foo */
-        pir_ld_add_dylib_export(ctx, obj->imp_sym, dylib_idx, obj->imp_hint,
-                                obj->imp_by_ordinal, obj->imp_is_data);
-        size_t slen = strlen(obj->imp_sym);
-        char *imp_n = (char *)malloc(6u + slen + 1u);
-        if (!imp_n) abort();
-        memcpy(imp_n, "__imp_", 6u);
-        memcpy(imp_n + 6u, obj->imp_sym, slen + 1u);
-        pir_ld_add_dylib_export(ctx, imp_n, dylib_idx, obj->imp_hint,
-                                obj->imp_by_ordinal, true);
-
-        /* Also update already-referenced global entries directly */
-        uint32_t gi = pir_ld_global_get_or_add(ctx, obj->imp_sym);
-        PirLdGlobal *g = &ctx->globals[gi];
-        if (g->state == LD_G_UNDEF) {
-            g->state          = LD_G_DYLIB;
-            g->dylib_idx      = dylib_idx;
-            g->import_name    = pir_ld_strdup(ext_name);
-            g->import_hint    = obj->imp_hint;
-            g->import_by_ord  = obj->imp_by_ordinal;
-            g->import_is_data = obj->imp_is_data;
-            g->is_func        = !obj->imp_is_data;
-        }
-        uint32_t gi2 = pir_ld_global_get_or_add(ctx, imp_n);
-        PirLdGlobal *g2 = &ctx->globals[gi2];
-        if (g2->state == LD_G_UNDEF) {
-            g2->state          = LD_G_DYLIB;
-            g2->dylib_idx      = dylib_idx;
-            g2->import_name    = pir_ld_strdup(ext_name);
-            g2->import_hint    = obj->imp_hint;
-            g2->import_by_ord  = obj->imp_by_ordinal;
-            g2->import_is_data = true;
-        }
-        free(imp_n);
+        ld_add_dll_import_pair(ctx, dylib_idx, obj->imp_sym, obj->imp_ext_name,
+                               obj->imp_hint, obj->imp_by_ordinal, obj->imp_is_data, true);
         return true;
     }
 
@@ -1023,11 +1028,7 @@ static bool load_archive(PirLdCtx *ctx, const char *path, uint8_t *raw, size_t r
             if (parsed) {
                 if (tmp_obj.is_import_stub && tmp_obj.imp_sym) {
                     ar_add_sym(ar, tmp_obj.imp_sym, m);
-                    size_t slen = strlen(tmp_obj.imp_sym);
-                    char *impn = (char *)malloc(6u + slen + 1u);
-                    if (!impn) abort();
-                    memcpy(impn, "__imp_", 6u);
-                    memcpy(impn + 6u, tmp_obj.imp_sym, slen + 1u);
+                    char *impn = ld_make_imp_name(tmp_obj.imp_sym);
                     ar_add_sym(ar, impn, m);
                     free(impn);
                 } else {
@@ -1100,14 +1101,8 @@ bool pir_ld_resolve_dylib_symbols(PirLdCtx *ctx) {
     /* Register explicit --dll-import=dll:sym entries first */
     for (uint32_t i = 0u; i < ctx->dll_import_len; ++i) {
         uint32_t didx = pir_ld_add_dylib(ctx, ctx->dll_imports[i].dll_name, 0u, 0u);
-        pir_ld_add_dylib_export(ctx, ctx->dll_imports[i].sym_name, didx, 0u, false, false);
-        size_t slen = strlen(ctx->dll_imports[i].sym_name);
-        char *imp_n = (char *)malloc(6u + slen + 1u);
-        if (!imp_n) abort();
-        memcpy(imp_n, "__imp_", 6u);
-        memcpy(imp_n + 6u, ctx->dll_imports[i].sym_name, slen + 1u);
-        pir_ld_add_dylib_export(ctx, imp_n, didx, 0u, false, true);
-        free(imp_n);
+        ld_add_dll_import_pair(ctx, didx, ctx->dll_imports[i].sym_name, NULL,
+                               0u, false, false, false);
     }
 
     for (uint32_t i = 0u; i < ctx->global_len; ++i) {
@@ -1258,6 +1253,22 @@ static bool ld_streq_ci(const char *a, const char *b) {
 }
 
 static bool parse_pe_subsystem(const char *s, uint16_t *out) {
+    static const struct { const char *name; uint16_t val; } SUBSYSTEMS[] = {
+        { "gui",                     PE_SUBSYSTEM_WINDOWS_GUI },
+        { "windows",                 PE_SUBSYSTEM_WINDOWS_GUI },
+        { "cui",                     PE_SUBSYSTEM_WINDOWS_CUI },
+        { "console",                 PE_SUBSYSTEM_WINDOWS_CUI },
+        { "efi_application",         PE_SUBSYSTEM_EFI_APPLICATION },
+        { "efi-application",         PE_SUBSYSTEM_EFI_APPLICATION },
+        { "efi_app",                 PE_SUBSYSTEM_EFI_APPLICATION },
+        { "efi-app",                 PE_SUBSYSTEM_EFI_APPLICATION },
+        { "efi_boot_service_driver", PE_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER },
+        { "efi-boot-service-driver", PE_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER },
+        { "efi_runtime_driver",      PE_SUBSYSTEM_EFI_RUNTIME_DRIVER },
+        { "efi-runtime-driver",      PE_SUBSYSTEM_EFI_RUNTIME_DRIVER },
+        { "efi_rom",                 PE_SUBSYSTEM_EFI_ROM },
+        { "efi-rom",                 PE_SUBSYSTEM_EFI_ROM },
+    };
     if (!s || !s[0]) return false;
     char buf[64];
     const char *comma = strchr(s, ',');
@@ -1266,55 +1277,85 @@ static bool parse_pe_subsystem(const char *s, uint16_t *out) {
     memcpy(buf, s, len);
     buf[len] = '\0';
 
-    if (ld_streq_ci(buf, "gui") || ld_streq_ci(buf, "windows")) {
-        *out = PE_SUBSYSTEM_WINDOWS_GUI;
-        return true;
-    }
-    if (ld_streq_ci(buf, "cui") || ld_streq_ci(buf, "console")) {
-        *out = PE_SUBSYSTEM_WINDOWS_CUI;
-        return true;
-    }
-    if (ld_streq_ci(buf, "efi_application") || ld_streq_ci(buf, "efi-application") ||
-        ld_streq_ci(buf, "efi_app") || ld_streq_ci(buf, "efi-app")) {
-        *out = PE_SUBSYSTEM_EFI_APPLICATION;
-        return true;
-    }
-    if (ld_streq_ci(buf, "efi_boot_service_driver") || ld_streq_ci(buf, "efi-boot-service-driver")) {
-        *out = PE_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER;
-        return true;
-    }
-    if (ld_streq_ci(buf, "efi_runtime_driver") || ld_streq_ci(buf, "efi-runtime-driver")) {
-        *out = PE_SUBSYSTEM_EFI_RUNTIME_DRIVER;
-        return true;
-    }
-    if (ld_streq_ci(buf, "efi_rom") || ld_streq_ci(buf, "efi-rom")) {
-        *out = PE_SUBSYSTEM_EFI_ROM;
-        return true;
+    for (size_t i = 0u; i < sizeof(SUBSYSTEMS) / sizeof(SUBSYSTEMS[0]); ++i) {
+        if (ld_streq_ci(buf, SUBSYSTEMS[i].name)) {
+            *out = SUBSYSTEMS[i].val;
+            return true;
+        }
     }
     return false;
 }
 
+static bool entry_state_ok(const PirLdGlobal *g, bool defined_only) {
+    return defined_only ? (g->state == LD_G_DEFINED) : (g->state != LD_G_UNDEF);
+}
+
+uint32_t pir_ld_find_entry_global(const PirLdCtx *ctx, bool defined_only) {
+    if (ctx->entry_name) {
+        uint32_t gi = pir_ld_global_find(ctx, ctx->entry_name);
+        if (gi != UINT32_MAX && entry_state_ok(&ctx->globals[gi], defined_only)) {
+            return gi;
+        }
+        if (ctx->fmt == LD_FMT_MACHO && ctx->entry_name[0] != '_') {
+            size_t elen = strlen(ctx->entry_name);
+            char *tmp = (char *)malloc(elen + 2u);
+            if (!tmp) abort();
+            tmp[0] = '_';
+            memcpy(tmp + 1u, ctx->entry_name, elen + 1u);
+            gi = pir_ld_global_find(ctx, tmp);
+            free(tmp);
+            if (gi != UINT32_MAX && entry_state_ok(&ctx->globals[gi], defined_only)) {
+                return gi;
+            }
+        }
+        return UINT32_MAX;
+    }
+
+    static const char *const MACHO_ENTRIES[] = { "_main" };
+    static const char *const PE_ENTRIES[]    = { "mainCRTStartup", "main", "_start", "WinMainCRTStartup" };
+    static const char *const EFI_ENTRIES[]   = { "efi_main", "EfiMain", "_start", "main" };
+    static const char *const ELF_ENTRIES[]   = { "_start", "main" };
+
+    const char *const *cands = ELF_ENTRIES;
+    size_t ncands = sizeof(ELF_ENTRIES) / sizeof(ELF_ENTRIES[0]);
+    if (ctx->fmt == LD_FMT_MACHO) {
+        cands  = MACHO_ENTRIES;
+        ncands = sizeof(MACHO_ENTRIES) / sizeof(MACHO_ENTRIES[0]);
+    } else if (ctx->fmt == LD_FMT_PE) {
+        cands  = pe_subsystem_is_efi(ctx->pe_subsystem) ? EFI_ENTRIES : PE_ENTRIES;
+        ncands = 4u;
+    }
+    for (size_t k = 0u; k < ncands; ++k) {
+        uint32_t gi = pir_ld_global_find(ctx, cands[k]);
+        if (gi != UINT32_MAX && entry_state_ok(&ctx->globals[gi], defined_only)) {
+            return gi;
+        }
+    }
+    return UINT32_MAX;
+}
+
 static bool is_gc_root_section(const PirLdCtx *ctx, const PirLdObj *obj, const PirLdInSec *s) {
+    static const char *const EXACT[] = {
+        ".text.boot", ".vectors", ".isr_vector", ".multiboot",
+        ".text.vectors", ".init", ".fini",
+    };
+    static const char *const PREFIX[] = {
+        ".text.startup", ".init_array", ".fini_array", ".preinit_array",
+        ".ctors", ".dtors", ".note",
+    };
     if ((s->flags & LD_SEC_ALLOC) == 0u || (s->flags & LD_SEC_DISCARD)) return false;
     if (s->flags & (LD_SEC_INIT_ARRAY | LD_SEC_FINI_ARRAY | LD_SEC_TLS | LD_SEC_TLV_VARS)) return true;
     if (obj->fmt == LD_FMT_MACHO && ((s->fmt_flags & MACHO_S_ATTR_NO_DEAD_STRIP) != 0u)) return true;
     const char *n = s->name;
     if (!n) return false;
     if (ctx->script && pir_ld_script_sec_is_kept(ctx->script, n)) return true;
-    return strcmp(n, ".text.boot") == 0 ||
-           strcmp(n, ".vectors") == 0 ||
-           strcmp(n, ".isr_vector") == 0 ||
-           strcmp(n, ".multiboot") == 0 ||
-           strcmp(n, ".text.vectors") == 0 ||
-           strncmp(n, ".text.startup", 13u) == 0 ||
-           strcmp(n, ".init") == 0 ||
-           strcmp(n, ".fini") == 0 ||
-           strncmp(n, ".init_array", 11u) == 0 ||
-           strncmp(n, ".fini_array", 11u) == 0 ||
-           strncmp(n, ".preinit_array", 14u) == 0 ||
-           strncmp(n, ".ctors", 6u) == 0 ||
-           strncmp(n, ".dtors", 6u) == 0 ||
-           strncmp(n, ".note", 5u) == 0;
+    for (size_t i = 0u; i < sizeof(EXACT) / sizeof(EXACT[0]); ++i) {
+        if (strcmp(n, EXACT[i]) == 0) return true;
+    }
+    for (size_t i = 0u; i < sizeof(PREFIX) / sizeof(PREFIX[0]); ++i) {
+        if (strncmp(n, PREFIX[i], strlen(PREFIX[i])) == 0) return true;
+    }
+    return false;
 }
 
 void pir_ld_gc_sections(PirLdCtx *ctx) {
@@ -1354,47 +1395,10 @@ void pir_ld_gc_sections(PirLdCtx *ctx) {
     }                                                                                 \
 } while (0)
 
-    /* Seed format-aware entry symbol(s) */
-    if (ctx->entry_name) {
-        uint32_t egi = pir_ld_global_find(ctx, ctx->entry_name);
-        if (egi == UINT32_MAX && ctx->fmt == LD_FMT_MACHO && ctx->entry_name[0] != '_') {
-            size_t elen = strlen(ctx->entry_name);
-            char *tmp = (char *)malloc(elen + 2u);
-            if (!tmp) abort();
-            tmp[0] = '_';
-            memcpy(tmp + 1u, ctx->entry_name, elen + 1u);
-            egi = pir_ld_global_find(ctx, tmp);
-            free(tmp);
-        }
-        if (egi != UINT32_MAX && ctx->globals[egi].state == LD_G_DEFINED) {
-            GC_MARK(ctx->globals[egi].obj_idx, ctx->globals[egi].sec_idx);
-        }
-    } else if (ctx->fmt == LD_FMT_MACHO) {
-        uint32_t egi = pir_ld_global_find(ctx, "_main");
-        if (egi != UINT32_MAX && ctx->globals[egi].state == LD_G_DEFINED) {
-            GC_MARK(ctx->globals[egi].obj_idx, ctx->globals[egi].sec_idx);
-        }
-    } else if (ctx->fmt == LD_FMT_PE) {
-        static const char *const PE_ENTRIES[]  = { "mainCRTStartup", "main", "_start", "WinMainCRTStartup" };
-        static const char *const EFI_ENTRIES[] = { "efi_main", "EfiMain", "_start", "main" };
-        const char *const *entries = pe_subsystem_is_efi(ctx->pe_subsystem) ? EFI_ENTRIES : PE_ENTRIES;
-        for (size_t k = 0u; k < 4u; ++k) {
-            uint32_t egi = pir_ld_global_find(ctx, entries[k]);
-            if (egi != UINT32_MAX && ctx->globals[egi].state == LD_G_DEFINED) {
-                GC_MARK(ctx->globals[egi].obj_idx, ctx->globals[egi].sec_idx);
-                break;
-            }
-        }
-    } else {
-        uint32_t egi = pir_ld_global_find(ctx, "_start");
-        if (egi != UINT32_MAX && ctx->globals[egi].state == LD_G_DEFINED) {
-            GC_MARK(ctx->globals[egi].obj_idx, ctx->globals[egi].sec_idx);
-        } else {
-            uint32_t mgi = pir_ld_global_find(ctx, "main");
-            if (mgi != UINT32_MAX && ctx->globals[mgi].state == LD_G_DEFINED) {
-                GC_MARK(ctx->globals[mgi].obj_idx, ctx->globals[mgi].sec_idx);
-            }
-        }
+    /* Seed format-aware entry symbol */
+    uint32_t egi = pir_ld_find_entry_global(ctx, true);
+    if (egi != UINT32_MAX) {
+        GC_MARK(ctx->globals[egi].obj_idx, ctx->globals[egi].sec_idx);
     }
 
     /* Seed root sections (startup, vectors, init/fini arrays, TLS, KEEP(...)) */

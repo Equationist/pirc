@@ -620,4 +620,71 @@ static inline uint32_t rv64_max_inst_words(const MInst *ins) {
     }
 }
 
+/* ---- Shared RVV 1.0 Binop / Compare Descriptor Tables ---- */
+
+typedef struct {
+    const char *mnem;
+    uint8_t     f6;
+    uint8_t     f3;
+} Rv64VecBinopDesc;
+
+static inline Rv64VecBinopDesc rv64_vec_binop_desc(MOpcode op) {
+    switch ((unsigned)op) {
+        case MI_VEC_ADD:  return (Rv64VecBinopDesc){ "vadd.vv",  0x00u, 0u };
+        case MI_VEC_SUB:  return (Rv64VecBinopDesc){ "vsub.vv",  0x02u, 0u };
+        case MI_VEC_MUL:  return (Rv64VecBinopDesc){ "vmul.vv",  0x25u, 2u };
+        case MI_VEC_SHL:  return (Rv64VecBinopDesc){ "vsll.vv",  0x25u, 0u };
+        case MI_VEC_SHR:  return (Rv64VecBinopDesc){ "vsrl.vv",  0x28u, 0u };
+        case MI_VEC_SAR:  return (Rv64VecBinopDesc){ "vsra.vv",  0x29u, 0u };
+        case MI_VEC_FADD: return (Rv64VecBinopDesc){ "vfadd.vv", 0x00u, 1u };
+        case MI_VEC_FSUB: return (Rv64VecBinopDesc){ "vfsub.vv", 0x02u, 1u };
+        case MI_VEC_FMUL: return (Rv64VecBinopDesc){ "vfmul.vv", 0x24u, 1u };
+        default:          return (Rv64VecBinopDesc){ "vfdiv.vv", 0x20u, 1u };
+    }
+}
+
+typedef struct {
+    const char *mnem;
+    uint8_t     f6;
+    bool        swap;
+    bool        inv;
+} Rv64VecCmpDesc;
+
+static inline Rv64VecCmpDesc rv64_vec_icmp_desc(MCond cc) {
+    switch ((unsigned)cc) {
+        case MCOND_EQ: return (Rv64VecCmpDesc){ "vmseq.vv",  0x18u, false, false };
+        case MCOND_NE: return (Rv64VecCmpDesc){ "vmsne.vv",  0x19u, false, false };
+        case MCOND_LT: return (Rv64VecCmpDesc){ "vmslt.vv",  0x1Bu, false, false };
+        case MCOND_LE: return (Rv64VecCmpDesc){ "vmsle.vv",  0x1Du, false, false };
+        case MCOND_GT: return (Rv64VecCmpDesc){ "vmslt.vv",  0x1Bu, true,  false };
+        case MCOND_GE: return (Rv64VecCmpDesc){ "vmsle.vv",  0x1Du, true,  false };
+        case MCOND_CC: return (Rv64VecCmpDesc){ "vmsltu.vv", 0x1Au, false, false };
+        case MCOND_LS: return (Rv64VecCmpDesc){ "vmsleu.vv", 0x1Cu, false, false };
+        case MCOND_HI: return (Rv64VecCmpDesc){ "vmsltu.vv", 0x1Au, true,  false };
+        case MCOND_CS: return (Rv64VecCmpDesc){ "vmsleu.vv", 0x1Cu, true,  false };
+        default:       return (Rv64VecCmpDesc){ "vmseq.vv",  0x18u, false, false };
+    }
+}
+
+static inline Rv64VecCmpDesc rv64_vec_fcmp_desc(MCond cc, bool unord) {
+    if (!unord) {
+        switch ((unsigned)cc) {
+            case MCOND_EQ: return (Rv64VecCmpDesc){ "vmfeq.vv", 0x18u, false, false };
+            case MCOND_LT: return (Rv64VecCmpDesc){ "vmflt.vv", 0x1Bu, false, false };
+            case MCOND_LE: return (Rv64VecCmpDesc){ "vmfle.vv", 0x19u, false, false };
+            case MCOND_GT: return (Rv64VecCmpDesc){ "vmflt.vv", 0x1Bu, true,  false };
+            case MCOND_GE: return (Rv64VecCmpDesc){ "vmfle.vv", 0x19u, true,  false };
+            default:       return (Rv64VecCmpDesc){ "vmfeq.vv", 0x18u, false, false };
+        }
+    }
+    switch ((unsigned)cc) {
+        case MCOND_NE: return (Rv64VecCmpDesc){ "vmfne.vv", 0x1Cu, false, false };
+        case MCOND_LT: return (Rv64VecCmpDesc){ "vmfle.vv", 0x19u, true,  true  }; /* !OGE */
+        case MCOND_LE: return (Rv64VecCmpDesc){ "vmflt.vv", 0x1Bu, true,  true  }; /* !OGT */
+        case MCOND_GT: return (Rv64VecCmpDesc){ "vmfle.vv", 0x19u, false, true  }; /* !OLE */
+        case MCOND_GE: return (Rv64VecCmpDesc){ "vmflt.vv", 0x1Bu, false, true  }; /* !OLT */
+        default:       return (Rv64VecCmpDesc){ "vmfne.vv", 0x1Cu, false, false };
+    }
+}
+
 #endif /* PIR_BACKEND_RV64_INTERNAL_H */

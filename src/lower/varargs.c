@@ -556,6 +556,47 @@ static void rewrite_valist_param_decls(PirModule *mod, const PirTargetSpec *targ
     }
 }
 
+static bool call_has_valist_byval(const PirModule *mod, const PirInst *ins,
+                                  const bool *fn_has_vl, const bool *sig_has_vl,
+                                  const PirParamDecl **out_params, uint32_t *out_pcount) {
+    const PirParamDecl *cal_params = NULL;
+    uint32_t cal_pcount = 0u;
+    bool has_any = false;
+    if (ins->op != PIR_OP_CALL && ins->op != PIR_OP_CALL_INDIRECT) {
+        return false;
+    }
+    if (ins->sig_id < mod->sigs.len) {
+        const PirSigDef *sig = &mod->sigs.data[ins->sig_id];
+        cal_params = sig->params;
+        cal_pcount = sig->param_count;
+        has_any = sig_has_vl[ins->sig_id];
+    } else if (ins->op == PIR_OP_CALL && ins->operands[0].kind == PIR_OPER_SYM &&
+               ins->operands[0].u.sym.is_func) {
+        const PirFunction *cal = &mod->funcs.data[ins->operands[0].u.sym.id];
+        cal_params = cal->params;
+        cal_pcount = cal->param_count;
+        has_any = fn_has_vl[ins->operands[0].u.sym.id];
+    }
+    if (!has_any) {
+        for (uint32_t k = 1u; k < ins->operand_count; ++k) {
+            if (ins->operands[k].call_abi == PIR_PARAM_BYVAL &&
+                is_valist_type(ins->operands[k].call_abi_type)) {
+                has_any = true;
+                break;
+            }
+        }
+    }
+    if (out_params) *out_params = cal_params;
+    if (out_pcount) *out_pcount = cal_pcount;
+    return has_any;
+}
+
+static bool inst_is_va_lower_op(const PirInst *ins) {
+    return (ins->op == PIR_OP_ALLOCA && is_valist_type(ins->aux_type)) ||
+           ins->op == PIR_OP_VA_COPY || ins->op == PIR_OP_VA_END ||
+           ins->op == PIR_OP_VA_ARG  || ins->op == PIR_OP_VA_ARG_BUF;
+}
+
 bool pir_lower_varargs(PirModule *mod, const PirTargetSpec *target, PirDiag *diag) {
     (void)diag;
     bool is_sysv_x64    = (target->arch == PIR_ARCH_X86_64 && !pir_os_is_win_abi(target->os));
@@ -583,36 +624,38 @@ bool pir_lower_varargs(PirModule *mod, const PirTargetSpec *target, PirDiag *dia
     for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
         PirFunction *fn = &mod->funcs.data[fi];
         if (!fn->is_defined) continue;
+        bool fn_needs = false;
+        for (uint32_t i = 0u; i < fn->insts.len; ++i) {
+            if (call_has_valist_byval(mod, &fn->insts.data[i],
+                                      fn_has_valist_byval, sig_has_valist_byval,
+                                      NULL, NULL)) {
+                fn_needs = true;
+                break;
+            }
+        }
+        if (!fn_needs) continue;
         for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+            uint32_t old_len = fn->blocks.data[b].insts.len;
+            bool blk_needs = false;
+            for (uint32_t j = 0u; j < old_len; ++j) {
+                if (call_has_valist_byval(mod, &fn->insts.data[fn->blocks.data[b].insts.data[j]],
+                                          fn_has_valist_byval, sig_has_valist_byval,
+                                          NULL, NULL)) {
+                    blk_needs = true;
+                    break;
+                }
+            }
+            if (!blk_needs) continue;
             PirInstIdVec out = {0};
-            for (uint32_t j = 0u; j < fn->blocks.data[b].insts.len; ++j) {
+            pir_inst_vec_reserve(&out, old_len);
+            for (uint32_t j = 0u; j < old_len; ++j) {
                 PirInstId iid = fn->blocks.data[b].insts.data[j];
                 PirInst copy  = fn->insts.data[iid];
                 const PirParamDecl *cal_params = NULL;
                 uint32_t cal_pcount = 0u;
-                bool has_any = false;
-                if ((copy.op == PIR_OP_CALL || copy.op == PIR_OP_CALL_INDIRECT) &&
-                    copy.sig_id < mod->sigs.len) {
-                    const PirSigDef *sig = &mod->sigs.data[copy.sig_id];
-                    cal_params = sig->params;
-                    cal_pcount = sig->param_count;
-                    has_any = sig_has_valist_byval[copy.sig_id];
-                } else if (copy.op == PIR_OP_CALL && copy.operands[0].kind == PIR_OPER_SYM &&
-                           copy.operands[0].u.sym.is_func) {
-                    const PirFunction *cal = &mod->funcs.data[copy.operands[0].u.sym.id];
-                    cal_params = cal->params;
-                    cal_pcount = cal->param_count;
-                    has_any = fn_has_valist_byval[copy.operands[0].u.sym.id];
-                }
-                if ((copy.op == PIR_OP_CALL || copy.op == PIR_OP_CALL_INDIRECT) && !has_any) {
-                    for (uint32_t k = 1u; k < copy.operand_count; ++k) {
-                        if (copy.operands[k].call_abi == PIR_PARAM_BYVAL &&
-                            is_valist_type(copy.operands[k].call_abi_type)) {
-                            has_any = true;
-                            break;
-                        }
-                    }
-                }
+                bool has_any = call_has_valist_byval(mod, &copy,
+                                                     fn_has_valist_byval, sig_has_valist_byval,
+                                                     &cal_params, &cal_pcount);
                 if (has_any) {
                     PirOperand *nops = pir_alloc_ops(mod, copy.operand_count);
                     memcpy(nops, copy.operands, copy.operand_count * sizeof(PirOperand));
@@ -684,8 +727,10 @@ bool pir_lower_varargs(PirModule *mod, const PirTargetSpec *target, PirDiag *dia
                 }
             }
             if (!has_ov) continue;
+            uint32_t old_len = fn->blocks.data[b].insts.len;
             PirInstIdVec out = {0};
-            for (uint32_t j = 0u; j < fn->blocks.data[b].insts.len; ++j) {
+            pir_inst_vec_reserve(&out, old_len);
+            for (uint32_t j = 0u; j < old_len; ++j) {
                 PirInstId iid = fn->blocks.data[b].insts.data[j];
                 PirInst copy  = fn->insts.data[iid];
                 bool do_split = false;
@@ -733,11 +778,31 @@ bool pir_lower_varargs(PirModule *mod, const PirTargetSpec *target, PirDiag *dia
         PirFunction *fn = &mod->funcs.data[fi];
         if (!fn->is_defined) continue;
 
+        bool fn_has_va = false;
+        for (uint32_t i = 0u; i < fn->insts.len; ++i) {
+            if (inst_is_va_lower_op(&fn->insts.data[i])) {
+                fn_has_va = true;
+                break;
+            }
+        }
+        if (!fn_has_va) continue;
+
         /* Loop over blocks; note block splitting appends cont_blk which we continue scanning! */
         for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+            uint32_t old_len = fn->blocks.data[b].insts.len;
+            bool blk_has_va = false;
+            for (uint32_t j = 0u; j < old_len; ++j) {
+                if (inst_is_va_lower_op(&fn->insts.data[fn->blocks.data[b].insts.data[j]])) {
+                    blk_has_va = true;
+                    break;
+                }
+            }
+            if (!blk_has_va) continue;
+
             PirInstIdVec out = {0};
+            pir_inst_vec_reserve(&out, old_len);
             bool split = false;
-            for (uint32_t j = 0u; j < fn->blocks.data[b].insts.len; ++j) {
+            for (uint32_t j = 0u; j < old_len; ++j) {
                 PirInstId iid = fn->blocks.data[b].insts.data[j];
                 PirInst copy  = fn->insts.data[iid];
 
