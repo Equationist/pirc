@@ -29,6 +29,7 @@ package Cg_Expr is
       Packed_Word_B   : Natural := 0;
       Has_Static_Len1 : Boolean := False;
       Static_Len1     : Integer_64 := 0;
+      Is_Fresh_Tmp    : Boolean := False;
       Rec_Ptr         : Unbounded_String;
       Rec_Type        : TREE := (0, 0, 0);
    end record;
@@ -164,7 +165,8 @@ package Cg_Expr is
       Dst_Firsts   : Str_Array_4 := (others => Null_Unbounded_String);
       Dst_Lasts    : Str_Array_4 := (others => Null_Unbounded_String);
       Exact_Bounds : Boolean := False;
-      Max_Align    : Natural := 8);
+      Max_Align    : Natural := 8;
+      No_Alias     : Boolean := False);
 
    -- Elaborate subtype/type constraints & pre-evaluate record component non-discriminant constraints (LRM 3.2.1/3.7.2)
    procedure Emit_Type_Elab_Checks
@@ -258,7 +260,8 @@ package Cg_Expr is
       Src         : Expr_Val;
       Dst_Type    : TREE;
       Max_Align   : Natural := 8;
-      Dst_Bit_Off : String := "");
+      Dst_Bit_Off : String := "";
+      No_Alias    : Boolean := False);
 
    -- Canonical bit-packed pragma Pack Boolean array helpers (LSB-first, 1 bit per element)
    function Emit_Bit_Load

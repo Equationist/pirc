@@ -662,7 +662,8 @@ package body Cg_Stmt is
       Has_Bounds : Boolean := False;
       Firsts     : Str_Array_4 := (others => Null_Unbounded_String);
       Lasts      : Str_Array_4 := (others => Null_Unbounded_String);
-      ND_In      : Natural := 0)
+      ND_In      : Natural := 0;
+      No_Alias   : Boolean := False)
    is
       ND     : Natural;
       EvalT  : TREE;
@@ -693,7 +694,7 @@ package body Cg_Stmt is
          Tgt.Reg := To_Unbounded_String (Dst_Ptr);
       end if;
       Emit_Array_Length_Check (Ctx, Tgt, Src, ND);
-      Emit_Copy_Composite (Ctx, Dst_Ptr, Src, Ada_T);
+      Emit_Copy_Composite (Ctx, Dst_Ptr, Src, Ada_T, No_Alias => No_Alias);
    end Emit_Constrained_Array_Slide_Copy;
 
    -- =========================================================================
@@ -2655,7 +2656,7 @@ package body Cg_Stmt is
                end loop;
                Emit_Array_Byte_Size_I64 (Ctx, LFs, LLs, ND, ESz, Tot64, Byt, Is_Bit_Packed => DTI.Is_Bit_Packed);
                Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", To_String (Byt) & ", " & Img (EAl), "ptr", Buf_U);
-               Emit_Init_Composite (Ctx, To_String (Buf_U), LHS.Ada_Type, RHS_Node, LFs, LLs);
+               Emit_Init_Composite (Ctx, To_String (Buf_U), LHS.Ada_Type, RHS_Node, LFs, LLs, No_Alias => True);
                RHS.Kind          := EK_Slice;
                RHS.Reg           := Buf_U;
                RHS.Pir_Type      := To_Unbounded_String ("ptr");
@@ -2665,6 +2666,7 @@ package body Cg_Stmt is
                RHS.First_Regs    := LFs;
                RHS.Last_Regs     := LLs;
                RHS.Is_Bit_Packed := DTI.Is_Bit_Packed;
+               RHS.Is_Fresh_Tmp  := True;
             end;
          elsif KIND (RHS_Node) = DN_AGGREGATE
            and then DTI.Kind = TK_Constrained_Array and then DTI.Is_Dynamic
@@ -2847,7 +2849,7 @@ package body Cg_Stmt is
                   Emit_Array_Byte_Size_I64 (Ctx, Firsts, Lasts, ND, ESz, Tot64, Byt, Is_Bit_Packed => RTI.Is_Bit_Packed);
                   Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", To_String (Byt) & ", " & Img (EAl), "ptr", SS_Ptr);
                end;
-               Emit_Init_Composite (Ctx, To_String (SS_Ptr), Ctx.Cur_Ret_Type, Unw_Exp, Firsts, Lasts);
+               Emit_Init_Composite (Ctx, To_String (SS_Ptr), Ctx.Cur_Ret_Type, Unw_Exp, Firsts, Lasts, No_Alias => True);
                Release_Agg_Pass1_Cache (Ctx, Ret_Tmp_Rng_Keys, Ret_Tmp_Exp_Keys);
             else
                -- General array expression: evaluate, check/slide if constrained return type, allocate on SS, copy!
@@ -2874,7 +2876,7 @@ package body Cg_Stmt is
                   end if;
                   Emit_Array_Byte_Size_I64 (Ctx, Firsts, Lasts, ND, ESz, Tot64, Byt, Is_Bit_Packed => RTI.Is_Bit_Packed);
                   Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", To_String (Byt) & ", " & Img (EAl), "ptr", SS_Ptr);
-                  Emit_Copy_Composite (Ctx, To_String (SS_Ptr), Src, Ctx.Cur_Ret_Type);
+                  Emit_Copy_Composite (Ctx, To_String (SS_Ptr), Src, Ctx.Cur_Ret_Type, No_Alias => True);
                end;
             end if;
 
@@ -2898,9 +2900,9 @@ package body Cg_Stmt is
               and then Is_Named_No_Others_Agg (Unw_E, Max_Int (1, Min_Int (Ret_TI.NDims, Max_Array_Dims)))
             then
                -- LRM 5.8(4) & 5.2.1(2): slide named array aggregate without `others` into static return array
-               Emit_Constrained_Array_Slide_Copy (Ctx, To_String (Ctx.Cur_Ret_Ptr), Ret_T, Ret_TI, Exp);
+               Emit_Constrained_Array_Slide_Copy (Ctx, To_String (Ctx.Cur_Ret_Ptr), Ret_T, Ret_TI, Exp, No_Alias => True);
             else
-               Emit_Init_Composite (Ctx, To_String (Ctx.Cur_Ret_Ptr), Ret_T, Exp);
+               Emit_Init_Composite (Ctx, To_String (Ctx.Cur_Ret_Ptr), Ret_T, Exp, No_Alias => True);
                if Ret_TI.Kind = TK_Record then
                   Emit_Discriminant_Check (Ctx, To_String (Ctx.Cur_Ret_Ptr), Ret_T, Is_Access => False);
                end if;

@@ -1313,13 +1313,16 @@ package body Cg_Expr_Composite is
       Src         : Expr_Val;
       Dst_Type    : TREE;
       Max_Align   : Natural := 8;
-      Dst_Bit_Off : String := "")
+      Dst_Bit_Off : String := "";
+      No_Alias    : Boolean := False)
    is
-      DTI     : constant Type_Info := Get_Type_Info (Ctx, Dst_Type);
-      Src_Al  : constant Natural := Natural (Sel_Int (Src.Align > 0, Integer (Src.Align), Integer (Max_Align)));
-      Cl_Al   : constant Natural := Max_Nat (1, Min_Nat (Min_Nat (Max_Nat (1, DTI.Align), Max_Align), Src_Al));
-      St_Tot  : Integer_64 := 0;
-      St_Ok   : Boolean := False;
+      DTI        : constant Type_Info := Get_Type_Info (Ctx, Dst_Type);
+      Src_Al     : constant Natural := Natural (Sel_Int (Src.Align > 0, Integer (Src.Align), Integer (Max_Align)));
+      Cl_Al      : constant Natural := Max_Nat (1, Min_Nat (Min_Nat (Max_Nat (1, DTI.Align), Max_Align), Src_Al));
+      Use_Memcpy : constant Boolean := No_Alias or else Src.Is_Fresh_Tmp;
+      Copy_Op    : constant String := Sel_Str (Use_Memcpy, "memcpy", "memmove");
+      St_Tot     : Integer_64 := 0;
+      St_Ok      : Boolean := False;
    begin
       if DTI.Kind = TK_Constrained_Array and then not DTI.Is_Dynamic then
          -- Static null constrained array (Last < First) has padded Byte_Size > 0; never read/write past bounds!
@@ -1366,14 +1369,14 @@ package body Cg_Expr_Composite is
             end if;
             Emit_Packed_Bit_Copy
               (Ctx, Dst_Ptr, Dst_Bit_Off, To_String (Src.Reg), To_String (Src.Bit_Idx_Reg),
-               To_String (Tot64), May_Alias => True);
+               To_String (Tot64), May_Alias => not Use_Memcpy);
             return;
          end;
       end if;
       if DTI.Kind = TK_Record or else (DTI.Kind = TK_Constrained_Array and then not DTI.Is_Dynamic) then
          if DTI.Byte_Size > 0 then
             Emit_Inst (Ctx.E,
-              "memmove " & Dst_Ptr & ", " & To_String (Src.Reg) & ", " &
+              Copy_Op & " " & Dst_Ptr & ", " & To_String (Src.Reg) & ", " &
               Img (DTI.Byte_Size) & ", align " & Img (Cl_Al));
          end if;
          -- Recursively deep-copy any embedded dynamic constrained array fields (@__ada_arr_desc)
@@ -1397,7 +1400,7 @@ package body Cg_Expr_Composite is
                Get_Array_Dim_Bounds (Ctx, Src, D_Idx, SF (D_Idx), SL (D_Idx));
             end loop;
             Emit_Array_Byte_Size_I64 (Ctx, SF, SL, ND, ESz, Tot64, Byt, Is_Bit_Packed => DTI.Is_Bit_Packed);
-            Emit_Inst (Ctx.E, "memmove " & Dst_Ptr & ", " & To_String (Src.Reg) & ", " & To_String (Byt) & ", align " & Img (Mem_Al));
+            Emit_Inst (Ctx.E, Copy_Op & " " & Dst_Ptr & ", " & To_String (Src.Reg) & ", " & To_String (Byt) & ", align " & Img (Mem_Al));
             -- Deep-copy any embedded dynamic constrained array components in each copied element!
             if Is_DE or else Type_Has_Dyn_Arr (Ctx, DTI.Elem_Type) then
                declare
@@ -2486,7 +2489,8 @@ package body Cg_Expr_Composite is
       Dst_Firsts   : Str_Array_4 := (others => Null_Unbounded_String);
       Dst_Lasts    : Str_Array_4 := (others => Null_Unbounded_String);
       Exact_Bounds : Boolean := False;
-      Max_Align    : Natural := 8)
+      Max_Align    : Natural := 8;
+      No_Alias     : Boolean := False)
    is
       DTI : constant Type_Info := Get_Type_Info (Ctx, Dst_Type);
    begin
@@ -2512,10 +2516,10 @@ package body Cg_Expr_Composite is
                begin
                   Cg_Expr_Arrays.Emit_Constrained_Array_Check (Ctx, Dst_Type, DTI, Src, Exact_Bounds => Exact_Bounds,
                     Dst_Firsts => Dst_Firsts, Dst_Lasts => Dst_Lasts);
-                  Emit_Copy_Composite (Ctx, Dst_Ptr, Src, Dst_Type, Max_Align => Max_Align);
+                  Emit_Copy_Composite (Ctx, Dst_Ptr, Src, Dst_Type, Max_Align => Max_Align, No_Alias => No_Alias);
                end;
             else
-               Emit_Init_Composite (Ctx, Dst_Ptr, Dst_Type, D (AS_EXP, Init_Node), Dst_Firsts, Dst_Lasts, Exact_Bounds => True, Max_Align => Max_Align);
+               Emit_Init_Composite (Ctx, Dst_Ptr, Dst_Type, D (AS_EXP, Init_Node), Dst_Firsts, Dst_Lasts, Exact_Bounds => True, Max_Align => Max_Align, No_Alias => No_Alias);
                if not Is_Void_Tree (Qual_T) and then QTI.Kind = TK_Record then
                   Emit_Discriminant_Check (Ctx, Dst_Ptr, Qual_T, Is_Access => False);
                end if;
@@ -2536,11 +2540,11 @@ package body Cg_Expr_Composite is
             begin
                Cg_Expr_Arrays.Emit_Constrained_Array_Check (Ctx, Dst_Type, DTI, Src, Exact_Bounds => Exact_Bounds,
                  Dst_Firsts => Dst_Firsts, Dst_Lasts => Dst_Lasts);
-               Emit_Copy_Composite (Ctx, Dst_Ptr, Src, Dst_Type, Max_Align => Max_Align);
+               Emit_Copy_Composite (Ctx, Dst_Ptr, Src, Dst_Type, Max_Align => Max_Align, No_Alias => No_Alias);
             end;
             return;
          end if;
-         Emit_Init_Composite (Ctx, Dst_Ptr, Dst_Type, D (AS_EXP, Init_Node), Dst_Firsts, Dst_Lasts, Exact_Bounds => Exact_Bounds, Max_Align => Max_Align);
+         Emit_Init_Composite (Ctx, Dst_Ptr, Dst_Type, D (AS_EXP, Init_Node), Dst_Firsts, Dst_Lasts, Exact_Bounds => Exact_Bounds, Max_Align => Max_Align, No_Alias => No_Alias);
          return;
       end if;
 
@@ -2561,7 +2565,7 @@ package body Cg_Expr_Composite is
             Cg_Expr_Arrays.Emit_Constrained_Array_Check (Ctx, Dst_Type, DTI, Src, Exact_Bounds => Exact_Bounds,
               Dst_Firsts => Dst_Firsts, Dst_Lasts => Dst_Lasts);
          end if;
-         Emit_Copy_Composite (Ctx, Dst_Ptr, Src, Dst_Type, Max_Align => Max_Align);
+         Emit_Copy_Composite (Ctx, Dst_Ptr, Src, Dst_Type, Max_Align => Max_Align, No_Alias => No_Alias);
       end;
    end Emit_Init_Composite;
 

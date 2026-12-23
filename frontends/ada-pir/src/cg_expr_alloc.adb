@@ -10,6 +10,20 @@ with Cg_Expr_Checks;
 
 package body Cg_Expr_Alloc is
 
+   function Alloc_Type_Contains_Task (Ctx : Context; Raw_T : TREE) return Boolean is
+      function Res_T (T : TREE) return TREE is
+      begin
+         return Subst_Resolve_Type (Ctx, T);
+      end Res_T;
+      function Bas_T (T : TREE) return TREE is
+      begin
+         return Subst_Base_Type (Ctx, T);
+      end Bas_T;
+      function Check_Task is new Type_Contains_Task_Generic (Resolve_T => Res_T, Base_T => Bas_T);
+   begin
+      return Check_Task (Raw_T);
+   end Alloc_Type_Contains_Task;
+
    function Emit_Clamp_Alloc_Size_I64
      (Ctx       : Context;
       Bytes_Reg : String;
@@ -440,7 +454,7 @@ package body Cg_Expr_Alloc is
                   end if;
                   Emit_Array_Byte_Size_I64 (Ctx, Firsts, Lasts, ND, ESz, Tot64, Byt, Is_Bit_Packed => BTI.Is_Bit_Packed);
                   Emit_Acc_Alloc (Emit_Clamp_Alloc_Size_I64 (Ctx, To_String (Byt), EAl, "qa"), Data_Ptr);
-                  Emit_Copy_Composite (Ctx, To_String (Data_Ptr), Src, Base_Arr);
+                  Emit_Copy_Composite (Ctx, To_String (Data_Ptr), Src, Base_Arr, No_Alias => True);
                end;
             else
                -- DN_SUBTYPE_ALLOCATOR for array: evaluate bounds from Alloc_T's SM_INDEX_SUBTYPE_S
@@ -485,13 +499,17 @@ package body Cg_Expr_Alloc is
                   Emit_Acc_Alloc (Emit_Clamp_Alloc_Size_I64 (Ctx, To_String (Byt), EAl, "sa"), Data_Ptr);
                   -- Default-initialize & activate elements for unconstrained array of tasks/records/access/arrays (c85006e!)
                   if Elem_Needs_Default_Init (Ctx, BTI.Elem_Type, ETI) then
-                     declare
-                        G : Alloc_Master_Guard;
-                     begin
-                        Begin_Alloc_Master_Guard (G);
+                     if Alloc_Type_Contains_Task (Ctx, BTI.Elem_Type) then
+                        declare
+                           G : Alloc_Master_Guard;
+                        begin
+                           Begin_Alloc_Master_Guard (G);
+                           Emit_Default_Init_Array_Loop (Ctx, To_String (Data_Ptr), To_String (Tot64), BTI.Elem_Type, ETI);
+                           End_Alloc_Master_Guard (G);
+                        end;
+                     else
                         Emit_Default_Init_Array_Loop (Ctx, To_String (Data_Ptr), To_String (Tot64), BTI.Elem_Type, ETI);
-                        End_Alloc_Master_Guard (G);
-                     end;
+                     end if;
                   end if;
                end;
             end if;
@@ -548,14 +566,18 @@ package body Cg_Expr_Alloc is
                      Emit_Inst (Ctx.E, "memcpy " & To_String (Ptr_R) & ", " & To_String (Tmp_B) & ", " & To_String (AlB) & ", align " & Img (EAl));
                   end;
                elsif Elem_Needs_Default_Init (Ctx, DTI.Elem_Type, ETI) then
-                  declare
-                     G : Alloc_Master_Guard;
-                  begin
-                     Emit_Acc_Alloc (To_String (AlB), Ptr_R, Align => EAl);
-                     Begin_Alloc_Master_Guard (G);
+                  Emit_Acc_Alloc (To_String (AlB), Ptr_R, Align => EAl);
+                  if Alloc_Type_Contains_Task (Ctx, DTI.Elem_Type) then
+                     declare
+                        G : Alloc_Master_Guard;
+                     begin
+                        Begin_Alloc_Master_Guard (G);
+                        Emit_Default_Init_Array_Loop (Ctx, To_String (Ptr_R), To_String (Tot64), DTI.Elem_Type, ETI);
+                        End_Alloc_Master_Guard (G);
+                     end;
+                  else
                      Emit_Default_Init_Array_Loop (Ctx, To_String (Ptr_R), To_String (Tot64), DTI.Elem_Type, ETI);
-                     End_Alloc_Master_Guard (G);
-                  end;
+                  end if;
                else
                   Emit_Acc_Alloc (To_String (AlB), Ptr_R, Align => EAl);
                end if;
@@ -603,7 +625,7 @@ package body Cg_Expr_Alloc is
                else
                   Emit_Acc_Alloc (Img (Max_Nat (1, DesTI.Byte_Size)), Ptr_R, Align => DesTI.Align);
                end if;
-               Emit_Copy_Composite (Ctx, To_String (Ptr_R), Src, Des_T);
+               Emit_Copy_Composite (Ctx, To_String (Ptr_R), Src, Des_T, No_Alias => True);
             end;
          else
          if K = DN_QUALIFIED_ALLOCATOR then
@@ -636,19 +658,27 @@ package body Cg_Expr_Alloc is
                   end;
                else
                   declare
-                     Sz_B  : constant Natural := Max_Nat (1, DTI.Byte_Size);
-                     Al_B  : constant Natural := Max_Nat (1, DTI.Align);
-                     Big_Q : Boolean := False;
-                     Tmp_P : Unbounded_String;
-                     SS_Mk : Unbounded_String;
+                     Sz_B     : constant Natural := Max_Nat (1, DTI.Byte_Size);
+                     Al_B     : constant Natural := Max_Nat (1, DTI.Align);
+                     Use_Pool : constant Boolean := Resolve_Storage_Pool_Info (Ctx, ET).Found;
+                     Big_Q    : Boolean := False;
+                     Tmp_P    : Unbounded_String;
+                     SS_Mk    : Unbounded_String;
                   begin
-                     Emit_Temp_Buffer_Begin (Ctx, Img (Sz_B), Al_B, Sz_B, Tmp_P, SS_Mk, Big_Q);
-                     Emit_Init_Composite (Ctx, To_String (Tmp_P), Alloc_T, Init_E, Exact_Bounds => True);
-                     Emit_Discriminant_Check (Ctx, To_String (Tmp_P), Alloc_T);
-                     Emit_Discriminant_Check (Ctx, To_String (Tmp_P), Des_T);
-                     Emit_Acc_Alloc (Img (Sz_B), Ptr_R, Align => Al_B);
-                     Emit_Inst (Ctx.E, "memcpy " & To_String (Ptr_R) & ", " & To_String (Tmp_P) & ", " & Img (Sz_B) & ", align " & Img (Al_B));
-                     Emit_Temp_Buffer_End (Ctx, To_String (SS_Mk), Big_Q);
+                     if Use_Pool then
+                        Emit_Temp_Buffer_Begin (Ctx, Img (Sz_B), Al_B, Sz_B, Tmp_P, SS_Mk, Big_Q);
+                        Emit_Init_Composite (Ctx, To_String (Tmp_P), Alloc_T, Init_E, Exact_Bounds => True, No_Alias => True);
+                        Emit_Discriminant_Check (Ctx, To_String (Tmp_P), Alloc_T);
+                        Emit_Discriminant_Check (Ctx, To_String (Tmp_P), Des_T);
+                        Emit_Acc_Alloc (Img (Sz_B), Ptr_R, Align => Al_B);
+                        Emit_Inst (Ctx.E, "memcpy " & To_String (Ptr_R) & ", " & To_String (Tmp_P) & ", " & Img (Sz_B) & ", align " & Img (Al_B));
+                        Emit_Temp_Buffer_End (Ctx, To_String (SS_Mk), Big_Q);
+                     else
+                        Emit_Acc_Alloc (Img (Sz_B), Ptr_R, Align => Al_B);
+                        Emit_Init_Composite (Ctx, To_String (Ptr_R), Alloc_T, Init_E, Exact_Bounds => True, No_Alias => True);
+                        Emit_Discriminant_Check (Ctx, To_String (Ptr_R), Alloc_T);
+                        Emit_Discriminant_Check (Ctx, To_String (Ptr_R), Des_T);
+                     end if;
                   end;
                end if;
             end;
@@ -668,13 +698,15 @@ package body Cg_Expr_Alloc is
                end;
             else
                declare
-                  G       : Alloc_Master_Guard;
-                  Sz_S    : constant Natural := Max_Nat (1, DTI.Byte_Size);
-                  Al_S    : constant Natural := Max_Nat (1, DTI.Align);
-                  Use_Tmp : constant Boolean := DTI.Kind = TK_Record;
-                  Use_SS  : Boolean := False;
-                  Init_P  : Unbounded_String;
-                  SS_Mk   : Unbounded_String;
+                  Has_Tasks : constant Boolean := Alloc_Type_Contains_Task (Ctx, Alloc_T);
+                  G         : Alloc_Master_Guard;
+                  Sz_S      : constant Natural := Max_Nat (1, DTI.Byte_Size);
+                  Al_S      : constant Natural := Max_Nat (1, DTI.Align);
+                  Use_Tmp   : constant Boolean :=
+                    DTI.Kind = TK_Record and then (Has_Tasks or else Resolve_Storage_Pool_Info (Ctx, ET).Found);
+                  Use_SS    : Boolean := False;
+                  Init_P    : Unbounded_String;
+                  SS_Mk     : Unbounded_String;
                begin
                   if Use_Tmp then
                      Emit_Temp_Buffer_Begin (Ctx, Img (Sz_S), Al_S, Sz_S, Init_P, SS_Mk, Use_SS);
@@ -682,7 +714,9 @@ package body Cg_Expr_Alloc is
                      Emit_Acc_Alloc (Img (Sz_S), Ptr_R, Align => Al_S);
                      Init_P := Ptr_R;
                   end if;
-                  Begin_Alloc_Master_Guard (G);
+                  if Has_Tasks then
+                     Begin_Alloc_Master_Guard (G);
+                  end if;
                   Emit_Default_Init (Ctx, To_String (Init_P), Alloc_T, Activate_Tasks => False);
                   Emit_Discriminant_Check (Ctx, To_String (Init_P), ET, Is_Access => True);
                   if Use_Tmp then
@@ -690,7 +724,9 @@ package body Cg_Expr_Alloc is
                      Emit_Inst (Ctx.E, "memcpy " & To_String (Ptr_R) & ", " & To_String (Init_P) & ", " & Img (Sz_S) & ", align " & Img (Al_S));
                      Emit_Temp_Buffer_End (Ctx, To_String (SS_Mk), Use_SS);
                   end if;
-                  End_Alloc_Master_Guard (G);
+                  if Has_Tasks then
+                     End_Alloc_Master_Guard (G);
+                  end if;
                end;
             end if;
          end if;

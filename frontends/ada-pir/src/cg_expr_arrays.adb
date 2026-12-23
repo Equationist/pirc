@@ -70,6 +70,304 @@ package body Cg_Expr_Arrays is
       return False;
    end Is_Named_No_Others_Agg;
 
+   procedure Scan_Agg_Dim_Others
+     (Agg_Node        : TREE;
+      ND              : Natural;
+      Dim_Has_Others  : out Bool_Array_4;
+      All_Dims_Others : out Boolean)
+   is
+      L_Others : Bool_Array_4 := (others => False);
+      All_O    : Boolean := True;
+      Max_D    : constant Natural := Min_Nat (ND, Max_Array_Dims);
+
+      procedure Scan (AN : TREE; Cur_D : Natural) is
+         U : TREE := AN;
+      begin
+         if Cur_D > Max_D then
+            return;
+         end if;
+         while not Is_Void_Tree (U) and then KIND (U) = DN_PARENTHESIZED loop
+            U := D (AS_EXP, U);
+         end loop;
+         if Is_Void_Tree (U) or else KIND (U) /= DN_AGGREGATE then
+            return;
+         end if;
+         declare
+            AL : SEQ_TYPE := LIST (D (AS_GENERAL_ASSOC_S, U));
+            IT : TREE;
+         begin
+            while not IS_EMPTY (AL) loop
+               POP (AL, IT);
+               if KIND (IT) = DN_ASSOC or else KIND (IT) = DN_NAMED then
+                  declare
+                     CS : SEQ_TYPE := LIST (D (AS_CHOICE_S, IT));
+                     Ch : TREE;
+                  begin
+                     while not IS_EMPTY (CS) loop
+                        POP (CS, Ch);
+                        if KIND (Ch) = DN_CHOICE_OTHERS then
+                           L_Others (Cur_D) := True;
+                        end if;
+                     end loop;
+                  end;
+                  if Cur_D < Max_D then
+                     Scan (D (AS_EXP, IT), Cur_D + 1);
+                  end if;
+               else
+                  if Cur_D < Max_D then
+                     Scan (IT, Cur_D + 1);
+                  end if;
+               end if;
+            end loop;
+         end;
+      end Scan;
+   begin
+      Scan (Agg_Node, 1);
+      for D_I in 1 .. Max_D loop
+         if not L_Others (D_I) then
+            All_O := False;
+         end if;
+      end loop;
+      Dim_Has_Others  := L_Others;
+      All_Dims_Others := All_O;
+   end Scan_Agg_Dim_Others;
+
+   procedure Try_Static_Agg_Size
+     (Ctx           : Context;
+      Agg_Node      : TREE;
+      Tgt_TI        : Type_Info;
+      ND            : Natural;
+      Elem_Sz       : Natural;
+      Is_Bit_Packed : Boolean;
+      Others_Dims   : Bool_Array_4;
+      Tot_Elems     : out Integer_64;
+      Byte_Size     : out Natural;
+      Is_Static     : out Boolean)
+   is
+      pragma Unreferenced (Ctx);
+      Max_D    : constant Natural := Max_Nat (1, Min_Nat (ND, Max_Array_Dims));
+      Cur_Agg  : TREE := Agg_Node;
+      Prod     : Integer_64 := 1;
+      Any_Null : Boolean := False;
+   begin
+      Tot_Elems := 0;
+      Byte_Size := 0;
+      Is_Static := False;
+      for Dim_I in 1 .. Max_D loop
+         declare
+            Dim_Len : Integer_64 := 0;
+         begin
+            if Others_Dims (Dim_I) then
+               if Tgt_TI.Kind /= TK_Constrained_Array or else Dim_I > Tgt_TI.NDims
+                 or else not Tgt_TI.Dims (Dim_I).Is_Static
+               then
+                  return;
+               end if;
+               if Tgt_TI.Dims (Dim_I).Last < Tgt_TI.Dims (Dim_I).First then
+                  Any_Null := True;
+                  Dim_Len  := 0;
+               else
+                  declare
+                     Diff : constant Unsigned_64 :=
+                       U64_Mod (Tgt_TI.Dims (Dim_I).Last) - U64_Mod (Tgt_TI.Dims (Dim_I).First);
+                  begin
+                     if Diff >= To_U64 (Integer_64'Last) then
+                        return;
+                     end if;
+                     Dim_Len := To_I64 (Diff) + 1;
+                  end;
+               end if;
+               if not Is_Void_Tree (Cur_Agg) and then KIND (Cur_Agg) = DN_AGGREGATE then
+                  declare
+                     AL : SEQ_TYPE := LIST (D (AS_GENERAL_ASSOC_S, Cur_Agg));
+                     It : TREE;
+                  begin
+                     Cur_Agg := CONST_VOID;
+                     if not IS_EMPTY (AL) then
+                        POP (AL, It);
+                        if KIND (It) = DN_ASSOC or else KIND (It) = DN_NAMED then
+                           Cur_Agg := D (AS_EXP, It);
+                        else
+                           Cur_Agg := It;
+                        end if;
+                     end if;
+                  end;
+                  while not Is_Void_Tree (Cur_Agg)
+                    and then (KIND (Cur_Agg) = DN_PARENTHESIZED or else KIND (Cur_Agg) = DN_QUALIFIED)
+                  loop
+                     Cur_Agg := D (AS_EXP, Cur_Agg);
+                  end loop;
+               else
+                  Cur_Agg := CONST_VOID;
+               end if;
+            else
+               if Is_Void_Tree (Cur_Agg) then
+                  return;
+               elsif KIND (Cur_Agg) = DN_STRING_LITERAL then
+                  Dim_Len := Integer_64 (Decode_Ada_String_Lit (Sym_Name (Cur_Agg))'Length);
+                  if Dim_Len = 0 then
+                     Any_Null := True;
+                  end if;
+                  Cur_Agg := CONST_VOID;
+               elsif KIND (Cur_Agg) = DN_AGGREGATE then
+                  declare
+                     Assocs : SEQ_TYPE := LIST (D (AS_GENERAL_ASSOC_S, Cur_Agg));
+                     Item   : TREE;
+                     Count  : Integer_64 := 0;
+                     Got_R  : Boolean := False;
+                     Has_NN : Boolean := False;
+                     Min_Lo : Integer_64 := 0;
+                     Max_Hi : Integer_64 := 0;
+                     Next_A : TREE := CONST_VOID;
+                  begin
+                     while not IS_EMPTY (Assocs) loop
+                        POP (Assocs, Item);
+                        if KIND (Item) = DN_ASSOC or else KIND (Item) = DN_NAMED then
+                           if Is_Void_Tree (Next_A) then
+                              Next_A := D (AS_EXP, Item);
+                           end if;
+                           declare
+                              CS : SEQ_TYPE := LIST (D (AS_CHOICE_S, Item));
+                              Ch : TREE;
+                           begin
+                              while not IS_EMPTY (CS) loop
+                                 POP (CS, Ch);
+                                 if KIND (Ch) = DN_CHOICE_EXP then
+                                    declare
+                                       SV  : constant TREE := Safe_SM_Value (D (AS_EXP, Ch));
+                                       Val : Integer_64;
+                                       Ovf : Boolean;
+                                    begin
+                                       if not Has_Static_Val (SV) then
+                                          return;
+                                       end if;
+                                       Eval_Int64_Checked (SV, Val, Ovf);
+                                       if Ovf then
+                                          return;
+                                       end if;
+                                       if not Has_NN then
+                                          Min_Lo := Val;
+                                          Max_Hi := Val;
+                                          Has_NN := True;
+                                       else
+                                          if Val < Min_Lo then Min_Lo := Val; end if;
+                                          if Val > Max_Hi then Max_Hi := Val; end if;
+                                       end if;
+                                       Got_R := True;
+                                    end;
+                                 elsif KIND (Ch) = DN_CHOICE_RANGE then
+                                    declare
+                                       DR : constant TREE := D (AS_DISCRETE_RANGE, Ch);
+                                    begin
+                                       if Is_Void_Tree (DR) or else KIND (DR) /= DN_RANGE then
+                                          return;
+                                       end if;
+                                       declare
+                                          V1 : constant TREE := Safe_SM_Value (D (AS_EXP1, DR));
+                                          V2 : constant TREE := Safe_SM_Value (D (AS_EXP2, DR));
+                                          Lo_V, Hi_V : Integer_64;
+                                          O1, O2     : Boolean;
+                                       begin
+                                          if not Has_Static_Val (V1) or else not Has_Static_Val (V2) then
+                                             return;
+                                          end if;
+                                          Eval_Int64_Checked (V1, Lo_V, O1);
+                                          Eval_Int64_Checked (V2, Hi_V, O2);
+                                          if O1 or else O2 then
+                                             return;
+                                          end if;
+                                          if Lo_V <= Hi_V then
+                                             if not Has_NN then
+                                                Min_Lo := Lo_V;
+                                                Max_Hi := Hi_V;
+                                                Has_NN := True;
+                                             else
+                                                if Lo_V < Min_Lo then Min_Lo := Lo_V; end if;
+                                                if Hi_V > Max_Hi then Max_Hi := Hi_V; end if;
+                                             end if;
+                                          end if;
+                                          Got_R := True;
+                                       end;
+                                    end;
+                                 else
+                                    return;
+                                 end if;
+                              end loop;
+                           end;
+                        else
+                           if Is_Void_Tree (Next_A) then
+                              Next_A := Item;
+                           end if;
+                           Count := Count + 1;
+                        end if;
+                     end loop;
+                     if Got_R then
+                        if not Has_NN then
+                           Any_Null := True;
+                           Dim_Len  := 0;
+                        else
+                           declare
+                              Diff : constant Unsigned_64 := U64_Mod (Max_Hi) - U64_Mod (Min_Lo);
+                           begin
+                              if Diff >= To_U64 (Integer_64'Last) then
+                                 return;
+                              end if;
+                              Dim_Len := To_I64 (Diff) + 1;
+                           end;
+                        end if;
+                     else
+                        Dim_Len := Count;
+                        if Dim_Len = 0 then
+                           Any_Null := True;
+                        end if;
+                     end if;
+                     Cur_Agg := Next_A;
+                     while not Is_Void_Tree (Cur_Agg)
+                       and then (KIND (Cur_Agg) = DN_PARENTHESIZED or else KIND (Cur_Agg) = DN_QUALIFIED)
+                     loop
+                        Cur_Agg := D (AS_EXP, Cur_Agg);
+                     end loop;
+                  end;
+               else
+                  return;
+               end if;
+            end if;
+            if not Any_Null then
+               if Dim_Len <= 0 then
+                  Any_Null := True;
+               elsif Prod > Integer_64'Last / Dim_Len then
+                  return;
+               else
+                  Prod := Prod * Dim_Len;
+               end if;
+            end if;
+         end;
+      end loop;
+      if Any_Null then
+         Tot_Elems := 0;
+         Byte_Size := 0;
+         Is_Static := True;
+         return;
+      end if;
+      if Is_Bit_Packed then
+         if Prod > Integer_64 (Natural'Last) * 8 - 7 then
+            return;
+         end if;
+         Byte_Size := Natural ((Prod + 7) / 8);
+      else
+         declare
+            ESz : constant Natural := Max_Nat (1, Elem_Sz);
+         begin
+            if Prod > Integer_64 (Natural'Last) / Integer_64 (ESz) then
+               return;
+            end if;
+            Byte_Size := Natural (Prod) * ESz;
+         end;
+      end if;
+      Tot_Elems := Prod;
+      Is_Static := True;
+   end Try_Static_Agg_Size;
+
    procedure Emit_Constrained_Array_Check
      (Ctx          : Context;
       Tgt_Type     : TREE;

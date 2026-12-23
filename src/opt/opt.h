@@ -170,4 +170,7 @@ const PirBranchTarget *pir_edge_get_unique_target(const PirFunction *fn,
 PirInstId pir_block_insert_inst_at(PirFunction *fn, PirBlockId bid,
                                    uint32_t pos, PirInst new_ins);
 
+bool pir_opt_promote_const_alloca_dyn(PirModule *mod, PirFunction *fn,
+                                      const PirTargetSpec *target);
+
 #endif /* PIR_OPT_OPT_H */

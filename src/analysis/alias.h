@@ -30,8 +30,12 @@ typedef struct {
     uint32_t       obj_id;     /* InstId for alloca, ParamIdx for param */
     const char    *global_name;/* Symbol name for global */
     int64_t        offset;     /* Constant byte offset (sum of constant ptr_add steps) */
+    int64_t        min_offset; /* Lower bound on byte offset (exact int64_t sum) */
+    int64_t        max_offset; /* Upper bound on byte offset (exact int64_t sum) */
     uint64_t       stride;     /* GCD of variable step multipliers when !has_offset (0/1 = unknown) */
     bool           has_offset; /* True if offset is statically known */
+    bool           has_min_offset; /* True if min_offset is statically known */
+    bool           has_max_offset; /* True if max_offset is statically known */
     bool           all_inbounds;
     bool           stride_no_wrap; /* True if all variable steps are provably non-wrapping in 64-bit */
 } PirPtrInfo;

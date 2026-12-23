@@ -12,6 +12,24 @@ package Cg_Expr_Arrays is
 
    function Is_Named_No_Others_Agg (AN : TREE; Rem_D : Natural) return Boolean;
 
+   procedure Scan_Agg_Dim_Others
+     (Agg_Node        : TREE;
+      ND              : Natural;
+      Dim_Has_Others  : out Bool_Array_4;
+      All_Dims_Others : out Boolean);
+
+   procedure Try_Static_Agg_Size
+     (Ctx           : Context;
+      Agg_Node      : TREE;
+      Tgt_TI        : Type_Info;
+      ND            : Natural;
+      Elem_Sz       : Natural;
+      Is_Bit_Packed : Boolean;
+      Others_Dims   : Bool_Array_4;
+      Tot_Elems     : out Integer_64;
+      Byte_Size     : out Natural;
+      Is_Static     : out Boolean);
+
    function Is_Access_To_Uncon_Array (Ctx : Context; T : TREE) return Boolean;
 
    function Is_Slice_Renaming_Expr

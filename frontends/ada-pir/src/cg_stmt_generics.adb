@@ -7,6 +7,7 @@ with DIANATTR; use DIANATTR;
 with Diana_Util; use Diana_Util;
 with Pir_Emit; use Pir_Emit;
 with Cg_Expr; use Cg_Expr;
+with Cg_Expr_Arrays;
 with Lib_Binder;
 
 package body Cg_Stmt_Generics is
@@ -926,20 +927,48 @@ package body Cg_Stmt_Generics is
             end if;
          end if;
       elsif K = DN_QUALIFIED_ALLOCATOR then
-         return True;
+         declare
+            Q   : constant TREE := D (AS_QUALIFIED, Node);
+            ET  : constant TREE := Subst_Resolve_Type (Ctx, D (SM_EXP_TYPE, Node));
+            QT  : TREE := CONST_VOID;
+            DTI : Type_Info;
+         begin
+            if not Is_Void_Tree (Q) then
+               QT := Subst_Resolve_Type (Ctx, D (SM_EXP_TYPE, Q));
+            end if;
+            if Is_Void_Tree (QT) and then not Is_Void_Tree (ET) then
+               QT := Subst_Resolve_Type (Ctx, D (SM_DESIG_TYPE, ET));
+            end if;
+            if not Is_Void_Tree (QT) and then not Cg_Expr_Arrays.Is_Access_To_Uncon_Array (Ctx, ET) then
+               DTI := Get_Type_Info (Ctx, QT);
+               if (DTI.Kind = TK_Constrained_Array and then DTI.Is_Dynamic)
+                 or else (DTI.Kind /= TK_Scalar and then DTI.Kind /= TK_Unconstrained_Array
+                          and then DTI.Byte_Size > 4096)
+               then
+                  return True;
+               end if;
+            end if;
+         end;
       elsif K = DN_AGGREGATE then
          declare
             ET : constant TREE := Subst_Resolve_Type (Ctx, D (SM_EXP_TYPE, Node));
          begin
             if not Is_Record_Type (ET) then
                declare
-                  ATI : constant Type_Info := Get_Type_Info (Ctx, ET);
-                  ND  : constant Natural := Max_Nat (1, Min_Nat (ATI.NDims, Max_Array_Dims));
+                  ATI            : constant Type_Info := Get_Type_Info (Ctx, ET);
+                  ETI            : constant Type_Info := Get_Type_Info (Ctx, ATI.Elem_Type);
+                  ESz            : constant Natural := Elem_Storage_Size (Ctx, ETI);
+                  ND             : constant Natural := Max_Nat (1, Min_Nat (ATI.NDims, Max_Array_Dims));
+                  Dim_Has_Others : Bool_Array_4 := (others => False);
+                  All_Others     : Boolean := False;
+                  St_Tot         : Integer_64 := 0;
+                  St_Bytes       : Natural := 0;
+                  Is_St_Agg      : Boolean := False;
                begin
-                  if ATI.Kind = TK_Constrained_Array and then not ATI.Is_Dynamic
-                    and then ATI.Byte_Size <= Array_Stack_Buf_Limit (Ctx)
-                    and then Agg_All_Dims_Others (Node, ND)
-                  then
+                  Cg_Expr_Arrays.Scan_Agg_Dim_Others (Node, ND, Dim_Has_Others, All_Others);
+                  Cg_Expr_Arrays.Try_Static_Agg_Size
+                    (Ctx, Node, ATI, ND, ESz, ATI.Is_Bit_Packed, Dim_Has_Others, St_Tot, St_Bytes, Is_St_Agg);
+                  if Is_St_Agg and then St_Bytes <= Array_Stack_Buf_Limit (Ctx) then
                      return In_Place_Agg_Uses_SS (Node, ND);
                   end if;
                end;

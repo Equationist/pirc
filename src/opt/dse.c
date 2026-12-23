@@ -272,6 +272,148 @@ static bool dse_promote_readonly_allocas(PirModule *mod, PirFunction *fn, const 
     return promoted;
 }
 
+/* Eliminate stores/memsets to write-only non-escaping local allocas (e.g. dead static-link
+ * capture frames and unused array descriptors left after inlining). Iterates up to 4 rounds
+ * so removing pointer stores into a dead capture frame unlocks previously captured allocas. */
+static bool dse_eliminate_writeonly_allocas(PirModule *mod, PirFunction *fn,
+                                            const PirTargetSpec *target) {
+    uint32_t nvals = fn->values.len;
+    uint32_t ninsts = fn->insts.len;
+    if (nvals == 0u || ninsts == 0u) return false;
+    uint8_t ptr_bytes = target ? target->ptr_bytes : 8u;
+    bool any_changed = false;
+
+    for (uint32_t round = 0u; round < 4u; ++round) {
+        PirInstId *root_alloca = NULL;
+        bool *non_esc = pir_fn_find_nonescaping_allocas(mod, fn, true, NULL, NULL, &root_alloca);
+        uint32_t *use_count = pir_fn_build_use_counts(fn);
+        bool *has_write = (bool *)calloc(ninsts, sizeof(bool));
+        if (!has_write) abort();
+
+        for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+            const PirBlock *blk = &fn->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                PirInstId iid = blk->insts.data[j];
+                const PirInst *ins = &fn->insts.data[iid];
+                if (ins->op == PIR_OP_DBG_DECLARE) {
+                    if (ins->operand_count >= 1u && ins->operands[0].kind == PIR_OPER_VAL &&
+                        ins->operands[0].u.val < nvals) {
+                        PirInstId a = root_alloca[ins->operands[0].u.val];
+                        if (a != PIR_INVALID_ID) non_esc[a] = false;
+                    }
+                    continue;
+                }
+                if (ins->op == PIR_OP_LOAD && ins->operand_count >= 1u &&
+                    ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < nvals) {
+                    PirInstId a = root_alloca[ins->operands[0].u.val];
+                    if (a != PIR_INVALID_ID && non_esc[a]) {
+                        bool is_dead_load = (ins->flags & PIR_FLAG_VOLATILE) == 0u &&
+                                            (pir_inst_effects(mod, fn, ins) & PIR_EFF_MEM_BARRIER) == 0u &&
+                                            ins->results[0] != PIR_INVALID_ID &&
+                                            ins->results[0] < nvals &&
+                                            use_count[ins->results[0]] == 0u;
+                        if (!is_dead_load) non_esc[a] = false;
+                    }
+                    continue;
+                }
+                if (ins->op == PIR_OP_STORE && ins->operand_count >= 2u &&
+                    ins->operands[1].kind == PIR_OPER_VAL && ins->operands[1].u.val < nvals) {
+                    PirInstId a = root_alloca[ins->operands[1].u.val];
+                    if (a != PIR_INVALID_ID && non_esc[a]) {
+                        uint32_t eff = pir_inst_effects(mod, fn, ins);
+                        uint32_t ssz = pir_type_bits(ins->ty, ptr_bytes) / 8u;
+                        uint64_t asz = fn->insts.data[a].imm_u64;
+                        uint32_t aal = fn->insts.data[a].align ? fn->insts.data[a].align : 1u;
+                        PirPtrInfo pi = pir_alias_decompose(fn, ins->operands[1], ptr_bytes);
+                        bool safe_inbounds =
+                            (ins->flags & PIR_FLAG_VOLATILE) == 0u &&
+                            (eff & PIR_EFF_MEM_BARRIER) == 0u &&
+                            ssz > 0u && asz > 0u &&
+                            pi.kind == PIR_PTR_ALLOCA && pi.obj_id == a &&
+                            pi.has_offset && pi.offset >= 0 &&
+                            (uint64_t)pi.offset <= asz &&
+                            (uint64_t)ssz <= asz - (uint64_t)pi.offset &&
+                            (ins->align <= 1u ||
+                             (aal >= ins->align && ((uint64_t)pi.offset % (uint64_t)ins->align) == 0u));
+                        if (!safe_inbounds) {
+                            non_esc[a] = false;
+                        } else {
+                            has_write[a] = true;
+                        }
+                    }
+                    continue;
+                }
+                if (ins->op == PIR_OP_CALL) {
+                    PirStdlibMemKind mk = pir_call_stdlib_mem_kind(mod, ins);
+                    if (mk != PIR_STDLIB_MEM_NONE) {
+                        for (uint32_t k = 1u; k < ins->operand_count; ++k) {
+                            if (ins->operands[k].kind == PIR_OPER_VAL && ins->operands[k].u.val < nvals) {
+                                PirInstId a = root_alloca[ins->operands[k].u.val];
+                                if (a != PIR_INVALID_ID && non_esc[a]) {
+                                    if (mk == PIR_STDLIB_MEM_MEMSET && k == 1u &&
+                                        ins->operand_count == 4u &&
+                                        ins->operands[1].u.val == fn->insts.data[a].results[0]) {
+                                        uint64_t len = 0u;
+                                        if (pir_op_const_int(fn, ins->operands[3], &len) &&
+                                            len <= fn->insts.data[a].imm_u64) {
+                                            has_write[a] = true;
+                                            continue;
+                                        }
+                                    }
+                                    non_esc[a] = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        bool round_changed = false;
+        for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+            PirBlock *blk = &fn->blocks.data[b];
+            uint32_t out = 0u;
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                PirInstId iid = blk->insts.data[j];
+                const PirInst *ins = &fn->insts.data[iid];
+                bool kill = false;
+                if (ins->op == PIR_OP_STORE && ins->operand_count >= 2u &&
+                    ins->operands[1].kind == PIR_OPER_VAL && ins->operands[1].u.val < nvals) {
+                    PirInstId a = root_alloca[ins->operands[1].u.val];
+                    if (a != PIR_INVALID_ID && non_esc[a] && has_write[a]) kill = true;
+                } else if (ins->op == PIR_OP_LOAD && ins->operand_count >= 1u &&
+                           ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < nvals) {
+                    PirInstId a = root_alloca[ins->operands[0].u.val];
+                    if (a != PIR_INVALID_ID && non_esc[a] && has_write[a]) kill = true;
+                } else if (ins->op == PIR_OP_CALL &&
+                           pir_call_stdlib_mem_kind(mod, ins) == PIR_STDLIB_MEM_MEMSET &&
+                           ins->operand_count == 4u &&
+                           ins->operands[1].kind == PIR_OPER_VAL && ins->operands[1].u.val < nvals) {
+                    PirInstId a = root_alloca[ins->operands[1].u.val];
+                    if (a != PIR_INVALID_ID && non_esc[a] && has_write[a]) kill = true;
+                }
+                if (!kill) {
+                    blk->insts.data[out++] = iid;
+                } else {
+                    round_changed = true;
+                }
+            }
+            blk->insts.len = out;
+        }
+
+        free(has_write);
+        free(use_count);
+        free(non_esc);
+        free(root_alloca);
+
+        if (!round_changed) break;
+        any_changed = true;
+        pir_fn_sanitize_dbg_refs(fn);
+    }
+
+    return any_changed;
+}
+
 static void dse_process_block(DseCtx *ctx, PirBlockId b, const ActiveLoadVec *parent_loads,
                               ActiveLoadVec *out_loads) {
     PirFunction *fn = ctx->fn;
@@ -483,6 +625,9 @@ bool pir_opt_dse(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) {
     pir_dom_build(&dom, &cfg);
 
     bool promoted = dse_promote_readonly_allocas(mod, fn, &dom, target);
+    if (dse_eliminate_writeonly_allocas(mod, fn, target)) {
+        promoted = true;
+    }
 
     uint32_t nb = fn->blocks.len;
     bool *block_is_readonly = (bool *)malloc(nb * sizeof(bool));

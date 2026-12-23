@@ -89,6 +89,72 @@ package body Cg_Expr_Checks is
       Emit_Label (Ctx.E, Unr);
    end Emit_Always_Raise;
 
+   function Format_U64_Imm_For_Pir (Val : Unsigned_64) return String is
+      Hex : constant String := "0123456789abcdef";
+   begin
+      if Val.Hi < 2_147_483_648 then
+         return Img (To_I64 (Val));
+      end if;
+      declare
+         Res : String (1 .. 18);
+         H   : Unsigned_32 := Val.Hi;
+         L   : Unsigned_32 := Val.Lo;
+      begin
+         Res (1) := '0';
+         Res (2) := 'x';
+         for P in reverse 11 .. 18 loop
+            Res (P) := Hex (Integer (L mod 16) + 1);
+            L := L / 16;
+         end loop;
+         for P in reverse 3 .. 10 loop
+            Res (P) := Hex (Integer (H mod 16) + 1);
+            H := H / 16;
+         end loop;
+         return Res;
+      end;
+   end Format_U64_Imm_For_Pir;
+
+   procedure Parse_Static_I64 (S : String; Ok : out Boolean; Val : out Integer_64) is
+      Neg : Boolean := False;
+      Idx : Integer := S'First;
+      Acc : Integer_64 := 0;
+      Dig : Integer_64;
+   begin
+      Ok  := False;
+      Val := 0;
+      if S'Length = 0 then
+         return;
+      end if;
+      if S = "-9223372036854775808" then
+         Ok  := True;
+         Val := Integer_64'First;
+         return;
+      end if;
+      if S (Idx) = '-' then
+         Neg := True;
+         Idx := Idx + 1;
+         if Idx > S'Last then
+            return;
+         end if;
+      end if;
+      for K in Idx .. S'Last loop
+         if S (K) < '0' or else S (K) > '9' then
+            return;
+         end if;
+         Dig := Integer_64 (Character'Pos (S (K)) - Character'Pos ('0'));
+         if Acc > (Integer_64'Last - Dig) / 10 then
+            return;
+         end if;
+         Acc := Acc * 10 + Dig;
+      end loop;
+      if Neg then
+         Val := -Acc;
+      else
+         Val := Acc;
+      end if;
+      Ok := True;
+   end Parse_Static_I64;
+
    procedure Emit_I64_Bounds_Check
      (Ctx   : Context;
       V64   : String;
@@ -96,14 +162,86 @@ package body Cg_Expr_Checks is
       Hi_64 : String;
       Tag   : String := "")
    is
-      C1  : constant String := Next_Reg (Ctx.E, "blo");
-      C2  : constant String := Next_Reg (Ctx.E, "bhi");
-      Bad : constant String := Next_Reg (Ctx.E, "bbad");
+      Lo_Ok, Hi_Ok : Boolean;
+      Lo_V, Hi_V   : Integer_64;
    begin
-      Emit_Inst (Ctx.E, C1 & " = cmp_lt_s.i64 " & V64 & ", " & Lo_64);
-      Emit_Inst (Ctx.E, C2 & " = cmp_gt_s.i64 " & V64 & ", " & Hi_64);
-      Emit_Inst (Ctx.E, Bad & " = or.i8 " & C1 & ", " & C2);
-      Emit_Check_Fail_If (Ctx, Bad, Tag => Tag);
+      Parse_Static_I64 (Lo_64, Lo_Ok, Lo_V);
+      Parse_Static_I64 (Hi_64, Hi_Ok, Hi_V);
+      if Lo_Ok and then Hi_Ok then
+         if Lo_V = Integer_64'First and then Hi_V = Integer_64'Last then
+            return;
+         elsif Lo_V > Hi_V then
+            declare
+               Always_Bad : constant String := Next_Reg (Ctx.E, "bfail");
+            begin
+               Emit_Inst (Ctx.E, Always_Bad & " = const.i8 1");
+               Emit_Check_Fail_If (Ctx, Always_Bad, Tag => Tag);
+            end;
+            return;
+         elsif Lo_V = Integer_64'First then
+            declare
+               C2 : constant String := Next_Reg (Ctx.E, "bhi");
+            begin
+               Emit_Inst (Ctx.E, C2 & " = cmp_gt_s.i64 " & V64 & ", " & Hi_64);
+               Emit_Check_Fail_If (Ctx, C2, Tag => Tag);
+            end;
+            return;
+         elsif Hi_V = Integer_64'Last then
+            declare
+               C1 : constant String := Next_Reg (Ctx.E, "blo");
+            begin
+               Emit_Inst (Ctx.E, C1 & " = cmp_lt_s.i64 " & V64 & ", " & Lo_64);
+               Emit_Check_Fail_If (Ctx, C1, Tag => Tag);
+            end;
+            return;
+         else
+            declare
+               Span_U  : constant Unsigned_64 := U64_Mod (Hi_V) - U64_Mod (Lo_V);
+               Off_Reg : Unbounded_String;
+               Bad     : constant String := Next_Reg (Ctx.E, "bbad");
+            begin
+               if Lo_V = 0 then
+                  Off_Reg := To_Unbounded_String (V64);
+               else
+                  declare
+                     OReg : constant String := Next_Reg (Ctx.E, "boff");
+                  begin
+                     Emit_Inst (Ctx.E, OReg & " = sub.i64 " & V64 & ", " & Lo_64);
+                     Off_Reg := To_Unbounded_String (OReg);
+                  end;
+               end if;
+               Emit_Inst (Ctx.E, Bad & " = cmp_gt_u.i64 " & To_String (Off_Reg) & ", " & Format_U64_Imm_For_Pir (Span_U));
+               Emit_Check_Fail_If (Ctx, Bad, Tag => Tag);
+            end;
+            return;
+         end if;
+      end if;
+      declare
+         Off_Reg  : Unbounded_String;
+         Span_Reg : Unbounded_String;
+         Empty    : constant String := Next_Reg (Ctx.E, "bemp");
+         Oob      : constant String := Next_Reg (Ctx.E, "boob");
+         Bad      : constant String := Next_Reg (Ctx.E, "bbad");
+      begin
+         if Lo_Ok and then Lo_V = 0 then
+            Off_Reg  := To_Unbounded_String (V64);
+            Span_Reg := To_Unbounded_String (Hi_64);
+         else
+            declare
+               OReg : constant String := Next_Reg (Ctx.E, "boff");
+               SReg : constant String := Next_Reg (Ctx.E, "bspn");
+            begin
+               Emit_Inst (Ctx.E, OReg & " = sub.i64 " & V64 & ", " & Lo_64);
+               Emit_Inst (Ctx.E, SReg & " = sub.i64 " & Hi_64 & ", " & Lo_64);
+               Off_Reg  := To_Unbounded_String (OReg);
+               Span_Reg := To_Unbounded_String (SReg);
+            end;
+         end if;
+         Emit_Inst (Ctx.E, Empty & " = cmp_gt_s.i64 " & Lo_64 & ", " & Hi_64);
+         Emit_Inst (Ctx.E, Oob   & " = cmp_gt_u.i64 " & To_String (Off_Reg) & ", " & To_String (Span_Reg));
+         Emit_Inst (Ctx.E, Bad   & " = or.i8 " & Empty & ", " & Oob);
+         Emit_Check_Fail_If (Ctx, Bad, Tag => Tag);
+      end;
    end Emit_I64_Bounds_Check;
 
    procedure Emit_Float_Bounds_Check
@@ -1893,15 +2031,26 @@ package body Cg_Expr_Checks is
                end if;
             end if;
             if Need_Lo and then Need_Hi then
-               C1  := To_Unbounded_String (Next_Reg (Ctx.E, "rlo"));
-               C2  := To_Unbounded_String (Next_Reg (Ctx.E, "rhi"));
-               Bad := To_Unbounded_String (Next_Reg (Ctx.E, "rbad"));
-               Emit_Inst (Ctx.E, To_String (C1) & " = " & Lt_Op & Val_Pir_Ty & " " &
-                 Val_Reg & ", " & Img (Long_Integer (Lo)));
-               Emit_Inst (Ctx.E, To_String (C2) & " = " & Gt_Op & Val_Pir_Ty & " " &
-                 Val_Reg & ", " & Img (Long_Integer (Hi)));
-               Emit_Inst (Ctx.E, To_String (Bad) & " = or.i8 " & To_String (C1) & ", " & To_String (C2));
-               Emit_Check_Fail_If (Ctx, To_String (Bad), Tag => Tag);
+               declare
+                  Span_U  : constant Unsigned_64 := U64_Mod (Hi) - U64_Mod (Lo);
+                  Off_Reg : Unbounded_String;
+               begin
+                  if Lo = 0 then
+                     Off_Reg := To_Unbounded_String (Val_Reg);
+                  else
+                     declare
+                        OReg : constant String := Next_Reg (Ctx.E, "roff");
+                     begin
+                        Emit_Inst (Ctx.E, OReg & " = sub." & Val_Pir_Ty & " " &
+                          Val_Reg & ", " & Cg_Expr_Scalar.Format_Int_Imm_For_Pir (Lo, Val_Pir_Ty));
+                        Off_Reg := To_Unbounded_String (OReg);
+                     end;
+                  end if;
+                  Bad := To_Unbounded_String (Next_Reg (Ctx.E, "rbad"));
+                  Emit_Inst (Ctx.E, To_String (Bad) & " = cmp_gt_u." & Val_Pir_Ty & " " &
+                    To_String (Off_Reg) & ", " & Format_U64_Imm_For_Pir (Span_U));
+                  Emit_Check_Fail_If (Ctx, To_String (Bad), Tag => Tag);
+               end;
             elsif Need_Lo then
                C1 := To_Unbounded_String (Next_Reg (Ctx.E, "rlo"));
                Emit_Inst (Ctx.E, To_String (C1) & " = " & Lt_Op & Val_Pir_Ty & " " &
@@ -2911,7 +3060,17 @@ package body Cg_Expr_Checks is
                   return;
                end if;
             end if;
-            Save_Type_Range_Entry (Ctx, Tree_Key (R), Lo_R, Hi_R, PT_S, Al_S, Export_Sym => To_String (Exp_U));
+            if (KIND (R) = DN_INTEGER or else KIND (R) = DN_ENUMERATION) and then PT_S /= "i64" then
+               declare
+                  Is_U : constant Boolean := Is_Unsigned_Scalar (R, PT_S);
+                  L64  : constant String := Emit_Int_Convert (Ctx, Lo_R, PT_S, "i64", Is_Unsigned => Is_U);
+                  H64  : constant String := Emit_Int_Convert (Ctx, Hi_R, PT_S, "i64", Is_Unsigned => Is_U);
+               begin
+                  Save_Type_Range_Entry (Ctx, Tree_Key (R), L64, H64, "i64", 8, Export_Sym => To_String (Exp_U));
+               end;
+            else
+               Save_Type_Range_Entry (Ctx, Tree_Key (R), Lo_R, Hi_R, PT_S, Al_S, Export_Sym => To_String (Exp_U));
+            end if;
          end Maybe_Save_Scalar_Range;
       begin
       if not Is_Void_Tree (MT_R) and then not Is_Void_Tree (Parent_T) and then Parent_T /= R
@@ -3077,11 +3236,35 @@ package body Cg_Expr_Checks is
                   E2 : constant Expr_Val := Emit_Expr (Ctx, D (AS_EXP2, Rng), Parent_T);
                begin
                   if (KIND (R) = DN_INTEGER or else KIND (R) = DN_ENUMERATION) then
-                     -- Check discrete bounds in canonical signed i64 so out-of-range bounds never wrap!
-                     R1      := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (E1.Reg), To_String (E1.Pir_Type), E1.Ada_Type));
-                     R2      := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (E2.Reg), To_String (E2.Pir_Type), E2.Ada_Type));
-                     Save_PT := To_Unbounded_String ("i64");
-                     Save_Al := 8;
+                     declare
+                        P_Bits  : constant Natural := Int_Bits_Of_Pir (PT);
+                        P_Uns   : constant Boolean := Is_Unsigned_Scalar (Parent_T, PT);
+                        E1_PT   : constant String := To_String (E1.Pir_Type);
+                        E2_PT   : constant String := To_String (E2.Pir_Type);
+                        E1_B    : constant Natural := Int_Bits_Of_Pir (E1_PT);
+                        E2_B    : constant Natural := Int_Bits_Of_Pir (E2_PT);
+                        E1_U    : constant Boolean := Is_Unsigned_Scalar (E1.Ada_Type, E1_PT);
+                        E2_U    : constant Boolean := Is_Unsigned_Scalar (E2.Ada_Type, E2_PT);
+                        Fit_PT  : constant Boolean :=
+                          not P_Uns and then P_Bits >= 8 and then P_Bits <= 64
+                          and then E1_B > 0 and then E2_B > 0
+                          and then (E1_B < P_Bits or else (E1_B = P_Bits and then not E1_U))
+                          and then (E2_B < P_Bits or else (E2_B = P_Bits and then not E2_U));
+                     begin
+                        if Fit_PT then
+                           -- Both bounds already fit losslessly in signed Parent_T's native PIR width!
+                           R1      := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (E1.Reg), E1_PT, PT, Is_Unsigned => E1_U));
+                           R2      := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (E2.Reg), E2_PT, PT, Is_Unsigned => E2_U));
+                           Save_PT := To_Unbounded_String (PT);
+                           Save_Al := PTI.Align;
+                        else
+                           -- Check discrete bounds in canonical signed i64 so out-of-range bounds never wrap!
+                           R1      := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (E1.Reg), E1_PT, E1.Ada_Type));
+                           R2      := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (E2.Reg), E2_PT, E2.Ada_Type));
+                           Save_PT := To_Unbounded_String ("i64");
+                           Save_Al := 8;
+                        end if;
+                     end;
                   else
                      R1 := To_Unbounded_String (Emit_Scalar_Coerce (Ctx, To_String (E1.Reg), To_String (E1.Pir_Type), PT,
                              Is_Unsigned => Is_Unsigned_Scalar (E1.Ada_Type, To_String (E1.Pir_Type))));

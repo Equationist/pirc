@@ -256,7 +256,8 @@ package Cg_Stmt is
       Has_Bounds : Boolean := False;
       Firsts     : Str_Array_4 := (others => Null_Unbounded_String);
       Lasts      : Str_Array_4 := (others => Null_Unbounded_String);
-      ND_In      : Natural := 0);
+      ND_In      : Natural := 0;
+      No_Alias   : Boolean := False);
 
    function Contains_Ext_Stub (Ctx : Context; Node : TREE) return Boolean;
    function Resolve_Generic_Body (Ctx : Context; Gen_Id : TREE) return TREE;

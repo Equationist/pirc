@@ -386,17 +386,17 @@ package body Cg_Expr is
    end Emit_Duration_Ns;
 
    procedure Emit_Copy_Composite (Ctx : Context; Dst_Ptr : String; Src : Expr_Val; Dst_Type : TREE;
-      Max_Align : Natural := 8; Dst_Bit_Off : String := "") is
+      Max_Align : Natural := 8; Dst_Bit_Off : String := ""; No_Alias : Boolean := False) is
    begin
-      Cg_Expr_Composite.Emit_Copy_Composite (Ctx, Dst_Ptr, Src, Dst_Type, Max_Align, Dst_Bit_Off);
+      Cg_Expr_Composite.Emit_Copy_Composite (Ctx, Dst_Ptr, Src, Dst_Type, Max_Align, Dst_Bit_Off, No_Alias);
    end Emit_Copy_Composite;
 
    procedure Emit_Init_Composite (Ctx : Context; Dst_Ptr : String; Dst_Type : TREE; Init_Node : TREE;
       Dst_Firsts : Str_Array_4 := (others => Null_Unbounded_String);
       Dst_Lasts : Str_Array_4 := (others => Null_Unbounded_String); Exact_Bounds : Boolean := False;
-      Max_Align : Natural := 8) is
+      Max_Align : Natural := 8; No_Alias : Boolean := False) is
    begin
-      Cg_Expr_Composite.Emit_Init_Composite (Ctx, Dst_Ptr, Dst_Type, Init_Node, Dst_Firsts, Dst_Lasts, Exact_Bounds, Max_Align);
+      Cg_Expr_Composite.Emit_Init_Composite (Ctx, Dst_Ptr, Dst_Type, Init_Node, Dst_Firsts, Dst_Lasts, Exact_Bounds, Max_Align, No_Alias);
    end Emit_Init_Composite;
 
    procedure Emit_Default_Init (Ctx : Context; Dst_Ptr : String; Dst_Type : TREE;
@@ -1511,74 +1511,128 @@ package body Cg_Expr is
                         end if;
 
                         if Fits_I32 then
-                           -- Native 32-bit bounds check + native iptr post-check offset (zero i64 ops on 16/32-bit targets!)
+                           -- Native 32-bit single-compare unsigned bounds check + reuse 0-based offset (zero i64 ops on 16/32-bit targets!)
                            declare
-                              IV_PT : constant String := To_String (IV_Val.Pir_Type);
-                              IV_U  : constant Boolean := Is_Unsigned_Scalar (IV_Val.Ada_Type, IV_PT);
-                              I32   : constant String := Emit_Int_Convert (Ctx, To_String (IV_Val.Reg), IV_PT, "i32", Is_Unsigned => IV_U);
-                              F32_U : Unbounded_String;
-                              L32_U : Unbounded_String;
+                              IV_PT     : constant String := To_String (IV_Val.Pir_Type);
+                              IV_U      : constant Boolean := Is_Unsigned_Scalar (IV_Val.Ada_Type, IV_PT);
+                              I32       : constant String := Emit_Int_Convert (Ctx, To_String (IV_Val.Reg), IV_PT, "i32", Is_Unsigned => IV_U);
+                              Is_St_Dim : constant Boolean :=
+                                Arr_Val.Kind /= EK_Slice and then Dim <= ATI.NDims and then ATI.Dims (Dim).Is_Static;
+                              Off32_U   : Unbounded_String;
                            begin
-                              if Arr_Val.Kind /= EK_Slice and then Dim <= ATI.NDims and then ATI.Dims (Dim).Is_Static then
-                                 F32_U := To_Unbounded_String (Emit_Int_Const (Ctx, ATI.Dims (Dim).First, "i32", "af"));
-                                 if not Skip_Hi then
-                                    L32_U := To_Unbounded_String (Emit_Int_Const (Ctx, ATI.Dims (Dim).Last, "i32", "al"));
-                                 end if;
+                              if Is_St_Dim then
+                                 declare
+                                    First_V : constant Integer_64 := ATI.Dims (Dim).First;
+                                    Last_V  : constant Integer_64 := ATI.Dims (Dim).Last;
+                                 begin
+                                    if First_V = 0 then
+                                       Off32_U := To_Unbounded_String (I32);
+                                    else
+                                       declare
+                                          OReg : constant String := Next_Reg (Ctx.E, "ioff32");
+                                       begin
+                                          Emit_Inst (Ctx.E, OReg & " = sub.i32 " & I32 & ", " & Img (Long_Integer (First_V)));
+                                          Off32_U := To_Unbounded_String (OReg);
+                                       end;
+                                    end if;
+                                    if not (Skip_Lo and then Skip_Hi) then
+                                       if First_V > Last_V then
+                                          declare
+                                             AB : constant String := Next_Reg (Ctx.E, "bfail");
+                                          begin
+                                             Emit_Inst (Ctx.E, AB & " = const.i8 1");
+                                             Emit_Check_Fail_If (Ctx, AB);
+                                          end;
+                                       elsif Skip_Lo then
+                                          if Last_V < 2147483647 then
+                                             declare
+                                                C2 : constant String := Next_Reg (Ctx.E, "bhi");
+                                             begin
+                                                Emit_Inst (Ctx.E, C2 & " = cmp_gt_s.i32 " & I32 & ", " & Img (Long_Integer (Last_V)));
+                                                Emit_Check_Fail_If (Ctx, C2);
+                                             end;
+                                          end if;
+                                       elsif Skip_Hi then
+                                          if First_V > -2147483648 then
+                                             declare
+                                                C1 : constant String := Next_Reg (Ctx.E, "blo");
+                                             begin
+                                                Emit_Inst (Ctx.E, C1 & " = cmp_lt_s.i32 " & I32 & ", " & Img (Long_Integer (First_V)));
+                                                Emit_Check_Fail_If (Ctx, C1);
+                                             end;
+                                          end if;
+                                       elsif First_V > -2147483648 or else Last_V < 2147483647 then
+                                          declare
+                                             Span_U : constant Unsigned_64 := U64_Mod (Last_V) - U64_Mod (First_V);
+                                             Bad    : constant String := Next_Reg (Ctx.E, "bbad");
+                                          begin
+                                             Emit_Inst (Ctx.E, Bad & " = cmp_gt_u.i32 " & To_String (Off32_U) & ", " &
+                                               Cg_Expr_Checks.Format_U64_Imm_For_Pir (Span_U));
+                                             Emit_Check_Fail_If (Ctx, Bad);
+                                          end;
+                                       end if;
+                                    end if;
+                                 end;
                               else
-                                 Get_Array_Dim_Bounds (Ctx, Arr_Val, Dim, F_Reg, L_Reg);
-                                 F32_U := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (F_Reg), "i64", "i32"));
-                                 if not Skip_Hi then
-                                    L32_U := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (L_Reg), "i64", "i32"));
-                                 end if;
+                                 declare
+                                    F32_U : Unbounded_String;
+                                    L32_U : Unbounded_String;
+                                    OReg  : constant String := Next_Reg (Ctx.E, "ioff32");
+                                 begin
+                                    Get_Array_Dim_Bounds (Ctx, Arr_Val, Dim, F_Reg, L_Reg);
+                                    F32_U := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (F_Reg), "i64", "i32"));
+                                    Emit_Inst (Ctx.E, OReg & " = sub.i32 " & I32 & ", " & To_String (F32_U));
+                                    Off32_U := To_Unbounded_String (OReg);
+                                    if not (Skip_Lo and then Skip_Hi) then
+                                       if not Skip_Hi then
+                                          L32_U := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (L_Reg), "i64", "i32"));
+                                       end if;
+                                       if Skip_Lo then
+                                          declare
+                                             C2 : constant String := Next_Reg (Ctx.E, "bhi");
+                                          begin
+                                             Emit_Inst (Ctx.E, C2 & " = cmp_gt_s.i32 " & I32 & ", " & To_String (L32_U));
+                                             Emit_Check_Fail_If (Ctx, C2);
+                                          end;
+                                       elsif Skip_Hi then
+                                          declare
+                                             C1 : constant String := Next_Reg (Ctx.E, "blo");
+                                          begin
+                                             Emit_Inst (Ctx.E, C1 & " = cmp_lt_s.i32 " & I32 & ", " & To_String (F32_U));
+                                             Emit_Check_Fail_If (Ctx, C1);
+                                          end;
+                                       else
+                                          declare
+                                             Span  : constant String := Next_Reg (Ctx.E, "bspn");
+                                             Empty : constant String := Next_Reg (Ctx.E, "bemp");
+                                             Oob   : constant String := Next_Reg (Ctx.E, "boob");
+                                             Bad   : constant String := Next_Reg (Ctx.E, "bbad");
+                                          begin
+                                             Emit_Inst (Ctx.E, Span  & " = sub.i32 " & To_String (L32_U) & ", " & To_String (F32_U));
+                                             Emit_Inst (Ctx.E, Empty & " = cmp_gt_s.i32 " & To_String (F32_U) & ", " & To_String (L32_U));
+                                             Emit_Inst (Ctx.E, Oob   & " = cmp_gt_u.i32 " & OReg & ", " & Span);
+                                             Emit_Inst (Ctx.E, Bad   & " = or.i8 " & Empty & ", " & Oob);
+                                             Emit_Check_Fail_If (Ctx, Bad);
+                                          end;
+                                       end if;
+                                    end if;
+                                 end;
                               end if;
-                              if not (Skip_Lo and then Skip_Hi) then
-                                 if Skip_Lo then
-                                    declare
-                                       C2 : constant String := Next_Reg (Ctx.E, "bhi");
-                                    begin
-                                       Emit_Inst (Ctx.E, C2 & " = cmp_gt_s.i32 " & I32 & ", " & To_String (L32_U));
-                                       Emit_Check_Fail_If (Ctx, C2);
-                                    end;
-                                 elsif Skip_Hi then
-                                    declare
-                                       C1 : constant String := Next_Reg (Ctx.E, "blo");
-                                    begin
-                                       Emit_Inst (Ctx.E, C1 & " = cmp_lt_s.i32 " & I32 & ", " & To_String (F32_U));
-                                       Emit_Check_Fail_If (Ctx, C1);
-                                    end;
-                                 else
-                                    declare
-                                       C1  : constant String := Next_Reg (Ctx.E, "blo");
-                                       C2  : constant String := Next_Reg (Ctx.E, "bhi");
-                                       Bad : constant String := Next_Reg (Ctx.E, "bbad");
-                                    begin
-                                       Emit_Inst (Ctx.E, C1 & " = cmp_lt_s.i32 " & I32 & ", " & To_String (F32_U));
-                                       Emit_Inst (Ctx.E, C2 & " = cmp_gt_s.i32 " & I32 & ", " & To_String (L32_U));
-                                       Emit_Inst (Ctx.E, Bad & " = or.i8 " & C1 & ", " & C2);
-                                       Emit_Check_Fail_If (Ctx, Bad);
-                                    end;
-                                 end if;
+                              if Use_Native_Idx then
+                                 declare
+                                    OP : constant String := Next_Reg (Ctx.E, "ioffp");
+                                 begin
+                                    Emit_Inst (Ctx.E, OP & " = icvt_u.iptr " & To_String (Off32_U));
+                                    Off_Reg := To_Unbounded_String (OP);
+                                 end;
+                              else
+                                 declare
+                                    O64 : constant String := Next_Reg (Ctx.E, "ioff64");
+                                 begin
+                                    Emit_Inst (Ctx.E, O64 & " = zext.i64 " & To_String (Off32_U));
+                                    Off_Reg := To_Unbounded_String (O64);
+                                 end;
                               end if;
-                              declare
-                                 Off32 : constant String := Next_Reg (Ctx.E, "ioff32");
-                              begin
-                                 Emit_Inst (Ctx.E, Off32 & " = sub.i32 " & I32 & ", " & To_String (F32_U));
-                                 if Use_Native_Idx then
-                                    declare
-                                       OP : constant String := Next_Reg (Ctx.E, "ioffp");
-                                    begin
-                                       Emit_Inst (Ctx.E, OP & " = icvt_u.iptr " & Off32);
-                                       Off_Reg := To_Unbounded_String (OP);
-                                    end;
-                                 else
-                                    declare
-                                       O64 : constant String := Next_Reg (Ctx.E, "ioff64");
-                                    begin
-                                       Emit_Inst (Ctx.E, O64 & " = zext.i64 " & Off32);
-                                       Off_Reg := To_Unbounded_String (O64);
-                                    end;
-                                 end if;
-                              end;
                            end;
                         else
                            if Has_IV then
@@ -1590,47 +1644,113 @@ package body Cg_Expr is
                               end;
                            end if;
                            declare
-                              I64 : constant String := To_String (I64_U);
+                              I64       : constant String := To_String (I64_U);
+                              Is_St_Dim : constant Boolean :=
+                                Arr_Val.Kind /= EK_Slice and then Dim <= ATI.NDims and then ATI.Dims (Dim).Is_Static;
+                              Off64_U   : Unbounded_String;
                            begin
-                              Get_Array_Dim_Bounds (Ctx, Arr_Val, Dim, F_Reg, L_Reg);
-                              if not (Skip_Lo and then Skip_Hi) then
-                                 if Skip_Lo then
-                                    declare
-                                       C2 : constant String := Next_Reg (Ctx.E, "bhi");
-                                    begin
-                                       Emit_Inst (Ctx.E, C2 & " = cmp_gt_s.i64 " & I64 & ", " & To_String (L_Reg));
-                                       Emit_Check_Fail_If (Ctx, C2);
-                                    end;
-                                 elsif Skip_Hi then
-                                    declare
-                                       C1 : constant String := Next_Reg (Ctx.E, "blo");
-                                    begin
-                                       Emit_Inst (Ctx.E, C1 & " = cmp_lt_s.i64 " & I64 & ", " & To_String (F_Reg));
-                                       Emit_Check_Fail_If (Ctx, C1);
-                                    end;
-                                 else
-                                    Emit_I64_Bounds_Check (Ctx, I64, To_String (F_Reg), To_String (L_Reg));
-                                 end if;
+                              if Is_St_Dim then
+                                 declare
+                                    First_V : constant Integer_64 := ATI.Dims (Dim).First;
+                                    Last_V  : constant Integer_64 := ATI.Dims (Dim).Last;
+                                 begin
+                                    if First_V = 0 then
+                                       Off64_U := To_Unbounded_String (I64);
+                                    else
+                                       declare
+                                          OReg : constant String := Next_Reg (Ctx.E, "ioff64");
+                                       begin
+                                          Emit_Inst (Ctx.E, OReg & " = sub.i64 " & I64 & ", " & Img (Long_Integer (First_V)));
+                                          Off64_U := To_Unbounded_String (OReg);
+                                       end;
+                                    end if;
+                                    if not (Skip_Lo and then Skip_Hi) then
+                                       if First_V > Last_V then
+                                          declare
+                                             AB : constant String := Next_Reg (Ctx.E, "bfail");
+                                          begin
+                                             Emit_Inst (Ctx.E, AB & " = const.i8 1");
+                                             Emit_Check_Fail_If (Ctx, AB);
+                                          end;
+                                       elsif Skip_Lo then
+                                          if Last_V < Integer_64'Last then
+                                             declare
+                                                C2 : constant String := Next_Reg (Ctx.E, "bhi");
+                                             begin
+                                                Emit_Inst (Ctx.E, C2 & " = cmp_gt_s.i64 " & I64 & ", " & Img (Long_Integer (Last_V)));
+                                                Emit_Check_Fail_If (Ctx, C2);
+                                             end;
+                                          end if;
+                                       elsif Skip_Hi then
+                                          if First_V > Integer_64'First then
+                                             declare
+                                                C1 : constant String := Next_Reg (Ctx.E, "blo");
+                                             begin
+                                                Emit_Inst (Ctx.E, C1 & " = cmp_lt_s.i64 " & I64 & ", " & Img (Long_Integer (First_V)));
+                                                Emit_Check_Fail_If (Ctx, C1);
+                                             end;
+                                          end if;
+                                       elsif First_V > Integer_64'First or else Last_V < Integer_64'Last then
+                                          declare
+                                             Span_U : constant Unsigned_64 := U64_Mod (Last_V) - U64_Mod (First_V);
+                                             Bad    : constant String := Next_Reg (Ctx.E, "bbad");
+                                          begin
+                                             Emit_Inst (Ctx.E, Bad & " = cmp_gt_u.i64 " & To_String (Off64_U) & ", " &
+                                               Cg_Expr_Checks.Format_U64_Imm_For_Pir (Span_U));
+                                             Emit_Check_Fail_If (Ctx, Bad);
+                                          end;
+                                       end if;
+                                    end if;
+                                 end;
+                              else
+                                 Get_Array_Dim_Bounds (Ctx, Arr_Val, Dim, F_Reg, L_Reg);
+                                 declare
+                                    OReg : constant String := Next_Reg (Ctx.E, "ioff64");
+                                 begin
+                                    Emit_Inst (Ctx.E, OReg & " = sub.i64 " & I64 & ", " & To_String (F_Reg));
+                                    Off64_U := To_Unbounded_String (OReg);
+                                    if not (Skip_Lo and then Skip_Hi) then
+                                       if Skip_Lo then
+                                          declare
+                                             C2 : constant String := Next_Reg (Ctx.E, "bhi");
+                                          begin
+                                             Emit_Inst (Ctx.E, C2 & " = cmp_gt_s.i64 " & I64 & ", " & To_String (L_Reg));
+                                             Emit_Check_Fail_If (Ctx, C2);
+                                          end;
+                                       elsif Skip_Hi then
+                                          declare
+                                             C1 : constant String := Next_Reg (Ctx.E, "blo");
+                                          begin
+                                             Emit_Inst (Ctx.E, C1 & " = cmp_lt_s.i64 " & I64 & ", " & To_String (F_Reg));
+                                             Emit_Check_Fail_If (Ctx, C1);
+                                          end;
+                                       else
+                                          declare
+                                             Span  : constant String := Next_Reg (Ctx.E, "bspn");
+                                             Empty : constant String := Next_Reg (Ctx.E, "bemp");
+                                             Oob   : constant String := Next_Reg (Ctx.E, "boob");
+                                             Bad   : constant String := Next_Reg (Ctx.E, "bbad");
+                                          begin
+                                             Emit_Inst (Ctx.E, Span  & " = sub.i64 " & To_String (L_Reg) & ", " & To_String (F_Reg));
+                                             Emit_Inst (Ctx.E, Empty & " = cmp_gt_s.i64 " & To_String (F_Reg) & ", " & To_String (L_Reg));
+                                             Emit_Inst (Ctx.E, Oob   & " = cmp_gt_u.i64 " & OReg & ", " & Span);
+                                             Emit_Inst (Ctx.E, Bad   & " = or.i8 " & Empty & ", " & Oob);
+                                             Emit_Check_Fail_If (Ctx, Bad);
+                                          end;
+                                       end if;
+                                    end if;
+                                 end;
                               end if;
                               if Use_Native_Idx then
                                  -- Post-bounds-check delta (I - First) is non-negative and fits in native iptr!
                                  declare
-                                    IP  : constant String := Next_Reg (Ctx.E, "iip");
-                                    FP  : constant String := Next_Reg (Ctx.E, "ifp");
-                                    OP  : constant String := Next_Reg (Ctx.E, "ioffp");
+                                    OP : constant String := Next_Reg (Ctx.E, "ioffp");
                                  begin
-                                    Emit_Inst (Ctx.E, IP & " = icvt_u.iptr " & I64);
-                                    Emit_Inst (Ctx.E, FP & " = icvt_u.iptr " & To_String (F_Reg));
-                                    Emit_Inst (Ctx.E, OP & " = sub.iptr " & IP & ", " & FP);
+                                    Emit_Inst (Ctx.E, OP & " = icvt_u.iptr " & To_String (Off64_U));
                                     Off_Reg := To_Unbounded_String (OP);
                                  end;
                               else
-                                 declare
-                                    Off64 : constant String := Next_Reg (Ctx.E, "ioff64");
-                                 begin
-                                    Emit_Inst (Ctx.E, Off64 & " = sub.i64 " & I64 & ", " & To_String (F_Reg));
-                                    Off_Reg := To_Unbounded_String (Off64);
-                                 end;
+                                 Off_Reg := Off64_U;
                               end if;
                            end;
                         end if;
@@ -2677,79 +2797,39 @@ package body Cg_Expr is
                Lasts  : Str_Array_4;
                Tot64  : Unbounded_String;
                Byt    : constant String := Next_Reg (Ctx.E, "agby");
-               Buf_U  : Unbounded_String;
-               Has_Others : Boolean := False;
-               Temp_Rng_Keys : U32_Vecs.Vector;
-               Temp_Exp_Keys : U32_Vecs.Vector;
-               Base_TI       : constant Type_Info := Get_Type_Info (Ctx, Resolve_Type_Spec (Base_Type_Spec (ET)));
+               Buf_U          : Unbounded_String;
+               Has_Others     : Boolean := False;
+               Dim_Has_Others : Bool_Array_4 := (others => False);
+               Temp_Rng_Keys  : U32_Vecs.Vector;
+               Temp_Exp_Keys  : U32_Vecs.Vector;
+               Base_TI        : constant Type_Info := Get_Type_Info (Ctx, Resolve_Type_Spec (Base_Type_Spec (ET)));
+               St_Tot         : Integer_64 := 0;
+               St_Bytes       : Natural := 0;
+               Is_St_Agg      : Boolean := False;
             begin
                -- P6-W4.4: Track OTHERS per dimension so outer non-OTHERS dimensions still run Pass-1 bounds!
-               declare
-                  Dim_Has_Others : Bool_Array_4 := (others => False);
-                  All_Dims_Others : Boolean := True;
-
-                  procedure Scan_Dim_Others (AN : TREE; Cur_D : Natural) is
-                  begin
-                     if Cur_D > ND or else Is_Void_Tree (AN) or else KIND (AN) /= DN_AGGREGATE then
-                        return;
-                     end if;
-                     declare
-                        AL : SEQ_TYPE := LIST (D (AS_GENERAL_ASSOC_S, AN));
-                        IT : TREE;
-                     begin
-                        while not IS_EMPTY (AL) loop
-                           POP (AL, IT);
-                           if KIND (IT) = DN_ASSOC or else KIND (IT) = DN_NAMED then
-                              declare
-                                 CS : SEQ_TYPE := LIST (D (AS_CHOICE_S, IT));
-                                 Ch : TREE;
-                              begin
-                                 while not IS_EMPTY (CS) loop
-                                    POP (CS, Ch);
-                                    if KIND (Ch) = DN_CHOICE_OTHERS then
-                                       Dim_Has_Others (Cur_D) := True;
-                                    end if;
-                                 end loop;
-                              end;
-                              if Cur_D < ND then
-                                 Scan_Dim_Others (D (AS_EXP, IT), Cur_D + 1);
-                              end if;
-                           else
-                              if Cur_D < ND then
-                                 Scan_Dim_Others (IT, Cur_D + 1);
-                              end if;
-                           end if;
-                        end loop;
-                     end;
-                  end Scan_Dim_Others;
-               begin
-                  Scan_Dim_Others (Node, 1);
+               Cg_Expr_Arrays.Scan_Agg_Dim_Others (Node, ND, Dim_Has_Others, Has_Others);
+               if TI.Kind = TK_Constrained_Array and then Has_Others then
                   for D_I in 1 .. ND loop
-                     if not Dim_Has_Others (D_I) then
-                        All_Dims_Others := False;
-                     end if;
+                     Emit_Index_Bounds (Ctx, TI.Dims (D_I).Idx_Type, Firsts (D_I), Lasts (D_I));
                   end loop;
-                  Has_Others := All_Dims_Others;
-                  if TI.Kind = TK_Constrained_Array and then Has_Others then
-                     for D_I in 1 .. ND loop
-                        Emit_Index_Bounds (Ctx, TI.Dims (D_I).Idx_Type, Firsts (D_I), Lasts (D_I));
-                     end loop;
-                  else
-                     Emit_Agg_Pass1_Bounds (Ctx, Node, TI, Base_TI, ND, Firsts, Lasts, Temp_Rng_Keys, Temp_Exp_Keys,
-                       Others_Dims => Dim_Has_Others);
-                  end if;
-               end;
+               else
+                  Emit_Agg_Pass1_Bounds (Ctx, Node, TI, Base_TI, ND, Firsts, Lasts, Temp_Rng_Keys, Temp_Exp_Keys,
+                    Others_Dims => Dim_Has_Others);
+               end if;
+               Cg_Expr_Arrays.Try_Static_Agg_Size
+                 (Ctx, Node, TI, ND, ESz, TI.Is_Bit_Packed, Dim_Has_Others, St_Tot, St_Bytes, Is_St_Agg);
 
                declare
                   Byt_U  : Unbounded_String;
                   EAl    : constant Natural := Elem_Storage_Align (Ctx, ETI);
                   Buf_Al : Natural := EAl;
                begin
-                  if TI.Kind = TK_Constrained_Array and then not TI.Is_Dynamic
-                    and then Has_Others and then TI.Byte_Size <= Array_Stack_Buf_Limit (Ctx)
-                  then
+                  if Is_St_Agg and then St_Bytes <= Array_Stack_Buf_Limit (Ctx) then
                      declare
-                        PW_B : constant Natural := Small_Packed_Word_Bytes (Ctx, TI);
+                        PW_B : constant Natural :=
+                          Natural (Sel_Int (TI.Kind = TK_Constrained_Array and then not TI.Is_Dynamic and then Has_Others,
+                                            Integer (Small_Packed_Word_Bytes (Ctx, TI)), 0));
                         TmpA : constant String := Next_Reg (Ctx.E, "agbuf");
                      begin
                         Buf_U := To_Unbounded_String (TmpA);
@@ -2768,20 +2848,20 @@ package body Cg_Expr is
                               Buf_Al := 1;
                            end if;
                            Emit_Entry_Alloca
-                             (Ctx.E, TmpA & " = alloca array(" & Img (Max_Nat (1, TI.Byte_Size)) & ", i8), align " & Img (Buf_Al));
+                             (Ctx.E, TmpA & " = alloca array(" & Img (Max_Nat (1, St_Bytes)) & ", i8), align " & Img (Buf_Al));
                         end if;
                         if PW_B > 0 then
                            -- Let Emit_Init_Composite use DTI's static bounds so small packed zero-store fast path triggers!
-                           Emit_Init_Composite (Ctx, TmpA, ET, Node, Exact_Bounds => True, Max_Align => Buf_Al);
+                           Emit_Init_Composite (Ctx, TmpA, ET, Node, Exact_Bounds => True, Max_Align => Buf_Al, No_Alias => True);
                         else
-                           Emit_Init_Composite (Ctx, TmpA, ET, Node, Firsts, Lasts, Exact_Bounds => True, Max_Align => Buf_Al);
+                           Emit_Init_Composite (Ctx, TmpA, ET, Node, Firsts, Lasts, Exact_Bounds => True, Max_Align => Buf_Al, No_Alias => True);
                         end if;
                      end;
                   else
                      Emit_Array_Byte_Size_I64 (Ctx, Firsts, Lasts, ND, ESz, Tot64, Byt_U, Is_Bit_Packed => TI.Is_Bit_Packed);
                      Emit_Inst (Ctx.E, Byt & " = copy.i64 " & To_String (Byt_U));
                      Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", Byt & ", " & Img (EAl), "ptr", Buf_U);
-                     Emit_Init_Composite (Ctx, To_String (Buf_U), ET, Node, Firsts, Lasts, Exact_Bounds => True);
+                     Emit_Init_Composite (Ctx, To_String (Buf_U), ET, Node, Firsts, Lasts, Exact_Bounds => True, No_Alias => True);
                   end if;
                   Release_Agg_Pass1_Cache (Ctx, Temp_Rng_Keys, Temp_Exp_Keys);
                   Res.Kind          := EK_Slice;
@@ -2793,8 +2873,12 @@ package body Cg_Expr is
                   Res.First_Regs    := Firsts;
                   Res.Last_Regs     := Lasts;
                   Res.Is_Bit_Packed := TI.Is_Bit_Packed;
-                  if ND = 1 and then TI.Kind = TK_Constrained_Array and then not TI.Is_Dynamic
-                    and then TI.Dims (1).Is_Static
+                  Res.Is_Fresh_Tmp  := True;
+                  if ND = 1 and then Is_St_Agg then
+                     Res.Has_Static_Len1 := True;
+                     Res.Static_Len1     := St_Tot;
+                  elsif ND = 1 and then TI.Kind = TK_Constrained_Array and then not TI.Is_Dynamic
+                    and then Has_Others and then TI.Dims (1).Is_Static
                   then
                      Res.Has_Static_Len1 := True;
                      if TI.Dims (1).Last >= TI.Dims (1).First then
@@ -2818,12 +2902,13 @@ package body Cg_Expr is
                Tmp : constant String := Next_Reg (Ctx.E, "aggtmp");
             begin
                Emit_Entry_Alloca (Ctx.E, Tmp & " = alloca " & To_String (TI.Pir_Type) & ", align " & Img (TI.Align));
-               Emit_Init_Composite (Ctx, Tmp, ET, Node);
-               Res.Kind     := EK_Addr;
-               Res.Reg      := To_Unbounded_String (Tmp);
-               Res.Pir_Type := TI.Pir_Type;
-               Res.Ada_Type := ET;
-               Res.Align    := TI.Align;
+               Emit_Init_Composite (Ctx, Tmp, ET, Node, No_Alias => True);
+               Res.Kind         := EK_Addr;
+               Res.Reg          := To_Unbounded_String (Tmp);
+               Res.Pir_Type     := TI.Pir_Type;
+               Res.Ada_Type     := ET;
+               Res.Align        := TI.Align;
+               Res.Is_Fresh_Tmp := True;
                return Res;
             end;
          end if;

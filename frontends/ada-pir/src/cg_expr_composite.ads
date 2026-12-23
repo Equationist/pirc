@@ -16,7 +16,8 @@ package Cg_Expr_Composite is
       Src         : Expr_Val;
       Dst_Type    : TREE;
       Max_Align   : Natural := 8;
-      Dst_Bit_Off : String := "");
+      Dst_Bit_Off : String := "";
+      No_Alias    : Boolean := False);
 
    procedure Emit_Init_Composite
      (Ctx          : Context;
@@ -26,7 +27,8 @@ package Cg_Expr_Composite is
       Dst_Firsts   : Str_Array_4 := (others => Null_Unbounded_String);
       Dst_Lasts    : Str_Array_4 := (others => Null_Unbounded_String);
       Exact_Bounds : Boolean := False;
-      Max_Align    : Natural := 8);
+      Max_Align    : Natural := 8;
+      No_Alias     : Boolean := False);
 
    procedure Emit_Default_Init
      (Ctx            : Context;

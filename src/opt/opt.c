@@ -4916,6 +4916,245 @@ static bool run_nounwind_and_dead_setjmp(OptPipe *pipe, bool o3) {
     return true;
 }
 
+static bool opt_block_on_cfg_cycle(const PirCfg *cfg, PirBlockId start,
+                                   uint8_t *vis, PirBlockId *stk) {
+    memset(vis, 0, cfg->num_blocks);
+    uint32_t sp = 0u;
+    for (uint32_t si = 0u; si < cfg->succs[start].len; ++si) {
+        PirBlockId sb = cfg->succs[start].data[si];
+        if (sb == start) return true;
+        if (sb < cfg->num_blocks && !vis[sb]) {
+            vis[sb] = 1u;
+            stk[sp++] = sb;
+        }
+    }
+    while (sp > 0u) {
+        PirBlockId cur = stk[--sp];
+        for (uint32_t si = 0u; si < cfg->succs[cur].len; ++si) {
+            PirBlockId sb = cfg->succs[cur].data[si];
+            if (sb == start) return true;
+            if (sb < cfg->num_blocks && !vis[sb]) {
+                vis[sb] = 1u;
+                stk[sp++] = sb;
+            }
+        }
+    }
+    return false;
+}
+
+/* Promote non-loop constant-size `alloca_dyn` instructions to static entry `alloca.ptr`
+ * within target-scaled stack caps, eliminating dynamic SP/FP overhead and unlocking
+ * inlining + SROA (e.g. Ada constrained-after-IPA arrays, C VLAs, F77 automatic arrays). */
+bool pir_opt_promote_const_alloca_dyn(PirModule *mod, PirFunction *fn,
+                                      const PirTargetSpec *target) {
+    if (!fn->is_defined || fn->blocks.len == 0u || fn->naked_asm != NULL) return false;
+    bool has_dyn = false;
+    for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+        const PirBlock *blk = &fn->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+            if (ins->op == PIR_OP_ALLOCA_DYN) has_dyn = true;
+            if ((ins->op == PIR_OP_CALL || ins->op == PIR_OP_CALL_INDIRECT ||
+                 ins->op == PIR_OP_INVOKE || ins->op == PIR_OP_INVOKE_INDIRECT) &&
+                pir_call_is_returns_twice(mod, ins)) {
+                return false;
+            }
+        }
+    }
+    if (!has_dyn) return false;
+
+    PirCfg cfg;
+    PirDom dom;
+    pir_cfg_build(&cfg, fn);
+    pir_dom_build(&dom, &cfg);
+
+    uint8_t pb = target ? target->ptr_bytes : 8u;
+    uint64_t max_cond   = (pb <= 2u) ? 128u  : (pb == 4u) ? 1024u : 4096u;
+    uint64_t max_uncond = (pb <= 2u) ? 128u  : (pb == 4u) ? 2048u : 4096u;
+    uint64_t max_total  = (pb <= 2u) ? 256u  : (pb == 4u) ? 4096u : 8192u;
+    uint32_t native_al  = pir_target_max_native_alloca_align(target);
+
+    /* Collect reachable return blocks so we know whether a block executes unconditionally. */
+    PirBlockId *ret_blks = (PirBlockId *)malloc((size_t)fn->blocks.len * sizeof(PirBlockId));
+    uint8_t    *vis      = (uint8_t *)malloc((size_t)cfg.num_blocks);
+    PirBlockId *stk      = (PirBlockId *)malloc((size_t)cfg.num_blocks * sizeof(PirBlockId));
+    if (!ret_blks || !vis || !stk) abort();
+    uint32_t n_rets = 0u;
+    for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+        if (!cfg.reachable[b]) continue;
+        const PirBlock *blk = &fn->blocks.data[b];
+        if (blk->insts.len == 0u) continue;
+        const PirInst *term = &fn->insts.data[blk->insts.data[blk->insts.len - 1u]];
+        if (term->op == PIR_OP_RET) {
+            ret_blks[n_rets++] = b;
+        }
+    }
+
+    uint32_t entry_ins_pos = 0u;
+    {
+        const PirBlock *eb = &fn->blocks.data[0];
+        while (entry_ins_pos + 1u < eb->insts.len &&
+               fn->insts.data[eb->insts.data[entry_ins_pos]].op == PIR_OP_ALLOCA_PTR) {
+            entry_ins_pos++;
+        }
+    }
+
+    uint64_t promoted_total = 0u;
+    bool changed = false;
+    for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+        if (!cfg.reachable[b]) continue;
+        bool blk_checked_cycle = false;
+        bool blk_in_cycle      = false;
+        bool blk_uncond        = (b == 0u);
+        if (b != 0u && n_rets > 0u) {
+            blk_uncond = true;
+            for (uint32_t ri = 0u; ri < n_rets; ++ri) {
+                if (!pir_dom_dominates(&dom, b, ret_blks[ri])) {
+                    blk_uncond = false;
+                    break;
+                }
+            }
+        }
+        uint64_t limit = blk_uncond ? max_uncond : max_cond;
+
+        PirBlock *blk = &fn->blocks.data[b];
+        uint32_t j = 0u;
+        while (j < blk->insts.len) {
+            PirInstId iid = blk->insts.data[j];
+            PirInst *ins = &fn->insts.data[iid];
+            if (ins->op != PIR_OP_ALLOCA_DYN || ins->operand_count != 1u ||
+                ins->results[0] == PIR_INVALID_ID || ins->results[0] >= fn->values.len) {
+                j++;
+                continue;
+            }
+            if (ins->align > native_al) {
+                j++;
+                continue;
+            }
+            uint64_t raw_sz = 0u;
+            if (!pir_op_const_int(fn, ins->operands[0], &raw_sz)) {
+                j++;
+                continue;
+            }
+            uint32_t sbits = pir_scalar_int_bits(ins->operands[0].type);
+            if (sbits == 0u || sbits > 64u) {
+                j++;
+                continue;
+            }
+            uint64_t sz = raw_sz & pir_mask_bits(sbits);
+            if (sz < 1u || sz > limit || promoted_total > max_total - sz) {
+                j++;
+                continue;
+            }
+            if (!blk_checked_cycle) {
+                blk_in_cycle      = (b != 0u) && opt_block_on_cfg_cycle(&cfg, b, vis, stk);
+                blk_checked_cycle = true;
+            }
+            if (blk_in_cycle) {
+                break;
+            }
+
+            ins->op            = PIR_OP_ALLOCA_PTR;
+            ins->operand_count = 0u;
+            ins->operands      = NULL;
+            ins->imm_u64       = sz;
+            ins->flags         = 0u;
+            promoted_total    += sz;
+            changed            = true;
+
+            if (b != 0u) {
+                for (uint32_t k = j + 1u; k < blk->insts.len; ++k) {
+                    blk->insts.data[k - 1u] = blk->insts.data[k];
+                }
+                blk->insts.len--;
+
+                PirBlock *eb = &fn->blocks.data[0];
+                PIR_VEC_PUSH(&eb->insts, iid);
+                for (uint32_t k = eb->insts.len - 1u; k > entry_ins_pos; --k) {
+                    eb->insts.data[k] = eb->insts.data[k - 1u];
+                }
+                eb->insts.data[entry_ins_pos++] = iid;
+                fn->values.data[ins->results[0]].def_block = 0u;
+                /* Re-fetch blk pointer (fn->blocks did not resize, only eb->insts did). */
+                continue;
+            }
+            j++;
+        }
+    }
+
+    free(stk);
+    free(vis);
+    free(ret_blks);
+
+    /* If no alloca_dyn remains in any reachable block, clean up dead stacksave/stackrestore pairs
+     * so inlining is unlocked (e.g. C VLAs whose size folded to a constant). */
+    if (changed) {
+        bool any_dyn_left = false;
+        for (uint32_t b = 0u; b < fn->blocks.len && !any_dyn_left; ++b) {
+            if (!cfg.reachable[b]) continue;
+            const PirBlock *blk = &fn->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                if (fn->insts.data[blk->insts.data[j]].op == PIR_OP_ALLOCA_DYN) {
+                    any_dyn_left = true;
+                    break;
+                }
+            }
+        }
+        if (!any_dyn_left) {
+            uint32_t nvals = fn->values.len;
+            uint32_t *uses = pir_fn_build_use_counts(fn);
+            uint32_t *ruses = (uint32_t *)calloc((size_t)nvals, sizeof(uint32_t));
+            bool     *is_ss = (bool *)calloc((size_t)nvals, sizeof(bool));
+            if (!ruses || !is_ss) abort();
+            for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+                if (!cfg.reachable[b]) continue;
+                const PirBlock *blk = &fn->blocks.data[b];
+                for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                    const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+                    if (ins->op == PIR_OP_STACKSAVE &&
+                        ins->results[0] != PIR_INVALID_ID && ins->results[0] < nvals) {
+                        is_ss[ins->results[0]] = true;
+                    } else if (ins->op == PIR_OP_STACKRESTORE && ins->operand_count == 1u &&
+                               ins->operands[0].kind == PIR_OPER_VAL &&
+                               ins->operands[0].u.val < nvals) {
+                        ruses[ins->operands[0].u.val]++;
+                    }
+                }
+            }
+            for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+                if (!cfg.reachable[b]) continue;
+                PirBlock *blk = &fn->blocks.data[b];
+                uint32_t out = 0u;
+                for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                    PirInstId iid = blk->insts.data[j];
+                    const PirInst *ins = &fn->insts.data[iid];
+                    if (ins->op == PIR_OP_STACKRESTORE && ins->operand_count == 1u &&
+                        ins->operands[0].kind == PIR_OPER_VAL &&
+                        ins->operands[0].u.val < nvals &&
+                        is_ss[ins->operands[0].u.val] &&
+                        ruses[ins->operands[0].u.val] == uses[ins->operands[0].u.val]) {
+                        continue;
+                    }
+                    if (ins->op == PIR_OP_STACKSAVE &&
+                        ins->results[0] != PIR_INVALID_ID && ins->results[0] < nvals &&
+                        ruses[ins->results[0]] == uses[ins->results[0]]) {
+                        continue;
+                    }
+                    blk->insts.data[out++] = iid;
+                }
+                blk->insts.len = out;
+            }
+            free(is_ss);
+            free(ruses);
+            free(uses);
+        }
+    }
+
+    pir_dom_destroy(&dom);
+    pir_cfg_destroy(&cfg);
+    return changed;
+}
+
 bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, PirDiag *diag) {
     if (opt_level <= 0) {
         return true;
@@ -4948,6 +5187,7 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
     /* Defer multi-insn Granlund-Montgomery div/rem expansion until after inlining and
      * capture-frame mem2reg so callees stay compact and post-inline range analysis fires. */
     if (!run_gvn_ex(&pipe, aggressive, o3, false)) return false;
+    if (aggressive && !run_target(&pipe, pir_opt_promote_const_alloca_dyn, NULL)) return false;
 
     if (opt_level >= 2) {
         if (!run_dce(&pipe))                  return false;
@@ -4976,23 +5216,42 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
          * local allocas (e.g. Ada/M2 nested static-link capture frames). */
         if (did_inline || did_ipa) {
             if (!run_dce(&pipe))              return false;
+            if (!run_simplify_cfg(&pipe, true)) return false;
             if (!run_mem2reg(&pipe, o3))      return false;
             if (!run_gvn_ex(&pipe, true, o3, true)) return false;
         }
+        if (!run_target(&pipe, pir_opt_promote_const_alloca_dyn, NULL)) return false;
         if (!run_nounwind_and_dead_setjmp(&pipe, o3)) return false;
-        /* Second O3 inline round picks up callees shrunk by post-inline mem2reg/GVN
-         * and newly devirtualized indirect calls (e.g. chacha20_xor, xxhash). */
-        if (o3 && did_inline) {
-            if (!run_dce(&pipe))              return false;
-            if (!run_simplify_cfg(&pipe, true)) return false;
-            if (pir_opt_inline_ex(mod, opt_target, true)) {
-                pipe.ir_epoch++;
-                if (!verify_after_pass(mod, opt_target, diag, true)) return false;
+        /* Bounded O3 post-inline IPA+inline fixpoint (up to 3 rounds, early-exit when idle):
+         * picks up callees shrunk by post-inline mem2reg/GVN, newly constant-bounded IPA
+         * callees across chained helper pipelines (e.g. A*B + 0.01*I), and devirtualized calls. */
+        if (o3 && (did_inline || did_ipa)) {
+            for (int o3_r = 0; o3_r < 3; ++o3_r) {
+                if (!run_dce(&pipe))              return false;
                 if (!run_simplify_cfg(&pipe, true)) return false;
-                if (!run_target(&pipe, pir_opt_expand_small_mem_copies, NULL)) return false;
-                if (!run_mem2reg(&pipe, true))      return false;
-                if (!run_gvn(&pipe, true, true))    return false;
-                if (!run_nounwind_and_dead_setjmp(&pipe, true)) return false;
+                bool r_ipa = pir_opt_ipa_params(mod, opt_target);
+                if (r_ipa) {
+                    pipe.ir_epoch++;
+                    if (!verify_after_pass(mod, opt_target, diag, true)) return false;
+                    if (!run_simplify_cfg(&pipe, true)) return false;
+                    if (!run_gvn_ex(&pipe, true, true, true)) return false;
+                    if (!run_simplify_cfg(&pipe, true)) return false;
+                    if (!run_gvn_ex(&pipe, true, true, true)) return false;
+                    if (!run_target(&pipe, pir_opt_promote_const_alloca_dyn, NULL)) return false;
+                    if (!run_dce(&pipe))              return false;
+                    if (!run_simplify_cfg(&pipe, true)) return false;
+                }
+                bool r_inl = pir_opt_inline_ex(mod, opt_target, true);
+                if (r_inl) {
+                    pipe.ir_epoch++;
+                    if (!verify_after_pass(mod, opt_target, diag, true)) return false;
+                    if (!run_simplify_cfg(&pipe, true)) return false;
+                    if (!run_target(&pipe, pir_opt_expand_small_mem_copies, NULL)) return false;
+                    if (!run_mem2reg(&pipe, true))      return false;
+                    if (!run_gvn(&pipe, true, true))    return false;
+                    if (!run_nounwind_and_dead_setjmp(&pipe, true)) return false;
+                }
+                if (!r_ipa && !r_inl) break;
             }
         }
         if (!run_target(&pipe, pir_opt_licm, NULL)) return false;
@@ -5005,7 +5264,21 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
                 if (!run_dce(&pipe))                return false;
             }
         }
-        if (!run_target(&pipe, pir_opt_dse, NULL))  return false;
+        /* Prune unreachable dead-switch calls, forward newly non-escaping capture-frame
+         * loads, and clean up dead loads before DSE so write-only capture frames (and
+         * newly unescaped scalar allocas like elaboration flags) promote cleanly. */
+        if (!run_simplify_cfg(&pipe, true))       return false;
+        if (o3 && !run_gvn(&pipe, true, true))    return false;
+        if (!run_dce(&pipe))                      return false;
+        {
+            bool did_dse = false;
+            if (!run_target(&pipe, pir_opt_dse, &did_dse)) return false;
+            if (did_dse) {
+                if (!run_dce(&pipe))              return false;
+                if (!run_mem2reg(&pipe, o3))      return false;
+                if (!run_gvn(&pipe, true, o3))    return false;
+            }
+        }
     }
 
     if (!run_dce(&pipe))                      return false;
@@ -5048,6 +5321,9 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
         if (!run_gvn(&pipe, true, o3))        return false;
         if (!run_dce(&pipe))                  return false;
         if (!run_target(&pipe, pir_opt_licm, NULL)) return false;
+        /* Fold single-predecessor preheader block parameters inserted by LICM
+         * so constant initial IVs are immediately visible to full loop unrolling. */
+        if (!run_simplify_cfg(&pipe, true))   return false;
         /* Small constant-trip full loop unrolling: 3 rounds at -O3 (<=32 trips, <=420/320 insts),
          * conservative 1 round at -O2 (<=8 trips, <=96 insts). */
         bool wide_regs = (!opt_target || opt_target->caps.alloc_gpr == 0u ||
@@ -5072,10 +5348,10 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
             pipe.ir_epoch++;
             if (!verify_after_pass(mod, opt_target, diag, true)) return false;
             if (!run_simplify_cfg(&pipe, true))   return false;
-            if (o3) {
-                /* Fold newly exposed constant indices/offsets before SROA + mem2reg. */
-                if (!run_gvn(&pipe, true, true))  return false;
-            }
+            /* Fold newly exposed constant indices/offsets and small aggregate copies
+             * before post-unroll SROA + mem2reg. */
+            if (!run_gvn(&pipe, true, o3))        return false;
+            if (!run_target(&pipe, pir_opt_expand_small_mem_copies, NULL)) return false;
             if (!run_mem2reg(&pipe, o3))          return false;
             if (!run_gvn(&pipe, true, o3))        return false;
             if (!run_target(&pipe, pir_opt_dse, NULL)) return false;
@@ -5239,6 +5515,7 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
     }
 
     if (opt_level >= 2) {
+        if (!run_target(&pipe, pir_opt_promote_const_alloca_dyn, NULL)) return false;
         if (!run_simple(&pipe, pir_opt_color_alloca_slots, NULL)) return false;
         if (!run_target(&pipe, pir_opt_sink_const_addr, NULL))  return false;
         if (!run_simple(&pipe, pir_opt_edge_split_ex, NULL))    return false;

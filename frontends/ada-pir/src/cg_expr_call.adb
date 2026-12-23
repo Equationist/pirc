@@ -956,7 +956,8 @@ package body Cg_Expr_Call is
                else
                   Res.Ada_Type := SI.Ret_Type;
                end if;
-               Res.NDims    := ND;
+               Res.NDims        := ND;
+               Res.Is_Fresh_Tmp := True;
             end;
          elsif SI.Ret_Composite then
             declare
@@ -987,7 +988,8 @@ package body Cg_Expr_Call is
                      else
                         Res.Ada_Type := Res_T_Eff;
                      end if;
-                     Res.Align    := Max_Nat (1, DRTI.Align);
+                     Res.Align        := Max_Nat (1, DRTI.Align);
+                     Res.Is_Fresh_Tmp := True;
                   end;
                elsif RTI.Kind = TK_Constrained_Array
                  and then not Is_Void_Tree (Res_Base)
@@ -1015,6 +1017,7 @@ package body Cg_Expr_Call is
                      else
                         Res.Ada_Type := Res_Base;
                      end if;
+                     Res.Is_Fresh_Tmp := True;
                   end;
                else
                   Res.Kind     := EK_Addr;
@@ -1036,6 +1039,7 @@ package body Cg_Expr_Call is
                      Res.Ada_Type := SI.Ret_Type;
                      Res := Emit_Composite_Conversion (Ctx, Res, Res_T_Eff);
                   end if;
+                  Res.Is_Fresh_Tmp := True;
                end if;
             end;
          end if;

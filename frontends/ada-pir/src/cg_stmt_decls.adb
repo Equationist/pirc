@@ -184,9 +184,9 @@ package body Cg_Stmt_Decls is
          if KIND (Init_Exp) = DN_AGGREGATE and then Is_Named_No_Others_Agg (Init_Exp, ND) then
             Emit_Constrained_Array_Slide_Copy
               (Ctx, Data_Ptr, Ada_T, TI, Init_Exp,
-               Use_Base_T => True, Has_Bounds => True, Firsts => Firsts, Lasts => Lasts, ND_In => ND);
+               Use_Base_T => True, Has_Bounds => True, Firsts => Firsts, Lasts => Lasts, ND_In => ND, No_Alias => True);
          else
-            Emit_Init_Composite (Ctx, Data_Ptr, Ada_T, Init_Exp, Firsts, Lasts);
+            Emit_Init_Composite (Ctx, Data_Ptr, Ada_T, Init_Exp, Firsts, Lasts, No_Alias => True);
          end if;
       elsif Elem_Needs_Default_Init (Ctx, TI.Elem_Type, ETI) then
          Emit_Default_Init_Array_Loop (Ctx, Data_Ptr, Tot64, TI.Elem_Type, ETI, Activate_Tasks => False);
@@ -314,9 +314,9 @@ package body Cg_Stmt_Decls is
            and then (KIND (Init_Exp) /= DN_AGGREGATE
                      or else Is_Named_No_Others_Agg (Init_Exp, Max_Int (1, Min_Int (TI.NDims, Max_Array_Dims))))
          then
-            Emit_Constrained_Array_Slide_Copy (Ctx, Ptr, Ada_T, TI, Init_Exp);
+            Emit_Constrained_Array_Slide_Copy (Ctx, Ptr, Ada_T, TI, Init_Exp, No_Alias => True);
          else
-            Emit_Init_Composite (Ctx, Ptr, Ada_T, Init_Exp);
+            Emit_Init_Composite (Ctx, Ptr, Ada_T, Init_Exp, No_Alias => True);
             if TI.Kind = TK_Record then
                Emit_Discriminant_Check (Ctx, Ptr, Ada_T, Is_Access => False);
             end if;
@@ -919,7 +919,7 @@ package body Cg_Stmt_Decls is
                      begin
                         Emit_Call_Or_Invoke (Ctx, "@__ada_alloc", AlB, "ptr", Data_Ptr);
                      end;
-                     Emit_Copy_Composite (Ctx, To_String (Data_Ptr), Src, Ada_T);
+                     Emit_Copy_Composite (Ctx, To_String (Data_Ptr), Src, Ada_T, No_Alias => True);
                      if Use_Stack_Disp then
                         VInfo.Pir_Name := Data_Ptr;
                         Emit_Store_Arr_Desc (Ctx, To_String (GA_U), To_String (Data_Ptr), VInfo.First_Regs, VInfo.Last_Regs, ND);
@@ -1087,7 +1087,7 @@ package body Cg_Stmt_Decls is
          begin
             Emit_Array_Byte_Size_I64 (Ctx, VInfo.First_Regs, VInfo.Last_Regs, ND, ESz, Tot64, Byt, Is_Bit_Packed => TI.Is_Bit_Packed);
             Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", To_String (Byt) & ", " & Img (EAl), "ptr", Buf_U);
-            Emit_Copy_Composite (Ctx, To_String (Buf_U), Src, Ada_T);
+            Emit_Copy_Composite (Ctx, To_String (Buf_U), Src, Ada_T, No_Alias => True);
             Data_Ptr    := Buf_U;
             VInfo.Align := EAl;
          end;

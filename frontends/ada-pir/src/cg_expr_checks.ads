@@ -12,6 +12,8 @@ package Cg_Expr_Checks is
 
    procedure Emit_Check_Fail_If (Ctx : Context; Cond_Reg : String; Tag : String := "");
 
+   function Format_U64_Imm_For_Pir (Val : Unsigned_64) return String;
+
    procedure Emit_Always_Raise
      (Ctx    : Context;
       Tag    : String := "";

@@ -116,10 +116,46 @@ PirBlockId pir_loop_ensure_preheader(PirModule *mod, PirFunction *fn,
     PirBlockId pre = pir_fn_new_block(mod, fn, "pre", fn->blocks.data[h].src_line);
 
     uint32_t np = fn->blocks.data[h].params.len;
+
+    /* Fast path: single outside predecessor with a single non-invoke edge to h.
+     * Since single_out strictly dominates pre, forward its arguments directly on
+     * pre's jmp to h with zero redundant preheader block parameters so constant
+     * initial IVs remain directly visible to loop unrolling and range analysis. */
+    PirBranchTarget *single_bt = NULL;
+    if (out_cnt == 1u && fn->blocks.data[single_out].insts.len > 0u) {
+        PirInst *sterm = &fn->insts.data[fn->blocks.data[single_out].insts.data[
+            fn->blocks.data[single_out].insts.len - 1u]];
+        if (sterm->op == PIR_OP_JMP || sterm->op == PIR_OP_BR || sterm->op == PIR_OP_SWITCH) {
+            uint32_t nt = pir_inst_target_count(sterm);
+            uint32_t hits = 0u;
+            PirBranchTarget *found = NULL;
+            for (uint32_t ti = 0u; ti < nt; ++ti) {
+                PirBranchTarget *bt = pir_inst_target(sterm, ti);
+                if (bt->target == h) {
+                    found = bt;
+                    hits++;
+                }
+            }
+            if (hits == 1u && found && found->arg_count == np) {
+                single_bt = found;
+            }
+        }
+    }
+
     PirInst jmp = pir_make_inst(PIR_OP_JMP, pir_type_scalar(PIR_SCALAR_VOID),
                                 fn->blocks.data[h].src_line, 0u);
     jmp.targets[0].target    = h;
     jmp.targets[0].arg_count = np;
+    if (single_bt) {
+        jmp.targets[0].args = single_bt->args;
+        single_bt->target    = pre;
+        single_bt->args      = NULL;
+        single_bt->arg_count = 0u;
+        pir_fn_append_inst(fn, &fn->blocks.data[pre].insts, jmp);
+        loop->preheader = pre;
+        return pre;
+    }
+
     if (np > 0u) {
         jmp.targets[0].args = pir_alloc_ops(mod, np);
         for (uint32_t k = 0u; k < np; ++k) {

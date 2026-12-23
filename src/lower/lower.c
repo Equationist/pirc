@@ -1757,14 +1757,60 @@ bool pir_lower_module_ex(PirModule *mod, const PirTargetSpec *target, int opt_le
         pre_i64_t.caps.has_hw_popcnt64 = false;
         pre_i64_t.caps.has_mul_wide    = false;
         bool o3 = (opt_level >= 3);
+        bool pre_inl = pir_opt_inline_ex(mod, &pre_i64_t, o3);
+        bool pre_ipa = o3 && pir_opt_ipa_params(mod, &pre_i64_t);
         for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
             PirFunction *fn = &mod->funcs.data[fi];
             if (!fn->is_defined || fn->naked_asm != NULL) continue;
             pir_opt_simplify_cfg_ex(mod, fn, &pre_i64_t, true);
             pir_opt_mem2reg_ex(mod, fn, &pre_i64_t, o3);
-            pir_opt_gvn_ex(mod, fn, &pre_i64_t, true, o3, false);
+            if (pir_opt_gvn_ex(mod, fn, &pre_i64_t, true, o3, false)) {
+                pir_opt_dce_ex(mod, fn);
+                pir_opt_simplify_cfg_ex(mod, fn, &pre_i64_t, true);
+                pir_opt_gvn_ex(mod, fn, &pre_i64_t, true, o3, false);
+            }
+            if (o3) {
+                pir_opt_promote_const_alloca_dyn(mod, fn, &pre_i64_t);
+            }
             pir_opt_dce_ex(mod, fn);
             pir_opt_simplify_cfg_ex(mod, fn, &pre_i64_t, true);
+        }
+        if (o3 && (pre_inl || pre_ipa)) {
+            for (int pre_r = 0; pre_r < 2; ++pre_r) {
+                bool pre_ipa2 = pir_opt_ipa_params(mod, &pre_i64_t);
+                if (pre_ipa2) {
+                    for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
+                        PirFunction *fn = &mod->funcs.data[fi];
+                        if (!fn->is_defined || fn->naked_asm != NULL) continue;
+                        pir_opt_simplify_cfg_ex(mod, fn, &pre_i64_t, true);
+                        pir_opt_gvn_ex(mod, fn, &pre_i64_t, true, true, false);
+                        pir_opt_promote_const_alloca_dyn(mod, fn, &pre_i64_t);
+                        pir_opt_dce_ex(mod, fn);
+                        pir_opt_simplify_cfg_ex(mod, fn, &pre_i64_t, true);
+                    }
+                }
+                bool pre_inl2 = pir_opt_inline_ex(mod, &pre_i64_t, true);
+                if (!pre_ipa2 && !pre_inl2) break;
+                for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
+                    PirFunction *fn = &mod->funcs.data[fi];
+                    if (!fn->is_defined || fn->naked_asm != NULL) continue;
+                    pir_opt_simplify_cfg_ex(mod, fn, &pre_i64_t, true);
+                    pir_opt_mem2reg_ex(mod, fn, &pre_i64_t, true);
+                    pir_opt_gvn_ex(mod, fn, &pre_i64_t, true, true, false);
+                    pir_opt_simplify_cfg_ex(mod, fn, &pre_i64_t, true);
+                    pir_opt_gvn_ex(mod, fn, &pre_i64_t, true, true, false);
+                    pir_opt_promote_const_alloca_dyn(mod, fn, &pre_i64_t);
+                    pir_opt_dce_ex(mod, fn);
+                    if (pir_opt_dse(mod, fn, &pre_i64_t)) {
+                        pir_opt_dce_ex(mod, fn);
+                        pir_opt_mem2reg_ex(mod, fn, &pre_i64_t, true);
+                    }
+                    pir_opt_simplify_cfg_ex(mod, fn, &pre_i64_t, true);
+                    pir_opt_gvn_ex(mod, fn, &pre_i64_t, true, true, false);
+                    pir_opt_dce_ex(mod, fn);
+                    pir_opt_simplify_cfg_ex(mod, fn, &pre_i64_t, true);
+                }
+            }
         }
         pir_sanitize_dbg_insts(mod);
 #ifdef PIR_VERIFY_ALL

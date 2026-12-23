@@ -50,6 +50,7 @@ EMIT_ASM=0
 DO_INTERP=0
 COMPILE_ONLY=0
 BIND_ONLY=0
+DO_LTO=0
 LIB_DIR=""
 MAIN_UNIT=""
 OUTPUT=""
@@ -70,6 +71,7 @@ Options:
   --target=<triple>   Target triple (default: pirc host triple)
   --no-checks         Suppress Ada runtime range/index/overflow checks
   --checks            Enable Ada runtime checks (default)
+  -flto               Enable whole-program PIR LTO across bound Ada units
   --emit-pir          Emit PIR HIR only (single input file)
   -S                  Emit assembly only (single input file)
   --interp            Run via pirc --interp (single input file, no C runtime I/O)
@@ -128,6 +130,7 @@ while [ $# -gt 0 ]; do
         --target) require_arg "$1" "$#"; shift; require_nonempty "--target" "$1"; TARGET="$1" ;;
         --no-checks) CHECKS_FLAG="--no-checks" ;;
         --checks) CHECKS_FLAG="--checks" ;;
+        -flto) DO_LTO=1 ;;
         --emit-pir) EMIT_PIR=1 ;;
         -S) EMIT_ASM=1 ;;
         --interp) DO_INTERP=1 ;;
@@ -483,14 +486,38 @@ if [ -n "$MAIN_UNIT" ]; then
     BIND_ARGS+=(--main="$MAIN_UNIT")
 fi
 "$ADA83_BIND" "${BIND_ARGS[@]}"
-"$PIRC" --target="$TARGET" "$OPT" -c "$BIND_PIR" -o "$BIND_OBJ"
 
 OBJS=()
-while IFS= read -r obj_line || [ -n "$obj_line" ]; do
-    obj_line="${obj_line%$'\r'}"
-    [ -n "$obj_line" ] && OBJS+=("$obj_line")
-done < "$OBJS_TXT"
-OBJS+=("$BIND_OBJ")
+USE_LTO=0
+if [ "$DO_LTO" -eq 1 ]; then
+    LTO_PIRS=()
+    LTO_OK=1
+    while IFS= read -r obj_line || [ -n "$obj_line" ]; do
+        obj_line="${obj_line%$'\r'}"
+        [ -z "$obj_line" ] && continue
+        pir_cand="${obj_line%.o}.pir"
+        if [ "$pir_cand" != "$obj_line" ] && [ -f "$pir_cand" ]; then
+            LTO_PIRS+=("$pir_cand")
+        else
+            LTO_OK=0
+            break
+        fi
+    done < "$OBJS_TXT"
+    if [ "$LTO_OK" -eq 1 ] && [ ${#LTO_PIRS[@]} -gt 0 ]; then
+        LTO_OBJ="$WORK/objs/lto_merged.o"
+        "$PIRC" --target="$TARGET" "$OPT" -c "${LTO_PIRS[@]}" "$BIND_PIR" -o "$LTO_OBJ"
+        OBJS=("$LTO_OBJ")
+        USE_LTO=1
+    fi
+fi
+if [ "$USE_LTO" -eq 0 ]; then
+    "$PIRC" --target="$TARGET" "$OPT" -c "$BIND_PIR" -o "$BIND_OBJ"
+    while IFS= read -r obj_line || [ -n "$obj_line" ]; do
+        obj_line="${obj_line%$'\r'}"
+        [ -n "$obj_line" ] && OBJS+=("$obj_line")
+    done < "$OBJS_TXT"
+    OBJS+=("$BIND_OBJ")
+fi
 
 if [ -z "$OUTPUT" ]; then
     OUTPUT="a.out"
