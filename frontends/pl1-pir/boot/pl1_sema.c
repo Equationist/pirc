@@ -147,6 +147,7 @@ bool pl1_eval_const_int(Scope *sc, Expr *e, int64_t *out) {
                 case BOP_GE:
                     return false;
             }
+            return false;
         }
         case EX_IDENT: {
             Sym *s = pl1_scope_lookup(sc, e->sval);
