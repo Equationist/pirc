@@ -17,7 +17,7 @@ Crucially, because PIR has a small, well-defined specification ([`docs/PIR.md`](
 
 ## Features
 
-- **Lean Codebase:** Roughly 50k lines of C for the IR, lowering pipeline, and SSA optimizer, and around 6k lines for a typical target backend.
+- **Lean Codebase:** Roughly 75k lines of C for the IR, lowering pipeline, and SSA optimizer, and around 5k lines on average per target backend.
 - **Strict C99, Zero External Dependencies:** Compiles cleanly with `-std=c99 -Wall -Wextra -Werror -Wswitch-enum -Wconversion -Wshadow -Wstrict-prototypes -Wmissing-prototypes` using only the C99 standard library and minimal POSIX APIs.
 - **Two-Tier Progressive IR (`HIR` → `LIR`):** Single human-readable text format with strict HIR and LIR verifiers (`--verify-hir`, `--verify-lir`).
 - **Progressive Target Lowering:** Lowers structured exceptions (shadow-stack TLS unwind or PC-range unwind tables), `va_list`/varargs, platform C ABIs, aggregates, `i128`, `f16`/soft-float, and fixed-width SIMD.
