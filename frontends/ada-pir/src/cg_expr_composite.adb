@@ -2559,8 +2559,16 @@ package body Cg_Expr_Composite is
 
       -- General composite expression copy
       declare
-         Src : constant Expr_Val := Emit_Expr (Ctx, Init_Node, Dst_Type);
+         Src : Expr_Val;
       begin
+         if No_Alias then
+            Src := Emit_Expr_Into (Ctx, Init_Node, Dst_Type, Dst_Ptr, Dest_Align => Min_Nat (DTI.Align, Max_Align));
+            if To_String (Src.Reg) = Dst_Ptr then
+               return;
+            end if;
+         else
+            Src := Emit_Expr (Ctx, Init_Node, Dst_Type);
+         end if;
          if DTI.Kind = TK_Constrained_Array then
             Cg_Expr_Arrays.Emit_Constrained_Array_Check (Ctx, Dst_Type, DTI, Src, Exact_Bounds => Exact_Bounds,
               Dst_Firsts => Dst_Firsts, Dst_Lasts => Dst_Lasts);

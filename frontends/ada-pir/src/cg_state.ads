@@ -201,6 +201,7 @@ package Cg_State is
       In_Handler    : Boolean := False;
       SS_Mark       : Unbounded_String; -- optional SS mark to release upon entering handler
       SP_Mark       : Unbounded_String; -- optional SP mark to restore upon entering handler
+      Is_Cleanup    : Boolean := False; -- True for internal subp SS/display cleanup landing pads
    end record;
 
    package Handler_Vecs is new A83_Vectors (Natural, Handler_Entry);
@@ -780,6 +781,9 @@ package Cg_State is
    -- Emit a raise of an exception tag (jumps to local handler if inside one, else resume)
    procedure Emit_Raise_Tag (Ctx : Context; Tag_Sym : String);
    procedure Emit_Raise_Reg (Ctx : Context; Exn_Reg : String);
+
+   -- True when an enclosing user exception handler (not merely internal SS cleanup) is active
+   function Has_User_Handler (Ctx : Context) return Boolean;
 
    -- Emit a call (or invoke if inside a handler)
    procedure Emit_Call_Or_Invoke

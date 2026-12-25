@@ -437,6 +437,28 @@ package body Cg_Expr is
       return Cg_Expr_Call.Emit_Subp_Call (Ctx, Call_Node, Is_Func, Target_Type);
    end Emit_Subp_Call;
 
+   function Emit_Expr_Into
+     (Ctx          : Context;
+      Node         : TREE;
+      Target_Type  : TREE;
+      Dest_Ret_Buf : String;
+      Dest_Align   : Natural := 0) return Expr_Val
+   is
+      Unw : TREE := Node;
+   begin
+      while not Is_Void_Tree (Unw) and then KIND (Unw) = DN_PARENTHESIZED loop
+         Unw := D (AS_EXP, Unw);
+      end loop;
+      if Dest_Ret_Buf'Length > 0 and then not Is_Void_Tree (Unw)
+        and then (KIND (Unw) = DN_FUNCTION_CALL or else KIND (Unw) = DN_NULLARY_CALL)
+      then
+         return Cg_Expr_Call.Emit_Subp_Call
+           (Ctx, Unw, Is_Func => True, Target_Type => Target_Type,
+            Dest_Ret_Buf => Dest_Ret_Buf, Dest_Align => Dest_Align);
+      end if;
+      return Emit_Expr (Ctx, Node, Target_Type);
+   end Emit_Expr_Into;
+
    function Emit_Alloc_Record_Rep_Copy
      (Ctx        : Context;
       Dst_T      : TREE;

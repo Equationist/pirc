@@ -2537,6 +2537,18 @@ void init_macros(void) {
       define_macro("__x86_64", "1");
       define_macro("__amd64__", "1");
       define_macro("__amd64", "1");
+      /* Scalar FP math on x86_64 always uses SSE/SSE2 registers (no x87).
+       * Note: Do NOT predefine __SSE2__, __SSE4_1__, __SSE4_2__, __AVX2__,
+       * __AVX512F__, __BMI__, __BMI2__, __POPCNT__, __LZCNT__, or __FMA__:
+       * cc-pir does not ship <emmintrin.h>/<immintrin.h>/<x86intrin.h>, and
+       * upstream libraries (zstd, xxhash, opus, libpng, stb, libbf) include
+       * missing intrinsic headers or emit _mm* intrinsics when those are set. */
+      define_macro("__SSE_MATH__", "1");
+      define_macro("__SSE2_MATH__", "1");
+      if (pir_tinfo.has_hw_fma) {
+        define_macro("__FP_FAST_FMA", "1");
+        define_macro("__FP_FAST_FMAF", "1");
+      }
     } else if (!strcmp(a, "aarch64")) {
       define_macro("__aarch64__", "1");
       define_macro("__arm64__", "1");
@@ -2631,6 +2643,8 @@ void init_macros(void) {
     define_macro("__x86_64", "1");
     define_macro("__amd64__", "1");
     define_macro("__amd64", "1");
+    define_macro("__SSE_MATH__", "1");
+    define_macro("__SSE2_MATH__", "1");
     define_macro("__LITTLE_ENDIAN__", "1");
   } else if (is_ilp32_pir_target()) {
     define_macro("__LITTLE_ENDIAN__", "1");

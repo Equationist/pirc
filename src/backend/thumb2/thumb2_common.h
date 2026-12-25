@@ -14,6 +14,7 @@
  *   - Post-increment, flag-preservation, CMP_SELECT, and tail-frame predicates
  */
 
+#include "backend/asm_common.h"
 #include "backend/mir.h"
 #include "backend/thumb2/arm_common.h"
 
@@ -411,6 +412,609 @@ static inline bool t2_common_match_ldrd_strd(const MInst *a, const MInst *b,
     *out_rn    = rn;
     *out_off   = off;
     return true;
+}
+
+/* =========================================================================
+ * Thumb-2 Post-RA CFG IT-Block If-Conversion Shared Analyzer
+ * =========================================================================
+ * Used identically by both thumb2_asm.c (-S) and thumb2_encode.c (-c) at
+ * emission time (after sched.c) so assembly and ELF machine code stay 100%
+ * bit-for-bit aligned and instruction scheduling never reorders across IT.
+ */
+
+static inline bool t2_common_is_gp_non_sp_pc(MPReg r) {
+    return r < 16u && r != T2_SP && r != T2_PC;
+}
+
+static inline bool t2_common_is_fp_reg(MPReg r) {
+    return r >= 32u && r < 64u;
+}
+
+/* Encode 16-bit Thumb-2 IT instruction (A7.7.38):
+ *   firstcond in 0..13 (ARM 4-bit condition), len in 1..4, is_then[0] == true. */
+static inline uint16_t t2_common_encode_it_hw(uint32_t firstcond, uint32_t len,
+                                              const bool is_then[4]) {
+    uint32_t fc0  = firstcond & 1u;
+    uint32_t mask = 1u << (4u - len);
+    for (uint32_t k = 1u; k < len; ++k) {
+        uint32_t bit = is_then[k] ? fc0 : (fc0 ^ 1u);
+        mask |= (bit << (4u - k));
+    }
+    return (uint16_t)(0xBF00u | ((firstcond & 0xFu) << 4u) | (mask & 0xFu));
+}
+
+static inline void t2_common_it_mnemonic(uint32_t len, const bool is_then[4], char out_mn[6]) {
+    out_mn[0] = 'i';
+    out_mn[1] = 't';
+    for (uint32_t k = 1u; k < len; ++k) {
+        out_mn[1u + k] = is_then[k] ? 't' : 'e';
+    }
+    out_mn[1u + len] = '\0';
+}
+
+static inline bool t2_common_is_uncond_term_op(MOpcode op) {
+    return op == MI_T2_B || op == MI_T2_RET || op == MI_T2_TRAP || op == MI_T2_SWITCH_TBL;
+}
+
+static inline uint32_t t2_common_redir(const uint32_t *blk_redir, uint32_t b) {
+    return blk_redir ? blk_redir[b] : b;
+}
+
+static inline uint32_t t2_common_next_live_skip2(uint32_t nb, const bool *blk_skip,
+                                                 uint32_t after_b,
+                                                 uint32_t extra_skip1,
+                                                 uint32_t extra_skip2) {
+    for (uint32_t k = after_b + 1u; k < nb; ++k) {
+        if ((blk_skip && blk_skip[k]) || k == extra_skip1 || k == extra_skip2) continue;
+        return k;
+    }
+    return nb;
+}
+
+/* Exact incoming edge count per block after blk_redir/blk_skip (jump-table
+ * targets get +2 so they are never folded into IT blocks). */
+static inline uint32_t *t2_common_compute_pred_counts(const MFunc *mf,
+                                                      const uint32_t *blk_redir,
+                                                      const bool *blk_skip) {
+    uint32_t nb = mf->blocks.len;
+    uint32_t *cnt = (uint32_t *)calloc((size_t)nb + 1u, sizeof(uint32_t));
+    if (!cnt) abort();
+    if (nb == 0u) return cnt;
+    cnt[0] = 1u;
+    for (uint32_t p = 0u; p < nb; ++p) {
+        if (p > 0u && blk_skip && blk_skip[p]) continue;
+        const MBlock *pb = &mf->blocks.data[p];
+        MOpcode last_op = MI_NOP;
+        for (uint32_t j = 0u; j < pb->insts.len; ++j) {
+            const MInst *ins = &pb->insts.data[j];
+            if (ins->op != MI_NOP) last_op = ins->op;
+            for (uint8_t k = 0u; k < ins->op_count; ++k) {
+                if (ins->ops[k].kind == MOP_BLOCK && ins->ops[k].u.block_id < nb) {
+                    uint32_t t = t2_common_redir(blk_redir, ins->ops[k].u.block_id);
+                    if (t < nb) cnt[t]++;
+                } else if (ins->ops[k].kind == MOP_JTABLE &&
+                           ins->ops[k].u.jtable_id < mf->jtables.len) {
+                    const MJTable *jt = &mf->jtables.data[ins->ops[k].u.jtable_id];
+                    if (jt->default_blk < nb) {
+                        uint32_t dt = t2_common_redir(blk_redir, jt->default_blk);
+                        if (dt < nb) cnt[dt] += 2u;
+                    }
+                    for (uint32_t e = 0u; e < jt->num_entries; ++e) {
+                        if (jt->targets[e] < nb) {
+                            uint32_t et = t2_common_redir(blk_redir, jt->targets[e]);
+                            if (et < nb) cnt[et] += 2u;
+                        }
+                    }
+                }
+            }
+        }
+        if (!t2_common_is_uncond_term_op(last_op)) {
+            uint32_t nl = t2_common_next_live_skip2(nb, blk_skip, p, UINT32_MAX, UINT32_MAX);
+            if (nl < nb) cnt[nl]++;
+        }
+    }
+    return cnt;
+}
+
+/* Classify a single MIR instruction for legality inside a Thumb-2 IT block:
+ *   0  -> no-op (emits 0 instructions)
+ *   1  -> strictly single 16-bit or 32-bit non-flag-setting, non-branching insn
+ *  -1  -> forbidden (flag-setting, multi-insn, branch, call, volatile, etc.) */
+static inline int t2_common_it_inst_slots(const MInst *ins) {
+    if (ins->is_call || ins->is_volatile) return -1;
+    switch ((unsigned)ins->op) {
+        case MI_NOP:
+            return 0;
+
+        case MI_T2_MOV: {
+            if (ins->op_count < 2u ||
+                ins->ops[0].kind != MOP_PREG || ins->ops[1].kind != MOP_PREG) {
+                return -1;
+            }
+            MPReg d = ins->ops[0].u.preg, s = ins->ops[1].u.preg;
+            if (!t2_common_is_gp_non_sp_pc(d) || s >= 16u || s == T2_PC) return -1;
+            return (d == s) ? 0 : 1;
+        }
+
+        case MI_T2_LI: {
+            if (ins->op_count < 2u ||
+                ins->ops[0].kind != MOP_PREG || ins->ops[1].kind != MOP_IMM) {
+                return -1;
+            }
+            MPReg d = ins->ops[0].u.preg;
+            if (!t2_common_is_gp_non_sp_pc(d)) return -1;
+            uint32_t val = (uint32_t)ins->ops[1].u.imm;
+            if ((val <= 255u && t2_common_is_lo(d)) ||
+                t2_is_mod_imm(val) || t2_is_mod_imm(~val) || val <= 0xFFFFu) {
+                return 1;
+            }
+            return -1;
+        }
+
+        case MI_T2_LD:
+        case MI_T2_ST: {
+            if (ins->op_count < 3u ||
+                ins->ops[0].kind != MOP_PREG || ins->ops[1].kind != MOP_PREG ||
+                ins->ops[2].kind != MOP_IMM) {
+                return -1;
+            }
+            MPReg r = ins->ops[0].u.preg, base = ins->ops[1].u.preg;
+            int64_t disp = ins->ops[2].u.imm;
+            if (!t2_common_is_gp_non_sp_pc(r) || base >= 16u || base == T2_PC) return -1;
+            return (disp >= -255 && disp <= 4095) ? 1 : -1;
+        }
+
+        case MI_T2_LD_IDX:
+        case MI_T2_ST_IDX: {
+            if (ins->op_count < 4u ||
+                ins->ops[0].kind != MOP_PREG || ins->ops[1].kind != MOP_PREG ||
+                ins->ops[2].kind != MOP_PREG || ins->ops[3].kind != MOP_IMM) {
+                return -1;
+            }
+            MPReg r = ins->ops[0].u.preg, base = ins->ops[1].u.preg, idx = ins->ops[2].u.preg;
+            int64_t sh = ins->ops[3].u.imm;
+            if (!t2_common_is_gp_non_sp_pc(r) || base >= 16u || base == T2_PC ||
+                !t2_common_is_gp_non_sp_pc(idx) || sh < 0 || sh > 3) {
+                return -1;
+            }
+            return 1;
+        }
+
+        case MI_T2_ADD: {
+            if (ins->aux_id == 6u || ins->aux_id == 8u || ins->op_count < 3u ||
+                ins->ops[0].kind != MOP_PREG || ins->ops[1].kind != MOP_PREG ||
+                ins->ops[2].kind != MOP_PREG) {
+                return -1;
+            }
+            if (ins->aux_id != 0u && !(ins->aux_id <= 4u && ins->aux_width > 0u)) return -1;
+            MPReg d = ins->ops[0].u.preg, a = ins->ops[1].u.preg, b = ins->ops[2].u.preg;
+            if (!t2_common_is_gp_non_sp_pc(d) || !t2_common_is_gp_non_sp_pc(a) ||
+                !t2_common_is_gp_non_sp_pc(b)) {
+                return -1;
+            }
+            return 1;
+        }
+
+        case MI_T2_SUB: {
+            if (ins->aux_id == 6u || ins->aux_id == 8u || ins->op_count < 3u ||
+                ins->ops[0].kind != MOP_PREG || ins->ops[1].kind != MOP_PREG ||
+                ins->ops[2].kind != MOP_PREG) {
+                return -1;
+            }
+            bool sh_ok = (ins->aux_id == 0u) ||
+                         (ins->aux_id <= 4u && ins->aux_width > 0u) ||
+                         (ins->aux_id == 7u && ins->aux_width > 0u);
+            if (!sh_ok) return -1;
+            MPReg d = ins->ops[0].u.preg, a = ins->ops[1].u.preg, b = ins->ops[2].u.preg;
+            if (!t2_common_is_gp_non_sp_pc(d) || !t2_common_is_gp_non_sp_pc(a) ||
+                !t2_common_is_gp_non_sp_pc(b)) {
+                return -1;
+            }
+            return 1;
+        }
+
+        case MI_T2_ADDI: {
+            if (ins->op_count < 3u ||
+                ins->ops[0].kind != MOP_PREG || ins->ops[1].kind != MOP_PREG ||
+                ins->ops[2].kind != MOP_IMM) {
+                return -1;
+            }
+            MPReg d = ins->ops[0].u.preg, s = ins->ops[1].u.preg;
+            if (!t2_common_is_gp_non_sp_pc(d) || !t2_common_is_gp_non_sp_pc(s)) return -1;
+            if (ins->aux_id == 1u) {
+                return t2_is_mod_imm((uint32_t)ins->ops[2].u.imm) ? 1 : -1;
+            }
+            if (ins->aux_id != 0u) return -1;
+            int32_t s32 = (int32_t)ins->ops[2].u.imm;
+            if (s32 == 0) return (d == s) ? 0 : 1;
+            if (s32 == INT32_MIN) return -1;
+            if (s32 >= -4095 && s32 <= 4095) return 1;
+            uint32_t mag = (s32 < 0) ? (uint32_t)(-(int64_t)s32) : (uint32_t)s32;
+            return t2_is_mod_imm(mag) ? 1 : -1;
+        }
+
+        case MI_T2_NEG: {
+            if (ins->op_count < 2u ||
+                ins->ops[0].kind != MOP_PREG || ins->ops[1].kind != MOP_PREG) {
+                return -1;
+            }
+            if (!t2_common_is_gp_non_sp_pc(ins->ops[0].u.preg) ||
+                !t2_common_is_gp_non_sp_pc(ins->ops[1].u.preg)) {
+                return -1;
+            }
+            return 1;
+        }
+
+        case MI_T2_AND:
+        case MI_T2_OR:
+        case MI_T2_XOR: {
+            if (ins->op_count < 3u ||
+                ins->ops[0].kind != MOP_PREG || ins->ops[1].kind != MOP_PREG ||
+                ins->ops[2].kind != MOP_PREG) {
+                return -1;
+            }
+            if (ins->aux_id != 0u && !(ins->aux_id <= 4u && ins->aux_width > 0u)) return -1;
+            if (!t2_common_is_gp_non_sp_pc(ins->ops[0].u.preg) ||
+                !t2_common_is_gp_non_sp_pc(ins->ops[1].u.preg) ||
+                !t2_common_is_gp_non_sp_pc(ins->ops[2].u.preg)) {
+                return -1;
+            }
+            return 1;
+        }
+
+        case MI_T2_ANDI:
+        case MI_T2_ORI:
+        case MI_T2_XORI: {
+            if (ins->op_count < 3u ||
+                ins->ops[0].kind != MOP_PREG || ins->ops[1].kind != MOP_PREG ||
+                ins->ops[2].kind != MOP_IMM) {
+                return -1;
+            }
+            if (!t2_common_is_gp_non_sp_pc(ins->ops[0].u.preg) ||
+                !t2_common_is_gp_non_sp_pc(ins->ops[1].u.preg)) {
+                return -1;
+            }
+            uint32_t imm = (uint32_t)ins->ops[2].u.imm;
+            if (ins->op == MI_T2_ANDI) {
+                if (imm == 0xFFu || imm == 0xFFFFu ||
+                    t2_is_mod_imm(imm) || t2_is_mod_imm(~imm) ||
+                    (imm > 0u && imm != 0xFFFFFFFFu && (imm & (imm + 1u)) == 0u)) {
+                    return 1;
+                }
+            } else if (ins->op == MI_T2_ORI) {
+                if (t2_is_mod_imm(imm) || t2_is_mod_imm(~imm)) return 1;
+            } else {
+                if (imm == 0xFFFFFFFFu || t2_is_mod_imm(imm)) return 1;
+            }
+            return -1;
+        }
+
+        case MI_T2_SHL:
+        case MI_T2_LSR:
+        case MI_T2_ASR: {
+            if (ins->op_count < 3u ||
+                ins->ops[0].kind != MOP_PREG || ins->ops[1].kind != MOP_PREG ||
+                ins->ops[2].kind != MOP_PREG) {
+                return -1;
+            }
+            if (!t2_common_is_gp_non_sp_pc(ins->ops[0].u.preg) ||
+                !t2_common_is_gp_non_sp_pc(ins->ops[1].u.preg) ||
+                !t2_common_is_gp_non_sp_pc(ins->ops[2].u.preg)) {
+                return -1;
+            }
+            return 1;
+        }
+
+        case MI_T2_SHLI:
+        case MI_T2_LSRI:
+        case MI_T2_ASRI: {
+            if (ins->op_count < 3u ||
+                ins->ops[0].kind != MOP_PREG || ins->ops[1].kind != MOP_PREG ||
+                ins->ops[2].kind != MOP_IMM) {
+                return -1;
+            }
+            MPReg d = ins->ops[0].u.preg, s = ins->ops[1].u.preg;
+            if (!t2_common_is_gp_non_sp_pc(d) || !t2_common_is_gp_non_sp_pc(s)) return -1;
+            uint32_t sh = (uint32_t)ins->ops[2].u.imm & 31u;
+            if (sh == 0u) return (d == s) ? 0 : 1;
+            return 1;
+        }
+
+        case MI_T2_EXT: {
+            if (ins->op_count < 2u ||
+                ins->ops[0].kind != MOP_PREG || ins->ops[1].kind != MOP_PREG) {
+                return -1;
+            }
+            if (!t2_common_is_gp_non_sp_pc(ins->ops[0].u.preg) ||
+                !t2_common_is_gp_non_sp_pc(ins->ops[1].u.preg)) {
+                return -1;
+            }
+            return 1;
+        }
+
+        case MI_T2_MUL: {
+            if (ins->op_count < 3u ||
+                ins->ops[0].kind != MOP_PREG || ins->ops[1].kind != MOP_PREG ||
+                ins->ops[2].kind != MOP_PREG) {
+                return -1;
+            }
+            if (!t2_common_is_gp_non_sp_pc(ins->ops[0].u.preg) ||
+                !t2_common_is_gp_non_sp_pc(ins->ops[1].u.preg) ||
+                !t2_common_is_gp_non_sp_pc(ins->ops[2].u.preg)) {
+                return -1;
+            }
+            return 1;
+        }
+
+        case MI_T2_MLA:
+        case MI_T2_MLS: {
+            if (ins->op_count < 4u ||
+                ins->ops[0].kind != MOP_PREG || ins->ops[1].kind != MOP_PREG ||
+                ins->ops[2].kind != MOP_PREG || ins->ops[3].kind != MOP_PREG) {
+                return -1;
+            }
+            if (!t2_common_is_gp_non_sp_pc(ins->ops[0].u.preg) ||
+                !t2_common_is_gp_non_sp_pc(ins->ops[1].u.preg) ||
+                !t2_common_is_gp_non_sp_pc(ins->ops[2].u.preg) ||
+                !t2_common_is_gp_non_sp_pc(ins->ops[3].u.preg)) {
+                return -1;
+            }
+            return 1;
+        }
+
+        case MI_T2_BITOP: {
+            if (ins->op_count < 2u ||
+                ins->ops[0].kind != MOP_PREG || ins->ops[1].kind != MOP_PREG) {
+                return -1;
+            }
+            if (!t2_common_is_gp_non_sp_pc(ins->ops[0].u.preg) ||
+                !t2_common_is_gp_non_sp_pc(ins->ops[1].u.preg)) {
+                return -1;
+            }
+            if (ins->aux_id == 0u || ins->aux_id == 3u) return 1;
+            if (ins->aux_id == 2u && ins->width != 2u) return 1;
+            if (ins->aux_id == 5u && ins->op_count >= 3u && ins->ops[2].kind == MOP_IMM) {
+                uint32_t imm = (uint32_t)ins->ops[2].u.imm;
+                uint32_t lsb = imm & 0xFFu;
+                uint32_t w   = (imm >> 8u) & 0xFFu;
+                return (lsb < 32u && w >= 1u && lsb + w <= 32u) ? 1 : -1;
+            }
+            if (ins->aux_id == 6u && ins->op_count >= 3u && ins->ops[2].kind == MOP_IMM) {
+                return ((uint32_t)ins->ops[2].u.imm <= 31u) ? 1 : -1;
+            }
+            if (ins->aux_id == 7u && ins->op_count >= 3u && ins->ops[2].kind == MOP_IMM) {
+                uint32_t imm = (uint32_t)ins->ops[2].u.imm;
+                uint32_t sat = imm & 0xFFu;
+                uint32_t sh  = (imm >> 8u) & 0x1Fu;
+                return (sat >= 1u && sat <= 32u && sh <= 31u) ? 1 : -1;
+            }
+            return -1;
+        }
+
+        case MI_T2_VMOV_F: {
+            if (ins->op_count < 2u ||
+                ins->ops[0].kind != MOP_PREG || ins->ops[1].kind != MOP_PREG) {
+                return -1;
+            }
+            MPReg d = ins->ops[0].u.preg, s = ins->ops[1].u.preg;
+            if (!t2_common_is_fp_reg(d) || !t2_common_is_fp_reg(s)) return -1;
+            return (d == s) ? 0 : 1;
+        }
+
+        case MI_T2_VLD:
+        case MI_T2_VST: {
+            if (ins->op_count < 3u ||
+                ins->ops[0].kind != MOP_PREG || ins->ops[1].kind != MOP_PREG ||
+                ins->ops[2].kind != MOP_IMM) {
+                return -1;
+            }
+            MPReg vr = ins->ops[0].u.preg, base = ins->ops[1].u.preg;
+            int64_t disp = ins->ops[2].u.imm;
+            if (!t2_common_is_fp_reg(vr) || base >= 16u || base == T2_PC) return -1;
+            return (disp >= -1020 && disp <= 1020 && (disp & 3) == 0) ? 1 : -1;
+        }
+
+        case MI_T2_FADD:
+        case MI_T2_FSUB:
+        case MI_T2_FMUL:
+        case MI_T2_FMADD: {
+            if (ins->op_count < 3u ||
+                ins->ops[0].kind != MOP_PREG || ins->ops[1].kind != MOP_PREG ||
+                ins->ops[2].kind != MOP_PREG) {
+                return -1;
+            }
+            if (!t2_common_is_fp_reg(ins->ops[0].u.preg) ||
+                !t2_common_is_fp_reg(ins->ops[1].u.preg) ||
+                !t2_common_is_fp_reg(ins->ops[2].u.preg)) {
+                return -1;
+            }
+            return 1;
+        }
+
+        case MI_T2_FNEG:
+        case MI_T2_FABS: {
+            if (ins->op_count < 2u ||
+                ins->ops[0].kind != MOP_PREG || ins->ops[1].kind != MOP_PREG) {
+                return -1;
+            }
+            if (!t2_common_is_fp_reg(ins->ops[0].u.preg) ||
+                !t2_common_is_fp_reg(ins->ops[1].u.preg)) {
+                return -1;
+            }
+            return 1;
+        }
+
+        default:
+            return -1;
+    }
+}
+
+typedef struct {
+    bool     is_diamond;
+    MCond    first_cond;
+    uint32_t total_slots;
+    bool     slot_is_then[4];
+    uint32_t arm1_blk;
+    uint32_t arm2_blk;
+    uint32_t merge_blk;
+    bool     consume_nxt_br;
+} T2ItCfgPlan;
+
+static inline bool t2_common_it_analyze_arm(const MFunc *mf, const uint32_t *blk_redir,
+                                            const bool *blk_skip, const uint32_t *pred_cnt,
+                                            uint32_t src_b, uint32_t arm_blk, uint32_t max_slots,
+                                            uint32_t *out_slots, uint32_t *out_exit) {
+    uint32_t nb = mf->blocks.len;
+    if (arm_blk <= src_b || arm_blk >= nb) return false;
+    if (blk_skip && blk_skip[arm_blk]) return false;
+    if (!pred_cnt || pred_cnt[arm_blk] != 1u) return false;
+
+    const MBlock *ab = &mf->blocks.data[arm_blk];
+    uint32_t slots = 0u;
+    uint32_t exit_blk = UINT32_MAX;
+    for (uint32_t k = 0u; k < ab->insts.len; ++k) {
+        const MInst *ins = &ab->insts.data[k];
+        if (ins->op == MI_NOP) continue;
+        if (exit_blk != UINT32_MAX) return false; /* instruction after MI_T2_B */
+        if (ins->op == MI_T2_B && ins->op_count >= 1u && ins->ops[0].kind == MOP_BLOCK) {
+            exit_blk = t2_common_redir(blk_redir, ins->ops[0].u.block_id);
+            continue;
+        }
+        int s = t2_common_it_inst_slots(ins);
+        if (s < 0) return false;
+        slots += (uint32_t)s;
+        if (slots > max_slots) return false;
+    }
+    if (slots == 0u) return false;
+    if (exit_blk == UINT32_MAX) {
+        exit_blk = t2_common_next_live_skip2(nb, blk_skip, arm_blk, UINT32_MAX, UINT32_MAX);
+    }
+    if (exit_blk >= nb || exit_blk == arm_blk) return false;
+    *out_slots = slots;
+    *out_exit  = exit_blk;
+    return true;
+}
+
+static inline bool t2_common_match_it_cfg(const MFunc *mf, const uint32_t *blk_redir,
+                                          const bool *blk_skip, const uint32_t *pred_cnt,
+                                          uint32_t b, uint32_t next_live,
+                                          uint32_t j, uint32_t nxt, const uint8_t *skip,
+                                          bool is_elided_cmp, MCond elided_cc,
+                                          uint32_t elided_t_raw, T2ItCfgPlan *out_plan) {
+    uint32_t nb = mf->blocks.len;
+    const MBlock *blk = &mf->blocks.data[b];
+    uint32_t ninst = blk->insts.len;
+    const MInst *ins = &blk->insts.data[j];
+
+    bool consume_nxt_br = false;
+    uint32_t fall_blk = next_live;
+    if (nxt < ninst) {
+        if (blk->insts.data[nxt].op != MI_T2_B ||
+            blk->insts.data[nxt].op_count < 1u ||
+            blk->insts.data[nxt].ops[0].kind != MOP_BLOCK) {
+            return false;
+        }
+        uint32_t after_nxt = nxt + 1u;
+        while (after_nxt < ninst && skip[after_nxt]) after_nxt++;
+        if (after_nxt != ninst) return false;
+        fall_blk       = t2_common_redir(blk_redir, blk->insts.data[nxt].ops[0].u.block_id);
+        consume_nxt_br = true;
+    }
+
+    MCond taken_cc = elided_cc;
+    uint32_t taken_blk = UINT32_MAX;
+    if (is_elided_cmp) {
+        taken_blk = t2_common_redir(blk_redir, elided_t_raw);
+    } else {
+        uint8_t tgt_idx = 0u;
+        if (!arm_is_cond_br(ins->op, &tgt_idx) ||
+            ins->op_count <= tgt_idx || ins->ops[tgt_idx].kind != MOP_BLOCK) {
+            return false;
+        }
+        if (ins->op == MI_T2_BC) {
+            if (ins->aux_id == 1u) {
+                if (ins->op_count != 6u) return false;
+                if (ins->ops[1].kind == MOP_IMM &&
+                    !t2_is_mod_imm((uint32_t)ins->ops[1].u.imm)) {
+                    return false;
+                }
+            } else if (ins->aux_id == 2u) {
+                if (ins->op_count != 6u) return false;
+                if (ins->ops[5].kind == MOP_IMM &&
+                    !t2_is_mod_imm((uint32_t)ins->ops[5].u.imm)) {
+                    return false;
+                }
+            } else if (ins->aux_id != 0u) {
+                return false;
+            }
+            taken_cc = ins->ops[2].u.cond;
+        } else if (ins->op == MI_T2_BR_Z) {
+            taken_cc = MCOND_EQ;
+        } else if (ins->op == MI_T2_BR_NZ) {
+            taken_cc = MCOND_NE;
+        } else {
+            taken_cc = ins->ops[2].u.cond;
+        }
+        taken_blk = t2_common_redir(blk_redir, ins->ops[tgt_idx].u.block_id);
+    }
+
+    if (taken_cc == MCOND_P || taken_cc == MCOND_NP) return false;
+    if (taken_blk >= nb || fall_blk >= nb || taken_blk == fall_blk) return false;
+
+    MCond fall_cc = pir_asm_invert_cond(taken_cc);
+
+    uint32_t fall_slots = 0u, fall_exit = UINT32_MAX;
+    bool fall_ok = t2_common_it_analyze_arm(mf, blk_redir, blk_skip, pred_cnt, b,
+                                            fall_blk, 4u, &fall_slots, &fall_exit);
+    /* Pattern 1: Fallthrough triangle (b -> fall_blk -> taken_blk) with zero trailing branch. */
+    if (fall_ok && fall_exit == taken_blk &&
+        t2_common_next_live_skip2(nb, blk_skip, b, fall_blk, UINT32_MAX) == taken_blk) {
+        out_plan->is_diamond      = false;
+        out_plan->first_cond      = fall_cc;
+        out_plan->total_slots     = fall_slots;
+        for (uint32_t k = 0u; k < 4u; ++k) out_plan->slot_is_then[k] = true;
+        out_plan->arm1_blk        = fall_blk;
+        out_plan->arm2_blk        = UINT32_MAX;
+        out_plan->merge_blk       = taken_blk;
+        out_plan->consume_nxt_br  = consume_nxt_br;
+        return true;
+    }
+
+    uint32_t taken_slots = 0u, taken_exit = UINT32_MAX;
+    bool taken_ok = t2_common_it_analyze_arm(mf, blk_redir, blk_skip, pred_cnt, b,
+                                             taken_blk, 4u, &taken_slots, &taken_exit);
+    /* Pattern 2: Taken triangle (b -> taken_blk -> fall_blk) with zero trailing branch. */
+    if (taken_ok && taken_exit == fall_blk &&
+        t2_common_next_live_skip2(nb, blk_skip, b, taken_blk, UINT32_MAX) == fall_blk) {
+        out_plan->is_diamond      = false;
+        out_plan->first_cond      = taken_cc;
+        out_plan->total_slots     = taken_slots;
+        for (uint32_t k = 0u; k < 4u; ++k) out_plan->slot_is_then[k] = true;
+        out_plan->arm1_blk        = taken_blk;
+        out_plan->arm2_blk        = UINT32_MAX;
+        out_plan->merge_blk       = fall_blk;
+        out_plan->consume_nxt_br  = consume_nxt_br;
+        return true;
+    }
+
+    /* Pattern 3: Small 2-sided diamond (b -> fall_blk / taken_blk -> merge_blk),
+     * total slots <= 4, with zero trailing branch after IT block. */
+    if (fall_ok && taken_ok && fall_slots + taken_slots <= 4u &&
+        fall_exit == taken_exit &&
+        t2_common_next_live_skip2(nb, blk_skip, b, fall_blk, taken_blk) == fall_exit) {
+        out_plan->is_diamond      = true;
+        out_plan->first_cond      = fall_cc;
+        out_plan->total_slots     = fall_slots + taken_slots;
+        for (uint32_t k = 0u; k < fall_slots; ++k) out_plan->slot_is_then[k] = true;
+        for (uint32_t k = fall_slots; k < 4u; ++k) out_plan->slot_is_then[k] = false;
+        out_plan->arm1_blk        = fall_blk;
+        out_plan->arm2_blk        = taken_blk;
+        out_plan->merge_blk       = fall_exit;
+        out_plan->consume_nxt_br  = consume_nxt_br;
+        return true;
+    }
+
+    return false;
 }
 
 #endif /* PIR_BACKEND_THUMB2_COMMON_H */

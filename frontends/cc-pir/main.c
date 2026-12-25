@@ -54,6 +54,10 @@ static bool opt_MP;
 static bool opt_S;
 static bool opt_c;
 static bool opt_flto;
+static bool opt_shared;
+static bool opt_relocatable;
+static bool opt_rdynamic;
+static int opt_whole_program = -1; /* -1 = auto, 0 = off, 1 = on */
 static bool opt_verbose;
 static bool opt_verbose_noop;
 static bool nofork;
@@ -154,77 +158,69 @@ static void append_pir_cap(const char *cap) {
   }
 }
 
-static void append_native_pir_caps(void) {
-#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__CC_PIR__)
-  uint32_t eax = 0u, ebx = 0u, ecx = 0u, edx = 0u;
-  __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0u), "c"(0u));
-  if (eax < 7u) return;
-  __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1u), "c"(0u));
-  bool has_osxsave = ((ecx >> 27u) & 1u) != 0u;
-  bool has_avx     = ((ecx >> 28u) & 1u) != 0u;
-  bool has_fma     = ((ecx >> 12u) & 1u) != 0u;
-  if (!has_osxsave || !has_avx) return;
-  uint32_t xcr0_lo = 0u, xcr0_hi = 0u;
-  __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0u));
-  bool os_ymm = (xcr0_lo & 0x06u) == 0x06u;
-  bool os_zmm = (xcr0_lo & 0xE6u) == 0xE6u;
-  if (!os_ymm) return;
-  __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7u), "c"(0u));
-  bool has_avx2     = ((ebx >> 5u) & 1u) != 0u;
-  bool has_bmi2     = ((ebx >> 8u) & 1u) != 0u;
-  bool has_avx512f  = ((ebx >> 16u) & 1u) != 0u;
-  bool has_avx512dq = ((ebx >> 17u) & 1u) != 0u;
-  bool has_avx512bw = ((ebx >> 30u) & 1u) != 0u;
-  bool has_avx512vl = ((ebx >> 31u) & 1u) != 0u;
-  if (os_zmm && has_avx512f && has_avx512dq && has_avx512bw && has_avx512vl &&
-      has_avx2 && has_fma && has_bmi2) {
-    append_pir_cap("x86-64-v4");
-  } else if (has_avx2 && has_fma && has_bmi2) {
-    append_pir_cap("x86-64-v3");
-  } else {
-    if (has_avx2) append_pir_cap("avx2");
-    if (has_fma)  append_pir_cap("fma");
-    if (has_bmi2) append_pir_cap("bmi2");
-  }
-#elif defined(__linux__) && (defined(__x86_64__) || defined(_M_X64))
-  FILE *fp = fopen("/proc/cpuinfo", "r");
-  if (!fp) return;
-  char line[4096];
-  bool has_avx2 = false, has_fma = false, has_bmi2 = false;
-  bool has_avx512f = false, has_avx512dq = false, has_avx512bw = false, has_avx512vl = false;
-  while (fgets(line, sizeof(line), fp)) {
-    if (strncmp(line, "flags", 5) != 0) continue;
-    char *colon = strchr(line, ':');
-    if (!colon) continue;
-    char *p = colon + 1;
-    while (*p) {
-      while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
-      if (!*p) break;
-      char *tok = p;
-      while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
-      size_t n = (size_t)(p - tok);
-      if (n == 4 && memcmp(tok, "avx2", 4) == 0) has_avx2 = true;
-      else if (n == 3 && memcmp(tok, "fma", 3) == 0) has_fma = true;
-      else if (n == 4 && memcmp(tok, "bmi2", 4) == 0) has_bmi2 = true;
-      else if (n == 7 && memcmp(tok, "avx512f", 7) == 0) has_avx512f = true;
-      else if (n == 8 && memcmp(tok, "avx512dq", 8) == 0) has_avx512dq = true;
-      else if (n == 8 && memcmp(tok, "avx512bw", 8) == 0) has_avx512bw = true;
-      else if (n == 8 && memcmp(tok, "avx512vl", 8) == 0) has_avx512vl = true;
+static bool append_x86_mflag_cap(const char *flag) {
+  static const struct {
+    const char *flag;
+    const char *cap;
+  } tbl[] = {
+    { "-mpopcnt",          "popcnt" },
+    { "-msse4.1",          "sse4.1" },
+    { "-msse4.2",          "sse4.2" },
+    { "-mbmi",             "bmi1" },
+    { "-mbmi2",            "bmi2" },
+    { "-mlzcnt",           "lzcnt" },
+    { "-mmovbe",           "movbe" },
+    { "-mf16c",            "f16c" },
+    { "-mpclmul",          "pclmul" },
+    { "-mfma",             "fma" },
+    { "-mavx2",            "avx2" },
+    { "-mavx512f",         "avx512" },
+    { "-mavx512bw",        "avx512" },
+    { "-mavx512dq",        "avx512" },
+    { "-mavx512vl",        "avx512vl" },
+    { "-mavx512vnni",      "avx512vnni" },
+    { "-mavx512vpopcntdq", "avx512vpopcntdq" },
+    { "-mavxvnni",         "avxvnni" },
+  };
+  for (size_t idx = 0; idx < sizeof(tbl) / sizeof(tbl[0]); idx++) {
+    if (!strcmp(flag, tbl[idx].flag)) {
+      append_pir_cap(tbl[idx].cap);
+      return true;
     }
-    break;
   }
-  fclose(fp);
-  if (has_avx512f && has_avx512dq && has_avx512bw && has_avx512vl &&
-      has_avx2 && has_fma && has_bmi2) {
+  return false;
+}
+
+static void append_march_pir_caps(const char *arch) {
+  if (!strcmp(arch, "native")) {
+    append_pir_cap("native");
+  } else if (!strcmp(arch, "icelake-client") || !strcmp(arch, "icelake-server") ||
+             !strcmp(arch, "tigerlake") || !strcmp(arch, "rocketlake") ||
+             !strcmp(arch, "sapphirerapids") || !strcmp(arch, "emeraldrapids") ||
+             !strcmp(arch, "graniterapids") || !strcmp(arch, "znver4") ||
+             !strcmp(arch, "znver5")) {
     append_pir_cap("x86-64-v4");
-  } else if (has_avx2 && has_fma && has_bmi2) {
+    append_pir_cap("avx512vnni");
+    append_pir_cap("avx512vpopcntdq");
+  } else if (!strcmp(arch, "x86-64-v4") || !strcmp(arch, "skylake-avx512") ||
+             !strcmp(arch, "cascadelake")) {
+    append_pir_cap("x86-64-v4");
+  } else if (!strcmp(arch, "alderlake") || !strcmp(arch, "raptorlake") ||
+             !strcmp(arch, "meteorlake") || !strcmp(arch, "arrowlake") ||
+             !strcmp(arch, "lunarlake")) {
     append_pir_cap("x86-64-v3");
-  } else {
-    if (has_avx2) append_pir_cap("avx2");
-    if (has_fma)  append_pir_cap("fma");
-    if (has_bmi2) append_pir_cap("bmi2");
+    append_pir_cap("avxvnni");
+  } else if (!strcmp(arch, "x86-64-v3") || !strcmp(arch, "haswell") ||
+             !strcmp(arch, "broadwell") || !strcmp(arch, "skylake") ||
+             !strcmp(arch, "kabylake") || !strcmp(arch, "coffeelake") ||
+             !strcmp(arch, "znver1") || !strcmp(arch, "znver2") ||
+             !strcmp(arch, "znver3")) {
+    append_pir_cap("x86-64-v3");
+  } else if (!strcmp(arch, "x86-64-v2") || !strcmp(arch, "nehalem") ||
+             !strcmp(arch, "westmere") || !strcmp(arch, "sandybridge") ||
+             !strcmp(arch, "ivybridge")) {
+    append_pir_cap("x86-64-v2");
   }
-#endif
 }
 PirTargetInfo pir_tinfo;
 
@@ -677,6 +673,29 @@ static void build_ld_paths(const char *opt_B, StringArray *paths) {
   platform_search_dirs(&ld_paths);
 }
 
+static void check_wl_whole_program_flags(const char *wl_arg) {
+  const char *p = wl_arg;
+  while (p && *p) {
+    const char *comma = strchr(p, ',');
+    size_t len = comma ? (size_t)(comma - p) : strlen(p);
+    if ((len == 7 && memcmp(p, "-shared", 7) == 0) ||
+        (len == 11 && memcmp(p, "-dynamiclib", 11) == 0) ||
+        (len == 7 && memcmp(p, "-bundle", 7) == 0)) {
+      opt_shared = true;
+    } else if ((len == 2 && memcmp(p, "-r", 2) == 0) ||
+               (len == 13 && memcmp(p, "--relocatable", 13) == 0)) {
+      opt_relocatable = true;
+    } else if ((len == 15 && memcmp(p, "-export-dynamic", 15) == 0) ||
+               (len == 16 && memcmp(p, "--export-dynamic", 16) == 0) ||
+               (len == 15 && memcmp(p, "-export_dynamic", 15) == 0)) {
+      opt_rdynamic = true;
+    }
+    if (!comma)
+      break;
+    p = comma + 1;
+  }
+}
+
 static int parse_args(int argc, char **argv, StringArray *input_args) {
   const char *opt_B = NULL;
   bool opt_nostdinc = false;
@@ -828,6 +847,7 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
       continue;
 
     if (startswith(argv[i], &arg, "-Wl,")) {
+      check_wl_whole_program_flags(arg);
       strarray_push(input_args, argv[i]);
       continue;
     }
@@ -865,6 +885,8 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
         !strcmp(argv[i], "-twolevel_namespace") ||
         !strcmp(argv[i], "-single_module") ||
         !strcmp(argv[i], "-keep_private_externs")) {
+      if (!strcmp(argv[i], "-dynamiclib") || !strcmp(argv[i], "-bundle"))
+        opt_shared = true;
       strarray_push(&opt_ld_flags, argv[i]);
       continue;
     }
@@ -1012,6 +1034,10 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
       opt_emit_pir = true;
       continue;
     }
+    if (!strcmp(argv[i], "--whole-program")) {
+      opt_whole_program = 1;
+      continue;
+    }
     if (take_arg_s(argv, &i, &arg, "-isysroot")) {
       opt_isysroot = arg;
       continue;
@@ -1033,36 +1059,11 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
       append_pir_cap(arg);
       continue;
     }
-    if (!strcmp(argv[i], "-mavx2")) {
-      append_pir_cap("avx2");
-      continue;
-    }
-    if (!strcmp(argv[i], "-mavx512f") || !strcmp(argv[i], "-mavx512bw") ||
-        !strcmp(argv[i], "-mavx512dq") || !strcmp(argv[i], "-mavx512vl")) {
-      append_pir_cap("avx512");
-      continue;
-    }
-    if (!strcmp(argv[i], "-mfma")) {
-      append_pir_cap("fma");
-      continue;
-    }
-    if (!strcmp(argv[i], "-mbmi2")) {
-      append_pir_cap("bmi2");
+    if (append_x86_mflag_cap(argv[i])) {
       continue;
     }
     if (startswith(argv[i], &arg, "-march=")) {
-      if (!strcmp(arg, "native")) {
-        append_native_pir_caps();
-      } else if (!strcmp(arg, "x86-64-v4") || !strcmp(arg, "skylake-avx512") ||
-          !strcmp(arg, "icelake-client") || !strcmp(arg, "icelake-server") ||
-          !strcmp(arg, "tigerlake") || !strcmp(arg, "sapphirerapids") ||
-          !strcmp(arg, "znver4") || !strcmp(arg, "znver5")) {
-        append_pir_cap("x86-64-v4");
-      } else if (!strcmp(arg, "x86-64-v3") || !strcmp(arg, "haswell") ||
-                 !strcmp(arg, "broadwell") || !strcmp(arg, "skylake") ||
-                 !strcmp(arg, "znver1") || !strcmp(arg, "znver2") || !strcmp(arg, "znver3")) {
-        append_pir_cap("x86-64-v3");
-      }
+      append_march_pir_caps(arg);
       continue;
     }
 
@@ -1103,6 +1104,11 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
 
       if (!strcmp(arg, "math-errno")) {
         opt_math_errno_override = b ? 1 : 0;
+        continue;
+      }
+
+      if (!strcmp(arg, "whole-program")) {
+        opt_whole_program = b ? 1 : 0;
         continue;
       }
 
@@ -1196,6 +1202,7 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
         continue;
 
       if (!strcmp(arg, "shared")) {
+        opt_shared = true;
         strarray_push(&opt_ld_flags, "-shared");
         continue;
       }
@@ -1204,6 +1211,8 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
           !strcmp(arg, "static") ||
           !strcmp(arg, "pie") ||
           !strcmp(arg, "no-pie")) {
+        if (!strcmp(arg, "rdynamic"))
+          opt_rdynamic = true;
         strarray_push(&elf_ld_flags, argv[i]);
         continue;
       }
@@ -1212,8 +1221,11 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
           !strcmp(arg, "static-pie") ||
           !strcmp(arg, "static-libgcc") ||
           !strcmp(arg, "nopie") ||
-          !strcmp(arg, "pipe"))
+          !strcmp(arg, "pipe")) {
+        if (!strcmp(arg, "r"))
+          opt_relocatable = true;
         continue;
+      }
     }
 
     if (!strcmp(argv[i], "-nostdinc")) {
@@ -1508,16 +1520,55 @@ static void run_cc1(const char *input, const char *output) {
     cleanup_exit(1);
 }
 
+static void run_pirc_compile(StringArray *inputs, const char *output, bool whole_program) {
+  if (!whole_program) {
+    run_assembler_multi(inputs, output);
+    return;
+  }
+  StringArray arr = {0};
+  const char *pirc_bin = (opt_pirc && opt_pirc[0]) ? opt_pirc : default_as;
+  strarray_push(&arr, (pirc_bin && pirc_bin[0]) ? pirc_bin : "pirc");
+  if (opt_pir_target && opt_pir_target[0] && strcmp(opt_pir_target, "generic") != 0) {
+    strarray_push(&arr, "--target");
+    strarray_push(&arr, opt_pir_target);
+  }
+  if (opt_pir_caps && opt_pir_caps[0]) {
+    strarray_push(&arr, "--caps");
+    strarray_push(&arr, opt_pir_caps);
+  }
+  strarray_push(&arr, opt_pir_opt_level == 0 ? "-O0" : opt_pir_opt_level == 1 ? "-O1" : opt_pir_opt_level == 2 ? "-O2" : "-O3");
+  strarray_push(&arr, "--whole-program");
+  strarray_push(&arr, "-c");
+  for (int i = 0; i < inputs->len; i++)
+    strarray_push(&arr, inputs->data[i]);
+  strarray_push(&arr, "-o");
+  strarray_push(&arr, output);
+  strarray_push(&arr, NULL);
+  run_subprocess(arr.data);
+}
+
 static void run_cc1_as(const char *input, const char *output) {
   if (opt_verbose_noop) {
     char *tmp = create_tmpfile();
-    run_assembler(tmp, output);
+    if (opt_whole_program == 1) {
+      StringArray one = {0};
+      strarray_push(&one, tmp);
+      run_pirc_compile(&one, output, true);
+    } else {
+      run_assembler(tmp, output);
+    }
     return;
   }
 
   char *tmp = create_tmpfile();
   run_cc1(input, tmp);
-  run_assembler(tmp, output);
+  if (opt_whole_program == 1) {
+    StringArray one = {0};
+    strarray_push(&one, tmp);
+    run_pirc_compile(&one, output, true);
+  } else {
+    run_assembler(tmp, output);
+  }
 }
 
 static void print_linemarker(FILE *out, Token *tok) {
@@ -1882,6 +1933,7 @@ int main(int argc, char **argv) {
   StringArray ld_args = {0};
   StringArray lto_pir_inputs = {0};
   int lto_ld_insert_pos = -1;
+  bool has_native_obj = false;
   FileType opt_x = FILE_NONE;
   for (int i = 0; i < input_args.len; i++) {
     const char *input = input_args.data[i];
@@ -1921,6 +1973,7 @@ int main(int argc, char **argv) {
       char *tmp = create_tmpfile();
       run_host_assembler(input, tmp, type == FILE_ASM_PP, &asm_pp_args);
       strarray_push(&ld_args, tmp);
+      has_native_obj = true;
       continue;
     }
 
@@ -1938,6 +1991,7 @@ int main(int argc, char **argv) {
         strarray_push(&lto_pir_inputs, input);
       } else {
         strarray_push(&ld_args, input);
+        has_native_obj = true;
       }
       continue;
     }
@@ -1968,6 +2022,8 @@ int main(int argc, char **argv) {
           strarray_push(&pargs, opt_pir_caps);
         }
         strarray_push(&pargs, opt_pir_opt_level == 0 ? "-O0" : opt_pir_opt_level == 1 ? "-O1" : opt_pir_opt_level == 2 ? "-O2" : "-O3");
+        if (opt_whole_program == 1)
+          strarray_push(&pargs, "--whole-program");
         strarray_push(&pargs, "-S");
         strarray_push(&pargs, tmp);
         strarray_push(&pargs, "-o");
@@ -1988,7 +2044,7 @@ int main(int argc, char **argv) {
         run_cc1_as(input, (opt_o ? opt_o : replace_extn(input, ".o")));
       continue;
     }
-    if (opt_flto) {
+    if (opt_flto || opt_whole_program == 1) {
       char *tmp = create_tmpfile();
       run_cc1(input, tmp);
       if (lto_ld_insert_pos < 0)
@@ -1999,12 +2055,17 @@ int main(int argc, char **argv) {
     char *tmp = create_tmpfile();
     run_cc1_as(input, tmp);
     strarray_push(&ld_args, tmp);
+    has_native_obj = true;
     continue;
   }
 
   if (lto_pir_inputs.len > 0) {
+    bool is_final_exe = !opt_shared && !opt_relocatable && !opt_rdynamic &&
+                        !opt_c && !opt_S && !opt_E && !opt_M;
+    bool use_whole_program = (opt_whole_program == 1) ||
+                             (opt_whole_program < 0 && is_final_exe && !has_native_obj);
     char *lto_obj = create_tmpfile();
-    run_assembler_multi(&lto_pir_inputs, lto_obj);
+    run_pirc_compile(&lto_pir_inputs, lto_obj, use_whole_program);
     StringArray merged_ld_args = {0};
     int ins = (lto_ld_insert_pos >= 0 && lto_ld_insert_pos <= ld_args.len) ? lto_ld_insert_pos : 0;
     for (int i = 0; i < ins; i++)

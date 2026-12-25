@@ -199,10 +199,11 @@ package Cg_Stmt is
 
    -- Shared exception, task/entry, and array-slide helpers
    procedure Push_Handler
-     (Ctx     : Context;
-      Lbl     : String;
-      SS_Mark : Unbounded_String := Null_Unbounded_String;
-      SP_Mark : Unbounded_String := Null_Unbounded_String);
+     (Ctx        : Context;
+      Lbl        : String;
+      SS_Mark    : Unbounded_String := Null_Unbounded_String;
+      SP_Mark    : Unbounded_String := Null_Unbounded_String;
+      Is_Cleanup : Boolean := False);
 
    procedure Emit_Try_With_Handlers
      (Ctx          : Context;

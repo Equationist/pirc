@@ -41,6 +41,477 @@ static inline bool t2_preg_is_fp(MPReg r) {
     return r >= 32u && r < 64u;
 }
 
+/* =========================================================================
+ * Fast-Path Leaf Shrink-Wrapping (Thumb-2)
+ * =========================================================================
+ * Moves callee-saved register pushes / SP frame setup out of entry guard
+ * blocks that take an early leaf return (using only r0..r3 and caller-saved
+ * r12/s0..s15), emitting bare `bx lr` in cloned early-return leaf blocks.
+ */
+
+static bool t2_sw_is_fp_preg(MPReg p) {
+    return t2_preg_is_fp(p);
+}
+
+static uint32_t t2_sw_reg_num(MPReg p) {
+    return (p < 16u) ? (uint32_t)p : (uint32_t)(p & 15u);
+}
+
+static bool t2_sw_is_cs_gp(MPReg p, const void *ctx) {
+    (void)ctx;
+    return !t2_preg_is_fp(p) && p >= T2_R4 && p <= T2_R11;
+}
+
+static bool t2_sw_is_cs_fp(MPReg p, const void *ctx) {
+    (void)ctx;
+    /* AAPCS callee-saved VFP regs: d8..d15 (even s16..s30: 40..47, odd s17..s31: 56..63). */
+    return (p >= 40u && p < 48u) || (p >= 56u && p < 64u);
+}
+
+static bool t2_sw_is_safe_arg_gp(MPReg p, const void *ctx) {
+    (void)ctx;
+    /* Only AAPCS argument regs r0..r3 are safe deferred-copy sources (r12 may be
+     * clobbered implicitly by pick_tmp in guard instructions). */
+    return !t2_preg_is_fp(p) && p <= T2_R3;
+}
+
+static bool t2_sw_check_gp_reg(MPReg p, bool is_def, MOpcode op, const void *ctx) {
+    (void)is_def; (void)op; (void)ctx;
+    /* Forbid r12 (so pick_tmp always selects caller-saved r12 and never falls back to
+     * callee-saved r11 before the prologue), plus SP, LR, and PC. */
+    return p < T2_R12;
+}
+
+static bool t2_sw_inst_allowed(const MInst *ins, bool allow_branch) {
+    if (ins->is_call || ins->is_volatile) return false;
+    switch ((unsigned)ins->op) {
+        case MI_NOP:
+        case MI_COPY:
+        case MI_T2_LI:
+        case MI_T2_MOV:
+        case MI_T2_ADD:
+        case MI_T2_ADDI:
+        case MI_T2_SUB:
+        case MI_T2_NEG:
+        case MI_T2_MUL:
+        case MI_T2_MLA:
+        case MI_T2_MLS:
+        case MI_T2_DIV:
+        case MI_T2_AND:
+        case MI_T2_ANDI:
+        case MI_T2_OR:
+        case MI_T2_ORI:
+        case MI_T2_XOR:
+        case MI_T2_XORI:
+        case MI_T2_SHL:
+        case MI_T2_SHLI:
+        case MI_T2_LSR:
+        case MI_T2_LSRI:
+        case MI_T2_ASR:
+        case MI_T2_ASRI:
+        case MI_T2_EXT:
+        case MI_T2_CMP_SET:
+        case MI_T2_CMPI_SET:
+        case MI_T2_SELECT:
+        case MI_T2_CMP_SELECT:
+        case MI_T2_LD_IDX:
+        case MI_T2_ST_IDX:
+        case MI_T2_VMOV_F:
+        case MI_T2_VMOV_G2S:
+        case MI_T2_VMOV_S2G:
+        case MI_T2_VMOV_G2D:
+        case MI_T2_VMOV_D2G:
+        case MI_T2_FADD:
+        case MI_T2_FSUB:
+        case MI_T2_FMUL:
+        case MI_T2_FMADD:
+        case MI_T2_FDIV:
+        case MI_T2_FNEG:
+        case MI_T2_FABS:
+        case MI_T2_FSQRT:
+        case MI_T2_FCVT_F2F:
+        case MI_T2_FCMP_SET:
+        case MI_T2_FSELECT:
+            return true;
+        case MI_T2_BITOP:
+            return ins->aux_id != 4u; /* ctpop clobbers callee-saved r11/r10 */
+        case MI_T2_SYM_ADDR:
+            return ins->op_count >= 2u && ins->ops[1].kind == MOP_SYM &&
+                   !ins->ops[1].u.sym.is_tls && !ins->ops[1].u.sym.use_got &&
+                   (!ins->ops[1].u.sym.name ||
+                    strncmp(ins->ops[1].u.sym.name, "__pir_lsda_", 11) != 0);
+        case MI_T2_LD:
+        case MI_T2_ST:
+            return ins->op_count >= 3u && ins->ops[2].kind == MOP_IMM &&
+                   ins->ops[2].u.imm >= -255 && ins->ops[2].u.imm <= 4095;
+        case MI_T2_VLD:
+        case MI_T2_VST:
+            return ins->op_count >= 3u && ins->ops[2].kind == MOP_IMM &&
+                   ins->ops[2].u.imm >= -1020 && ins->ops[2].u.imm <= 1020 &&
+                   (ins->ops[2].u.imm & 3) == 0;
+        case MI_T2_BC:
+        case MI_T2_BCI:
+        case MI_T2_FBC:
+        case MI_T2_TST_BR:
+        case MI_T2_BR_Z:
+        case MI_T2_BR_NZ:
+            return allow_branch;
+        default:
+            return false;
+    }
+}
+
+static bool t2_sw_match_cond_br(const MInst *ins, uint32_t *out_tgt_op_idx) {
+    switch ((unsigned)ins->op) {
+        case MI_T2_BC:
+            if ((ins->op_count == 4u || ins->op_count == 6u) &&
+                ins->ops[3].kind == MOP_BLOCK) {
+                *out_tgt_op_idx = 3u;
+                return true;
+            }
+            return false;
+        case MI_T2_BCI:
+        case MI_T2_FBC:
+        case MI_T2_TST_BR:
+            if (ins->op_count == 4u && ins->ops[3].kind == MOP_BLOCK) {
+                *out_tgt_op_idx = 3u;
+                return true;
+            }
+            return false;
+        case MI_T2_BR_Z:
+        case MI_T2_BR_NZ:
+            if (ins->op_count == 2u && ins->ops[1].kind == MOP_BLOCK) {
+                *out_tgt_op_idx = 1u;
+                return true;
+            }
+            return false;
+        default:
+            return false;
+    }
+}
+
+static bool t2_sw_is_early_term(const MInst *ins) {
+    return ins->op == MI_T2_RET && !ins->is_volatile;
+}
+
+static bool t2_sw_is_uncond_term(MOpcode lop) {
+    return lop == MI_T2_B || lop == MI_T2_RET ||
+           lop == MI_T2_TRAP || lop == MI_T2_SWITCH_TBL;
+}
+
+static bool t2_sw_reject_func_inst(const MInst *ins) {
+    return ((ins->op == MI_T2_CALL || ins->op == MI_T2_CALL_IND) && ins->aux_id != 0u) ||
+           (ins->op == MI_T2_SYM_ADDR && ins->op_count >= 2u &&
+            ins->ops[1].kind == MOP_SYM && ins->ops[1].u.sym.name &&
+            strncmp(ins->ops[1].u.sym.name, "__pir_lsda_", 11) == 0);
+}
+
+static void t2_add_succ_unique(MBlock *blk, uint32_t tgt) {
+    for (uint32_t i = 0u; i < blk->succs.len; ++i) {
+        if (blk->succs.data[i] == tgt) return;
+    }
+    PIR_VEC_PUSH(&blk->succs, tgt);
+}
+
+static void t2_add_pred_unique(MBlock *blk, uint32_t src) {
+    for (uint32_t i = 0u; i < blk->preds.len; ++i) {
+        if (blk->preds.data[i] == src) return;
+    }
+    PIR_VEC_PUSH(&blk->preds, src);
+}
+
+/* Rebuild MBlock::succs and MBlock::preds after CFG-mutating post-RA transforms
+ * (shrink-wrapping, redundant zero-move diamond cleanup) so post-frame liveness
+ * and emission stay exact. */
+static void t2_rebuild_cfg(MFunc *mf) {
+    uint32_t nb = mf->blocks.len;
+    for (uint32_t b = 0u; b < nb; ++b) {
+        mf->blocks.data[b].succs.len = 0u;
+        mf->blocks.data[b].preds.len = 0u;
+    }
+    for (uint32_t b = 0u; b < nb; ++b) {
+        MBlock *blk = &mf->blocks.data[b];
+        if (blk->insts.len == 0u) {
+            if (b + 1u < nb) t2_add_succ_unique(blk, b + 1u);
+            continue;
+        }
+        MOpcode last_op = MI_NOP;
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const MInst *ins = &blk->insts.data[j];
+            if (ins->op != MI_NOP) last_op = ins->op;
+            for (uint8_t k = 0u; k < ins->op_count; ++k) {
+                if (ins->ops[k].kind == MOP_BLOCK && ins->ops[k].u.block_id < nb) {
+                    t2_add_succ_unique(blk, ins->ops[k].u.block_id);
+                } else if (ins->ops[k].kind == MOP_JTABLE &&
+                           ins->ops[k].u.jtable_id < mf->jtables.len) {
+                    const MJTable *jt = &mf->jtables.data[ins->ops[k].u.jtable_id];
+                    if (jt->default_blk < nb) t2_add_succ_unique(blk, jt->default_blk);
+                    for (uint32_t e = 0u; e < jt->num_entries; ++e) {
+                        if (jt->targets[e] < nb) t2_add_succ_unique(blk, jt->targets[e]);
+                    }
+                }
+            }
+        }
+        if (!t2_sw_is_uncond_term(last_op) && b + 1u < nb) {
+            t2_add_succ_unique(blk, b + 1u);
+        }
+    }
+    for (uint32_t b = 0u; b < nb; ++b) {
+        const MBlock *blk = &mf->blocks.data[b];
+        for (uint32_t s = 0u; s < blk->succs.len; ++s) {
+            uint32_t sb = blk->succs.data[s];
+            if (sb < nb) t2_add_pred_unique(&mf->blocks.data[sb], b);
+        }
+    }
+}
+
+/* Post-RA Redundant Constant/Copy Diamond Elimination (Thumb-2 only).
+ *
+ * When block B branches on `rX == imm` (MI_T2_BR_Z / MI_T2_BR_NZ / MI_T2_BCI EQ/NE)
+ * or `rX == rY` (MI_T2_BC EQ/NE) to block `eq_blk` which contains ONLY a single
+ * redundant move setting `rX = imm` (or `rX = rY` / `rY = rX`) followed by a jump
+ * or fallthrough to `merge_blk`, redirect B's equal-edge directly to `merge_blk`
+ * and (when `eq_blk` has no other predecessors) turn `eq_blk` into a bare
+ * `MI_T2_B merge_blk` trampoline so emission skips it and turns the diamond into
+ * a clean triangle eligible for Thumb-2 IT-block if-conversion. */
+static void t2_elim_redundant_zero_diamonds(MFunc *mf) {
+    uint32_t nb = mf->blocks.len;
+    if (nb < 3u) return;
+
+    uint32_t *pred_cnt = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint8_t  *in_jtbl  = (uint8_t *)malloc((size_t)nb * sizeof(uint8_t));
+    if (!pred_cnt || !in_jtbl) abort();
+
+    bool any_changed = false;
+    uint32_t max_iters = nb + 16u;
+
+    for (uint32_t iter = 0u; iter < max_iters; ++iter) {
+        memset(pred_cnt, 0, (size_t)nb * sizeof(uint32_t));
+        memset(in_jtbl, 0, (size_t)nb * sizeof(uint8_t));
+        pred_cnt[0] = 1u;
+
+        for (uint32_t p = 0u; p < nb; ++p) {
+            const MBlock *pb = &mf->blocks.data[p];
+            MOpcode last_op = MI_NOP;
+            for (uint32_t j = 0u; j < pb->insts.len; ++j) {
+                const MInst *ins = &pb->insts.data[j];
+                if (ins->op != MI_NOP) last_op = ins->op;
+                for (uint8_t k = 0u; k < ins->op_count; ++k) {
+                    if (ins->ops[k].kind == MOP_BLOCK && ins->ops[k].u.block_id < nb) {
+                        pred_cnt[ins->ops[k].u.block_id]++;
+                    } else if (ins->ops[k].kind == MOP_JTABLE &&
+                               ins->ops[k].u.jtable_id < mf->jtables.len) {
+                        const MJTable *jt = &mf->jtables.data[ins->ops[k].u.jtable_id];
+                        if (jt->default_blk < nb) {
+                            pred_cnt[jt->default_blk]++;
+                            in_jtbl[jt->default_blk] = 1u;
+                        }
+                        for (uint32_t e = 0u; e < jt->num_entries; ++e) {
+                            if (jt->targets[e] < nb) {
+                                pred_cnt[jt->targets[e]]++;
+                                in_jtbl[jt->targets[e]] = 1u;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!t2_sw_is_uncond_term(last_op) && p + 1u < nb) {
+                pred_cnt[p + 1u]++;
+            }
+        }
+
+        bool changed = false;
+        for (uint32_t b = 0u; b < nb && !changed; ++b) {
+            MBlock *blk = &mf->blocks.data[b];
+            uint32_t last_idx = UINT32_MAX, prev_idx = UINT32_MAX;
+            for (uint32_t j = blk->insts.len; j-- > 0u; ) {
+                if (blk->insts.data[j].op == MI_NOP) continue;
+                if (last_idx == UINT32_MAX) last_idx = j;
+                else { prev_idx = j; break; }
+            }
+            if (last_idx == UINT32_MAX) continue;
+
+            uint32_t cbr_idx = last_idx;
+            bool has_explicit_b = false;
+            uint32_t fall_blk = b + 1u;
+            if (blk->insts.data[last_idx].op == MI_T2_B &&
+                blk->insts.data[last_idx].op_count >= 1u &&
+                blk->insts.data[last_idx].ops[0].kind == MOP_BLOCK) {
+                if (prev_idx == UINT32_MAX) continue;
+                cbr_idx        = prev_idx;
+                has_explicit_b = true;
+                fall_blk       = blk->insts.data[last_idx].ops[0].u.block_id;
+            }
+            if (fall_blk >= nb) continue;
+
+            const MInst *cbr = &blk->insts.data[cbr_idx];
+            bool     cmp_is_imm     = false;
+            bool     is_br_taken_eq = false;
+            uint8_t  br_tgt_op_idx  = 0u;
+            MPReg    rx             = MREG_NONE;
+            MPReg    ry             = MREG_NONE;
+            uint32_t cmp_imm        = 0u;
+            uint32_t taken_blk      = UINT32_MAX;
+
+            if ((cbr->op == MI_T2_BR_Z || cbr->op == MI_T2_BR_NZ) &&
+                cbr->op_count == 2u &&
+                cbr->ops[0].kind == MOP_PREG && cbr->ops[1].kind == MOP_BLOCK) {
+                rx             = cbr->ops[0].u.preg;
+                cmp_is_imm     = true;
+                cmp_imm        = 0u;
+                taken_blk      = cbr->ops[1].u.block_id;
+                br_tgt_op_idx  = 1u;
+                is_br_taken_eq = (cbr->op == MI_T2_BR_Z);
+            } else if (cbr->op == MI_T2_BCI && cbr->op_count == 4u &&
+                       cbr->ops[0].kind == MOP_PREG && cbr->ops[1].kind == MOP_IMM &&
+                       cbr->ops[2].kind == MOP_COND && cbr->ops[3].kind == MOP_BLOCK &&
+                       (cbr->ops[2].u.cond == MCOND_EQ || cbr->ops[2].u.cond == MCOND_NE)) {
+                rx             = cbr->ops[0].u.preg;
+                cmp_is_imm     = true;
+                cmp_imm        = (uint32_t)cbr->ops[1].u.imm;
+                taken_blk      = cbr->ops[3].u.block_id;
+                br_tgt_op_idx  = 3u;
+                is_br_taken_eq = (cbr->ops[2].u.cond == MCOND_EQ);
+            } else if (cbr->op == MI_T2_BC && cbr->aux_id == 0u && cbr->op_count == 4u &&
+                       cbr->ops[0].kind == MOP_PREG && cbr->ops[1].kind == MOP_PREG &&
+                       cbr->ops[2].kind == MOP_COND && cbr->ops[3].kind == MOP_BLOCK &&
+                       (cbr->ops[2].u.cond == MCOND_EQ || cbr->ops[2].u.cond == MCOND_NE)) {
+                rx             = cbr->ops[0].u.preg;
+                ry             = cbr->ops[1].u.preg;
+                cmp_is_imm     = false;
+                taken_blk      = cbr->ops[3].u.block_id;
+                br_tgt_op_idx  = 3u;
+                is_br_taken_eq = (cbr->ops[2].u.cond == MCOND_EQ);
+            } else {
+                continue;
+            }
+
+            if (rx >= 16u || rx == T2_SP || rx == T2_PC) continue;
+            if (!cmp_is_imm && (ry >= 16u || ry == T2_SP || ry == T2_PC)) continue;
+            if (taken_blk >= nb) continue;
+
+            uint32_t eq_blk = is_br_taken_eq ? taken_blk : fall_blk;
+            uint32_t ne_blk = is_br_taken_eq ? fall_blk  : taken_blk;
+            if (eq_blk == 0u || eq_blk == b || eq_blk == ne_blk) continue;
+
+            /* Inspect eq_blk: must contain ONLY the single redundant move + optional MI_T2_B. */
+            MBlock *eb = &mf->blocks.data[eq_blk];
+            const MInst *mov_ins = NULL;
+            uint32_t merge_blk = UINT32_MAX;
+            bool eb_ok = true;
+            for (uint32_t j = 0u; j < eb->insts.len; ++j) {
+                const MInst *ins = &eb->insts.data[j];
+                if (ins->op == MI_NOP) continue;
+                if (merge_blk != UINT32_MAX) { eb_ok = false; break; }
+                if (ins->op == MI_T2_B && ins->op_count >= 1u && ins->ops[0].kind == MOP_BLOCK) {
+                    merge_blk = ins->ops[0].u.block_id;
+                    continue;
+                }
+                if (mov_ins != NULL) { eb_ok = false; break; }
+                mov_ins = ins;
+            }
+            if (!eb_ok || mov_ins == NULL) continue;
+            if (merge_blk == UINT32_MAX) {
+                if (eq_blk + 1u >= nb) continue;
+                merge_blk = eq_blk + 1u;
+            }
+            if (merge_blk >= nb || merge_blk == eq_blk) continue;
+
+            bool is_redundant = false;
+            if (cmp_is_imm) {
+                is_redundant = (mov_ins->op == MI_T2_LI && mov_ins->op_count >= 2u &&
+                                mov_ins->ops[0].kind == MOP_PREG &&
+                                mov_ins->ops[0].u.preg == rx &&
+                                mov_ins->ops[1].kind == MOP_IMM &&
+                                (uint32_t)mov_ins->ops[1].u.imm == cmp_imm);
+            } else {
+                is_redundant = (mov_ins->op == MI_T2_MOV && mov_ins->op_count >= 2u &&
+                                mov_ins->ops[0].kind == MOP_PREG &&
+                                mov_ins->ops[1].kind == MOP_PREG &&
+                                ((mov_ins->ops[0].u.preg == rx && mov_ins->ops[1].u.preg == ry) ||
+                                 (mov_ins->ops[0].u.preg == ry && mov_ins->ops[1].u.preg == rx)));
+            }
+            if (!is_redundant) continue;
+
+            bool single_pred = (pred_cnt[eq_blk] == 1u && !in_jtbl[eq_blk]);
+            if (is_br_taken_eq) {
+                blk->insts.data[cbr_idx].ops[br_tgt_op_idx].u.block_id = merge_blk;
+                if (single_pred) {
+                    eb->insts.len = 0u;
+                    PIR_VEC_PUSH(&eb->insts, minst_make_1(MI_T2_B, 4u, 0u, mop_block(merge_blk)));
+                }
+                changed     = true;
+                any_changed = true;
+            } else if (has_explicit_b) {
+                blk->insts.data[last_idx].ops[0].u.block_id = merge_blk;
+                if (single_pred) {
+                    eb->insts.len = 0u;
+                    PIR_VEC_PUSH(&eb->insts, minst_make_1(MI_T2_B, 4u, 0u, mop_block(merge_blk)));
+                }
+                changed     = true;
+                any_changed = true;
+            } else if (single_pred) {
+                PIR_VEC_PUSH(&blk->insts, minst_make_1(MI_T2_B, 4u, 0u, mop_block(merge_blk)));
+                eb->insts.len = 0u;
+                PIR_VEC_PUSH(&eb->insts, minst_make_1(MI_T2_B, 4u, 0u, mop_block(merge_blk)));
+                changed     = true;
+                any_changed = true;
+            }
+        }
+        if (!changed) break;
+    }
+
+    free(pred_cnt);
+    free(in_jtbl);
+    if (any_changed) {
+        t2_rebuild_cfg(mf);
+    }
+}
+
+static bool t2_try_shrink_wrap(MFunc *mf, bool is_t2, bool has_prologue, bool use_fp,
+                               uint32_t *out_prologue_blk, uint32_t *out_first_early_blk) {
+    *out_prologue_blk    = 0u;
+    *out_first_early_blk = UINT32_MAX;
+    bool has_dbg = (mf->pir_fn && mf->pir_fn->dbg_id != PIR_INVALID_ID);
+    if (!is_t2 || !has_prologue || use_fp || has_dbg || mf->dbg_vars.len > 0u ||
+        mf->is_variadic || mf->has_alloca_dyn || mf->has_returns_twice_call ||
+        mf->blocks.len < 2u) {
+        return false;
+    }
+    static const PirShrinkWrapSpec spec = {
+        .ctx                 = NULL,
+        .max_b0              = 32u,
+        .max_early           = 8u,
+        .max_copies          = 8u,
+        .max_chain           = 12u,
+        .max_gp_regs         = 16u,
+        .mov_rr_op           = MI_T2_MOV,
+        .check_copy_width    = false,
+        .uncond_br_op        = MI_T2_B,
+        .uncond_br_width     = 4u,
+        .li_retarget_op      = MI_NOP,
+        .li_retarget_scratch = 0u,
+        .is_fp_preg          = t2_sw_is_fp_preg,
+        .reg_num             = t2_sw_reg_num,
+        .is_cs_gp            = t2_sw_is_cs_gp,
+        .is_cs_fp            = t2_sw_is_cs_fp,
+        .is_safe_arg_gp      = t2_sw_is_safe_arg_gp,
+        .check_gp_reg        = t2_sw_check_gp_reg,
+        .op_needs_64         = NULL,
+        .inst_allowed        = t2_sw_inst_allowed,
+        .match_cond_br       = t2_sw_match_cond_br,
+        .is_early_term       = t2_sw_is_early_term,
+        .is_uncond_term      = t2_sw_is_uncond_term,
+        .reject_func_inst    = t2_sw_reject_func_inst,
+        .reg_dead_on_entry   = NULL,
+    };
+    if (!pir_frame_try_shrink_wrap(mf, &spec, out_prologue_blk, out_first_early_blk)) {
+        return false;
+    }
+    t2_rebuild_cfg(mf);
+    return true;
+}
+
 static void emit_slot_load(MInstVec *out, MPReg dst, MPReg base, int64_t off,
                            uint8_t w, bool is_signed, uint32_t loc) {
     if (t2_preg_is_fp(dst)) {
@@ -272,12 +743,18 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
     MPReg   frame_base = use_fp ? T2_FP_REG : T2_SP;
     int64_t inarg_base = (int64_t)((use_fp ? 0u : total_local) + gp_saved_bytes + fp_saved_bytes + va_save_bytes);
 
-    /* 5. Rewrite every block: emit prologue in block 0, lower pseudos & epilogues. */
+    bool has_prologue = (gp_mask != 0u || fp_cnt > 0u || gp_pad_bytes > 0u ||
+                         use_fp || total_local > 0u);
+    uint32_t prologue_blk = 0u, first_early_blk = UINT32_MAX;
+    (void)t2_try_shrink_wrap(mf, is_t2, has_prologue, use_fp, &prologue_blk, &first_early_blk);
+
+    /* 5. Rewrite every block: emit prologue in prologue_blk, lower pseudos & epilogues
+     *    (emitting bare `bx lr` in shrink-wrapped early-return blocks). */
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
         MBlock *blk = &mf->blocks.data[b];
         MInstVec out = {0};
 
-        if (b == 0u) {
+        if (b == prologue_blk) {
             if (mf->is_variadic) {
                 /* Save r0..r3 right below caller stack args for contiguous va_list. */
                 MInst pva = minst_make(MI_T2_PUSH, 4u, 0u);
@@ -385,6 +862,10 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
                 emit_add_fp_off(&out, tmp, T2_FP_REG, va_off, loc);
                 emit_slot_store(&out, tmp, ap, 0, 4u, loc);
             } else if (ins.op == MI_T2_RET) {
+                if (b >= first_early_blk && b < prologue_blk) {
+                    PIR_VEC_PUSH(&out, ins); /* shrink-wrapped early return: bare bx lr */
+                    continue;
+                }
                 if (use_fp) {
                     if (total_local > 0u || mf->has_alloca_dyn) {
                         PIR_VEC_PUSH(&out, minst_make_2(MI_T2_MOV, 4u, loc,
@@ -435,6 +916,10 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
 
         PIR_VEC_FREE(&blk->insts);
         blk->insts = out;
+    }
+
+    if (is_t2) {
+        t2_elim_redundant_zero_diamonds(mf);
     }
 
     return true;

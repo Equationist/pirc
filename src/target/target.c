@@ -165,11 +165,12 @@ typedef struct {
 #define MDISP_SCALED(hi)      { MEM_DISP_SCALED, 0,            (hi) }
 #define MDISP_AVR             { MEM_DISP_AVR,    0,            0 }
 
-#define SWCFG_U64        { 256u,    0u,   4u,  10u, 0u, 0u, SWF_UNSIGNED | SWF_I64 }
-#define SWCFG_RV64       { 256u,    0u,   6u,  10u, 8u, 0u, SWF_I64 }
-#define SWCFG_PPC64      { 256u,    0u,   4u,  10u, 0u, 0u, SWF_I64 | SWF_NO_EARGS }
-#define SWCFG_LARGE_U32  { 256u, 1025u,   4u,  10u, 0u, 0u, SWF_UNSIGNED }
-#define SWCFG_STD32      { 256u,    0u,   4u,  10u, 0u, 0u, 0u }
+#define SWCFG_U64        { 256u,    0u,   4u,   3u, 0u, 0u, SWF_UNSIGNED | SWF_I64 }
+#define SWCFG_RV64       { 256u,    0u,   6u,   3u, 8u, 0u, SWF_I64 }
+#define SWCFG_PPC64      { 256u,    0u,   4u,   3u, 0u, 0u, SWF_I64 | SWF_NO_EARGS }
+#define SWCFG_LARGE_U32  { 256u, 1025u,   4u,   3u, 0u, 0u, SWF_UNSIGNED }
+#define SWCFG_STD32      { 256u,    0u,   4u,   3u, 0u, 0u, 0u }
+#define SWCFG_THUMB2     { 256u,    0u,   4u,  10u, 0u, 0u, 0u }
 #define SWCFG_RISC32     { 128u,    0u, 128u, 128u, 0u, 0u, 0u }
 #define SWCFG_MIPS64     { 128u,    0u, 128u, 128u, 0u, 0u, SWF_I64 }
 #define SWCFG_AVR        { 128u,    0u,   3u,   3u, 0u, 0u, 0u }
@@ -371,7 +372,7 @@ static const PirArchDesc ARCH_TABLE[] = {
                      OPT_GROUP_WORDS | OPT_BYTE_PTR_IV_SR,
         .mem_disp = MDISP_THUMB2,
         .ptr_add_imm_min = -255, .ptr_add_imm_max = 4095,
-        .sw_cfg = SWCFG_STD32,
+        .sw_cfg = SWCFG_THUMB2,
         .abi_param = pir_abi_arm32_param, .abi_retbuf = pir_abi_arm32_retbuf,
         .canon_arch = "thumbv7em", .rt_arch = "runtime/pir_rt_thumb2.c"
     },
@@ -891,8 +892,11 @@ static void refresh_derived_caps(PirTargetSpec *spec) {
     } else if (spec->arch == PIR_ARCH_X86_64 && spec->caps.has_hw_fma) {
         spec->caps.has_hw_vec_fma = true;
     }
-    spec->caps.has_hw_popcnt64    = (d != NULL && (d->cap_flags & CAP_POPCNT64) != 0u &&
-                                     spec->caps.has_bitops);
+    if (!spec->caps.has_bitops) {
+        spec->caps.has_hw_popcnt64 = false;
+    } else if (d != NULL && (d->cap_flags & CAP_POPCNT64) != 0u) {
+        spec->caps.has_hw_popcnt64 = true;
+    }
     spec->caps.has_hw_vec_fabs    = (d != NULL && (d->cap_flags & CAP_VEC_FABS) != 0u &&
                                      spec->caps.max_simd_bits >= 128u);
     spec->caps.has_hw_vec_f32     = (spec->caps.max_simd_bits >= 128u &&
@@ -1280,6 +1284,18 @@ void pir_target_print_info(const PirTargetSpec *spec, FILE *out) {
     fprintf(out, "has_hw_fma=%u\n", spec->caps.has_hw_fma ? 1u : 0u);
     fprintf(out, "has_hw_vec_fma=%u\n", spec->caps.has_hw_vec_fma ? 1u : 0u);
     fprintf(out, "has_bmi2=%u\n", spec->caps.has_bmi2 ? 1u : 0u);
+    fprintf(out, "has_sse4_1=%u\n", spec->caps.has_sse4_1 ? 1u : 0u);
+    fprintf(out, "has_sse4_2=%u\n", spec->caps.has_sse4_2 ? 1u : 0u);
+    fprintf(out, "has_bmi1=%u\n", spec->caps.has_bmi1 ? 1u : 0u);
+    fprintf(out, "has_lzcnt=%u\n", spec->caps.has_lzcnt ? 1u : 0u);
+    fprintf(out, "has_movbe=%u\n", spec->caps.has_movbe ? 1u : 0u);
+    fprintf(out, "has_f16c=%u\n", spec->caps.has_f16c ? 1u : 0u);
+    fprintf(out, "has_pclmul=%u\n", spec->caps.has_pclmul ? 1u : 0u);
+    fprintf(out, "has_avx_vnni=%u\n", spec->caps.has_avx_vnni ? 1u : 0u);
+    fprintf(out, "has_avx512_vl=%u\n", spec->caps.has_avx512_vl ? 1u : 0u);
+    fprintf(out, "has_avx512_vpopcntdq=%u\n", spec->caps.has_avx512_vpopcntdq ? 1u : 0u);
+    fprintf(out, "has_hw_popcnt64=%u\n", spec->caps.has_hw_popcnt64 ? 1u : 0u);
+    fprintf(out, "has_hw_round_fp=%u\n", spec->caps.has_hw_round_fp ? 1u : 0u);
     fprintf(out, "rt_pal=%s\n", rt_pal);
     fprintf(out, "rt_arch=%s\n", (d && d->rt_arch) ? d->rt_arch : "");
 }
@@ -1356,15 +1372,321 @@ bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
     return pir_target_from_triple_inner(triple, out);
 }
 
+static void pir_target_reset_x64_ext_caps(PirTargetSpec *spec) {
+    spec->caps.has_sse4_1           = false;
+    spec->caps.has_sse4_2           = false;
+    spec->caps.has_bmi1             = false;
+    spec->caps.has_bmi2             = false;
+    spec->caps.has_lzcnt            = false;
+    spec->caps.has_movbe            = false;
+    spec->caps.has_f16c             = false;
+    spec->caps.has_pclmul           = false;
+    spec->caps.has_avx_vnni         = false;
+    spec->caps.has_avx512_vl        = false;
+    spec->caps.has_avx512_vpopcntdq = false;
+    if (spec->arch == PIR_ARCH_X86_64) {
+        spec->caps.has_hw_popcnt64 = false;
+        spec->caps.has_hw_round_fp = false;
+        spec->caps.has_hw_fma      = false;
+        spec->caps.has_hw_vec_fma  = false;
+    }
+}
+
+static void pir_target_apply_x64_v2(PirTargetSpec *spec) {
+    if (spec->arch != PIR_ARCH_X86_64) return;
+    spec->caps.has_sse4_1      = true;
+    spec->caps.has_sse4_2      = true;
+    spec->caps.has_hw_popcnt64 = true;
+    spec->caps.has_hw_round_fp = true;
+}
+
+static void pir_target_apply_x64_v3(PirTargetSpec *spec) {
+    if (spec->arch != PIR_ARCH_X86_64) return;
+    pir_target_apply_x64_v2(spec);
+    if (spec->caps.max_simd_bits > 0u && spec->caps.max_simd_bits < 256u) {
+        spec->caps.max_simd_bits = 256u;
+    }
+    spec->caps.has_hw_fma = true;
+    if (spec->caps.max_simd_bits >= 128u) {
+        spec->caps.has_hw_vec_fma = true;
+    }
+    spec->caps.has_bmi1  = true;
+    spec->caps.has_bmi2  = true;
+    spec->caps.has_lzcnt = true;
+    spec->caps.has_movbe = true;
+    spec->caps.has_f16c  = true;
+}
+
+static void pir_target_apply_x64_v4(PirTargetSpec *spec) {
+    if (spec->arch != PIR_ARCH_X86_64) return;
+    pir_target_apply_x64_v3(spec);
+    if (spec->caps.max_simd_bits > 0u) {
+        spec->caps.max_simd_bits  = 512u;
+        spec->caps.has_hw_vec_fma = true;
+        spec->caps.has_avx512_vl  = true;
+    }
+}
+
+#if defined(__x86_64__)
+typedef struct {
+    bool sse4_1;
+    bool sse4_2;
+    bool popcnt;
+    bool bmi1;
+    bool bmi2;
+    bool lzcnt;
+    bool movbe;
+    bool f16c;
+    bool pclmul;
+    bool fma;
+    bool avx;
+    bool avx2;
+    bool avx512f;
+    bool avx512dq;
+    bool avx512bw;
+    bool avx512vl;
+    bool avx512_vnni;
+    bool avx512_vpopcntdq;
+    bool avx_vnni;
+} PirX64HostFeatures;
+
+static void pir_x64_apply_detected_features(PirTargetSpec *spec,
+                                            const PirX64HostFeatures *f) {
+    if (f->sse4_1) {
+        spec->caps.has_sse4_1      = true;
+        spec->caps.has_hw_round_fp = true;
+    }
+    if (f->sse4_2) spec->caps.has_sse4_2      = true;
+    if (f->popcnt) spec->caps.has_hw_popcnt64 = true;
+    if (f->bmi1)   spec->caps.has_bmi1        = true;
+    if (f->bmi2)   spec->caps.has_bmi2        = true;
+    if (f->lzcnt)  spec->caps.has_lzcnt       = true;
+    if (f->movbe)  spec->caps.has_movbe       = true;
+    if (f->pclmul) spec->caps.has_pclmul      = true;
+    if (f->avx) {
+        if (f->fma) {
+            spec->caps.has_hw_fma = true;
+            if (spec->caps.max_simd_bits >= 128u) {
+                spec->caps.has_hw_vec_fma = true;
+            }
+        }
+        if (f->f16c) {
+            spec->caps.has_f16c = true;
+        }
+        if (f->avx2) {
+            if (spec->caps.max_simd_bits > 0u && spec->caps.max_simd_bits < 256u) {
+                spec->caps.max_simd_bits = 256u;
+            }
+            if (f->avx_vnni) {
+                spec->caps.has_avx_vnni = true;
+            }
+        }
+        if (f->avx512f && f->avx512dq && f->avx512bw && f->avx512vl) {
+            if (spec->caps.max_simd_bits > 0u) {
+                spec->caps.max_simd_bits = 512u;
+                spec->caps.has_avx512_vl = true;
+            }
+            if (f->avx512_vnni) {
+                spec->caps.has_avx_vnni = true;
+            }
+            if (f->avx512_vpopcntdq) {
+                spec->caps.has_avx512_vpopcntdq = true;
+            }
+        }
+    }
+}
+
+#if !defined(__CC_PIR__)
+static void pir_x64_cpuid(uint32_t leaf, uint32_t subleaf,
+                          uint32_t *eax, uint32_t *ebx,
+                          uint32_t *ecx, uint32_t *edx) {
+    uint32_t a = leaf;
+    uint32_t b = 0u;
+    uint32_t c = subleaf;
+    uint32_t d = 0u;
+    __asm__ volatile(
+        "cpuid"
+        : "+a"(a), "=b"(b), "+c"(c), "=d"(d)
+    );
+    *eax = a;
+    *ebx = b;
+    *ecx = c;
+    *edx = d;
+}
+
+static uint64_t pir_x64_xgetbv0(void) {
+    uint32_t lo = 0u;
+    uint32_t hi = 0u;
+    __asm__ volatile(
+        ".byte 0x0f, 0x01, 0xd0" /* xgetbv */
+        : "=a"(lo), "=d"(hi)
+        : "c"(0u)
+    );
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+
+static void pir_x64_detect_cpuid(PirX64HostFeatures *f) {
+    uint32_t eax = 0u, ebx = 0u, ecx = 0u, edx = 0u;
+    pir_x64_cpuid(0u, 0u, &eax, &ebx, &ecx, &edx);
+    uint32_t max_leaf = eax;
+
+    bool osxsave  = false;
+    bool has_fma  = false;
+    bool has_avx  = false;
+    bool has_f16c = false;
+    if (max_leaf >= 1u) {
+        pir_x64_cpuid(1u, 0u, &eax, &ebx, &ecx, &edx);
+        f->pclmul = (ecx & (1u << 1))  != 0u;
+        has_fma   = (ecx & (1u << 12)) != 0u;
+        f->sse4_1 = (ecx & (1u << 19)) != 0u;
+        f->sse4_2 = (ecx & (1u << 20)) != 0u;
+        f->movbe  = (ecx & (1u << 22)) != 0u;
+        f->popcnt = (ecx & (1u << 23)) != 0u;
+        osxsave   = (ecx & (1u << 27)) != 0u;
+        has_avx   = (ecx & (1u << 28)) != 0u;
+        has_f16c  = (ecx & (1u << 29)) != 0u;
+    }
+
+    pir_x64_cpuid(0x80000000u, 0u, &eax, &ebx, &ecx, &edx);
+    if (eax >= 0x80000001u) {
+        pir_x64_cpuid(0x80000001u, 0u, &eax, &ebx, &ecx, &edx);
+        f->lzcnt = (ecx & (1u << 5)) != 0u;
+    }
+
+    uint64_t xcr0  = osxsave ? pir_x64_xgetbv0() : 0u;
+    bool os_avx    = osxsave && ((xcr0 & UINT64_C(0x6))  == UINT64_C(0x6));
+    bool os_avx512 = osxsave && ((xcr0 & UINT64_C(0xE6)) == UINT64_C(0xE6));
+
+    if (os_avx && has_avx) {
+        f->avx  = true;
+        f->fma  = has_fma;
+        f->f16c = has_f16c;
+    }
+
+    if (max_leaf >= 7u) {
+        pir_x64_cpuid(7u, 0u, &eax, &ebx, &ecx, &edx);
+        uint32_t max_subleaf7 = eax;
+        f->bmi1 = (ebx & (1u << 3)) != 0u;
+        f->bmi2 = (ebx & (1u << 8)) != 0u;
+        if (os_avx && has_avx) {
+            f->avx2 = (ebx & (1u << 5)) != 0u;
+        }
+        if (os_avx512 && has_avx) {
+            f->avx512f          = (ebx & (1u << 16)) != 0u;
+            f->avx512dq         = (ebx & (1u << 17)) != 0u;
+            f->avx512bw         = (ebx & (1u << 30)) != 0u;
+            f->avx512vl         = (ebx & (1u << 31)) != 0u;
+            f->avx512_vnni      = (ecx & (1u << 11)) != 0u;
+            f->avx512_vpopcntdq = (ecx & (1u << 14)) != 0u;
+        }
+        if (max_subleaf7 >= 1u && os_avx && has_avx) {
+            pir_x64_cpuid(7u, 1u, &eax, &ebx, &ecx, &edx);
+            f->avx_vnni = (eax & (1u << 4)) != 0u;
+        }
+    }
+}
+#else
+static bool pir_x64_tok_eq(const char *tok, size_t len, const char *lit) {
+    size_t l = strlen(lit);
+    return len == l && memcmp(tok, lit, l) == 0;
+}
+
+static bool pir_x64_detect_proc_cpuinfo(PirX64HostFeatures *f) {
+    FILE *fp = fopen("/proc/cpuinfo", "r");
+    if (!fp) return false;
+    bool found = false;
+    char buf[4096];
+    while (fgets(buf, (int)sizeof(buf), fp) != NULL) {
+        if (strncmp(buf, "flags", 5u) != 0) {
+            while (strchr(buf, '\n') == NULL && fgets(buf, (int)sizeof(buf), fp) != NULL) {
+            }
+            continue;
+        }
+        const char *p = buf + 5;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p != ':') {
+            while (strchr(buf, '\n') == NULL && fgets(buf, (int)sizeof(buf), fp) != NULL) {
+            }
+            continue;
+        }
+        ++p;
+        found = true;
+        for (;;) {
+            while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+            if (*p == '\0') {
+                if (strchr(buf, '\n') != NULL) break;
+                if (fgets(buf, (int)sizeof(buf), fp) == NULL) break;
+                p = buf;
+                continue;
+            }
+            const char *start = p;
+            while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') ++p;
+            size_t tlen = (size_t)(p - start);
+            if (pir_x64_tok_eq(start, tlen, "sse4_1"))                f->sse4_1 = true;
+            else if (pir_x64_tok_eq(start, tlen, "sse4_2"))           f->sse4_2 = true;
+            else if (pir_x64_tok_eq(start, tlen, "popcnt"))           f->popcnt = true;
+            else if (pir_x64_tok_eq(start, tlen, "bmi1"))             f->bmi1 = true;
+            else if (pir_x64_tok_eq(start, tlen, "bmi2"))             f->bmi2 = true;
+            else if (pir_x64_tok_eq(start, tlen, "abm") ||
+                     pir_x64_tok_eq(start, tlen, "lzcnt"))            f->lzcnt = true;
+            else if (pir_x64_tok_eq(start, tlen, "movbe"))            f->movbe = true;
+            else if (pir_x64_tok_eq(start, tlen, "f16c"))             f->f16c = true;
+            else if (pir_x64_tok_eq(start, tlen, "pclmulqdq"))        f->pclmul = true;
+            else if (pir_x64_tok_eq(start, tlen, "fma"))              f->fma = true;
+            else if (pir_x64_tok_eq(start, tlen, "avx"))              f->avx = true;
+            else if (pir_x64_tok_eq(start, tlen, "avx2"))             f->avx2 = true;
+            else if (pir_x64_tok_eq(start, tlen, "avx512f"))          f->avx512f = true;
+            else if (pir_x64_tok_eq(start, tlen, "avx512dq"))         f->avx512dq = true;
+            else if (pir_x64_tok_eq(start, tlen, "avx512bw"))         f->avx512bw = true;
+            else if (pir_x64_tok_eq(start, tlen, "avx512vl"))         f->avx512vl = true;
+            else if (pir_x64_tok_eq(start, tlen, "avx512_vnni"))      f->avx512_vnni = true;
+            else if (pir_x64_tok_eq(start, tlen, "avx512_vpopcntdq")) f->avx512_vpopcntdq = true;
+            else if (pir_x64_tok_eq(start, tlen, "avx_vnni"))         f->avx_vnni = true;
+        }
+        break;
+    }
+    fclose(fp);
+    return found;
+}
+#endif
+#endif
+
+static void pir_target_apply_native_caps(PirTargetSpec *spec) {
+    if (spec->arch == PIR_ARCH_X86_64) {
+#if defined(__x86_64__)
+        PirX64HostFeatures f;
+        memset(&f, 0, sizeof(f));
+#if !defined(__CC_PIR__)
+        pir_x64_detect_cpuid(&f);
+        pir_x64_apply_detected_features(spec, &f);
+#else
+        if (pir_x64_detect_proc_cpuinfo(&f)) {
+            pir_x64_apply_detected_features(spec, &f);
+        }
+#endif
+#endif
+    }
+}
+
 static bool pir_target_apply_single_cap(PirTargetSpec *spec, const char *tok, size_t len) {
     if (len == 0u) return false;
 #define CAP_EQ(lit) (len == sizeof(lit) - 1u && memcmp(tok, (lit), sizeof(lit) - 1u) == 0)
     if (CAP_EQ("default")) {
+        pir_target_reset_x64_ext_caps(spec);
+        if (spec->arch == PIR_ARCH_X86_64) {
+            const PirArchDesc *d = find_arch_desc(spec->arch);
+            if (d) spec->caps.max_simd_bits = d->max_simd_bits;
+        }
+        return true;
+    }
+    if (CAP_EQ("native")) {
+        pir_target_apply_native_caps(spec);
         return true;
     }
     if (CAP_EQ("scalar")) {
-        spec->caps.max_simd_bits = 0u;
+        spec->caps.max_simd_bits  = 0u;
         spec->caps.has_hw_vec_fma = false;
+        pir_target_reset_x64_ext_caps(spec);
         return true;
     }
     if (CAP_EQ("avx2")) {
@@ -1374,28 +1696,16 @@ static bool pir_target_apply_single_cap(PirTargetSpec *spec, const char *tok, si
         }
         return true;
     }
-    if (CAP_EQ("avx512") || CAP_EQ("x86-64-v4")) {
-        if (spec->arch == PIR_ARCH_X86_64) {
-            if (spec->caps.max_simd_bits > 0u) {
-                spec->caps.max_simd_bits = 512u;
-                spec->caps.has_hw_vec_fma = true;
-            }
-            spec->caps.has_hw_fma = true;
-            spec->caps.has_bmi2   = true;
-        }
+    if (CAP_EQ("x86-64-v2")) {
+        pir_target_apply_x64_v2(spec);
         return true;
     }
     if (CAP_EQ("x86-64-v3")) {
-        if (spec->arch == PIR_ARCH_X86_64) {
-            if (spec->caps.max_simd_bits > 0u && spec->caps.max_simd_bits < 256u) {
-                spec->caps.max_simd_bits = 256u;
-            }
-            if (spec->caps.max_simd_bits > 0u) {
-                spec->caps.has_hw_vec_fma = true;
-            }
-            spec->caps.has_hw_fma = true;
-            spec->caps.has_bmi2   = true;
-        }
+        pir_target_apply_x64_v3(spec);
+        return true;
+    }
+    if (CAP_EQ("avx512") || CAP_EQ("x86-64-v4")) {
+        pir_target_apply_x64_v4(spec);
         return true;
     }
     if (CAP_EQ("fma")) {
@@ -1407,9 +1717,86 @@ static bool pir_target_apply_single_cap(PirTargetSpec *spec, const char *tok, si
         }
         return true;
     }
+    if (CAP_EQ("popcnt")) {
+        if (spec->arch == PIR_ARCH_X86_64) {
+            spec->caps.has_hw_popcnt64 = true;
+        }
+        return true;
+    }
+    if (CAP_EQ("sse4.1")) {
+        if (spec->arch == PIR_ARCH_X86_64) {
+            spec->caps.has_sse4_1      = true;
+            spec->caps.has_hw_round_fp = true;
+        }
+        return true;
+    }
+    if (CAP_EQ("sse4.2")) {
+        if (spec->arch == PIR_ARCH_X86_64) {
+            spec->caps.has_sse4_1      = true;
+            spec->caps.has_sse4_2      = true;
+            spec->caps.has_hw_popcnt64 = true;
+            spec->caps.has_hw_round_fp = true;
+        }
+        return true;
+    }
+    if (CAP_EQ("bmi1")) {
+        if (spec->arch == PIR_ARCH_X86_64) {
+            spec->caps.has_bmi1 = true;
+        }
+        return true;
+    }
     if (CAP_EQ("bmi2")) {
         if (spec->arch == PIR_ARCH_X86_64) {
             spec->caps.has_bmi2 = true;
+        }
+        return true;
+    }
+    if (CAP_EQ("lzcnt")) {
+        if (spec->arch == PIR_ARCH_X86_64) {
+            spec->caps.has_lzcnt = true;
+        }
+        return true;
+    }
+    if (CAP_EQ("movbe")) {
+        if (spec->arch == PIR_ARCH_X86_64) {
+            spec->caps.has_movbe = true;
+        }
+        return true;
+    }
+    if (CAP_EQ("f16c")) {
+        if (spec->arch == PIR_ARCH_X86_64) {
+            spec->caps.has_f16c = true;
+        }
+        return true;
+    }
+    if (CAP_EQ("pclmul")) {
+        if (spec->arch == PIR_ARCH_X86_64) {
+            spec->caps.has_pclmul = true;
+        }
+        return true;
+    }
+    if (CAP_EQ("avxvnni")) {
+        if (spec->arch == PIR_ARCH_X86_64) {
+            spec->caps.has_avx_vnni = true;
+        }
+        return true;
+    }
+    if (CAP_EQ("avx512vl")) {
+        if (spec->arch == PIR_ARCH_X86_64) {
+            spec->caps.has_avx512_vl = true;
+        }
+        return true;
+    }
+    if (CAP_EQ("avx512vnni")) {
+        if (spec->arch == PIR_ARCH_X86_64) {
+            spec->caps.has_avx_vnni  = true;
+            spec->caps.has_avx512_vl = true;
+        }
+        return true;
+    }
+    if (CAP_EQ("avx512vpopcntdq")) {
+        if (spec->arch == PIR_ARCH_X86_64) {
+            spec->caps.has_avx512_vpopcntdq = true;
         }
         return true;
     }
@@ -1471,6 +1858,7 @@ static bool pir_target_apply_single_cap(PirTargetSpec *spec, const char *tok, si
         spec->caps.has_trap_arith = false;
         spec->caps.has_bitops     = false;
         spec->caps.has_switch     = false;
+        pir_target_reset_x64_ext_caps(spec);
         return true;
     }
 #undef CAP_EQ

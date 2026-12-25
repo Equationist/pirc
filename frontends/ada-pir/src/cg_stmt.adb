@@ -404,17 +404,19 @@ package body Cg_Stmt is
    end Maybe_Spill_Scalar_To_Frame;
 
    procedure Push_Handler
-     (Ctx     : Context;
-      Lbl     : String;
-      SS_Mark : Unbounded_String := Null_Unbounded_String;
-      SP_Mark : Unbounded_String := Null_Unbounded_String)
+     (Ctx        : Context;
+      Lbl        : String;
+      SS_Mark    : Unbounded_String := Null_Unbounded_String;
+      SP_Mark    : Unbounded_String := Null_Unbounded_String;
+      Is_Cleanup : Boolean := False)
    is
    begin
       Handler_Vecs.Append (Ctx.Handlers, (Handler_Label => To_Unbounded_String (Lbl),
           Current_Exn   => Null_Unbounded_String,
           In_Handler    => False,
           SS_Mark       => SS_Mark,
-          SP_Mark       => SP_Mark));
+          SP_Mark       => SP_Mark,
+          Is_Cleanup    => Is_Cleanup));
    end Push_Handler;
 
    procedure Emit_Try_With_Handlers
@@ -681,7 +683,14 @@ package body Cg_Stmt is
       else
          EvalT := Ada_T;
       end if;
-      Src := Emit_Expr (Ctx, Src_Exp, EvalT);
+      if No_Alias and then not Use_Base_T then
+         Src := Emit_Expr_Into (Ctx, Src_Exp, EvalT, Dst_Ptr, Dest_Align => TI.Align);
+         if To_String (Src.Reg) = Dst_Ptr then
+            return;
+         end if;
+      else
+         Src := Emit_Expr (Ctx, Src_Exp, EvalT);
+      end if;
       if Has_Bounds then
          Tgt.Kind       := EK_Slice;
          Tgt.Reg        := To_Unbounded_String (Dst_Ptr);
@@ -2462,6 +2471,152 @@ package body Cg_Stmt is
          return False;
       end Agg_Has_Others;
 
+      function Tree_Refs_Var_Or_Renaming (Node : TREE; Target_Key : Unsigned_32) return Boolean is
+         K : NODE_NAME;
+      begin
+         if Is_Void_Tree (Node) or else Node.TPG <= 0 or else Node.TLN = 0 then
+            return False;
+         end if;
+         K := KIND (Node);
+         if K not in CLASS_ALL_SOURCE then
+            return False;
+         end if;
+         if K = DN_USED_OBJECT_ID or else K = DN_USED_NAME_ID then
+            declare
+               Def : constant TREE := Canonical_Def (Subst_Tree (Ctx, D (SM_DEFN, Node)));
+            begin
+               if not Is_Void_Tree (Def) then
+                  if Tree_Key (Def) = Target_Key then
+                     return True;
+                  end if;
+                  if KIND (Def) = DN_VARIABLE_ID and then DB (SM_RENAMES_OBJ, Def) then
+                     return True;
+                  end if;
+               end if;
+            end;
+            return False;
+         end if;
+         if ARITY (Node) = ARBITRARY then
+            declare
+               L  : SEQ_TYPE := LIST (Node);
+               It : TREE;
+            begin
+               while not IS_EMPTY (L) loop
+                  POP (L, It);
+                  if Tree_Refs_Var_Or_Renaming (It, Target_Key) then
+                     return True;
+                  end if;
+               end loop;
+            end;
+         else
+            for I in 1 .. ARITIES'Pos (ARITY (Node)) loop
+               if Tree_Refs_Var_Or_Renaming (DABS (I, Node), Target_Key) then
+                  return True;
+               end if;
+            end loop;
+         end if;
+         return False;
+      end Tree_Refs_Var_Or_Renaming;
+
+      function Subp_Takes_Var_Address (Node : TREE; Target_Key : Unsigned_32) return Boolean is
+         K : NODE_NAME;
+      begin
+         if Is_Void_Tree (Node) or else Node.TPG <= 0 or else Node.TLN = 0 then
+            return False;
+         end if;
+         K := KIND (Node);
+         if K not in CLASS_ALL_SOURCE then
+            return False;
+         end if;
+         if K = DN_ATTRIBUTE then
+            declare
+               AN : constant TREE := D (AS_USED_NAME_ID, Node);
+            begin
+               if not Is_Void_Tree (AN) and then Sym_Name (AN) = "ADDRESS" then
+                  if Tree_Refs_Var_Or_Renaming (D (AS_NAME, Node), Target_Key) then
+                     return True;
+                  end if;
+               end if;
+            end;
+         end if;
+         if ARITY (Node) = ARBITRARY then
+            declare
+               L  : SEQ_TYPE := LIST (Node);
+               It : TREE;
+            begin
+               while not IS_EMPTY (L) loop
+                  POP (L, It);
+                  if Subp_Takes_Var_Address (It, Target_Key) then
+                     return True;
+                  end if;
+               end loop;
+            end;
+         else
+            for I in 1 .. ARITIES'Pos (ARITY (Node)) loop
+               if Subp_Takes_Var_Address (DABS (I, Node), Target_Key) then
+                  return True;
+               end if;
+            end loop;
+         end if;
+         return False;
+      end Subp_Takes_Var_Address;
+
+      function Can_Elide_Assign_Retbuf return Boolean is
+         Unw_RHS : TREE := RHS_Node;
+      begin
+         if Has_User_Handler (Ctx) or else Ctx.Cur_Subp_Key = 0 then
+            return False;
+         end if;
+         while not Is_Void_Tree (Unw_RHS) and then KIND (Unw_RHS) = DN_PARENTHESIZED loop
+            Unw_RHS := D (AS_EXP, Unw_RHS);
+         end loop;
+         if Is_Void_Tree (Unw_RHS)
+           or else (KIND (Unw_RHS) /= DN_FUNCTION_CALL and then KIND (Unw_RHS) /= DN_NULLARY_CALL)
+         then
+            return False;
+         end if;
+         if Is_Void_Tree (LHS_Node) or else KIND (LHS_Node) /= DN_USED_OBJECT_ID then
+            return False;
+         end if;
+         declare
+            LDef : constant TREE := Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (LHS_Node)));
+         begin
+            if Is_Void_Tree (LDef) or else KIND (LDef) /= DN_VARIABLE_ID
+              or else DB (SM_RENAMES_OBJ, LDef)
+              or else not Is_Void_Tree (D (SM_ADDRESS, LDef))
+            then
+               return False;
+            end if;
+            declare
+               LKey : constant Unsigned_32 := Tree_Key (LDef);
+            begin
+               if not Var_Maps.Contains (Ctx.Vars, LKey) then
+                  return False;
+               end if;
+               declare
+                  LV : constant Var_Info := Var_Maps.Element (Ctx.Vars, LKey);
+               begin
+                  if LV.Kind /= VK_Local_Alloca
+                    or else LV.Owner_Subp /= Ctx.Cur_Subp_Key
+                    or else LV.Captured_Slot > 0
+                    or else LV.Is_Shared or else LV.Is_Bitfield
+                    or else LV.Is_Bit_Elem or else LV.Has_Bit_Off
+                    or else LV.Is_Display_Sym
+                  then
+                     return False;
+                  end if;
+               end;
+               if Tree_Refs_Var_Or_Renaming (RHS_Node, LKey) then
+                  return False;
+               end if;
+               if Subp_Takes_Var_Address (Ctx.Cur_Subp_Node, LKey) then
+                  return False;
+               end if;
+               return True;
+            end;
+         end;
+      end Can_Elide_Assign_Retbuf;
+
       procedure Emit_Record_Assign_Disc_Checks (LHS : Expr_Val; RHS : Expr_Val) is
          Rec_Ov : Var_Saved_Overlay;
       begin
@@ -2685,6 +2840,11 @@ package body Cg_Stmt is
                RHS := Emit_String_Literal_Expr (Ctx, RHS_Node, LHS.Ada_Type,
                  Has_Target_Bounds => True, Tgt_Lo => To_String (LF1), Tgt_Hi => To_String (LL1));
             end;
+         elsif Can_Elide_Assign_Retbuf then
+            RHS := Emit_Expr_Into (Ctx, RHS_Node, LHS.Ada_Type, To_String (LHS.Reg), Dest_Align => LHS.Align);
+            if To_String (RHS.Reg) = To_String (LHS.Reg) then
+               return;
+            end if;
          else
             RHS := Emit_Expr (Ctx, RHS_Node, LHS.Ada_Type);
          end if;
@@ -2874,9 +3034,22 @@ package body Cg_Stmt is
                         Get_Array_Dim_Bounds (Ctx, Src, D_Idx, Firsts (D_Idx), Lasts (D_Idx));
                      end loop;
                   end if;
-                  Emit_Array_Byte_Size_I64 (Ctx, Firsts, Lasts, ND, ESz, Tot64, Byt, Is_Bit_Packed => RTI.Is_Bit_Packed);
-                  Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", To_String (Byt) & ", " & Img (EAl), "ptr", SS_Ptr);
-                  Emit_Copy_Composite (Ctx, To_String (SS_Ptr), Src, Ctx.Cur_Ret_Type, No_Alias => True);
+                  if Src.Is_Fresh_SS
+                    and then Src.Is_Bit_Packed = RTI.Is_Bit_Packed
+                    and then Length (Src.Bit_Idx_Reg) = 0
+                    and then Src.Align >= EAl
+                    and then not Is_Void_Tree (Src.Ada_Type)
+                    and then Subst_Base_Type (Ctx, Src.Ada_Type) = Subst_Base_Type (Ctx, Ctx.Cur_Ret_Type)
+                    and then (not Ctx.Enable_Checks
+                              or else Subst_Resolve_Type (Ctx, Get_Type_Info (Ctx, Src.Ada_Type).Elem_Type)
+                                      = Subst_Resolve_Type (Ctx, RTI.Elem_Type))
+                  then
+                     SS_Ptr := Src.Reg;
+                  else
+                     Emit_Array_Byte_Size_I64 (Ctx, Firsts, Lasts, ND, ESz, Tot64, Byt, Is_Bit_Packed => RTI.Is_Bit_Packed);
+                     Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", To_String (Byt) & ", " & Img (EAl), "ptr", SS_Ptr);
+                     Emit_Copy_Composite (Ctx, To_String (SS_Ptr), Src, Ctx.Cur_Ret_Type, No_Alias => True);
+                  end if;
                end;
             end if;
 

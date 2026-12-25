@@ -934,6 +934,12 @@ typedef enum {
     MI_A64_VUCVTF,      /* ucvtf vd.arr, vn.arr */
     MI_A64_VFCVTZS,     /* fcvtzs vd.arr, vn.arr */
     MI_A64_VFCVTZU,     /* fcvtzu vd.arr, vn.arr */
+    MI_A64_VMLA,        /* mla (aux_id=0) / mls (aux_id=1) vd.arr, vn.arr, vm.arr (defuse vd) */
+    MI_A64_VSMULL,      /* smull vd.wide, vn.narrow, vm.narrow (arr = wide dst arr) */
+    MI_A64_VUMULL,      /* umull vd.wide, vn.narrow, vm.narrow (arr = wide dst arr) */
+    MI_A64_VSMLAL,      /* smlal (aux_id=0) / smlsl (aux_id=1) vd.wide, vn.narrow, vm.narrow (defuse vd) */
+    MI_A64_VUMLAL,      /* umlal (aux_id=0) / umlsl (aux_id=1) vd.wide, vn.narrow, vm.narrow (defuse vd) */
+    MI_A64_VUQSUB,      /* uqsub vd.arr, vn.arr, vm.arr */
 
     /* ARM64 Control Flow */
     MI_A64_B,           /* b target_block */
@@ -957,6 +963,10 @@ typedef enum {
     MI_X64_MOV_RM_IDX,  /* mov/movzx/movsx dst, [base + idx*scale + disp] */
     MI_X64_MOV_MR,      /* mov [base + disp], src */
     MI_X64_MOV_MR_IDX,  /* mov [base + idx*scale + disp], src */
+    MI_X64_MOVBE_RM,    /* movbe dst, [base + disp] (width 2/4/8; width=2 also movzx to 32) */
+    MI_X64_MOVBE_RM_IDX,/* movbe dst, [base + idx*scale + disp] (width 2/4/8) */
+    MI_X64_MOVBE_MR,    /* movbe [base + disp], src (width 2/4/8) */
+    MI_X64_MOVBE_MR_IDX,/* movbe [base + idx*scale + disp], src (width 2/4/8) */
     MI_X64_MOV_MI,      /* mov [base + disp], imm32 */
     MI_X64_MOV_MI_IDX,  /* mov [base + idx*scale + disp], imm32 */
     MI_X64_LEA,         /* lea dst, [base + disp] */
@@ -1005,7 +1015,14 @@ typedef enum {
     MI_X64_ROR_CL,
     MI_X64_BSR,
     MI_X64_BSF,
+    MI_X64_POPCNT,      /* popcnt dst, src (width 4 or 8) */
+    MI_X64_LZCNT,       /* lzcnt dst, src (width 4 or 8) */
+    MI_X64_TZCNT,       /* tzcnt dst, src (width 4 or 8) */
     MI_X64_BSWAP,
+    /* x86-64 BMI1 (3-operand / single-instruction bit manipulation) */
+    MI_X64_ANDN,        /* andn dst, src1, src2 -> dst = ~src1 & src2 (width 4 or 8) */
+    MI_X64_BLSR,        /* blsr dst, src -> dst = src & (src - 1) (width 4 or 8) */
+    MI_X64_BLSI,        /* blsi dst, src -> dst = src & -src (width 4 or 8) */
     /* x86-64 BMI2 (3-operand / flagless) */
     MI_X64_SHLX,        /* shlx dst, src, cnt (width 4 or 8) */
     MI_X64_SHRX,        /* shrx dst, src, cnt (width 4 or 8) */
@@ -1056,6 +1073,8 @@ typedef enum {
     MI_X64_DIVSD,
     MI_X64_SQRTSS,
     MI_X64_SQRTSD,
+    MI_X64_ROUNDSS,     /* [v]roundss dst, [src,] src, imm8 (aux_width=imm8: 9=floor, 10=ceil, 11=trunc) */
+    MI_X64_ROUNDSD,     /* [v]roundsd dst, [src,] src, imm8 (aux_width=imm8: 9=floor, 10=ceil, 11=trunc) */
     MI_X64_UCOMISS,
     MI_X64_UCOMISD,
     MI_X64_CVTSS2SD,
@@ -1074,9 +1093,15 @@ typedef enum {
     MI_X64_PSUBW,
     MI_X64_PSUBD,
     MI_X64_PSUBQ,
+    MI_X64_PSUBUSB,     /* [v]psubusb dst, src (width=16/32/64) */
+    MI_X64_PSUBUSW,     /* [v]psubusw dst, src (width=16/32/64) */
     MI_X64_PMULLW,
+    MI_X64_PMULHW,      /* [v]pmulhw dst, src (width=16/32/64) */
+    MI_X64_PMULHUW,     /* [v]pmulhuw dst, src (width=16/32/64) */
+    MI_X64_PMADDWD,     /* [v]pmaddwd dst, src (width=16/32/64) */
     MI_X64_VPMULLD,
     MI_X64_VPMULLQ,     /* vpmullq zmm, zmm, zmm (AVX-512DQ) */
+    MI_X64_VPOPCNT,     /* vpopcnt{d,q} dst, src (width 16/32/64, aux_width=4 or 8; AVX-512VPOPCNTDQ) */
     MI_X64_VPBROADCAST,
     MI_X64_VFMADD213,       /* vfm{add,sub,nmadd,nsub}{213,231,132}{ss,sd,ps,pd} dst, src1, src2 (aux_id=(form<<2)|sign) */
     MI_X64_VFMADD213_RM,    /* FMA3 with [base+disp] or [rip+sym+disp] or MOP_SLOT (aux_id=(form<<2)|sign) */
@@ -1119,6 +1144,7 @@ typedef enum {
     MI_X64_VSHUFI64X2,  /* vshufi64x2 zmm, zmm, zmm, imm8 (aux_width=imm8) */
     MI_X64_PUNPCKLBW,
     MI_X64_PUNPCKLWD,
+    MI_X64_PUNPCKHWD,   /* [v]punpckhwd dst, src (width=16/32/64) */
     MI_X64_PUNPCKLDQ,
     MI_X64_PUNPCKLQDQ,
     MI_X64_PUNPCKHQDQ,

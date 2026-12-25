@@ -171,8 +171,9 @@ static void print_usage(void) {
             "  --use-external-as   Force external assembler for -c instead of direct emitter\n"
             "  -o <file>           Output file path for -S / --emit-asm / -c\n"
             "  --target=<triple>   Override target triple (also: --target <triple>)\n"
-            "  --caps=<profile>    Override backend caps (comma-separated: default|scalar|avx2|avx512|fma|bmi2|x86-64-v3|x86-64-v4|rvv|rvv256|rvv512|msa|vsx|vx|lsx|notraparith|minimal)\n"
+            "  --caps=<profile>    Override backend caps (comma-separated: default|native|scalar|x86-64-v2|x86-64-v3|x86-64-v4|sse4.1|sse4.2|popcnt|bmi1|bmi2|lzcnt|movbe|f16c|pclmul|fma|avx2|avxvnni|avx512|avx512vl|avx512vnni|avx512vpopcntdq|rvv|rvv256|rvv512|msa|vsx|vx|lsx|notraparith|minimal)\n"
             "  --unwind=<model>    Select exception unwind model (shadow_stack|table)\n"
+            "  --whole-program     Internalize non-entry exports before -O2/-O3 LTO optimization\n"
             "  -O0 | -O1 | -O2 | -O3  Set LIR optimization level (default: -O0)\n");
 }
 
@@ -466,6 +467,7 @@ int main(int argc, char **argv) {
     bool do_emit_obj      = false;
     bool force_direct_obj = false;
     bool use_external_as  = false;
+    bool whole_program    = false;
     int  opt_level      = 0;
     PirVerifyMode mode  = PIR_VERIFY_HIR;
     const char *target_override = NULL;
@@ -502,6 +504,8 @@ int main(int argc, char **argv) {
             force_direct_obj = true;
         } else if (strcmp(arg, "--use-external-as") == 0) {
             use_external_as = true;
+        } else if (strcmp(arg, "--whole-program") == 0) {
+            whole_program = true;
         } else if (strcmp(arg, "-o") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "pirc: '-o' requires an output file path\n");
@@ -775,9 +779,28 @@ int main(int argc, char **argv) {
             rc = 1;
             goto cleanup;
         }
+        if (whole_program && opt_level >= 2) {
+            pir_opt_internalize_whole_program(&mod);
+            pir_opt_prune_dead_internal_funcs(&mod);
+#ifdef PIR_VERIFY_ALL
+            if (!pir_verify_module(&mod, PIR_VERIFY_LIR, &lower_tspec, &diag)) {
+                rc = 1;
+                goto cleanup;
+            }
+#endif
+        }
         if (opt_level > 0 && !pir_opt_module(&mod, target_ptr, opt_level, &diag)) {
             rc = 1;
             goto cleanup;
+        }
+        if (whole_program && opt_level >= 2) {
+            pir_opt_prune_dead_internal_funcs(&mod);
+#ifdef PIR_VERIFY_ALL
+            if (!pir_verify_module(&mod, PIR_VERIFY_LIR, target_ptr, &diag)) {
+                rc = 1;
+                goto cleanup;
+            }
+#endif
         }
     }
 
@@ -797,7 +820,7 @@ int main(int argc, char **argv) {
     if (do_emit_asm || do_emit_obj) {
         /* Prune dead internal functions only before native codegen at -O2 so
          * --emit-lir/--interp still retain internal helpers for inspection/tests. */
-        if (opt_level >= 2) {
+        if (opt_level >= 2 && !whole_program) {
             pir_opt_prune_dead_internal_funcs(&mod);
         }
         /* Lower non-jump-table switches into coalesced ranges / 2-way BST for all targets. */

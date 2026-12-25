@@ -339,7 +339,227 @@ static void alias_dyn_offset_bounds(const PirFunction *fn, PirOperand dyn_op,
     }
 }
 
-PirPtrInfo pir_alias_decompose(const PirFunction *fn, PirOperand op, uint8_t ptr_bytes) {
+static bool alias_is_heap_alloc_call(const PirFunction *fn, const PirInst *ins, PirValueId res_v) {
+    if (!fn || !ins || ins->op != PIR_OP_CALL || ins->sig_id != PIR_INVALID_ID) {
+        return false;
+    }
+    if (ins->results[0] != res_v || ins->results[1] != PIR_INVALID_ID) {
+        return false;
+    }
+    if (res_v >= fn->values.len ||
+        fn->values.data[res_v].type.kind != PIR_TYPE_SCALAR ||
+        fn->values.data[res_v].type.u.scalar != PIR_SCALAR_PTR) {
+        return false;
+    }
+    if (ins->operand_count < 2u || ins->operands[0].kind != PIR_OPER_SYM ||
+        !ins->operands[0].u.sym.is_func || ins->operands[0].u.sym.offset != 0 ||
+        !ins->operands[0].u.sym.name) {
+        return false;
+    }
+    const char *nm = ins->operands[0].u.sym.name;
+    if (strcmp(nm, "malloc") == 0 || strcmp(nm, "strdup") == 0) {
+        return ins->operand_count == 2u;
+    }
+    if (strcmp(nm, "calloc") == 0 || strcmp(nm, "aligned_alloc") == 0 ||
+        strcmp(nm, "strndup") == 0) {
+        return ins->operand_count == 3u;
+    }
+    return false;
+}
+
+static bool alias_is_verified_heap_alloc(const PirModule *mod, const PirPtrInfo *p) {
+    if (!mod || !p || p->kind != PIR_PTR_UNKNOWN || !p->global_name ||
+        p->obj_id == PIR_INVALID_ID) {
+        return false;
+    }
+    PirOperand sym;
+    memset(&sym, 0, sizeof(sym));
+    sym.kind          = PIR_OPER_SYM;
+    sym.u.sym.name    = p->global_name;
+    sym.u.sym.is_func = true;
+    sym.u.sym.id      = PIR_INVALID_ID;
+    uint32_t fi = pir_mod_find_func(mod, &sym);
+    if (fi == PIR_INVALID_ID || fi >= mod->funcs.len) {
+        return false;
+    }
+    const PirFunction *callee = &mod->funcs.data[fi];
+    if (callee->is_defined || callee->is_weak_extern || callee->cc != PIR_CC_C ||
+        callee->is_variadic || !callee->name ||
+        strcmp(callee->name, p->global_name) != 0 ||
+        callee->cabi_ret.kind != PIR_CABI_RET_NONE ||
+        (callee->attrs & PIR_FATTR_RETURNS_TWICE) != 0u) {
+        return false;
+    }
+    if (pir_fn_ret_count(callee) != 1u ||
+        callee->ret_type.kind != PIR_TYPE_SCALAR ||
+        callee->ret_type.u.scalar != PIR_SCALAR_PTR) {
+        return false;
+    }
+    const char *nm = callee->name;
+    if (strcmp(nm, "malloc") == 0) {
+        return callee->param_count == 1u &&
+               callee->params[0].abi_kind == PIR_PARAM_NORMAL &&
+               pir_scalar_int_bits(callee->params[0].type) > 0u;
+    }
+    if (strcmp(nm, "calloc") == 0 || strcmp(nm, "aligned_alloc") == 0) {
+        return callee->param_count == 2u &&
+               callee->params[0].abi_kind == PIR_PARAM_NORMAL &&
+               callee->params[1].abi_kind == PIR_PARAM_NORMAL &&
+               pir_scalar_int_bits(callee->params[0].type) > 0u &&
+               pir_scalar_int_bits(callee->params[1].type) > 0u;
+    }
+    if (strcmp(nm, "strdup") == 0) {
+        return callee->param_count == 1u &&
+               callee->params[0].abi_kind == PIR_PARAM_NORMAL &&
+               callee->params[0].type.kind == PIR_TYPE_SCALAR &&
+               callee->params[0].type.u.scalar == PIR_SCALAR_PTR;
+    }
+    if (strcmp(nm, "strndup") == 0) {
+        return callee->param_count == 2u &&
+               callee->params[0].abi_kind == PIR_PARAM_NORMAL &&
+               callee->params[1].abi_kind == PIR_PARAM_NORMAL &&
+               callee->params[0].type.kind == PIR_TYPE_SCALAR &&
+               callee->params[0].type.u.scalar == PIR_SCALAR_PTR &&
+               pir_scalar_int_bits(callee->params[1].type) > 0u;
+    }
+    return false;
+}
+
+typedef enum {
+    ALIAS_PHI_NONE = 0, /* Only self-cycles seen so far */
+    ALIAS_PHI_OK,       /* Unique root base object found */
+    ALIAS_PHI_FAIL      /* Unknown, conflicting, or depth exceeded */
+} AliasPhiStatus;
+
+typedef struct {
+    PirPtrBaseKind kind;
+    uint32_t       obj_id;
+    const char    *global_name;
+} AliasPhiRoot;
+
+static bool alias_phi_same_root(const AliasPhiRoot *a, const AliasPhiRoot *b) {
+    if (a->kind != b->kind) return false;
+    if (a->kind == PIR_PTR_GLOBAL) {
+        return a->global_name != NULL && b->global_name != NULL &&
+               strcmp(a->global_name, b->global_name) == 0;
+    }
+    if (a->kind == PIR_PTR_UNKNOWN) {
+        return a->obj_id != PIR_INVALID_ID && a->obj_id == b->obj_id &&
+               a->global_name != NULL && b->global_name != NULL &&
+               strcmp(a->global_name, b->global_name) == 0;
+    }
+    return a->obj_id == b->obj_id;
+}
+
+/* Trace the underlying root object of a loop-carried pointer PHI (max depth 8).
+ * Every non-self incoming edge must trace to the exact same strong root object
+ * (ALLOCA, GLOBAL, PARAM_NOALIAS, or heap allocator call), while backedges may
+ * derive via ptr_add / copy / ptr_bitcast from an active PHI in `vis`. */
+static AliasPhiStatus alias_trace_phi_root(const PirFunction *fn, PirOperand op,
+                                           PirValueId *vis, uint32_t vis_len,
+                                           AliasPhiRoot *out_root) {
+    for (uint32_t depth = 0u; depth < 32u; ++depth) {
+        if (op.kind == PIR_OPER_SYM) {
+            if (!op.u.sym.name) return ALIAS_PHI_FAIL;
+            out_root->kind        = PIR_PTR_GLOBAL;
+            out_root->obj_id      = (!op.u.sym.is_func && op.u.sym.id != PIR_INVALID_ID)
+                                    ? op.u.sym.id : PIR_INVALID_ID;
+            out_root->global_name = op.u.sym.name;
+            return ALIAS_PHI_OK;
+        }
+        if (op.kind != PIR_OPER_VAL || op.u.val >= fn->values.len) {
+            return ALIAS_PHI_FAIL;
+        }
+        PirValueId v = op.u.val;
+        for (uint32_t k = 0u; k < vis_len; ++k) {
+            if (vis[k] == v) return ALIAS_PHI_NONE;
+        }
+        const PirValueDef *vd = &fn->values.data[v];
+        if (vd->def_block == PIR_INVALID_ID) {
+            uint32_t pi = vd->param_index;
+            if (pi < fn->param_count && (fn->params[pi].attrs & PIR_PATTR_NOALIAS) != 0u) {
+                out_root->kind        = PIR_PTR_PARAM_NOALIAS;
+                out_root->obj_id      = pi;
+                out_root->global_name = NULL;
+                return ALIAS_PHI_OK;
+            }
+            return ALIAS_PHI_FAIL;
+        }
+        if (vd->def_inst == PIR_INVALID_ID) {
+            if (vis_len >= 8u) return ALIAS_PHI_FAIL;
+            if (vd->type.kind != PIR_TYPE_SCALAR || vd->type.u.scalar != PIR_SCALAR_PTR) {
+                return ALIAS_PHI_FAIL;
+            }
+            PirBlockId target_blk = vd->def_block;
+            uint32_t pidx = vd->param_index;
+            vis[vis_len] = v;
+
+            bool has_root = false;
+            uint32_t edge_cnt = 0u;
+            AliasPhiRoot found;
+            memset(&found, 0, sizeof(found));
+
+            for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+                const PirBlock *blk = &fn->blocks.data[b];
+                if (blk->insts.len == 0u) continue;
+                const PirInst *term = &fn->insts.data[blk->insts.data[blk->insts.len - 1u]];
+                uint32_t nt = pir_inst_target_count(term);
+                for (uint32_t ti = 0u; ti < nt; ++ti) {
+                    const PirBranchTarget *bt = pir_inst_target_const(term, ti);
+                    if (bt->target != target_blk) continue;
+                    edge_cnt++;
+                    if (pidx >= bt->arg_count) return ALIAS_PHI_FAIL;
+                    AliasPhiRoot er;
+                    memset(&er, 0, sizeof(er));
+                    AliasPhiStatus st = alias_trace_phi_root(fn, bt->args[pidx], vis, vis_len + 1u, &er);
+                    if (st == ALIAS_PHI_FAIL) return ALIAS_PHI_FAIL;
+                    if (st == ALIAS_PHI_OK) {
+                        if (!has_root) {
+                            found = er;
+                            has_root = true;
+                        } else if (!alias_phi_same_root(&found, &er)) {
+                            return ALIAS_PHI_FAIL;
+                        }
+                    }
+                }
+            }
+            if (edge_cnt == 0u || !has_root) return ALIAS_PHI_FAIL;
+            *out_root = found;
+            return ALIAS_PHI_OK;
+        }
+        if (vd->def_inst >= fn->insts.len) {
+            return ALIAS_PHI_FAIL;
+        }
+        const PirInst *ins = &fn->insts.data[vd->def_inst];
+        if (ins->op == PIR_OP_ALLOCA_PTR || ins->op == PIR_OP_ALLOCA_DYN) {
+            out_root->kind        = PIR_PTR_ALLOCA;
+            out_root->obj_id      = vd->def_inst;
+            out_root->global_name = NULL;
+            return ALIAS_PHI_OK;
+        }
+        if (alias_is_heap_alloc_call(fn, ins, v)) {
+            out_root->kind        = PIR_PTR_UNKNOWN;
+            out_root->obj_id      = v;
+            out_root->global_name = ins->operands[0].u.sym.name;
+            return ALIAS_PHI_OK;
+        }
+        if (((ins->op == PIR_OP_ADDR || ins->op == PIR_OP_CONST || ins->op == PIR_OP_COPY) &&
+             ins->operand_count >= 1u) ||
+            pir_inst_is_ptr_bitcast(ins)) {
+            op = ins->operands[0];
+            continue;
+        }
+        if (ins->op == PIR_OP_PTR_ADD && ins->operand_count >= 2u) {
+            op = ins->operands[0];
+            continue;
+        }
+        return ALIAS_PHI_FAIL;
+    }
+    return ALIAS_PHI_FAIL;
+}
+
+static PirPtrInfo pir_alias_decompose_ex(const PirFunction *fn, PirOperand op,
+                                         uint8_t ptr_bytes, bool trace_phi) {
     PirPtrInfo info;
     memset(&info, 0, sizeof(info));
     info.kind           = PIR_PTR_UNKNOWN;
@@ -407,6 +627,26 @@ PirPtrInfo pir_alias_decompose(const PirFunction *fn, PirOperand op, uint8_t ptr
             return info;
         }
         if (vd->def_inst == PIR_INVALID_ID || vd->def_inst >= fn->insts.len) {
+            if (trace_phi && vd->def_inst == PIR_INVALID_ID) {
+                PirValueId vis[8];
+                AliasPhiRoot root;
+                memset(&root, 0, sizeof(root));
+                if (alias_trace_phi_root(fn, op, vis, 0u, &root) == ALIAS_PHI_OK) {
+                    info.kind           = root.kind;
+                    info.obj_id         = root.obj_id;
+                    info.global_name    = root.global_name;
+                    info.has_offset     = false;
+                    info.offset         = 0;
+                    info.has_min_offset = false;
+                    info.has_max_offset = false;
+                    info.min_offset     = INT64_MIN;
+                    info.max_offset     = INT64_MAX;
+                    info.stride         = 1u;
+                    info.all_inbounds   = false;
+                    info.stride_no_wrap = false;
+                    return info;
+                }
+            }
             info.kind         = PIR_PTR_UNKNOWN;
             info.obj_id       = op.u.val;
             info.all_inbounds = all_inbounds;
@@ -419,6 +659,16 @@ PirPtrInfo pir_alias_decompose(const PirFunction *fn, PirOperand op, uint8_t ptr
         if (ins->op == PIR_OP_ALLOCA_PTR || ins->op == PIR_OP_ALLOCA_DYN) {
             info.kind         = PIR_PTR_ALLOCA;
             info.obj_id       = vd->def_inst;
+            info.all_inbounds = all_inbounds;
+            if (ptr_bytes < 8u && !all_inbounds && info.has_offset) {
+                info.offset = pir_trunc_ptr_offset(info.offset, (uint32_t)ptr_bytes);
+            }
+            return info;
+        }
+        if (alias_is_heap_alloc_call(fn, ins, op.u.val)) {
+            info.kind         = PIR_PTR_UNKNOWN;
+            info.obj_id       = op.u.val;
+            info.global_name  = ins->operands[0].u.sym.name;
             info.all_inbounds = all_inbounds;
             if (ptr_bytes < 8u && !all_inbounds && info.has_offset) {
                 info.offset = pir_trunc_ptr_offset(info.offset, (uint32_t)ptr_bytes);
@@ -511,10 +761,28 @@ PirPtrInfo pir_alias_decompose(const PirFunction *fn, PirOperand op, uint8_t ptr
     return info;
 }
 
+PirPtrInfo pir_alias_decompose(const PirFunction *fn, PirOperand op, uint8_t ptr_bytes) {
+    return pir_alias_decompose_ex(fn, op, ptr_bytes, true);
+}
+
 PirBaseRelation pir_alias_compare_bases(const PirModule *mod,
                                         const PirPtrInfo *a,
                                         const PirPtrInfo *b) {
     if (!a || !b) {
+        return PIR_BASE_UNKNOWN;
+    }
+    bool ha = alias_is_verified_heap_alloc(mod, a);
+    bool hb = alias_is_verified_heap_alloc(mod, b);
+    if (ha && hb) {
+        return (a->obj_id == b->obj_id) ? PIR_BASE_SAME : PIR_BASE_DISJOINT;
+    }
+    if (ha || hb) {
+        const PirPtrInfo *other = ha ? b : a;
+        if (other->kind == PIR_PTR_ALLOCA ||
+            other->kind == PIR_PTR_GLOBAL ||
+            other->kind == PIR_PTR_PARAM_NOALIAS) {
+            return PIR_BASE_DISJOINT;
+        }
         return PIR_BASE_UNKNOWN;
     }
     if (a->kind == PIR_PTR_UNKNOWN || b->kind == PIR_PTR_UNKNOWN) {
@@ -666,7 +934,19 @@ PirAliasResult pir_alias_query_mod(const PirModule *mod, const PirFunction *fn,
         return (sz1 == sz2) ? PIR_ALIAS_MUST : PIR_ALIAS_MAY;
     }
 
-    PirPtrInfo a = pir_alias_decompose(fn, p1, ptr_bytes);
-    PirPtrInfo b = pir_alias_decompose(fn, p2, ptr_bytes);
-    return pir_alias_query_info(mod, &a, sz1, &b, sz2, ptr_bytes);
+    PirPtrInfo a = pir_alias_decompose_ex(fn, p1, ptr_bytes, true);
+    PirPtrInfo b = pir_alias_decompose_ex(fn, p2, ptr_bytes, true);
+    PirAliasResult res = pir_alias_query_info(mod, &a, sz1, &b, sz2, ptr_bytes);
+    if (res == PIR_ALIAS_MAY && (!a.has_offset || !b.has_offset)) {
+        /* Fallback without PHI root unfolding so pointers derived from the same
+         * pointer PHI (e.g. p_iv vs ptr_add(p_iv, 4)) retain exact relative offsets. */
+        PirPtrInfo a0 = pir_alias_decompose_ex(fn, p1, ptr_bytes, false);
+        PirPtrInfo b0 = pir_alias_decompose_ex(fn, p2, ptr_bytes, false);
+        if (a0.kind == PIR_PTR_UNKNOWN && b0.kind == PIR_PTR_UNKNOWN &&
+            a0.obj_id != PIR_INVALID_ID && a0.obj_id == b0.obj_id) {
+            PirAliasResult r0 = pir_alias_query_info(mod, &a0, sz1, &b0, sz2, ptr_bytes);
+            if (r0 != PIR_ALIAS_MAY) return r0;
+        }
+    }
+    return res;
 }

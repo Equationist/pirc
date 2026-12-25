@@ -646,6 +646,632 @@ static void dse_walk_dom_tree(DseCtx *ctx, PirBlockId root_b) {
     PIR_VEC_FREE(&stk);
 }
 
+/* =========================================================================
+ * Intra-Block Adjacent 2-Byte & 4-Byte Byte-Store Merging
+ * =========================================================================
+ * Merges 2 or 4 adjacent non-volatile `store.i8` instructions writing to
+ * contiguous offsets [base + off .. base + off + N - 1] (same base &
+ * addrspace, no intervening aliasing loads/stores/calls/barriers/traps):
+ *   1. Constant byte stores -> single native-endian `store.i16` / `store.i32`.
+ *   2. Byte-splitting of a single integer value `v` (LE or BE order) ->
+ *      single `store.i16` / `store.i32` (with `bswap` when opposite target
+ *      endianness and `target->caps.has_bitops` is true).
+ * Strict alignment:
+ *   - `has_fast_unaligned`: emit `align = clamp(proven_align, 1, width)`.
+ *   - `!has_fast_unaligned`: merge ONLY when `proven_align >= width`.
+ */
+
+typedef struct {
+    uint32_t   blk_pos;
+    PirOperand ptr;
+    PirPtrInfo ptr_info;
+    PirOperand base_op;
+    int64_t    base_off;
+    bool       has_base_off;
+    uint16_t   addrspace;
+    uint32_t   align;
+    bool       is_const;
+    uint8_t    const_byte;
+    bool       is_slice;
+    PirValueId slice_root;
+    uint32_t   slice_shift;
+    uint32_t   src_line;
+    uint32_t   loc_idx;
+    bool       consumed;
+} DseByteStore;
+
+typedef struct {
+    uint32_t   max_pos;
+    uint8_t    width;        /* 2 or 4 */
+    bool       is_const;
+    uint64_t   const_packed;
+    PirValueId slice_root;
+    bool       need_bswap;
+    uint32_t   store_align;
+    PirOperand dst_ptr;
+    uint32_t   src_line;
+    uint32_t   loc_idx;
+} DseStoreMergePlan;
+
+static bool dse_strip_const_ptr_offset(const PirFunction *fn, PirOperand op,
+                                       uint8_t ptr_bytes,
+                                       PirOperand *base_out, int64_t *off_out) {
+    int64_t total = 0;
+    for (uint32_t depth = 0u; depth < 16u; ++depth) {
+        if (op.kind != PIR_OPER_VAL || op.u.val >= fn->values.len) break;
+        PirInstId did = fn->values.data[op.u.val].def_inst;
+        if (did == PIR_INVALID_ID || did >= fn->insts.len) break;
+        const PirInst *ins = &fn->insts.data[did];
+        if (ins->op == PIR_OP_COPY && ins->operand_count >= 1u) {
+            op = ins->operands[0];
+            continue;
+        }
+        if (pir_inst_is_ptr_bitcast(ins)) {
+            op = ins->operands[0];
+            continue;
+        }
+        if (ins->op == PIR_OP_PTR_ADD && ins->operand_count >= 2u) {
+            int64_t d = 0;
+            if (pir_op_const_i64(fn, ins->operands[1], &d)) {
+                if (ptr_bytes < 8u) {
+                    d = pir_trunc_ptr_offset(d, (uint32_t)ptr_bytes);
+                }
+                if (!pir_safe_add_i64(total, d, &total)) return false;
+                op = ins->operands[0];
+                continue;
+            }
+        }
+        break;
+    }
+    if (op.kind != PIR_OPER_VAL && op.kind != PIR_OPER_SYM) return false;
+    if (ptr_bytes <= 2u && (total < -(INT64_C(1) << 14) || total > (INT64_C(1) << 14))) {
+        return false;
+    }
+    if (ptr_bytes == 4u && (total < -(INT64_C(1) << 29) || total > (INT64_C(1) << 29))) {
+        return false;
+    }
+    *base_out = op;
+    *off_out  = total;
+    return true;
+}
+
+static uint32_t dse_pow2_align_of_u64(uint64_t v, uint32_t cap) {
+    if (v == 0u) return cap;
+    uint64_t lsb = v & (UINT64_C(0) - v);
+    return (lsb < (uint64_t)cap) ? (uint32_t)lsb : cap;
+}
+
+static uint32_t dse_ptr_proven_align(const PirModule *mod, const PirFunction *fn,
+                                     const PirPtrInfo *pi, uint32_t inst_align) {
+    uint32_t al = (inst_align > 0u) ? inst_align : 1u;
+    uint32_t base_al = 0u;
+    if (pi->kind == PIR_PTR_ALLOCA && pi->obj_id < fn->insts.len) {
+        base_al = fn->insts.data[pi->obj_id].align;
+        if (base_al == 0u) base_al = 1u;
+    } else if (pi->kind == PIR_PTR_GLOBAL && pi->global_name) {
+        uint32_t gid = pir_mod_find_global_by_name(mod, pi->global_name, pi->obj_id, NULL);
+        if (gid != PIR_INVALID_ID) {
+            base_al = mod->globals.data[gid].align;
+            if (base_al == 0u) base_al = 1u;
+        }
+    }
+    if (base_al > 1u && (base_al & (base_al - 1u)) == 0u) {
+        uint32_t eff = dse_pow2_align_of_u64((uint64_t)pi->offset, base_al);
+        if (!pi->has_offset) {
+            eff = (pi->stride > 1u) ? dse_pow2_align_of_u64(pi->stride, eff) : 1u;
+        }
+        if (eff > al) al = eff;
+    }
+    return al;
+}
+
+/* Recognize byte extraction `trunc.i8(v)` or `trunc.i8(shr/sar(v, 0|8|16|24))`
+ * (allowing redundant `& 0xFF` masks and lossless `copy`/`zext`/`sext`/`trunc`). */
+static bool dse_extract_byte_slice(const PirFunction *fn, PirOperand op,
+                                   PirValueId *root_out, uint32_t *shift_out) {
+    if (op.kind != PIR_OPER_VAL || op.u.val >= fn->values.len) return false;
+    PirValueId cur_v = op.u.val;
+
+    /* Unwrap copy / redundant (& 0xFF) at i8 level. */
+    for (uint32_t step = 0u; step < 4u; ++step) {
+        PirInstId did = fn->values.data[cur_v].def_inst;
+        if (did == PIR_INVALID_ID || did >= fn->insts.len) return false;
+        const PirInst *ins = &fn->insts.data[did];
+        if (ins->op == PIR_OP_COPY && ins->operand_count >= 1u &&
+            ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < fn->values.len) {
+            cur_v = ins->operands[0].u.val;
+            continue;
+        }
+        if (ins->op == PIR_OP_TRUNC && ins->operand_count == 1u &&
+            ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < fn->values.len) {
+            cur_v = ins->operands[0].u.val;
+            break;
+        }
+        return false;
+    }
+
+    uint32_t cur_bits = pir_scalar_int_bits(fn->values.data[cur_v].type);
+    if (cur_bits < 16u || cur_bits > 64u) return false;
+
+    /* Unwrap copy / mask preserving low 8 bits before checking right shift. */
+    for (uint32_t step = 0u; step < 4u; ++step) {
+        PirInstId did = fn->values.data[cur_v].def_inst;
+        if (did == PIR_INVALID_ID || did >= fn->insts.len) break;
+        const PirInst *ins = &fn->insts.data[did];
+        if (ins->op == PIR_OP_COPY && ins->operand_count >= 1u &&
+            ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < fn->values.len) {
+            cur_v = ins->operands[0].u.val;
+            continue;
+        }
+        if (ins->op == PIR_OP_AND && ins->operand_count == 2u) {
+            uint64_t m = 0u;
+            if (ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < fn->values.len &&
+                pir_op_const_int(fn, ins->operands[1], &m) && (m & 0xFFu) == 0xFFu) {
+                cur_v = ins->operands[0].u.val;
+                continue;
+            }
+            if (ins->operands[1].kind == PIR_OPER_VAL && ins->operands[1].u.val < fn->values.len &&
+                pir_op_const_int(fn, ins->operands[0], &m) && (m & 0xFFu) == 0xFFu) {
+                cur_v = ins->operands[1].u.val;
+                continue;
+            }
+        }
+        break;
+    }
+
+    uint32_t shift = 0u;
+    {
+        PirInstId did = fn->values.data[cur_v].def_inst;
+        if (did != PIR_INVALID_ID && did < fn->insts.len) {
+            const PirInst *ins = &fn->insts.data[did];
+            if ((ins->op == PIR_OP_SHR || ins->op == PIR_OP_SAR) && ins->operand_count == 2u &&
+                ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < fn->values.len) {
+                uint64_t sh = 0u;
+                uint32_t sbits = pir_scalar_int_bits(ins->ty);
+                if (pir_op_const_int(fn, ins->operands[1], &sh) &&
+                    (sh == 0u || sh == 8u || sh == 16u || sh == 24u) &&
+                    sh + 8u <= (uint64_t)sbits) {
+                    shift = (uint32_t)sh;
+                    cur_v = ins->operands[0].u.val;
+                }
+            }
+        }
+    }
+
+    /* Normalize source through lossless copy, bit-preserving AND mask, ZEXT/SEXT
+     * (e.g. C integer promotion of uint16_t before `v >> 8`), and TRUNC. */
+    for (uint32_t step = 0u; step < 6u; ++step) {
+        PirInstId did = fn->values.data[cur_v].def_inst;
+        if (did == PIR_INVALID_ID || did >= fn->insts.len) break;
+        const PirInst *ins = &fn->insts.data[did];
+        if (ins->op == PIR_OP_COPY && ins->operand_count >= 1u &&
+            ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < fn->values.len) {
+            cur_v = ins->operands[0].u.val;
+            continue;
+        }
+        if (ins->op == PIR_OP_AND && ins->operand_count == 2u) {
+            uint64_t m = 0u;
+            if (ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < fn->values.len &&
+                pir_op_const_int(fn, ins->operands[1], &m) && ((m >> shift) & 0xFFu) == 0xFFu) {
+                cur_v = ins->operands[0].u.val;
+                continue;
+            }
+            if (ins->operands[1].kind == PIR_OPER_VAL && ins->operands[1].u.val < fn->values.len &&
+                pir_op_const_int(fn, ins->operands[0], &m) && ((m >> shift) & 0xFFu) == 0xFFu) {
+                cur_v = ins->operands[1].u.val;
+                continue;
+            }
+        }
+        if ((ins->op == PIR_OP_ZEXT || ins->op == PIR_OP_SEXT) && ins->operand_count == 1u &&
+            ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < fn->values.len) {
+            uint32_t in_bits = pir_scalar_int_bits(fn->values.data[ins->operands[0].u.val].type);
+            if (in_bits >= 16u && shift + 8u <= in_bits) {
+                cur_v = ins->operands[0].u.val;
+                continue;
+            }
+        }
+        if (ins->op == PIR_OP_TRUNC && ins->operand_count == 1u &&
+            ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < fn->values.len) {
+            uint32_t out_bits = pir_scalar_int_bits(ins->ty);
+            uint32_t in_bits  = pir_scalar_int_bits(fn->values.data[ins->operands[0].u.val].type);
+            if (out_bits >= 16u && in_bits <= 64u && shift + 8u <= out_bits) {
+                cur_v = ins->operands[0].u.val;
+                continue;
+            }
+        }
+        break;
+    }
+
+    uint32_t final_bits = pir_scalar_int_bits(fn->values.data[cur_v].type);
+    if (final_bits < 16u || final_bits > 64u || shift + 8u > final_bits) return false;
+    *root_out  = cur_v;
+    *shift_out = shift;
+    return true;
+}
+
+static bool dse_cands_rel_offset(const PirModule *mod, uint8_t ptr_bytes,
+                                 const DseByteStore *a, const DseByteStore *b,
+                                 int64_t *diff_out) {
+    if (a->addrspace != b->addrspace) return false;
+    int64_t diff = 0;
+    bool matched = false;
+    if (a->ptr_info.has_offset && b->ptr_info.has_offset &&
+        pir_alias_compare_bases(mod, &a->ptr_info, &b->ptr_info) == PIR_BASE_SAME) {
+        int64_t oa = a->ptr_info.offset;
+        int64_t ob = b->ptr_info.offset;
+        if (ob >= oa && (uint64_t)ob - (uint64_t)oa <= 3u) {
+            diff = (int64_t)((uint64_t)ob - (uint64_t)oa);
+            matched = true;
+        } else if (oa > ob && (uint64_t)oa - (uint64_t)ob <= 3u) {
+            diff = -(int64_t)((uint64_t)oa - (uint64_t)ob);
+            matched = true;
+        }
+        if (matched && ptr_bytes < 8u && (!a->ptr_info.all_inbounds || !b->ptr_info.all_inbounds)) {
+            uint64_t mask = pir_ptr_int_mask(ptr_bytes);
+            if ((((uint64_t)oa + (uint64_t)diff) & mask) != ((uint64_t)ob & mask)) {
+                matched = false;
+            }
+        }
+    }
+    if (!matched && a->has_base_off && b->has_base_off &&
+        pir_operand_eq_exact(a->base_op, b->base_op)) {
+        int64_t oa = a->base_off;
+        int64_t ob = b->base_off;
+        if (ob >= oa && (uint64_t)ob - (uint64_t)oa <= 3u) {
+            diff = (int64_t)((uint64_t)ob - (uint64_t)oa);
+            matched = true;
+        } else if (oa > ob && (uint64_t)oa - (uint64_t)ob <= 3u) {
+            diff = -(int64_t)((uint64_t)oa - (uint64_t)ob);
+            matched = true;
+        }
+    }
+    if (!matched) return false;
+    *diff_out = diff;
+    return true;
+}
+
+static bool dse_can_merge_window(const PirModule *mod, const PirFunction *fn,
+                                 const PirTargetSpec *target, const PirBlock *blk,
+                                 const DseByteStore *const *slots, uint8_t width,
+                                 uint32_t *max_pos_out) {
+    uint32_t min_pos = slots[0]->blk_pos;
+    uint32_t max_pos = slots[0]->blk_pos;
+    for (uint8_t k = 1u; k < width; ++k) {
+        if (slots[k]->blk_pos < min_pos) min_pos = slots[k]->blk_pos;
+        if (slots[k]->blk_pos > max_pos) max_pos = slots[k]->blk_pos;
+    }
+    if (max_pos - min_pos > 64u) return false;
+
+    uint8_t ptr_b = target->ptr_bytes;
+    for (uint32_t j = min_pos + 1u; j < max_pos; ++j) {
+        bool is_slot = false;
+        for (uint8_t k = 0u; k < width; ++k) {
+            if (slots[k]->blk_pos == j) { is_slot = true; break; }
+        }
+        if (is_slot) continue;
+
+        const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+        if (pir_inst_is_dbg(ins)) continue;
+        uint32_t eff = pir_inst_effects(mod, fn, ins);
+        if ((eff & (PIR_EFF_MEM_BARRIER | PIR_EFF_MAY_TRAP)) != 0u) return false;
+
+        if (ins->op == PIR_OP_LOAD && ins->operand_count >= 1u) {
+            uint32_t lsz = pir_type_bits(ins->ty, ptr_b) / 8u;
+            if (lsz == 0u) lsz = 1u;
+            PirPtrInfo linfo = pir_alias_decompose(fn, ins->operands[0], ptr_b);
+            for (uint8_t k = 0u; k < width; ++k) {
+                if (pir_alias_query_cached(mod, slots[k]->ptr, &slots[k]->ptr_info, 1u,
+                                           ins->operands[0], &linfo, lsz, ptr_b) != PIR_ALIAS_NO) {
+                    return false;
+                }
+            }
+        } else if (ins->op == PIR_OP_STORE && ins->operand_count >= 2u) {
+            uint32_t ssz = pir_type_bits(ins->ty, ptr_b) / 8u;
+            if (ssz == 0u) ssz = 1u;
+            PirPtrInfo sinfo = pir_alias_decompose(fn, ins->operands[1], ptr_b);
+            for (uint8_t k = 0u; k < width; ++k) {
+                if (pir_alias_query_cached(mod, slots[k]->ptr, &slots[k]->ptr_info, 1u,
+                                           ins->operands[1], &sinfo, ssz, ptr_b) != PIR_ALIAS_NO) {
+                    return false;
+                }
+            }
+        } else if ((eff & (PIR_EFF_MAY_READ_MEM | PIR_EFF_MAY_WRITE_MEM)) != 0u) {
+            return false;
+        }
+    }
+
+    *max_pos_out = max_pos;
+    return true;
+}
+
+static bool dse_try_plan_byte_merge(const PirModule *mod, const PirFunction *fn,
+                                    const PirTargetSpec *target, const PirBlock *blk,
+                                    const DseByteStore *const *slots, uint8_t width,
+                                    DseStoreMergePlan *plan_out) {
+    uint32_t proven_al = dse_ptr_proven_align(mod, fn, &slots[0]->ptr_info, slots[0]->align);
+    uint32_t store_al = 1u;
+    if (target->caps.has_fast_unaligned) {
+        store_al = (proven_al >= (uint32_t)width) ? (uint32_t)width
+                 : (proven_al >= 2u)              ? 2u : 1u;
+    } else {
+        if (proven_al < (uint32_t)width) return false;
+        store_al = (uint32_t)width;
+    }
+
+    /* Check Case 1 (all constant bytes) or Case 2 (byte-split of a single integer). */
+    bool all_const = true;
+    for (uint8_t k = 0u; k < width; ++k) {
+        if (!slots[k]->is_const) { all_const = false; break; }
+    }
+
+    bool matched_slice = false;
+    bool need_bswap = false;
+    PirValueId slice_root = PIR_INVALID_ID;
+    if (!all_const) {
+        bool all_slice = true;
+        slice_root = slots[0]->slice_root;
+        for (uint8_t k = 0u; k < width; ++k) {
+            if (!slots[k]->is_slice || slots[k]->slice_root != slice_root) {
+                all_slice = false;
+                break;
+            }
+        }
+        if (all_slice && slice_root < fn->values.len &&
+            pir_scalar_int_bits(fn->values.data[slice_root].type) >= (uint32_t)width * 8u) {
+            bool is_le = true;
+            bool is_be = true;
+            for (uint8_t k = 0u; k < width; ++k) {
+                if (slots[k]->slice_shift != (uint32_t)k * 8u) is_le = false;
+                if (slots[k]->slice_shift != (uint32_t)(width - 1u - k) * 8u) is_be = false;
+            }
+            if (is_le || is_be) {
+                need_bswap = (is_be != target->is_big_endian);
+                if (!need_bswap || target->caps.has_bitops) {
+                    matched_slice = true;
+                }
+            }
+        }
+    }
+    if (!all_const && !matched_slice) return false;
+
+    uint32_t max_pos = 0u;
+    if (!dse_can_merge_window(mod, fn, target, blk, slots, width, &max_pos)) {
+        return false;
+    }
+
+    memset(plan_out, 0, sizeof(*plan_out));
+    plan_out->max_pos     = max_pos;
+    plan_out->width       = width;
+    plan_out->is_const    = all_const;
+    plan_out->store_align = store_al;
+    plan_out->dst_ptr     = slots[0]->ptr;
+    plan_out->src_line    = slots[0]->src_line;
+    plan_out->loc_idx     = slots[0]->loc_idx;
+
+    if (all_const) {
+        uint64_t packed = 0u;
+        for (uint8_t k = 0u; k < width; ++k) {
+            uint32_t sh = target->is_big_endian
+                          ? (uint32_t)(width - 1u - k) * 8u
+                          : (uint32_t)k * 8u;
+            packed |= ((uint64_t)slots[k]->const_byte << sh);
+        }
+        plan_out->const_packed = packed;
+    } else {
+        plan_out->slice_root = slice_root;
+        plan_out->need_bswap = need_bswap;
+    }
+    return true;
+}
+
+static bool dse_merge_adjacent_byte_stores(PirModule *mod, PirFunction *fn,
+                                           const PirTargetSpec *target) {
+    bool allow_i32 = (target->caps.max_int_bits == 0u || target->caps.max_int_bits >= 32u);
+    uint8_t ptr_b = target->ptr_bytes;
+    bool any_changed = false;
+
+    for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+        uint32_t n = fn->blocks.data[b].insts.len;
+        if (n < 2u) continue;
+
+        /* Quick scan: count non-volatile store.i8 instructions in this block. */
+        uint32_t n_bstore = 0u;
+        for (uint32_t j = 0u; j < n; ++j) {
+            const PirInst *ins = &fn->insts.data[fn->blocks.data[b].insts.data[j]];
+            if (ins->op == PIR_OP_STORE && ins->operand_count == 2u &&
+                ins->ty.kind == PIR_TYPE_SCALAR && ins->ty.u.scalar == PIR_SCALAR_I8 &&
+                (ins->flags & PIR_FLAG_VOLATILE) == 0u) {
+                n_bstore++;
+            }
+        }
+        if (n_bstore < 2u) continue;
+
+        DseByteStore *cands = (DseByteStore *)calloc(n_bstore, sizeof(DseByteStore));
+        if (!cands) abort();
+        uint32_t ncands = 0u;
+
+        for (uint32_t j = 0u; j < n; ++j) {
+            const PirInst *ins = &fn->insts.data[fn->blocks.data[b].insts.data[j]];
+            if (ins->op != PIR_OP_STORE || ins->operand_count != 2u ||
+                ins->ty.kind != PIR_TYPE_SCALAR || ins->ty.u.scalar != PIR_SCALAR_I8 ||
+                (ins->flags & PIR_FLAG_VOLATILE) != 0u) {
+                continue;
+            }
+            if (ins->operands[1].kind != PIR_OPER_VAL && ins->operands[1].kind != PIR_OPER_SYM) {
+                continue;
+            }
+            uint32_t eff = pir_inst_effects(mod, fn, ins);
+            if ((eff & (PIR_EFF_MEM_BARRIER | PIR_EFF_MAY_TRAP)) != 0u) continue;
+
+            PirType pty = pir_lower_resolve_ptr_type(mod, fn, ins->operands[1]);
+            if (pty.kind != PIR_TYPE_SCALAR || pty.u.scalar != PIR_SCALAR_PTR) continue;
+            if (target->readonly_addrspace != 0u && pty.addrspace == target->readonly_addrspace) {
+                continue;
+            }
+
+            DseByteStore *c = &cands[ncands];
+            c->blk_pos      = j;
+            c->ptr          = ins->operands[1];
+            c->ptr_info     = pir_alias_decompose(fn, ins->operands[1], ptr_b);
+            c->has_base_off = dse_strip_const_ptr_offset(fn, ins->operands[1], ptr_b,
+                                                         &c->base_op, &c->base_off);
+            c->addrspace    = pty.addrspace;
+            c->align        = ins->align;
+            c->src_line     = ins->src_line;
+            c->loc_idx      = ins->loc_idx;
+
+            uint64_t cv = 0u;
+            if (pir_op_const_int(fn, ins->operands[0], &cv)) {
+                c->is_const   = true;
+                c->const_byte = (uint8_t)(cv & 0xFFu);
+            } else if (dse_extract_byte_slice(fn, ins->operands[0],
+                                              &c->slice_root, &c->slice_shift)) {
+                c->is_slice = true;
+            } else {
+                continue;
+            }
+            ncands++;
+        }
+
+        if (ncands < 2u) {
+            free(cands);
+            continue;
+        }
+
+        DseStoreMergePlan *plans = (DseStoreMergePlan *)malloc(ncands * sizeof(DseStoreMergePlan));
+        bool *del_pos = (bool *)calloc(n, sizeof(bool));
+        uint32_t *plan_at = (uint32_t *)malloc(n * sizeof(uint32_t));
+        if (!plans || !del_pos || !plan_at) abort();
+        for (uint32_t j = 0u; j < n; ++j) plan_at[j] = UINT32_MAX;
+        uint32_t nplans = 0u;
+
+        const PirBlock *blk_ro = &fn->blocks.data[b];
+        for (uint32_t i = 0u; i < ncands; ++i) {
+            if (cands[i].consumed) continue;
+
+            /* Collect up to 7 adjacent offset slots [-3 .. +3] around cands[i]. */
+            uint32_t rel_slot[7];
+            for (uint32_t r = 0u; r < 7u; ++r) rel_slot[r] = UINT32_MAX;
+            rel_slot[3] = i;
+
+            for (uint32_t m = i + 1u; m < ncands; ++m) {
+                if (cands[m].blk_pos - cands[i].blk_pos > 64u) break;
+                if (cands[m].consumed) continue;
+                int64_t diff = 0;
+                if (!dse_cands_rel_offset(mod, ptr_b, &cands[i], &cands[m], &diff)) continue;
+                uint32_t idx = (uint32_t)(diff + 3);
+                if (rel_slot[idx] != UINT32_MAX) break; /* duplicate slot write */
+                rel_slot[idx] = m;
+            }
+
+            bool merged = false;
+            DseStoreMergePlan plan;
+
+            /* Prefer 4-byte merge over 2-byte merge when legal on target. */
+            if (allow_i32) {
+                for (uint32_t s = 0u; s <= 3u && !merged; ++s) {
+                    if (rel_slot[s] == UINT32_MAX || rel_slot[s + 1u] == UINT32_MAX ||
+                        rel_slot[s + 2u] == UINT32_MAX || rel_slot[s + 3u] == UINT32_MAX) {
+                        continue;
+                    }
+                    const DseByteStore *slots[4] = {
+                        &cands[rel_slot[s]],
+                        &cands[rel_slot[s + 1u]],
+                        &cands[rel_slot[s + 2u]],
+                        &cands[rel_slot[s + 3u]]
+                    };
+                    if (dse_try_plan_byte_merge(mod, fn, target, blk_ro, slots, 4u, &plan)) {
+                        for (uint32_t k = 0u; k < 4u; ++k) {
+                            uint32_t ci = rel_slot[s + k];
+                            cands[ci].consumed = true;
+                            del_pos[cands[ci].blk_pos] = true;
+                        }
+                        plan_at[plan.max_pos] = nplans;
+                        plans[nplans++] = plan;
+                        merged = true;
+                    }
+                }
+            }
+
+            if (!merged) {
+                for (uint32_t s = 2u; s <= 3u && !merged; ++s) {
+                    if (rel_slot[s] == UINT32_MAX || rel_slot[s + 1u] == UINT32_MAX) {
+                        continue;
+                    }
+                    const DseByteStore *slots[2] = {
+                        &cands[rel_slot[s]],
+                        &cands[rel_slot[s + 1u]]
+                    };
+                    if (dse_try_plan_byte_merge(mod, fn, target, blk_ro, slots, 2u, &plan)) {
+                        for (uint32_t k = 0u; k < 2u; ++k) {
+                            uint32_t ci = rel_slot[s + k];
+                            cands[ci].consumed = true;
+                            del_pos[cands[ci].blk_pos] = true;
+                        }
+                        plan_at[plan.max_pos] = nplans;
+                        plans[nplans++] = plan;
+                        merged = true;
+                    }
+                }
+            }
+        }
+
+        if (nplans > 0u) {
+            PirInstIdVec new_insts = {NULL, 0u, 0u};
+            pir_inst_vec_reserve(&new_insts, n + nplans * 2u);
+            for (uint32_t j = 0u; j < n; ++j) {
+                uint32_t pi = plan_at[j];
+                if (pi != UINT32_MAX) {
+                    const DseStoreMergePlan *p = &plans[pi];
+                    PirType mty = (p->width == 4u)
+                                  ? pir_type_scalar(PIR_SCALAR_I32)
+                                  : pir_type_scalar(PIR_SCALAR_I16);
+                    PirOperand val_op;
+                    if (p->is_const) {
+                        val_op = pir_op_imm_i(p->const_packed, false, mty);
+                    } else {
+                        PirType rty = fn->values.data[p->slice_root].type;
+                        val_op = pir_op_val(p->slice_root, rty);
+                        if (pir_scalar_int_bits(rty) > (uint32_t)p->width * 8u) {
+                            PirValueId tv = pir_lower_emit_un(mod, fn, (PirBlockId)b, &new_insts,
+                                                              PIR_OP_TRUNC, mty, val_op,
+                                                              p->src_line, p->loc_idx,
+                                                              PIR_INVALID_ID);
+                            val_op = pir_op_val(tv, mty);
+                        }
+                        if (p->need_bswap) {
+                            PirValueId bv = pir_lower_emit_un(mod, fn, (PirBlockId)b, &new_insts,
+                                                              PIR_OP_BSWAP, mty, val_op,
+                                                              p->src_line, p->loc_idx,
+                                                              PIR_INVALID_ID);
+                            val_op = pir_op_val(bv, mty);
+                        }
+                    }
+                    PirInst st = pir_make_inst(PIR_OP_STORE, mty, p->src_line, p->loc_idx);
+                    st.align         = p->store_align;
+                    st.operand_count = 2u;
+                    st.operands      = pir_alloc_ops(mod, 2u);
+                    st.operands[0]   = val_op;
+                    st.operands[1]   = p->dst_ptr;
+                    pir_fn_append_inst(fn, &new_insts, st);
+                } else if (!del_pos[j]) {
+                    PIR_VEC_PUSH(&new_insts, fn->blocks.data[b].insts.data[j]);
+                }
+            }
+            free(fn->blocks.data[b].insts.data);
+            fn->blocks.data[b].insts = new_insts;
+            any_changed = true;
+        }
+
+        free(plan_at);
+        free(del_pos);
+        free(plans);
+        free(cands);
+    }
+
+    return any_changed;
+}
+
 bool pir_opt_dse(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) {
     if (!mod || !fn || !target || fn->blocks.len == 0u || fn->values.len == 0u) return false;
 
@@ -725,6 +1351,10 @@ bool pir_opt_dse(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) {
     /* Apply forwarded load aliases across all blocks. */
     if (ctx.changed) {
         pir_fn_apply_val_alias(fn, alias, nvals);
+    }
+
+    if (dse_merge_adjacent_byte_stores(mod, fn, target)) {
+        ctx.changed = true;
     }
 
     bool changed = ctx.changed;

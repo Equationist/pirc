@@ -133,7 +133,7 @@ static bool sched_analyze_t2(const MInst *ins, const PirTargetSpec *target, Sche
     switch ((unsigned)ins->op) {
         case MI_T2_LD: case MI_T2_ST: {
             bool is_st = (ins->op == MI_T2_ST);
-            uint8_t lat = is_st ? 1u : ((arch == PIR_ARCH_THUMB2) ? 1u : 3u);
+            uint8_t lat = is_st ? 1u : ((arch == PIR_ARCH_THUMB2) ? 2u : 3u);
             int64_t max_off = (arch == PIR_ARCH_THUMB2) ? 4095 : 255;
             if (!sched_analyze_mem_imm(ins, nd, is_st, lat, 4u, -255, max_off, scratch)) {
                 return false;
@@ -145,7 +145,7 @@ static bool sched_analyze_t2(const MInst *ins, const PirTargetSpec *target, Sche
             bool is_st = (ins->op == MI_T2_ST_IDX);
             if (is_st) nd->is_store = true;
             else       nd->is_load  = true;
-            nd->lat = is_st ? 1u : ((arch == PIR_ARCH_THUMB2) ? 1u : 3u);
+            nd->lat = is_st ? 1u : ((arch == PIR_ARCH_THUMB2) ? 2u : 3u);
             if (ins->op_count >= 2u && ins->ops[1].kind == MOP_PREG) {
                 nd->addr_use_mask |= sched_t2_reg_bit(ins->ops[1].u.preg, false);
             }
@@ -161,7 +161,7 @@ static bool sched_analyze_t2(const MInst *ins, const PirTargetSpec *target, Sche
         }
         case MI_T2_VLD: case MI_T2_VST: {
             bool is_st = (ins->op == MI_T2_VST);
-            uint8_t lat = is_st ? 1u : ((arch == PIR_ARCH_THUMB2) ? 2u : 3u);
+            uint8_t lat = is_st ? 1u : ((arch == PIR_ARCH_THUMB2) ? ((ins->width == 8u) ? 3u : 2u) : 3u);
             if (!sched_analyze_mem_imm(ins, nd, is_st, lat, 4u, -1020, 1020, 0u)) {
                 return false;
             }
@@ -213,12 +213,17 @@ static bool sched_analyze_t2(const MInst *ins, const PirTargetSpec *target, Sche
             nd->lat = (arch == PIR_ARCH_THUMB2) ? 7u : 12u;
             break;
         case MI_T2_FDIV: case MI_T2_FSQRT:
-            nd->lat = 14u;
+            nd->lat = (ins->width == 8u) ? 28u : 14u;
             break;
         case MI_T2_FMADD:
             nd->lat = (arch == PIR_ARCH_THUMB2) ? 3u : 6u;
             break;
-        case MI_T2_FADD: case MI_T2_FSUB: case MI_T2_FMUL:
+        case MI_T2_FADD: case MI_T2_FSUB:
+            nd->lat = (arch == PIR_ARCH_THUMB2) ? ((ins->width == 8u) ? 2u : 1u) : 4u;
+            break;
+        case MI_T2_FMUL:
+            nd->lat = (arch == PIR_ARCH_THUMB2) ? ((ins->width == 8u) ? 3u : 1u) : 4u;
+            break;
         case MI_T2_FNEG: case MI_T2_FABS: case MI_T2_VMOV_F:
         case MI_T2_VMOV_G2S: case MI_T2_VMOV_S2G:
             nd->lat = (arch == PIR_ARCH_THUMB2) ? 1u : 4u;
@@ -323,8 +328,10 @@ static bool sched_analyze_rv(const MInst *ins, const PirTargetSpec *target, Sche
             nd->lat = 3u;
             break;
         case MI_RV32_DIV: case MI_RV32_DIVU: case MI_RV32_REM: case MI_RV32_REMU:
+            nd->lat = (is_64 && ins->width != 4u) ? 66u : 34u;
+            break;
         case MI_RV32_FDIV: case MI_RV32_FSQRT:
-            nd->lat = 12u;
+            nd->lat = (ins->width == 8u) ? 24u : 14u;
             break;
         case MI_RV32_LOAD_IMM_F64:
             nd->lat = 4u;
@@ -335,7 +342,7 @@ static bool sched_analyze_rv(const MInst *ins, const PirTargetSpec *target, Sche
             nd->lat = 1u;
             break;
         case MI_RV32_FEQ: case MI_RV32_FLT: case MI_RV32_FLE:
-            nd->lat = 4u;
+            nd->lat = is_la64 ? 4u : 2u;
             if (is_la64) {
                 nd->reads_flags  = true;
                 nd->writes_flags = true;
@@ -343,13 +350,18 @@ static bool sched_analyze_rv(const MInst *ins, const PirTargetSpec *target, Sche
             break;
         case MI_RV32_FCVT_WU_F:
             if (is_la64) return false; /* emits internal branch sequence */
+            nd->lat = 2u;
+            break;
+        case MI_RV32_FADD:
+            nd->lat = (ins->op_count == 4u || ins->aux_id != 0u) ? 5u : 4u; /* FMA = 5 cyc, FADD = 4 cyc */
+            break;
+        case MI_RV32_FSUB: case MI_RV32_FMUL:
             nd->lat = 4u;
             break;
-        case MI_RV32_FADD: case MI_RV32_FSUB: case MI_RV32_FMUL:
         case MI_RV32_FCVT_S_D: case MI_RV32_FCVT_D_S:
         case MI_RV32_FCVT_F_W: case MI_RV32_FCVT_F_WU:
         case MI_RV32_FCVT_W_F:
-            nd->lat = 4u;
+            nd->lat = is_la64 ? 4u : 2u;
             break;
         case MI_RV32_SYM_ADDR:
             if (ins->op_count < 2u || ins->ops[1].kind != MOP_SYM ||
@@ -1009,6 +1021,51 @@ static bool sched_mem_disjoint(const SchedNode *ni, const SchedNode *nj,
     return (a1 <= b0) || (b1 <= a0);
 }
 
+/* Memory-clustering affinity score when cluster_mem is enabled:
+ *   2 = adjacent 32-bit same-base, same-kind [base, #off +/- 4] pair (feeds Thumb-2
+ *       LDRD/STRD fusion and 1-cycle pipelined Cortex-M4 LSU bursts)
+ *   1 = any back-to-back load/store (feeds 1-cycle pipelined Cortex-M4 LSU bursts)
+ *   0 = non-memory or unrelated */
+static uint8_t sched_mem_cluster_score(const MInst *insts, const SchedNode *nodes,
+                                       uint32_t prev_idx, uint32_t cur_idx) {
+    const SchedNode *pn = &nodes[prev_idx];
+    const SchedNode *cn = &nodes[cur_idx];
+    if (!((pn->is_load || pn->is_store) && (cn->is_load || cn->is_store))) {
+        return 0u;
+    }
+    if (pn->has_mem_addr && cn->has_mem_addr &&
+        pn->is_load == cn->is_load && pn->is_store == cn->is_store &&
+        pn->mem_w == 4u && cn->mem_w == 4u &&
+        pn->mem_base == cn->mem_base &&
+        insts[prev_idx].op == insts[cur_idx].op) {
+        int64_t o1 = pn->mem_off;
+        int64_t o2 = cn->mem_off;
+        if (o1 >= -1020 && o1 <= 1024 && o2 >= -1020 && o2 <= 1024) {
+            int64_t diff = o2 - o1;
+            if (diff == 4 || diff == -4) {
+                int64_t lo_off = (o1 < o2) ? o1 : o2;
+                bool pair_ok = (lo_off >= -1020 && lo_off <= 1020 && (lo_off & 3) == 0);
+                if (pair_ok && pn->is_load) {
+                    if (insts[prev_idx].op_count < 1u || insts[cur_idx].op_count < 1u ||
+                        insts[prev_idx].ops[0].kind != MOP_PREG ||
+                        insts[cur_idx].ops[0].kind != MOP_PREG) {
+                        pair_ok = false;
+                    } else {
+                        MPReg rt1 = insts[prev_idx].ops[0].u.preg;
+                        MPReg rt2 = insts[cur_idx].ops[0].u.preg;
+                        if (rt1 == rt2 || rt1 == pn->mem_base ||
+                            (diff == -4 && rt2 == pn->mem_base)) {
+                            pair_ok = false;
+                        }
+                    }
+                }
+                if (pair_ok) return 2u;
+            }
+        }
+    }
+    return 1u;
+}
+
 static void sched_region(MInst *insts, const SchedNode *nodes, uint32_t n, bool cluster_mem) {
     if (n < 3u) return;
 
@@ -1082,17 +1139,17 @@ static void sched_region(MInst *insts, const SchedNode *nodes, uint32_t n, bool 
     }
 
     uint32_t cur_cycle = 0u;
-    bool prev_was_mem = false;
+    uint32_t prev_idx  = UINT32_MAX;
     bool changed = false;
     for (uint32_t step = 0u; step < n; ++step) {
         uint32_t best = UINT32_MAX;
         bool     best_stall_free = false;
-        bool     best_mem_pair = false;
+        uint8_t  best_mem_pair = 0u;
         for (uint32_t i = 0u; i < n; ++i) {
             if (scheduled[i] || rem_preds[i] != 0u) continue;
             bool sf = (ready_cycle[i] <= cur_cycle);
-            bool mp = (cluster_mem && prev_was_mem && sf &&
-                       (nodes[i].is_load || nodes[i].is_store));
+            uint8_t mp = (cluster_mem && prev_idx != UINT32_MAX && sf)
+                         ? sched_mem_cluster_score(insts, nodes, prev_idx, i) : 0u;
             if (best == UINT32_MAX) {
                 best = i;
                 best_stall_free = sf;
@@ -1104,7 +1161,7 @@ static void sched_region(MInst *insts, const SchedNode *nodes, uint32_t n, bool 
                 continue;
             }
             if (mp != best_mem_pair) {
-                if (mp) { best = i; best_mem_pair = true; }
+                if (mp > best_mem_pair) { best = i; best_mem_pair = mp; }
                 continue;
             }
             if (!sf && ready_cycle[i] != ready_cycle[best]) {
@@ -1119,7 +1176,7 @@ static void sched_region(MInst *insts, const SchedNode *nodes, uint32_t n, bool 
         order[step] = best;
         if (best != step) changed = true;
         scheduled[best] = 1u;
-        prev_was_mem = (nodes[best].is_load || nodes[best].is_store);
+        prev_idx = best;
         for (uint32_t j = best + 1u; j < n; ++j) {
             if (dep[best][j] != 0u) {
                 uint32_t avail = cur_cycle + (uint32_t)(dep[best][j] - 1u);
@@ -1171,8 +1228,15 @@ static uint64_t sched_step_gp_live_back(const MInst *ins, const PirTargetSpec *t
     return (live & ~def) | use;
 }
 
-static bool sched_inst_has_cf(const MInst *ins) {
+static bool sched_inst_is_ret(const MInst *ins) {
     if (mopcode_is_ret(ins->op)) return true;
+    return ins->op == MI_T2_POP && ins->op_count >= 1u &&
+           ins->ops[0].kind == MOP_IMM &&
+           (((uint32_t)ins->ops[0].u.imm) & (1u << 15u)) != 0u;
+}
+
+static bool sched_inst_has_cf(const MInst *ins) {
+    if (sched_inst_is_ret(ins)) return true;
     for (uint8_t m = 0u; m < ins->op_count; ++m) {
         if (ins->ops[m].kind == MOP_BLOCK || ins->ops[m].kind == MOP_JTABLE) return true;
     }
@@ -1185,7 +1249,7 @@ static uint64_t sched_inst_branch_live_out(const MFunc *mf, const SchedArchDesc 
                                            const MInst *ins, const uint64_t *live_in) {
     uint32_t nb = mf->blocks.len;
     uint64_t lo = 0u;
-    if (mopcode_is_ret(ins->op)) {
+    if (sched_inst_is_ret(ins)) {
         lo |= (desc->ret_gp_mask & desc->rename_gp_mask);
     }
     for (uint8_t m = 0u; m < ins->op_count; ++m) {
@@ -1213,14 +1277,16 @@ static uint64_t sched_block_fallthrough_live_out(const MFunc *mf, uint32_t b,
     uint32_t nb = mf->blocks.len;
     if (b + 1u >= nb) return 0u;
     const MBlock *blk = &mf->blocks.data[b];
-    MOpcode last_op = MI_NOP;
+    const MInst *last_ins = NULL;
     for (uint32_t k = blk->insts.len; k-- > 0u; ) {
         if (blk->insts.data[k].op != MI_NOP) {
-            last_op = blk->insts.data[k].op;
+            last_ins = &blk->insts.data[k];
             break;
         }
     }
-    return mopcode_is_uncond_term(last_op) ? 0u : live_in[b + 1u];
+    if (!last_ins) return live_in[b + 1u];
+    return (mopcode_is_uncond_term(last_ins->op) || sched_inst_is_ret(last_ins))
+           ? 0u : live_in[b + 1u];
 }
 
 /* Exact conservative backward dataflow for GP liveness across MFunc blocks,
@@ -1243,11 +1309,11 @@ static void sched_compute_gp_liveness(const MFunc *mf, const SchedArchDesc *desc
         uint64_t use = 0u, def = 0u;
         uint32_t first_cf = blk->insts.len;
         bool has_mid_br = false;
-        MOpcode last_op = MI_NOP;
+        const MInst *last_ins = NULL;
         for (uint32_t k = blk->insts.len; k-- > 0u; ) {
             const MInst *ins = &blk->insts.data[k];
             if (ins->op == MI_NOP) continue;
-            if (last_op == MI_NOP) last_op = ins->op;
+            if (!last_ins) last_ins = ins;
             if (sched_inst_has_cf(ins)) {
                 if (def != 0u) has_mid_br = true;
                 first_cf = k;
@@ -1261,7 +1327,8 @@ static void sched_compute_gp_liveness(const MFunc *mf, const SchedArchDesc *desc
         blk_def[b]        = def;
         blk_cf_start[b]   = first_cf;
         blk_has_mid_br[b] = has_mid_br ? 1u : 0u;
-        blk_no_ft[b]      = mopcode_is_uncond_term(last_op) ? 1u : 0u;
+        blk_no_ft[b]      = (last_ins && (mopcode_is_uncond_term(last_ins->op) ||
+                                          sched_inst_is_ret(last_ins))) ? 1u : 0u;
     }
 
     bool changed = true;

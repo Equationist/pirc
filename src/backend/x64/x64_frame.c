@@ -119,14 +119,75 @@ static void emit_x64_align_rsp(MInstVec *out, uint64_t align_req, uint32_t loc) 
     }
 }
 
-static void x64_cisc_fold_block(MBlock *blk) {
-    static const X86FoldCfg X64_FOLD_CFG = {
+static void x64_post_fold_cleanup(MBlock *blk, const X86FoldCfg *cfg) {
+    MInst *insts = blk->insts.data;
+    uint32_t len = blk->insts.len;
+    if (len == 0u) return;
+
+    bool any_del = false;
+    for (uint32_t j = len; j-- > 0u; ) {
+        MInst *ins = &insts[j];
+        if (ins->op == MI_NOP || ins->is_volatile) continue;
+        if (ins->op_count == 0u || ins->ops[0].kind != MOP_PREG) continue;
+
+        MPReg d = ins->ops[0].u.preg;
+        bool dead = false;
+        if (!x64_is_fp_preg(d)) {
+            if (d == X64_RSP) continue;
+            switch ((unsigned)ins->op) {
+                case MI_X64_MOV_RR:
+                case MI_X64_MOVSX:
+                case MI_X64_MOVZX:
+                case MI_X64_LEA:
+                case MI_X64_LEA_IDX:
+                    dead = pir_x86_gp_dead_after_in_blk(insts, len, j, d, cfg);
+                    break;
+                case MI_X64_MOV_RI:
+                    if (ins->aux_id == 0u || pir_x86_flags_dead_after_in_blk(insts, len, j, true)) {
+                        dead = pir_x86_gp_dead_after_in_blk(insts, len, j, d, cfg);
+                    }
+                    break;
+                case MI_X64_XOR_RR:
+                    if (ins->op_count >= 2u && ins->ops[1].kind == MOP_PREG &&
+                        ins->ops[1].u.preg == d &&
+                        pir_x86_flags_dead_after_in_blk(insts, len, j, true)) {
+                        dead = pir_x86_gp_dead_after_in_blk(insts, len, j, d, cfg);
+                    }
+                    break;
+                default:
+                    break;
+            }
+        } else {
+            if (ins->op == MI_X64_MOVX_RR || ins->op == MI_X64_MOVX_RI) {
+                dead = pir_x86_xmm_dead_after_in_blk(insts, len, j, d, cfg);
+            }
+        }
+        if (dead) {
+            ins->op = MI_NOP;
+            ins->op_count = 0u;
+            any_del = true;
+        }
+    }
+
+    if (any_del) {
+        uint32_t w = 0u;
+        for (uint32_t j = 0u; j < len; ++j) {
+            if (insts[j].op != MI_NOP) insts[w++] = insts[j];
+        }
+        blk->insts.len = w;
+    }
+}
+
+static void x64_cisc_fold_block(MBlock *blk, bool use_vex) {
+    const X86FoldCfg cfg = {
         .is_64         = true,
         .allow_rip_sym = true,
+        .use_vex       = use_vex,
         .scr_gp_mask   = (1u << 10u) | (1u << 11u), /* X64_SCRATCH_GP0 (r10) | X64_SCRATCH_GP1 (r11) */
         .scr_fp_mask   = (1u << 14u) | (1u << 15u), /* X64_SCRATCH_FP1 (xmm14) | X64_SCRATCH_FP2 (xmm15) */
     };
-    x86_cisc_fold_block(blk, &X64_FOLD_CFG);
+    x86_cisc_fold_block(blk, &cfg);
+    x64_post_fold_cleanup(blk, &cfg);
 }
 
 /* =========================================================================
@@ -1150,7 +1211,7 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
 
         PIR_VEC_FREE(&blk->insts);
         blk->insts = out;
-        x64_cisc_fold_block(blk);
+        x64_cisc_fold_block(blk, pir_x64_use_vex(mf->target));
     }
     free(ymm_dirty_in);
 

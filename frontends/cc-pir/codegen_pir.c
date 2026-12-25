@@ -86,6 +86,9 @@ typedef struct {
 struct FuncObj {
   char *buf;
   size_t buflen;
+  char *internal_hdr;
+  size_t internal_hdr_len;
+  size_t c_hdr_len;
   char *dbg_buf;
   size_t dbg_len;
   StaticLvarOut *static_lvars;
@@ -94,6 +97,10 @@ struct FuncObj {
   int ref_cnt;
   int ref_cap;
 };
+
+/* Functions that must keep cc "c" (address-taken, indirect/sig-override call,
+ * alias target, non-static symbol collision, etc.). Keyed by PIR symbol name. */
+static HashMap pir_func_requires_c_cc;
 
 static void emit_global_def(SBuf *sb, Obj *var);
 
@@ -271,6 +278,19 @@ static const char *pir_sym_name(Obj *var) {
   return res;
 }
 
+static void mark_func_requires_c_cc(Obj *var) {
+  if (!var)
+    return;
+  const char *sname = pir_sym_name(var);
+  hashmap_put(&pir_func_requires_c_cc, sname, (void *)1);
+}
+
+static bool func_requires_c_cc(Obj *var) {
+  if (!var)
+    return true;
+  return hashmap_get(&pir_func_requires_c_cc, pir_sym_name(var)) != NULL;
+}
+
 static void sb_emit_sym(SBuf *sb, const char *name) {
   bool is_raw = (name && name[0] == '\x01');
   if (is_raw)
@@ -409,6 +429,52 @@ static const char *pir_ret_ty_name(Type *rty) {
   if (!rty || rty->kind == TY_VOID || (is_agg_ty(rty) && rty->size <= 0))
     return "void";
   return pir_abi_scalar_ty_name(rty);
+}
+
+static Type *abi_ret_type(Type *rty);
+
+static bool is_internal_cc_scalar_ty(Type *ty) {
+  if (!ty || is_mem_val_ty(ty) || is_agg_ty(ty) || (ty->qual & Q_ATOMIC))
+    return false;
+  switch (ty->kind) {
+  case TY_BOOL:
+  case TY_PCHAR:
+  case TY_CHAR:
+  case TY_SHORT:
+  case TY_INT:
+  case TY_LONG:
+  case TY_LONGLONG:
+  case TY_FLOAT:
+  case TY_DOUBLE:
+  case TY_LDOUBLE:
+  case TY_PTR:
+  case TY_NULLPTR:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static bool func_eligible_for_internal_cc(Obj *fn) {
+  if (!fn || !fn->is_definition || fn->is_weak || fn->asm_name || fn->alias_name ||
+      fn->section_name || fn->is_constructor || fn->is_destructor ||
+      fn->is_used || fn->returns_twice)
+    return false;
+  if (!fn->name || strcmp(fn->name, "main") == 0)
+    return false;
+  if (!fn->ty || fn->ty->kind != TY_FUNC ||
+      fn->ty->is_variadic || fn->ty->is_oldstyle || fn->ty->is_oldstyle_def)
+    return false;
+  Type *rty = abi_ret_type(fn->ty->return_ty);
+  if (!rty)
+    return false;
+  if (rty->kind != TY_VOID && !is_internal_cc_scalar_ty(rty))
+    return false;
+  for (Obj *p = fn->ty->param_list; p; p = p->param_next) {
+    if (!is_internal_cc_scalar_ty(p->ty))
+      return false;
+  }
+  return true;
 }
 
 static int pir_scalar_align(Type *ty) {
@@ -2409,6 +2475,8 @@ static PirVal gen_addr(Node *node) {
     }
     /* OBJ_GLOBAL or OBJ_TLS */
     fc_add_ref(var);
+    if (var->ty && var->ty->kind == TY_FUNC)
+      mark_func_requires_c_cc(var);
     int r = new_tid();
     sb_printf(&fc->body_sb, "    %%t%d = addr ", r);
     sb_emit_sym(&fc->body_sb, pir_sym_name(var));
@@ -2669,6 +2737,7 @@ static PirVal gen_funcall(Node *node) {
     fc_add_ref(direct);
   } else if (use_direct_sig) {
     fc_add_ref(direct);
+    mark_func_requires_c_cc(direct);
   }
 
   bool has_retbuf = is_mem_val_ty(rty) && rty->size > 0;
@@ -4104,10 +4173,37 @@ static PirVal gen_expr(Node *node) {
     case ND_MUL:
       sb_printf(&fc->body_sb, "    %%t%d = mul.%s %%t%d, %%t%d%s\n", r, pt, lv.id, rv.id, int_flag);
       break;
-    case ND_DIV:
+    case ND_DIV: {
+      /* C99 §6.5.6p9: pointer subtraction p1 - p2 is only defined when both
+       * pointers refer to elements of the same array, so the byte difference
+       * is always an exact multiple of sizeof(T). For power-of-2 element sizes,
+       * an arithmetic right shift is exact and avoids signed-division rounding. */
+      if (!node->ty->is_unsigned && node->ty->kind != TY_BITINT &&
+          node->tok && node->tok->kind == TK_SUB) {
+        Node *diff_sub = node->m.lhs;
+        if (diff_sub && diff_sub->kind == ND_CAST)
+          diff_sub = diff_sub->m.lhs;
+        Node *sz_node = node->m.rhs;
+        if (sz_node && sz_node->kind == ND_CAST)
+          sz_node = sz_node->m.lhs;
+        if (diff_sub && diff_sub->kind == ND_SUB && diff_sub->tok == node->tok &&
+            sz_node && sz_node->kind == ND_NUM && sz_node->num.val > 1) {
+          uint64_t elem_sz = (uint64_t)sz_node->num.val;
+          uint32_t bits = (uint32_t)node->ty->size * 8u;
+          if ((elem_sz & (elem_sz - 1u)) == 0u) {
+            uint32_t sh = 0u;
+            while ((elem_sz >> sh) > 1u) sh++;
+            if (sh > 0u && sh < bits) {
+              sb_printf(&fc->body_sb, "    %%t%d = sar.%s %%t%d, %u\n", r, pt, lv.id, sh);
+              break;
+            }
+          }
+        }
+      }
       sb_printf(&fc->body_sb, "    %%t%d = %s.%s %%t%d, %%t%d [unsafe]\n",
                 r, node->ty->is_unsigned ? "div_u" : "div_s", pt, lv.id, rv.id);
       break;
+    }
     case ND_REM:
       sb_printf(&fc->body_sb, "    %%t%d = %s.%s %%t%d, %%t%d [unsafe]\n",
                 r, node->ty->is_unsigned ? "rem_u" : "rem_s", pt, lv.id, rv.id);
@@ -4892,8 +4988,13 @@ void emit_text(Obj *fn) {
   }
 
   /* Register parameters first so param order matches signature cleanly */
-  SBuf hdr;
+  bool build_internal_hdr = func_eligible_for_internal_cc(fn) &&
+      (fn->is_static ||
+       (!fn->export_fn && ((fn->is_always_inline && opt_fake_always_inline) || fn->is_gnu_inline)));
+
+  SBuf hdr, ihdr;
   sb_init(&hdr);
+  sb_init(&ihdr);
 
   sb_printf(&hdr, ".proc ");
   if (fn->is_weak)
@@ -4902,6 +5003,12 @@ void emit_text(Obj *fn) {
     sb_printf(&hdr, "export ");
   sb_emit_sym(&hdr, pir_sym_name(fn));
   sb_printf(&hdr, " (");
+
+  if (build_internal_hdr) {
+    sb_printf(&ihdr, ".proc ");
+    sb_emit_sym(&ihdr, pir_sym_name(fn));
+    sb_printf(&ihdr, " (");
+  }
 
   bool first_p = true;
   if (ctx.has_retbuf) {
@@ -4915,8 +5022,11 @@ void emit_text(Obj *fn) {
     if (p->ty->size <= 0 && is_agg_ty(p->ty))
       continue;
     LocalInfo *li = register_local(p, true);
-    if (!first_p)
+    if (!first_p) {
       sb_printf(&hdr, ", ");
+      if (build_internal_hdr)
+        sb_printf(&ihdr, ", ");
+    }
     first_p = false;
     if (li->is_byval_param) {
       sb_printf(&hdr, "%%p_%d: byval(@%s) noalias", li->slot_id, get_pir_agg_type_name(p->ty));
@@ -4930,6 +5040,11 @@ void emit_text(Obj *fn) {
       sb_printf(&hdr, "%%p_%d: %s%s", li->slot_id, abi_ty, pir_int_ext_attr(p->ty));
       if (p->ty->kind == TY_PTR && (p->ty->qual & Q_RESTRICT))
         sb_printf(&hdr, " noalias");
+      if (build_internal_hdr) {
+        sb_printf(&ihdr, "%%p_%d: %s", li->slot_id, abi_ty);
+        if (p->ty->kind == TY_PTR && (p->ty->qual & Q_RESTRICT))
+          sb_printf(&ihdr, " noalias");
+      }
       int32_t p2 = align_floor_pow2(li->align);
       char pref[32];
       snprintf(pref, sizeof(pref), "%%p_%d", li->slot_id);
@@ -4964,7 +5079,7 @@ void emit_text(Obj *fn) {
     sb_printf(&hdr, "...");
   }
 
-  sb_printf(&hdr, ") : %s, cc \"c\"%s", ctx.ret_pir_ty,
+  sb_printf(&hdr, ") : %s, cc \"c\"%s, nounwind", ctx.ret_pir_ty,
             ctx.has_retbuf ? "" : pir_ret_ext_attr(rty));
   if (fn->is_noreturn)
     sb_printf(&hdr, ", noreturn");
@@ -4983,6 +5098,21 @@ void emit_text(Obj *fn) {
   if (opt_g && ctx.dbg_sp_id)
     sb_printf(&hdr, ", !dbg %s", ctx.dbg_sp_id);
   sb_printf(&hdr, "\nentry:\n");
+
+  if (build_internal_hdr) {
+    sb_printf(&ihdr, ") : %s, nounwind", ctx.ret_pir_ty);
+    if (fn->is_noreturn)
+      sb_printf(&ihdr, ", noreturn");
+    if ((fn->is_pure || fn->is_const) && !ctx.has_retbuf && !fn->is_noreturn && !fn->returns_twice)
+      sb_printf(&ihdr, ", readonly");
+    if (fn->is_noinline)
+      sb_printf(&ihdr, ", noinline");
+    else if (fn->is_inline || fn->is_always_inline)
+      sb_printf(&ihdr, ", inline");
+    if (opt_g && ctx.dbg_sp_id)
+      sb_printf(&ihdr, ", !dbg %s", ctx.dbg_sp_id);
+    sb_printf(&ihdr, "\nentry:\n");
+  }
 
   /* Collect all remaining local variables in scopes into entry allocas */
   collect_scope_locals(fn->ty->scopes);
@@ -5036,6 +5166,11 @@ void emit_text(Obj *fn) {
   fn->output = calloc(1, sizeof(FuncObj));
   fn->output->buf = full.buf;
   fn->output->buflen = full.len;
+  fn->output->c_hdr_len = hdr.len;
+  if (build_internal_hdr) {
+    fn->output->internal_hdr = ihdr.buf;
+    fn->output->internal_hdr_len = ihdr.len;
+  }
   fn->output->dbg_buf = ctx.dbg_fn_sb.buf;
   fn->output->dbg_len = ctx.dbg_fn_sb.len;
   /* Emit live static local variables NOW while ast_arena is still alive!
@@ -5052,8 +5187,11 @@ void emit_text(Obj *fn) {
       for (Obj *sv = head.next; sv; sv = sv->next) {
         if (sv->is_live || sv->is_used) {
           for (Relocation *rel = sv->rel; rel; rel = rel->next) {
-            if (rel->var)
+            if (rel->var) {
               fc_add_ref(rel->var);
+              if (rel->var->ty && rel->var->ty->kind == TY_FUNC)
+                mark_func_requires_c_cc(rel->var);
+            }
           }
           SBuf one_sb;
           sb_init(&one_sb);
@@ -5127,6 +5265,7 @@ static void emit_extern_decl(SBuf *sb, Obj *var) {
     sb_emit_sym(sb, pir_sym_name(var));
     sb_printf(sb, " ");
     format_pir_param_list(sb, var->ty, NULL, false);
+    sb_printf(sb, ", nounwind");
     if (var->is_noreturn)
       sb_printf(sb, ", noreturn");
     if (var->returns_twice)
@@ -5253,6 +5392,31 @@ int codegen(Obj *prog, FILE *out) {
       mark_live(var);
   }
 
+  /* 2b. Disqualify any function whose address is taken in global initializers,
+   *     aliased, or collides with a non-static/special symbol from cc "internal". */
+  for (Obj *var = prog; var; var = var->next) {
+    if (var->alias_name) {
+      mark_func_requires_c_cc(var);
+      Obj *target = get_symbol_var(var->alias_name);
+      for (int hops = 0; target && !target->is_definition && target->alias_name && hops < 64; hops++)
+        target = get_symbol_var(target->alias_name);
+      if (target)
+        mark_func_requires_c_cc(target);
+    }
+    if (var->ty && var->ty->kind == TY_FUNC) {
+      if (!var->is_static || var->is_weak || var->asm_name || var->alias_name ||
+          var->section_name || var->is_constructor || var->is_destructor ||
+          var->is_used || var->returns_twice) {
+        mark_func_requires_c_cc(var);
+      }
+    } else if (var->is_live && var->is_definition) {
+      for (Relocation *rel = var->rel; rel; rel = rel->next) {
+        if (rel->var && rel->var->ty && rel->var->ty->kind == TY_FUNC)
+          mark_func_requires_c_cc(rel->var);
+      }
+    }
+  }
+
   /* 3. Build definitions FIRST (so an extern sharing an __asm__ name with a
    *    definition never suppresses the definition), then aliases, then extern declarations. */
   SBuf ext_sb, glob_sb;
@@ -5356,19 +5520,19 @@ int codegen(Obj *prog, FILE *out) {
 
   if (need_mulsc3 && !hashmap_get(&emitted_syms, "__mulsc3")) {
     const char *atn = get_pir_agg_type_name(ty_cfloat);
-    sb_printf(&ext_sb, ".proc extern @__mulsc3 (retbuf(@%s) noalias, f32, f32, f32, f32) : void, cc \"c\"\n", atn);
+    sb_printf(&ext_sb, ".proc extern @__mulsc3 (retbuf(@%s) noalias, f32, f32, f32, f32) : void, cc \"c\", nounwind\n", atn);
   }
   if (need_divsc3 && !hashmap_get(&emitted_syms, "__divsc3")) {
     const char *atn = get_pir_agg_type_name(ty_cfloat);
-    sb_printf(&ext_sb, ".proc extern @__divsc3 (retbuf(@%s) noalias, f32, f32, f32, f32) : void, cc \"c\"\n", atn);
+    sb_printf(&ext_sb, ".proc extern @__divsc3 (retbuf(@%s) noalias, f32, f32, f32, f32) : void, cc \"c\", nounwind\n", atn);
   }
   if (need_muldc3 && !hashmap_get(&emitted_syms, "__muldc3")) {
     const char *atn = get_pir_agg_type_name(ty_cdouble);
-    sb_printf(&ext_sb, ".proc extern @__muldc3 (retbuf(@%s) noalias, f64, f64, f64, f64) : void, cc \"c\"\n", atn);
+    sb_printf(&ext_sb, ".proc extern @__muldc3 (retbuf(@%s) noalias, f64, f64, f64, f64) : void, cc \"c\", nounwind\n", atn);
   }
   if (need_divdc3 && !hashmap_get(&emitted_syms, "__divdc3")) {
     const char *atn = get_pir_agg_type_name(ty_cdouble);
-    sb_printf(&ext_sb, ".proc extern @__divdc3 (retbuf(@%s) noalias, f64, f64, f64, f64) : void, cc \"c\"\n", atn);
+    sb_printf(&ext_sb, ".proc extern @__divdc3 (retbuf(@%s) noalias, f64, f64, f64, f64) : void, cc \"c\", nounwind\n", atn);
   }
 
   if (need_atomic_lock_helpers) {
@@ -5448,7 +5612,13 @@ int codegen(Obj *prog, FILE *out) {
       continue;
     const char *buf = var->output->buf;
     size_t len = var->output->buflen;
-    if (var->is_static && len > 13 && strncmp(buf, ".proc export ", 13) == 0) {
+    if (var->is_static && !var->is_weak && !var->asm_name && !var->alias_name &&
+        !var->section_name && !var->is_constructor && !var->is_destructor &&
+        !var->is_used && !var->returns_twice &&
+        var->output->internal_hdr && !func_requires_c_cc(var)) {
+      fwrite(var->output->internal_hdr, 1, var->output->internal_hdr_len, out);
+      fwrite(buf + var->output->c_hdr_len, 1, len - var->output->c_hdr_len, out);
+    } else if (var->is_static && len > 13 && strncmp(buf, ".proc export ", 13) == 0) {
       fwrite(".proc ", 1, 6, out);
       fwrite(buf + 13, 1, len - 13, out);
     } else {
@@ -5460,7 +5630,7 @@ int codegen(Obj *prog, FILE *out) {
     const char *pit = pir_ptr_int_ty();
     fprintf(out,
       "\n"
-      ".proc @__pir_atomic_lock (%%addr: ptr) : ptr, noinline\n"
+      ".proc @__pir_atomic_lock (%%addr: ptr) : ptr, noinline, nounwind\n"
       "entry:\n"
       "    %%pi = ptrtoint.%s %%addr\n"
       "    %%sh = shr.%s %%pi, 4\n"
@@ -5477,7 +5647,7 @@ int codegen(Obj *prog, FILE *out) {
       "done:\n"
       "    ret %%lp\n"
       ".endproc\n\n"
-      ".proc @__pir_atomic_copy_n (%%laddr: ptr, %%dst: ptr, %%src: ptr, %%sz: %s) : void, noinline\n"
+      ".proc @__pir_atomic_copy_n (%%laddr: ptr, %%dst: ptr, %%src: ptr, %%sz: %s) : void, noinline, nounwind\n"
       "entry:\n"
       "    %%lp = call @__pir_atomic_lock(%%laddr)\n"
       "    %%z = const.%s 0\n"
@@ -5497,7 +5667,7 @@ int codegen(Obj *prog, FILE *out) {
       "    atomic_store.i32 %%c0, %%lp [release]\n"
       "    ret\n"
       ".endproc\n\n"
-      ".proc @__pir_atomic_exch_n (%%addr: ptr, %%newp: ptr, %%oldp: ptr, %%sz: %s) : void, noinline\n"
+      ".proc @__pir_atomic_exch_n (%%addr: ptr, %%newp: ptr, %%oldp: ptr, %%sz: %s) : void, noinline, nounwind\n"
       "entry:\n"
       "    %%lp = call @__pir_atomic_lock(%%addr)\n"
       "    %%z = const.%s 0\n"
@@ -5520,7 +5690,7 @@ int codegen(Obj *prog, FILE *out) {
       "    atomic_store.i32 %%c0, %%lp [release]\n"
       "    ret\n"
       ".endproc\n\n"
-      ".proc @__pir_atomic_cas_n (%%addr: ptr, %%exp: ptr, %%des: ptr, %%sz: %s) : i8, noinline\n"
+      ".proc @__pir_atomic_cas_n (%%addr: ptr, %%exp: ptr, %%des: ptr, %%sz: %s) : i8, noinline, nounwind\n"
       "entry:\n"
       "    %%lp = call @__pir_atomic_lock(%%addr)\n"
       "    %%z = const.%s 0\n"

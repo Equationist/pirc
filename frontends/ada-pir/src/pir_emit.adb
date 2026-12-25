@@ -66,6 +66,7 @@ package body Pir_Emit is
       Str_Sets.Clear (E.Ext_Data_Syms);
       Str_Sets.Clear (E.Ext_Func_Syms);
       Str_Sets.Clear (E.Def_Funcs);
+      Str_Sets.Clear (E.Nounwind_Syms);
       Str_Sets.Clear (E.Type_Set);
       Str_Sets.Clear (E.Dbg_Set);
       E.Cur := (Header        => Null_Unbounded_String,
@@ -74,6 +75,7 @@ package body Pir_Emit is
                 Rest_Body     => Null_Unbounded_String,
                 In_Entry      => True,
                 Terminated    => False,
+                Can_Throw     => False,
                 Reg_Counter   => 0,
                 Lbl_Counter   => 0,
                 Last_Loc_Line => 0,
@@ -273,9 +275,56 @@ package body Pir_Emit is
       Add_Sym_Decl (E, Name, Decl, Is_Global => True);
    end Add_Global_Decl;
 
+   function Is_Nounwind_Sym (E : Emitter; Name : String) return Boolean is
+      Sym : constant String := Extract_Sym_At (Name);
+   begin
+      if Sym'Length = 0 then
+         return False;
+      end if;
+      return Str_Sets.Contains (E.Nounwind_Syms, To_Unbounded_String (Sym));
+   end Is_Nounwind_Sym;
+
+   procedure Check_Line_Can_Throw (E : Emitter; Line : String) is
+   begin
+      if E.Cur.Can_Throw then
+         return;
+      end if;
+      if Has_Prefix (Line, "resume ") then
+         E.Cur.Can_Throw := True;
+         return;
+      end if;
+      if A83_Strings.Index (Line, "[nounwind]") > 0 then
+         return;
+      end if;
+      if Has_Prefix (Line, "call_indirect ")
+        or else A83_Strings.Index (Line, " = call_indirect ") > 0
+        or else Has_Prefix (Line, "tailcall_indirect ")
+      then
+         E.Cur.Can_Throw := True;
+         return;
+      end if;
+      if Has_Prefix (Line, "call ")
+        or else A83_Strings.Index (Line, " = call ") > 0
+        or else Has_Prefix (Line, "tailcall ")
+      then
+         declare
+            Callee : constant String := Extract_Sym_At (Line);
+         begin
+            if Callee'Length = 0
+              or else not Str_Sets.Contains (E.Nounwind_Syms, To_Unbounded_String (Callee))
+            then
+               E.Cur.Can_Throw := True;
+            end if;
+         end;
+      end if;
+   end Check_Line_Can_Throw;
+
    procedure Add_Extern_Func (E : Emitter; Name : String; Decl : String) is
       U : constant Unbounded_String := To_Unbounded_String (Name);
    begin
+      if A83_Strings.Index (Decl, "nounwind") > 0 then
+         Str_Sets.Include (E.Nounwind_Syms, U);
+      end if;
       if Str_Sets.Contains (E.Def_Funcs, U) or else Str_Sets.Contains (E.Ext_Func_Syms, U) then
          return;
       end if;
@@ -296,6 +345,7 @@ package body Pir_Emit is
                 Rest_Body     => Null_Unbounded_String,
                 In_Entry      => True,
                 Terminated    => False,
+                Can_Throw     => False,
                 Reg_Counter   => 0,
                 Lbl_Counter   => 0,
                 Last_Loc_Line => 0,
@@ -313,6 +363,21 @@ package body Pir_Emit is
       if Length (FKey) = 0 or else not Str_Sets.Contains (E.Def_Funcs, FKey) then
          if Length (FKey) > 0 then
             Str_Sets.Include (E.Def_Funcs, FKey);
+            if not E.Cur.Can_Throw then
+               Str_Sets.Include (E.Nounwind_Syms, FKey);
+               if A83_Strings.Index (Hdr, "nounwind") = 0 then
+                  declare
+                     Dbg_Pos : constant Natural := A83_Strings.Index (Hdr, ", !dbg ");
+                  begin
+                     if Dbg_Pos > 0 then
+                        E.Cur.Header := To_Unbounded_String
+                          (Hdr (Hdr'First .. Dbg_Pos - 1) & ", nounwind" & Hdr (Dbg_Pos .. Hdr'Last));
+                     else
+                        Append (E.Cur.Header, ", nounwind");
+                     end if;
+                  end;
+               end if;
+            end if;
          end if;
          Append (E.Funcs_Buf, E.Cur.Header & NL);
          Append (E.Funcs_Buf, "entry:" & NL);
@@ -362,6 +427,7 @@ package body Pir_Emit is
 
    procedure Emit_Entry_Alloca (E : Emitter; Line : String) is
    begin
+      Check_Line_Can_Throw (E, Line);
       Append (E.Cur.Entry_Alloc, "    " & Line & NL);
    end Emit_Entry_Alloca;
 
@@ -383,6 +449,7 @@ package body Pir_Emit is
       if E.Cur.Terminated then
          return;
       end if;
+      Check_Line_Can_Throw (E, Line);
       if E.Cur.In_Entry then
          Append (E.Cur.Entry_Body, "    " & Line & NL);
       else

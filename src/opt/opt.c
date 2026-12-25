@@ -11,6 +11,7 @@
 #include "analysis/cfg.h"
 #include "analysis/dom.h"
 #include "analysis/loops.h"
+#include "common/symset.h"
 #include "ir/verify.h"
 #include "lower/lower.h"
 #include "target/target.h"
@@ -1576,38 +1577,294 @@ static bool run_target(OptPipe *p, FnPassTarget pass, bool *changed_out) {
     return verify_after_pass(p->mod, p->target, p->diag, ch);
 }
 
-static void mark_func_alive_by_name(const PirModule *mod, const char *name,
-                                    bool *alive, uint32_t *wl, uint32_t *wl_len) {
-    if (!name) return;
-    const char *canon = pir_mod_resolve_alias_name_ex(mod, name, true);
+static bool is_whole_program_entry_name(const char *name) {
+    if (!name) return false;
+    bool is_raw = pir_sym_is_raw(name);
+    const char *base = is_raw ? (name + 1) : name;
+    if (strcmp(base, "main") == 0 ||
+        strcmp(base, "_start") == 0 ||
+        strcmp(base, "wmain") == 0 ||
+        strcmp(base, "WinMain") == 0 ||
+        strcmp(base, "wWinMain") == 0 ||
+        strcmp(base, "efi_main") == 0) {
+        return true;
+    }
+    return is_raw && strcmp(base, "_main") == 0;
+}
+
+static bool is_whole_program_runtime_hook(const char *name) {
+    if (!name) return false;
+    const char *base = pir_sym_is_raw(name) ? (name + 1) : name;
+    return strncmp(base, "__pir_", 6u) == 0 ||
+           strncmp(base, "_pir_", 5u) == 0 ||
+           strcmp(base, "_init") == 0 ||
+           strcmp(base, "_fini") == 0;
+}
+
+static bool module_has_raw_asm(const PirModule *mod) {
+    if (mod->module_asms.len > 0u) return true;
     for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
-        if (!alive[fi] && mod->funcs.data[fi].is_defined &&
-            mod->funcs.data[fi].name && strcmp(mod->funcs.data[fi].name, canon) == 0) {
-            alive[fi] = true;
-            wl[(*wl_len)++] = fi;
+        const PirFunction *fn = &mod->funcs.data[fi];
+        if (fn->is_defined && fn->naked_asm != NULL) return true;
+    }
+    return false;
+}
+
+static bool sym_mentioned_in_raw_asm(const PirModule *mod, const char *name) {
+    if (!name) return false;
+    const char *asm_name = pir_sym_is_raw(name) ? (name + 1) : name;
+    if (asm_name[0] == '\0') return false;
+    for (uint32_t ai = 0u; ai < mod->module_asms.len; ++ai) {
+        if (mod->module_asms.data[ai] &&
+            strstr(mod->module_asms.data[ai], asm_name) != NULL) {
+            return true;
         }
+    }
+    for (uint32_t nfi = 0u; nfi < mod->funcs.len; ++nfi) {
+        const PirFunction *nf = &mod->funcs.data[nfi];
+        if (nf->is_defined && nf->naked_asm != NULL &&
+            strstr(nf->naked_asm, asm_name) != NULL) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void mark_sym_chain_preserved(const PirModule *mod, const PirSymMap *fn_map,
+                                     const PirSymMap *gl_map, const PirSymMap *al_map,
+                                     const char *name, bool *keep_fn, bool *keep_gl) {
+    const char *cur = name;
+    for (uint32_t step = 0u; cur != NULL && step <= mod->aliases.len; ++step) {
+        uint32_t id = PIR_INVALID_ID;
+        if (pir_symmap_get(fn_map, cur, &id)) {
+            keep_fn[id] = true;
+            return;
+        }
+        if (pir_symmap_get(gl_map, cur, &id)) {
+            keep_gl[id] = true;
+            return;
+        }
+        if (al_map && pir_symmap_get(al_map, cur, &id) && id < mod->aliases.len) {
+            cur = mod->aliases.data[id].target;
+            continue;
+        }
+        break;
     }
 }
 
-static void mark_func_ops_alive(const PirModule *mod, const PirOperand *ops, uint32_t n,
-                                bool *alive, uint32_t *wl, uint32_t *wl_len) {
-    for (uint32_t i = 0u; i < n; ++i) {
-        if (ops[i].kind == PIR_OPER_SYM) {
-            uint32_t cid = pir_mod_find_func_ex(mod, &ops[i], true);
-            if (cid < mod->funcs.len && !alive[cid] && mod->funcs.data[cid].is_defined) {
-                alive[cid] = true;
-                wl[(*wl_len)++] = cid;
+/* Whole-program executable internalization: when a real defined entry point exists
+ * (main, _start, wmain, WinMain, wWinMain, efi_main), convert non-root strong exported
+ * and hidden definitions (functions and globals) to PIR_LINK_INTERNAL so IPA-CP,
+ * single-caller inlining, readonly-global promotion, and dead-symbol pruning can
+ * optimize across all merged translation units. */
+void pir_opt_internalize_whole_program(PirModule *mod) {
+    if (!mod) return;
+    uint32_t nfuncs   = mod->funcs.len;
+    uint32_t nglobals = mod->globals.len;
+    if (nfuncs == 0u && nglobals == 0u) return;
+
+    /* Strict safety gate: require a real defined non-internal executable entry point. */
+    bool has_entry = false;
+    for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
+        const PirFunction *fn = &mod->funcs.data[fi];
+        if (fn->is_defined &&
+            fn->linkage != PIR_LINK_INTERNAL &&
+            fn->linkage != PIR_LINK_EXTERN &&
+            is_whole_program_entry_name(fn->name)) {
+            has_entry = true;
+            break;
+        }
+    }
+    if (!has_entry) {
+        for (uint32_t ai = 0u; ai < mod->aliases.len; ++ai) {
+            const PirAlias *al = &mod->aliases.data[ai];
+            if (al->linkage != PIR_LINK_INTERNAL &&
+                al->linkage != PIR_LINK_EXTERN &&
+                is_whole_program_entry_name(al->name)) {
+                has_entry = true;
+                break;
             }
         }
     }
+    if (!has_entry) return;
+
+    PirSymMap fn_map = {0};
+    PirSymMap gl_map = {0};
+    PirSymMap al_map = {0};
+    pir_symmap_init(&fn_map, nfuncs + 1u);
+    pir_symmap_init(&gl_map, nglobals + 1u);
+    if (mod->aliases.len > 0u) {
+        pir_symmap_init(&al_map, mod->aliases.len + 1u);
+    }
+
+    for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
+        const PirFunction *fn = &mod->funcs.data[fi];
+        if (fn->is_defined && fn->name) {
+            pir_symmap_put_if_absent(&fn_map, fn->name, fi);
+        }
+    }
+    for (uint32_t gi = 0u; gi < nglobals; ++gi) {
+        const PirGlobal *g = &mod->globals.data[gi];
+        if (g->linkage != PIR_LINK_EXTERN && g->name) {
+            pir_symmap_put_if_absent(&gl_map, g->name, gi);
+        }
+    }
+    for (uint32_t ai = 0u; ai < mod->aliases.len; ++ai) {
+        const PirAlias *al = &mod->aliases.data[ai];
+        if (al->name) {
+            pir_symmap_put_if_absent(&al_map, al->name, ai);
+        }
+    }
+
+    bool *keep_fn = (bool *)calloc((size_t)(nfuncs > 0u ? nfuncs : 1u), sizeof(bool));
+    bool *keep_gl = (bool *)calloc((size_t)(nglobals > 0u ? nglobals : 1u), sizeof(bool));
+    if (!keep_fn || !keep_gl) abort();
+
+    const PirSymMap *al_map_ptr = (mod->aliases.len > 0u) ? &al_map : NULL;
+
+    /* Preserve all targets of non-internal aliases (export/hidden/weak). */
+    for (uint32_t ai = 0u; ai < mod->aliases.len; ++ai) {
+        const PirAlias *al = &mod->aliases.data[ai];
+        if (al->linkage != PIR_LINK_INTERNAL) {
+            mark_sym_chain_preserved(mod, &fn_map, &gl_map, al_map_ptr,
+                                     al->target, keep_fn, keep_gl);
+        }
+    }
+
+    /* Preserve custom-section globals (e.g. .init_array, __DATA,__mod_init_func,
+     * constructors/destructors/used tables) and all symbols they reference. */
+    for (uint32_t gi = 0u; gi < nglobals; ++gi) {
+        const PirGlobal *g = &mod->globals.data[gi];
+        if (g->linkage == PIR_LINK_EXTERN) continue;
+        if (g->section != NULL && g->section[0] != '\0') {
+            keep_gl[gi] = true;
+            for (uint32_t k = 0u; k < g->item_count; ++k) {
+                const PirGlobalItem *it = &g->items[k];
+                if (it->kind == PIR_GITEM_RELOC || it->kind == PIR_GITEM_REL32) {
+                    mark_sym_chain_preserved(mod, &fn_map, &gl_map, al_map_ptr,
+                                             it->sym_name, keep_fn, keep_gl);
+                    if (it->kind == PIR_GITEM_REL32) {
+                        mark_sym_chain_preserved(mod, &fn_map, &gl_map, al_map_ptr,
+                                                 it->rel_base, keep_fn, keep_gl);
+                    }
+                }
+            }
+        }
+    }
+
+    bool has_raw_asm = module_has_raw_asm(mod);
+
+    /* Internalize eligible strong defined functions. */
+    for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
+        PirFunction *fn = &mod->funcs.data[fi];
+        if (!fn->is_defined || fn->is_weak_extern) continue;
+        if (fn->linkage != PIR_LINK_EXPORT && fn->linkage != PIR_LINK_HIDDEN) continue;
+        if (keep_fn[fi]) continue;
+        if (fn->naked_asm != NULL || (fn->attrs & PIR_FATTR_NAKED) != 0u) continue;
+        if (fn->section != NULL && fn->section[0] != '\0') continue;
+        if (!fn->name || is_whole_program_entry_name(fn->name) ||
+            is_whole_program_runtime_hook(fn->name)) {
+            continue;
+        }
+        if (has_raw_asm && sym_mentioned_in_raw_asm(mod, fn->name)) continue;
+        fn->linkage = PIR_LINK_INTERNAL;
+    }
+
+    /* Internalize eligible strong defined globals. */
+    for (uint32_t gi = 0u; gi < nglobals; ++gi) {
+        PirGlobal *g = &mod->globals.data[gi];
+        if (g->is_weak_extern) continue;
+        if (g->linkage != PIR_LINK_EXPORT && g->linkage != PIR_LINK_HIDDEN) continue;
+        if (keep_gl[gi]) continue;
+        if (g->section != NULL && g->section[0] != '\0') continue;
+        if (!g->name || is_whole_program_runtime_hook(g->name)) continue;
+        if (has_raw_asm && sym_mentioned_in_raw_asm(mod, g->name)) continue;
+        g->linkage = PIR_LINK_INTERNAL;
+    }
+
+    free(keep_gl);
+    free(keep_fn);
+    if (mod->aliases.len > 0u) pir_symmap_destroy(&al_map);
+    pir_symmap_destroy(&gl_map);
+    pir_symmap_destroy(&fn_map);
 }
 
-/* Prune defined PIR_LINK_INTERNAL functions that are unreachable from all external
- * roots (non-internal functions, main, naked/custom-section functions, aliases,
- * global initializers, and module-level assembly). */
+static void mark_sym_alive_by_name(const PirModule *mod, const PirSymMap *fn_map,
+                                   const PirSymMap *gl_map, const PirSymMap *al_map,
+                                   const char *name,
+                                   bool *fn_alive, uint32_t *fn_wl, uint32_t *fn_wl_len,
+                                   bool *gl_alive, uint32_t *gl_wl, uint32_t *gl_wl_len) {
+    const char *cur = name;
+    for (uint32_t step = 0u; cur != NULL && step <= mod->aliases.len; ++step) {
+        uint32_t id = PIR_INVALID_ID;
+        if (pir_symmap_get(fn_map, cur, &id)) {
+            if (!fn_alive[id]) {
+                fn_alive[id] = true;
+                fn_wl[(*fn_wl_len)++] = id;
+            }
+            return;
+        }
+        if (pir_symmap_get(gl_map, cur, &id)) {
+            if (!gl_alive[id]) {
+                gl_alive[id] = true;
+                gl_wl[(*gl_wl_len)++] = id;
+            }
+            return;
+        }
+        if (al_map && pir_symmap_get(al_map, cur, &id) && id < mod->aliases.len) {
+            cur = mod->aliases.data[id].target;
+            continue;
+        }
+        break;
+    }
+}
+
+static void mark_sym_ops_alive(const PirModule *mod, const PirSymMap *fn_map,
+                               const PirSymMap *gl_map, const PirSymMap *al_map,
+                               const PirOperand *ops, uint32_t n,
+                               bool *fn_alive, uint32_t *fn_wl, uint32_t *fn_wl_len,
+                               bool *gl_alive, uint32_t *gl_wl, uint32_t *gl_wl_len) {
+    uint32_t nfuncs   = mod->funcs.len;
+    uint32_t nglobals = mod->globals.len;
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (ops[i].kind != PIR_OPER_SYM || !ops[i].u.sym.name) continue;
+        if (ops[i].u.sym.is_func) {
+            uint32_t cid = ops[i].u.sym.id;
+            if (cid < nfuncs && mod->funcs.data[cid].is_defined &&
+                mod->funcs.data[cid].name &&
+                strcmp(mod->funcs.data[cid].name, ops[i].u.sym.name) == 0) {
+                if (!fn_alive[cid]) {
+                    fn_alive[cid] = true;
+                    fn_wl[(*fn_wl_len)++] = cid;
+                }
+                continue;
+            }
+        } else {
+            uint32_t gid = ops[i].u.sym.id;
+            if (gid < nglobals && mod->globals.data[gid].linkage != PIR_LINK_EXTERN &&
+                mod->globals.data[gid].name &&
+                strcmp(mod->globals.data[gid].name, ops[i].u.sym.name) == 0) {
+                if (!gl_alive[gid]) {
+                    gl_alive[gid] = true;
+                    gl_wl[(*gl_wl_len)++] = gid;
+                }
+                continue;
+            }
+        }
+        mark_sym_alive_by_name(mod, fn_map, gl_map, al_map, ops[i].u.sym.name,
+                               fn_alive, fn_wl, fn_wl_len,
+                               gl_alive, gl_wl, gl_wl_len);
+    }
+}
+
+/* Prune defined PIR_LINK_INTERNAL functions and globals that are unreachable from all
+ * external roots (non-internal symbols, entry points, naked/custom-section definitions,
+ * aliases, and module/naked assembly). */
 void pir_opt_prune_dead_internal_funcs(PirModule *mod) {
-    uint32_t nfuncs = mod->funcs.len;
-    if (nfuncs == 0u) return;
+    if (!mod) return;
+    uint32_t nfuncs   = mod->funcs.len;
+    uint32_t nglobals = mod->globals.len;
+    if (nfuncs == 0u && nglobals == 0u) return;
 
     bool has_internal_def = false;
     for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
@@ -1617,14 +1874,58 @@ void pir_opt_prune_dead_internal_funcs(PirModule *mod) {
             break;
         }
     }
+    if (!has_internal_def) {
+        for (uint32_t gi = 0u; gi < nglobals; ++gi) {
+            if (mod->globals.data[gi].linkage == PIR_LINK_INTERNAL) {
+                has_internal_def = true;
+                break;
+            }
+        }
+    }
     if (!has_internal_def) return;
 
-    bool     *alive = (bool *)calloc(nfuncs, sizeof(bool));
-    uint32_t *wl    = (uint32_t *)malloc(nfuncs * sizeof(uint32_t));
-    if (!alive || !wl) abort();
-    uint32_t wl_len = 0u;
+    PirSymMap fn_map = {0};
+    PirSymMap gl_map = {0};
+    PirSymMap al_map = {0};
+    pir_symmap_init(&fn_map, nfuncs + 1u);
+    pir_symmap_init(&gl_map, nglobals + 1u);
+    if (mod->aliases.len > 0u) {
+        pir_symmap_init(&al_map, mod->aliases.len + 1u);
+    }
 
-    /* 1. Root live functions: non-internal, naked, custom-section, main, or mentioned in module asm. */
+    for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
+        const PirFunction *fn = &mod->funcs.data[fi];
+        if (fn->is_defined && fn->name) {
+            pir_symmap_put_if_absent(&fn_map, fn->name, fi);
+        }
+    }
+    for (uint32_t gi = 0u; gi < nglobals; ++gi) {
+        const PirGlobal *g = &mod->globals.data[gi];
+        if (g->linkage != PIR_LINK_EXTERN && g->name) {
+            pir_symmap_put_if_absent(&gl_map, g->name, gi);
+        }
+    }
+    for (uint32_t ai = 0u; ai < mod->aliases.len; ++ai) {
+        const PirAlias *al = &mod->aliases.data[ai];
+        if (al->name) {
+            pir_symmap_put_if_absent(&al_map, al->name, ai);
+        }
+    }
+
+    size_t fn_cap = (size_t)(nfuncs > 0u ? nfuncs : 1u);
+    size_t gl_cap = (size_t)(nglobals > 0u ? nglobals : 1u);
+    bool     *fn_alive = (bool *)calloc(fn_cap, sizeof(bool));
+    uint32_t *fn_wl    = (uint32_t *)malloc(fn_cap * sizeof(uint32_t));
+    bool     *gl_alive = (bool *)calloc(gl_cap, sizeof(bool));
+    uint32_t *gl_wl    = (uint32_t *)malloc(gl_cap * sizeof(uint32_t));
+    if (!fn_alive || !fn_wl || !gl_alive || !gl_wl) abort();
+    uint32_t fn_wl_len = 0u;
+    uint32_t gl_wl_len = 0u;
+
+    bool has_raw_asm = module_has_raw_asm(mod);
+    const PirSymMap *al_map_ptr = (mod->aliases.len > 0u) ? &al_map : NULL;
+
+    /* 1a. Root live functions: non-internal, naked, custom-section, entry point, or raw asm. */
     for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
         const PirFunction *fn = &mod->funcs.data[fi];
         if (!fn->is_defined) continue;
@@ -1632,79 +1933,114 @@ void pir_opt_prune_dead_internal_funcs(PirModule *mod) {
                        (fn->naked_asm != NULL) ||
                        ((fn->attrs & PIR_FATTR_NAKED) != 0u) ||
                        (fn->section != NULL) ||
-                       (fn->name != NULL && strcmp(fn->name, "main") == 0);
-        if (!is_root && fn->name != NULL) {
-            const char *asm_name = pir_sym_is_raw(fn->name) ? (fn->name + 1) : fn->name;
-            if (asm_name[0] != '\0') {
-                for (uint32_t ai = 0u; ai < mod->module_asms.len && !is_root; ++ai) {
-                    if (mod->module_asms.data[ai] && strstr(mod->module_asms.data[ai], asm_name) != NULL) {
-                        is_root = true;
-                    }
-                }
-                for (uint32_t nfi = 0u; nfi < nfuncs && !is_root; ++nfi) {
-                    const PirFunction *nf = &mod->funcs.data[nfi];
-                    if (nf->is_defined && nf->naked_asm != NULL &&
-                        strstr(nf->naked_asm, asm_name) != NULL) {
-                        is_root = true;
-                    }
-                }
-            }
-        }
-        if (is_root && !alive[fi]) {
-            alive[fi] = true;
-            wl[wl_len++] = fi;
+                       is_whole_program_entry_name(fn->name) ||
+                       (has_raw_asm && sym_mentioned_in_raw_asm(mod, fn->name));
+        if (is_root && !fn_alive[fi]) {
+            fn_alive[fi] = true;
+            fn_wl[fn_wl_len++] = fi;
         }
     }
 
-    /* 2. Functions referenced by aliases or global initializers. */
-    for (uint32_t ai = 0u; ai < mod->aliases.len; ++ai) {
-        mark_func_alive_by_name(mod, mod->aliases.data[ai].target, alive, wl, &wl_len);
-    }
-    for (uint32_t gi = 0u; gi < mod->globals.len; ++gi) {
+    /* 1b. Root live globals: non-internal, custom-section, or raw asm. */
+    for (uint32_t gi = 0u; gi < nglobals; ++gi) {
         const PirGlobal *g = &mod->globals.data[gi];
-        for (uint32_t k = 0u; k < g->item_count; ++k) {
-            const PirGlobalItem *it = &g->items[k];
-            if (it->kind == PIR_GITEM_RELOC || it->kind == PIR_GITEM_REL32) {
-                mark_func_alive_by_name(mod, it->sym_name, alive, wl, &wl_len);
-                if (it->kind == PIR_GITEM_REL32) {
-                    mark_func_alive_by_name(mod, it->rel_base, alive, wl, &wl_len);
+        if (g->linkage == PIR_LINK_EXTERN) continue;
+        bool is_root = (g->linkage != PIR_LINK_INTERNAL) ||
+                       (g->section != NULL) ||
+                       (has_raw_asm && sym_mentioned_in_raw_asm(mod, g->name));
+        if (is_root && !gl_alive[gi]) {
+            gl_alive[gi] = true;
+            gl_wl[gl_wl_len++] = gi;
+        }
+    }
+
+    /* 2. All alias targets must remain defined per verifier invariants. */
+    for (uint32_t ai = 0u; ai < mod->aliases.len; ++ai) {
+        mark_sym_alive_by_name(mod, &fn_map, &gl_map, al_map_ptr,
+                               mod->aliases.data[ai].target,
+                               fn_alive, fn_wl, &fn_wl_len,
+                               gl_alive, gl_wl, &gl_wl_len);
+    }
+
+    /* 3. Joint transitive reachability across live functions and live global initializers. */
+    uint32_t fn_head = 0u;
+    uint32_t gl_head = 0u;
+    while (fn_head < fn_wl_len || gl_head < gl_wl_len) {
+        while (fn_head < fn_wl_len) {
+            const PirFunction *fn = &mod->funcs.data[fn_wl[fn_head++]];
+            for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+                const PirBlock *blk = &fn->blocks.data[b];
+                for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                    const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+                    mark_sym_ops_alive(mod, &fn_map, &gl_map, al_map_ptr,
+                                       ins->operands, ins->operand_count,
+                                       fn_alive, fn_wl, &fn_wl_len,
+                                       gl_alive, gl_wl, &gl_wl_len);
+                    uint32_t nt = pir_inst_target_count(ins);
+                    for (uint32_t ti = 0u; ti < nt; ++ti) {
+                        const PirBranchTarget *bt = pir_inst_target_const(ins, ti);
+                        mark_sym_ops_alive(mod, &fn_map, &gl_map, al_map_ptr,
+                                           bt->args, bt->arg_count,
+                                           fn_alive, fn_wl, &fn_wl_len,
+                                           gl_alive, gl_wl, &gl_wl_len);
+                    }
+                }
+            }
+        }
+        while (gl_head < gl_wl_len) {
+            const PirGlobal *g = &mod->globals.data[gl_wl[gl_head++]];
+            for (uint32_t k = 0u; k < g->item_count; ++k) {
+                const PirGlobalItem *it = &g->items[k];
+                if (it->kind == PIR_GITEM_RELOC || it->kind == PIR_GITEM_REL32) {
+                    mark_sym_alive_by_name(mod, &fn_map, &gl_map, al_map_ptr,
+                                           it->sym_name,
+                                           fn_alive, fn_wl, &fn_wl_len,
+                                           gl_alive, gl_wl, &gl_wl_len);
+                    if (it->kind == PIR_GITEM_REL32) {
+                        mark_sym_alive_by_name(mod, &fn_map, &gl_map, al_map_ptr,
+                                               it->rel_base,
+                                               fn_alive, fn_wl, &fn_wl_len,
+                                               gl_alive, gl_wl, &gl_wl_len);
+                    }
                 }
             }
         }
     }
 
-    /* 3. Transitive reachability across all live functions' instructions and branch args. */
-    uint32_t head = 0u;
-    while (head < wl_len) {
-        const PirFunction *fn = &mod->funcs.data[wl[head++]];
-        for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
-            const PirBlock *blk = &fn->blocks.data[b];
-            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-                const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
-                mark_func_ops_alive(mod, ins->operands, ins->operand_count, alive, wl, &wl_len);
-                uint32_t nt = pir_inst_target_count(ins);
-                for (uint32_t ti = 0u; ti < nt; ++ti) {
-                    const PirBranchTarget *bt = pir_inst_target_const(ins, ti);
-                    mark_func_ops_alive(mod, bt->args, bt->arg_count, alive, wl, &wl_len);
-                }
-            }
-        }
-    }
-
-    /* 4. Turn dead defined internal functions into unreferenced extern declarations so
-     * verifier, optimizer, and assembly emission all skip them cleanly without shifting IDs. */
+    /* 4. Turn dead defined internal functions and globals into unreferenced extern declarations
+     * so verifier, optimizer, and assembly/object emission all skip them cleanly without
+     * shifting function or global IDs. */
     for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
         PirFunction *fn = &mod->funcs.data[fi];
-        if (fn->is_defined && fn->linkage == PIR_LINK_INTERNAL && !alive[fi]) {
+        if (fn->is_defined && fn->linkage == PIR_LINK_INTERNAL && !fn_alive[fi]) {
             fn->is_defined     = false;
             fn->linkage        = PIR_LINK_EXTERN;
             fn->is_weak_extern = false;
             fn->dbg_id         = PIR_INVALID_ID;
         }
     }
+    for (uint32_t gi = 0u; gi < nglobals; ++gi) {
+        PirGlobal *g = &mod->globals.data[gi];
+        if (g->linkage == PIR_LINK_INTERNAL && !gl_alive[gi]) {
+            g->linkage        = PIR_LINK_EXTERN;
+            g->is_weak_extern = false;
+            g->items          = NULL;
+            g->item_count     = 0u;
+            g->is_zeroinit    = false;
+            g->is_braced      = false;
+            g->section        = NULL;
+            g->flat_size      = 0u;
+            g->dbg_id         = PIR_INVALID_ID;
+        }
+    }
 
-    free(wl);
-    free(alive);
+    free(gl_wl);
+    free(gl_alive);
+    free(fn_wl);
+    free(fn_alive);
+    if (mod->aliases.len > 0u) pir_symmap_destroy(&al_map);
+    pir_symmap_destroy(&gl_map);
+    pir_symmap_destroy(&fn_map);
 }
 
 /* Promote initialized internal .data globals that are never written and never escape

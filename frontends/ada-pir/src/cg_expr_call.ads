@@ -59,9 +59,11 @@ package Cg_Expr_Call is
       MS  : Call_Marshal_State);
 
    function Emit_Subp_Call
-     (Ctx         : Context;
-      Call_Node   : TREE;
-      Is_Func     : Boolean;
-      Target_Type : TREE := (0, 0, 0)) return Expr_Val;
+     (Ctx          : Context;
+      Call_Node    : TREE;
+      Is_Func      : Boolean;
+      Target_Type  : TREE := (0, 0, 0);
+      Dest_Ret_Buf : String := "";
+      Dest_Align   : Natural := 0) return Expr_Val;
 
 end Cg_Expr_Call;

@@ -1289,7 +1289,7 @@ package body Cg_Stmt_Subps is
               or else Length (Subp_SS_Mark) > 0;
             if Need_Stub_Unwind then
                Stub_Exc_Lbl := To_Unbounded_String (Next_Label (Ctx.E, "subp_sexc"));
-               Push_Handler (Ctx, To_String (Stub_Exc_Lbl));
+               Push_Handler (Ctx, To_String (Stub_Exc_Lbl), Is_Cleanup => True);
             end if;
 
             Emit_Block_Body (Ctx, Block_B, Is_Subp => True, Has_Stubs => Subp_Has_Stubs);

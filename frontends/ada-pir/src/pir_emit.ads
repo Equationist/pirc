@@ -19,6 +19,7 @@ package Pir_Emit is
    procedure Add_Dbg_Decl (E : Emitter; Key : String; Decl : String);
    function Has_Symbol (E : Emitter; Name : String) return Boolean;
    function Has_Dbg (E : Emitter; Key : String) return Boolean;
+   function Is_Nounwind_Sym (E : Emitter; Name : String) return Boolean;
 
    -- PIR v1.0.0 declaration formatters
    function Format_Agg_Type
@@ -103,6 +104,7 @@ private
       Rest_Body     : Unbounded_String;
       In_Entry      : Boolean := True;
       Terminated    : Boolean := False;
+      Can_Throw     : Boolean := False;
       Reg_Counter   : Natural := 0;
       Lbl_Counter   : Natural := 0;
       Last_Loc_Line : Natural := 0;
@@ -123,6 +125,7 @@ private
       Ext_Data_Syms : Str_Sets.Set; -- extern data/global symbols
       Ext_Func_Syms : Str_Sets.Set; -- extern func symbols
       Def_Funcs     : Str_Sets.Set; -- defined func symbols
+      Nounwind_Syms : Str_Sets.Set; -- known nounwind func symbols
       Type_Set      : Str_Sets.Set; -- declared type/sig names
       Dbg_Set       : Str_Sets.Set; -- declared debug record ids
       Cur           : Func_Buffer;

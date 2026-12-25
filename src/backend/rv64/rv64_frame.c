@@ -38,9 +38,40 @@ static void emit_mem_at_off(MInstVec *out, bool is_load, MPReg reg,
                               reg, base, off, width, is_signed, addr_scratch, loc);
 }
 
+static MVecArr rv64_find_nearby_vec_arr(const MBlock *blk, uint32_t idx, uint8_t width,
+                                        bool forward) {
+    uint32_t lim = 8u;
+    if (forward) {
+        for (uint32_t step = 1u; step <= lim && idx + step < blk->insts.len; ++step) {
+            const MInst *ni = &blk->insts.data[idx + step];
+            if (ni->is_call || ni->op == MI_RV32_BCC || ni->op == MI_RV32_J ||
+                ni->op == MI_RV32_RET || ni->op == MI_RV32_SWITCH_TBL) {
+                break;
+            }
+            if (ni->arr != MARR_NONE && pir_isel_vec_arr_mem_bytes(ni->arr) == width &&
+                ni->op != MI_VEC_ZERO && ni->op != MI_VEC_WMACC) {
+                return ni->arr;
+            }
+        }
+    } else {
+        for (uint32_t step = 1u; step <= lim && idx >= step; ++step) {
+            const MInst *pi = &blk->insts.data[idx - step];
+            if (pi->is_call || pi->op == MI_RV32_BCC || pi->op == MI_RV32_J ||
+                pi->op == MI_RV32_RET || pi->op == MI_RV32_SWITCH_TBL) {
+                break;
+            }
+            if (pi->arr != MARR_NONE && pir_isel_vec_arr_mem_bytes(pi->arr) == width &&
+                pi->op != MI_VEC_ZERO && pi->op != MI_VEC_WMACC) {
+                return pi->arr;
+            }
+        }
+    }
+    return MARR_NONE;
+}
+
 static void emit_vec_mem_at_off(MInstVec *out, bool is_load, MPReg reg,
                                 MPReg base, int64_t off, uint8_t width, MVecArr arr,
-                                MPReg addr_scratch, uint32_t loc) {
+                                uint8_t aux_width, MPReg addr_scratch, uint32_t loc) {
     MOpcode op = is_load ? MI_VEC_LD : MI_VEC_ST;
     MVecArr use_arr = (arr != MARR_NONE) ? arr
                     : (width == 8u) ? MARR_8B
@@ -50,7 +81,8 @@ static void emit_vec_mem_at_off(MInstVec *out, bool is_load, MPReg reg,
         MInst m = minst_make_3(op, width, loc,
                                is_load ? mop_preg_def(reg) : mop_preg_use(reg),
                                mop_preg_use(base), mop_imm(off));
-        m.arr = use_arr;
+        m.arr       = use_arr;
+        m.aux_width = aux_width;
         PIR_VEC_PUSH(out, m);
         return;
     }
@@ -58,7 +90,8 @@ static void emit_vec_mem_at_off(MInstVec *out, bool is_load, MPReg reg,
     MInst m = minst_make_3(op, width, loc,
                            is_load ? mop_preg_def(reg) : mop_preg_use(reg),
                            mop_preg_use(addr_scratch), mop_imm(0));
-    m.arr = use_arr;
+    m.arr       = use_arr;
+    m.aux_width = aux_width;
     PIR_VEC_PUSH(out, m);
 }
 
@@ -398,7 +431,11 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                 uint8_t w = (ins.op_count >= 3u || rv32_is_fp_preg(dst)) ? ins.width : 8u;
                 uint32_t o0 = out.len;
                 if (w >= 16u || ins.arr != MARR_NONE) {
-                    emit_vec_mem_at_off(&out, true, dst, frame_base, off, w, ins.arr, RV32_SCRATCH_GP1, loc);
+                    bool is_rv64 = (mf->target && mf->target->arch == PIR_ARCH_RV64);
+                    bool is_spill = (is_rv64 && ins.op_count == 2u && ins.arr == MARR_NONE && w >= 16u);
+                    MVecArr use_arr = is_spill ? rv64_find_nearby_vec_arr(blk, j, w, true) : ins.arr;
+                    uint8_t aw = is_spill ? 0xFFu : (is_rv64 ? ins.aux_width : 0u);
+                    emit_vec_mem_at_off(&out, true, dst, frame_base, off, w, use_arr, aw, RV32_SCRATCH_GP1, loc);
                 } else {
                     emit_mem_at_off(&out, true, dst, frame_base, off, w, is_s, RV32_SCRATCH_GP1, loc);
                 }
@@ -413,7 +450,11 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                 MPReg sc = (src == RV32_SCRATCH_GP1) ? RV32_SCRATCH_GP2 : RV32_SCRATCH_GP1;
                 uint32_t o0 = out.len;
                 if (w >= 16u || ins.arr != MARR_NONE) {
-                    emit_vec_mem_at_off(&out, false, src, frame_base, off, w, ins.arr, sc, loc);
+                    bool is_rv64 = (mf->target && mf->target->arch == PIR_ARCH_RV64);
+                    bool is_spill = (is_rv64 && ins.op_count == 2u && ins.arr == MARR_NONE && w >= 16u);
+                    MVecArr use_arr = is_spill ? rv64_find_nearby_vec_arr(blk, j, w, false) : ins.arr;
+                    uint8_t aw = is_spill ? 0xFFu : (is_rv64 ? ins.aux_width : 0u);
+                    emit_vec_mem_at_off(&out, false, src, frame_base, off, w, use_arr, aw, sc, loc);
                 } else {
                     emit_mem_at_off(&out, false, src, frame_base, off, w, false, sc, loc);
                 }
@@ -429,7 +470,7 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                 MPReg dst = ins.ops[0].u.preg;
                 int64_t off = frame_bias + ins.ops[1].u.imm;
                 if (ins.width >= 16u || ins.arr != MARR_NONE) {
-                    emit_vec_mem_at_off(&out, true, dst, frame_base, off, ins.width, ins.arr, RV32_SCRATCH_GP1, loc);
+                    emit_vec_mem_at_off(&out, true, dst, frame_base, off, ins.width, ins.arr, 0u, RV32_SCRATCH_GP1, loc);
                 } else {
                     emit_mem_at_off(&out, true, dst, frame_base, off, ins.width, true, RV32_SCRATCH_GP1, loc);
                 }
@@ -437,7 +478,7 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                 MPReg src = ins.ops[0].u.preg;
                 MPReg sc = (src == RV32_SCRATCH_GP1) ? RV32_SCRATCH_GP2 : RV32_SCRATCH_GP1;
                 if (ins.width >= 16u || ins.arr != MARR_NONE) {
-                    emit_vec_mem_at_off(&out, false, src, RV32_SP, ins.ops[1].u.imm, ins.width, ins.arr, sc, loc);
+                    emit_vec_mem_at_off(&out, false, src, RV32_SP, ins.ops[1].u.imm, ins.width, ins.arr, 0u, sc, loc);
                 } else {
                     emit_mem_at_off(&out, false, src, RV32_SP, ins.ops[1].u.imm, ins.width, false, sc, loc);
                 }
@@ -707,6 +748,10 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                             break;
                         case MI_RV32_FCVT_W_F: case MI_RV32_FCVT_WU_F:
                             new_sext = (ins->aux_width == 4u);
+                            break;
+                        case MI_VEC_EXTRACT:
+                            new_sext = (ins->aux_id != 1u && ins->is_signed &&
+                                        pir_isel_vec_arr_elem_bytes(ins->arr) <= 4u);
                             break;
                         default:
                             break;

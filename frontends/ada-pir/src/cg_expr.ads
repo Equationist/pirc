@@ -30,12 +30,21 @@ package Cg_Expr is
       Has_Static_Len1 : Boolean := False;
       Static_Len1     : Integer_64 := 0;
       Is_Fresh_Tmp    : Boolean := False;
+      Is_Fresh_SS     : Boolean := False;
       Rec_Ptr         : Unbounded_String;
       Rec_Type        : TREE := (0, 0, 0);
    end record;
 
    -- Evaluate an expression (produces a scalar value, composite pointer, or slice descriptor)
    function Emit_Expr (Ctx : Context; Node : TREE; Target_Type : TREE := (0, 0, 0)) return Expr_Val;
+
+   -- Evaluate an expression, optionally writing composite call result directly into Dest_Ret_Buf
+   function Emit_Expr_Into
+     (Ctx          : Context;
+      Node         : TREE;
+      Target_Type  : TREE;
+      Dest_Ret_Buf : String;
+      Dest_Align   : Natural := 0) return Expr_Val;
 
    -- Evaluate a string literal with optional applicable index bounds (e.g. slice assignment target)
    function Emit_String_Literal_Expr

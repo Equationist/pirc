@@ -5393,6 +5393,12 @@ void pir_mir_tail_dup_switches(MFunc *mf, const PirMirTailDupOps *ops) {
     if (!mf || !ops || mf->jtables.len == 0u || mf->blocks.len < 3u) return;
     if (!mf->target || !pir_target_has_shared_jtable(mf->target)) return;
 
+    const uint32_t MIN_UNIQ_CASE_TGTS   = 12u;
+    const uint32_t LARGE_VM_UNIQ_TGTS   = 16u;
+    const uint32_t MAX_FUNC_MED_CAP     = 640u;
+    const uint32_t MAX_SITES_MED_SWITCH = 64u;
+    const uint32_t MAX_SITES_LARGE_VM   = 256u;
+
     uint32_t nb = mf->blocks.len;
     uint32_t max_disp  = ops->max_disp_insts  ? ops->max_disp_insts  : 16u;
     uint32_t max_guard = ops->max_guard_insts ? ops->max_guard_insts : 6u;
@@ -5400,15 +5406,20 @@ void pir_mir_tail_dup_switches(MFunc *mf, const PirMirTailDupOps *ops) {
                        ? ops->max_func_cloned_insts
                        : ((mf->target->ptr_bytes >= 8u) ? 2400u : 1024u);
 
-    bool     *is_disp  = (bool *)calloc(nb, sizeof(bool));
-    uint32_t *disp_cnt = (uint32_t *)calloc(nb, sizeof(uint32_t));
-    uint32_t *disp_jt  = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
-    uint32_t *redir    = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
-    uint32_t *jt_refs  = (uint32_t *)calloc(mf->jtables.len, sizeof(uint32_t));
+    bool     *is_disp    = (bool *)calloc(nb, sizeof(bool));
+    uint32_t *disp_cnt   = (uint32_t *)calloc(nb, sizeof(uint32_t));
+    uint32_t *disp_jt    = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint32_t *redir      = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint32_t *jt_refs    = (uint32_t *)calloc(mf->jtables.len, sizeof(uint32_t));
+    uint32_t *jt_uniq    = (uint32_t *)calloc(mf->jtables.len, sizeof(uint32_t));
+    uint32_t *seen_stamp = (uint32_t *)calloc(nb, sizeof(uint32_t));
     /* blk_jt_owner[b]: UINT32_MAX if not a direct jump-table target, jid if targeted
      * only by jtable jid, or UINT32_MAX-1 if targeted by multiple distinct jtables. */
     uint32_t *blk_jt_owner = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
-    if (!is_disp || !disp_cnt || !disp_jt || !redir || !jt_refs || !blk_jt_owner) abort();
+    if (!is_disp || !disp_cnt || !disp_jt || !redir || !jt_refs ||
+        !jt_uniq || !seen_stamp || !blk_jt_owner) {
+        abort();
+    }
     for (uint32_t b = 0u; b < nb; ++b) {
         disp_jt[b]      = UINT32_MAX;
         blk_jt_owner[b] = UINT32_MAX;
@@ -5435,15 +5446,25 @@ void pir_mir_tail_dup_switches(MFunc *mf, const PirMirTailDupOps *ops) {
         redir[b] = rb;
     }
 
+    uint32_t stamp = 0u;
     for (uint32_t j = 0u; j < mf->jtables.len; ++j) {
         const MJTable *jt = &mf->jtables.data[j];
+        uint32_t def_r = (jt->default_blk < nb) ? redir[jt->default_blk] : UINT32_MAX;
+        uint32_t uniq = 0u;
+        stamp++;
         for (uint32_t e = 0u; e < jt->num_entries; ++e) {
             uint32_t tb = jt->targets[e];
             if (tb < nb) {
                 if (blk_jt_owner[tb] == UINT32_MAX) blk_jt_owner[tb] = j;
                 else if (blk_jt_owner[tb] != j)     blk_jt_owner[tb] = UINT32_MAX - 1u;
+                uint32_t rb = redir[tb];
+                if (rb < nb && rb != def_r && seen_stamp[rb] != stamp) {
+                    seen_stamp[rb] = stamp;
+                    uniq++;
+                }
             }
         }
+        jt_uniq[j] = uniq;
     }
 
     for (uint32_t d = 0u; d < nb; ++d) {
@@ -5481,30 +5502,28 @@ void pir_mir_tail_dup_switches(MFunc *mf, const PirMirTailDupOps *ops) {
             }
         }
         if (ok && cnt >= 1u && cnt <= max_disp && last_op == ops->op_switch_tbl &&
-            sw_jtid < mf->jtables.len) {
+            sw_jtid < mf->jtables.len && jt_uniq[sw_jtid] >= MIN_UNIQ_CASE_TGTS) {
             is_disp[d]  = true;
             disp_cnt[d] = cnt;
             disp_jt[d]  = sw_jtid;
         }
     }
 
-    /* Pre-scan all blocks p = 0..nb-1 ONCE into CSR buckets indexed by resolved target_b,
-     * eliminating O(N_sw * nb) scans and 3x duplicated tail-matching logic. */
+    /* Pre-scan all blocks p = 0..nb-1 ONCE into CSR buckets indexed by resolved target_b.
+     * Strictly restrict to unconditional `jmp` backedges (no conditional-branch inversion). */
     typedef struct {
         uint32_t pred_blk;
-        uint32_t cut_idx; /* index of trailing jmp (if !is_cond) or cond_br (if is_cond) */
-        uint32_t tgt_op;
-        uint32_t other;   /* fallthrough/else target for cond_br */
-        bool     is_cond;
+        uint32_t cut_idx; /* index of trailing unconditional jmp */
     } TailDupCand;
 
-    uint32_t *cand_off = (uint32_t *)calloc((size_t)nb + 1u, sizeof(uint32_t));
+    uint32_t *cand_off  = (uint32_t *)calloc((size_t)nb + 1u, sizeof(uint32_t));
     uint8_t  *blk_duped = (uint8_t *)calloc(nb, sizeof(uint8_t));
-    if (!cand_off || !blk_duped) abort();
+    uint8_t  *in_cycle  = (uint8_t *)calloc(nb, sizeof(uint8_t));
+    uint32_t *bfs_q     = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    if (!cand_off || !blk_duped || !in_cycle || !bfs_q) abort();
 
-    bool allow_cond = (ops->allow_cond_br_dup && ops->is_cond_br && ops->invert_cond_br);
-    TailDupCand *raw_cands = (TailDupCand *)malloc((size_t)nb * 2u * sizeof(TailDupCand));
-    uint32_t    *raw_tgts  = (uint32_t *)malloc((size_t)nb * 2u * sizeof(uint32_t));
+    TailDupCand *raw_cands = (TailDupCand *)malloc((size_t)nb * sizeof(TailDupCand));
+    uint32_t    *raw_tgts  = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
     if (!raw_cands || !raw_tgts) abort();
     uint32_t n_raw = 0u;
 
@@ -5521,40 +5540,9 @@ void pir_mir_tail_dup_switches(MFunc *mf, const PirMirTailDupOps *ops) {
             uint32_t utgt = redir[last->ops[0].u.block_id];
             if (utgt < nb) {
                 raw_tgts[n_raw]  = utgt;
-                raw_cands[n_raw] = (TailDupCand){ p, last_idx - 1u, 0u, UINT32_MAX, false };
+                raw_cands[n_raw] = (TailDupCand){ p, last_idx - 1u };
                 cand_off[utgt + 1u]++;
                 n_raw++;
-            }
-            if (allow_cond && last_idx >= 2u) {
-                uint32_t prev_idx = last_idx - 1u;
-                while (prev_idx > 0u && pb->insts.data[prev_idx - 1u].op == MI_NOP) prev_idx--;
-                if (prev_idx > 0u) {
-                    uint32_t tgt_op = 0u;
-                    const MInst *br = &pb->insts.data[prev_idx - 1u];
-                    if (ops->is_cond_br(br, &tgt_op) && tgt_op < br->op_count &&
-                        br->ops[tgt_op].kind == MOP_BLOCK && br->ops[tgt_op].u.block_id < nb) {
-                        uint32_t ctgt  = redir[br->ops[tgt_op].u.block_id];
-                        uint32_t other = last->ops[0].u.block_id;
-                        if (ctgt < nb && other < nb && redir[other] != ctgt && other != p) {
-                            raw_tgts[n_raw]  = ctgt;
-                            raw_cands[n_raw] = (TailDupCand){ p, prev_idx - 1u, tgt_op, other, true };
-                            cand_off[ctgt + 1u]++;
-                            n_raw++;
-                        }
-                    }
-                }
-            }
-        } else if (allow_cond) {
-            uint32_t tgt_op = 0u;
-            if (ops->is_cond_br(last, &tgt_op) && tgt_op < last->op_count &&
-                last->ops[tgt_op].kind == MOP_BLOCK && last->ops[tgt_op].u.block_id < nb) {
-                uint32_t ctgt = redir[last->ops[tgt_op].u.block_id];
-                if (ctgt < nb && p + 1u < nb && redir[p + 1u] != ctgt) {
-                    raw_tgts[n_raw]  = ctgt;
-                    raw_cands[n_raw] = (TailDupCand){ p, last_idx - 1u, tgt_op, p + 1u, true };
-                    cand_off[ctgt + 1u]++;
-                    n_raw++;
-                }
             }
         }
     }
@@ -5647,64 +5635,136 @@ void pir_mir_tail_dup_switches(MFunc *mf, const PirMirTailDupOps *ops) {
         }
         if (disp_b == UINT32_MAX) continue;
         uint32_t sw_jt = disp_jt[disp_b];
-        if (sw_jt < mf->jtables.len && jt_refs[sw_jt] >= 2u) continue;
+        if (sw_jt >= mf->jtables.len || jt_refs[sw_jt] >= 2u ||
+            jt_uniq[sw_jt] < MIN_UNIQ_CASE_TGTS) {
+            continue;
+        }
 
         uint32_t chain_cost = disp_cnt[disp_b];
         for (uint32_t gi = 0u; gi < n_guards; ++gi) chain_cost += guards[gi].n_insts;
         if (chain_cost == 0u) chain_cost = 1u;
 
+        /* Compute blocks reachable from disp_b's switch targets (without passing through
+         * target_b / disp_b / guard blocks) so only genuine in-cycle backedges are cloned. */
+        memset(in_cycle, 0, nb);
+        uint32_t qh = 0u, qt = 0u;
+        const MJTable *jt = &mf->jtables.data[sw_jt];
+        for (uint32_t e = 0u; e < jt->num_entries; ++e) {
+            uint32_t tb = jt->targets[e];
+            if (tb < nb && tb != target_b && tb != disp_b &&
+                !(n_guards >= 2u && tb == guards[1].bid) && !in_cycle[tb]) {
+                in_cycle[tb] = 1u;
+                bfs_q[qt++]  = tb;
+            }
+        }
+        if (jt->default_blk < nb && jt->default_blk != target_b && jt->default_blk != disp_b &&
+            !(n_guards >= 2u && jt->default_blk == guards[1].bid) && !in_cycle[jt->default_blk]) {
+            in_cycle[jt->default_blk] = 1u;
+            bfs_q[qt++]               = jt->default_blk;
+        }
+        while (qh < qt) {
+            uint32_t cur = bfs_q[qh++];
+            const MBlock *cb = &mf->blocks.data[cur];
+            MOpcode cur_last_op = MI_NOP;
+            for (uint32_t j = 0u; j < cb->insts.len; ++j) {
+                const MInst *ins = &cb->insts.data[j];
+                if (ins->op == MI_NOP) continue;
+                cur_last_op = ins->op;
+                for (uint8_t k = 0u; k < ins->op_count; ++k) {
+                    if (ins->ops[k].kind == MOP_BLOCK) {
+                        uint32_t s = ins->ops[k].u.block_id;
+                        if (s < nb && s != target_b && s != disp_b &&
+                            !(n_guards >= 2u && s == guards[1].bid) && !in_cycle[s]) {
+                            in_cycle[s] = 1u;
+                            bfs_q[qt++] = s;
+                        }
+                    } else if (ins->ops[k].kind == MOP_JTABLE &&
+                               ins->ops[k].u.jtable_id < mf->jtables.len) {
+                        const MJTable *sjt = &mf->jtables.data[ins->ops[k].u.jtable_id];
+                        for (uint32_t e = 0u; e < sjt->num_entries; ++e) {
+                            uint32_t s = sjt->targets[e];
+                            if (s < nb && s != target_b && s != disp_b &&
+                                !(n_guards >= 2u && s == guards[1].bid) && !in_cycle[s]) {
+                                in_cycle[s] = 1u;
+                                bfs_q[qt++] = s;
+                            }
+                        }
+                        if (sjt->default_blk < nb && sjt->default_blk != target_b &&
+                            sjt->default_blk != disp_b &&
+                            !(n_guards >= 2u && sjt->default_blk == guards[1].bid) &&
+                            !in_cycle[sjt->default_blk]) {
+                            in_cycle[sjt->default_blk] = 1u;
+                            bfs_q[qt++]                = sjt->default_blk;
+                        }
+                    }
+                }
+            }
+            if (cur + 1u < nb && !mopcode_is_uncond_term(cur_last_op) &&
+                cur_last_op != ops->op_jmp && cur_last_op != ops->op_switch_tbl) {
+                uint32_t s = cur + 1u;
+                if (s != target_b && s != disp_b &&
+                    !(n_guards >= 2u && s == guards[1].bid) && !in_cycle[s]) {
+                    in_cycle[s] = 1u;
+                    bfs_q[qt++] = s;
+                }
+            }
+        }
+
         uint32_t c_lo = cand_off[target_b];
         uint32_t c_hi = cand_off[target_b + 1u];
 
-        /* Count eligible unconditional + conditional predecessors targeting target_b. */
+        /* Count eligible in-cycle unconditional `jmp` predecessors targeting target_b. */
         uint32_t n_preds = 0u;
         for (uint32_t ci = c_lo; ci < c_hi; ++ci) {
             uint32_t p = cands[ci].pred_blk;
-            if (blk_duped[p] || p == target_b || p == disp_b || redir[p] == target_b) continue;
+            if (!in_cycle[p] || blk_duped[p] || p == target_b || p == disp_b ||
+                redir[p] == target_b) {
+                continue;
+            }
             if (n_guards >= 2u && p == guards[1].bid) continue;
             if (blk_jt_owner[p] != UINT32_MAX && blk_jt_owner[p] != sw_jt) continue;
             n_preds++;
         }
         if (n_preds < 2u) continue;
 
+        /* Genuine large VM dispatch loops (>= 16 distinct in-cycle jump-table targets)
+         * receive full per-switch and per-function capacity; medium loop switches (12..15)
+         * stay tightly bounded to avoid unnecessary code growth. */
+        bool is_large_vm      = (jt_uniq[sw_jt] >= LARGE_VM_UNIQ_TGTS);
+        uint32_t sw_max_sites = is_large_vm ? MAX_SITES_LARGE_VM : MAX_SITES_MED_SWITCH;
+        uint32_t sw_max_func  = is_large_vm
+                              ? max_func
+                              : ((max_func < MAX_FUNC_MED_CAP) ? max_func : MAX_FUNC_MED_CAP);
+
         uint32_t dup_cnt = 0u;
-        const uint32_t MAX_SITES_PER_SWITCH = 256u;
-
-        /* Pass 1: Duplicate into unconditional `jmp target_b` predecessors first.
-         * Pass 2: Invert `cond_br target_b [; jmp other]` into `cond_br_inv other; <dispatch>`. */
-        for (int pass = 0; pass < (allow_cond ? 2 : 1); ++pass) {
-            bool want_cond = (pass == 1);
-            for (uint32_t ci = c_lo; ci < c_hi && dup_cnt < MAX_SITES_PER_SWITCH &&
-                                     func_cloned + chain_cost <= max_func; ++ci) {
-                const TailDupCand *cd = &cands[ci];
-                if (cd->is_cond != want_cond) continue;
-                uint32_t p = cd->pred_blk;
-                if (blk_duped[p] || p == target_b || p == disp_b || redir[p] == target_b) continue;
-                if (n_guards >= 2u && p == guards[1].bid) continue;
-                if (blk_jt_owner[p] != UINT32_MAX && blk_jt_owner[p] != sw_jt) continue;
-
-                MBlock *pb = &mf->blocks.data[p];
-                if (!want_cond) {
-                    pb->insts.len = cd->cut_idx;
-                } else {
-                    MInst br_inv = pb->insts.data[cd->cut_idx];
-                    ops->invert_cond_br(&br_inv);
-                    br_inv.ops[cd->tgt_op] = mop_block(cd->other);
-                    pb->insts.len = cd->cut_idx;
-                    PIR_VEC_PUSH(&pb->insts, br_inv);
-                }
-                mir_append_disp_chain(mf, ops, p, guards, n_guards, disp_b);
-                blk_duped[p] = 1u;
-                dup_cnt++;
-                func_cloned += chain_cost;
+        for (uint32_t ci = c_lo; ci < c_hi && dup_cnt < sw_max_sites &&
+                                 func_cloned + chain_cost <= sw_max_func; ++ci) {
+            const TailDupCand *cd = &cands[ci];
+            uint32_t p = cd->pred_blk;
+            if (!in_cycle[p] || blk_duped[p] || p == target_b || p == disp_b ||
+                redir[p] == target_b) {
+                continue;
             }
+            if (n_guards >= 2u && p == guards[1].bid) continue;
+            if (blk_jt_owner[p] != UINT32_MAX && blk_jt_owner[p] != sw_jt) continue;
+
+            MBlock *pb = &mf->blocks.data[p];
+            pb->insts.len = cd->cut_idx;
+            mir_append_disp_chain(mf, ops, p, guards, n_guards, disp_b);
+            blk_duped[p] = 1u;
+            dup_cnt++;
+            func_cloned += chain_cost;
         }
     }
 
     free(cands);
+    free(bfs_q);
+    free(in_cycle);
     free(blk_duped);
     free(cand_off);
     free(blk_jt_owner);
+    free(seen_stamp);
+    free(jt_uniq);
     free(jt_refs);
     free(redir);
     free(disp_jt);

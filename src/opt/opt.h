@@ -15,7 +15,10 @@
 /* Run LIR optimization pipeline at opt_level (0, 1, 2, or 3). */
 bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, PirDiag *diag);
 
-/* Prune defined PIR_LINK_INTERNAL functions unreachable from all external roots. */
+/* Internalize non-entry exported/hidden definitions when a real executable entry point exists. */
+void pir_opt_internalize_whole_program(PirModule *mod);
+
+/* Prune defined PIR_LINK_INTERNAL functions and globals unreachable from all external roots. */
 void pir_opt_prune_dead_internal_funcs(PirModule *mod);
 
 /* Individual LIR optimization passes */

@@ -6685,7 +6685,7 @@ bool pir_opt_crc_loops(PirModule *mod, PirFunction *fn, const PirTargetSpec *tar
 
 static bool swtd_switch_is_jtable_eligible(const PirTargetSpec *target, const PirInst *term,
                                            uint32_t *span_out) {
-    if (!term || term->op != PIR_OP_SWITCH || term->switch_case_count < 6u) return false;
+    if (!term || term->op != PIR_OP_SWITCH || term->switch_case_count < 9u) return false;
     if (target) {
         PirSwitchPlan plan = pir_target_plan_switch(target, term);
         if (!plan.use_jtable) return false;
@@ -6703,7 +6703,7 @@ static bool swtd_switch_is_jtable_eligible(const PirTargetSpec *target, const Pi
         if (k > umax) umax = k;
         non_def++;
     }
-    if (non_def < 6u || umax < umin) return false;
+    if (non_def < 9u || umax < umin) return false;
     uint64_t diff = umax - umin;
     if (diff >= 256u || diff + 1u > (uint64_t)non_def * 4u + 8u) return false;
     if (span_out) *span_out = (uint32_t)(diff + 1u);
@@ -6793,13 +6793,16 @@ bool pir_opt_switch_tail_dup(PirModule *mod, PirFunction *fn, const PirTargetSpe
     bool need_mem2reg = false;
     uint32_t func_cloned_insts   = 0u;
     uint32_t func_inline_entries = 0u;
+    const uint32_t LARGE_VM_UNIQ_TGTS    = 16u;
     const uint32_t MAX_FUNC_CLONED_INSTS = shared_jt ? 1024u : 256u;
+    const uint32_t MAX_FUNC_MED_INSTS    = shared_jt ? 640u : 256u;
     const uint32_t MAX_INLINE_ENTRIES    = 128u;
 
-    uint8_t    *in_cycle = (uint8_t *)calloc(nb, sizeof(uint8_t));
-    PirBlockId *bfs_q    = (PirBlockId *)malloc(nb * sizeof(PirBlockId));
-    PirBlockId *dup_preds = (PirBlockId *)malloc(nb * sizeof(PirBlockId));
-    if (!in_cycle || !bfs_q || !dup_preds) abort();
+    uint8_t    *in_cycle   = (uint8_t *)calloc(nb, sizeof(uint8_t));
+    PirBlockId *origin_tgt = (PirBlockId *)malloc(nb * sizeof(PirBlockId));
+    PirBlockId *bfs_q      = (PirBlockId *)malloc(nb * sizeof(PirBlockId));
+    PirBlockId *dup_preds  = (PirBlockId *)malloc(nb * sizeof(PirBlockId));
+    if (!in_cycle || !origin_tgt || !bfs_q || !dup_preds) abort();
 
     for (uint32_t h = 1u; h < nb; ++h) {
         if (!cfg.reachable[h]) continue;
@@ -6810,6 +6813,11 @@ bool pir_opt_switch_tail_dup(PirModule *mod, PirFunction *fn, const PirTargetSpe
         uint32_t sw_span = 0u;
         if (!swtd_switch_is_jtable_eligible(target, term, &sw_span)) continue;
         if (!shared_jt && sw_span > 32u) continue;
+
+        /* Gate to genuine VM/interpreter dispatch loops: >= 12 distinct targets,
+         * or >= 10 distinct targets with >= 4 in-cycle backedges from distinct targets. */
+        uint32_t uniq_t = swtd_count_distinct_targets(term);
+        if (uniq_t < 10u) continue;
 
         uint32_t h_insts = 0u;
         if (!swtd_header_cloneable(mod, fn, hblk, &h_insts)) continue;
@@ -6822,8 +6830,9 @@ bool pir_opt_switch_tail_dup(PirModule *mod, PirFunction *fn, const PirTargetSpe
         for (uint32_t ti = 0u; ti < nt; ++ti) {
             PirBlockId succ = pir_inst_target_const(term, ti)->target;
             if (succ < nb && succ != h && !in_cycle[succ]) {
-                in_cycle[succ] = 1u;
-                bfs_q[qt++] = succ;
+                in_cycle[succ]   = 1u;
+                origin_tgt[succ] = succ;
+                bfs_q[qt++]      = succ;
             }
         }
         while (qh < qt) {
@@ -6835,8 +6844,9 @@ bool pir_opt_switch_tail_dup(PirModule *mod, PirFunction *fn, const PirTargetSpe
             for (uint32_t ti = 0u; ti < cnt; ++ti) {
                 PirBlockId s = pir_inst_target_const(ct, ti)->target;
                 if (s < nb && s != h && !in_cycle[s]) {
-                    in_cycle[s] = 1u;
-                    bfs_q[qt++] = s;
+                    in_cycle[s]   = 1u;
+                    origin_tgt[s] = origin_tgt[cur];
+                    bfs_q[qt++]   = s;
                 }
             }
         }
@@ -6866,6 +6876,18 @@ bool pir_opt_switch_tail_dup(PirModule *mod, PirFunction *fn, const PirTargetSpe
             /* All predecessors are in-cycle JMPs (rare irreducible case): keep one. */
             n_dup--;
             if (n_dup < 2u) continue;
+        }
+        if (uniq_t < 12u) {
+            uint32_t distinct_srcs = 0u;
+            for (uint32_t k = 0u; k < n_dup; ++k) {
+                PirBlockId orig = origin_tgt[dup_preds[k]];
+                bool seen_src = false;
+                for (uint32_t m = 0u; m < k; ++m) {
+                    if (origin_tgt[dup_preds[m]] == orig) { seen_src = true; break; }
+                }
+                if (!seen_src) distinct_srcs++;
+            }
+            if (distinct_srcs < 4u) continue;
         }
 
         /* Hoist pure loop-invariant instructions from H into idom[h] so they do not
@@ -6964,19 +6986,24 @@ bool pir_opt_switch_tail_dup(PirModule *mod, PirFunction *fn, const PirTargetSpe
          * switches with live-out values are handled post-RA by pir_mir_tail_dup_switches. */
         if (n_live_out > 0u) {
             if (has_rt) continue;
-            uint32_t uniq_t = swtd_count_distinct_targets(term);
             if (uniq_t > 16u) continue;
             uint32_t max_lo_clones = 64u / (uniq_t > 0u ? uniq_t : 1u);
             if (max_lo_clones < 2u) continue;
             if (n_dup > max_lo_clones) n_dup = max_lo_clones;
         }
 
-        /* Enforce per-switch and per-function code-size budgets. */
-        uint32_t max_per_sw = shared_jt ? 64u : 4u;
+        /* Enforce per-switch and per-function code-size budgets: restore full IR
+         * baseline capacity (64 sites / 1024 insts) for genuine large VM dispatch
+         * loops (>= 16 distinct targets with shared jump tables), while keeping
+         * medium switches tightly bounded (48 sites / 640 insts). */
+        bool is_large_vm     = (shared_jt && uniq_t >= LARGE_VM_UNIQ_TGTS);
+        uint32_t max_per_sw  = shared_jt ? (is_large_vm ? 64u : 48u) : 4u;
+        uint32_t sw_max_func = is_large_vm ? MAX_FUNC_CLONED_INSTS : MAX_FUNC_MED_INSTS;
+        if (func_cloned_insts >= sw_max_func) continue;
         if (n_dup > max_per_sw) n_dup = max_per_sw;
         uint32_t per_clone_cost = h_insts + n_live_out;
         if (per_clone_cost == 0u) per_clone_cost = 1u;
-        uint32_t rem_insts = MAX_FUNC_CLONED_INSTS - func_cloned_insts;
+        uint32_t rem_insts = sw_max_func - func_cloned_insts;
         if (n_dup * per_clone_cost > rem_insts) {
             n_dup = rem_insts / per_clone_cost;
         }
@@ -7162,6 +7189,7 @@ bool pir_opt_switch_tail_dup(PirModule *mod, PirFunction *fn, const PirTargetSpe
 
     free(dup_preds);
     free(bfs_q);
+    free(origin_tgt);
     free(in_cycle);
     pir_dom_destroy(&dom);
     pir_cfg_destroy(&cfg);

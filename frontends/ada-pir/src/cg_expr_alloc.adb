@@ -348,7 +348,8 @@ package body Cg_Expr_Alloc is
                                Current_Exn   => Null_Unbounded_String,
                                In_Handler    => False,
                                SS_Mark       => Null_Unbounded_String,
-                               SP_Mark       => Null_Unbounded_String));
+                               SP_Mark       => Null_Unbounded_String,
+                               Is_Cleanup    => False));
          G := LG;
       end Begin_Alloc_Master_Guard;
 

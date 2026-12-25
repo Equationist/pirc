@@ -457,6 +457,37 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
         }
 
+        case MI_X64_MOVBE_RM:
+        case MI_X64_MOVBE_RM_IDX: {
+            X64Mem m = (ins->op == MI_X64_MOVBE_RM)
+                ? mem_op(&ins->ops[1], ins->ops[2].u.imm)
+                : mem_bidx(ins->ops[1].u.preg, ins->ops[2].u.preg, ins->aux_width, ins->ops[3].u.imm);
+            uint32_t dst = rnum(ins->ops[0].u.preg);
+            if (w == 2u) b1(ctx, 0x66u);
+            emit_rex_mem(ctx, w == 8u, dst, &m, false);
+            b1(ctx, 0x0Fu); b1(ctx, 0x38u); b1(ctx, 0xF0u);
+            emit_modrm_mem(ctx, dst, &m);
+            if (w == 2u) {
+                emit_rex(ctx, false, dst, 0u, dst, false);
+                b1(ctx, 0x0Fu); b1(ctx, 0xB7u);
+                emit_modrm_reg(ctx, dst, dst); /* movzx dst32, dst16 */
+            }
+            return true;
+        }
+
+        case MI_X64_MOVBE_MR:
+        case MI_X64_MOVBE_MR_IDX: {
+            X64Mem m = (ins->op == MI_X64_MOVBE_MR)
+                ? mem_op(&ins->ops[1], ins->ops[2].u.imm)
+                : mem_bidx(ins->ops[1].u.preg, ins->ops[2].u.preg, ins->aux_width, ins->ops[3].u.imm);
+            uint32_t src = rnum(ins->ops[0].u.preg);
+            if (w == 2u) b1(ctx, 0x66u);
+            emit_rex_mem(ctx, w == 8u, src, &m, false);
+            b1(ctx, 0x0Fu); b1(ctx, 0x38u); b1(ctx, 0xF1u);
+            emit_modrm_mem(ctx, src, &m);
+            return true;
+        }
+
         case MI_X64_MOV_MI: {
             X64Mem m = mem_op(&ins->ops[1], ins->ops[2].u.imm);
             enc_store_imm(ctx, &m, w, ins->ops[0].u.imm);
@@ -873,6 +904,21 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
         }
 
+        case MI_X64_POPCNT:
+        case MI_X64_LZCNT:
+        case MI_X64_TZCNT: {
+            uint32_t dst = rnum(ins->ops[0].u.preg);
+            uint32_t src = rnum(ins->ops[1].u.preg);
+            uint8_t op2 = (ins->op == MI_X64_POPCNT) ? 0xB8u
+                        : (ins->op == MI_X64_LZCNT)  ? 0xBDu : 0xBCu;
+            b1(ctx, 0xF3u);
+            emit_rex(ctx, w == 8u, dst, 0u, src, false);
+            b1(ctx, 0x0Fu);
+            b1(ctx, op2);
+            emit_modrm_reg(ctx, dst, src);
+            return true;
+        }
+
         case MI_X64_BSWAP: {
             uint32_t r = rnum(ins->ops[0].u.preg);
             if (w == 2u) {
@@ -884,6 +930,27 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 b1(ctx, 0x0Fu);
                 b1(ctx, (uint8_t)(0xC8u | (r & 7u)));
             }
+            return true;
+        }
+
+        case MI_X64_ANDN: {
+            uint32_t d  = rnum(ins->ops[0].u.preg);
+            uint32_t s1 = rnum(ins->ops[1].u.preg); /* inverted operand (~s1 & s2) */
+            uint32_t s2 = rnum(ins->ops[2].u.preg);
+            emit_vex3(ctx, 2u, 0u, false, w == 8u, d, s1, 0u, s2);
+            b1(ctx, 0xF2u);
+            emit_modrm_reg(ctx, d, s2);
+            return true;
+        }
+
+        case MI_X64_BLSR:
+        case MI_X64_BLSI: {
+            uint32_t d   = rnum(ins->ops[0].u.preg);
+            uint32_t s   = rnum(ins->ops[1].u.preg);
+            uint32_t ext = (ins->op == MI_X64_BLSR) ? 1u : 3u;
+            emit_vex3(ctx, 2u, 0u, false, w == 8u, 0u, d, 0u, s);
+            b1(ctx, 0xF3u);
+            emit_modrm_reg(ctx, ext, s);
             return true;
         }
 
@@ -1243,6 +1310,38 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
         }
 
+        case MI_X64_VPOPCNT: {
+            uint32_t d = rnum(ins->ops[0].u.preg);
+            uint32_t s = rnum(ins->ops[1].u.preg);
+            uint8_t ll = (w == 64u) ? 2u : (w == 32u) ? 1u : 0u;
+            /* EVEX.{128,256,512}.66.0F38.W{0|1} 55 /r */
+            emit_evex(ctx, 2u, 1u, ll, ins->aux_width == 8u, d, 0u, 0u, s);
+            b1(ctx, 0x55u);
+            emit_modrm_reg(ctx, d, s);
+            return true;
+        }
+
+        case MI_X64_ROUNDSS:
+        case MI_X64_ROUNDSD: {
+            uint32_t d = rnum(ins->ops[0].u.preg);
+            uint32_t s = rnum(ins->ops[1].u.preg);
+            uint8_t op = (ins->op == MI_X64_ROUNDSD) ? 0x0Bu : 0x0Au;
+            if (use_vex) {
+                emit_vex3(ctx, 3u, 1u, false, false, d, s, 0u, s);
+            } else {
+                if (d != s) {
+                    enc_vec_rr(ctx, 16u, false, 1u, 0u, false, 0x57u, d, d, d); /* xorps d, d */
+                }
+                b1(ctx, 0x66u);
+                emit_rex(ctx, false, d, 0u, s, false);
+                b1(ctx, 0x0Fu); b1(ctx, 0x3Au);
+            }
+            b1(ctx, op);
+            emit_modrm_reg(ctx, d, s);
+            b1(ctx, ins->aux_width);
+            return true;
+        }
+
         case MI_X64_VFMADD213:
         case MI_X64_VFMADD213_RM:
         case MI_X64_VFMADD213_RM_IDX: {
@@ -1304,13 +1403,15 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_X64_CVTSS2SD: case MI_X64_CVTSD2SS:
         case MI_X64_PADDB: case MI_X64_PADDW: case MI_X64_PADDD: case MI_X64_PADDQ:
         case MI_X64_PSUBB: case MI_X64_PSUBW: case MI_X64_PSUBD: case MI_X64_PSUBQ:
-        case MI_X64_PMULLW: case MI_X64_VPMULLD: case MI_X64_VPMULLQ:
+        case MI_X64_PSUBUSB: case MI_X64_PSUBUSW:
+        case MI_X64_PMULLW: case MI_X64_PMULHW: case MI_X64_PMULHUW: case MI_X64_PMADDWD:
+        case MI_X64_VPMULLD: case MI_X64_VPMULLQ:
         case MI_X64_PAND: case MI_X64_POR: case MI_X64_PXOR: case MI_X64_PANDN:
         case MI_X64_ADDPS: case MI_X64_ADDPD: case MI_X64_SUBPS: case MI_X64_SUBPD:
         case MI_X64_MULPS: case MI_X64_MULPD: case MI_X64_DIVPS: case MI_X64_DIVPD:
         case MI_X64_PCMPEQB: case MI_X64_PCMPEQW: case MI_X64_PCMPEQD: case MI_X64_PCMPEQQ:
         case MI_X64_PCMPGTB: case MI_X64_PCMPGTW: case MI_X64_PCMPGTD: case MI_X64_PCMPGTQ:
-        case MI_X64_PUNPCKLBW: case MI_X64_PUNPCKLWD: case MI_X64_PUNPCKLDQ:
+        case MI_X64_PUNPCKLBW: case MI_X64_PUNPCKLWD: case MI_X64_PUNPCKHWD: case MI_X64_PUNPCKLDQ:
         case MI_X64_PUNPCKLQDQ: case MI_X64_PUNPCKHQDQ:
         case MI_X64_UNPCKLPS: case MI_X64_UNPCKHPS:
         case MI_X64_PMAXUB: case MI_X64_PMINUB:
@@ -1353,7 +1454,12 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 case MI_X64_PSUBW:      pp = 1u; op = 0xF9u; break;
                 case MI_X64_PSUBD:      pp = 1u; op = 0xFAu; break;
                 case MI_X64_PSUBQ:      pp = 1u; op = 0xFBu; evex_w = true; break;
+                case MI_X64_PSUBUSB:    pp = 1u; op = 0xD8u; break;
+                case MI_X64_PSUBUSW:    pp = 1u; op = 0xD9u; break;
                 case MI_X64_PMULLW:     pp = 1u; op = 0xD5u; break;
+                case MI_X64_PMULHW:     pp = 1u; op = 0xE5u; break;
+                case MI_X64_PMULHUW:    pp = 1u; op = 0xE4u; break;
+                case MI_X64_PMADDWD:    pp = 1u; op = 0xF5u; break;
                 case MI_X64_VPMULLD:    pp = 1u; mm = 2u; op = 0x40u; break;
                 case MI_X64_VPMULLQ:    pp = 1u; mm = 2u; op = 0x40u; evex_w = true; break;
                 case MI_X64_PAND:       pp = 1u; op = 0xDBu; break;
@@ -1378,6 +1484,7 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 case MI_X64_PCMPGTQ:    pp = 1u; mm = 2u; op = 0x37u; break;
                 case MI_X64_PUNPCKLBW:  pp = 1u; op = 0x60u; break;
                 case MI_X64_PUNPCKLWD:  pp = 1u; op = 0x61u; break;
+                case MI_X64_PUNPCKHWD:  pp = 1u; op = 0x69u; break;
                 case MI_X64_PUNPCKLDQ:  pp = 1u; op = 0x62u; break;
                 case MI_X64_PUNPCKLQDQ: pp = 1u; op = 0x6Cu; evex_w = true; break;
                 case MI_X64_PUNPCKHQDQ: pp = 1u; op = 0x6Du; evex_w = true; break;
@@ -1717,6 +1824,32 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
     }
 }
 
+/* Align executable code in cur_sec using canonical Intel/AMD multi-byte NOPs (1..9 bytes). */
+static void x64_align_code_nops(X64EncCtx *ctx, uint32_t align) {
+    if (align <= 1u) return;
+    PirObjSec *s = &ctx->base.obj->secs[ctx->cur_sec];
+    if (align > s->align) s->align = align;
+    uint64_t mask = (uint64_t)align - 1u;
+    uint64_t rem  = s->len & mask;
+    if (rem == 0u) return;
+    uint64_t pad = (uint64_t)align - rem;
+    static const uint8_t N1[1] = { 0x90u };
+    static const uint8_t N2[2] = { 0x66u, 0x90u };
+    static const uint8_t N3[3] = { 0x0Fu, 0x1Fu, 0x00u };
+    static const uint8_t N4[4] = { 0x0Fu, 0x1Fu, 0x40u, 0x00u };
+    static const uint8_t N5[5] = { 0x0Fu, 0x1Fu, 0x44u, 0x00u, 0x00u };
+    static const uint8_t N6[6] = { 0x66u, 0x0Fu, 0x1Fu, 0x44u, 0x00u, 0x00u };
+    static const uint8_t N7[7] = { 0x0Fu, 0x1Fu, 0x80u, 0x00u, 0x00u, 0x00u, 0x00u };
+    static const uint8_t N8[8] = { 0x0Fu, 0x1Fu, 0x84u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u };
+    static const uint8_t N9[9] = { 0x66u, 0x0Fu, 0x1Fu, 0x84u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u };
+    static const uint8_t *const NOPS[9] = { N1, N2, N3, N4, N5, N6, N7, N8, N9 };
+    while (pad > 0u) {
+        uint64_t chunk = (pad > 9u) ? 9u : pad;
+        pir_obj_emit_bytes(ctx->base.obj, ctx->cur_sec, NOPS[chunk - 1u], chunk);
+        pad -= chunk;
+    }
+}
+
 /* ---- PirCodeEmitter vtable callbacks for x86-64 Direct Object Emission ---- */
 
 static bool x64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
@@ -1740,7 +1873,8 @@ static bool x64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
     pir_obj_fixup_clear(&ctx->fixups);
     pir_obj_const_pool_clear(&ctx->fp_pool);
 
-    /* Identify loop-header blocks for 16B alignment */
+    /* Identify loop-header blocks for 16B (SSE2) / 32B (VEX) multi-byte NOP alignment. */
+    const uint32_t loop_align = pir_x64_use_vex(ctx->base.target) ? 32u : 16u;
     bool *is_loop_hdr = (bool *)calloc((size_t)nblks + 1u, sizeof(bool));
     if (!is_loop_hdr) abort();
     for (uint32_t b = 0u; b < nblks; ++b) {
@@ -1762,7 +1896,7 @@ static bool x64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
     for (uint32_t b = 0u; b < nblks && ok; ++b) {
         if (blk_skip[b]) continue;
         if (b > 0u && is_loop_hdr[b]) {
-            pir_obj_sec_align(obj, ctx->cur_sec, 16u);
+            x64_align_code_nops(ctx, loop_align);
         }
         blk_off[b] = x64_pos(ctx);
         const MBlock *blk = &mf->blocks.data[b];

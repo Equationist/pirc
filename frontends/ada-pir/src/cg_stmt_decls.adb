@@ -289,7 +289,8 @@ package body Cg_Stmt_Decls is
       Init_Exp          : TREE;
       Is_Const          : Boolean;
       Default_Task_Only : Boolean := False;
-      Zero_Init_Access  : Boolean := False)
+      Zero_Init_Access  : Boolean := False;
+      No_Alias          : Boolean := True)
    is
    begin
       if not Is_Void_Tree (Init_Exp) then
@@ -314,9 +315,9 @@ package body Cg_Stmt_Decls is
            and then (KIND (Init_Exp) /= DN_AGGREGATE
                      or else Is_Named_No_Others_Agg (Init_Exp, Max_Int (1, Min_Int (TI.NDims, Max_Array_Dims))))
          then
-            Emit_Constrained_Array_Slide_Copy (Ctx, Ptr, Ada_T, TI, Init_Exp, No_Alias => True);
+            Emit_Constrained_Array_Slide_Copy (Ctx, Ptr, Ada_T, TI, Init_Exp, No_Alias => No_Alias);
          else
-            Emit_Init_Composite (Ctx, Ptr, Ada_T, Init_Exp, No_Alias => True);
+            Emit_Init_Composite (Ctx, Ptr, Ada_T, Init_Exp, No_Alias => No_Alias);
             if TI.Kind = TK_Record then
                Emit_Discriminant_Check (Ctx, Ptr, Ada_T, Is_Access => False);
             end if;
@@ -692,7 +693,8 @@ package body Cg_Stmt_Decls is
          Maybe_Spill_To_Frame (Ctx, VInfo.Captured_Slot, To_String (PtrR));
       end if;
       if not Defer_Addr then
-         Emit_Init_Object_At_Ptr (Ctx, To_String (PtrR), Ada_T, TI, Init_Exp, Is_Const, Default_Task_Only => True);
+         Emit_Init_Object_At_Ptr (Ctx, To_String (PtrR), Ada_T, TI, Init_Exp, Is_Const,
+           Default_Task_Only => True, No_Alias => False);
       end if;
    end Emit_Address_Clause_Object;
 
@@ -1076,6 +1078,8 @@ package body Cg_Stmt_Decls is
 
       -- Always copy non-literal unconstrained initializers (even for `constant String := S;`)
       -- so mutating S later never mutates the constant C! (LRM 3.2.1)
+      -- Exception: a freshly Secondary-Stack-allocated return value (Src.Is_Fresh_SS) is already
+      -- unaliased and owned by this scope, so reuse its SS buffer directly when layout matches.
       if not Is_Const or else KIND (Init_Exp) /= DN_STRING_LITERAL then
          declare
             ETI   : constant Type_Info := Get_Type_Info (Ctx, TI.Elem_Type);
@@ -1085,11 +1089,25 @@ package body Cg_Stmt_Decls is
             Byt   : Unbounded_String;
             Buf_U : Unbounded_String;
          begin
-            Emit_Array_Byte_Size_I64 (Ctx, VInfo.First_Regs, VInfo.Last_Regs, ND, ESz, Tot64, Byt, Is_Bit_Packed => TI.Is_Bit_Packed);
-            Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", To_String (Byt) & ", " & Img (EAl), "ptr", Buf_U);
-            Emit_Copy_Composite (Ctx, To_String (Buf_U), Src, Ada_T, No_Alias => True);
-            Data_Ptr    := Buf_U;
-            VInfo.Align := EAl;
+            if Src.Is_Fresh_SS
+              and then Src.Is_Bit_Packed = TI.Is_Bit_Packed
+              and then Length (Src.Bit_Idx_Reg) = 0
+              and then Src.Align >= EAl
+              and then not Is_Void_Tree (Src.Ada_Type)
+              and then Subst_Base_Type (Ctx, Src.Ada_Type) = Subst_Base_Type (Ctx, Ada_T)
+              and then (not Ctx.Enable_Checks
+                        or else Subst_Resolve_Type (Ctx, Get_Type_Info (Ctx, Src.Ada_Type).Elem_Type)
+                                = Subst_Resolve_Type (Ctx, TI.Elem_Type))
+            then
+               Data_Ptr    := Src.Reg;
+               VInfo.Align := Src.Align;
+            else
+               Emit_Array_Byte_Size_I64 (Ctx, VInfo.First_Regs, VInfo.Last_Regs, ND, ESz, Tot64, Byt, Is_Bit_Packed => TI.Is_Bit_Packed);
+               Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", To_String (Byt) & ", " & Img (EAl), "ptr", Buf_U);
+               Emit_Copy_Composite (Ctx, To_String (Buf_U), Src, Ada_T, No_Alias => True);
+               Data_Ptr    := Buf_U;
+               VInfo.Align := EAl;
+            end if;
          end;
       end if;
 
@@ -2256,7 +2274,7 @@ package body Cg_Stmt_Decls is
                -- Never clobber an overlaid non-task object when there is no explicit initializer!
                Emit_Init_Object_At_Ptr
                  (Ctx, PtrR, V.Ada_Type, TI_D, Init_E,
-                  Is_Const => (KIND (Def_N) = DN_CONSTANT_ID), Default_Task_Only => True);
+                  Is_Const => (KIND (Def_N) = DN_CONSTANT_ID), Default_Task_Only => True, No_Alias => False);
             end;
          end if;
       end;

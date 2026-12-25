@@ -849,11 +849,12 @@ package body Cg_Expr_Call is
    end Emit_Call_Copy_Backs;
 
    procedure Marshal_Call_Params
-     (Ctx      : Context;
-      SI       : Subp_Info;
-      Is_C_ABI : Boolean;
-      Param_L  : SEQ_TYPE;
-      MS       : in out Call_Marshal_State)
+     (Ctx          : Context;
+      SI           : Subp_Info;
+      Is_C_ABI     : Boolean;
+      Param_L      : SEQ_TYPE;
+      MS           : in out Call_Marshal_State;
+      Dest_Ret_Buf : String := "")
    is
    begin
       if SI.Needs_SL and then not Is_C_ABI then
@@ -874,13 +875,18 @@ package body Cg_Expr_Call is
                   Add_Call_Arg (MS, Tmp);
                end;
             elsif not Is_C_ABI or else RTI.Kind = TK_Record or else RTI.Kind = TK_Constrained_Array then
-               declare
-                  Tmp : constant String := Next_Reg (Ctx.E, A83_Strings.Sel_Str (Is_C_ABI, "cretbuf", "retbuf"));
-               begin
-                  Emit_Entry_Alloca (Ctx.E, Tmp & " = alloca " & To_String (RTI.Pir_Type) & ", align " & Img (RTI.Align));
-                  MS.Ret_Buf := To_Unbounded_String (Tmp);
-                  Add_Call_Arg (MS, Tmp);
-               end;
+               if Dest_Ret_Buf'Length > 0 then
+                  MS.Ret_Buf := To_Unbounded_String (Dest_Ret_Buf);
+                  Add_Call_Arg (MS, Dest_Ret_Buf);
+               else
+                  declare
+                     Tmp : constant String := Next_Reg (Ctx.E, A83_Strings.Sel_Str (Is_C_ABI, "cretbuf", "retbuf"));
+                  begin
+                     Emit_Entry_Alloca (Ctx.E, Tmp & " = alloca " & To_String (RTI.Pir_Type) & ", align " & Img (RTI.Align));
+                     MS.Ret_Buf := To_Unbounded_String (Tmp);
+                     Add_Call_Arg (MS, Tmp);
+                  end;
+               end if;
             end if;
          end;
       end if;
@@ -950,11 +956,13 @@ package body Cg_Expr_Call is
                      if Res_TI.Is_Bit_Packed /= RTI.Is_Bit_Packed then
                         Res := Emit_Composite_Conversion (Ctx, Res, Res_Type);
                      else
-                        Res.Ada_Type := Res_Type;
+                        Res.Ada_Type    := Res_Type;
+                        Res.Is_Fresh_SS := True;
                      end if;
                   end;
                else
-                  Res.Ada_Type := SI.Ret_Type;
+                  Res.Ada_Type    := SI.Ret_Type;
+                  Res.Is_Fresh_SS := True;
                end if;
                Res.NDims        := ND;
                Res.Is_Fresh_Tmp := True;
@@ -1101,10 +1109,12 @@ package body Cg_Expr_Call is
    end Emit_Call_And_Unpack_Result;
 
    function Emit_Subp_Call
-     (Ctx         : Context;
-      Call_Node   : TREE;
-      Is_Func     : Boolean;
-      Target_Type : TREE := (0, 0, 0)) return Expr_Val
+     (Ctx          : Context;
+      Call_Node    : TREE;
+      Is_Func      : Boolean;
+      Target_Type  : TREE := (0, 0, 0);
+      Dest_Ret_Buf : String := "";
+      Dest_Align   : Natural := 0) return Expr_Val
    is
       Param_L     : SEQ_TYPE := MAKE;
       Res_Type    : TREE := CONST_VOID;
@@ -1112,6 +1122,86 @@ package body Cg_Expr_Call is
       Invert_Bool : Boolean;
       Handled     : Boolean;
       Res         : Expr_Val;
+
+      function Can_Use_Dest_Ret_Buf
+        (SI       : Subp_Info;
+         Is_C_ABI : Boolean) return Boolean
+      is
+      begin
+         if Dest_Ret_Buf'Length = 0 or else not SI.Is_Function
+           or else not SI.Ret_Composite or else SI.Ret_Uncon_Arr
+           or else Is_Void_Tree (Target_Type) or else Is_Void_Tree (SI.Ret_Type)
+         then
+            return False;
+         end if;
+         declare
+            RTI      : constant Type_Info := Get_Type_Info (Ctx, SI.Ret_Type);
+            DTI      : constant Type_Info := Get_Type_Info (Ctx, Target_Type);
+            Eff_Al   : constant Natural := Sel_Int (Dest_Align > 0, Dest_Align, DTI.Align);
+            Ret_Base : constant TREE := Subst_Base_Type (Ctx, SI.Ret_Type);
+            Tgt_Base : constant TREE := Subst_Base_Type (Ctx, Target_Type);
+         begin
+            if Is_C_ABI and then RTI.Kind /= TK_Record and then RTI.Kind /= TK_Constrained_Array then
+               return False;
+            end if;
+            if DTI.Kind /= RTI.Kind
+              or else (DTI.Kind /= TK_Constrained_Array and then DTI.Kind /= TK_Record)
+              or else DTI.Is_Dynamic or else RTI.Is_Dynamic
+              or else DTI.Is_Bit_Packed /= RTI.Is_Bit_Packed
+              or else DTI.Byte_Size /= RTI.Byte_Size
+              or else DTI.Byte_Size = 0
+              or else Eff_Al < RTI.Align
+              or else Is_Void_Tree (Ret_Base) or else Ret_Base /= Tgt_Base
+            then
+               return False;
+            end if;
+            if not Is_Void_Tree (Res_Type) then
+               declare
+                  Res_Base : constant TREE := Subst_Base_Type (Ctx, Res_Type);
+                  Res_TI   : constant Type_Info := Get_Type_Info (Ctx, Res_Type);
+               begin
+                  if Res_Base /= Ret_Base or else Res_TI.Is_Bit_Packed /= RTI.Is_Bit_Packed then
+                     return False;
+                  end if;
+                  if RTI.Kind = TK_Record and then Needs_Record_Rep_Conv (Ctx, SI.Ret_Type, Res_Base) then
+                     return False;
+                  end if;
+               end;
+            end if;
+            if DTI.Kind = TK_Constrained_Array then
+               if DTI.NDims /= RTI.NDims or else DTI.NDims = 0 or else DTI.NDims > Max_Array_Dims then
+                  return False;
+               end if;
+               for D_I in 1 .. DTI.NDims loop
+                  if not DTI.Dims (D_I).Is_Static or else not RTI.Dims (D_I).Is_Static
+                    or else DTI.Dims (D_I).First /= RTI.Dims (D_I).First
+                    or else DTI.Dims (D_I).Last /= RTI.Dims (D_I).Last
+                  then
+                     return False;
+                  end if;
+               end loop;
+               if Ctx.Enable_Checks
+                 and then Subst_Resolve_Type (Ctx, RTI.Elem_Type) /= Subst_Resolve_Type (Ctx, DTI.Elem_Type)
+               then
+                  return False;
+               end if;
+               return True;
+            else
+               -- TK_Record: disallow if rep conversion or discriminant check could fail after call
+               if Needs_Record_Rep_Conv (Ctx, SI.Ret_Type, Target_Type) then
+                  return False;
+               end if;
+               if Ctx.Enable_Checks
+                 and then (KIND (Tgt_Base) = DN_RECORD or else KIND (Tgt_Base) = DN_PRIVATE or else KIND (Tgt_Base) = DN_L_PRIVATE)
+                 and then not Is_Void_Tree (D (SM_DISCRIMINANT_S, Tgt_Base))
+                 and then not IS_EMPTY (LIST (D (SM_DISCRIMINANT_S, Tgt_Base)))
+               then
+                  return False;
+               end if;
+               return True;
+            end if;
+         end;
+      end Can_Use_Dest_Ret_Buf;
    begin
       if Is_Func then
          Res_Type := Subst_Tree (Ctx, D (SM_EXP_TYPE, Call_Node));
@@ -1143,10 +1233,15 @@ package body Cg_Expr_Call is
       declare
          SI       : constant Subp_Info := Resolve_Or_Register_Subp (Ctx, Def);
          Is_C_ABI : constant Boolean := SI.Is_C_Interface or else SI.Is_C_Export;
+         Use_Dst  : constant Boolean := Can_Use_Dest_Ret_Buf (SI, Is_C_ABI);
          MS       : Call_Marshal_State;
          Call_Res : Expr_Val;
       begin
-         Marshal_Call_Params (Ctx, SI, Is_C_ABI, Param_L, MS);
+         if Use_Dst then
+            Marshal_Call_Params (Ctx, SI, Is_C_ABI, Param_L, MS, Dest_Ret_Buf => Dest_Ret_Buf);
+         else
+            Marshal_Call_Params (Ctx, SI, Is_C_ABI, Param_L, MS);
+         end if;
          Emit_Call_And_Unpack_Result (Ctx, SI, Is_C_ABI, Res_Type, Invert_Bool, MS, Call_Res);
          return Call_Res;
       end;

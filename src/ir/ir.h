@@ -916,6 +916,16 @@ typedef struct {
     bool     has_hw_fma;      /* true -> backend lowers scalar fma directly */
     bool     has_hw_vec_fma;  /* true -> backend lowers vector fma directly */
     bool     has_bmi2;        /* true -> x86-64 BMI2 (shlx/shrx/sarx/rorx/mulx/bzhi) */
+    bool     has_sse4_1;      /* true -> x86-64 SSE4.1 (roundss/sd, pblendv, pmulld, etc.) */
+    bool     has_sse4_2;      /* true -> x86-64 SSE4.2 (crc32, pcmpgtq, popcnt) */
+    bool     has_bmi1;        /* true -> x86-64 BMI1 (andn, tzcnt, blsi, blsr, blsmsk, bextr) */
+    bool     has_lzcnt;       /* true -> x86-64 LZCNT / ABM (lzcnt) */
+    bool     has_movbe;       /* true -> x86-64 MOVBE (big-endian load/store) */
+    bool     has_f16c;        /* true -> x86-64 F16C (vcvtph2ps / vcvtps2ph) */
+    bool     has_pclmul;      /* true -> x86-64 PCLMULQDQ */
+    bool     has_avx_vnni;    /* true -> x86-64 AVX-VNNI / AVX-512 VNNI */
+    bool     has_avx512_vl;   /* true -> x86-64 AVX-512VL (128/256-bit EVEX) */
+    bool     has_avx512_vpopcntdq; /* true -> x86-64 AVX-512 VPOPCNTDQ */
     bool     has_hw_round_fp; /* true -> backend lowers scalar floor/ceil/trunc/round directly */
     bool     has_hw_fmin_fmax;/* true -> backend lowers scalar fmin/fmax directly */
     bool     has_hw_rot;      /* true -> backend lowers scalar rotl/rotr directly */

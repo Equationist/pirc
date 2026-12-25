@@ -897,6 +897,19 @@ static bool enc_cond_cmp(T2EncCtx *ctx, const MInst *ins, MCond *out_cc) {
             return true;
         }
 
+        case MI_T2_FBC:
+            *out_cc = ins->ops[2].u.cond;
+            if (ins->width == 8u) {
+                uint32_t dd = dnum(ins->ops[0].u.preg), dm = dnum(ins->ops[1].u.preg);
+                emit32_t2(ctx, 0xEEB4u, (uint16_t)((dd << 12u) | 0x0B40u | dm));
+            } else {
+                uint32_t sd = snum(ins->ops[0].u.preg), sm = snum(ins->ops[1].u.preg);
+                emit32_t2(ctx, (uint16_t)(0xEEB4u | ((sd & 1u) << 6u)),
+                               (uint16_t)(((sd >> 1u) << 12u) | 0x0A40u | ((sm & 1u) << 5u) | (sm >> 1u)));
+            }
+            emit32_t2(ctx, 0xEEF1u, 0xFA10u); /* vmrs APSR_nzcv, FPSCR */
+            return true;
+
         case MI_T2_BR_NZ:
         case MI_T2_BR_Z:
             *out_cc = (ins->op == MI_T2_BR_NZ) ? MCOND_NE : MCOND_EQ;
@@ -2463,6 +2476,225 @@ static bool t2_enc_try_phi_backedge(T2EncCtx *ctx, const MFunc *mf,
     return true;
 }
 
+/* Encode a single Thumb-2 instruction inside an IT block (guaranteed 1-to-1
+ * with t2_common_it_inst_slots(), never sets APSR flags, never uses r12 cache). */
+static void encode_inst_in_it(T2EncCtx *ctx, const MInst *ins) {
+    switch ((unsigned)ins->op) {
+        case MI_NOP:
+            return;
+        case MI_T2_MOV: {
+            uint32_t d = gnum(ins->ops[0].u.preg), s = gnum(ins->ops[1].u.preg);
+            if (d != s) enc_mov_rr(ctx, d, s);
+            return;
+        }
+        case MI_T2_LI: {
+            uint32_t d = gnum(ins->ops[0].u.preg);
+            uint32_t val = (uint32_t)ins->ops[1].u.imm;
+            uint32_t imm12 = 0u;
+            if (val <= 255u && is_lo(d)) {
+                emit16(ctx, (uint16_t)(0x2000u | (d << 8u) | val));
+            } else if (t2_encode_mod_imm(val, &imm12)) {
+                enc_dp_mod_imm(ctx, 0x2u, 0u, 15u, d, imm12);
+            } else if (t2_encode_mod_imm(~val, &imm12)) {
+                enc_dp_mod_imm(ctx, 0x3u, 0u, 15u, d, imm12);
+            } else {
+                enc_movw(ctx, d, (uint16_t)(val & 0xFFFFu));
+            }
+            return;
+        }
+        case MI_T2_LD:
+            enc_ld_imm(ctx, gnum(ins->ops[0].u.preg), gnum(ins->ops[1].u.preg),
+                       (int32_t)ins->ops[2].u.imm, ins->width, ins->is_signed);
+            return;
+        case MI_T2_ST:
+            enc_st_imm(ctx, gnum(ins->ops[0].u.preg), gnum(ins->ops[1].u.preg),
+                       (int32_t)ins->ops[2].u.imm, ins->width);
+            return;
+        case MI_T2_LD_IDX: {
+            uint32_t dst = gnum(ins->ops[0].u.preg), base = gnum(ins->ops[1].u.preg);
+            uint32_t idx = gnum(ins->ops[2].u.preg), sh = (uint32_t)ins->ops[3].u.imm & 3u;
+            if (sh == 0u && is_lo(dst) && is_lo(base) && is_lo(idx)) {
+                uint16_t op = (ins->width == 1u) ? (ins->is_signed ? 0x5600u : 0x5C00u)
+                            : (ins->width == 2u) ? (ins->is_signed ? 0x5E00u : 0x5A00u)
+                                                 : 0x5800u;
+                emit16(ctx, (uint16_t)(op | (idx << 6u) | (base << 3u) | dst));
+            } else {
+                uint16_t op = (ins->width == 1u) ? (ins->is_signed ? 0xF910u : 0xF810u)
+                            : (ins->width == 2u) ? (ins->is_signed ? 0xF930u : 0xF830u)
+                                                 : 0xF850u;
+                emit32_t2(ctx, (uint16_t)(op | base),
+                               (uint16_t)((dst << 12u) | (sh << 4u) | idx));
+            }
+            return;
+        }
+        case MI_T2_ST_IDX: {
+            uint32_t src = gnum(ins->ops[0].u.preg), base = gnum(ins->ops[1].u.preg);
+            uint32_t idx = gnum(ins->ops[2].u.preg), sh = (uint32_t)ins->ops[3].u.imm & 3u;
+            if (sh == 0u && is_lo(src) && is_lo(base) && is_lo(idx)) {
+                uint16_t op = (ins->width == 1u) ? 0x5400u
+                            : (ins->width == 2u) ? 0x5200u : 0x5000u;
+                emit16(ctx, (uint16_t)(op | (idx << 6u) | (base << 3u) | src));
+            } else {
+                uint16_t op = (ins->width == 1u) ? 0xF800u
+                            : (ins->width == 2u) ? 0xF820u : 0xF840u;
+                emit32_t2(ctx, (uint16_t)(op | base),
+                               (uint16_t)((src << 12u) | (sh << 4u) | idx));
+            }
+            return;
+        }
+        case MI_T2_ADD: {
+            uint32_t d = gnum(ins->ops[0].u.preg), a = gnum(ins->ops[1].u.preg), b = gnum(ins->ops[2].u.preg);
+            if (ins->aux_id >= 1u && ins->aux_id <= 4u && ins->aux_width > 0u) {
+                enc_dp_shifted(ctx, 0x8u, 0u, a, d, b, ins->aux_id - 1u, ins->aux_width);
+            } else if (is_lo(d) && is_lo(a) && is_lo(b)) {
+                emit16(ctx, (uint16_t)(0x1800u | (b << 6u) | (a << 3u) | d));
+            } else if (d == a) {
+                emit16(ctx, (uint16_t)(0x4400u | (((d >> 3u) & 1u) << 7u) | (b << 3u) | (d & 7u)));
+            } else if (d == b) {
+                emit16(ctx, (uint16_t)(0x4400u | (((d >> 3u) & 1u) << 7u) | (a << 3u) | (d & 7u)));
+            } else {
+                enc_dp_shifted(ctx, 0x8u, 0u, a, d, b, 0u, 0u);
+            }
+            return;
+        }
+        case MI_T2_SUB: {
+            uint32_t d = gnum(ins->ops[0].u.preg), a = gnum(ins->ops[1].u.preg), b = gnum(ins->ops[2].u.preg);
+            if (ins->aux_id == 7u && ins->aux_width > 0u) {
+                enc_dp_shifted(ctx, 0xEu, 0u, a, d, b, 0u, ins->aux_width);
+            } else if (ins->aux_id >= 1u && ins->aux_id <= 4u && ins->aux_width > 0u) {
+                enc_dp_shifted(ctx, 0xDu, 0u, a, d, b, ins->aux_id - 1u, ins->aux_width);
+            } else if (is_lo(d) && is_lo(a) && is_lo(b)) {
+                emit16(ctx, (uint16_t)(0x1A00u | (b << 6u) | (a << 3u) | d));
+            } else {
+                enc_dp_shifted(ctx, 0xDu, 0u, a, d, b, 0u, 0u);
+            }
+            return;
+        }
+        case MI_T2_ADDI: {
+            uint32_t d = gnum(ins->ops[0].u.preg), s = gnum(ins->ops[1].u.preg);
+            uint32_t imm12 = 0u;
+            if (ins->aux_id == 1u) {
+                (void)t2_encode_mod_imm((uint32_t)ins->ops[2].u.imm, &imm12);
+                enc_dp_mod_imm(ctx, 0xEu, 0u, s, d, imm12);
+                return;
+            }
+            int32_t s32 = (int32_t)ins->ops[2].u.imm;
+            if (s32 == 0) {
+                if (d != s) enc_mov_rr(ctx, d, s);
+                return;
+            }
+            if (is_lo(d) && is_lo(s)) {
+                if (s32 > 0 && s32 <= 7) {
+                    emit16(ctx, (uint16_t)(0x1C00u | ((uint32_t)s32 << 6u) | (s << 3u) | d));
+                    return;
+                }
+                if (s32 < 0 && s32 >= -7) {
+                    emit16(ctx, (uint16_t)(0x1E00u | ((uint32_t)(-s32) << 6u) | (s << 3u) | d));
+                    return;
+                }
+                if (d == s && s32 > 0 && s32 <= 255) {
+                    emit16(ctx, (uint16_t)(0x3000u | (d << 8u) | (uint32_t)s32));
+                    return;
+                }
+                if (d == s && s32 < 0 && s32 >= -255) {
+                    emit16(ctx, (uint16_t)(0x3800u | (d << 8u) | (uint32_t)(-s32)));
+                    return;
+                }
+            }
+            if (s32 > 0 && s32 <= 4095) {
+                enc_addw_subw(ctx, false, d, s, (uint32_t)s32);
+            } else if (s32 < 0 && s32 >= -4095) {
+                enc_addw_subw(ctx, true, d, s, (uint32_t)(-s32));
+            } else if (s32 > 0) {
+                (void)t2_encode_mod_imm((uint32_t)s32, &imm12);
+                enc_dp_mod_imm(ctx, 0x8u, 0u, s, d, imm12);
+            } else {
+                uint32_t mag = (uint32_t)(-(int64_t)s32);
+                (void)t2_encode_mod_imm(mag, &imm12);
+                enc_dp_mod_imm(ctx, 0xDu, 0u, s, d, imm12);
+            }
+            return;
+        }
+        case MI_T2_NEG:
+        case MI_T2_AND:
+        case MI_T2_OR:
+        case MI_T2_XOR:
+        case MI_T2_ANDI:
+        case MI_T2_ORI:
+        case MI_T2_XORI:
+        case MI_T2_SHL:
+        case MI_T2_LSR:
+        case MI_T2_ASR:
+        case MI_T2_SHLI:
+        case MI_T2_LSRI:
+        case MI_T2_ASRI:
+        case MI_T2_EXT:
+        case MI_T2_MUL:
+        case MI_T2_MLA:
+        case MI_T2_MLS:
+        case MI_T2_BITOP:
+        case MI_T2_VMOV_F:
+        case MI_T2_VLD:
+        case MI_T2_VST:
+        case MI_T2_FADD:
+        case MI_T2_FSUB:
+        case MI_T2_FMUL:
+        case MI_T2_FMADD:
+        case MI_T2_FNEG:
+        case MI_T2_FABS:
+            /* Every allowed case for these ops in t2_common_it_inst_slots() takes
+             * the single-instruction, non-flag-setting, non-cached fast path in encode_inst. */
+            (void)encode_inst(ctx, NULL, ins);
+            return;
+        default:
+            abort();
+    }
+}
+
+static bool t2_enc_try_it_cfg(T2EncCtx *ctx, const MFunc *mf, const uint32_t *pred_cnt,
+                              uint32_t b, uint32_t next_live,
+                              uint32_t j, uint32_t nxt, uint8_t *skip,
+                              bool is_elided_cmp, MCond elided_cc, uint32_t elided_t_raw) {
+    T2ItCfgPlan plan;
+    if (!t2_common_match_it_cfg(mf, ctx->blk_redir, ctx->blk_skip, pred_cnt,
+                                b, next_live, j, nxt, skip,
+                                is_elided_cmp, elided_cc, elided_t_raw, &plan)) {
+        return false;
+    }
+
+    const MInst *ins = &mf->blocks.data[b].insts.data[j];
+    if (!is_elided_cmp) {
+        MCond dummy_cc = MCOND_EQ;
+        if (!enc_cond_cmp(ctx, ins, &dummy_cc)) return false;
+    }
+
+    emit16(ctx, t2_common_encode_it_hw(arm_cond(plan.first_cond), plan.total_slots,
+                                       plan.slot_is_then));
+
+    const MBlock *ab1 = &mf->blocks.data[plan.arm1_blk];
+    for (uint32_t k = 0u; k < ab1->insts.len; ++k) {
+        const MInst *ai = &ab1->insts.data[k];
+        if (ai->op == MI_NOP) continue;
+        if (ai->op == MI_T2_B) break;
+        encode_inst_in_it(ctx, ai);
+    }
+    ctx->blk_skip[plan.arm1_blk] = true;
+
+    if (plan.is_diamond) {
+        const MBlock *ab2 = &mf->blocks.data[plan.arm2_blk];
+        for (uint32_t k = 0u; k < ab2->insts.len; ++k) {
+            const MInst *ai = &ab2->insts.data[k];
+            if (ai->op == MI_NOP) continue;
+            if (ai->op == MI_T2_B) break;
+            encode_inst_in_it(ctx, ai);
+        }
+        ctx->blk_skip[plan.arm2_blk] = true;
+    }
+    if (plan.consume_nxt_br) skip[nxt] = 1u;
+    ctx->r12_valid = false;
+    return true;
+}
+
 static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
     (void)mod;
     T2EncCtx *ctx = (T2EncCtx *)em->ctx;
@@ -2493,6 +2725,7 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
     ctx->blk_redir = blk_redir;
     ctx->blk_skip  = blk_skip;
 
+    uint32_t *pred_cnt = t2_common_compute_pred_counts(mf, blk_redir, blk_skip);
     uint64_t *live_in = t2_common_compute_live_in(mf);
     uint32_t tail_ret_mask = 0u;
     bool elide_tail_frame = t2_common_can_elide_tail_frame(mf, &tail_ret_mask);
@@ -2640,6 +2873,10 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                 elide_br_idx = UINT32_MAX;
                 if (t2_enc_try_phi_backedge(ctx, mf, blk, b, next_live, live_in,
                                             j, nxt, skip, true, elide_br_cc, elide_br_raw)) {
+                    continue;
+                }
+                if (t2_enc_try_it_cfg(ctx, mf, pred_cnt, b, next_live,
+                                      j, nxt, skip, true, elide_br_cc, elide_br_raw)) {
                     continue;
                 }
                 uint32_t t_blk = redir_blk(ctx, elide_br_raw);
@@ -2992,6 +3229,12 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                 continue;
             }
 
+            /* CFG IT-block if-conversion for forward triangles (1..4 insns) & tiny diamonds. */
+            if (t2_enc_try_it_cfg(ctx, mf, pred_cnt, b, next_live,
+                                  j, nxt, skip, false, MCOND_EQ, 0u)) {
+                continue;
+            }
+
             /* Invert conditional branch followed by trailing MI_T2_B. */
             uint8_t tgt_idx = 0u;
             uint32_t after_nxt = (nxt < ninst) ? (nxt + 1u) : ninst;
@@ -3055,6 +3298,7 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
         if (skip != skip_buf) free(skip);
         if (live_after != live_after_buf) free(live_after);
     }
+    free(pred_cnt);
     free(live_in);
 
     uint32_t fn_base_sym = UINT32_MAX;

@@ -3771,6 +3771,23 @@ package body Cg_State is
       return False;
    end Has_Active_Handler;
 
+   function Has_User_Handler (Ctx : Context) return Boolean is
+   begin
+      if Handler_Vecs.Is_Empty (Ctx.Handlers) then
+         return False;
+      end if;
+      for I in reverse 0 .. Natural (Handler_Vecs.Length (Ctx.Handlers)) - 1 loop
+         declare
+            HE : constant Handler_Entry := Handler_Vecs.Element (Ctx.Handlers, I);
+         begin
+            if not HE.In_Handler and then not HE.Is_Cleanup then
+               return True;
+            end if;
+         end;
+      end loop;
+      return False;
+   end Has_User_Handler;
+
    function Active_Handler_Label (Ctx : Context) return String is
    begin
       for I in reverse 0 .. Natural (Handler_Vecs.Length (Ctx.Handlers)) - 1 loop
@@ -3820,40 +3837,45 @@ package body Cg_State is
          end if;
          return;
       end if;
-      if Has_Active_Handler (Ctx) and then not Nounwind then
-         declare
-            Ok_Lbl  : constant String := Next_Label (Ctx.E, "ok");
-            Hdl_Lbl : constant String := Active_Handler_Label (Ctx);
-         begin
+      declare
+         Is_NW   : constant Boolean := Nounwind or else Pir_Emit.Is_Nounwind_Sym (Ctx.E, Func_Sym);
+         NW_Flag : constant String := A83_Strings.Sel_Str (Is_NW, " [nounwind]", "");
+      begin
+         if Has_Active_Handler (Ctx) and then not Is_NW then
+            declare
+               Ok_Lbl  : constant String := Next_Label (Ctx.E, "ok");
+               Hdl_Lbl : constant String := Active_Handler_Label (Ctx);
+            begin
+               if Ret_Type'Length = 0 or else Ret_Type = "void" then
+                  Emit_Term (Ctx.E,
+                    "invoke " & Func_Sym & "(" & Args_Str & "), then " & Ok_Lbl &
+                    ", unwind " & Hdl_Lbl & "(exn)");
+                  Emit_Label (Ctx.E, Ok_Lbl);
+               else
+                  declare
+                     R : constant String := Next_Reg (Ctx.E, "rv");
+                  begin
+                     Emit_Term (Ctx.E,
+                       "invoke " & Func_Sym & "(" & Args_Str & "), then " & Ok_Lbl &
+                       "(ret), unwind " & Hdl_Lbl & "(exn)");
+                     Emit_Label (Ctx.E, Ok_Lbl, R & ": " & Ret_Type);
+                     Res_Reg := To_Unbounded_String (R);
+                  end;
+               end if;
+            end;
+         else
             if Ret_Type'Length = 0 or else Ret_Type = "void" then
-               Emit_Term (Ctx.E,
-                 "invoke " & Func_Sym & "(" & Args_Str & "), then " & Ok_Lbl &
-                 ", unwind " & Hdl_Lbl & "(exn)");
-               Emit_Label (Ctx.E, Ok_Lbl);
+               Emit_Inst (Ctx.E, "call " & Func_Sym & "(" & Args_Str & ")" & NW_Flag);
             else
                declare
                   R : constant String := Next_Reg (Ctx.E, "rv");
                begin
-                  Emit_Term (Ctx.E,
-                    "invoke " & Func_Sym & "(" & Args_Str & "), then " & Ok_Lbl &
-                    "(ret), unwind " & Hdl_Lbl & "(exn)");
-                  Emit_Label (Ctx.E, Ok_Lbl, R & ": " & Ret_Type);
+                  Emit_Inst (Ctx.E, R & " = call " & Func_Sym & "(" & Args_Str & ")" & NW_Flag);
                   Res_Reg := To_Unbounded_String (R);
                end;
             end if;
-         end;
-      else
-         if Ret_Type'Length = 0 or else Ret_Type = "void" then
-            Emit_Inst (Ctx.E, "call " & Func_Sym & "(" & Args_Str & ")");
-         else
-            declare
-               R : constant String := Next_Reg (Ctx.E, "rv");
-            begin
-               Emit_Inst (Ctx.E, R & " = call " & Func_Sym & "(" & Args_Str & ")");
-               Res_Reg := To_Unbounded_String (R);
-            end;
          end if;
-      end if;
+      end;
    end Emit_Call_Or_Invoke;
 
    function Record_Has_Default_Discs (Ctx : Context; Raw_T : TREE) return Boolean is

@@ -4,6 +4,7 @@
  */
 
 #include "lower/lower.h"
+#include "common/symset.h"
 #include "opt/opt.h"
 #include "target/target.h"
 
@@ -1571,42 +1572,49 @@ static bool tailcall_is_native_eligible(const PirModule *mod, const PirTargetSpe
         fn->cabi_ret.kind != PIR_CABI_RET_NONE) {
         return false;
     }
-    if ((fn->attrs & (PIR_FATTR_RET_SIGNEXT | PIR_FATTR_RET_ZEROEXT)) != 0u) {
-        return false;
-    }
 
+    const uint32_t ret_ext_mask = PIR_FATTR_RET_SIGNEXT | PIR_FATTR_RET_ZEROEXT;
+    uint32_t fn_ret_ext = fn->attrs & ret_ext_mask;
+
+    PirCallingConv callee_cc = PIR_CC_C;
     bool callee_variadic = false;
     uint32_t callee_attrs = 0u;
     PirCabiRetInfo callee_cabi_ret;
     memset(&callee_cabi_ret, 0, sizeof(callee_cabi_ret));
     const PirParamDecl *callee_params = NULL;
     uint32_t callee_param_count = 0u;
+    const PirFunction *direct_cfn = NULL;
 
     if (ins->op == PIR_OP_TAILCALL) {
+        if (ins->operand_count >= 1u && ins->operands[0].kind == PIR_OPER_SYM &&
+            ins->operands[0].u.sym.id < mod->funcs.len) {
+            direct_cfn = &mod->funcs.data[ins->operands[0].u.sym.id];
+        }
         if (ins->sig_id < mod->sigs.len) {
             const PirSigDef *csig = &mod->sigs.data[ins->sig_id];
+            callee_cc          = csig->cc;
             callee_variadic    = csig->is_variadic;
             callee_attrs       = csig->attrs;
             callee_cabi_ret    = csig->cabi_ret;
             callee_params      = csig->params;
             callee_param_count = csig->param_count;
         } else {
-            if (ins->operand_count < 1u || ins->operands[0].kind != PIR_OPER_SYM ||
-                ins->operands[0].u.sym.id >= mod->funcs.len) {
+            if (!direct_cfn) {
                 return false;
             }
-            const PirFunction *cfn = &mod->funcs.data[ins->operands[0].u.sym.id];
-            callee_variadic    = cfn->is_variadic;
-            callee_attrs       = cfn->attrs;
-            callee_cabi_ret    = cfn->cabi_ret;
-            callee_params      = cfn->params;
-            callee_param_count = cfn->param_count;
+            callee_cc          = direct_cfn->cc;
+            callee_variadic    = direct_cfn->is_variadic;
+            callee_attrs       = direct_cfn->attrs;
+            callee_cabi_ret    = direct_cfn->cabi_ret;
+            callee_params      = direct_cfn->params;
+            callee_param_count = direct_cfn->param_count;
         }
     } else if (ins->op == PIR_OP_TAILCALL_INDIRECT) {
         if (ins->sig_id >= mod->sigs.len) {
             return false;
         }
         const PirSigDef *csig = &mod->sigs.data[ins->sig_id];
+        callee_cc          = csig->cc;
         callee_variadic    = csig->is_variadic;
         callee_attrs       = csig->attrs;
         callee_cabi_ret    = csig->cabi_ret;
@@ -1616,10 +1624,17 @@ static bool tailcall_is_native_eligible(const PirModule *mod, const PirTargetSpe
         return false;
     }
 
-    if (callee_variadic || callee_cabi_ret.kind != PIR_CABI_RET_NONE) {
+    if (callee_cc != PIR_CC_INTERNAL || callee_variadic ||
+        callee_cabi_ret.kind != PIR_CABI_RET_NONE) {
         return false;
     }
-    if ((callee_attrs & (PIR_FATTR_RET_SIGNEXT | PIR_FATTR_RET_ZEROEXT)) != 0u) {
+    /* Return signext/zeroext is native-eligible iff caller and callee share the exact
+     * same extension contract (callee's own ret performs the matching extension). */
+    if ((callee_attrs & ret_ext_mask) != fn_ret_ext) {
+        return false;
+    }
+    if (direct_cfn != NULL && ins->sig_id < mod->sigs.len &&
+        (direct_cfn->attrs & ret_ext_mask) != fn_ret_ext) {
         return false;
     }
     for (uint32_t p = 0u; p < callee_param_count; ++p) {
@@ -1643,6 +1658,7 @@ static bool tailcall_is_native_eligible(const PirModule *mod, const PirTargetSpe
     for (uint32_t k = 0u; k < nargs; ++k) {
         const PirOperand *op = &ins->operands[1u + k];
         if (op->call_byval_size > 0u || op->call_force_stack ||
+            (op->call_attrs & (PIR_PATTR_SIGNEXT | PIR_PATTR_ZEROEXT)) != 0u ||
             !multiret_type_is_native_lir(target, op->type)) {
             args_ok = false;
             break;
@@ -1707,10 +1723,586 @@ static bool tailcall_is_native_eligible(const PirModule *mod, const PirTargetSpe
     return in_ok && out_stack <= in_stack;
 }
 
-/* Pass 4.3: Lower non-native tailcalls to call + ret so narrow/unsupported targets
- * and stack-argument tailcalls work identically everywhere with zero extra backend code. */
-static bool pir_lower_tailcalls(PirModule *mod, const PirTargetSpec *target, PirDiag *diag) {
+static bool tailcall_sym_is_weak_alias(const PirModule *mod, const char *name) {
+    if (!name) return false;
+    for (uint32_t i = 0u; i < mod->aliases.len; ++i) {
+        const PirAlias *al = &mod->aliases.data[i];
+        if (al->linkage == PIR_LINK_WEAK && al->name && strcmp(al->name, name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Return true if `fn` has an accumulator self-tail-call (`call @fn; add/mul; ret`)
+ * so sibling tailcall promotion will not trigger `acc_conflict` in simplify_cfg's
+ * self-TCO pass. */
+static bool fn_has_acc_self_tail_call(const PirFunction *fn) {
+    if (!fn->name || fn->ret_type.kind != PIR_TYPE_SCALAR ||
+        !pir_scalar_is_int(fn->ret_type.u.scalar) ||
+        fn->ret_type.u.scalar == PIR_SCALAR_I128 ||
+        pir_fn_ret_count(fn) != 1u) {
+        return false;
+    }
+    for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+        const PirBlock *blk = &fn->blocks.data[b];
+        if (blk->insts.len < 3u) continue;
+        uint32_t term_pos = blk->insts.len - 1u;
+        uint32_t comb_pos = pir_block_prev_non_dbg(fn, blk, term_pos);
+        if (comb_pos == UINT32_MAX) continue;
+        uint32_t call_pos = pir_block_prev_non_dbg(fn, blk, comb_pos);
+        if (call_pos == UINT32_MAX) continue;
+        const PirInst *term = &fn->insts.data[blk->insts.data[term_pos]];
+        const PirInst *comb = &fn->insts.data[blk->insts.data[comb_pos]];
+        const PirInst *call = &fn->insts.data[blk->insts.data[call_pos]];
+        if (term->op != PIR_OP_RET || term->operand_count != 1u ||
+            term->operands[0].kind != PIR_OPER_VAL ||
+            term->operands[0].u.val != comb->results[0]) {
+            continue;
+        }
+        if ((comb->op != PIR_OP_ADD && comb->op != PIR_OP_MUL) ||
+            !pir_type_eq(comb->ty, fn->ret_type) ||
+            (comb->flags & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) != 0u ||
+            comb->operand_count != 2u || comb->results[1] != PIR_INVALID_ID) {
+            continue;
+        }
+        if (call->op == PIR_OP_CALL && call->sig_id == PIR_INVALID_ID &&
+            call->unwind_lpad_id == 0u &&
+            call->operand_count == 1u + fn->param_count &&
+            call->operands[0].kind == PIR_OPER_SYM &&
+            call->operands[0].u.sym.name != NULL &&
+            strcmp(call->operands[0].u.sym.name, fn->name) == 0 &&
+            call->results[0] != PIR_INVALID_ID &&
+            call->results[1] == PIR_INVALID_ID) {
+            PirValueId cr = call->results[0];
+            bool op0 = (comb->operands[0].kind == PIR_OPER_VAL && comb->operands[0].u.val == cr);
+            bool op1 = (comb->operands[1].kind == PIR_OPER_VAL && comb->operands[1].u.val == cr);
+            if (op0 != op1) return true;
+        }
+    }
+    return false;
+}
+
+static bool fn_is_self_tco_loop_eligible(const PirFunction *fn, bool has_any_alloca) {
+    if (has_any_alloca || fn->is_variadic || fn->linkage == PIR_LINK_WEAK ||
+        fn->cabi_ret.kind != PIR_CABI_RET_NONE || pir_fn_ret_count(fn) > 1u ||
+        !fn->name || fn->param_count > 6u) {
+        return false;
+    }
+    for (uint32_t k = 0u; k < fn->param_count; ++k) {
+        if (fn->params[k].abi_byval_size > 0u) return false;
+    }
+    return true;
+}
+
+static bool inst_is_noop_val_forward(const PirInst *ins) {
+    if (ins->results[0] == PIR_INVALID_ID || ins->results[1] != PIR_INVALID_ID ||
+        ins->operand_count != 1u || ins->operands[0].kind != PIR_OPER_VAL) {
+        return false;
+    }
+    return ins->op == PIR_OP_COPY ||
+           (ins->op == PIR_OP_BITCAST && pir_type_eq(ins->ty, ins->operands[0].type));
+}
+
+/* Match a tail-position `call` / `call_indirect` immediately before `ret` or a
+ * single-hop `jmp ret_blk(%res)` trampoline (ignoring dbg_* and single-use no-op
+ * copy / identical-type bitcast of the call result(s)). */
+static bool match_sibling_tail_call_block(const PirFunction *fn, const PirBlock *blk,
+                                          uint32_t fn_rc, const uint32_t *use_counts,
+                                          uint32_t uc_nvals, uint32_t *out_call_pos) {
+    if (blk->insts.len < 2u || fn_rc > 16u) return false;
+    uint32_t term_pos = blk->insts.len - 1u;
+    const PirInst *term = &fn->insts.data[blk->insts.data[term_pos]];
+    PirValueId ret_vals[16];
+
+    if (term->op == PIR_OP_RET) {
+        if (term->operand_count != fn_rc) return false;
+        for (uint32_t r = 0u; r < fn_rc; ++r) {
+            if (term->operands[r].kind != PIR_OPER_VAL) return false;
+            ret_vals[r] = term->operands[r].u.val;
+        }
+    } else if (term->op == PIR_OP_JMP) {
+        PirBlockId dst = term->targets[0].target;
+        if (dst >= fn->blocks.len) return false;
+        const PirBlock *rblk = &fn->blocks.data[dst];
+        if (rblk == blk || rblk->insts.len == 0u ||
+            pir_block_non_dbg_count(fn, rblk) != 1u) {
+            return false;
+        }
+        const PirInst *rterm = &fn->insts.data[rblk->insts.data[rblk->insts.len - 1u]];
+        if (rterm->op != PIR_OP_RET || rterm->operand_count != fn_rc) return false;
+        if (fn_rc == 0u) {
+            if (rblk->params.len != 0u || term->targets[0].arg_count != 0u) return false;
+        } else {
+            for (uint32_t r = 0u; r < fn_rc; ++r) {
+                if (rterm->operands[r].kind != PIR_OPER_VAL) return false;
+                PirValueId rv = rterm->operands[r].u.val;
+                uint32_t pi = UINT32_MAX;
+                for (uint32_t k = 0u; k < rblk->params.len; ++k) {
+                    if (rblk->params.data[k] == rv) {
+                        pi = k;
+                        break;
+                    }
+                }
+                if (pi == UINT32_MAX || pi >= term->targets[0].arg_count ||
+                    term->targets[0].args[pi].kind != PIR_OPER_VAL) {
+                    return false;
+                }
+                ret_vals[r] = term->targets[0].args[pi].u.val;
+            }
+        }
+    } else {
+        return false;
+    }
+
+    uint32_t pos = term_pos;
+    while (pos > 0u) {
+        pos--;
+        const PirInst *ins = &fn->insts.data[blk->insts.data[pos]];
+        if (pir_inst_is_dbg(ins)) continue;
+        if (fn_rc > 0u && inst_is_noop_val_forward(ins)) {
+            PirValueId res_v = ins->results[0];
+            uint32_t matched = UINT32_MAX;
+            for (uint32_t r = 0u; r < fn_rc; ++r) {
+                if (ret_vals[r] == res_v) {
+                    matched = r;
+                    break;
+                }
+            }
+            if (matched != UINT32_MAX && res_v < uc_nvals && use_counts[res_v] == 1u) {
+                ret_vals[matched] = ins->operands[0].u.val;
+                continue;
+            }
+            return false;
+        }
+        if (ins->op != PIR_OP_CALL && ins->op != PIR_OP_CALL_INDIRECT) {
+            return false;
+        }
+        if (pir_inst_result_count(ins) != fn_rc) {
+            return false;
+        }
+        for (uint32_t r = 0u; r < fn_rc; ++r) {
+            PirValueId cr = pir_inst_result(ins, r);
+            if (cr == PIR_INVALID_ID || cr != ret_vals[r] ||
+                cr >= uc_nvals || use_counts[cr] != 1u) {
+                return false;
+            }
+        }
+        *out_call_pos = pos;
+        return true;
+    }
+    return false;
+}
+
+/* Promote eligible tail-position `call` / `call_indirect` to native `tailcall` /
+ * `tailcall_indirect` at -O2+ on targets with native tailcall support (ARM64, x86-64).
+ * Preserves inliner profitability (never blocks inlining of inlineable callers/callees)
+ * and simplify_cfg's self-tail-recursion loopification & accumulator TCO. */
+static void pir_promote_sibling_tailcalls(PirModule *mod, const PirTargetSpec *target) {
+    uint32_t nfuncs = mod->funcs.len;
+    if (nfuncs == 0u || !target || !target->caps.has_tailcall) return;
+
+    /* 1. Build deterministic call graph + SCC cycle / call-count / addr-taken metadata. */
+    uint32_t *call_counts   = (uint32_t *)calloc(nfuncs, sizeof(uint32_t));
+    bool     *is_addr_taken = (bool *)calloc(nfuncs, sizeof(bool));
+    bool     *in_scc_cycle  = (bool *)calloc(nfuncs, sizeof(bool));
+    uint32_t *head          = (uint32_t *)calloc((size_t)nfuncs + 1u, sizeof(uint32_t));
+    if (!call_counts || !is_addr_taken || !in_scc_cycle || !head) abort();
+
+    if (mod->globals.len > 0u || mod->aliases.len > 0u) {
+        PirSymMap fn_map;
+        pir_symmap_init(&fn_map, nfuncs + 1u);
+        for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
+            if (mod->funcs.data[fi].name) {
+                pir_symmap_put_if_absent(&fn_map, mod->funcs.data[fi].name, fi);
+            }
+        }
+        for (uint32_t ai = 0u; ai < mod->aliases.len; ++ai) {
+            const PirAlias *al = &mod->aliases.data[ai];
+            uint32_t fid = 0u;
+            if (al->target && pir_symmap_get(&fn_map, al->target, &fid) && fid < nfuncs) {
+                is_addr_taken[fid] = true;
+            }
+        }
+        for (uint32_t gi = 0u; gi < mod->globals.len; ++gi) {
+            const PirGlobal *g = &mod->globals.data[gi];
+            for (uint32_t k = 0u; k < g->item_count; ++k) {
+                const PirGlobalItem *it = &g->items[k];
+                if ((it->kind == PIR_GITEM_RELOC || it->kind == PIR_GITEM_REL32) &&
+                    it->sym_name != NULL) {
+                    const char *canon = pir_mod_resolve_alias_name(mod, it->sym_name);
+                    uint32_t fid = 0u;
+                    if (canon && pir_symmap_get(&fn_map, canon, &fid) && fid < nfuncs) {
+                        is_addr_taken[fid] = true;
+                    }
+                }
+            }
+        }
+        pir_symmap_destroy(&fn_map);
+    }
+
+    uint32_t total_edges = 0u;
+    for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
+        const PirFunction *fn = &mod->funcs.data[fi];
+        head[fi] = total_edges;
+        if (!fn->is_defined || fn->naked_asm != NULL) continue;
+        for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+            const PirBlock *blk = &fn->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+                bool is_direct = (ins->op == PIR_OP_CALL || ins->op == PIR_OP_TAILCALL ||
+                                  ins->op == PIR_OP_INVOKE);
+                if (is_direct && ins->operand_count >= 1u &&
+                    ins->operands[0].kind == PIR_OPER_SYM &&
+                    ins->operands[0].u.sym.is_func &&
+                    ins->operands[0].u.sym.id < nfuncs) {
+                    uint32_t cid = ins->operands[0].u.sym.id;
+                    call_counts[cid]++;
+                    total_edges++;
+                }
+                uint32_t start_op = is_direct ? 1u : 0u;
+                for (uint32_t k = start_op; k < ins->operand_count; ++k) {
+                    if (ins->operands[k].kind == PIR_OPER_SYM &&
+                        ins->operands[k].u.sym.is_func &&
+                        ins->operands[k].u.sym.id < nfuncs) {
+                        is_addr_taken[ins->operands[k].u.sym.id] = true;
+                    }
+                }
+                uint32_t nt = pir_inst_target_count(ins);
+                for (uint32_t ti = 0u; ti < nt; ++ti) {
+                    const PirBranchTarget *bt = pir_inst_target_const(ins, ti);
+                    for (uint32_t k = 0u; k < bt->arg_count; ++k) {
+                        if (bt->args[k].kind == PIR_OPER_SYM &&
+                            bt->args[k].u.sym.is_func &&
+                            bt->args[k].u.sym.id < nfuncs) {
+                            is_addr_taken[bt->args[k].u.sym.id] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    head[nfuncs] = total_edges;
+
+    uint32_t *edges = total_edges > 0u
+                      ? (uint32_t *)malloc((size_t)total_edges * sizeof(uint32_t))
+                      : NULL;
+    if (total_edges > 0u && !edges) abort();
+    for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
+        const PirFunction *fn = &mod->funcs.data[fi];
+        if (!fn->is_defined || fn->naked_asm != NULL) continue;
+        uint32_t cur = head[fi];
+        for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+            const PirBlock *blk = &fn->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+                bool is_direct = (ins->op == PIR_OP_CALL || ins->op == PIR_OP_TAILCALL ||
+                                  ins->op == PIR_OP_INVOKE);
+                if (is_direct && ins->operand_count >= 1u &&
+                    ins->operands[0].kind == PIR_OPER_SYM &&
+                    ins->operands[0].u.sym.is_func &&
+                    ins->operands[0].u.sym.id < nfuncs) {
+                    edges[cur++] = ins->operands[0].u.sym.id;
+                }
+            }
+        }
+    }
+
+    /* Iterative Tarjan SCC over 0..nfuncs-1 (deterministic, zero recursion). */
+    uint32_t *dfn        = (uint32_t *)calloc(nfuncs, sizeof(uint32_t));
+    uint32_t *low        = (uint32_t *)calloc(nfuncs, sizeof(uint32_t));
+    uint32_t *edge_cur   = (uint32_t *)calloc(nfuncs, sizeof(uint32_t));
+    uint32_t *call_stk   = (uint32_t *)malloc((size_t)nfuncs * sizeof(uint32_t));
+    uint32_t *tarjan_stk = (uint32_t *)malloc((size_t)nfuncs * sizeof(uint32_t));
+    bool     *on_stk     = (bool *)calloc(nfuncs, sizeof(bool));
+    if (!dfn || !low || !edge_cur || !call_stk || !tarjan_stk || !on_stk) abort();
+
+    uint32_t timer = 0u;
+    uint32_t tsp   = 0u;
+    for (uint32_t start = 0u; start < nfuncs; ++start) {
+        if (dfn[start] != 0u) continue;
+        uint32_t csp = 0u;
+        dfn[start] = low[start] = ++timer;
+        tarjan_stk[tsp++] = start;
+        on_stk[start]     = true;
+        edge_cur[start]   = head[start];
+        call_stk[csp++]   = start;
+        while (csp > 0u) {
+            uint32_t u = call_stk[csp - 1u];
+            if (edge_cur[u] < head[u + 1u]) {
+                uint32_t v = edges[edge_cur[u]++];
+                if (dfn[v] == 0u) {
+                    dfn[v] = low[v] = ++timer;
+                    tarjan_stk[tsp++] = v;
+                    on_stk[v]         = true;
+                    edge_cur[v]       = head[v];
+                    call_stk[csp++]   = v;
+                } else if (on_stk[v] && dfn[v] < low[u]) {
+                    low[u] = dfn[v];
+                }
+            } else {
+                csp--;
+                if (csp > 0u) {
+                    uint32_t p = call_stk[csp - 1u];
+                    if (low[u] < low[p]) low[p] = low[u];
+                }
+                if (low[u] == dfn[u]) {
+                    uint32_t scc_start = tsp;
+                    for (;;) {
+                        uint32_t w = tarjan_stk[--tsp];
+                        on_stk[w] = false;
+                        if (w == u) break;
+                    }
+                    uint32_t scc_sz = scc_start - tsp;
+                    if (scc_sz >= 2u) {
+                        for (uint32_t k = tsp; k < scc_start; ++k) {
+                            in_scc_cycle[tarjan_stk[k]] = true;
+                        }
+                    } else {
+                        for (uint32_t e = head[u]; e < head[u + 1u]; ++e) {
+                            if (edges[e] == u) {
+                                in_scc_cycle[u] = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    free(on_stk);
+    free(tarjan_stk);
+    free(call_stk);
+    free(edge_cur);
+    free(low);
+    free(dfn);
+    free(edges);
+    free(head);
+
+    PirType tvoid = pir_type_scalar(PIR_SCALAR_VOID);
+
+    /* 2. Inspect each eligible function and promote safe tail-position sibling calls. */
+    for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
+        PirFunction *fn = &mod->funcs.data[fi];
+        if (!fn->is_defined || fn->naked_asm != NULL ||
+            (fn->attrs & (PIR_FATTR_NAKED | PIR_FATTR_RETURNS_TWICE)) != 0u ||
+            fn->is_variadic || fn->cabi_ret.kind != PIR_CABI_RET_NONE) {
+            continue;
+        }
+        uint32_t fn_rc = pir_fn_ret_count(fn);
+        if (fn_rc > 16u) continue;
+
+        /* Do not introduce PIR_OP_TAILCALL into callers that inline.c would profitably
+         * inline into their own callers (inline.c rejects callees containing tailcalls). */
+        bool caller_non_inlinable =
+            ((fn->attrs & PIR_FATTR_NOINLINE) != 0u) ||
+            in_scc_cycle[fi] ||
+            (fn->linkage == PIR_LINK_WEAK) ||
+            (fn->name != NULL && strcmp(fn->name, "main") == 0) ||
+            (call_counts[fi] == 0u &&
+             (fn->linkage == PIR_LINK_EXPORT || fn->linkage == PIR_LINK_HIDDEN ||
+              is_addr_taken[fi])) ||
+            (fn->insts.len > 128u && (fn->attrs & PIR_FATTR_INLINE) == 0u &&
+             !(fn->linkage == PIR_LINK_INTERNAL && call_counts[fi] == 1u && !is_addr_taken[fi]));
+        if (!caller_non_inlinable) continue;
+
+        bool has_cand_call = false;
+        bool has_dyn_or_va = false;
+        bool has_any_alloca = false;
+        for (uint32_t b = 0u; b < fn->blocks.len && !has_dyn_or_va; ++b) {
+            const PirBlock *blk = &fn->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                PirOpcode op = fn->insts.data[blk->insts.data[j]].op;
+                if (op == PIR_OP_CALL || op == PIR_OP_CALL_INDIRECT) has_cand_call = true;
+                if (op == PIR_OP_ALLOCA_PTR) has_any_alloca = true;
+                if (op == PIR_OP_ALLOCA_DYN || op == PIR_OP_STACKSAVE ||
+                    op == PIR_OP_STACKRESTORE || op == PIR_OP_VA_START) {
+                    has_dyn_or_va = true;
+                    break;
+                }
+            }
+        }
+        if (!has_cand_call || has_dyn_or_va) continue;
+        if (pir_fn_has_returns_twice(mod, fn)) continue;
+        if (fn_has_acc_self_tail_call(fn)) continue;
+
+        /* Caller stack frame is torn down before a native tail jump; skip if any
+         * stack alloca can escape to callees or memory. */
+        if (has_any_alloca) {
+            bool *non_esc = pir_fn_find_nonescaping_allocas(mod, fn, true, NULL, NULL, NULL);
+            bool has_escaping = false;
+            for (uint32_t b = 0u; b < fn->blocks.len && !has_escaping; ++b) {
+                const PirBlock *blk = &fn->blocks.data[b];
+                for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                    PirInstId iid = blk->insts.data[j];
+                    if (fn->insts.data[iid].op == PIR_OP_ALLOCA_PTR && !non_esc[iid]) {
+                        has_escaping = true;
+                        break;
+                    }
+                }
+            }
+            free(non_esc);
+            if (has_escaping) continue;
+        }
+
+        uint32_t uc_nvals = fn->values.len;
+        uint32_t *use_counts = pir_fn_build_use_counts(fn);
+        bool self_loop_ok = fn_is_self_tco_loop_eligible(fn, has_any_alloca);
+        bool fn_changed = false;
+
+        for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+            PirBlock *blk = &fn->blocks.data[b];
+            uint32_t call_pos = 0u;
+            if (!match_sibling_tail_call_block(fn, blk, fn_rc, use_counts, uc_nvals, &call_pos)) {
+                continue;
+            }
+            PirInstId call_iid = blk->insts.data[call_pos];
+            const PirInst *call = &fn->insts.data[call_iid];
+            if (call->unwind_lpad_id != 0u ||
+                (call->flags & ~(uint32_t)PIR_FLAG_NOUNWIND) != 0u ||
+                pir_call_is_returns_twice(mod, call)) {
+                continue;
+            }
+
+            PirCallingConv callee_cc = PIR_CC_C;
+            bool callee_va = false;
+            PirType callee_ret_type = tvoid;
+            const PirType *callee_ret_types = NULL;
+            uint32_t callee_ret_count = 0u;
+
+            if (call->op == PIR_OP_CALL) {
+                if (call->operand_count < 1u || call->operands[0].kind != PIR_OPER_SYM ||
+                    !call->operands[0].u.sym.is_func ||
+                    call->operands[0].u.sym.offset != 0 ||
+                    call->operands[0].u.sym.id >= nfuncs) {
+                    continue;
+                }
+                if (tailcall_sym_is_weak_alias(mod, call->operands[0].u.sym.name)) {
+                    continue;
+                }
+                uint32_t cid = call->operands[0].u.sym.id;
+                const PirFunction *cfn = &mod->funcs.data[cid];
+                if (cfn->is_weak_extern) continue;
+
+                if (call->sig_id != PIR_INVALID_ID) {
+                    if (call->sig_id >= mod->sigs.len) continue;
+                    const PirSigDef *csig = &mod->sigs.data[call->sig_id];
+                    if (csig->cc != cfn->cc) continue;
+                    callee_cc        = csig->cc;
+                    callee_va        = csig->is_variadic;
+                    callee_ret_type  = csig->ret_type;
+                    callee_ret_types = csig->ret_types;
+                    callee_ret_count = csig->ret_count;
+                } else {
+                    callee_cc        = cfn->cc;
+                    callee_va        = cfn->is_variadic;
+                    callee_ret_type  = cfn->ret_type;
+                    callee_ret_types = cfn->ret_types;
+                    callee_ret_count = cfn->ret_count;
+                }
+
+                /* Let simplify_cfg turn loop-eligible self-tail-recursion into a loop. */
+                if (cid == fi && call->sig_id == PIR_INVALID_ID && self_loop_ok) {
+                    continue;
+                }
+
+                /* Preserve inlining of inlineable callees into `fn`. */
+                bool callee_non_inlinable =
+                    (!cfn->is_defined) ||
+                    ((cfn->attrs & PIR_FATTR_NOINLINE) != 0u) ||
+                    (cfn->linkage == PIR_LINK_WEAK) ||
+                    in_scc_cycle[cid] ||
+                    (cid == fi) ||
+                    (call->sig_id != PIR_INVALID_ID) ||
+                    (cfn->insts.len > 128u && (cfn->attrs & PIR_FATTR_INLINE) == 0u &&
+                     !(cfn->linkage == PIR_LINK_INTERNAL && call_counts[cid] == 1u &&
+                       !is_addr_taken[cid]));
+                if (!callee_non_inlinable) continue;
+            } else {
+                if (call->operand_count < 1u || call->sig_id >= mod->sigs.len) continue;
+                /* If callee ptr is a direct `addr @fn` of an inlineable function, leave it
+                 * for GVN devirtualization + inlining. */
+                if (call->operands[0].kind == PIR_OPER_VAL &&
+                    call->operands[0].u.val < fn->values.len) {
+                    PirInstId did = fn->values.data[call->operands[0].u.val].def_inst;
+                    if (did != PIR_INVALID_ID) {
+                        const PirInst *fdef = &fn->insts.data[did];
+                        if (fdef->op == PIR_OP_ADDR && fdef->operand_count == 1u &&
+                            fdef->operands[0].kind == PIR_OPER_SYM &&
+                            fdef->operands[0].u.sym.is_func &&
+                            fdef->operands[0].u.sym.offset == 0 &&
+                            fdef->operands[0].u.sym.id < nfuncs) {
+                            uint32_t cid = fdef->operands[0].u.sym.id;
+                            const PirFunction *cfn = &mod->funcs.data[cid];
+                            bool devirt_non_inlinable =
+                                (!cfn->is_defined) ||
+                                ((cfn->attrs & PIR_FATTR_NOINLINE) != 0u) ||
+                                (cfn->linkage == PIR_LINK_WEAK) ||
+                                in_scc_cycle[cid] || (cid == fi);
+                            if (!devirt_non_inlinable) continue;
+                        }
+                    }
+                }
+                const PirSigDef *csig = &mod->sigs.data[call->sig_id];
+                callee_cc        = csig->cc;
+                callee_va        = csig->is_variadic;
+                callee_ret_type  = csig->ret_type;
+                callee_ret_types = csig->ret_types;
+                callee_ret_count = csig->ret_count;
+            }
+
+            /* Enforce exact PIR verifier tailcall compatibility rules. */
+            if (callee_cc != PIR_CC_INTERNAL || callee_va) continue;
+            uint32_t rcnt = pir_ret_list_count(callee_ret_type, callee_ret_count);
+            if (rcnt != fn_rc) continue;
+            bool ret_match = true;
+            for (uint32_t r = 0u; r < fn_rc; ++r) {
+                PirType crt = pir_ret_list_type(callee_ret_type, callee_ret_types, rcnt, r);
+                if (!pir_type_eq(crt, pir_fn_ret_type(fn, r))) {
+                    ret_match = false;
+                    break;
+                }
+            }
+            if (!ret_match) continue;
+
+            PirInst tc = *call;
+            tc.op            = (call->op == PIR_OP_CALL)
+                               ? PIR_OP_TAILCALL : PIR_OP_TAILCALL_INDIRECT;
+            tc.ty            = tvoid;
+            tc.results[0]    = PIR_INVALID_ID;
+            tc.results[1]    = PIR_INVALID_ID;
+            tc.extra_results = NULL;
+            tc.result_count  = 0u;
+
+            if (!tailcall_is_native_eligible(mod, target, fn, false, &tc)) {
+                continue;
+            }
+
+            blk->insts.len = call_pos;
+            pir_fn_append_inst(fn, &blk->insts, tc);
+            fn_changed = true;
+        }
+
+        free(use_counts);
+        if (fn_changed) {
+            pir_fn_sanitize_dbg_refs(fn);
+        }
+    }
+
+    free(in_scc_cycle);
+    free(is_addr_taken);
+    free(call_counts);
+}
+
+/* Pass 4.3: Promote eligible sibling tailcalls at -O2+ and lower non-native tailcalls
+ * to call + ret so narrow/unsupported targets and stack-argument tailcalls work
+ * identically everywhere with zero extra backend code. */
+static bool pir_lower_tailcalls(PirModule *mod, const PirTargetSpec *target,
+                                int opt_level, PirDiag *diag) {
     (void)diag;
+    if (opt_level >= 2 && target->caps.has_tailcall) {
+        pir_promote_sibling_tailcalls(mod, target);
+    }
     PirType tvoid = pir_type_scalar(PIR_SCALAR_VOID);
     for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
         PirFunction *fn = &mod->funcs.data[fi];
@@ -1719,7 +2311,8 @@ static bool pir_lower_tailcalls(PirModule *mod, const PirTargetSpec *target, Pir
         for (uint32_t i = 0u; i < fn->insts.len; ++i) {
             PirOpcode op = fn->insts.data[i].op;
             if (op == PIR_OP_TAILCALL || op == PIR_OP_TAILCALL_INDIRECT) has_tc = true;
-            if (op == PIR_OP_ALLOCA_DYN || op == PIR_OP_STACKSAVE) has_dyn = true;
+            if (op == PIR_OP_ALLOCA_DYN || op == PIR_OP_STACKSAVE ||
+                op == PIR_OP_STACKRESTORE) has_dyn = true;
         }
         if (!has_tc) continue;
         uint32_t fn_rc = pir_fn_ret_count(fn);
@@ -1799,7 +2392,7 @@ bool pir_lower_module_ex(PirModule *mod, const PirTargetSpec *target, int opt_le
     if (!pir_lower_multiret(mod, target, diag))   return false;
     if (!maybe_verify(mod, PIR_VERIFY_MID, target, diag)) return false;
 
-    if (!pir_lower_tailcalls(mod, target, diag))     return false;
+    if (!pir_lower_tailcalls(mod, target, opt_level, diag)) return false;
     if (!maybe_verify(mod, PIR_VERIFY_MID, target, diag)) return false;
 
     if (!pir_lower_universal_ops(mod, target, diag)) return false;

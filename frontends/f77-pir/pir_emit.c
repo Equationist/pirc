@@ -1744,8 +1744,9 @@ static PirVal emit_iptr_expr(expptr e) {
             const char *mnem = (op == OPPLUS) ? "add"
                              : (op == OPMINUS) ? "sub"
                              : (op == OPSTAR) ? "mul" : "shl";
+            const char *ovf_flag = (op == OPLSHIFT) ? "" : " [unsafe_s]";
             ensure_block_open();
-            fprintf(P.out, "    %s = %s.iptr %s, %s\n", r.text, mnem, lv.text, rv.text);
+            fprintf(P.out, "    %s = %s.iptr %s, %s%s\n", r.text, mnem, lv.text, rv.text, ovf_flag);
             return r;
         }
     }
@@ -1821,7 +1822,7 @@ static PirVal emit_ptr_offset_scaled(PirVal base, expptr e, long scale) {
             while (tmp > 1) { tmp >>= 1; sh++; }
             fprintf(P.out, "    %s = shl.iptr %s, %d\n", scaled.text, offv.text, sh);
         } else {
-            fprintf(P.out, "    %s = mul.iptr %s, %ld\n", scaled.text, offv.text, scale);
+            fprintf(P.out, "    %s = mul.iptr %s, %ld [unsafe_s]\n", scaled.text, offv.text, scale);
         }
         offv = scaled;
     }
@@ -2646,7 +2647,7 @@ static PirVal emit_compound_assign(Exprp e) {
             ensure_block_open();
             if (elem_sz != 1) {
                 bytes = new_tmp_val("iptr");
-                fprintf(P.out, "    %s = mul.iptr %s, %ld\n", bytes.text, off.text, elem_sz);
+                fprintf(P.out, "    %s = mul.iptr %s, %ld [unsafe_s]\n", bytes.text, off.text, elem_sz);
             } else {
                 bytes = off;
             }
@@ -2691,17 +2692,22 @@ static PirVal emit_compound_assign(Exprp e) {
         ensure_block_open();
         {
             const char *fp_flags = (is_fp && pir_fast_fp) ? " [fast]" : "";
+            const char *do_int_flags = (!is_fp && (strcmp(lty, "i32") == 0 || strcmp(lty, "i64") == 0))
+                                       ? " [unsafe_s]" : "";
             switch (op) {
                 case OPPLUSEQ:
                 case OPPREINC:
-                    fprintf(P.out, "    %s = %s.%s %s, %s%s\n", res.text, is_fp ? "fadd" : "add", lty, oldv.text, rv.text, fp_flags);
+                    fprintf(P.out, "    %s = %s.%s %s, %s%s\n", res.text, is_fp ? "fadd" : "add", lty, oldv.text, rv.text,
+                            is_fp ? fp_flags : do_int_flags);
                     break;
                 case OPMINUSEQ:
                 case OPPREDEC:
-                    fprintf(P.out, "    %s = %s.%s %s, %s%s\n", res.text, is_fp ? "fsub" : "sub", lty, oldv.text, rv.text, fp_flags);
+                    fprintf(P.out, "    %s = %s.%s %s, %s%s\n", res.text, is_fp ? "fsub" : "sub", lty, oldv.text, rv.text,
+                            is_fp ? fp_flags : do_int_flags);
                     break;
                 case OPSTAREQ:
-                    fprintf(P.out, "    %s = %s.%s %s, %s%s\n", res.text, is_fp ? "fmul" : "mul", lty, oldv.text, rv.text, fp_flags);
+                    fprintf(P.out, "    %s = %s.%s %s, %s%s\n", res.text, is_fp ? "fmul" : "mul", lty, oldv.text, rv.text,
+                            is_fp ? fp_flags : do_int_flags);
                     break;
                 case OPSLASHEQ:
                     fprintf(P.out, "    %s = %s.%s %s, %s%s\n", res.text, is_fp ? "fdiv" : "div_s", lty, oldv.text, rv.text, fp_flags);
@@ -3020,6 +3026,7 @@ static PirVal emit_rvalue(expptr e) {
                     const char *ty = common_arith_ty(lv.ty, rv.ty, ex->vtype);
                     int is_fp = pir_is_fp_ty(ty);
                     const char *mnem = NULL;
+                    const char *flags = "";
                     PirVal r;
 
                     lv = emit_cast(lv, ty);
@@ -3031,10 +3038,16 @@ static PirVal emit_rvalue(expptr e) {
                         case OPSLASH: mnem = is_fp ? "fdiv" : "div_s"; break;
                         case OPMOD:   mnem = "rem_s"; break;
                     }
+                    if (is_fp) {
+                        if (pir_fast_fp) flags = " [fast]";
+                    } else if ((op == OPPLUS || op == OPMINUS || op == OPSTAR) &&
+                               (strcmp(ty, "i32") == 0 || strcmp(ty, "i64") == 0 ||
+                                strcmp(ty, "iptr") == 0)) {
+                        flags = " [unsafe_s]";
+                    }
                     r = new_tmp_val(ty);
                     ensure_block_open();
-                    fprintf(P.out, "    %s = %s.%s %s, %s%s\n", r.text, mnem, ty, lv.text, rv.text,
-                            (is_fp && pir_fast_fp) ? " [fast]" : "");
+                    fprintf(P.out, "    %s = %s.%s %s, %s%s\n", r.text, mnem, ty, lv.text, rv.text, flags);
                     return r;
                 }
 

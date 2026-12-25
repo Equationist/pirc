@@ -528,11 +528,12 @@ static const ArchRegDesc DESC_ARM64 = {
     .fp_scratch = { A64_SCRATCH_FP0, A64_SCRATCH_FP1, A64_SCRATCH_FP2 },
     .addr_tmp_gp = A64_SCRATCH_GP1, .pcopy_cyc_gp = A64_SCRATCH_GP0, .pcopy_slot_gp = A64_SCRATCH_GP2,
     .pcopy_cyc_fp = A64_SCRATCH_FP2, .pcopy_slot_fp = A64_SCRATCH_FP1,
-    .imm_kind = IMM_LOAD_A64, .imm_op = MI_NOP, .fp_imm_kind = FP_IMM_G2F, .fp_imm_op = MI_NOP, .g2f_op = MI_A64_FMOV_G2F,
+    .imm_kind = IMM_LOAD_A64, .imm_op = MI_NOP, .fp_imm_kind = FP_IMM_G2F, .fp_imm_op = MI_A64_FMOV_IMM, .g2f_op = MI_A64_FMOV_G2F,
     .min_spill_size = 4u, .cs_fp_max_preserved_bytes = 8u,
     .direct_slot_disp_max = 15800u, .direct_fp_slot_disp_max = 15800u,
     .direct_subword_disp_max = 3700u, .slot_direct_flags = SLOT_DIR_NO_DYN_OVERALIGN,
-    .imm_remat_rule = REMAT_IMM_A64,
+    .imm_remat_rule = REMAT_IMM_A64, .sym_addr_remat_op = MI_A64_SYM_ADDR,
+    .allow_fp_imm_remat = true, .sym_addr_remat_use_max = 8u, .sym_addr_remat_cost2 = true,
     .preserve_hoisted_cost2_remat = true, .allow_cold_call_split = true
 };
 
@@ -613,7 +614,7 @@ static const ArchRegDesc DESC_RV32 = {
     .direct_slot_disp_max = 1800u, .direct_fp_slot_disp_max = 1800u, .prime_cs_prefix = 6u,
     .imm_remat_rule = REMAT_IMM_RV, .sym_addr_remat_op = MI_RV32_SYM_ADDR,
     .sym_addr_remat_use_max = 8u, .frame_addr_cost2_lim = 2000u,
-    .sym_addr_remat_cost2 = true, .preserve_hoisted_cost2_remat = true
+    .sym_addr_remat_cost2 = true, .preserve_hoisted_cost2_remat = true, .allow_cold_call_split = true
 };
 
 static const ArchRegDesc DESC_RV32EC = {
@@ -865,7 +866,7 @@ static const ArchRegDesc DESC_THUMB2 = {
     .slot_direct_flags = SLOT_DIR_NO_DYN_VA_255, .fp_alias_mode = FP_ALIAS_LOW16, .prime_cs_prefix = 4u,
     .imm_remat_rule = REMAT_IMM_T2, .sym_addr_remat_op = MI_T2_SYM_ADDR, .sym_addr_remat_off_max = 32767,
     .allow_fp_imm_remat = true, .sym_addr_remat_use_max = 4u, .frame_addr_cost2_lim = 1000u,
-    .sym_addr_remat_cost2 = true, .preserve_hoisted_cost2_remat = true
+    .sym_addr_remat_cost2 = true, .preserve_hoisted_cost2_remat = true, .allow_cold_call_split = true
 };
 
 static const ArchRegDesc DESC_ARM32 = {
@@ -1228,10 +1229,16 @@ typedef struct {
     LiveRange *ranges;
     uint32_t   len;
     uint32_t   cap;
+    uint32_t   start_pos;
+    uint32_t   end_pos;
+    uint32_t   seg_len;
+    uint32_t   max_bw;
     uint32_t   spill_weight;
+    uint64_t   spill_score;
     MPReg      assigned;
     bool       spilled;
     bool       cold_split; /* Allocated caller-saved reg; saved/reloaded around cold calls */
+    bool       is_global;  /* Live across block boundary or participates in MI_PCOPY */
     uint8_t    remat_cost; /* 0 = none, 1 = 1-insn cheap imm, 2 = 2-insn sym/frame addr */
 } LiveInterval;
 
@@ -1372,14 +1379,6 @@ static uint32_t iv_end(const LiveInterval *iv) {
     return iv->len > 0u ? iv->ranges[iv->len - 1u].end : 0u;
 }
 
-static bool iv_covers(const LiveInterval *iv, uint32_t pos) {
-    for (uint32_t i = 0u; i < iv->len; ++i) {
-        if (pos < iv->ranges[i].start) return false;
-        if (pos < iv->ranges[i].end)   return true;
-    }
-    return false;
-}
-
 /* First position >= 0 where intervals a and b intersect, or UINT32_MAX if disjoint. */
 static uint32_t iv_next_intersect(const LiveInterval *a, const LiveInterval *b) {
     uint32_t i = 0u, j = 0u;
@@ -1393,23 +1392,55 @@ static uint32_t iv_next_intersect(const LiveInterval *a, const LiveInterval *b) 
     return UINT32_MAX;
 }
 
-/* Same as iv_next_intersect, advancing monotonic cursor *b_cursor past b-ranges <= a->ranges[0].start. */
-static uint32_t iv_next_intersect_from(const LiveInterval *a, const LiveInterval *b,
-                                       uint32_t *b_cursor) {
-    if (a->len == 0u || b->len == 0u) return UINT32_MAX;
-    uint32_t a0 = a->ranges[0].start;
-    uint32_t j = *b_cursor;
-    while (j < b->len && b->ranges[j].end <= a0) j++;
-    *b_cursor = j;
-    uint32_t i = 0u;
-    while (i < a->len && j < b->len) {
-        uint32_t s = a->ranges[i].start > b->ranges[j].start ? a->ranges[i].start : b->ranges[j].start;
-        uint32_t e = a->ranges[i].end   < b->ranges[j].end   ? a->ranges[i].end   : b->ranges[j].end;
-        if (s < e) return s;
-        if (a->ranges[i].end <= b->ranges[j].end) i++;
-        else j++;
+/* Fast O(|shorter| * log |longer|) intersection test with bounding-box early out. */
+static bool iv_intersects_fast(const LiveInterval *a, const LiveInterval *b) {
+    uint32_t alen = a->len;
+    uint32_t blen = b->len;
+    if (alen == 0u || blen == 0u) return false;
+    const LiveRange *ar = a->ranges;
+    const LiveRange *br = b->ranges;
+    if (ar[alen - 1u].end <= br[0].start || br[blen - 1u].end <= ar[0].start) {
+        return false;
     }
-    return UINT32_MAX;
+    if (alen == 1u && blen == 1u) {
+        return true;
+    }
+    if (alen > blen) {
+        const LiveRange *tr = ar; ar = br; br = tr;
+        uint32_t tl = alen; alen = blen; blen = tl;
+    }
+    uint32_t i = 0u, j = 0u;
+    if (blen > 8u) {
+        uint32_t a0 = ar[0].start;
+        uint32_t lo = 0u, hi = blen;
+        while (lo < hi) {
+            uint32_t mid = lo + ((hi - lo) >> 1u);
+            if (br[mid].end <= a0) lo = mid + 1u;
+            else hi = mid;
+        }
+        j = lo;
+    }
+    while (i < alen && j < blen) {
+        uint32_t s = ar[i].start > br[j].start ? ar[i].start : br[j].start;
+        uint32_t e = ar[i].end   < br[j].end   ? ar[i].end   : br[j].end;
+        if (s < e) return true;
+        if (ar[i].end <= br[j].end) {
+            i++;
+            if (i < alen && blen - j > 16u && br[j].end <= ar[i].start) {
+                uint32_t ai = ar[i].start;
+                uint32_t lo = j, hi = blen;
+                while (lo < hi) {
+                    uint32_t mid = lo + ((hi - lo) >> 1u);
+                    if (br[mid].end <= ai) lo = mid + 1u;
+                    else hi = mid;
+                }
+                j = lo;
+            }
+        } else {
+            j++;
+        }
+    }
+    return false;
 }
 
 static bool iv_overlap_closed(const LiveInterval *a, const LiveInterval *b) {
@@ -1449,6 +1480,38 @@ static bool is_cold_split_unsafe_call(const MInst *ins) {
          ins->op == MI_X64_CALL || ins->op == MI_X64_CALL_IND) &&
         ins->aux_id != 0u) {
         return true; /* Unwinding invoke: exception edge skips post-call reload */
+    }
+    return false;
+}
+
+static bool mblk_is_cold_sink(const MBlock *blk) {
+    if (blk->succs.len != 0u || blk->insts.len == 0u) return false;
+    MOpcode last = blk->insts.data[blk->insts.len - 1u].op;
+    if (mopcode_is_trap(last)) return true;
+    if (mopcode_is_ret(last) || mopcode_is_switch_tbl(last)) return false;
+    /* 0-successor block with a call and no return/tailcall is a noreturn error sink. */
+    for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+        if (blk->insts.data[j].is_call) return true;
+    }
+    return false;
+}
+
+static bool mblk_calls_noreturn_sym(const MBlock *blk) {
+    for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+        const MInst *ins = &blk->insts.data[j];
+        if (!ins->is_call || ins->op_count == 0u || ins->ops[0].kind != MOP_SYM) continue;
+        const char *name = ins->ops[0].u.sym.name;
+        if (!name) continue;
+        if (pir_sym_is_raw(name)) name++;
+        if (strcmp(name, "abort") == 0 ||
+            strcmp(name, "exit") == 0 ||
+            strcmp(name, "_exit") == 0 ||
+            strcmp(name, "_Exit") == 0 ||
+            strcmp(name, "__assert_fail") == 0 ||
+            strcmp(name, "__assert_rtn") == 0 ||
+            strcmp(name, "__stack_chk_fail") == 0) {
+            return true;
+        }
     }
     return false;
 }
@@ -1676,7 +1739,12 @@ static void compute_block_weights(const MFunc *mf, uint32_t *blk_weight) {
         1u, 8u, 64u, 512u, 4096u, 32768u, 262144u, 2097152u, 16777216u
     };
     for (uint32_t b = 0u; b < nb; ++b) {
-        blk_weight[b] = POW8[wstep[b] <= 8u ? wstep[b] : 8u];
+        const MBlock *blk = &mf->blocks.data[b];
+        if (mblk_is_cold_sink(blk) || mblk_calls_noreturn_sym(blk)) {
+            blk_weight[b] = 1u;
+        } else {
+            blk_weight[b] = POW8[wstep[b] <= 8u ? wstep[b] : 8u];
+        }
     }
 
     free(byp_bwd);
@@ -1762,6 +1830,8 @@ static void compute_intervals(const MFunc *mf, const ArchRegDesc *desc,
                         if (sv < nv) {
                             if (!bs_test(def_s, sv)) bs_set(use_s, sv);
                             add_spill_weight(&v_ivs[sv], bw);
+                            if (bw > v_ivs[sv].max_bw) v_ivs[sv].max_bw = bw;
+                            v_ivs[sv].is_global = true;
                         }
                     }
                 }
@@ -1770,6 +1840,8 @@ static void compute_intervals(const MFunc *mf, const ArchRegDesc *desc,
                     if (dv < nv) {
                         bs_set(def_s, dv);
                         add_spill_weight(&v_ivs[dv], bw);
+                        if (bw > v_ivs[dv].max_bw) v_ivs[dv].max_bw = bw;
+                        v_ivs[dv].is_global = true;
                     }
                 }
                 continue;
@@ -1781,6 +1853,7 @@ static void compute_intervals(const MFunc *mf, const ArchRegDesc *desc,
                     if (v < nv) {
                         if (!bs_test(def_s, v)) bs_set(use_s, v);
                         add_spill_weight(&v_ivs[v], bw);
+                        if (bw > v_ivs[v].max_bw) v_ivs[v].max_bw = bw;
                     }
                 }
             }
@@ -1791,6 +1864,7 @@ static void compute_intervals(const MFunc *mf, const ArchRegDesc *desc,
                     if (v < nv) {
                         bs_set(def_s, v);
                         add_spill_weight(&v_ivs[v], bw);
+                        if (bw > v_ivs[v].max_bw) v_ivs[v].max_bw = bw;
                     }
                 }
             }
@@ -1845,7 +1919,10 @@ static void compute_intervals(const MFunc *mf, const ArchRegDesc *desc,
             uint32_t base = wi << 6u;
             while (bits != 0u) {
                 uint32_t v = base + ra_ctz64(bits);
-                if (v < nv) iv_add_range_desc(&v_ivs[v], bs, be);
+                if (v < nv) {
+                    iv_add_range_desc(&v_ivs[v], bs, be);
+                    v_ivs[v].is_global = true;
+                }
                 bits &= bits - 1u;
             }
         }
@@ -2101,14 +2178,16 @@ static void compute_intervals(const MFunc *mf, const ArchRegDesc *desc,
         }
     }
 
-    /* Finalize per-vreg cold-call splitting eligibility and preserve exact b_out sets. */
+    /* Finalize per-vreg cold-call splitting eligibility and preserve exact b_out sets:
+     * Only allow caller-saved live-range splitting when every crossed call is strictly
+     * cold (bw < 8 and >= 8x colder than max use), so hot loops never pay save/reload. */
     if (track_cold) {
         for (uint32_t v = 0u; v < nv; ++v) {
             if (mf->vregs.data[v].fixed_preg == MREG_NONE &&
                 !remat_ok[v] &&
                 !v_call_unsafe[v] &&
                 v_call_cnt[v] >= 1u && v_call_cnt[v] <= 8u &&
-                v_max_call_bw[v] > 0u && v_max_call_bw[v] < 10u &&
+                v_max_call_bw[v] > 0u && v_max_call_bw[v] < 8u &&
                 (uint64_t)v_max_call_bw[v] * 8u <= (uint64_t)max_use_bw[v]) {
                 cold->can_cold_split[v] = 1u;
             }
@@ -2164,56 +2243,206 @@ static void add_copy_hint(CopyHints *h, MVReg partner, uint32_t w) {
     }
 }
 
-static const LiveInterval *g_sort_ivs = NULL;
-
-static int cmp_iv_order(const void *pa, const void *pb) {
-    uint32_t a = *(const uint32_t *)pa;
-    uint32_t b = *(const uint32_t *)pb;
-    uint32_t sa = iv_start(&g_sort_ivs[a]);
-    uint32_t sb = iv_start(&g_sort_ivs[b]);
-    if (sa < sb) return -1;
-    if (sa > sb) return 1;
-    if (a < b) return -1;
-    if (a > b) return 1;
-    return 0;
-}
-
-static uint64_t iv_spill_score(const LiveInterval *iv) {
+static uint64_t iv_compute_spill_score(const LiveInterval *iv, uint32_t seg_len) {
     uint64_t w = (uint64_t)iv->spill_weight;
-    uint32_t s = iv_start(iv);
-    uint32_t e = iv_end(iv);
-    uint64_t span = (e > s) ? (uint64_t)(e - s) : 1u;
-    /* Sublinear (sqrt) span penalty: short temporaries (span 1..4) still strongly
-     * beat long same-depth variables (e.g. unrolled SHA-256), while outer-depth
-     * loop-hot variables (POW64 weight) beat short lower-depth temps. */
-    uint64_t r = 1u;
-    if (span > 1u) {
+    uint64_t span = (seg_len > 0u) ? (uint64_t)seg_len : UINT64_C(1);
+    /* Sublinear (isqrt) span penalty: short temporaries (span 1..4) still strongly
+     * beat long sparse same-depth spans (e.g. unrolled SHA-256 / Ascon / AES), while
+     * loop-hot values (POW8 weight) beat colder lower-depth temporaries. */
+    uint64_t r = UINT64_C(1);
+    if (span > UINT64_C(1)) {
         uint64_t x = span;
-        r = 1u;
-        while ((r << 1u) * (r << 1u) <= x && r < 65536u) r <<= 1u;
+        while ((r << 1u) * (r << 1u) <= x && r < UINT64_C(65536)) r <<= 1u;
         r = (r + x / r) >> 1u;
         r = (r + x / r) >> 1u;
-        if (r == 0u) r = 1u;
+        if (r == 0u) r = UINT64_C(1);
     }
     if (iv->remat_cost == 1u) {
-        /* 1-instruction rematerializable immediates yield to same-depth live values (1/128)
-         * and remat_cost==2 values (1/4), while deep inner-loop constants still beat much
-         * colder outer-loop variables instead of being crushed by linear function span. */
         if (w <= 8u) return 0u;
         uint64_t sc = (w << 9u) / r;
         return sc > 0u ? sc : 1u;
     }
     if (iv->remat_cost == 2u) {
-        /* 2-instruction or memory/RIP-relative rematerializable values (movw+movt, lla,
-         * x64 sym lea, FP const-pool load, Thumb-1 ldr =sym, large sp+off, RV32/64 32-bit li):
-         * yield gently (1/2) to same-depth live values; hoisted loop-invariant values carry
-         * remat_cost == 0 so they are never unfairly evicted into deeper inner loops. */
         if (w <= 4u) return 0u;
         uint64_t sc = (w << 13u) / r;
         return sc > 0u ? sc : 1u;
     }
     uint64_t sc = (w << 16u) / r;
     return sc > 0u ? sc : 1u;
+}
+
+static uint32_t iv_eff_bw(const LiveInterval *iv) {
+    uint32_t bw = iv->max_bw > 0u ? iv->max_bw : 1u;
+    if (iv->remat_cost == 1u) {
+        bw = (bw >= 8u) ? (bw >> 3u) : 0u;
+    } else if (iv->remat_cost == 2u) {
+        bw = (bw >= 2u) ? (bw >> 1u) : 0u;
+    }
+    return bw;
+}
+
+/* Strict total priority order for greedy allocation:
+ *   1. Effective loop-depth heat (inner loops before outer code; real before remat).
+ *   2. Rematerialization tier (real values before 2-insn remats before 1-insn remats).
+ *   3. Ascending start_pos (optimal interval-graph packing on straight-line code and
+ *      tight loop bodies — zero hole fragmentation — while loop-header PHIs still
+ *      allocate first at the top of each loop tier), then lower vreg for determinism. */
+static bool iv_heap_gt(const LiveInterval *v_ivs, uint32_t a, uint32_t b) {
+    const LiveInterval *ia = &v_ivs[a];
+    const LiveInterval *ib = &v_ivs[b];
+    uint32_t ea = iv_eff_bw(ia);
+    uint32_t eb = iv_eff_bw(ib);
+    if (ea != eb) return ea > eb;
+    if (ia->remat_cost != ib->remat_cost) {
+        uint8_t ra = (ia->remat_cost == 0u) ? 2u : (ia->remat_cost == 2u ? 1u : 0u);
+        uint8_t rb = (ib->remat_cost == 0u) ? 2u : (ib->remat_cost == 2u ? 1u : 0u);
+        if (ra != rb) return ra > rb;
+    }
+    if (ia->start_pos != ib->start_pos) return ia->start_pos < ib->start_pos;
+    return a < b;
+}
+
+static void heap_push(uint32_t *heap, uint32_t *heap_len,
+                      const LiveInterval *v_ivs, uint32_t v) {
+    uint32_t idx = (*heap_len)++;
+    heap[idx] = v;
+    while (idx > 0u) {
+        uint32_t par = (idx - 1u) >> 1u;
+        if (!iv_heap_gt(v_ivs, heap[idx], heap[par])) break;
+        uint32_t tmp = heap[par];
+        heap[par] = heap[idx];
+        heap[idx] = tmp;
+        idx = par;
+    }
+}
+
+static uint32_t heap_pop(uint32_t *heap, uint32_t *heap_len,
+                         const LiveInterval *v_ivs) {
+    uint32_t top = heap[0];
+    uint32_t n = --(*heap_len);
+    if (n > 0u) {
+        heap[0] = heap[n];
+        uint32_t idx = 0u;
+        for (;;) {
+            uint32_t l = (idx << 1u) + 1u;
+            if (l >= n) break;
+            uint32_t r = l + 1u;
+            uint32_t best = (r < n && iv_heap_gt(v_ivs, heap[r], heap[l])) ? r : l;
+            if (!iv_heap_gt(v_ivs, heap[best], heap[idx])) break;
+            uint32_t tmp = heap[idx];
+            heap[idx] = heap[best];
+            heap[best] = tmp;
+            idx = best;
+        }
+    }
+    return top;
+}
+
+/* Flat sorted per-physical-register interval list for cache-friendly exact hole reuse. */
+typedef struct {
+    uint32_t start;
+    uint32_t end;
+    uint32_t v;
+} RegEntry;
+
+typedef struct {
+    RegEntry *data;
+    uint32_t  len;
+    uint32_t  cap;
+    uint32_t  max_end;
+} RegList;
+
+static void reg_list_insert(RegList *rl, uint32_t start, uint32_t end, uint32_t v) {
+    if (rl->len == rl->cap) {
+        uint32_t ncap = rl->cap ? rl->cap * 2u : 8u;
+        rl->data = (RegEntry *)realloc(rl->data, (size_t)ncap * sizeof(RegEntry));
+        if (!rl->data) abort();
+        rl->cap = ncap;
+    }
+    uint32_t lo = 0u, hi = rl->len;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1u);
+        if (rl->data[mid].start < start ||
+            (rl->data[mid].start == start && rl->data[mid].v < v)) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo < rl->len) {
+        memmove(&rl->data[lo + 1u], &rl->data[lo],
+                (size_t)(rl->len - lo) * sizeof(RegEntry));
+    }
+    rl->data[lo].start = start;
+    rl->data[lo].end   = end;
+    rl->data[lo].v     = v;
+    rl->len++;
+    if (end > rl->max_end) rl->max_end = end;
+}
+
+static void reg_list_remove_v(RegList *rl, uint32_t start, uint32_t v) {
+    uint32_t lo = 0u, hi = rl->len;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1u);
+        if (rl->data[mid].start < start ||
+            (rl->data[mid].start == start && rl->data[mid].v < v)) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo >= rl->len || rl->data[lo].v != v) return;
+    uint32_t rem_end = rl->data[lo].end;
+    if (lo + 1u < rl->len) {
+        memmove(&rl->data[lo], &rl->data[lo + 1u],
+                (size_t)(rl->len - lo - 1u) * sizeof(RegEntry));
+    }
+    rl->len--;
+    if (rem_end == rl->max_end) {
+        uint32_t me = 0u;
+        for (uint32_t idx = 0u; idx < rl->len; ++idx) {
+            if (rl->data[idx].end > me) me = rl->data[idx].end;
+        }
+        rl->max_end = me;
+    }
+}
+
+static bool reg_list_clashes_except(const RegList *rl, const LiveInterval *v_ivs,
+                                    const LiveInterval *cur,
+                                    uint32_t cur_s, uint32_t cur_e, uint32_t skip_v) {
+    if (rl->len == 0u || cur_s >= rl->max_end || cur_e <= rl->data[0].start) {
+        return false;
+    }
+    for (uint32_t idx = 0u; idx < rl->len; ++idx) {
+        const RegEntry *e = &rl->data[idx];
+        if (e->start >= cur_e) break;
+        if (e->end <= cur_s || e->v == skip_v) continue;
+        if (iv_intersects_fast(cur, &v_ivs[e->v])) return true;
+    }
+    return false;
+}
+
+static uint64_t eval_recolor_hint_score(const MFunc *mf, const LiveInterval *v_ivs,
+                                        const CopyHints *hints, uint32_t v, MPReg p) {
+    uint64_t sc = (mf->vregs.data[v].hint_preg == p) ? UINT64_C(1) : UINT64_C(0);
+    for (uint8_t hi = 0u; hi < hints[v].count; ++hi) {
+        if (v_ivs[hints[v].partner[hi]].assigned == p) {
+            sc += (uint64_t)hints[v].weight[hi];
+        }
+    }
+    return sc;
+}
+
+static const uint32_t *g_recolor_w = NULL;
+
+static int cmp_recolor_order(const void *pa, const void *pb) {
+    uint32_t a = *(const uint32_t *)pa;
+    uint32_t b = *(const uint32_t *)pb;
+    if (g_recolor_w[a] > g_recolor_w[b]) return -1;
+    if (g_recolor_w[a] < g_recolor_w[b]) return 1;
+    if (a < b) return -1;
+    if (a > b) return 1;
+    return 0;
 }
 
 static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass rc,
@@ -2226,6 +2455,7 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
     const MPReg *pool     = (rc == MREG_CLASS_GP) ? desc->gp_pool : desc->fp_pool;
     uint32_t     pool_len = (rc == MREG_CLASS_GP) ? desc->gp_pool_len : desc->fp_pool_len;
     if (pool_len == 0u) return;
+    if (pool_len > 64u) pool_len = 64u;
     uint32_t nv = mf->vregs.len;
     bool use_cold = (cold != NULL && cold->enabled && explicit_fixed_ivs != NULL);
 
@@ -2247,17 +2477,36 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
     uint64_t used_pool_mask = 0u;
     for (uint32_t v = 0u; v < nv; ++v) {
         if (mf->vregs.data[v].rclass != rc) continue;
+        LiveInterval *iv = &v_ivs[v];
+        if (iv->len > 0u) {
+            iv->start_pos = iv->ranges[0].start;
+            iv->end_pos   = iv->ranges[iv->len - 1u].end;
+            uint32_t sl = 0u;
+            for (uint32_t r = 0u; r < iv->len; ++r) {
+                if (iv->ranges[r].end > iv->ranges[r].start) {
+                    uint32_t d = iv->ranges[r].end - iv->ranges[r].start;
+                    sl = (sl <= UINT32_MAX - d) ? (sl + d) : UINT32_MAX;
+                }
+            }
+            iv->seg_len     = sl;
+            iv->spill_score = iv_compute_spill_score(iv, sl);
+        } else {
+            iv->start_pos   = UINT32_MAX;
+            iv->end_pos     = 0u;
+            iv->seg_len     = 0u;
+            iv->spill_score = 0u;
+        }
         if (mf->vregs.data[v].fixed_preg != MREG_NONE) {
             MPReg fp = mf->vregs.data[v].fixed_preg;
-            v_ivs[v].assigned = fp;
+            iv->assigned = fp;
             if (fp < 64u && preg_to_idx[fp] < 64u) {
                 used_pool_mask |= (UINT64_C(1) << preg_to_idx[fp]);
             }
             continue;
         }
-        if (v_ivs[v].len == 0u) {
+        if (iv->len == 0u) {
             /* Unused dead vreg: assign first caller-saved register harmlessly. */
-            v_ivs[v].assigned = pool[0];
+            iv->assigned = pool[0];
             continue;
         }
         order[norder++] = v;
@@ -2268,16 +2517,19 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
         return;
     }
 
-    uint32_t  *active   = (uint32_t *)malloc(((size_t)nv + 1u) * sizeof(uint32_t));
-    uint32_t  *inactive = (uint32_t *)malloc(((size_t)nv + 1u) * sizeof(uint32_t));
-    CopyHints *hints    = NULL;
-    if (!active || !inactive) abort();
+    RegList reg_lists[64];
+    memset(reg_lists, 0, sizeof(reg_lists));
+
+    uint32_t  *heap      = (uint32_t *)malloc(((size_t)norder + 1u) * sizeof(uint32_t));
+    uint8_t   *evict_cnt = (uint8_t *)calloc((size_t)nv + 1u, sizeof(uint8_t));
+    CopyHints *hints     = NULL;
+    if (!heap || !evict_cnt) abort();
 
     if (norder > 1u) {
         hints = (CopyHints *)calloc((size_t)nv + 1u, sizeof(CopyHints));
         if (!hints) abort();
 
-        /* Collect MI_PCOPY and MI_COPY coalescing affinities for this register class. */
+        /* Collect MI_PCOPY, MI_COPY, MI_RV32_FMV_RR, and SELECT coalescing affinities. */
         for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
             const MBlock *blk = &mf->blocks.data[b];
             uint32_t bw = blk_weight[b];
@@ -2297,7 +2549,8 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
                             add_copy_hint(&hints[sv], dv, pw);
                         }
                     }
-                } else if (ins->op == MI_COPY && ins->op_count == 2u &&
+                } else if ((ins->op == MI_COPY || ins->op == MI_RV32_FMV_RR) &&
+                           ins->op_count == 2u &&
                            ins->ops[0].kind == MOP_VREG && ins->ops[1].kind == MOP_VREG) {
                     MVReg dv = ins->ops[0].u.vreg;
                     MVReg sv = ins->ops[1].u.vreg;
@@ -2310,8 +2563,6 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
                 } else if (((ins->op == MI_T2_SELECT || ins->op == MI_T2_FSELECT ||
                              ins->op == MI_T2_CMP_SELECT) && ins->op_count >= 4u) ||
                            (ins->op == MI_PPC_ISEL && ins->op_count >= 3u)) {
-                    /* Coalescing dst with either select arm eliminates a copy across all SELECT
-                     * backends (Thumb-2/ARM32 `ite`->`it`, SPARC32/64, s390x, MIPS32/64, M68k, PPC64 isel). */
                     if (ins->ops[0].kind == MOP_VREG) {
                         MVReg dv = ins->ops[0].u.vreg;
                         uint32_t sw = (bw > 1u) ? (bw / 2u) : 1u;
@@ -2331,20 +2582,14 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
                 }
             }
         }
-
-        g_sort_ivs = v_ivs;
-        qsort(order, norder, sizeof(uint32_t), cmp_iv_order);
-        g_sort_ivs = NULL;
     }
 
-    uint32_t nactive = 0u, ninactive = 0u;
-    uint32_t fixed_cursor[64];
-    uint32_t explicit_fixed_cursor[64];
-    memset(fixed_cursor, 0, sizeof(fixed_cursor));
-    memset(explicit_fixed_cursor, 0, sizeof(explicit_fixed_cursor));
-    uint32_t call_cursor = 0u;
+    uint32_t heap_len = 0u;
+    for (uint32_t oi = 0u; oi < norder; ++oi) {
+        heap_push(heap, &heap_len, v_ivs, order[oi]);
+    }
 
-    /* Count leading caller-saved prefix in pool for round-robin temp allocation. */
+    /* Count leading caller-saved prefix in pool. */
     uint32_t cs_prefix = 0u;
     while (cs_prefix < pool_len && !is_callee_saved_rc(desc, rc, pool[cs_prefix])) {
         cs_prefix++;
@@ -2352,352 +2597,318 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
     uint32_t prime_cs_prefix = (rc == MREG_CLASS_GP && desc->prime_cs_prefix != 0u &&
                                 cs_prefix > (uint32_t)desc->prime_cs_prefix)
                                ? (uint32_t)desc->prime_cs_prefix : 0u;
-    uint32_t rr_cursor = 0u;
 
-    for (uint32_t oi = 0u; oi < norder; ++oi) {
-        uint32_t cur_v = order[oi];
+    /* Break back-to-back WAW/WAR hazards for local temps using a tiny 2-reg anti-hazard
+     * window while keeping the rest of the register file tightly packed for globals. */
+    MPReg last_local_p1 = MREG_NONE;
+    MPReg last_local_p2 = MREG_NONE;
+    uint32_t evict_budget = (norder <= UINT32_MAX / 4u - 64u) ? (norder * 4u + 64u) : UINT32_MAX;
+
+    while (heap_len > 0u) {
+        uint32_t cur_v = heap_pop(heap, &heap_len, v_ivs);
         LiveInterval *cur = &v_ivs[cur_v];
-        uint32_t cur_s = iv_start(cur);
-        uint32_t cur_e = iv_end(cur);
+        uint32_t cur_s = cur->start_pos;
+        uint32_t cur_e = cur->end_pos;
+        uint64_t cur_score = cur->spill_score;
 
-        /* 1. Move expired / hole intervals out of active. */
-        for (uint32_t i = 0u; i < nactive; ) {
-            uint32_t av = active[i];
-            if (iv_end(&v_ivs[av]) <= cur_s) {
-                active[i] = active[--nactive];
-            } else if (!iv_covers(&v_ivs[av], cur_s)) {
-                inactive[ninactive++] = av;
-                active[i] = active[--nactive];
-            } else {
-                i++;
-            }
-        }
-
-        /* 2. Move expired / reactivated intervals out of inactive. */
-        for (uint32_t i = 0u; i < ninactive; ) {
-            uint32_t iv_v = inactive[i];
-            if (iv_end(&v_ivs[iv_v]) <= cur_s) {
-                inactive[i] = inactive[--ninactive];
-            } else if (iv_covers(&v_ivs[iv_v], cur_s)) {
-                active[nactive++] = iv_v;
-                inactive[i] = inactive[--ninactive];
-            } else {
-                i++;
-            }
-        }
-
-        /* 3. Compute free_until_pos for every register in pool. */
-        uint32_t free_until[64];
-        for (uint32_t r = 0u; r < 64u; ++r) free_until[r] = UINT32_MAX;
-
-        for (uint32_t i = 0u; i < nactive; ++i) {
-            MPReg p = v_ivs[active[i]].assigned;
-            if (p < 64u) free_until[p] = 0u;
-        }
-        for (uint32_t i = 0u; i < ninactive; ++i) {
-            uint32_t iv_v = inactive[i];
-            MPReg p = v_ivs[iv_v].assigned;
-            if (p < 64u) {
-                uint32_t inter = iv_next_intersect(cur, &v_ivs[iv_v]);
-                if (inter < free_until[p]) free_until[p] = inter;
-            }
-        }
-        uint32_t reg_free_until[64];
         bool cur_cold_ok = use_cold && cold->can_cold_split[cur_v] != 0u;
-        if (cur_cold_ok) {
-            memcpy(reg_free_until, free_until, sizeof(reg_free_until));
-        }
         bool wide_cs_fp_clob = (rc == MREG_CLASS_FP &&
                                 desc->callee_saved_fp_mask != 0u &&
                                 cur->byte_size > desc->cs_fp_max_preserved_bytes);
-        uint32_t call_inter = wide_cs_fp_clob
-                              ? iv_next_intersect_from(cur, call_iv, &call_cursor)
-                              : UINT32_MAX;
+        bool crosses_call_wide = wide_cs_fp_clob && iv_intersects_fast(cur, call_iv);
 
-        uint32_t fixed_inter[64];
+        /* Accumulate direct + 1-hop transitive copy-hint scores per physical register. */
+        uint64_t hint_sc[64];
+        bool     any_hint = false;
+        MPReg    fhint = mf->vregs.data[cur_v].hint_preg;
+        bool     has_fhint = (fhint != MREG_NONE && fhint < 64u &&
+                              (pool_mask & REG_BIT(fhint)) != 0u);
+        bool     has_chints = (hints != NULL && hints[cur_v].count > 0u);
+        if (has_fhint || has_chints) {
+            memset(hint_sc, 0, sizeof(hint_sc));
+            if (has_fhint) {
+                uint64_t fw = cur->max_bw > 0u ? (uint64_t)cur->max_bw : UINT64_C(1);
+                hint_sc[fhint] += fw;
+                any_hint = true;
+            }
+            if (has_chints) {
+                for (uint8_t hi = 0u; hi < hints[cur_v].count; ++hi) {
+                    MVReg pv = hints[cur_v].partner[hi];
+                    uint32_t pw = hints[cur_v].weight[hi];
+                    MPReg pp = v_ivs[pv].assigned;
+                    if (pp != MREG_NONE && pp < 64u && (pool_mask & REG_BIT(pp)) != 0u) {
+                        hint_sc[pp] += (uint64_t)pw;
+                        any_hint = true;
+                    } else if (pp == MREG_NONE && hints[pv].count > 0u) {
+                        /* 1-hop lookahead through unallocated copy partner pv. */
+                        uint32_t tw = (pw >= 4u) ? (pw >> 2u) : 1u;
+                        MPReg ph = mf->vregs.data[pv].hint_preg;
+                        if (ph != MREG_NONE && ph < 64u && (pool_mask & REG_BIT(ph)) != 0u) {
+                            hint_sc[ph] += (uint64_t)tw;
+                            any_hint = true;
+                        }
+                        for (uint8_t hj = 0u; hj < hints[pv].count; ++hj) {
+                            MVReg qv = hints[pv].partner[hj];
+                            if (qv == cur_v) continue;
+                            MPReg qp = v_ivs[qv].assigned;
+                            if (qp != MREG_NONE && qp < 64u && (pool_mask & REG_BIT(qp)) != 0u) {
+                                uint32_t qw = hints[pv].weight[hj];
+                                uint32_t bw2 = (pw < qw ? pw : qw);
+                                uint32_t b2 = (bw2 >= 4u) ? (bw2 >> 2u) : 1u;
+                                hint_sc[qp] += (uint64_t)b2;
+                                any_hint = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /* Pass 1: Evaluate all physical registers in pool for conflict-free normal allocation. */
+        uint8_t  fixed_clash[64];
+        uint8_t  free_mask_arr[64];
+        uint32_t free_prime_cnt = 0u;
+        uint32_t free_zero_cnt  = 0u;
+
+        MPReg    best_hint_p     = MREG_NONE;
+        uint64_t best_hint_sc    = 0u;
+        bool     best_hint_zero  = false;
+
         for (uint32_t pi = 0u; pi < pool_len; ++pi) {
             MPReg p = pool[pi];
-            uint32_t inter = iv_next_intersect_from(cur, &fixed_ivs[p], &fixed_cursor[p]);
-            fixed_inter[p] = inter;
-            if (inter < free_until[p]) free_until[p] = inter;
-            /* Callee-saved FP regs only preserve cs_fp_max_preserved_bytes across calls. */
-            if (wide_cs_fp_clob && is_callee_saved_fp(desc, p) && call_inter < free_until[p]) {
-                free_until[p] = call_inter;
+            fixed_clash[pi]   = 0u;
+            free_mask_arr[pi] = 0u;
+            if (p >= 64u) { fixed_clash[pi] = 1u; continue; }
+            if (iv_intersects_fast(cur, &fixed_ivs[p]) ||
+                (crosses_call_wide && is_callee_saved_fp(desc, p))) {
+                fixed_clash[pi] = 1u;
+                continue;
+            }
+            if (reg_list_clashes_except(&reg_lists[p], v_ivs, cur, cur_s, cur_e, UINT32_MAX)) {
+                continue;
+            }
+            free_mask_arr[pi] = 1u;
+            bool is_zero = (pi < cs_prefix) ||
+                           (pi < 64u && (used_pool_mask & (UINT64_C(1) << pi)) != 0u);
+            if (is_zero) free_zero_cnt++;
+            if (pi < prime_cs_prefix) free_prime_cnt++;
+
+            if (any_hint && hint_sc[p] > 0u) {
+                /* Avoid pushing a brand-new callee-saved reg solely for a tiny cold hint. */
+                uint64_t eff_sc = (!is_zero && hint_sc[p] < UINT64_C(4)) ? UINT64_C(0) : hint_sc[p];
+                if (eff_sc > best_hint_sc ||
+                    (eff_sc > 0u && eff_sc == best_hint_sc && is_zero && !best_hint_zero)) {
+                    best_hint_sc   = eff_sc;
+                    best_hint_p    = p;
+                    best_hint_zero = is_zero;
+                }
             }
         }
 
-        /* 4. Try fixed hint register, then highest-weight already-allocated copy/phi partner,
-         *    then first free register in pool order (caller-saved first). */
-        MPReg chosen = MREG_NONE;
-        MPReg hint = mf->vregs.data[cur_v].hint_preg;
-        if (hint != MREG_NONE && hint < 64u && (pool_mask & REG_BIT(hint)) != 0u &&
-            free_until[hint] >= cur_e) {
-            chosen = hint;
-        }
-        if (chosen == MREG_NONE && hints != NULL && hints[cur_v].count > 0u) {
-            uint32_t best_w = 0u;
-            for (uint8_t hi = 0u; hi < hints[cur_v].count; ++hi) {
-                MVReg pv = hints[cur_v].partner[hi];
-                uint32_t pw = hints[cur_v].weight[hi];
-                MPReg p = v_ivs[pv].assigned;
-                if (p != MREG_NONE && p < 64u && pw > best_w &&
-                    (pool_mask & REG_BIT(p)) != 0u && free_until[p] >= cur_e) {
-                    best_w = pw;
-                    chosen = p;
-                }
-            }
-        }
+        MPReg chosen = best_hint_p;
         if (chosen == MREG_NONE) {
-            if (prime_cs_prefix >= 2u) {
-                uint32_t free_prime = 0u;
-                for (uint32_t pi = 0u; pi < prime_cs_prefix; ++pi) {
-                    if (free_until[pool[pi]] >= cur_e) free_prime++;
-                }
-                uint32_t min_prime = (prime_cs_prefix >= 6u) ? 3u : 2u;
-                if (free_prime >= min_prime) {
-                    uint32_t start = rr_cursor % prime_cs_prefix;
-                    for (uint32_t k = 0u; k < prime_cs_prefix; ++k) {
-                        uint32_t pi = (start + k) % prime_cs_prefix;
+            if (!cur->is_global) {
+                /* Local single-block temp: prefer prime/caller-saved zero-cost reg avoiding
+                 * the two most recent local assignments (breaks 1-2 cycle WAW/WAR hazards
+                 * without scattering across the whole register file). */
+                uint32_t lim = (prime_cs_prefix >= 2u && free_prime_cnt >= 2u)
+                               ? prime_cs_prefix : cs_prefix;
+                for (uint32_t pass = 0u; pass < 2u && chosen == MREG_NONE; ++pass) {
+                    for (uint32_t pi = 0u; pi < lim; ++pi) {
+                        if (!free_mask_arr[pi]) continue;
                         MPReg p = pool[pi];
-                        if (free_until[p] >= cur_e) {
-                            chosen = p;
-                            rr_cursor = (pi + 1u) % prime_cs_prefix;
-                            break;
-                        }
+                        if (pass == 0u && (p == last_local_p1 || p == last_local_p2)) continue;
+                        chosen = p;
+                        break;
                     }
                 }
-            }
-            if (chosen == MREG_NONE) {
-                uint32_t free_cs = 0u;
-                for (uint32_t pi = 0u; pi < cs_prefix; ++pi) {
-                    if (free_until[pool[pi]] >= cur_e) free_cs++;
-                }
-                if (free_cs >= 2u) {
-                    uint32_t start = rr_cursor % cs_prefix;
-                    for (uint32_t k = 0u; k < cs_prefix; ++k) {
-                        uint32_t pi = (start + k) % cs_prefix;
-                        MPReg p = pool[pi];
-                        if (free_until[p] >= cur_e) {
-                            chosen = p;
-                            rr_cursor = (pi + 1u) % cs_prefix;
-                            break;
-                        }
-                    }
-                } else {
-                    for (uint32_t k = 0u; k < pool_len; ++k) {
-                        uint32_t pi = (rr_cursor + k) % pool_len;
-                        bool zero_cost = (pi < cs_prefix) ||
-                                         (pi < 64u && (used_pool_mask & (UINT64_C(1) << pi)) != 0u);
-                        if (!zero_cost) continue;
-                        MPReg p = pool[pi];
-                        if (free_until[p] >= cur_e) {
-                            chosen = p;
-                            rr_cursor = (pi + 1u) % pool_len;
-                            break;
-                        }
+                if (chosen == MREG_NONE && free_zero_cnt > 0u) {
+                    for (uint32_t pi = 0u; pi < pool_len; ++pi) {
+                        if (!free_mask_arr[pi]) continue;
+                        bool is_zero = (pi < cs_prefix) ||
+                                       (pi < 64u && (used_pool_mask & (UINT64_C(1) << pi)) != 0u);
+                        if (is_zero) { chosen = pool[pi]; break; }
                     }
                 }
-            }
-            /* Fallback: push a fresh callee-saved register only when no zero-cost register is free. */
-            for (uint32_t pi = cs_prefix; chosen == MREG_NONE && pi < pool_len; ++pi) {
-                MPReg p = pool[pi];
-                if (free_until[p] >= cur_e) {
-                    chosen = p;
-                    rr_cursor = (pi + 1u) % pool_len;
-                    break;
+                if (chosen == MREG_NONE) {
+                    for (uint32_t pi = cs_prefix; pi < pool_len; ++pi) {
+                        if (free_mask_arr[pi]) { chosen = pool[pi]; break; }
+                    }
+                }
+            } else {
+                /* Global / multi-block / PHI interval: tight first-fit packing so disjoint
+                 * loops and switch arms reuse the same registers and leave remaining regs
+                 * open for outer variables while minimizing callee-saved pushes. */
+                if (free_zero_cnt > 0u) {
+                    for (uint32_t pi = 0u; pi < pool_len; ++pi) {
+                        if (!free_mask_arr[pi]) continue;
+                        bool is_zero = (pi < cs_prefix) ||
+                                       (pi < 64u && (used_pool_mask & (UINT64_C(1) << pi)) != 0u);
+                        if (is_zero) { chosen = pool[pi]; break; }
+                    }
+                }
+                if (chosen == MREG_NONE) {
+                    for (uint32_t pi = cs_prefix; pi < pool_len; ++pi) {
+                        if (free_mask_arr[pi]) { chosen = pool[pi]; break; }
+                    }
                 }
             }
         }
 
         if (chosen != MREG_NONE) {
             cur->assigned   = chosen;
+            cur->spilled    = false;
             cur->cold_split = false;
-            if (chosen < 64u && preg_to_idx[chosen] < 64u) {
+            reg_list_insert(&reg_lists[chosen], cur_s, cur_e, cur_v);
+            if (preg_to_idx[chosen] < 64u) {
                 used_pool_mask |= (UINT64_C(1) << preg_to_idx[chosen]);
             }
-            active[nactive++] = cur_v;
+            if (!cur->is_global) {
+                last_local_p2 = last_local_p1;
+                last_local_p1 = chosen;
+            }
             continue;
         }
 
-        /* 4b. Cold-call live-range splitting: allocate a free caller-saved register
-         *     and save/reload it around infrequent cold calls. */
-        uint32_t explicit_inter[64];
+        /* Pass 2: Cold-call live-range splitting (conflict-free caller-saved register). */
+        uint8_t explicit_clash[64];
         if (cur_cold_ok) {
+            MPReg    cold_p        = MREG_NONE;
+            uint64_t cold_best_hsc = 0u;
+            uint32_t cold_best_fl  = UINT32_MAX;
             for (uint32_t pi = 0u; pi < pool_len; ++pi) {
                 MPReg p = pool[pi];
-                if (!is_callee_saved_rc(desc, rc, p) &&
-                    (desc->call_clobber_mask & REG_BIT(p)) != 0u) {
-                    explicit_inter[p] = iv_next_intersect_from(cur, &explicit_fixed_ivs[p],
-                                                               &explicit_fixed_cursor[p]);
-                } else {
-                    explicit_inter[p] = 0u;
+                explicit_clash[pi] = 1u;
+                if (p >= 64u || is_callee_saved_rc(desc, rc, p) ||
+                    (desc->call_clobber_mask & REG_BIT(p)) == 0u) {
+                    continue;
                 }
-            }
-            MPReg cold_p = MREG_NONE;
-            if (hint != MREG_NONE && hint < 64u && (pool_mask & REG_BIT(hint)) != 0u &&
-                !is_callee_saved_rc(desc, rc, hint) &&
-                (desc->call_clobber_mask & REG_BIT(hint)) != 0u &&
-                reg_free_until[hint] >= cur_e && explicit_inter[hint] >= cur_e) {
-                cold_p = hint;
-            }
-            if (cold_p == MREG_NONE && hints != NULL && hints[cur_v].count > 0u) {
-                uint32_t best_hw = 0u;
-                for (uint8_t hi = 0u; hi < hints[cur_v].count; ++hi) {
-                    MVReg pv = hints[cur_v].partner[hi];
-                    uint32_t pw = hints[cur_v].weight[hi];
-                    MPReg p = v_ivs[pv].assigned;
-                    if (p == MREG_NONE || p >= 64u || pw <= best_hw ||
-                        (pool_mask & REG_BIT(p)) == 0u) continue;
-                    if (!is_callee_saved_rc(desc, rc, p) &&
-                        (desc->call_clobber_mask & REG_BIT(p)) != 0u &&
-                        reg_free_until[p] >= cur_e && explicit_inter[p] >= cur_e) {
-                        best_hw = pw;
-                        cold_p  = p;
-                    }
+                if (iv_intersects_fast(cur, &explicit_fixed_ivs[p])) continue;
+                explicit_clash[pi] = 0u;
+                if (reg_list_clashes_except(&reg_lists[p], v_ivs, cur, cur_s, cur_e, UINT32_MAX)) {
+                    continue;
                 }
-            }
-            if (cold_p == MREG_NONE) {
-                uint32_t best_fixed_len = UINT32_MAX;
-                for (uint32_t pi = 0u; pi < pool_len; ++pi) {
-                    MPReg p = pool[pi];
-                    if (is_callee_saved_rc(desc, rc, p) ||
-                        (desc->call_clobber_mask & REG_BIT(p)) == 0u) continue;
-                    if (reg_free_until[p] >= cur_e && explicit_inter[p] >= cur_e) {
-                        uint32_t flen = explicit_fixed_ivs[p].len;
-                        if (flen < best_fixed_len) {
-                            best_fixed_len = flen;
-                            cold_p = p;
-                        }
-                    }
+                uint64_t hsc = any_hint ? hint_sc[p] : UINT64_C(0);
+                uint32_t fl  = explicit_fixed_ivs[p].len;
+                if (cold_p == MREG_NONE ||
+                    hsc > cold_best_hsc ||
+                    (hsc == cold_best_hsc && fl < cold_best_fl)) {
+                    cold_p        = p;
+                    cold_best_hsc = hsc;
+                    cold_best_fl  = fl;
                 }
             }
             if (cold_p != MREG_NONE) {
                 cur->assigned   = cold_p;
+                cur->spilled    = false;
                 cur->cold_split = true;
-                if (cold_p < 64u && preg_to_idx[cold_p] < 64u) {
+                reg_list_insert(&reg_lists[cold_p], cur_s, cur_e, cur_v);
+                if (preg_to_idx[cold_p] < 64u) {
                     used_pool_mask |= (UINT64_C(1) << preg_to_idx[cold_p]);
                 }
-                active[nactive++] = cur_v;
                 continue;
             }
         }
 
-        /* 5. No register free for full interval: accumulate clashing active/inactive spill
-         *    density per physical register in one pass over active + one over inactive,
-         *    then select the best eviction victim in O(pool_len). */
-        uint64_t cand_mask = 0u;
-        for (uint32_t pi = 0u; pi < pool_len; ++pi) {
-            MPReg p = pool[pi];
-            if (p >= 64u) continue;
-            bool ok0 = (fixed_inter[p] >= cur_e) &&
-                       !(wide_cs_fp_clob && is_callee_saved_fp(desc, p) && call_inter < cur_e);
-            bool ok1 = cur_cold_ok && !is_callee_saved_rc(desc, rc, p) &&
-                       (desc->call_clobber_mask & REG_BIT(p)) != 0u &&
-                       explicit_inter[p] >= cur_e;
-            if (ok0 || ok1) cand_mask |= REG_BIT(p);
-        }
-
-        uint64_t total_w[64];
-        uint64_t total_raw_w[64];
-        uint32_t max_end[64];
-        uint32_t n_clash[64];
-        uint8_t  over[64];
-        if (cand_mask != 0u) {
-            memset(total_w,     0, sizeof(total_w));
-            memset(total_raw_w, 0, sizeof(total_raw_w));
-            memset(max_end,     0, sizeof(max_end));
-            memset(n_clash,     0, sizeof(n_clash));
-            memset(over,        0, sizeof(over));
-            for (uint32_t i = 0u; i < nactive; ++i) {
-                uint32_t av = active[i];
-                MPReg p = v_ivs[av].assigned;
-                if (p >= 64u || (cand_mask & REG_BIT(p)) == 0u || over[p]) continue;
-                uint64_t w = iv_spill_score(&v_ivs[av]);
-                uint32_t e = iv_end(&v_ivs[av]);
-                if (w > UINT64_MAX - total_w[p]) { over[p] = 1u; continue; }
-                total_w[p]     += w;
-                total_raw_w[p] += (uint64_t)v_ivs[av].spill_weight;
-                if (e > max_end[p]) max_end[p] = e;
-                n_clash[p]++;
-            }
-            for (uint32_t k = 0u; k < ninactive; ++k) {
-                uint32_t iv_v = inactive[k];
-                MPReg p = v_ivs[iv_v].assigned;
-                if (p >= 64u || (cand_mask & REG_BIT(p)) == 0u || over[p]) continue;
-                if (iv_next_intersect(cur, &v_ivs[iv_v]) >= cur_e) continue;
-                uint64_t w = iv_spill_score(&v_ivs[iv_v]);
-                uint32_t e = iv_end(&v_ivs[iv_v]);
-                if (w > UINT64_MAX - total_w[p]) { over[p] = 1u; continue; }
-                total_w[p]     += w;
-                total_raw_w[p] += (uint64_t)v_ivs[iv_v].spill_weight;
-                if (e > max_end[p]) max_end[p] = e;
-                n_clash[p]++;
-            }
-        }
-
-        uint64_t cur_w     = iv_spill_score(cur);
+        /* Pass 3: Bounded eviction of strictly lower-spill-score overlapping intervals
+         * with re-queuing into the priority heap (eliminates priority inversions). */
         MPReg    evict_p   = MREG_NONE;
         bool     evict_cs  = false;
-        uint64_t best_w    = UINT64_MAX;
-        uint32_t best_end  = 0u;
-        for (uint32_t ev_pass = 0u; cand_mask != 0u && ev_pass < (cur_cold_ok ? 2u : 1u) && evict_p == MREG_NONE; ++ev_pass) {
-            bool allow_cold_evict = (ev_pass == 1u);
-            for (uint32_t pi = 0u; pi < pool_len; ++pi) {
-                MPReg p = pool[pi];
-                if (p >= 64u || over[p] || n_clash[p] == 0u) continue;
-                if (!allow_cold_evict) {
-                    if (fixed_inter[p] < cur_e) continue;
-                    if (wide_cs_fp_clob && is_callee_saved_fp(desc, p) && call_inter < cur_e) continue;
-                } else {
-                    if (is_callee_saved_rc(desc, rc, p) ||
-                        (desc->call_clobber_mask & REG_BIT(p)) == 0u) continue;
-                    if (explicit_inter[p] < cur_e) continue;
+        uint64_t best_sum  = UINT64_MAX;
+        uint64_t best_ehsc = 0u;
+        uint32_t best_ncl  = UINT32_MAX;
+
+        if (evict_budget > 0u && cur_score > 0u) {
+            uint32_t ev_passes = cur_cold_ok ? 2u : 1u;
+            for (uint32_t ev_pass = 0u; ev_pass < ev_passes && evict_p == MREG_NONE; ++ev_pass) {
+                bool allow_cold_ev = (ev_pass == 1u);
+                uint64_t score_lim = allow_cold_ev ? (cur_score >> 1u) : cur_score;
+                if (score_lim == 0u) continue;
+                for (uint32_t pi = 0u; pi < pool_len; ++pi) {
+                    MPReg p = pool[pi];
+                    if (p >= 64u) continue;
+                    if (!allow_cold_ev) {
+                        if (fixed_clash[pi]) continue;
+                    } else {
+                        if (explicit_clash[pi]) continue;
+                    }
+                    const RegList *rl = &reg_lists[p];
+                    if (rl->len == 0u || cur_s >= rl->max_end) continue;
+
+                    uint64_t sum_sc = 0u;
+                    uint64_t sum_rw = 0u;
+                    uint32_t ncl    = 0u;
+                    bool     ok     = true;
+                    for (uint32_t idx = 0u; idx < rl->len; ++idx) {
+                        const RegEntry *e = &rl->data[idx];
+                        if (e->start >= cur_e) break;
+                        if (e->end <= cur_s) continue;
+                        uint32_t u = e->v;
+                        if (!iv_intersects_fast(cur, &v_ivs[u])) continue;
+                        if (evict_cnt[u] >= 8u || v_ivs[u].spill_score >= score_lim) {
+                            ok = false;
+                            break;
+                        }
+                        if (v_ivs[u].spill_score > UINT64_MAX - sum_sc) {
+                            ok = false;
+                            break;
+                        }
+                        sum_sc += v_ivs[u].spill_score;
+                        sum_rw += (uint64_t)v_ivs[u].spill_weight;
+                        ncl++;
+                        if (sum_sc >= score_lim) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (!ok || ncl == 0u) continue;
+                    if (ncl > 1u && sum_rw > (uint64_t)cur->spill_weight) continue;
+
+                    uint64_t ehsc = any_hint ? hint_sc[p] : UINT64_C(0);
+                    if (evict_p == MREG_NONE ||
+                        sum_sc < best_sum ||
+                        (sum_sc == best_sum && ehsc > best_ehsc) ||
+                        (sum_sc == best_sum && ehsc == best_ehsc && ncl < best_ncl)) {
+                        evict_p   = p;
+                        evict_cs  = allow_cold_ev;
+                        best_sum  = sum_sc;
+                        best_ehsc = ehsc;
+                        best_ncl  = ncl;
+                    }
                 }
-                if (n_clash[p] > 1u && total_raw_w[p] > (uint64_t)cur->spill_weight) continue;
-                if (allow_cold_evict) {
-                    if (total_w[p] > cur_w / 2u) continue;
-                } else {
-                    if (total_w[p] > cur_w) continue;
-                    if (total_w[p] == cur_w && (n_clash[p] > 1u || max_end[p] <= cur_e)) continue;
-                }
-                if (evict_p != MREG_NONE) {
-                    if (total_w[p] > best_w) continue;
-                    if (total_w[p] == best_w && max_end[p] <= best_end) continue;
-                }
-                best_w   = total_w[p];
-                best_end = max_end[p];
-                evict_p  = p;
-                evict_cs = allow_cold_evict;
             }
         }
 
         if (evict_p != MREG_NONE) {
-            for (uint32_t i = 0u; i < nactive; ) {
-                uint32_t av = active[i];
-                if (v_ivs[av].assigned == evict_p) {
-                    v_ivs[av].assigned   = MREG_NONE;
-                    v_ivs[av].spilled    = true;
-                    v_ivs[av].cold_split = false;
-                    active[i] = active[--nactive];
+            /* Collect clashing victims from reg_lists[evict_p], remove them, and re-queue. */
+            RegList *rl = &reg_lists[evict_p];
+            uint32_t write_idx = 0u;
+            uint32_t new_max_end = 0u;
+            for (uint32_t idx = 0u; idx < rl->len; ++idx) {
+                RegEntry e = rl->data[idx];
+                if (e.start < cur_e && e.end > cur_s && iv_intersects_fast(cur, &v_ivs[e.v])) {
+                    uint32_t u = e.v;
+                    v_ivs[u].assigned   = MREG_NONE;
+                    v_ivs[u].spilled    = false;
+                    v_ivs[u].cold_split = false;
+                    evict_cnt[u]++;
+                    heap_push(heap, &heap_len, v_ivs, u);
                 } else {
-                    i++;
+                    rl->data[write_idx++] = e;
+                    if (e.end > new_max_end) new_max_end = e.end;
                 }
             }
-            for (uint32_t k = 0u; k < ninactive; ) {
-                uint32_t iv_v = inactive[k];
-                if (v_ivs[iv_v].assigned == evict_p &&
-                    iv_next_intersect(cur, &v_ivs[iv_v]) < cur_e) {
-                    v_ivs[iv_v].assigned   = MREG_NONE;
-                    v_ivs[iv_v].spilled    = true;
-                    v_ivs[iv_v].cold_split = false;
-                    inactive[k] = inactive[--ninactive];
-                } else {
-                    k++;
-                }
-            }
+            rl->len     = write_idx;
+            rl->max_end = new_max_end;
+            evict_budget--;
+
             cur->assigned   = evict_p;
+            cur->spilled    = false;
             cur->cold_split = evict_cs;
-            active[nactive++] = cur_v;
+            reg_list_insert(rl, cur_s, cur_e, cur_v);
+            if (preg_to_idx[evict_p] < 64u) {
+                used_pool_mask |= (UINT64_C(1) << preg_to_idx[evict_p]);
+            }
         } else {
             cur->assigned   = MREG_NONE;
             cur->spilled    = true;
@@ -2705,102 +2916,216 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
         }
     }
 
-    /* Post-RA copy-partner recoloring: eliminate high-weight MI_PCOPY/MI_COPY moves
-     * caused by linear scan allocating an earlier caller-saved partner before a later
-     * call-crossing callee-saved partner. */
-    if (norder > 1u) {
-        uint32_t reg_head[64];
-        for (uint32_t r = 0u; r < 64u; ++r) reg_head[r] = UINT32_MAX;
-        uint32_t *reg_next = (uint32_t *)malloc(((size_t)nv + 1u) * sizeof(uint32_t));
-        if (!reg_next) abort();
-        for (uint32_t v = 0u; v < nv; ++v) reg_next[v] = UINT32_MAX;
-
+    /* Post-RA copy-partner recoloring with 1-hop evacuation & 2-way swapping:
+     * eliminates remaining MI_PCOPY/MI_COPY moves and swap cycles by moving v
+     * (and optionally evacuating up to 3 low-hint blockers) into its partner's reg. */
+    if (norder > 1u && hints != NULL) {
+        uint32_t *rc_list = (uint32_t *)malloc(((size_t)norder + 1u) * sizeof(uint32_t));
+        uint32_t *rc_maxw = (uint32_t *)calloc((size_t)nv + 1u, sizeof(uint32_t));
+        if (!rc_list || !rc_maxw) abort();
+        uint32_t nrc = 0u;
         for (uint32_t oi = 0u; oi < norder; ++oi) {
             uint32_t v = order[oi];
-            MPReg p = v_ivs[v].assigned;
-            if (p != MREG_NONE && p < 64u) {
-                reg_next[v] = reg_head[p];
-                reg_head[p] = v;
+            if (v_ivs[v].assigned == MREG_NONE || v_ivs[v].cold_split) continue;
+            uint32_t mw = (mf->vregs.data[v].hint_preg != MREG_NONE) ? 1u : 0u;
+            for (uint8_t hi = 0u; hi < hints[v].count; ++hi) {
+                if (hints[v].weight[hi] > mw) mw = hints[v].weight[hi];
+            }
+            if (mw > 0u) {
+                rc_maxw[v] = mw;
+                rc_list[nrc++] = v;
             }
         }
+        if (nrc > 1u) {
+            g_recolor_w = rc_maxw;
+            qsort(rc_list, nrc, sizeof(uint32_t), cmp_recolor_order);
+            g_recolor_w = NULL;
+        }
 
-        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+        for (uint32_t pass = 0u; pass < 3u; ++pass) {
             bool any_recolored = false;
-            for (uint32_t oi = 0u; oi < norder; ++oi) {
-                uint32_t v = order[oi];
+            for (uint32_t ri = 0u; ri < nrc; ++ri) {
+                uint32_t v = rc_list[ri];
                 MPReg cur_p = v_ivs[v].assigned;
-                if (cur_p == MREG_NONE || cur_p >= 64u || hints[v].count == 0u ||
-                    v_ivs[v].cold_split) {
-                    continue;
-                }
+                if (cur_p == MREG_NONE || cur_p >= 64u || v_ivs[v].cold_split) continue;
 
                 const LiveInterval *viv = &v_ivs[v];
-                uint64_t cur_score = (mf->vregs.data[v].hint_preg == cur_p) ? 1u : 0u;
-                for (uint8_t hi = 0u; hi < hints[v].count; ++hi) {
-                    if (v_ivs[hints[v].partner[hi]].assigned == cur_p) {
-                        cur_score += hints[v].weight[hi];
-                    }
-                }
+                uint32_t vs = viv->start_pos;
+                uint32_t ve = viv->end_pos;
+                uint64_t cur_score = eval_recolor_hint_score(mf, v_ivs, hints, v, cur_p);
 
                 bool wide_cs_fp_clob = (rc == MREG_CLASS_FP &&
                                         desc->callee_saved_fp_mask != 0u &&
                                         viv->byte_size > desc->cs_fp_max_preserved_bytes);
-                uint32_t call_inter = wide_cs_fp_clob ? iv_next_intersect(viv, call_iv) : UINT32_MAX;
+                bool crosses_call_wide = wide_cs_fp_clob && iv_intersects_fast(viv, call_iv);
 
-                MPReg best_p = MREG_NONE;
-                uint64_t best_score = cur_score;
+                /* Collect unique candidate registers from copy partners and hint_preg. */
+                MPReg cand_regs[10];
+                uint32_t ncand = 0u;
                 for (uint8_t hi = 0u; hi < hints[v].count; ++hi) {
-                    MPReg cand_p = v_ivs[hints[v].partner[hi]].assigned;
-                    if (cand_p == MREG_NONE || cand_p >= 64u || cand_p == cur_p) continue;
-                    if ((pool_mask & REG_BIT(cand_p)) == 0u) continue;
+                    MPReg cp = v_ivs[hints[v].partner[hi]].assigned;
+                    if (cp == MREG_NONE || cp >= 64u || cp == cur_p) continue;
+                    if ((pool_mask & REG_BIT(cp)) == 0u) continue;
+                    bool dup = false;
+                    for (uint32_t ci = 0u; ci < ncand; ++ci) {
+                        if (cand_regs[ci] == cp) { dup = true; break; }
+                    }
+                    if (!dup && ncand < 10u) cand_regs[ncand++] = cp;
+                }
+                MPReg hp = mf->vregs.data[v].hint_preg;
+                if (hp != MREG_NONE && hp < 64u && hp != cur_p &&
+                    (pool_mask & REG_BIT(hp)) != 0u && ncand < 10u) {
+                    bool dup = false;
+                    for (uint32_t ci = 0u; ci < ncand; ++ci) {
+                        if (cand_regs[ci] == hp) { dup = true; break; }
+                    }
+                    if (!dup) cand_regs[ncand++] = hp;
+                }
 
-                    uint64_t cand_score = (mf->vregs.data[v].hint_preg == cand_p) ? 1u : 0u;
-                    for (uint8_t hj = 0u; hj < hints[v].count; ++hj) {
-                        if (v_ivs[hints[v].partner[hj]].assigned == cand_p) {
-                            cand_score += hints[v].weight[hj];
+                MPReg    best_p          = MREG_NONE;
+                int64_t  best_gain       = 0;
+                uint32_t best_nevac      = 0u;
+                uint32_t best_evac_v[3];
+                MPReg    best_evac_p[3];
+
+                for (uint32_t ci = 0u; ci < ncand; ++ci) {
+                    MPReg cand_p = cand_regs[ci];
+                    uint8_t cpi = preg_to_idx[cand_p];
+                    bool cand_zero = (cpi < cs_prefix) ||
+                                     (cpi < 64u && (used_pool_mask & (UINT64_C(1) << cpi)) != 0u);
+                    uint64_t cand_score = eval_recolor_hint_score(mf, v_ivs, hints, v, cand_p);
+                    if (cand_score <= cur_score) continue;
+                    uint64_t raw_gain = cand_score - cur_score;
+
+                    if (iv_intersects_fast(viv, &fixed_ivs[cand_p])) continue;
+                    if (crosses_call_wide && is_callee_saved_fp(desc, cand_p)) continue;
+
+                    /* Find up to 3 clashing intervals in reg_lists[cand_p]. */
+                    uint32_t clash_v[3];
+                    uint32_t ncl = 0u;
+                    bool too_many = false;
+                    const RegList *crl = &reg_lists[cand_p];
+                    if (crl->len > 0u && vs < crl->max_end && ve > crl->data[0].start) {
+                        for (uint32_t idx = 0u; idx < crl->len; ++idx) {
+                            const RegEntry *e = &crl->data[idx];
+                            if (e->start >= ve) break;
+                            if (e->end <= vs) continue;
+                            if (!iv_intersects_fast(viv, &v_ivs[e->v])) continue;
+                            if (ncl >= 3u || v_ivs[e->v].cold_split ||
+                                mf->vregs.data[e->v].fixed_preg != MREG_NONE) {
+                                too_many = true;
+                                break;
+                            }
+                            clash_v[ncl++] = e->v;
                         }
                     }
-                    if (cand_score <= best_score) continue;
+                    if (too_many) continue;
 
-                    /* Verify cand_p is 100% conflict-free for v. */
-                    if (iv_next_intersect(viv, &fixed_ivs[cand_p]) != UINT32_MAX) continue;
-                    if (wide_cs_fp_clob &&
-                        is_callee_saved_fp(desc, cand_p) && call_inter != UINT32_MAX) {
+                    if (ncl == 0u) {
+                        if (!cand_zero && raw_gain < UINT64_C(4)) continue;
+                        if ((int64_t)raw_gain > best_gain) {
+                            best_p     = cand_p;
+                            best_gain  = (int64_t)raw_gain;
+                            best_nevac = 0u;
+                        }
                         continue;
                     }
-                    bool clash = false;
-                    for (uint32_t u = reg_head[cand_p]; u != UINT32_MAX; u = reg_next[u]) {
-                        if (iv_next_intersect(viv, &v_ivs[u]) != UINT32_MAX) {
-                            clash = true;
+
+                    /* Try evacuating each blocker u_k to a zero-cost alt_p != cand_p
+                     * (including cur_p, which acts as a direct 2-way swap!). */
+                    MPReg   evac_p[3];
+                    int64_t evac_delta = 0;
+                    bool    evac_ok    = true;
+                    for (uint32_t ek = 0u; ek < ncl; ++ek) {
+                        uint32_t u = clash_v[ek];
+                        const LiveInterval *uiv = &v_ivs[u];
+                        uint32_t us = uiv->start_pos;
+                        uint32_t ue = uiv->end_pos;
+                        uint64_t u_old = eval_recolor_hint_score(mf, v_ivs, hints, u, cand_p);
+                        bool u_wide_fp = (rc == MREG_CLASS_FP &&
+                                          desc->callee_saved_fp_mask != 0u &&
+                                          uiv->byte_size > desc->cs_fp_max_preserved_bytes);
+                        bool u_call_wide = u_wide_fp && iv_intersects_fast(uiv, call_iv);
+
+                        MPReg    alt_best    = MREG_NONE;
+                        uint64_t alt_best_sc = 0u;
+                        for (uint32_t pi = 0u; pi < pool_len; ++pi) {
+                            MPReg ap = pool[pi];
+                            if (ap >= 64u || ap == cand_p) continue;
+                            bool ap_zero = (pi < cs_prefix) ||
+                                           (pi < 64u && (used_pool_mask & (UINT64_C(1) << pi)) != 0u);
+                            if (!ap_zero) continue;
+                            if (iv_intersects_fast(uiv, &fixed_ivs[ap])) continue;
+                            if (u_call_wide && is_callee_saved_fp(desc, ap)) continue;
+                            uint32_t skip = (ap == cur_p) ? v : UINT32_MAX;
+                            if (reg_list_clashes_except(&reg_lists[ap], v_ivs, uiv, us, ue, skip)) {
+                                continue;
+                            }
+                            bool prev_clash = false;
+                            for (uint32_t pe = 0u; pe < ek; ++pe) {
+                                if (evac_p[pe] == ap && iv_intersects_fast(uiv, &v_ivs[clash_v[pe]])) {
+                                    prev_clash = true;
+                                    break;
+                                }
+                            }
+                            if (prev_clash) continue;
+                            uint64_t asc = eval_recolor_hint_score(mf, v_ivs, hints, u, ap);
+                            if (alt_best == MREG_NONE || asc > alt_best_sc) {
+                                alt_best    = ap;
+                                alt_best_sc = asc;
+                            }
+                        }
+                        if (alt_best == MREG_NONE) {
+                            evac_ok = false;
                             break;
                         }
+                        evac_p[ek] = alt_best;
+                        evac_delta += (int64_t)alt_best_sc - (int64_t)u_old;
                     }
-                    if (!clash) {
-                        best_score = cand_score;
-                        best_p = cand_p;
+                    if (!evac_ok) continue;
+                    int64_t net_gain = (int64_t)raw_gain + evac_delta;
+                    if (!cand_zero && net_gain < 4) continue;
+                    if (net_gain > best_gain) {
+                        best_p     = cand_p;
+                        best_gain  = net_gain;
+                        best_nevac = ncl;
+                        for (uint32_t ek = 0u; ek < ncl; ++ek) {
+                            best_evac_v[ek] = clash_v[ek];
+                            best_evac_p[ek] = evac_p[ek];
+                        }
                     }
                 }
 
                 if (best_p != MREG_NONE) {
-                    uint32_t *pp = &reg_head[cur_p];
-                    while (*pp != UINT32_MAX) {
-                        if (*pp == v) { *pp = reg_next[v]; break; }
-                        pp = &reg_next[*pp];
+                    reg_list_remove_v(&reg_lists[cur_p], vs, v);
+                    for (uint32_t ek = 0u; ek < best_nevac; ++ek) {
+                        uint32_t u = best_evac_v[ek];
+                        reg_list_remove_v(&reg_lists[best_p], v_ivs[u].start_pos, u);
                     }
-                    reg_next[v] = reg_head[best_p];
-                    reg_head[best_p] = v;
+                    reg_list_insert(&reg_lists[best_p], vs, ve, v);
                     v_ivs[v].assigned = best_p;
+                    if (preg_to_idx[best_p] < 64u) {
+                        used_pool_mask |= (UINT64_C(1) << preg_to_idx[best_p]);
+                    }
+                    for (uint32_t ek = 0u; ek < best_nevac; ++ek) {
+                        uint32_t u = best_evac_v[ek];
+                        MPReg ap = best_evac_p[ek];
+                        reg_list_insert(&reg_lists[ap], v_ivs[u].start_pos, v_ivs[u].end_pos, u);
+                        v_ivs[u].assigned = ap;
+                    }
                     any_recolored = true;
                 }
             }
             if (!any_recolored) break;
         }
-        free(reg_next);
+        free(rc_list);
+        free(rc_maxw);
     }
 
+    for (uint32_t r = 0u; r < 64u; ++r) free(reg_lists[r].data);
+    free(heap);
+    free(evict_cnt);
     free(order);
-    free(active);
-    free(inactive);
     free(hints);
 }
 
@@ -3807,7 +4132,63 @@ static bool minst_invalidates_spill_cache(const MInst *mi, PirArch arch) {
     }
 }
 
-static bool minst_clobbers_scratches(const MInst *mi, const PirTargetSpec *target,
+static bool slot_access_is_direct(const MFunc *mf, const ArchRegDesc *desc,
+                                  uint64_t frame_est, bool has_overaligned_slot,
+                                  bool is_fp, uint8_t width);
+
+static bool nonspill_slot_op_clobbers_scratches(const MFunc *mf, const ArchRegDesc *desc,
+                                                const MInst *mi, uint64_t frame_est,
+                                                bool has_overaligned_slot) {
+    if (!mf->target) return true;
+    PirArch arch = mf->target->arch;
+    if (arch == PIR_ARCH_ARM64) {
+        if (mi->op == MI_FRAME_ADDR) {
+            /* arm64_frame.c always computes MI_FRAME_ADDR using dst itself as scratch. */
+            return false;
+        }
+        if (mi->op == MI_LOAD_SLOT && mi->op_count >= 2u &&
+            mi->ops[0].kind == MOP_PREG && mi->ops[0].u.preg < 32u) {
+            /* arm64_frame.c uses dst itself as scratch for GP MI_LOAD_SLOT. */
+            return false;
+        }
+        if ((mi->op == MI_LOAD_SLOT || mi->op == MI_STORE_SLOT) &&
+            mi->op_count >= 2u && mi->ops[1].kind == MOP_SLOT &&
+            mi->ops[1].u.slot_id < mf->slots.len) {
+            if (mf->has_alloca_dyn || has_overaligned_slot) return true;
+            int64_t extra = (mi->op_count >= 3u && mi->ops[2].kind == MOP_IMM) ? mi->ops[2].u.imm : 0;
+            if (extra < 0 || extra > 4095) return true;
+            uint64_t total_est = frame_est + (uint64_t)extra;
+            /* Unscaled ldur/stur handles [-256, 255] regardless of alignment; reserve
+             * 160B headroom for worst-case callee-saved GP (80B) + FP (64B) + alignment. */
+            if (!mf->is_variadic && total_est <= 95u) return false;
+            bool is_fp = (mi->ops[0].kind == MOP_PREG && mi->ops[0].u.preg >= 32u);
+            uint32_t w = (mi->width > 0u) ? (uint32_t)mi->width : 1u;
+            uint32_t sl_al = mf->slots.data[mi->ops[1].u.slot_id].align;
+            if (w <= 16u && sl_al >= w && (extra % (int64_t)w) == 0 &&
+                slot_access_is_direct(mf, desc, total_est, has_overaligned_slot, is_fp, mi->width)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (arch == PIR_ARCH_RV64 || arch == PIR_ARCH_RV32 ||
+        arch == PIR_ARCH_RV32EC || arch == PIR_ARCH_LOONGARCH64) {
+        if (mi->width >= 16u || mi->arr != MARR_NONE) return true;
+        if (mf->has_alloca_dyn || mf->is_variadic || has_overaligned_slot) return true;
+        int64_t extra = (mi->op_count >= 3u && mi->ops[2].kind == MOP_IMM) ? mi->ops[2].u.imm : 0;
+        if (extra < -2048 || extra > 2047) return true;
+        uint64_t extra_abs = (extra < 0) ? (uint64_t)(-extra) : (uint64_t)extra;
+        bool is_fp = (mi->op != MI_FRAME_ADDR && mi->ops[0].kind == MOP_PREG && mi->ops[0].u.preg >= 32u);
+        uint8_t check_w = (mi->op == MI_FRAME_ADDR) ? 4u : mi->width;
+        return !slot_access_is_direct(mf, desc, frame_est + extra_abs, has_overaligned_slot,
+                                      is_fp, check_w);
+    }
+    return true;
+}
+
+static bool minst_clobbers_scratches(const MFunc *mf, const ArchRegDesc *desc,
+                                     const MInst *mi, const PirTargetSpec *target,
+                                     uint64_t frame_est, bool has_overaligned_slot,
                                      bool t2_small_gp_frame, bool t2_small_fp_frame) {
     PirArch arch = target->arch;
     if (arch == PIR_ARCH_X86_64 || arch == PIR_ARCH_I386 || arch == PIR_ARCH_I8086) return false;
@@ -3816,6 +4197,7 @@ static bool minst_clobbers_scratches(const MInst *mi, const PirTargetSpec *targe
     }
     switch ((unsigned)mi->op) {
         case MI_LOAD_SLOT: case MI_STORE_SLOT: case MI_FRAME_ADDR:
+            return nonspill_slot_op_clobbers_scratches(mf, desc, mi, frame_est, has_overaligned_slot);
         case MI_LOAD_INARG: case MI_INARG_ADDR: case MI_STORE_OUTARG:
         case MI_RV32_LOAD_IMM_F64: case MI_RV32_SYM_ADDR:
         case MI_T2_LD: case MI_T2_ST: case MI_T2_LD_IDX: case MI_T2_ST_IDX:
@@ -4033,7 +4415,7 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                 ins.ops[0].is_def && !ins.ops[0].is_use) {
                 MVReg dv = ins.ops[0].u.vreg;
                 if (dv < mf->vregs.len && remat_ok[dv] &&
-                    ins.op == remat_inst[dv].op &&
+                    (ins.op == remat_inst[dv].op || ins.op == MI_COPY) &&
                     mf->vregs.data[dv].assigned_preg == MREG_NONE) {
                     continue;
                 }
@@ -4360,7 +4742,12 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
             PirArch fw_arch = mf->target->arch;
             FpAliasMode fp_alias = desc->fp_alias_mode;
             bool is_x86 = (fw_arch == PIR_ARCH_X86_64 || fw_arch == PIR_ARCH_I386 || fw_arch == PIR_ARCH_I8086);
-            struct { bool valid; uint32_t slot_id; MPReg reg; uint8_t width; } sc[2];
+            uint32_t n_fp_sc = (desc->fp_scratch[0] == MREG_NONE) ? 0u
+                             : (desc->fp_scratch[2] == MREG_NONE) ? 2u : 3u;
+            uint32_t sc_cap = (uint32_t)desc->gp_scratch_count + n_fp_sc;
+            if (sc_cap < 2u) sc_cap = 2u;
+            if (sc_cap > 6u) sc_cap = 6u;
+            struct { bool valid; uint32_t slot_id; MPReg reg; uint8_t width; } sc[6];
             struct { bool valid; uint32_t slot_id; uint32_t inst_idx; uint8_t width; } pst[4];
             memset(sc, 0, sizeof(sc));
             memset(pst, 0, sizeof(pst));
@@ -4375,7 +4762,7 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                     uint32_t sid = mi->ops[1].u.slot_id;
                     MPReg dst = mi->ops[0].u.preg;
                     bool hit = false;
-                    for (uint32_t e = 0u; e < 2u; ++e) {
+                    for (uint32_t e = 0u; e < sc_cap; ++e) {
                         if (sc[e].valid && sc[e].slot_id == sid && sc[e].width == mi->width) {
                             bool same_rc = is_x86 ? (x64_is_fp_preg(dst) == x64_is_fp_preg(sc[e].reg))
                                                   : ((dst >= 32u) == (sc[e].reg >= 32u));
@@ -4389,7 +4776,7 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                                 *mi = minst_make_2(MI_COPY, mi->width, mi->loc_idx,
                                     mop_preg_def(dst), mop_preg_use(src));
                                 if (track_cs) record_callee_saved_use(mf, desc, dst);
-                                for (uint32_t u = 0u; u < 2u; ++u) {
+                                for (uint32_t u = 0u; u < sc_cap; ++u) {
                                     if (sc[u].valid && spill_cache_regs_overlap(fp_alias, sc[u].reg, dst)) {
                                         sc[u].valid = false;
                                     }
@@ -4407,7 +4794,7 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                     bool dst_is_fp = is_x86 ? x64_is_fp_preg(dst) : (dst >= 32u);
                     bool safe_ld = slot_access_is_direct(mf, desc, frame_est,
                                                          has_overaligned_slot, dst_is_fp, mi->width);
-                    for (uint32_t u = 0u; u < 2u; ++u) {
+                    for (uint32_t u = 0u; u < sc_cap; ++u) {
                         if (sc[u].valid &&
                             (spill_cache_regs_overlap(fp_alias, sc[u].reg, dst) ||
                              (!safe_ld &&
@@ -4416,11 +4803,18 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                             sc[u].valid = false;
                         }
                     }
-                    sc[sc_next].valid   = true;
-                    sc[sc_next].slot_id = sid;
-                    sc[sc_next].reg     = dst;
-                    sc[sc_next].width   = mi->width;
-                    sc_next ^= 1u;
+                    uint32_t tgt = UINT32_MAX;
+                    for (uint32_t u = 0u; u < sc_cap; ++u) {
+                        if (!sc[u].valid) { tgt = u; break; }
+                    }
+                    if (tgt == UINT32_MAX) {
+                        tgt = sc_next;
+                        sc_next = (sc_next + 1u) % sc_cap;
+                    }
+                    sc[tgt].valid   = true;
+                    sc[tgt].slot_id = sid;
+                    sc[tgt].reg     = dst;
+                    sc[tgt].width   = mi->width;
                     continue;
                 }
                 if (mi->op == MI_STORE_SLOT && mi->op_count == 2u &&
@@ -4458,7 +4852,7 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                     bool safe_st = slot_access_is_direct(mf, desc, frame_est,
                                                          has_overaligned_slot, src_is_fp, mi->width);
                     if (!safe_st) {
-                        for (uint32_t u = 0u; u < 2u; ++u) {
+                        for (uint32_t u = 0u; u < sc_cap; ++u) {
                             if (sc[u].valid && sc[u].reg != src &&
                                 (sc[u].reg == GP_SCRATCH[0] || sc[u].reg == GP_SCRATCH[1] ||
                                  sc[u].reg == GP_SCRATCH[2])) {
@@ -4467,12 +4861,20 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                         }
                     }
                     uint32_t tgt = UINT32_MAX;
-                    for (uint32_t u = 0u; u < 2u; ++u) {
-                        if (sc[u].valid && sc[u].slot_id == sid) { tgt = u; break; }
+                    for (uint32_t u = 0u; u < sc_cap; ++u) {
+                        if (sc[u].valid && sc[u].slot_id == sid) {
+                            if (tgt == UINT32_MAX) tgt = u;
+                            else sc[u].valid = false;
+                        }
                     }
                     if (tgt == UINT32_MAX) {
-                        tgt = sc_next;
-                        sc_next ^= 1u;
+                        for (uint32_t u = 0u; u < sc_cap; ++u) {
+                            if (!sc[u].valid) { tgt = u; break; }
+                        }
+                        if (tgt == UINT32_MAX) {
+                            tgt = sc_next;
+                            sc_next = (sc_next + 1u) % sc_cap;
+                        }
                     }
                     sc[tgt].valid   = true;
                     sc[tgt].slot_id = sid;
@@ -4497,12 +4899,13 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                     for (uint32_t p = 0u; p < 4u; ++p) pst[p].valid = false;
                 }
                 if (minst_invalidates_spill_cache(mi, fw_arch)) {
-                    sc[0].valid = false;
-                    sc[1].valid = false;
+                    for (uint32_t u = 0u; u < sc_cap; ++u) sc[u].valid = false;
                     continue;
                 }
-                if (minst_clobbers_scratches(mi, mf->target, t2_small_gp_frame, t2_small_fp_frame)) {
-                    for (uint32_t u = 0u; u < 2u; ++u) {
+                if (minst_clobbers_scratches(mf, desc, mi, mf->target, frame_est,
+                                             has_overaligned_slot, t2_small_gp_frame,
+                                             t2_small_fp_frame)) {
+                    for (uint32_t u = 0u; u < sc_cap; ++u) {
                         if (sc[u].valid &&
                             (sc[u].reg == GP_SCRATCH[0] || sc[u].reg == GP_SCRATCH[1] ||
                              sc[u].reg == GP_SCRATCH[2])) {
@@ -4513,7 +4916,7 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                 for (uint8_t k = 0u; k < mi->op_count; ++k) {
                     if (mi->ops[k].kind == MOP_PREG && mi->ops[k].is_def) {
                         MPReg dp = mi->ops[k].u.preg;
-                        for (uint32_t u = 0u; u < 2u; ++u) {
+                        for (uint32_t u = 0u; u < sc_cap; ++u) {
                             if (sc[u].valid && spill_cache_regs_overlap(fp_alias, sc[u].reg, dp)) {
                                 sc[u].valid = false;
                             }
@@ -4686,16 +5089,11 @@ static bool t2_is_vfp_imm32(uint64_t bits) {
     }
 }
 
-static bool mblk_is_cold_trap(const MBlock *blk) {
-    if (blk->succs.len != 0u || blk->insts.len == 0u) return false;
-    return mopcode_is_trap(blk->insts.data[blk->insts.len - 1u].op);
-}
-
 /* Post-RA block layout:
  *   1. Latch-before-header placement for multi-block natural loops that have a direct
  *      header->latch fast-continue edge (following single-jump forwarding blocks) and
  *      a conditional latch->(header, exit) branch, so latch falls through into header.
- *   2. Cold trap-block sinking so hot checks fall through cleanly. */
+ *   2. Cold trap/noreturn-sink block outlining so hot checks fall through cleanly. */
 static void mfunc_layout_blocks(MFunc *mf) {
     uint32_t nb = mf->blocks.len;
     if (nb < 3u) return;
@@ -4716,7 +5114,7 @@ static void mfunc_layout_blocks(MFunc *mf) {
     for (uint32_t b = 1u; b < nb; ++b) {
         if (redir[b] != b) continue;
         const MBlock *blk = &mf->blocks.data[b];
-        if (mblk_is_cold_trap(blk)) is_cold[b] = 1u;
+        if (mblk_is_cold_sink(blk)) is_cold[b] = 1u;
         for (uint32_t si = 0u; si < blk->succs.len; ++si) {
             uint32_t raw_s = blk->succs.data[si];
             uint32_t h = (raw_s < nb) ? redir[raw_s] : raw_s;
@@ -4962,8 +5360,14 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
 
     compute_block_weights(mf, blk_weight);
 
-    /* Identify single-def constant/symbol/frame-addr materializations that are not
+    /* Identify single-def constant/symbol/frame-addr materializations (including
+     * single-def MI_COPY chains such as inttoptr 0 / bitcast const) that are not
      * MI_PCOPY dsts so they can be rematerialized cheaply if spilled. */
+    MVReg   *copy_src = (MVReg *)malloc(((size_t)nv + 1u) * sizeof(MVReg));
+    uint8_t *copy_w   = (uint8_t *)calloc((size_t)nv + 1u, sizeof(uint8_t));
+    if (!copy_src || !copy_w) abort();
+    for (uint32_t v = 0u; v <= nv; ++v) copy_src[v] = MVREG_NONE;
+
     PirArch ra_arch = mf->target ? mf->target->arch : PIR_ARCH_UNKNOWN;
     bool allow_frame_remat = (ra_arch != PIR_ARCH_UNKNOWN);
     for (uint32_t b = 0u; b < nb; ++b) {
@@ -5012,6 +5416,14 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
                             if (ins->op == MI_X64_MOV_RI) remat_inst[v].aux_id = 0u;
                         } else {
                             remat_ok[v] = 0u;
+                            if (def_cnt[v] == 1u && k == 0u && !ins->ops[0].is_use &&
+                                ins->op == MI_COPY && ins->op_count == 2u &&
+                                ins->ops[1].kind == MOP_VREG && ins->ops[1].is_use &&
+                                !ins->ops[1].is_def && ins->ops[1].u.vreg < nv &&
+                                ins->ops[1].u.vreg != v) {
+                                copy_src[v] = ins->ops[1].u.vreg;
+                                copy_w[v]   = ins->width;
+                            }
                         }
                     }
                 }
@@ -5042,6 +5454,39 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
             is_sym_addr_remat && use_cnt[v] > desc->sym_addr_remat_use_max) {
             remat_ok[v] = 0u;
         }
+    }
+
+    /* Propagate rematerializability through single-def MI_COPY chains (e.g. inttoptr 0). */
+    for (uint32_t prop_it = 0u; prop_it < 4u; ++prop_it) {
+        bool prop_changed = false;
+        for (uint32_t v = 0u; v < nv; ++v) {
+            if (remat_ok[v] || def_cnt[v] != 1u || in_pcopy[v] ||
+                mf->vregs.data[v].fixed_preg != MREG_NONE) {
+                continue;
+            }
+            MVReg u = copy_src[v];
+            if (u == MVREG_NONE || u >= nv || !remat_ok[u]) continue;
+            const MVRegInfo *vi = &mf->vregs.data[v];
+            const MVRegInfo *ui = &mf->vregs.data[u];
+            if (vi->rclass != ui->rclass || vi->byte_size != ui->byte_size) continue;
+            bool w_ok = (vi->rclass == MREG_CLASS_FP)
+                        ? (copy_w[v] == remat_inst[u].width)
+                        : (copy_w[v] >= remat_inst[u].width);
+            if (!w_ok) continue;
+            bool is_sym = (desc->sym_addr_remat_op != MI_NOP &&
+                           remat_inst[u].op == desc->sym_addr_remat_op);
+            if (is_sym && desc->sym_addr_remat_use_max != 0u &&
+                use_cnt[v] > desc->sym_addr_remat_use_max) {
+                continue;
+            }
+            remat_ok[v]   = 1u;
+            remat_inst[v] = remat_inst[u];
+            prop_changed  = true;
+        }
+        if (!prop_changed) break;
+    }
+
+    for (uint32_t v = 0u; v < nv; ++v) {
         v_ivs[v].vreg      = v;
         v_ivs[v].rclass    = mf->vregs.data[v].rclass;
         v_ivs[v].byte_size = mf->vregs.data[v].byte_size;
@@ -5057,6 +5502,8 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
             v_ivs[v].remat_cost = 0u;
         }
     }
+    free(copy_src);
+    free(copy_w);
     free(def_cnt);
     free(use_cnt);
     free(in_pcopy);
