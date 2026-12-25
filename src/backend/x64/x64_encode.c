@@ -1414,7 +1414,10 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_X64_PUNPCKLBW: case MI_X64_PUNPCKLWD: case MI_X64_PUNPCKHWD: case MI_X64_PUNPCKLDQ:
         case MI_X64_PUNPCKLQDQ: case MI_X64_PUNPCKHQDQ:
         case MI_X64_UNPCKLPS: case MI_X64_UNPCKHPS:
+        case MI_X64_PACKSSWB: case MI_X64_PACKSSDW:
         case MI_X64_PMAXUB: case MI_X64_PMINUB:
+        case MI_X64_PMAXUW: case MI_X64_PMINUW:
+        case MI_X64_PMAXUD: case MI_X64_PMINUD:
         case MI_X64_CVTDQ2PS: case MI_X64_CVTTPS2DQ: {
             bool is_3op = (ins->op_count == 3u);
             uint32_t d = rnum(ins->ops[0].u.preg);
@@ -1490,8 +1493,14 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 case MI_X64_PUNPCKHQDQ: pp = 1u; op = 0x6Du; evex_w = true; break;
                 case MI_X64_UNPCKLPS:   pp = 0u; op = 0x14u; break;
                 case MI_X64_UNPCKHPS:   pp = 0u; op = 0x15u; break;
+                case MI_X64_PACKSSWB:   pp = 1u; op = 0x63u; break;
+                case MI_X64_PACKSSDW:   pp = 1u; op = 0x6Bu; break;
                 case MI_X64_PMAXUB:     pp = 1u; op = 0xDEu; break;
                 case MI_X64_PMINUB:     pp = 1u; op = 0xDAu; break;
+                case MI_X64_PMAXUW:     pp = 1u; mm = 2u; op = 0x3Eu; break;
+                case MI_X64_PMINUW:     pp = 1u; mm = 2u; op = 0x3Au; break;
+                case MI_X64_PMAXUD:     pp = 1u; mm = 2u; op = 0x3Fu; break;
+                case MI_X64_PMINUD:     pp = 1u; mm = 2u; op = 0x3Bu; break;
                 case MI_X64_CVTDQ2PS:   pp = 0u; op = 0x5Bu; is_unary = true; break;
                 case MI_X64_CVTTPS2DQ:  pp = 2u; op = 0x5Bu; is_unary = true; break;
                 default: return false;
@@ -1628,6 +1637,20 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t kind = (ins->aux_id < 12u) ? ins->aux_id : 0u;
             enc_vec_rr(ctx, w, true, 2u, 1u, false, PMOV_OP[kind],
                        rnum(ins->ops[0].u.preg), 0u, rnum(ins->ops[1].u.preg));
+            return true;
+        }
+
+        case MI_X64_VPMOV_TRUNC: {
+            static const uint8_t PMOVT_OP[6] = {
+                0x30u, 0x33u, 0x35u, 0x31u, 0x34u, 0x32u
+            };
+            uint32_t kind = (ins->aux_id < 6u) ? ins->aux_id : 0u;
+            uint32_t d = rnum(ins->ops[0].u.preg);
+            uint32_t s = rnum(ins->ops[1].u.preg);
+            /* EVEX.512.F3.0F38.W0 op /r (MR: reg=src zmm, rm=dst ymm/xmm) */
+            emit_evex(ctx, 2u, 2u, 2u, false, s, 0u, 0u, d);
+            b1(ctx, PMOVT_OP[kind]);
+            emit_modrm_reg(ctx, s, d);
             return true;
         }
 

@@ -411,6 +411,8 @@ static bool a64_sw_inst_allowed(const MInst *ins, bool allow_branch) {
         case MI_A64_BCOND:
         case MI_A64_CBZ:
         case MI_A64_CBNZ:
+        case MI_A64_TBZ:
+        case MI_A64_TBNZ:
             return allow_branch;
         default:
             return false;
@@ -425,6 +427,45 @@ static bool a64_sw_op_needs_64(const MInst *ins, uint32_t k) {
         return true;
     }
     return false;
+}
+
+static bool a64_sw_op_uses_sp_at(const MInst *ins, uint32_t op_idx) {
+    switch ((unsigned)ins->op) {
+        case MI_COPY:
+        case MI_A64_MOV_RR:
+        case MI_A64_ADD_RI:
+        case MI_A64_ADDS_RI:
+        case MI_A64_SUB_RI:
+        case MI_A64_SUBS_RI:
+        case MI_A64_ADD_RR:
+        case MI_A64_ADDS_RR:
+        case MI_A64_LDR:
+        case MI_A64_STR:
+        case MI_A64_LDR_REG:
+        case MI_A64_STR_REG:
+            return op_idx == 1u;
+        case MI_A64_SUB_RR:
+        case MI_A64_SUBS_RR:
+            return op_idx == 1u && ins->aux_id != 1u; /* aux_id==1 is neg (sub dst, xzr, src) */
+        case MI_A64_CMP_RI:
+        case MI_A64_CMP_SXTW:
+        case MI_A64_CMP_ASR63:
+            return op_idx == 0u;
+        default:
+            return false;
+    }
+}
+
+static bool a64_sw_check_gp_op(const MInst *ins, uint32_t op_idx, MPReg p, bool is_def) {
+    if (p == A64_FP_REG || p == A64_LR_REG || p == A64_GP(18u) ||
+        p == A64_SCRATCH_GP0 || p == A64_SCRATCH_GP1 || p == A64_SCRATCH_GP2) {
+        return false;
+    }
+    if (p == A64_SP) {
+        /* Reg 31 is SP in def or SP-encoding operand slots, XZR as read-only source elsewhere. */
+        if (is_def || a64_sw_op_uses_sp_at(ins, op_idx)) return false;
+    }
+    return true;
 }
 
 static bool a64_sw_check_gp_reg(MPReg p, bool is_def, MOpcode op, const void *ctx) {
@@ -444,6 +485,11 @@ static bool a64_sw_match_cond_br(const MInst *ins, uint32_t *out_tgt_op_idx) {
     if ((ins->op == MI_A64_BCOND || ins->op == MI_A64_CBZ || ins->op == MI_A64_CBNZ) &&
         ins->op_count == 2u && ins->ops[1].kind == MOP_BLOCK) {
         *out_tgt_op_idx = 1u;
+        return true;
+    }
+    if ((ins->op == MI_A64_TBZ || ins->op == MI_A64_TBNZ) &&
+        ins->op_count == 3u && ins->ops[2].kind == MOP_BLOCK) {
+        *out_tgt_op_idx = 2u;
         return true;
     }
     return false;
@@ -571,7 +617,7 @@ static bool a64_ext_check_early_insts(const MBlock *eb, uint32_t limit,
                 }
                 continue;
             }
-            if (!a64_sw_check_gp_reg(p, false, ins->op, NULL)) return false;
+            if (!a64_sw_check_gp_op(ins, k, p, false)) return false;
             if (a64_sw_is_cs_gp(p, NULL)) {
                 uint32_t r = a64_reg_num(p);
                 if (r >= 32u || st->cs_gp_map[r] == PIR_SW_MPREG_NONE ||
@@ -600,7 +646,7 @@ static bool a64_ext_check_early_insts(const MBlock *eb, uint32_t limit,
                 if (fr < 32u) *clobbered_fp |= (1u << fr);
                 continue;
             }
-            if (a64_sw_is_cs_gp(p, NULL) || !a64_sw_check_gp_reg(p, true, ins->op, NULL)) {
+            if (a64_sw_is_cs_gp(p, NULL) || !a64_sw_check_gp_op(ins, k, p, true)) {
                 return false;
             }
             uint32_t r = a64_reg_num(p);
@@ -659,7 +705,7 @@ static void a64_ext_rewrite_uses(MInst *ins, const A64SwState *st) {
 }
 
 static bool a64_ext_validate_guard(const MFunc *mf, uint32_t old_n, uint32_t cur_blk,
-                                   bool is_root, const A64SwState *st,
+                                   bool is_root, bool allow_spine_copies, const A64SwState *st,
                                    A64SwGuard *out_node, A64SwState *out_next) {
     if (cur_blk >= old_n) return false;
     const MBlock *gb = &mf->blocks.data[cur_blk];
@@ -684,9 +730,9 @@ static bool a64_ext_validate_guard(const MFunc *mf, uint32_t old_n, uint32_t cur
         return false;
     }
 
-    /* Pre-scan entry block register usage so temp allocation & arg-copy clobber checks are exact. */
+    /* Pre-scan block register usage so temp allocation & arg-copy clobber checks are exact. */
     uint32_t b0_mentioned_gp = 0u, b0_written_gp = 0u, b0_written_fp = 0u;
-    if (is_root) {
+    if (is_root || allow_spine_copies) {
         for (uint32_t j = 0u; j + 1u < len; ++j) {
             const MInst *ins = &gb->insts.data[j];
             for (uint32_t k = 0u; k < ins->op_count; ++k) {
@@ -732,8 +778,8 @@ static bool a64_ext_validate_guard(const MFunc *mf, uint32_t old_n, uint32_t cur
 
         if (!a64_sw_inst_allowed(ins, is_last_br)) return false;
 
-        /* Case B (entry only): incoming GP arg copy `mov xCS, xArg` when xArg is never written in B0. */
-        if (is_root && !is_last_br &&
+        /* Case B (entry or intact spine): incoming GP arg copy `mov xCS, xArg` when xArg is never written. */
+        if ((is_root || allow_spine_copies) && !is_last_br &&
             (ins->op == MI_COPY || ins->op == MI_A64_MOV_RR) &&
             (ins->width == 4u || ins->width == 8u) &&
             ins->op_count == 2u &&
@@ -756,7 +802,7 @@ static bool a64_ext_validate_guard(const MFunc *mf, uint32_t old_n, uint32_t cur
                 next.def_insts[next.n_def_insts++] = *ins;
                 continue;
             }
-            /* Otherwise fall through to Case D to remap into a free temp x9..x14. */
+            /* Otherwise fall through to Case D (if is_root) to remap into a free temp x9..x14. */
         }
 
         /* Case C (entry only): incoming FP arg copy `fmov dCS, dArg` (d8..d15 <- d0..d7). */
@@ -809,7 +855,7 @@ static bool a64_ext_validate_guard(const MFunc *mf, uint32_t old_n, uint32_t cur
                     }
                     continue;
                 }
-                if (!a64_sw_check_gp_reg(p, false, ins->op, NULL)) return false;
+                if (!a64_sw_check_gp_op(ins, k, p, false)) return false;
                 uint32_t r = a64_reg_num(p);
                 if (a64_sw_is_cs_gp(p, NULL)) {
                     if (r >= 32u || next.cs_gp_map[r] == PIR_SW_MPREG_NONE ||
@@ -862,7 +908,7 @@ static bool a64_ext_validate_guard(const MFunc *mf, uint32_t old_n, uint32_t cur
                 }
                 continue;
             }
-            if (!a64_sw_check_gp_reg(p, op->is_def, ins->op, NULL)) return false;
+            if (!a64_sw_check_gp_op(ins, k, p, op->is_def)) return false;
             if (!a64_sw_is_cs_gp(p, NULL) && r < 32u && (next.temp_gp & (1u << r)) != 0u) {
                 return false;
             }
@@ -993,13 +1039,14 @@ static bool a64_try_ext_shrink_wrap(MFunc *mf,
     }
 
     A64SwGuard root_node;
-    if (!a64_ext_validate_guard(mf, old_n, 0u, true, cur, &root_node, cur)) {
+    if (!a64_ext_validate_guard(mf, old_n, 0u, true, true, cur, &root_node, cur)) {
         free(cur); free(best); free(pred_cnt);
         return false;
     }
     cur->guards[cur->n_guards++] = root_node;
 
-    bool has_best = false;
+    bool has_best     = false;
+    bool spine_intact = true;
     for (;;) {
         a64_ext_classify_edges(mf, cur);
 
@@ -1026,16 +1073,20 @@ static bool a64_try_ext_shrink_wrap(MFunc *mf,
         }
         if (cur->n_guards >= A64_SW_MAX_GUARDS) break;
 
+        if (n_front > 1u) spine_intact = false;
+
         /* Pick best expandable frontier block (allowing pred_cnt > 1 via cloning!). */
         uint32_t best_cand = UINT32_MAX;
         int      best_score = -1;
+        bool     best_spine = false;
         A64SwGuard best_node;
         memset(&best_node, 0, sizeof(best_node));
 
         for (uint32_t fi = 0u; fi < n_front; ++fi) {
             uint32_t cand = front[fi];
+            bool cand_spine = spine_intact && n_front == 1u && pred_cnt[cand] == 1u;
             A64SwGuard gnode;
-            if (!a64_ext_validate_guard(mf, old_n, cand, false, cur, &gnode, NULL)) {
+            if (!a64_ext_validate_guard(mf, old_n, cand, false, cand_spine, cur, &gnode, NULL)) {
                 continue;
             }
             uint32_t h1 = UINT32_MAX, h2 = UINT32_MAX;
@@ -1049,12 +1100,14 @@ static bool a64_try_ext_shrink_wrap(MFunc *mf,
             if (score > best_score) {
                 best_score = score;
                 best_cand  = cand;
+                best_spine = cand_spine;
                 best_node  = gnode;
                 if (score == 3) break;
             }
         }
         if (best_cand == UINT32_MAX) break;
-        if (!a64_ext_validate_guard(mf, old_n, best_cand, false, cur, &best_node, cur)) {
+        if (!best_spine) spine_intact = false;
+        if (!a64_ext_validate_guard(mf, old_n, best_cand, false, best_spine, cur, &best_node, cur)) {
             break;
         }
         uint32_t gidx = cur->n_guards;
@@ -1222,6 +1275,16 @@ static bool a64_try_ext_shrink_wrap(MFunc *mf,
                 mf->blocks.data[ob + shift].insts.len = 0u;
             }
         }
+        for (uint32_t i = 0u; i < n_early; ++i) {
+            uint32_t ob = best->earlies[i].orig_blk;
+            if (ob >= 1u && ob < old_n && !slow_reach[ob]) {
+                mf->blocks.data[ob + shift].insts.len = 0u;
+            }
+            uint32_t hb = best->earlies[i].hop2_blk;
+            if (hb >= 1u && hb < old_n && !slow_reach[hb]) {
+                mf->blocks.data[hb + shift].insts.len = 0u;
+            }
+        }
     }
     free(slow_reach);
     free(bfs_q);
@@ -1291,10 +1354,10 @@ static bool a64_try_shrink_wrap(MFunc *mf, bool omit_leaf_fp, bool has_dbg,
         .reject_func_inst    = a64_sw_reject_func_inst,
         .reg_dead_on_entry   = NULL,
     };
-    if (pir_frame_try_shrink_wrap(mf, &spec, out_prologue_blk, out_first_early_blk)) {
+    if (a64_try_ext_shrink_wrap(mf, out_prologue_blk, out_first_early_blk)) {
         return true;
     }
-    return a64_try_ext_shrink_wrap(mf, out_prologue_blk, out_first_early_blk);
+    return pir_frame_try_shrink_wrap(mf, &spec, out_prologue_blk, out_first_early_blk);
 }
 
 /* =========================================================================
@@ -1767,12 +1830,19 @@ static bool a64_td_is_cond_br(const MInst *ins, uint32_t *tgt_op_idx) {
         if (tgt_op_idx) *tgt_op_idx = 1u;
         return true;
     }
+    if ((ins->op == MI_A64_TBZ || ins->op == MI_A64_TBNZ) &&
+        ins->op_count == 3u && ins->ops[2].kind == MOP_BLOCK) {
+        if (tgt_op_idx) *tgt_op_idx = 2u;
+        return true;
+    }
     return false;
 }
 
 static void a64_td_invert_cond_br(MInst *ins) {
     if (ins->op == MI_A64_CBZ)        ins->op = MI_A64_CBNZ;
     else if (ins->op == MI_A64_CBNZ)  ins->op = MI_A64_CBZ;
+    else if (ins->op == MI_A64_TBZ)   ins->op = MI_A64_TBNZ;
+    else if (ins->op == MI_A64_TBNZ)  ins->op = MI_A64_TBZ;
     else if (ins->op == MI_A64_BCOND) ins->ops[0] = mop_cond(pir_asm_invert_cond(ins->ops[0].u.cond));
 }
 
@@ -1921,6 +1991,9 @@ static bool a64_post_ra_is_pure(const MInst *ins) {
         case MI_A64_VFCMGE:
         case MI_A64_VSHL_S:
         case MI_A64_VSHL_U:
+        case MI_A64_VSHL_IMM:
+        case MI_A64_VSHR_U_IMM:
+        case MI_A64_VSHR_S_IMM:
         case MI_A64_VMVN:
         case MI_A64_VFNEG:
         case MI_A64_VFABS:
@@ -2578,6 +2651,7 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                 if (nx->op == MI_NOP) continue;
                 if (nx->is_call || nx->op == MI_A64_B || nx->op == MI_A64_BCOND ||
                     nx->op == MI_A64_CBZ || nx->op == MI_A64_CBNZ ||
+                    nx->op == MI_A64_TBZ || nx->op == MI_A64_TBNZ ||
                     nx->op == MI_A64_BL || nx->op == MI_A64_BLR ||
                     nx->op == MI_A64_SWITCH_TBL || nx->op == MI_A64_RET ||
                     nx->op == MI_A64_TAIL_B || nx->op == MI_A64_TAIL_BR ||
@@ -2760,6 +2834,7 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                                 case MI_A64_MOV_SP: case MI_A64_TLS_ADDR:
                                 case MI_A64_B: case MI_A64_BCOND:
                                 case MI_A64_CBZ: case MI_A64_CBNZ:
+                                case MI_A64_TBZ: case MI_A64_TBNZ:
                                 case MI_A64_BL: case MI_A64_BLR:
                                 case MI_A64_SWITCH_TBL: case MI_A64_RET:
                                 case MI_A64_TAIL_B: case MI_A64_TAIL_BR:
@@ -2863,6 +2938,7 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                 if (nx->is_call || nx->is_volatile ||
                     nx->op == MI_A64_B || nx->op == MI_A64_BCOND ||
                     nx->op == MI_A64_CBZ || nx->op == MI_A64_CBNZ ||
+                    nx->op == MI_A64_TBZ || nx->op == MI_A64_TBNZ ||
                     nx->op == MI_A64_BL || nx->op == MI_A64_BLR ||
                     nx->op == MI_A64_SWITCH_TBL || nx->op == MI_A64_RET ||
                     nx->op == MI_A64_TAIL_B || nx->op == MI_A64_TAIL_BR ||
@@ -2924,6 +3000,7 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                     if (nk->is_call || nk->is_volatile ||
                         nk->op == MI_A64_B || nk->op == MI_A64_BCOND ||
                         nk->op == MI_A64_CBZ || nk->op == MI_A64_CBNZ ||
+                        nk->op == MI_A64_TBZ || nk->op == MI_A64_TBNZ ||
                         nk->op == MI_A64_BL || nk->op == MI_A64_BLR ||
                         nk->op == MI_A64_RET || nk->op == MI_A64_TAIL_B ||
                         nk->op == MI_A64_TAIL_BR || nk->op == MI_A64_SWITCH_TBL ||
@@ -2967,6 +3044,7 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
             if (ins->is_call || ins->is_volatile ||
                 ins->op == MI_A64_B || ins->op == MI_A64_BCOND ||
                 ins->op == MI_A64_CBZ || ins->op == MI_A64_CBNZ ||
+                ins->op == MI_A64_TBZ || ins->op == MI_A64_TBNZ ||
                 ins->op == MI_A64_BL || ins->op == MI_A64_BLR ||
                 ins->op == MI_A64_RET || ins->op == MI_A64_TAIL_B ||
                 ins->op == MI_A64_TAIL_BR || ins->op == MI_A64_SWITCH_TBL ||

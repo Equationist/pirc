@@ -1112,7 +1112,10 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_X64_PUNPCKLBW: case MI_X64_PUNPCKLWD: case MI_X64_PUNPCKHWD: case MI_X64_PUNPCKLDQ:
         case MI_X64_PUNPCKLQDQ: case MI_X64_PUNPCKHQDQ:
         case MI_X64_UNPCKLPS: case MI_X64_UNPCKHPS:
+        case MI_X64_PACKSSWB: case MI_X64_PACKSSDW:
         case MI_X64_PMAXUB: case MI_X64_PMINUB:
+        case MI_X64_PMAXUW: case MI_X64_PMINUW:
+        case MI_X64_PMAXUD: case MI_X64_PMINUD:
         case MI_X64_CVTDQ2PS: case MI_X64_CVTTPS2DQ: {
             if (ins->op == MI_X64_PCMPEQD && ins->width == 64u && ins->op_count == 1u) {
                 fmt_zmm(x0, sizeof(x0), ins->ops[0].u.preg);
@@ -1177,8 +1180,14 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                           : (ins->op == MI_X64_PUNPCKHQDQ)? "punpckhqdq"
                           : (ins->op == MI_X64_UNPCKLPS)  ? "unpcklps"
                           : (ins->op == MI_X64_UNPCKHPS)  ? "unpckhps"
+                          : (ins->op == MI_X64_PACKSSWB)  ? "packsswb"
+                          : (ins->op == MI_X64_PACKSSDW)  ? "packssdw"
                           : (ins->op == MI_X64_PMAXUB)    ? "pmaxub"
                           : (ins->op == MI_X64_PMINUB)    ? "pminub"
+                          : (ins->op == MI_X64_PMAXUW)    ? "pmaxuw"
+                          : (ins->op == MI_X64_PMINUW)    ? "pminuw"
+                          : (ins->op == MI_X64_PMAXUD)    ? "pmaxud"
+                          : (ins->op == MI_X64_PMINUD)    ? "pminud"
                           : (ins->op == MI_X64_CVTDQ2PS)  ? "cvtdq2ps" : "cvttps2dq";
             if (ins->width == 32u || ins->width == 64u) {
                 fmt_vec_reg(x0, sizeof(x0), ins->ops[0].u.preg, ins->width);
@@ -1346,6 +1355,18 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             fmt_vec_reg(x0, sizeof(x0), ins->ops[0].u.preg, ins->width);
             fmt_vec_reg(x1, sizeof(x1), ins->ops[1].u.preg, src_w);
             fprintf(out, "\t%s %s, %s\n", PMOV_M[kind], x0, x1);
+            return;
+        }
+
+        case MI_X64_VPMOV_TRUNC: {
+            static const char *PMOVT_M[6] = {
+                "vpmovwb", "vpmovdw", "vpmovqd", "vpmovdb", "vpmovqw", "vpmovqb"
+            };
+            uint32_t kind = (ins->aux_id < 6u) ? ins->aux_id : 0u;
+            uint8_t dst_w = (kind <= 2u) ? 32u : 16u;
+            fmt_vec_reg(x0, sizeof(x0), ins->ops[0].u.preg, dst_w);
+            fmt_zmm(x1, sizeof(x1), ins->ops[1].u.preg);
+            fprintf(out, "\t%s %s, %s\n", PMOVT_M[kind], x0, x1);
             return;
         }
 

@@ -5389,6 +5389,81 @@ static void mir_append_disp_chain(MFunc *mf, const PirMirTailDupOps *ops,
     }
 }
 
+static void mir_classify_disp_inst(const MFunc *mf, const MInst *ins,
+                                   bool *is_slot, bool *is_store, bool *is_load) {
+    *is_slot  = false;
+    *is_store = false;
+    *is_load  = false;
+    if (!mf || !mf->target || !ins || ins->op == MI_NOP) return;
+
+    for (uint8_t k = 0u; k < ins->op_count; ++k) {
+        if (ins->ops[k].kind == MOP_SLOT) {
+            *is_slot = true;
+            break;
+        }
+    }
+
+    PirArch arch = mf->target->arch;
+    if (arch == PIR_ARCH_ARM64) {
+        uint8_t base_idx = 255u;
+        if (ins->op == MI_A64_LDR || ins->op == MI_A64_LDR_REG) {
+            *is_load = true;
+            base_idx = 1u;
+        } else if (ins->op == MI_A64_LDP) {
+            *is_load = true;
+            base_idx = 2u;
+        } else if (ins->op == MI_A64_STR || ins->op == MI_A64_STR_REG) {
+            *is_store = true;
+            base_idx = 1u;
+        } else if (ins->op == MI_A64_STP) {
+            *is_store = true;
+            base_idx = 2u;
+        }
+        if (base_idx < ins->op_count && ins->ops[base_idx].kind == MOP_PREG) {
+            MPReg r = ins->ops[base_idx].u.preg;
+            if (r == A64_SP || r == A64_FP_REG) *is_slot = true;
+        }
+    } else if (arch == PIR_ARCH_X86_64 || arch == PIR_ARCH_I386) {
+        uint8_t base_idx = 255u;
+        if (ins->op == MI_X64_MOV_RM || ins->op == MI_X64_MOV_RM_IDX) {
+            *is_load = true;
+            base_idx = 1u;
+        } else if (ins->op == MI_X64_MOV_MR || ins->op == MI_X64_MOV_MR_IDX ||
+                   ins->op == MI_X64_MOV_MI || ins->op == MI_X64_MOV_MI_IDX) {
+            *is_store = true;
+            base_idx = 0u;
+        }
+        if (base_idx < ins->op_count && ins->ops[base_idx].kind == MOP_PREG) {
+            MPReg r = ins->ops[base_idx].u.preg;
+            if (r == X64_RSP || r == X64_RBP) *is_slot = true;
+        }
+    } else if (arch == PIR_ARCH_RV64 || arch == PIR_ARCH_RV32 || arch == PIR_ARCH_MIPS64) {
+        if (ins->op == MI_RV32_LD || ins->op == MI_RV32_FLD) {
+            *is_load = true;
+        } else if (ins->op == MI_RV32_ST || ins->op == MI_RV32_FST) {
+            *is_store = true;
+        }
+        if ((*is_load || *is_store) && ins->op_count >= 2u && ins->ops[1].kind == MOP_PREG) {
+            MPReg r = ins->ops[1].u.preg;
+            if (arch == PIR_ARCH_MIPS64) {
+                if (r == MIPS_SP || r == MIPS_FP_REG) *is_slot = true;
+            } else {
+                if (r == RV32_SP || (!mf->omit_fp && r == RV32_S0)) *is_slot = true;
+            }
+        }
+    } else if (arch == PIR_ARCH_PPC64) {
+        if (ins->op == MI_PPC_LD || ins->op == MI_PPC_FLD) {
+            *is_load = true;
+        } else if (ins->op == MI_PPC_ST || ins->op == MI_PPC_FST) {
+            *is_store = true;
+        }
+        if ((*is_load || *is_store) && ins->op_count >= 2u && ins->ops[1].kind == MOP_PREG) {
+            MPReg r = ins->ops[1].u.preg;
+            if (r == PPC_SP || r == PPC_FP_REG) *is_slot = true;
+        }
+    }
+}
+
 void pir_mir_tail_dup_switches(MFunc *mf, const PirMirTailDupOps *ops) {
     if (!mf || !ops || mf->jtables.len == 0u || mf->blocks.len < 3u) return;
     if (!mf->target || !pir_target_has_shared_jtable(mf->target)) return;
@@ -5406,18 +5481,21 @@ void pir_mir_tail_dup_switches(MFunc *mf, const PirMirTailDupOps *ops) {
                        ? ops->max_func_cloned_insts
                        : ((mf->target->ptr_bytes >= 8u) ? 2400u : 1024u);
 
-    bool     *is_disp    = (bool *)calloc(nb, sizeof(bool));
-    uint32_t *disp_cnt   = (uint32_t *)calloc(nb, sizeof(uint32_t));
-    uint32_t *disp_jt    = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
-    uint32_t *redir      = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
-    uint32_t *jt_refs    = (uint32_t *)calloc(mf->jtables.len, sizeof(uint32_t));
-    uint32_t *jt_uniq    = (uint32_t *)calloc(mf->jtables.len, sizeof(uint32_t));
-    uint32_t *seen_stamp = (uint32_t *)calloc(nb, sizeof(uint32_t));
+    bool     *is_disp      = (bool *)calloc(nb, sizeof(bool));
+    uint32_t *disp_cnt     = (uint32_t *)calloc(nb, sizeof(uint32_t));
+    uint32_t *disp_slots   = (uint32_t *)calloc(nb, sizeof(uint32_t));
+    uint32_t *disp_stores  = (uint32_t *)calloc(nb, sizeof(uint32_t));
+    uint32_t *disp_loads   = (uint32_t *)calloc(nb, sizeof(uint32_t));
+    uint32_t *disp_jt      = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint32_t *redir        = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint32_t *jt_refs      = (uint32_t *)calloc(mf->jtables.len, sizeof(uint32_t));
+    uint32_t *jt_uniq      = (uint32_t *)calloc(mf->jtables.len, sizeof(uint32_t));
+    uint32_t *seen_stamp   = (uint32_t *)calloc(nb, sizeof(uint32_t));
     /* blk_jt_owner[b]: UINT32_MAX if not a direct jump-table target, jid if targeted
      * only by jtable jid, or UINT32_MAX-1 if targeted by multiple distinct jtables. */
     uint32_t *blk_jt_owner = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
-    if (!is_disp || !disp_cnt || !disp_jt || !redir || !jt_refs ||
-        !jt_uniq || !seen_stamp || !blk_jt_owner) {
+    if (!is_disp || !disp_cnt || !disp_slots || !disp_stores || !disp_loads ||
+        !disp_jt || !redir || !jt_refs || !jt_uniq || !seen_stamp || !blk_jt_owner) {
         abort();
     }
     for (uint32_t b = 0u; b < nb; ++b) {
@@ -5467,15 +5545,18 @@ void pir_mir_tail_dup_switches(MFunc *mf, const PirMirTailDupOps *ops) {
         jt_uniq[j] = uniq;
     }
 
+    uint32_t base_func_insts = 0u;
     for (uint32_t d = 0u; d < nb; ++d) {
         const MBlock *db = &mf->blocks.data[d];
         uint32_t cnt = 0u;
+        uint32_t n_slot = 0u, n_store = 0u, n_load = 0u;
         bool ok = (d > 0u);
         MOpcode last_op = MI_NOP;
         uint32_t sw_jtid = UINT32_MAX;
         for (uint32_t j = 0u; j < db->insts.len; ++j) {
             const MInst *ins = &db->insts.data[j];
             if (ins->op == MI_NOP) continue;
+            base_func_insts++;
             if (ins->op == ops->op_switch_tbl) {
                 for (uint8_t k = 0u; k < ins->op_count; ++k) {
                     if (ins->ops[k].kind == MOP_JTABLE && ins->ops[k].u.jtable_id < mf->jtables.len) {
@@ -5488,6 +5569,11 @@ void pir_mir_tail_dup_switches(MFunc *mf, const PirMirTailDupOps *ops) {
             if (!ok) continue;
             cnt++;
             last_op = ins->op;
+            bool is_slot = false, is_store = false, is_load = false;
+            mir_classify_disp_inst(mf, ins, &is_slot, &is_store, &is_load);
+            if (is_slot)  n_slot++;
+            if (is_store) n_store++;
+            if (is_load)  n_load++;
             uint32_t dummy = 0u;
             if (ins->is_call || ins->op == ops->op_jmp ||
                 (ops->is_cond_br && ops->is_cond_br(ins, &dummy)) ||
@@ -5503,9 +5589,12 @@ void pir_mir_tail_dup_switches(MFunc *mf, const PirMirTailDupOps *ops) {
         }
         if (ok && cnt >= 1u && cnt <= max_disp && last_op == ops->op_switch_tbl &&
             sw_jtid < mf->jtables.len && jt_uniq[sw_jtid] >= MIN_UNIQ_CASE_TGTS) {
-            is_disp[d]  = true;
-            disp_cnt[d] = cnt;
-            disp_jt[d]  = sw_jtid;
+            is_disp[d]     = true;
+            disp_cnt[d]    = cnt;
+            disp_slots[d]  = n_slot;
+            disp_stores[d] = n_store;
+            disp_loads[d]  = n_load;
+            disp_jt[d]     = sw_jtid;
         }
     }
 
@@ -5727,14 +5816,51 @@ void pir_mir_tail_dup_switches(MFunc *mf, const PirMirTailDupOps *ops) {
         }
         if (n_preds < 2u) continue;
 
-        /* Genuine large VM dispatch loops (>= 16 distinct in-cycle jump-table targets)
-         * receive full per-switch and per-function capacity; medium loop switches (12..15)
-         * stay tightly bounded to avoid unnecessary code growth. */
+        /* Dispatch-header quality & I-cache budget control:
+         *  - Clean register-fetch VM dispatch (0 stack spills, 0 stores, <= 1 load,
+         *    <= 6 MIR insts like Lua luaV_execute) gets full threaded-dispatch budget.
+         *  - Spilled dispatch headers (reloading/storing VM PC from stack slots like
+         *    Duktape) are serial-latency bound: avoid 100x-260x I-cache/BTB bloat.
+         *  - Memory-heavy / store-writing dispatch headers (e.g. PCRE2 chained loads
+         *    + store) and larger clean headers scale caps down smoothly to protect L1I. */
+        uint32_t chain_slots  = disp_slots[disp_b];
+        uint32_t chain_stores = disp_stores[disp_b];
+        uint32_t chain_loads  = disp_loads[disp_b];
+        for (uint32_t gi = 0u; gi < n_guards; ++gi) {
+            const MBlock *gb = &mf->blocks.data[guards[gi].bid];
+            for (uint32_t gj = 0u; gj <= guards[gi].br_idx && gj < gb->insts.len; ++gj) {
+                bool is_slot = false, is_store = false, is_load = false;
+                mir_classify_disp_inst(mf, &gb->insts.data[gj], &is_slot, &is_store, &is_load);
+                if (is_slot)  chain_slots++;
+                if (is_store) chain_stores++;
+                if (is_load)  chain_loads++;
+            }
+        }
+
         bool is_large_vm      = (jt_uniq[sw_jt] >= LARGE_VM_UNIQ_TGTS);
         uint32_t sw_max_sites = is_large_vm ? MAX_SITES_LARGE_VM : MAX_SITES_MED_SWITCH;
         uint32_t sw_max_func  = is_large_vm
                               ? max_func
                               : ((max_func < MAX_FUNC_MED_CAP) ? max_func : MAX_FUNC_MED_CAP);
+
+        if (chain_slots > 0u) {
+            if (chain_slots >= 2u || chain_cost > 8u) {
+                continue;
+            }
+            if (sw_max_sites > 8u)   sw_max_sites = 8u;
+            if (sw_max_func  > 128u) sw_max_func  = 128u;
+        } else if (chain_stores > 0u || chain_loads >= 2u) {
+            uint32_t mem_cap = (chain_stores > 0u && chain_loads >= 2u) ? 8u : 12u;
+            if (base_func_insts >= 3500u && mem_cap > 8u) mem_cap = 8u;
+            if (sw_max_sites > mem_cap) sw_max_sites = mem_cap;
+            if (sw_max_func  > 256u)    sw_max_func  = 256u;
+        } else if (chain_cost > 10u) {
+            if (sw_max_sites > 24u)  sw_max_sites = 24u;
+            if (sw_max_func  > 384u) sw_max_func  = 384u;
+        } else if (chain_cost > 8u) {
+            if (sw_max_sites > 48u)  sw_max_sites = 48u;
+            if (sw_max_func  > 640u) sw_max_func  = 640u;
+        }
 
         uint32_t dup_cnt = 0u;
         for (uint32_t ci = c_lo; ci < c_hi && dup_cnt < sw_max_sites &&
@@ -5768,6 +5894,9 @@ void pir_mir_tail_dup_switches(MFunc *mf, const PirMirTailDupOps *ops) {
     free(jt_refs);
     free(redir);
     free(disp_jt);
+    free(disp_loads);
+    free(disp_stores);
+    free(disp_slots);
     free(disp_cnt);
     free(is_disp);
 }

@@ -924,6 +924,9 @@ typedef enum {
     MI_A64_VINS_LANE,   /* ins vd.elem[dst_lane], vn.elem[src_lane] */
     MI_A64_VSHL_S,      /* sshl vd.arr, vn.arr, vm.arr */
     MI_A64_VSHL_U,      /* ushl vd.arr, vn.arr, vm.arr */
+    MI_A64_VSHL_IMM,    /* shl vd.arr, vn.arr, #imm */
+    MI_A64_VSHR_U_IMM,  /* ushr vd.arr, vn.arr, #imm */
+    MI_A64_VSHR_S_IMM,  /* sshr vd.arr, vn.arr, #imm */
     MI_A64_VNEG,        /* neg vd.arr, vn.arr */
     MI_A64_VABS,        /* abs vd.arr, vn.arr */
     MI_A64_VUABDL,      /* uabdl vd.8h, vn.8b, vm.8b */
@@ -946,6 +949,8 @@ typedef enum {
     MI_A64_BCOND,       /* b.<cond> target_block */
     MI_A64_CBZ,         /* cbz rn, target_block */
     MI_A64_CBNZ,        /* cbnz rn, target_block */
+    MI_A64_TBZ,         /* tbz rn, #bit, target_block */
+    MI_A64_TBNZ,        /* tbnz rn, #bit, target_block */
     MI_A64_BL,          /* bl symbol (call clobbers!) */
     MI_A64_BLR,         /* blr rn (call clobbers!) */
     MI_A64_SWITCH_TBL,  /* PC-relative jump table dispatch (val, jtable_id, default_blk) */
@@ -1139,6 +1144,9 @@ typedef enum {
     MI_X64_VPSHUFLW,    /* [v]pshuflw dst, src, imm8 (width=16/32/64, aux_width=imm8) */
     MI_X64_VPSHUFHW,    /* [v]pshufhw dst, src, imm8 (width=16/32/64, aux_width=imm8) */
     MI_X64_VPMOVX,      /* vpmov{zx,sx}{bw,wd,dq,bd,wq,bq} dst, src (width=16/32/64, aux_id=0..11) */
+    MI_X64_VPMOV_TRUNC, /* AVX-512 vpmov{wb,dw,qd,db,qw,qb} dst, src (width=64, aux_id=0..5) */
+    MI_X64_PACKSSWB,    /* [v]packsswb dst, src (width=16/32/64) */
+    MI_X64_PACKSSDW,    /* [v]packssdw dst, src (width=16/32/64) */
     MI_X64_VPERM2I128,  /* vperm2i128 ymm, ymm, ymm, imm8 (aux_width=imm8) */
     MI_X64_VPERMQ,      /* vpermq {ymm,zmm}, {ymm,zmm}, imm8 (aux_width=imm8) */
     MI_X64_VSHUFI64X2,  /* vshufi64x2 zmm, zmm, zmm, imm8 (aux_width=imm8) */
@@ -1152,6 +1160,10 @@ typedef enum {
     MI_X64_CVTTPS2DQ,
     MI_X64_PMAXUB,      /* [v]pmaxub dst, src (width=16/32/64) */
     MI_X64_PMINUB,      /* [v]pminub dst, src (width=16/32/64) */
+    MI_X64_PMAXUW,      /* [v]pmaxuw dst, src (width=16/32/64; SSE4.1/AVX2) */
+    MI_X64_PMINUW,      /* [v]pminuw dst, src (width=16/32/64; SSE4.1/AVX2) */
+    MI_X64_PMAXUD,      /* [v]pmaxud dst, src (width=16/32/64; SSE4.1/AVX2) */
+    MI_X64_PMINUD,      /* [v]pminud dst, src (width=16/32/64; SSE4.1/AVX2) */
     MI_X64_PSLLW_I,     /* [v]psllw dst, imm8 (aux_width=imm8, width=16/32/64) */
     MI_X64_PSLLD_I,     /* [v]pslld dst, imm8 (aux_width=imm8, width=16/32/64) */
     MI_X64_PSLLQ_I,     /* [v]psllq dst, imm8 (aux_width=imm8, width=16/32/64) */
