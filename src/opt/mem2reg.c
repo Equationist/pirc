@@ -1677,35 +1677,69 @@ static bool sroa_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
     }
 
     /* Fixed-point propagation of live_reads, has_ext_read, and pointer-flow across
-     * alloca-to-alloca memcpy/memmove chains (e.g. sr2 -> sr -> sr3). */
-    for (uint32_t pass = 0u; pass < 4u; ++pass) {
-        bool prop_chg = false;
-        for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
-            const PirBlock *blk = &fn->blocks.data[b];
-            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-                const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
-                if (ins->op != PIR_OP_CALL || ins->results[0] != PIR_INVALID_ID ||
-                    ins->unwind_lpad_id != 0u || ins->operand_count != 4u) {
-                    continue;
-                }
-                PirStdlibMemKind mk = pir_call_stdlib_mem_kind(mod, ins);
-                uint64_t nb = 0u;
-                if ((mk != PIR_STDLIB_MEM_MEMCPY && mk != PIR_STDLIB_MEM_MEMMOVE) ||
-                    ins->operands[1].kind != PIR_OPER_VAL || ins->operands[1].u.val >= nvals ||
-                    ins->operands[2].kind != PIR_OPER_VAL || ins->operands[2].u.val >= nvals ||
-                    !pir_op_const_int(fn, ins->operands[3], &nb) || nb == 0u) {
-                    continue;
-                }
-                int32_t da = val_alloc[ins->operands[1].u.val];
-                int32_t sa = val_alloc[ins->operands[2].u.val];
-                if (da < 0 || sa < 0) continue;
-                int64_t doff = val_off[ins->operands[1].u.val];
-                int64_t soff = val_off[ins->operands[2].u.val];
-                if (doff < 0 || soff < 0 ||
-                    (uint64_t)doff > alloc_size[da] || nb > alloc_size[da] - (uint64_t)doff ||
-                    (uint64_t)soff > alloc_size[sa] || nb > alloc_size[sa] - (uint64_t)soff) {
-                    continue;
-                }
+     * alloca-to-alloca memcpy/memmove chains (e.g. sr2 -> sr -> sr3).
+     * Collect edges once and scan in reverse so arbitrary-depth forward chains
+     * converge in 1-2 passes without ever truncating before fixpoint. */
+    typedef struct {
+        int32_t  da;
+        int32_t  sa;
+        int64_t  doff;
+        int64_t  soff;
+        uint64_t nb;
+    } SroaCopyEdge;
+    SroaCopyEdge *copy_edges = NULL;
+    uint32_t copy_edge_len = 0u;
+    uint32_t copy_edge_cap = 0u;
+    for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+        const PirBlock *blk = &fn->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+            if (ins->op != PIR_OP_CALL || ins->results[0] != PIR_INVALID_ID ||
+                ins->unwind_lpad_id != 0u || ins->operand_count != 4u) {
+                continue;
+            }
+            PirStdlibMemKind mk = pir_call_stdlib_mem_kind(mod, ins);
+            uint64_t nb = 0u;
+            if ((mk != PIR_STDLIB_MEM_MEMCPY && mk != PIR_STDLIB_MEM_MEMMOVE) ||
+                ins->operands[1].kind != PIR_OPER_VAL || ins->operands[1].u.val >= nvals ||
+                ins->operands[2].kind != PIR_OPER_VAL || ins->operands[2].u.val >= nvals ||
+                !pir_op_const_int(fn, ins->operands[3], &nb) || nb == 0u) {
+                continue;
+            }
+            int32_t da = val_alloc[ins->operands[1].u.val];
+            int32_t sa = val_alloc[ins->operands[2].u.val];
+            if (da < 0 || sa < 0) continue;
+            int64_t doff = val_off[ins->operands[1].u.val];
+            int64_t soff = val_off[ins->operands[2].u.val];
+            if (doff < 0 || soff < 0 ||
+                (uint64_t)doff > alloc_size[da] || nb > alloc_size[da] - (uint64_t)doff ||
+                (uint64_t)soff > alloc_size[sa] || nb > alloc_size[sa] - (uint64_t)soff) {
+                continue;
+            }
+            if (copy_edge_len == copy_edge_cap) {
+                uint32_t ncap = copy_edge_cap ? copy_edge_cap * 2u : 16u;
+                SroaCopyEdge *ne = (SroaCopyEdge *)realloc(copy_edges, (size_t)ncap * sizeof(SroaCopyEdge));
+                if (!ne) abort();
+                copy_edges = ne;
+                copy_edge_cap = ncap;
+            }
+            copy_edges[copy_edge_len].da   = da;
+            copy_edges[copy_edge_len].sa   = sa;
+            copy_edges[copy_edge_len].doff = doff;
+            copy_edges[copy_edge_len].soff = soff;
+            copy_edges[copy_edge_len].nb   = nb;
+            copy_edge_len++;
+        }
+    }
+    if (copy_edge_len > 0u) {
+        for (;;) {
+            bool prop_chg = false;
+            for (uint32_t ei = copy_edge_len; ei-- > 0u; ) {
+                int32_t  da   = copy_edges[ei].da;
+                int32_t  sa   = copy_edges[ei].sa;
+                int64_t  doff = copy_edges[ei].doff;
+                int64_t  soff = copy_edges[ei].soff;
+                uint64_t nb   = copy_edges[ei].nb;
                 if (has_ext_read[da] && !has_ext_read[sa]) {
                     has_ext_read[sa] = true;
                     prop_chg = true;
@@ -1733,8 +1767,9 @@ static bool sroa_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
                     }
                 }
             }
+            if (!prop_chg) break;
         }
-        if (!prop_chg) break;
+        free(copy_edges);
     }
 
     SroaBitset *written       = (SroaBitset *)calloc(nallocas, sizeof(SroaBitset));
@@ -2810,7 +2845,7 @@ static bool run_sroa_once(PirModule *mod, PirFunction *fn, uint8_t ptr_bytes,
                 sroa_bs_set_range(&sc->blocked_bytes, bo->dst_off, bo->nbytes);
             }
         }
-        for (uint32_t pass = 0u; pass < 4u; ++pass) {
+        for (;;) {
             bool bchg = false;
             for (uint32_t bi = 0u; bi < bulk_ops.len; ++bi) {
                 const SroaBulkOp *bo = &bulk_ops.data[bi];

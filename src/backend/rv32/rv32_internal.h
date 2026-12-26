@@ -44,7 +44,8 @@ static inline uint32_t rv32_max_inst_words(const MInst *ins, bool bcc_relaxed) {
             return 0u;
         case MI_RV32_MV:
             if (ins->op_count == 5u) {
-                if (ins->ops[1].kind == MOP_PREG && ins->ops[0].u.preg == ins->ops[1].u.preg) {
+                if (ins->aux_id == 0u && ins->ops[1].kind == MOP_PREG &&
+                    ins->ops[0].u.preg == ins->ops[1].u.preg) {
                     return 0u;
                 }
                 if (ins->ops[1].kind == MOP_IMM) {

@@ -4303,6 +4303,7 @@ void pir_mir_post_ra_opt(MFunc *mf, const PirPostRaOps *ops) {
             MInst *ins = &blk->insts.data[j];
             if (ins->op == MI_NOP) continue;
             if (ops->op_mov != MI_NOP && ins->op == ops->op_mov && ins->op_count >= 2u &&
+                ins->aux_id == 0u &&
                 ins->ops[0].kind == MOP_PREG && ins->ops[1].kind == MOP_PREG &&
                 ins->ops[0].u.preg == ins->ops[1].u.preg) {
                 ins->op = MI_NOP;
@@ -4318,6 +4319,7 @@ void pir_mir_post_ra_opt(MFunc *mf, const PirPostRaOps *ops) {
                 } else if (ops->op_mov != MI_NOP) {
                     ins->op = ops->op_mov;
                     ins->op_count = 2u;
+                    ins->aux_id = 0u;
                 }
             }
         }
