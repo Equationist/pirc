@@ -359,7 +359,7 @@ if [ "$CAN_RUN_X64" -eq 1 ]; then
            grep -q 'vfnmadd231' "$TMP_DIR/p7d_v3.s" && \
            grep -q 'vfnmsub231' "$TMP_DIR/p7d_v3.s" && \
            grep -q 'vfmadd231pd ymm.*ymmword ptr \[' "$TMP_DIR/p7d_v3.s" && \
-           grep -q '^\tbt ' "$TMP_DIR/p7d_v3.s"; then
+           grep -q '^[[:space:]]bt ' "$TMP_DIR/p7d_v3.s"; then
             echo "  Phase 7D x86-64-v3 3-op VEX + FMA3 all-4 + 231 + mem-fold + bt PASS"
             PASS=$((PASS + 1))
         else
@@ -371,7 +371,7 @@ if [ "$CAN_RUN_X64" -eq 1 ]; then
     # Verify AVX-512 + FMA + BMI2 (--caps=avx512) assembly, auto-vectorizer, and zero legacy SSE
     "$BIN" --target="$X64_TARGET" --caps=avx512 -O3 -S tests/opt/46_loopvec_avx2_avx512_fma.pir -o "$TMP_DIR/lv512.s"
     "$BIN" --target="$X64_TARGET" --caps=x86-64-v3 -O3 -S tests/hir_exec/42_x64_avx512_fma_bmi2.pir -o "$TMP_DIR/v3_noleg.s"
-    leg_pat='^\t(movss|movsd|movaps|movups|addss|addsd|subss|subsd|mulss|mulsd|divss|divsd|sqrtss|sqrtsd|ucomiss|ucomisd|xorps|andps|movd|movq|cvtsi2|cvtt|cvtss2|cvtsd2|padd|psub|pmul|pand|por|pxor|pcmp|pshuf|punpck|addps|addpd|subps|subpd|mulps|mulpd|divps|divpd|minps|minpd|maxps|maxpd|cmpps|cmppd|packss|psraw|psrad|psll|psrl)'
+    leg_pat='^[[:space:]]+(movss|movsd|movaps|movups|addss|addsd|subss|subsd|mulss|mulsd|divss|divsd|sqrtss|sqrtsd|ucomiss|ucomisd|xorps|andps|movd|movq|cvtsi2|cvtt|cvtss2|cvtsd2|padd|psub|pmul|pand|por|pxor|pcmp|pshuf|punpck|addps|addpd|subps|subpd|mulps|mulpd|divps|divpd|minps|minpd|maxps|maxpd|cmpps|cmppd|packss|psraw|psrad|psll|psrl)'
     if grep -q 'zmm0' "$TMP_DIR/lv512.s" && \
        grep -q 'vfmadd213ps zmm' "$TMP_DIR/lv512.s" && \
        grep -q 'vshufi64x2' "$TMP_DIR/lv512.s" && \

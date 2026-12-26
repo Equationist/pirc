@@ -199,12 +199,82 @@ entry:
     ret %res
 .endproc
 
+.proc @test_vpmullq_vl (%a0: i64, %a1: i64, %b0: i64, %b1: i64) : i32, noinline
+entry:
+    %va2_0 = splat.v2i64 %a0
+    %va2 = insert.v2i64 %va2_0, %a1, 1
+    %vb2_0 = splat.v2i64 %b0
+    %vb2 = insert.v2i64 %vb2_0, %b1, 1
+    %vp2 = mul.v2i64 %va2, %vb2
+    %vc2_0 = splat.v2i64 3
+    %vc2 = insert.v2i64 %vc2_0, -7, 1
+    %vq2 = mul.v2i64 %vp2, %vc2
+    %p2_0 = extract.v2i64 %vp2, 0
+    %p2_1 = extract.v2i64 %vp2, 1
+    %q2_0 = extract.v2i64 %vq2, 0
+    %q2_1 = extract.v2i64 %vq2, 1
+
+    %va4_0 = splat.v4i64 %a0
+    %va4_1 = insert.v4i64 %va4_0, %a1, 1
+    %va4_2 = insert.v4i64 %va4_1, -81985529216486895, 2
+    %va4 = insert.v4i64 %va4_2, 9223372036854775807, 3
+    %vb4_0 = splat.v4i64 %b0
+    %vb4_1 = insert.v4i64 %vb4_0, %b1, 1
+    %vb4_2 = insert.v4i64 %vb4_1, -1147797409030816545, 2
+    %vb4 = insert.v4i64 %vb4_2, -9223372036854775807, 3
+    %vp4 = mul.v4i64 %va4, %vb4
+    %vc4_0 = splat.v4i64 3
+    %vc4_1 = insert.v4i64 %vc4_0, -7, 1
+    %vc4_2 = insert.v4i64 %vc4_1, 13, 2
+    %vc4 = insert.v4i64 %vc4_2, -17, 3
+    %vq4 = mul.v4i64 %vp4, %vc4
+    %p4_0 = extract.v4i64 %vp4, 0
+    %p4_1 = extract.v4i64 %vp4, 1
+    %p4_2 = extract.v4i64 %vp4, 2
+    %p4_3 = extract.v4i64 %vp4, 3
+    %q4_0 = extract.v4i64 %vq4, 0
+    %q4_1 = extract.v4i64 %vq4, 1
+    %q4_2 = extract.v4i64 %vq4, 2
+    %q4_3 = extract.v4i64 %vq4, 3
+
+    %d0 = xor.i64 %p2_0, 47244640271
+    %d1 = xor.i64 %p2_1, 3124070161440624631
+    %d2 = xor.i64 %q2_0, 141733920813
+    %d3 = xor.i64 %q2_1, -3421747056374820801
+    %d4 = xor.i64 %p4_0, 47244640271
+    %d5 = xor.i64 %p4_1, 3124070161440624631
+    %d6 = xor.i64 %p4_2, 2459930256624457935
+    %d7 = xor.i64 %p4_3, -1
+    %d8 = xor.i64 %q4_0, 141733920813
+    %d9 = xor.i64 %q4_1, -3421747056374820801
+    %d10 = xor.i64 %q4_2, -4914394811301150077
+    %d11 = xor.i64 %q4_3, 17
+    %o0 = or.i64 %d0, %d1
+    %o1 = or.i64 %d2, %d3
+    %o2 = or.i64 %d4, %d5
+    %o3 = or.i64 %d6, %d7
+    %o4 = or.i64 %d8, %d9
+    %o5 = or.i64 %d10, %d11
+    %m0 = or.i64 %o0, %o1
+    %m1 = or.i64 %o2, %o3
+    %m2 = or.i64 %o4, %o5
+    %m3 = or.i64 %m0, %m1
+    %diff = or.i64 %m3, %m2
+    %bad = cmp_ne.i64 %diff, 0
+    %res = zext.i32 %bad
+    ret %res
+.endproc
+
 .proc export @main () : i32, cc "c"
 entry:
     %r1 = call @test_bmi2(81985529216486895, 5, 19088743, 7)
     %r2 = call @test_fma_scalar_and_spill(1.5, 2.5, 3.5)
     %r3 = call @test_v256_avx2_fma(13, 3)
     %r4 = call @test_v512_avx512(9)
+    %r5 = call @test_vpmullq_vl(4294967299, -4294967299, 8589934597, 1000000000003)
+    %ok5 = cmp_eq.i32 %r5, 0
+    br %ok5, check_sum, fail_vl
+check_sum:
     %s0 = add.i64 %r1, %r2
     %s1 = add.i64 %s0, %r3
     %s2 = add.i64 %s1, %r4
@@ -219,4 +289,6 @@ pass:
     ret 0
 fail:
     ret %out
+fail_vl:
+    ret 99
 .endproc

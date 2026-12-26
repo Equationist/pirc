@@ -97,7 +97,12 @@ want_bench() {
 }
 
 get_text_size() {
-    size "$1" 2>/dev/null | awk 'NR==2{print $1}' || echo 0
+    local bin="$1"
+    if [ "$PIR_HOST_OS" = "Darwin" ]; then
+        size "$bin" 2>/dev/null | awk 'NR==2{print $1}' || echo 0
+    else
+        size -A "$bin" 2>/dev/null | awk '$1==".text"{print $2; found=1} END{if(!found) print 0}' || echo 0
+    fi
 }
 
 # Build portable timer object
@@ -153,12 +158,12 @@ compile_f77_bench() {
             ;;
         flang)
             local extra=()
-            if [ "$CAPS" = "x86-64-v3" ] && [ "$ARCH" = "x86_64" ]; then extra=(-march=x86-64-v3); fi
+            if [ "$ARCH" = "x86_64" ]; then case "$CAPS" in x86-64-v3|x86-64-v4|native) extra=(-march="$CAPS");; esac; fi
             "$FLANG" ${extra[@]+"${extra[@]}"} "$OPT" -ffixed-form "${srcs[@]}" "$TMPB/f77_timer.o" -lm -o "$out_bin" 2>"$TMPB/cerr.txt" || return 1
             ;;
         gfortran)
             local extra=()
-            if [ "$CAPS" = "x86-64-v3" ] && [ "$ARCH" = "x86_64" ]; then extra=(-march=x86-64-v3); fi
+            if [ "$ARCH" = "x86_64" ]; then case "$CAPS" in x86-64-v3|x86-64-v4|native) extra=(-march="$CAPS");; esac; fi
             "$GFORTRAN" ${extra[@]+"${extra[@]}"} "$OPT" -std=legacy -ffixed-form -fallow-argument-mismatch -w \
                 "${srcs[@]}" "$TMPB/f77_timer.o" -lm -o "$out_bin" 2>"$TMPB/cerr.txt" || return 1
             ;;

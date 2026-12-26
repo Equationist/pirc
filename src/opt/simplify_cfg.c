@@ -4231,6 +4231,18 @@ static PirOperand unroll_remap_op(PirOperand op, const PirValueId *vmap, uint32_
     return op;
 }
 
+static bool unroll_inst_is_vec(const PirFunction *fn, const PirInst *ins) {
+    if (ins->ty.kind == PIR_TYPE_VECTOR) return true;
+    uint32_t rc = pir_inst_result_count(ins);
+    for (uint32_t r = 0u; r < rc; ++r) {
+        PirValueId rv = pir_inst_result(ins, r);
+        if (rv < fn->values.len && fn->values.data[rv].type.kind == PIR_TYPE_VECTOR) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool try_unroll_one_loop(PirModule *mod, PirFunction *fn, const PirCfg *cfg,
                                 uint32_t max_trips, uint32_t max_insts) {
     enum { MAX_UNROLL_PARAMS = 24u };
@@ -4287,9 +4299,12 @@ static bool try_unroll_one_loop(PirModule *mod, PirFunction *fn, const PirCfg *c
 
         /* Reject loops with stack-frame mutators, returns_twice calls, or live-out defs.
          * Also cap call-containing loops to <= 4 trips so unrolling around out-of-line
-         * calls does not bloat code size or increase cross-call spill pressure. */
+         * calls does not bloat code size or increase cross-call spill pressure, and cap
+         * vector loops to <= 4 trips and <= 48 unrolled instructions so vectorized loops
+         * (which already amortize loop overhead by VF) do not overflow DSB / L1I. */
         bool safe = true;
         bool has_call = false;
+        bool has_vec  = false;
         for (uint32_t j = 0u; j < body_len; ++j) {
             const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
             if (ins->op == PIR_OP_ALLOCA_PTR || ins->op == PIR_OP_ALLOCA_DYN ||
@@ -4302,8 +4317,13 @@ static bool try_unroll_one_loop(PirModule *mod, PirFunction *fn, const PirCfg *c
             if (ins->op == PIR_OP_CALL || ins->op == PIR_OP_CALL_INDIRECT) {
                 has_call = true;
             }
+            if (unroll_inst_is_vec(fn, ins)) {
+                has_vec = true;
+            }
         }
-        if (!safe || (has_call && trips > 4u) || block_vals_used_outside(fn, b)) continue;
+        if (!safe || (has_call && trips > 4u) ||
+            (has_vec && (trips > 4u || trips * body_non_dbg > 48u)) ||
+            block_vals_used_outside(fn, b)) continue;
 
         /* Snapshot loop metadata before mutating fn->insts / fn->values. */
         uint32_t nparams = blk->params.len;
@@ -4511,6 +4531,7 @@ static bool try_unroll_one_multiblock_loop(PirModule *mod, PirFunction *fn,
         /* Verify single-entry, single-exit, single-backedge, no unsafe ops. */
         bool ok = true;
         bool has_call = false;
+        bool has_vec  = false;
         uint32_t total_insts = 0u;
         for (uint32_t m = 0u; m < kblks && ok; ++m) {
             PirBlockId b = lp->blocks.data[m];
@@ -4565,9 +4586,14 @@ static bool try_unroll_one_multiblock_loop(PirModule *mod, PirFunction *fn,
                 if (ins->op == PIR_OP_CALL) {
                     has_call = true;
                 }
+                if (unroll_inst_is_vec(fn, ins)) {
+                    has_vec = true;
+                }
             }
         }
-        if (!ok || (has_call && trips > 4u) || trips * total_insts > eff_max_insts ||
+        if (!ok || (has_call && trips > 4u) ||
+            (has_vec && (trips > 4u || trips * total_insts > 48u)) ||
+            trips * total_insts > eff_max_insts ||
             loop_vals_used_outside(fn, lp->in_loop)) {
             continue;
         }
@@ -4940,6 +4966,7 @@ static bool try_unroll_bounded_early_exit_loop(PirModule *mod, PirFunction *fn,
         /* Validate loop body: single-entry, single-backedge (only latch jumps to hdr),
          * no unsafe ops, no bare live-out values used outside lp. */
         bool ok = true;
+        bool has_vec = false;
         uint32_t total_insts = 0u;
         for (uint32_t m = 0u; m < kblks && ok; ++m) {
             PirBlockId b = lp->blocks.data[m];
@@ -4976,9 +5003,13 @@ static bool try_unroll_bounded_early_exit_loop(PirModule *mod, PirFunction *fn,
                     pir_call_is_returns_twice(mod, ins)) {
                     ok = false; break;
                 }
+                if (unroll_inst_is_vec(fn, ins)) {
+                    has_vec = true;
+                }
             }
         }
-        if (!ok || max_trips * total_insts > max_ee_insts) {
+        if (!ok || (has_vec && (max_trips > 4u || max_trips * total_insts > 48u)) ||
+            max_trips * total_insts > max_ee_insts) {
             continue;
         }
 
@@ -5515,6 +5546,7 @@ static bool try_unroll_rotated_early_exit_loop(PirModule *mod, PirFunction *fn,
 
         /* Validate loop body: single-entry, single-backedge, no unsafe ops, no bare live-outs. */
         bool ok = true;
+        bool has_vec = false;
         uint32_t total_insts = 0u;
         for (uint32_t m = 0u; m < kblks && ok; ++m) {
             PirBlockId b = lp->blocks.data[m];
@@ -5551,9 +5583,13 @@ static bool try_unroll_rotated_early_exit_loop(PirModule *mod, PirFunction *fn,
                     pir_call_is_returns_twice(mod, ins)) {
                     ok = false; break;
                 }
+                if (unroll_inst_is_vec(fn, ins)) {
+                    has_vec = true;
+                }
             }
         }
-        if (!ok || max_trips * total_insts > max_ee_insts ||
+        if (!ok || (has_vec && (max_trips > 4u || max_trips * total_insts > 48u)) ||
+            max_trips * total_insts > max_ee_insts ||
             loop_vals_used_outside(fn, lp->in_loop)) {
             continue;
         }

@@ -119,6 +119,57 @@ static void emit_x64_align_rsp(MInstVec *out, uint64_t align_req, uint32_t loc) 
     }
 }
 
+static void emit_x64_epilogue(MInstVec *out, const MFunc *mf,
+                              bool omit_fp, bool use_push_pop, bool need_stack_realign,
+                              uint64_t sub_bytes, uint64_t push_bytes,
+                              const MPReg *cs_gp, uint32_t n_cs_gp, const int64_t *cs_gp_off,
+                              const MPReg *cs_fp, uint32_t n_cs_fp, const int64_t *cs_fp_off,
+                              const char *win_chkstk_sym, bool emit_vzeroupper, uint32_t loc) {
+    if (emit_vzeroupper) {
+        PIR_VEC_PUSH(out, minst_make(MI_X64_VZEROUPPER, 0u, loc));
+    }
+    if (omit_fp) {
+        for (uint32_t i = n_cs_fp; i-- > 0u; ) {
+            emit_x64_mem(out, true, cs_fp[i], X64_RSP, cs_fp_off[i],
+                         16u, false, X64_SCRATCH_GP0, loc);
+        }
+        if (sub_bytes > 0u) {
+            emit_x64_sp_adjust(out, false, sub_bytes, 0, win_chkstk_sym, loc);
+        }
+        for (uint32_t i = n_cs_gp; i-- > 0u; ) {
+            PIR_VEC_PUSH(out, minst_make_1(MI_X64_POP, 8u, loc, mop_preg_def(cs_gp[i])));
+        }
+        return;
+    }
+    /* Restore Win64 callee-saved XMM registers */
+    for (uint32_t i = n_cs_fp; i-- > 0u; ) {
+        emit_x64_mem(out, true, cs_fp[i], X64_RBP, cs_fp_off[i],
+                     16u, false, X64_SCRATCH_GP0, loc);
+    }
+    if (use_push_pop) {
+        if (mf->max_out_args_align > 16u || need_stack_realign) {
+            emit_x64_lea_off(out, X64_RSP, X64_RBP, -(int64_t)push_bytes, loc);
+        } else {
+            emit_x64_sp_adjust(out, false, sub_bytes, 0, win_chkstk_sym, loc);
+        }
+        for (uint32_t i = n_cs_gp; i-- > 0u; ) {
+            PIR_VEC_PUSH(out, minst_make_1(MI_X64_POP, 8u, loc, mop_preg_def(cs_gp[i])));
+        }
+    } else {
+        /* Restore callee-saved GP registers */
+        for (uint32_t i = n_cs_gp; i-- > 0u; ) {
+            emit_x64_mem(out, true, cs_gp[i], X64_RBP, cs_gp_off[i],
+                         8u, false, X64_SCRATCH_GP0, loc);
+        }
+        if (mf->local_frame_size > 0u || mf->has_alloca_dyn || need_stack_realign) {
+            MInst rst_sp = minst_make_1(MI_X64_MOV_RSP, 8u, loc, mop_preg_use(X64_RBP));
+            rst_sp.aux_id   = 1u;
+            PIR_VEC_PUSH(out, rst_sp);
+        }
+    }
+    PIR_VEC_PUSH(out, minst_make_1(MI_X64_POP, 8u, loc, mop_preg_def(X64_RBP)));
+}
+
 static void x64_post_fold_cleanup(MBlock *blk, const X86FoldCfg *cfg) {
     MInst *insts = blk->insts.data;
     uint32_t len = blk->insts.len;
@@ -751,9 +802,67 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
         }
     }
 
+    /* Plan multi-return epilogue tail-merging: when a full epilogue (excluding `ret`) has >= 3
+     * instructions and >= 2 non-early-return MI_X64_RET sites require that exact epilogue, emit
+     * ONE shared epilogue block at the end of the function and branch to it with `jmp`.
+     * Never merges shrink-wrapped early-return blocks or tail-call sites. */
+    uint32_t orig_nblks = mf->blocks.len;
+    uint32_t shared_epi_blk     = UINT32_MAX;
+    uint32_t shared_epi_vzu_blk = UINT32_MAX;
+    if (orig_nblks > 0u) {
+        MInstVec tmp_epi = {0};
+        emit_x64_epilogue(&tmp_epi, mf, omit_fp, use_push_pop, need_stack_realign,
+                          sub_bytes, push_bytes, cs_gp, n_cs_gp, cs_gp_off,
+                          cs_fp, n_cs_fp, cs_fp_off, win_chkstk_sym, false, 0u);
+        uint32_t epi_len_clean = tmp_epi.len;
+        PIR_VEC_FREE(&tmp_epi);
+        uint32_t epi_len_vzu = epi_len_clean + 1u;
+
+        uint32_t n_ret_clean = 0u, n_ret_vzu = 0u;
+        for (uint32_t b = 0u; b < orig_nblks; ++b) {
+            if (b >= first_early_blk && b < prologue_blk) continue;
+            const MBlock *blk = &mf->blocks.data[b];
+            bool dirty = ymm_dirty_in ? ymm_dirty_in[b] : false;
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                const MInst *mi = &blk->insts.data[j];
+                if (mi->op == MI_NOP) continue;
+                if (mi->op == MI_X64_VZEROUPPER) {
+                    dirty = false;
+                } else if (mi->width >= 32u) {
+                    dirty = true;
+                }
+                if ((mi->op == MI_X64_CALL || mi->op == MI_X64_CALL_IND ||
+                     (is_darwin && mi->op == MI_X64_TLS_ADDR)) &&
+                    mf->x64_uses_wide_vec) {
+                    dirty = (mi->aux_width != 0u);
+                    continue;
+                }
+                if (mi->op == MI_X64_RET) {
+                    bool need_vzu = (mf->x64_uses_wide_vec && dirty && !mf->x64_ret_wide_vec);
+                    if (need_vzu) n_ret_vzu++;
+                    else          n_ret_clean++;
+                }
+            }
+        }
+
+        uint32_t next_new_blk = orig_nblks;
+        if (epi_len_clean >= 3u && (n_ret_clean + n_ret_vzu) >= 2u) {
+            if (n_ret_clean == 0u) {
+                shared_epi_vzu_blk = next_new_blk++;
+            } else if (n_ret_vzu >= 2u) {
+                shared_epi_vzu_blk = next_new_blk++;
+                shared_epi_blk     = next_new_blk++;
+            } else {
+                shared_epi_blk = next_new_blk++;
+            }
+        } else if (epi_len_vzu >= 3u && n_ret_vzu >= 2u) {
+            shared_epi_vzu_blk = next_new_blk++;
+        }
+    }
+
     /* 3. Rewrite every block: prepend prologue in prologue_blk, expand pseudo-ops,
      *    expand epilogue before RET (except in early_ret blocks). */
-    for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
+    for (uint32_t b = 0u; b < orig_nblks; ++b) {
         MBlock *blk = &mf->blocks.data[b];
         MInstVec out = {0};
         bool blk_ymm_dirty = ymm_dirty_in ? ymm_dirty_in[b] : false;
@@ -1168,51 +1277,25 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                     continue;
                 }
                 bool keep_wide = (ins.op == MI_X64_RET) ? mf->x64_ret_wide_vec : (ins.aux_width != 0u);
-                if (mf->x64_uses_wide_vec && blk_ymm_dirty && !keep_wide) {
-                    PIR_VEC_PUSH(&out, minst_make(MI_X64_VZEROUPPER, 0u, loc));
-                }
-                if (omit_fp) {
-                    for (uint32_t i = n_cs_fp; i-- > 0u; ) {
-                        emit_x64_mem(&out, true, cs_fp[i], X64_RSP, cs_fp_off[i],
-                                     16u, false, X64_SCRATCH_GP0, loc);
+                bool need_vzu  = (mf->x64_uses_wide_vec && blk_ymm_dirty && !keep_wide);
+                if (ins.op == MI_X64_RET) {
+                    if (need_vzu && shared_epi_vzu_blk != UINT32_MAX) {
+                        PIR_VEC_PUSH(&out, minst_make_1(MI_X64_JMP, 0u, loc, mop_block(shared_epi_vzu_blk)));
+                        continue;
                     }
-                    if (sub_bytes > 0u) {
-                        emit_x64_sp_adjust(&out, false, sub_bytes, 0, win_chkstk_sym, loc);
+                    if (!need_vzu && shared_epi_blk != UINT32_MAX) {
+                        PIR_VEC_PUSH(&out, minst_make_1(MI_X64_JMP, 0u, loc, mop_block(shared_epi_blk)));
+                        continue;
                     }
-                    for (uint32_t i = n_cs_gp; i-- > 0u; ) {
-                        PIR_VEC_PUSH(&out, minst_make_1(MI_X64_POP, 8u, loc, mop_preg_def(cs_gp[i])));
-                    }
-                    PIR_VEC_PUSH(&out, ins);
-                    continue;
-                }
-                /* Restore Win64 callee-saved XMM registers */
-                for (uint32_t i = n_cs_fp; i-- > 0u; ) {
-                    emit_x64_mem(&out, true, cs_fp[i], X64_RBP, cs_fp_off[i],
-                                 16u, false, X64_SCRATCH_GP0, loc);
-                }
-                if (use_push_pop) {
-                    if (mf->max_out_args_align > 16u || need_stack_realign) {
-                        emit_x64_lea_off(&out, X64_RSP, X64_RBP, -(int64_t)push_bytes, loc);
-                    } else {
-                        emit_x64_sp_adjust(&out, false, sub_bytes, 0, win_chkstk_sym, loc);
-                    }
-                    for (uint32_t i = n_cs_gp; i-- > 0u; ) {
-                        PIR_VEC_PUSH(&out, minst_make_1(MI_X64_POP, 8u, loc, mop_preg_def(cs_gp[i])));
-                    }
-                } else {
-                    /* Restore callee-saved GP registers */
-                    for (uint32_t i = n_cs_gp; i-- > 0u; ) {
-                        emit_x64_mem(&out, true, cs_gp[i], X64_RBP, cs_gp_off[i],
-                                     8u, false, X64_SCRATCH_GP0, loc);
-                    }
-                    if (mf->local_frame_size > 0u || mf->has_alloca_dyn || need_stack_realign) {
-                        MInst rst_sp = minst_make_1(MI_X64_MOV_RSP, 8u, loc, mop_preg_use(X64_RBP));
-                        rst_sp.aux_id   = 1u;
-                        PIR_VEC_PUSH(&out, rst_sp);
+                    if (need_vzu && shared_epi_blk != UINT32_MAX) {
+                        PIR_VEC_PUSH(&out, minst_make(MI_X64_VZEROUPPER, 0u, loc));
+                        PIR_VEC_PUSH(&out, minst_make_1(MI_X64_JMP, 0u, loc, mop_block(shared_epi_blk)));
+                        continue;
                     }
                 }
-                PIR_VEC_PUSH(&out, minst_make_1(MI_X64_POP, 8u, loc, mop_preg_def(X64_RBP)));
-
+                emit_x64_epilogue(&out, mf, omit_fp, use_push_pop, need_stack_realign,
+                                  sub_bytes, push_bytes, cs_gp, n_cs_gp, cs_gp_off,
+                                  cs_fp, n_cs_fp, cs_fp_off, win_chkstk_sym, need_vzu, loc);
                 PIR_VEC_PUSH(&out, ins);
                 continue;
             }
@@ -1226,6 +1309,47 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
         x64_cisc_fold_block(blk, pir_x64_use_vex(mf->target), use_avx512, is_win64);
     }
     free(ymm_dirty_in);
+
+    /* Materialize shared epilogue block(s) in exact reserved ID order. */
+    if (shared_epi_vzu_blk != UINT32_MAX && shared_epi_blk != UINT32_MAX) {
+        MBlock vb;
+        memset(&vb, 0, sizeof(vb));
+        vb.id    = shared_epi_vzu_blk;
+        vb.label = "epilogue_vzu";
+        PIR_VEC_PUSH(&vb.insts, minst_make(MI_X64_VZEROUPPER, 0u, 0u));
+        PIR_VEC_PUSH(&vb.insts, minst_make_1(MI_X64_JMP, 0u, 0u, mop_block(shared_epi_blk)));
+        PIR_VEC_PUSH(&mf->blocks, vb);
+
+        MBlock eb;
+        memset(&eb, 0, sizeof(eb));
+        eb.id    = shared_epi_blk;
+        eb.label = "epilogue";
+        emit_x64_epilogue(&eb.insts, mf, omit_fp, use_push_pop, need_stack_realign,
+                          sub_bytes, push_bytes, cs_gp, n_cs_gp, cs_gp_off,
+                          cs_fp, n_cs_fp, cs_fp_off, win_chkstk_sym, false, 0u);
+        PIR_VEC_PUSH(&eb.insts, minst_make(MI_X64_RET, 0u, 0u));
+        PIR_VEC_PUSH(&mf->blocks, eb);
+    } else if (shared_epi_vzu_blk != UINT32_MAX) {
+        MBlock eb;
+        memset(&eb, 0, sizeof(eb));
+        eb.id    = shared_epi_vzu_blk;
+        eb.label = "epilogue";
+        emit_x64_epilogue(&eb.insts, mf, omit_fp, use_push_pop, need_stack_realign,
+                          sub_bytes, push_bytes, cs_gp, n_cs_gp, cs_gp_off,
+                          cs_fp, n_cs_fp, cs_fp_off, win_chkstk_sym, true, 0u);
+        PIR_VEC_PUSH(&eb.insts, minst_make(MI_X64_RET, 0u, 0u));
+        PIR_VEC_PUSH(&mf->blocks, eb);
+    } else if (shared_epi_blk != UINT32_MAX) {
+        MBlock eb;
+        memset(&eb, 0, sizeof(eb));
+        eb.id    = shared_epi_blk;
+        eb.label = "epilogue";
+        emit_x64_epilogue(&eb.insts, mf, omit_fp, use_push_pop, need_stack_realign,
+                          sub_bytes, push_bytes, cs_gp, n_cs_gp, cs_gp_off,
+                          cs_fp, n_cs_fp, cs_fp_off, win_chkstk_sym, false, 0u);
+        PIR_VEC_PUSH(&eb.insts, minst_make(MI_X64_RET, 0u, 0u));
+        PIR_VEC_PUSH(&mf->blocks, eb);
+    }
 
     /* Generalized post-RA switch dispatch tail-duplication (BTB specialization). */
     static const PirMirTailDupOps X64_TAIL_DUP_OPS = {

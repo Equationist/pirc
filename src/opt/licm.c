@@ -41,7 +41,7 @@ static bool licm_call_is_inline_memop(const PirModule *mod, const PirFunction *f
         return false;
     }
     uint64_t nbytes = 0u;
-    uint64_t max_b = (mk == PIR_STDLIB_MEM_MEMMOVE) ? 64u : 256u;
+    uint64_t max_b = (mk == PIR_STDLIB_MEM_MEMMOVE) ? 128u : 256u;
     if (!pir_op_const_int(fn, ins->operands[3], &nbytes) || nbytes > max_b) {
         return false;
     }

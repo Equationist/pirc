@@ -4880,7 +4880,7 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                     }
                 }
             }
-            /* Lower small constant-length memcpy/memset (<= 256 B) and memmove (<= 64 B)
+            /* Lower small constant-length memcpy/memset (<= 256 B) and memmove (<= 128 B)
              * inline using 16B NEON vector chunks + scalar tail. Load-all-then-store-all
              * keeps memmove 100% overlap-safe while keeping LIR calls intact for --interp. */
             if (inst->sig_id == PIR_INVALID_ID && inst->operand_count == 4u &&
@@ -4903,7 +4903,7 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                     bool is_memcpy  = (strcmp(callee->name, "memcpy") == 0 &&
                                        pir_type_eq(callee->params[1].type, ptr_ty) && nbytes <= 256u);
                     bool is_memmove = (strcmp(callee->name, "memmove") == 0 &&
-                                       pir_type_eq(callee->params[1].type, ptr_ty) && nbytes <= 64u);
+                                       pir_type_eq(callee->params[1].type, ptr_ty) && nbytes <= 128u);
                     uint64_t fill_v = 0u;
                     bool is_set = (strcmp(callee->name, "memset") == 0 && nbytes <= 256u &&
                                    pir_type_eq(callee->params[1].type, i32_ty) &&
@@ -4926,9 +4926,10 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                             }
                         } else if (is_memmove && nbytes > 0u) {
                             MVReg srcp = mat_op(c, &inst->operands[2], loc);
-                            uint8_t cw[8];
-                            int64_t coff[8];
-                            MVReg tv[8];
+                            /* Worst case for nbytes <= 128: 7x16 + 8 + 4 + 2 + 1 = 11 chunks. */
+                            uint8_t cw[16];
+                            int64_t coff[16];
+                            MVReg tv[16];
                             uint32_t nc = 0u;
                             uint64_t rem = nbytes, cur = 0u;
                             while (rem > 0u) {
@@ -4949,27 +4950,53 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                             }
                         } else if (is_set && nbytes > 0u) {
                             uint8_t b = (uint8_t)(fill_v & 0xFFu);
-                            uint64_t rep = (uint64_t)b * UINT64_C(0x0101010101010101);
-                            uint8_t maxw = (nbytes >= 8u) ? 8u : 4u;
-                            MVReg fv = new_gp(c, maxw);
-                            emit_imm_gp(c, fv, rep, maxw, loc);
-                            MVReg vv = MVREG_NONE;
-                            if (nbytes >= 16u) {
-                                vv = new_fp(c, 16u);
-                                MInst dup = minst_make_2(MI_A64_VDUP_GP, 16u, loc,
-                                    mop_vreg_def(vv), mop_vreg_use(fv));
-                                dup.arr = MARR_2D;
-                                emit(c, dup);
-                            }
-                            uint64_t rem = nbytes, cur = 0u;
-                            while (rem > 0u) {
-                                uint8_t w = (rem >= 16u) ? 16u : (rem >= 8u) ? 8u
-                                          : (rem >= 4u) ? 4u : (rem >= 2u) ? 2u : 1u;
-                                MVReg sv = (w == 16u) ? vv : fv;
-                                emit(c, minst_make_3(MI_A64_STR, w, loc,
-                                    mop_vreg_use(sv), mop_vreg_use(dstp), mop_imm((int64_t)cur)));
-                                cur += w;
-                                rem -= w;
+                            bool use_vec = (nbytes >= 64u);
+                            if (b == 0u) {
+                                MVReg vv = MVREG_NONE;
+                                if (use_vec) {
+                                    vv = new_fp(c, 16u);
+                                    /* fmov dN, xzr zeroes all 128 bits of qN in 1 insn with no GP reg. */
+                                    emit(c, minst_make_2(MI_A64_FMOV_IMM, 8u, loc,
+                                        mop_vreg_def(vv), mop_imm(-1)));
+                                }
+                                uint64_t rem = nbytes, cur = 0u;
+                                while (rem > 0u) {
+                                    uint8_t w = (use_vec && rem >= 16u) ? 16u
+                                              : (rem >= 8u) ? 8u
+                                              : (rem >= 4u) ? 4u
+                                              : (rem >= 2u) ? 2u : 1u;
+                                    MOperand sv = (w == 16u) ? mop_vreg_use(vv)
+                                                             : mop_preg_use(A64_XZR);
+                                    emit(c, minst_make_3(MI_A64_STR, w, loc,
+                                        sv, mop_vreg_use(dstp), mop_imm((int64_t)cur)));
+                                    cur += w;
+                                    rem -= w;
+                                }
+                            } else {
+                                uint64_t rep = (uint64_t)b * UINT64_C(0x0101010101010101);
+                                uint8_t maxw = (nbytes >= 8u) ? 8u : 4u;
+                                MVReg fv = new_gp(c, maxw);
+                                emit_imm_gp(c, fv, rep, maxw, loc);
+                                MVReg vv = MVREG_NONE;
+                                if (use_vec) {
+                                    vv = new_fp(c, 16u);
+                                    MInst dup = minst_make_2(MI_A64_VDUP_GP, 16u, loc,
+                                        mop_vreg_def(vv), mop_vreg_use(fv));
+                                    dup.arr = MARR_2D;
+                                    emit(c, dup);
+                                }
+                                uint64_t rem = nbytes, cur = 0u;
+                                while (rem > 0u) {
+                                    uint8_t w = (use_vec && rem >= 16u) ? 16u
+                                              : (rem >= 8u) ? 8u
+                                              : (rem >= 4u) ? 4u
+                                              : (rem >= 2u) ? 2u : 1u;
+                                    MVReg sv = (w == 16u) ? vv : fv;
+                                    emit(c, minst_make_3(MI_A64_STR, w, loc,
+                                        mop_vreg_use(sv), mop_vreg_use(dstp), mop_imm((int64_t)cur)));
+                                    cur += w;
+                                    rem -= w;
+                                }
                             }
                         }
                         if (dst0 != MVREG_NONE) {

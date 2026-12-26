@@ -99,7 +99,7 @@ get_text_size() {
     if [ "$PIR_HOST_OS" = "Darwin" ]; then
         size "$bin" 2>/dev/null | awk 'NR==2{print $1}' || echo 0
     else
-        size "$bin" 2>/dev/null | awk 'NR==2{print $1}' || echo 0
+        size -A "$bin" 2>/dev/null | awk '$1==".text"{print $2; found=1} END{if(!found) print 0}' || echo 0
     fi
 }
 
@@ -229,13 +229,13 @@ compile_and_link() {
                 ;;
             clang)
                 local extra=()
-                if [ "$CAPS" = "x86-64-v3" ] && [ "$ARCH" = "x86_64" ]; then extra=(-march=x86-64-v3); fi
+                if [ "$ARCH" = "x86_64" ]; then case "$CAPS" in x86-64-v3|x86-64-v4|native) extra=(-march="$CAPS");; esac; fi
                 "$CLANG" ${CLANG_ARCH_FLAGS[@]+"${CLANG_ARCH_FLAGS[@]}"} ${extra[@]+"${extra[@]}"} \
                     "$OPT" ${lto_flag[@]+"${lto_flag[@]}"} ${cflags[@]+"${cflags[@]}"} -c "$s" -o "$obj" 2>"$TMPB/cerr.txt" || return 1
                 ;;
             gcc)
                 local extra=()
-                if [ "$CAPS" = "x86-64-v3" ] && [ "$ARCH" = "x86_64" ]; then extra=(-march=x86-64-v3); fi
+                if [ "$ARCH" = "x86_64" ]; then case "$CAPS" in x86-64-v3|x86-64-v4|native) extra=(-march="$CAPS");; esac; fi
                 "$GCC" ${GCC_ARCH_FLAGS[@]+"${GCC_ARCH_FLAGS[@]}"} ${extra[@]+"${extra[@]}"} \
                     "$OPT" ${lto_flag[@]+"${lto_flag[@]}"} ${cflags[@]+"${cflags[@]}"} -c "$s" -o "$obj" 2>"$TMPB/cerr.txt" || return 1
                 ;;
@@ -244,6 +244,8 @@ compile_and_link() {
     done
 
     # Link with native system C compiler driver (or cc-pir driver when LTO=1 merges PIR objects)
+    local link_extra=()
+    if [ "$ARCH" = "x86_64" ]; then case "$CAPS" in x86-64-v3|x86-64-v4|native) link_extra=(-march="$CAPS");; esac; fi
     local linker="${CLANG:-cc}"
     if [ "$cname" = "gcc" ] && [ -n "$GCC" ]; then linker="$GCC"; fi
     if [ "$cname" = "pirc" ]; then
@@ -254,9 +256,9 @@ compile_and_link() {
             "$linker" ${CLANG_ARCH_FLAGS[@]+"${CLANG_ARCH_FLAGS[@]}"} "${objs[@]}" -lm -o "$out_bin" 2>"$TMPB/cerr.txt" || return 1
         fi
     elif [ "$cname" = "clang" ]; then
-        "$CLANG" ${CLANG_ARCH_FLAGS[@]+"${CLANG_ARCH_FLAGS[@]}"} ${lto_flag[@]+"${lto_flag[@]}"} "${objs[@]}" -lm -o "$out_bin" 2>"$TMPB/cerr.txt" || return 1
+        "$CLANG" ${CLANG_ARCH_FLAGS[@]+"${CLANG_ARCH_FLAGS[@]}"} ${link_extra[@]+"${link_extra[@]}"} ${lto_flag[@]+"${lto_flag[@]}"} "${objs[@]}" -lm -o "$out_bin" 2>"$TMPB/cerr.txt" || return 1
     else
-        "$GCC" ${GCC_ARCH_FLAGS[@]+"${GCC_ARCH_FLAGS[@]}"} ${lto_flag[@]+"${lto_flag[@]}"} "${objs[@]}" -lm -o "$out_bin" 2>"$TMPB/cerr.txt" || return 1
+        "$GCC" ${GCC_ARCH_FLAGS[@]+"${GCC_ARCH_FLAGS[@]}"} ${link_extra[@]+"${link_extra[@]}"} ${lto_flag[@]+"${lto_flag[@]}"} "${objs[@]}" -lm -o "$out_bin" 2>"$TMPB/cerr.txt" || return 1
     fi
 }
 
@@ -289,6 +291,10 @@ run_one_bench() {
         fi
         local sz
         sz="$(get_text_size "$bin")"
+        if [ -n "${KEEP_BENCH_BIN_DIR:-}" ]; then
+            mkdir -p "$KEEP_BENCH_BIN_DIR"
+            cp "$bin" "$KEEP_BENCH_BIN_DIR/"
+        fi
         set +e
         local out
         out="$(${RUN_PFX[@]+"${RUN_PFX[@]}"} "$bin" 2>"$TMPB/rerr.txt")"

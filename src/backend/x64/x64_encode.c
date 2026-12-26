@@ -1512,8 +1512,9 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint8_t pp = 0u; /* 0=none, 1=66, 2=F3, 3=F2 */
             uint8_t mm = 1u; /* 1=0F, 2=0F38 */
             uint8_t op = 0u;
-            bool is_unary = false;
-            bool evex_w   = false;
+            bool is_unary   = false;
+            bool evex_w     = false;
+            bool force_evex = false;
             switch ((unsigned)ins->op) {
                 case MI_X64_ADDSS:      pp = 2u; op = 0x58u; break;
                 case MI_X64_ADDSD:      pp = 3u; op = 0x58u; evex_w = true; break;
@@ -1544,7 +1545,7 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 case MI_X64_PMULHUW:    pp = 1u; op = 0xE4u; break;
                 case MI_X64_PMADDWD:    pp = 1u; op = 0xF5u; break;
                 case MI_X64_VPMULLD:    pp = 1u; mm = 2u; op = 0x40u; break;
-                case MI_X64_VPMULLQ:    pp = 1u; mm = 2u; op = 0x40u; evex_w = true; break;
+                case MI_X64_VPMULLQ:    pp = 1u; mm = 2u; op = 0x40u; evex_w = true; force_evex = true; break;
                 case MI_X64_PAND:       pp = 1u; op = 0xDBu; break;
                 case MI_X64_POR:        pp = 1u; op = 0xEBu; break;
                 case MI_X64_PXOR:       pp = 1u; op = 0xEFu; break;
@@ -1618,6 +1619,13 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 b1(ctx, op); emit_modrm_reg(ctx, 1u, s);
                 emit_evex(ctx, 2u, 2u, ll, is_wq, d, 0u, 0u, 1u);
                 b1(ctx, is_bw ? 0x28u : 0x38u); emit_modrm_reg(ctx, d, 1u);
+                return true;
+            }
+            if (force_evex) {
+                uint8_t ll = (w == 64u) ? 2u : (w == 32u) ? 1u : 0u;
+                emit_evex(ctx, mm, pp, ll, evex_w, d, vvvv, 0u, s);
+                b1(ctx, op);
+                emit_modrm_reg(ctx, d, s);
                 return true;
             }
             enc_vec_rr(ctx, w, use_vex || is_3op, mm, pp, evex_w, op, d, vvvv, s);

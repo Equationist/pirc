@@ -2299,6 +2299,77 @@ static inline int32_t lv_sar_i32(int32_t x, uint32_t sh) {
     return (int32_t)(~((~(uint32_t)x) >> sh));
 }
 
+/* Trace a pointer operand to a local PIR_OP_ALLOCA_PTR instruction ID, or PIR_INVALID_ID. */
+static PirInstId lv_ptr_alloca_base(const PirFunction *fn, PirOperand op, uint8_t ptr_bytes) {
+    PirPtrInfo pi = pir_alias_decompose(fn, op, ptr_bytes);
+    if (pi.kind == PIR_PTR_ALLOCA && pi.obj_id < fn->insts.len &&
+        fn->insts.data[pi.obj_id].op == PIR_OP_ALLOCA_PTR) {
+        return (PirInstId)pi.obj_id;
+    }
+    return PIR_INVALID_ID;
+}
+
+/* Return true if a tiny-trip candidate loop loads or stores a local PIR_OP_ALLOCA_PTR that
+ * also has scalar LOAD/STORE accesses outside this loop in the same function. Vectorizing a
+ * 1-or-2 vector-iteration loop over such an alloca blocks SROA from promoting the array to
+ * scalar registers and triggers scalar<->vector STLF stalls on the stack (e.g. xxHash acc[8]). */
+static bool lv_has_tiny_alloca_scalar_bridge(const PirFunction *fn, const PirCfg *cfg,
+                                             const PirLoop *loop, PirBlockId body_bid,
+                                             uint8_t ptr_bytes) {
+    const PirBlock *body = &fn->blocks.data[body_bid];
+    PirInstId allocas[16];
+    uint32_t  n_allocas = 0u;
+    for (uint32_t j = 0u; j < body->insts.len; ++j) {
+        const PirInst *ins = &fn->insts.data[body->insts.data[j]];
+        PirOperand ptr_op;
+        if (ins->op == PIR_OP_LOAD && ins->operand_count >= 1u) {
+            ptr_op = ins->operands[0];
+        } else if (ins->op == PIR_OP_STORE && ins->operand_count >= 2u) {
+            ptr_op = ins->operands[1];
+        } else {
+            continue;
+        }
+        PirInstId aid = lv_ptr_alloca_base(fn, ptr_op, ptr_bytes);
+        if (aid == PIR_INVALID_ID) continue;
+        bool dup = false;
+        for (uint32_t k = 0u; k < n_allocas; ++k) {
+            if (allocas[k] == aid) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup && n_allocas < 16u) {
+            allocas[n_allocas++] = aid;
+        }
+    }
+    if (n_allocas == 0u) return false;
+
+    for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+        if (cfg && b < cfg->num_blocks && !cfg->reachable[b]) continue;
+        if (b < loop->num_blocks && loop->in_loop[b]) continue;
+        const PirBlock *blk = &fn->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+            PirOperand ptr_op;
+            if (ins->op == PIR_OP_LOAD && ins->operand_count >= 1u &&
+                ins->ty.kind != PIR_TYPE_VECTOR) {
+                ptr_op = ins->operands[0];
+            } else if (ins->op == PIR_OP_STORE && ins->operand_count >= 2u &&
+                       ins->ty.kind != PIR_TYPE_VECTOR) {
+                ptr_op = ins->operands[1];
+            } else {
+                continue;
+            }
+            PirInstId aid = lv_ptr_alloca_base(fn, ptr_op, ptr_bytes);
+            if (aid == PIR_INVALID_ID) continue;
+            for (uint32_t k = 0u; k < n_allocas; ++k) {
+                if (allocas[k] == aid) return true;
+            }
+        }
+    }
+    return false;
+}
+
 static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetSpec *target,
                                const PirCfg *cfg, const PirLoop *loop) {
     LvCountedLoop cl;
@@ -3615,6 +3686,13 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                     goto cleanup;
                 }
             }
+        }
+        /* Veto tiny 1-or-2 vector-iteration loops over local allocas that are also accessed
+         * scalarly outside this loop: full-unroll + SROA promotes the array to scalar regs
+         * and avoids scalar<->vector STLF stalls on the stack. */
+        if (has_const_trips && const_trips <= (uint64_t)vf * 2u && const_trips <= 16u &&
+            lv_has_tiny_alloca_scalar_bridge(fn, cfg, loop, body_bid, target->ptr_bytes)) {
+            goto cleanup;
         }
         const uint32_t step      = vf * unroll;
         const uint32_t iv_inc    = iv_step * step;
@@ -5807,9 +5885,9 @@ static PirValueId lv_emit_horiz_reduce_kind(PirModule *mod, PirFunction *fn, Pir
             /* On 256/512-bit vectors, use XOR-butterfly for >= 2-byte strides so AVX-512
              * (vshufi64x2/vpermq/vpshufd/vpshuflw+hw) and AVX2 (vperm2i128/vpermq/vpshufd/vpshuflw+hw)
              * avoid stack spills; on 128-bit vectors, cyclic shift emits 1 op on ARM64 (ext) & SSE2. */
-            sh.shuffle_mask[l] = use_xor_shuf
-                ? (uint8_t)(l ^ half)
-                : (uint8_t)((l + half) % vf);
+            sh.shuffle_mask[l] = (uint8_t)(use_xor_shuf
+                ? (l ^ half)
+                : ((l + half) % vf));
         }
         sh.results[0] = shv;
         pir_fn_append_inst(fn, &fn->blocks.data[bid].insts, sh);
@@ -6682,6 +6760,11 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
             vf = next_vf;
             if (next_split_i8)  dag_has_split_i8  = true;
             if (next_split_i16) dag_has_split_i16 = true;
+        }
+        if (has_const_trips && const_trips <= (uint64_t)vf * 2u && const_trips <= 16u &&
+            lv_has_tiny_alloca_scalar_bridge(fn, cfg, loop, body_bid,
+                                             target ? target->ptr_bytes : 8u)) {
+            goto red_fail;
         }
         const uint32_t step = unroll * vf;
         const bool red_rev_lanes = any_red_rev && (any_red_fwd || dag_has_split_i8 || dag_has_split_i16);

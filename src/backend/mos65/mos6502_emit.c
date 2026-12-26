@@ -253,7 +253,7 @@ static void emit_jmp_ind_ptr(M6502Ctx *c) {
 
 static void emit_add_zp_imm16(M6502Ctx *c, uint8_t dlo, uint8_t alo, uint16_t imm) {
     uint8_t lo = (uint8_t)(imm & 0xFFu);
-    uint8_t hi = (uint8_t)((imm >> 8u) & 0xFFu);
+    uint8_t hi = (uint8_t)(((uint32_t)imm >> 8u) & 0xFFu);
     if (imm == 0u) {
         if (dlo != alo) {
             emit_lda_zp(c, alo);
@@ -429,7 +429,7 @@ static void emit_cmp_branch_core(M6502Ctx *c, uint8_t w, uint8_t alo,
     }
 
     uint8_t imm_lo = (uint8_t)(raw_imm & 0xFFu);
-    uint8_t imm_hi = (uint8_t)((raw_imm >> 8u) & 0xFFu);
+    uint8_t imm_hi = (uint8_t)(((uint32_t)raw_imm >> 8u) & 0xFFu);
 
     if (cc == MCOND_EQ || cc == MCOND_NE) {
         if (w == 1u) {
@@ -524,7 +524,7 @@ static void emit_mir_inst(M6502Ctx *c, const MFunc *mf, const MInst *ins,
             uint8_t dlo = mos65_zp_lo(ins->ops[0].u.preg);
             uint16_t v  = (uint16_t)ins->ops[1].u.imm;
             uint8_t lo  = (uint8_t)(v & 0xFFu);
-            uint8_t hi  = (uint8_t)((v >> 8u) & 0xFFu);
+            uint8_t hi  = (uint8_t)(((uint32_t)v >> 8u) & 0xFFu);
             if (lo == 0u) emit_zero_zp(c, dlo);
             else { emit_lda_imm(c, lo); emit_sta_zp(c, dlo); }
             if (ins->width == 2u) {
@@ -689,7 +689,7 @@ static void emit_mir_inst(M6502Ctx *c, const MFunc *mf, const MInst *ins,
             for (uint8_t bi = 0u; bi < nbytes; ++bi) {
                 uint8_t db = (uint8_t)(dlo + bi);
                 uint8_t ab = (uint8_t)(alo + bi);
-                uint8_t ib = (uint8_t)((imm >> (bi * 8u)) & 0xFFu);
+                uint8_t ib = (uint8_t)(((uint32_t)imm >> ((uint32_t)bi * 8u)) & 0xFFu);
                 if (ins->op == MI_AVR_ANDI) {
                     if (ib == 0x00u) emit_zero_zp(c, db);
                     else if (ib == 0xFFu) { if (db != ab) { emit_lda_zp(c, ab); emit_sta_zp(c, db); } }

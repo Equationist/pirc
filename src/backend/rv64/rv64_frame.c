@@ -100,6 +100,43 @@ static void emit_sp_adj(MInstVec *out, int64_t delta, uint32_t loc) {
     emit_add_off(out, RV32_SP, RV32_SP, delta, RV32_SCRATCH_GP1, loc);
 }
 
+static void emit_rv64_epilogue(MInstVec *out, const MFunc *mf,
+                               const MPReg *cs_fp, uint32_t n_cs_fp, const int64_t *cs_fp_off,
+                               const MPReg *cs_gp, uint32_t n_cs_gp, const int64_t *cs_gp_off,
+                               bool need_ra, int64_t ra_off, bool use_fp, int64_t s0_off,
+                               MPReg frame_base, int64_t frame_bias, uint64_t total_frame,
+                               uint32_t loc) {
+    for (uint32_t i = 0u; i < n_cs_fp; ++i) {
+        emit_mem_at_off(out, true, cs_fp[i], frame_base, frame_bias + cs_fp_off[i],
+                        8u, true, RV32_SCRATCH_GP1, loc);
+    }
+    for (uint32_t i = 0u; i < n_cs_gp; ++i) {
+        emit_mem_at_off(out, true, cs_gp[i], frame_base, frame_bias + cs_gp_off[i],
+                        8u, true, RV32_SCRATCH_GP1, loc);
+    }
+    if (need_ra) {
+        emit_mem_at_off(out, true, RV32_RA, frame_base, frame_bias + ra_off,
+                        8u, true, RV32_SCRATCH_GP1, loc);
+    }
+    if (use_fp) {
+        if (!mf->has_alloca_dyn) {
+            emit_mem_at_off(out, true, RV32_FP_REG, RV32_FP_REG, s0_off,
+                            8u, true, RV32_SCRATCH_GP1, loc);
+            emit_sp_adj(out, (int64_t)total_frame, loc);
+        } else {
+            /* Load saved s0 BEFORE raising sp (RISC-V psABI forbids reading below sp). */
+            PIR_VEC_PUSH(out, minst_make_2(MI_RV32_MV, 8u, loc,
+                mop_preg_def(RV32_SCRATCH_GP0), mop_preg_use(RV32_FP_REG)));
+            emit_mem_at_off(out, true, RV32_FP_REG, RV32_SCRATCH_GP0, s0_off,
+                            8u, true, RV32_SCRATCH_GP1, loc);
+            PIR_VEC_PUSH(out, minst_make_2(MI_RV32_MV, 8u, loc,
+                mop_preg_def(RV32_SP), mop_preg_use(RV32_SCRATCH_GP0)));
+        }
+    } else {
+        emit_sp_adj(out, (int64_t)total_frame, loc);
+    }
+}
+
 /* =========================================================================
  * Fast-Path Leaf Shrink-Wrapping (RV64 & LoongArch64)
  * =========================================================================
@@ -366,7 +403,35 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
     uint32_t prologue_blk  = shrink_wrapped ? 2u : 0u;
     uint32_t early_ret_blk = shrink_wrapped ? 1u : UINT32_MAX;
 
-    for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
+    /* Plan multi-return epilogue tail-merging: when a full epilogue (excluding `ret`) has >= 3
+     * instructions and >= 2 non-early-return MI_RV32_RET sites require it, emit ONE shared
+     * epilogue block at the end of the function and branch to it with a single `j`.
+     * Never merges shrink-wrapped early-return blocks. */
+    uint32_t orig_nblks     = mf->blocks.len;
+    uint32_t shared_epi_blk = UINT32_MAX;
+    if (need_frame) {
+        MInstVec tmp_epi = {0};
+        emit_rv64_epilogue(&tmp_epi, mf, cs_fp, n_cs_fp, cs_fp_off,
+                           cs_gp, n_cs_gp, cs_gp_off,
+                           need_ra, ra_off, use_fp, s0_off,
+                           frame_base, frame_bias, total_frame, 0u);
+        uint32_t epi_len = tmp_epi.len;
+        PIR_VEC_FREE(&tmp_epi);
+
+        uint32_t n_ret = 0u;
+        for (uint32_t b = 0u; b < orig_nblks; ++b) {
+            if (b == early_ret_blk) continue;
+            const MBlock *blk = &mf->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                if (blk->insts.data[j].op == MI_RV32_RET) n_ret++;
+            }
+        }
+        if (epi_len >= 3u && n_ret >= 2u) {
+            shared_epi_blk = orig_nblks;
+        }
+    }
+
+    for (uint32_t b = 0u; b < orig_nblks; ++b) {
         MBlock *blk = &mf->blocks.data[b];
         MInstVec out = {0};
 
@@ -496,35 +561,14 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                 emit_mem_at_off(&out, false, tmp, ap, 0, 8u, false, RV32_SCRATCH_GP2, loc);
             } else if (ins.op == MI_RV32_RET) {
                 if (need_frame && b != early_ret_blk) {
-                    for (uint32_t i = 0u; i < n_cs_fp; ++i) {
-                        emit_mem_at_off(&out, true, cs_fp[i], frame_base, frame_bias + cs_fp_off[i],
-                                        8u, true, RV32_SCRATCH_GP1, loc);
+                    if (shared_epi_blk != UINT32_MAX) {
+                        PIR_VEC_PUSH(&out, minst_make_1(MI_RV32_J, 8u, loc, mop_block(shared_epi_blk)));
+                        continue;
                     }
-                    for (uint32_t i = 0u; i < n_cs_gp; ++i) {
-                        emit_mem_at_off(&out, true, cs_gp[i], frame_base, frame_bias + cs_gp_off[i],
-                                        8u, true, RV32_SCRATCH_GP1, loc);
-                    }
-                    if (need_ra) {
-                        emit_mem_at_off(&out, true, RV32_RA, frame_base, frame_bias + ra_off,
-                                        8u, true, RV32_SCRATCH_GP1, loc);
-                    }
-                    if (use_fp) {
-                        if (!mf->has_alloca_dyn) {
-                            emit_mem_at_off(&out, true, RV32_FP_REG, RV32_FP_REG, s0_off,
-                                            8u, true, RV32_SCRATCH_GP1, loc);
-                            emit_sp_adj(&out, (int64_t)total_frame, loc);
-                        } else {
-                            /* Load saved s0 BEFORE raising sp (RISC-V psABI forbids reading below sp). */
-                            PIR_VEC_PUSH(&out, minst_make_2(MI_RV32_MV, 8u, loc,
-                                mop_preg_def(RV32_SCRATCH_GP0), mop_preg_use(RV32_FP_REG)));
-                            emit_mem_at_off(&out, true, RV32_FP_REG, RV32_SCRATCH_GP0, s0_off,
-                                            8u, true, RV32_SCRATCH_GP1, loc);
-                            PIR_VEC_PUSH(&out, minst_make_2(MI_RV32_MV, 8u, loc,
-                                mop_preg_def(RV32_SP), mop_preg_use(RV32_SCRATCH_GP0)));
-                        }
-                    } else {
-                        emit_sp_adj(&out, (int64_t)total_frame, loc);
-                    }
+                    emit_rv64_epilogue(&out, mf, cs_fp, n_cs_fp, cs_fp_off,
+                                       cs_gp, n_cs_gp, cs_gp_off,
+                                       need_ra, ra_off, use_fp, s0_off,
+                                       frame_base, frame_bias, total_frame, loc);
                 }
                 PIR_VEC_PUSH(&out, ins);
             } else {
@@ -534,6 +578,19 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
 
         PIR_VEC_FREE(&blk->insts);
         blk->insts = out;
+    }
+
+    if (shared_epi_blk != UINT32_MAX) {
+        MBlock eb;
+        memset(&eb, 0, sizeof(eb));
+        eb.id    = shared_epi_blk;
+        eb.label = "epilogue";
+        emit_rv64_epilogue(&eb.insts, mf, cs_fp, n_cs_fp, cs_fp_off,
+                           cs_gp, n_cs_gp, cs_gp_off,
+                           need_ra, ra_off, use_fp, s0_off,
+                           frame_base, frame_bias, total_frame, 0u);
+        PIR_VEC_PUSH(&eb.insts, minst_make(MI_RV32_RET, 8u, 0u));
+        PIR_VEC_PUSH(&mf->blocks, eb);
     }
 
     /* Post-RA local peephole:

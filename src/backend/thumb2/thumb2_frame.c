@@ -542,6 +542,55 @@ static void emit_slot_store(MInstVec *out, MPReg src, MPReg base, int64_t off, u
     }
 }
 
+static void emit_t2_epilogue(MInstVec *out, const MFunc *mf, bool use_fp,
+                             uint64_t total_local, uint64_t gp_pad_bytes,
+                             uint32_t gp_mask, uint32_t fp_first, uint32_t fp_cnt,
+                             bool need_lr, MInst ret_ins, uint32_t loc) {
+    if (use_fp) {
+        if (total_local > 0u || mf->has_alloca_dyn) {
+            PIR_VEC_PUSH(out, minst_make_2(MI_T2_MOV, 4u, loc,
+                mop_preg_def(T2_SP), mop_preg_use(T2_FP_REG)));
+        }
+    } else if (total_local > 0u) {
+        PIR_VEC_PUSH(out, minst_make_1(MI_T2_ADJ_SP, 4u, loc, mop_imm((int64_t)total_local)));
+    }
+    if (gp_pad_bytes > 0u) {
+        PIR_VEC_PUSH(out, minst_make_1(MI_T2_ADJ_SP, 4u, loc, mop_imm((int64_t)gp_pad_bytes)));
+    }
+    if (mf->is_variadic) {
+        if (gp_mask != 0u) {
+            PIR_VEC_PUSH(out, minst_make_1(MI_T2_POP, 4u, loc, mop_imm((int64_t)gp_mask)));
+        }
+        if (fp_cnt > 0u) {
+            PIR_VEC_PUSH(out, minst_make_2(MI_T2_VPOP, 8u, loc,
+                mop_imm((int64_t)fp_first), mop_imm((int64_t)fp_cnt)));
+        }
+        PIR_VEC_PUSH(out, minst_make_1(MI_T2_ADJ_SP, 4u, loc, mop_imm(16)));
+        PIR_VEC_PUSH(out, ret_ins); /* emits bx lr */
+    } else {
+        if (fp_cnt > 0u) {
+            PIR_VEC_PUSH(out, minst_make_2(MI_T2_VPOP, 8u, loc,
+                mop_imm((int64_t)fp_first), mop_imm((int64_t)fp_cnt)));
+        }
+        if (need_lr) {
+            if (mf->target->arm_isa == PIR_ARM_ISA_V4T) {
+                /* ARMv4T pop {..., pc} does not interwork; use pop {..., lr}; bx lr. */
+                PIR_VEC_PUSH(out, minst_make_1(MI_T2_POP, 4u, loc, mop_imm((int64_t)gp_mask)));
+                PIR_VEC_PUSH(out, ret_ins); /* emits bx lr */
+            } else {
+                /* Fast single-instruction return: pop {..., pc}! */
+                uint32_t ret_mask = (gp_mask & ~(1u << 14u)) | (1u << 15u);
+                PIR_VEC_PUSH(out, minst_make_1(MI_T2_POP, 4u, loc, mop_imm((int64_t)ret_mask)));
+            }
+        } else {
+            if (gp_mask != 0u) {
+                PIR_VEC_PUSH(out, minst_make_1(MI_T2_POP, 4u, loc, mop_imm((int64_t)gp_mask)));
+            }
+            PIR_VEC_PUSH(out, ret_ins); /* emits bx lr */
+        }
+    }
+}
+
 bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
     (void)diag;
 
@@ -748,9 +797,41 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
     uint32_t prologue_blk = 0u, first_early_blk = UINT32_MAX;
     (void)t2_try_shrink_wrap(mf, is_t2, has_prologue, use_fp, &prologue_blk, &first_early_blk);
 
+    /* Plan multi-return epilogue tail-merging (Thumb-2 only, where b.w reaches +-16MB):
+     * when a full epilogue (including fused `pop {..., pc}` or `bx lr`, plus extra insts for
+     * large SP adjustments) has >= 3 instructions and >= 2 non-early-return MI_T2_RET sites
+     * require it, emit ONE shared epilogue block at the end of the function and branch to it
+     * with `b`. Never merges shrink-wrapped early-return blocks; never interferes with
+     * zero-frame tail-call sequences (`epi_len <= 2` whenever `can_tail_call` holds). */
+    uint32_t orig_nblks     = mf->blocks.len;
+    uint32_t shared_epi_blk = UINT32_MAX;
+    if (is_t2 && has_prologue) {
+        MInstVec tmp_epi = {0};
+        emit_t2_epilogue(&tmp_epi, mf, use_fp, total_local, gp_pad_bytes,
+                         gp_mask, fp_first, fp_cnt, need_lr,
+                         minst_make(MI_T2_RET, 4u, 0u), 0u);
+        uint32_t epi_len = tmp_epi.len;
+        if (!use_fp && total_local > 4095u && (total_local & (total_local - 1u)) != 0u) {
+            epi_len += 1u; /* non-mod-imm SP adjust expands to movw [+ movt] + add sp */
+        }
+        PIR_VEC_FREE(&tmp_epi);
+
+        uint32_t n_ret = 0u;
+        for (uint32_t b = 0u; b < orig_nblks; ++b) {
+            if (b >= first_early_blk && b < prologue_blk) continue;
+            const MBlock *blk = &mf->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                if (blk->insts.data[j].op == MI_T2_RET) n_ret++;
+            }
+        }
+        if (epi_len >= 3u && n_ret >= 2u) {
+            shared_epi_blk = orig_nblks;
+        }
+    }
+
     /* 5. Rewrite every block: emit prologue in prologue_blk, lower pseudos & epilogues
      *    (emitting bare `bx lr` in shrink-wrapped early-return blocks). */
-    for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
+    for (uint32_t b = 0u; b < orig_nblks; ++b) {
         MBlock *blk = &mf->blocks.data[b];
         MInstVec out = {0};
 
@@ -866,49 +947,12 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
                     PIR_VEC_PUSH(&out, ins); /* shrink-wrapped early return: bare bx lr */
                     continue;
                 }
-                if (use_fp) {
-                    if (total_local > 0u || mf->has_alloca_dyn) {
-                        PIR_VEC_PUSH(&out, minst_make_2(MI_T2_MOV, 4u, loc,
-                            mop_preg_def(T2_SP), mop_preg_use(T2_FP_REG)));
-                    }
-                } else if (total_local > 0u) {
-                    PIR_VEC_PUSH(&out, minst_make_1(MI_T2_ADJ_SP, 4u, loc, mop_imm((int64_t)total_local)));
+                if (shared_epi_blk != UINT32_MAX) {
+                    PIR_VEC_PUSH(&out, minst_make_1(MI_T2_B, 4u, loc, mop_block(shared_epi_blk)));
+                    continue;
                 }
-                if (gp_pad_bytes > 0u) {
-                    PIR_VEC_PUSH(&out, minst_make_1(MI_T2_ADJ_SP, 4u, loc, mop_imm((int64_t)gp_pad_bytes)));
-                }
-                if (mf->is_variadic) {
-                    if (gp_mask != 0u) {
-                        PIR_VEC_PUSH(&out, minst_make_1(MI_T2_POP, 4u, loc, mop_imm((int64_t)gp_mask)));
-                    }
-                    if (fp_cnt > 0u) {
-                        PIR_VEC_PUSH(&out, minst_make_2(MI_T2_VPOP, 8u, loc,
-                            mop_imm((int64_t)fp_first), mop_imm((int64_t)fp_cnt)));
-                    }
-                    PIR_VEC_PUSH(&out, minst_make_1(MI_T2_ADJ_SP, 4u, loc, mop_imm(16)));
-                    PIR_VEC_PUSH(&out, ins); /* emits bx lr */
-                } else {
-                    if (fp_cnt > 0u) {
-                        PIR_VEC_PUSH(&out, minst_make_2(MI_T2_VPOP, 8u, loc,
-                            mop_imm((int64_t)fp_first), mop_imm((int64_t)fp_cnt)));
-                    }
-                    if (need_lr) {
-                        if (mf->target->arm_isa == PIR_ARM_ISA_V4T) {
-                            /* ARMv4T pop {..., pc} does not interwork; use pop {..., lr}; bx lr. */
-                            PIR_VEC_PUSH(&out, minst_make_1(MI_T2_POP, 4u, loc, mop_imm((int64_t)gp_mask)));
-                            PIR_VEC_PUSH(&out, ins); /* emits bx lr */
-                        } else {
-                            /* Fast single-instruction return: pop {..., pc}! */
-                            uint32_t ret_mask = (gp_mask & ~(1u << 14u)) | (1u << 15u);
-                            PIR_VEC_PUSH(&out, minst_make_1(MI_T2_POP, 4u, loc, mop_imm((int64_t)ret_mask)));
-                        }
-                    } else {
-                        if (gp_mask != 0u) {
-                            PIR_VEC_PUSH(&out, minst_make_1(MI_T2_POP, 4u, loc, mop_imm((int64_t)gp_mask)));
-                        }
-                        PIR_VEC_PUSH(&out, ins); /* emits bx lr */
-                    }
-                }
+                emit_t2_epilogue(&out, mf, use_fp, total_local, gp_pad_bytes,
+                                 gp_mask, fp_first, fp_cnt, need_lr, ins, loc);
             } else {
                 PIR_VEC_PUSH(&out, ins);
             }
@@ -916,6 +960,18 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
 
         PIR_VEC_FREE(&blk->insts);
         blk->insts = out;
+    }
+
+    if (shared_epi_blk != UINT32_MAX) {
+        MBlock eb;
+        memset(&eb, 0, sizeof(eb));
+        eb.id    = shared_epi_blk;
+        eb.label = "epilogue";
+        emit_t2_epilogue(&eb.insts, mf, use_fp, total_local, gp_pad_bytes,
+                         gp_mask, fp_first, fp_cnt, need_lr,
+                         minst_make(MI_T2_RET, 4u, 0u), 0u);
+        PIR_VEC_PUSH(&mf->blocks, eb);
+        t2_rebuild_cfg(mf);
     }
 
     if (is_t2) {

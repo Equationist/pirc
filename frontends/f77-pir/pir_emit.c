@@ -1364,7 +1364,7 @@ typedef struct PirLocal {
     Namep np;            /* optional Namep */
     PirLocalKind kind;
     int ftype;
-    char pir_ref[128];   /* "%a_x", "%pa_x", "%v_x", "%fmt_x", or "@__f77_p1_x" */
+    char pir_ref[160];   /* "%a_x", "%pa_x", "%v_x", "%fmt_x", or "@__f77_p1_x" */
     char struct_ty[32];  /* for LOC_ALLOCA_STRUCT / static IO block */
     char pir_ty[16];     /* for LOC_PARAM_VAL / LOC_ALLOCA_SCALAR */
 } PirLocal;
@@ -1385,7 +1385,7 @@ typedef struct PirCtrlFrame {
 } PirCtrlFrame;
 
 typedef struct PirVal {
-    char text[128];  /* SSA reg "%t42" or immediate or "@sym" */
+    char text[160];  /* SSA reg "%t42" or immediate or "@sym" */
     char ty[16];     /* "i8","i16","i32","i64","f32","f64","ptr","void" */
 } PirVal;
 
@@ -1576,7 +1576,7 @@ static void emit_cast_operand(PirVal v, char *buf, size_t cap) {
 
 static PirVal emit_cast(PirVal v, const char *dst_ty) {
     PirVal r;
-    char op_buf[160];
+    char op_buf[192];
     if (strcmp(v.ty, dst_ty) == 0) return v;
     if (strcmp(dst_ty, "void") == 0) return make_val("", "void");
     ensure_block_open();
@@ -1669,7 +1669,7 @@ static PirVal emit_to_bool_i8(PirVal v) {
 }
 
 static PirVal emit_bool_to_int(PirVal b, const char *dst_ty) {
-    char op_buf[160];
+    char op_buf[192];
     if (strcmp(dst_ty, "i8") == 0) return b;
     PirVal r = new_tmp_val(dst_ty);
     emit_cast_operand(b, op_buf, sizeof(op_buf));
@@ -2925,7 +2925,7 @@ static PirVal emit_rvalue(expptr e) {
                     /* CHAR(int_expr): convert integer to unsigned byte, zero-extended to i32 */
                     if (ex->vtype == TYCHAR && lt != TYCHAR) {
                         PirVal b = emit_cast(emit_rvalue(lp), "i8");
-                        char op_buf[160];
+                        char op_buf[192];
                         PirVal z = new_tmp_val("i32");
                         emit_cast_operand(b, op_buf, sizeof(op_buf));
                         ensure_block_open();
@@ -2948,7 +2948,7 @@ static PirVal emit_rvalue(expptr e) {
                         }
                         if (strcmp(char_dst, "i8") == 0) return b;
                         {
-                            char op_buf[160];
+                            char op_buf[192];
                             PirVal z = new_tmp_val(char_dst);
                             emit_cast_operand(b, op_buf, sizeof(op_buf));
                             ensure_block_open();

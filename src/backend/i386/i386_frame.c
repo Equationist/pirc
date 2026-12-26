@@ -58,6 +58,27 @@ static void emit_i386_sp_adj(MInstVec *out, bool is_sub, uint64_t bytes, uint32_
         mop_preg_defuse(X64_RSP), mop_imm((int64_t)bytes)));
 }
 
+static void emit_i386_epilogue(MInstVec *out, const MFunc *mf, bool omit_fp,
+                               const MPReg *cs_gp, uint32_t n_cs_gp, const int64_t *cs_gp_off,
+                               uint32_t loc) {
+    if (omit_fp) {
+        emit_i386_sp_adj(out, false, mf->local_frame_size, loc);
+        for (uint32_t i = n_cs_gp; i-- > 0u; ) {
+            PIR_VEC_PUSH(out, minst_make_1(MI_X64_POP, 4u, loc, mop_preg_def(cs_gp[i])));
+        }
+    } else {
+        for (uint32_t i = n_cs_gp; i-- > 0u; ) {
+            emit_i386_mem(out, true, cs_gp[i], X64_RBP, cs_gp_off[i], 4u, false, loc);
+        }
+        if (mf->local_frame_size > 0u || mf->has_alloca_dyn) {
+            MInst rst_sp = minst_make_1(MI_X64_MOV_RSP, 4u, loc, mop_preg_use(X64_RBP));
+            rst_sp.aux_id   = 1u;
+            PIR_VEC_PUSH(out, rst_sp);
+        }
+        PIR_VEC_PUSH(out, minst_make_1(MI_X64_POP, 4u, loc, mop_preg_def(X64_RBP)));
+    }
+}
+
 static bool i386_kills_scratch(const MInst *ins) {
     switch ((unsigned)ins->op) {
         case MI_X64_JMP: case MI_X64_RET: case MI_X64_SWITCH_TBL: case MI_X64_UD2:
@@ -1165,8 +1186,44 @@ bool pir_i386_frame_lower(MFunc *mf, PirDiag *diag) {
     }
     free(slot_used);
 
+    /* Plan multi-return epilogue tail-merging: when a full epilogue (excluding `ret`) has >= 3
+     * instructions and >= 2 uniform MI_X64_RET sites (identical width and aux_id) require it,
+     * emit ONE shared epilogue block at the end of the function and branch to it with `jmp`. */
+    uint32_t orig_nblks        = mf->blocks.len;
+    uint32_t shared_epi_blk    = UINT32_MAX;
+    uint8_t  shared_ret_width  = 0u;
+    uint32_t shared_ret_aux_id = 0u;
+    if (orig_nblks > 0u) {
+        MInstVec tmp_epi = {0};
+        emit_i386_epilogue(&tmp_epi, mf, omit_fp, cs_gp, n_cs_gp, cs_gp_off, 0u);
+        uint32_t epi_len = tmp_epi.len;
+        PIR_VEC_FREE(&tmp_epi);
+
+        uint32_t n_ret = 0u;
+        bool ret_uniform = true;
+        for (uint32_t b = 0u; b < orig_nblks; ++b) {
+            const MBlock *blk = &mf->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                const MInst *ins = &blk->insts.data[j];
+                if (ins->op == MI_X64_RET) {
+                    if (n_ret == 0u) {
+                        shared_ret_width  = ins->width;
+                        shared_ret_aux_id = ins->aux_id;
+                    } else if (ins->width != shared_ret_width ||
+                               ins->aux_id != shared_ret_aux_id) {
+                        ret_uniform = false;
+                    }
+                    n_ret++;
+                }
+            }
+        }
+        if (ret_uniform && epi_len >= 3u && n_ret >= 2u) {
+            shared_epi_blk = orig_nblks;
+        }
+    }
+
     /* 3. Rewrite every block: prepend prologue in block 0, expand pseudos, emit epilogue before RET. */
-    for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
+    for (uint32_t b = 0u; b < orig_nblks; ++b) {
         MBlock *blk = &mf->blocks.data[b];
         MInstVec out = {0};
 
@@ -1304,23 +1361,11 @@ bool pir_i386_frame_lower(MFunc *mf, PirDiag *diag) {
                 continue;
             }
             if (ins.op == MI_X64_RET) {
-                if (omit_fp) {
-                    emit_i386_sp_adj(&out, false, mf->local_frame_size, loc);
-                    for (uint32_t i = n_cs_gp; i-- > 0u; ) {
-                        PIR_VEC_PUSH(&out, minst_make_1(MI_X64_POP, 4u, loc, mop_preg_def(cs_gp[i])));
-                    }
-                } else {
-                    for (uint32_t i = n_cs_gp; i-- > 0u; ) {
-                        emit_i386_mem(&out, true, cs_gp[i], X64_RBP, cs_gp_off[i], 4u, false, loc);
-                    }
-                    if (mf->local_frame_size > 0u || mf->has_alloca_dyn) {
-                        MInst rst_sp = minst_make_1(MI_X64_MOV_RSP, 4u, loc, mop_preg_use(X64_RBP));
-                        rst_sp.aux_id   = 1u;
-                        PIR_VEC_PUSH(&out, rst_sp);
-                    }
-                    PIR_VEC_PUSH(&out, minst_make_1(MI_X64_POP, 4u, loc, mop_preg_def(X64_RBP)));
+                if (shared_epi_blk != UINT32_MAX) {
+                    PIR_VEC_PUSH(&out, minst_make_1(MI_X64_JMP, 0u, loc, mop_block(shared_epi_blk)));
+                    continue;
                 }
-
+                emit_i386_epilogue(&out, mf, omit_fp, cs_gp, n_cs_gp, cs_gp_off, loc);
                 PIR_VEC_PUSH(&out, ins);
                 continue;
             }
@@ -1333,6 +1378,18 @@ bool pir_i386_frame_lower(MFunc *mf, PirDiag *diag) {
         i386_peephole_block(blk, base_reg, has_frame_addr, edi_promoted);
         i386_bypass_temp_spills(blk, base_reg, has_frame_addr);
         i386_peephole_block(blk, base_reg, has_frame_addr, edi_promoted);
+    }
+
+    if (shared_epi_blk != UINT32_MAX) {
+        MBlock eb;
+        memset(&eb, 0, sizeof(eb));
+        eb.id    = shared_epi_blk;
+        eb.label = "epilogue";
+        emit_i386_epilogue(&eb.insts, mf, omit_fp, cs_gp, n_cs_gp, cs_gp_off, 0u);
+        MInst ret_ins = minst_make(MI_X64_RET, shared_ret_width, 0u);
+        ret_ins.aux_id = shared_ret_aux_id;
+        PIR_VEC_PUSH(&eb.insts, ret_ins);
+        PIR_VEC_PUSH(&mf->blocks, eb);
     }
 
     /* 4. Whole-function dead spill-slot store elimination!

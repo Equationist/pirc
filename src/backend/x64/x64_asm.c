@@ -1301,7 +1301,7 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                 return;
             }
             fmt_xmm(x0, sizeof(x0), ins->ops[0].u.preg);
-            if (use_vex || ins->op_count == 3u) {
+            if (use_vex || ins->op_count == 3u || ins->op == MI_X64_VPMULLQ) {
                 if (ins->op == MI_X64_UCOMISS || ins->op == MI_X64_UCOMISD ||
                     ins->op == MI_X64_CVTDQ2PS || ins->op == MI_X64_CVTTPS2DQ) {
                     fmt_xmm(x1, sizeof(x1), ins->op_count >= 2u ? ins->ops[1].u.preg : ins->ops[0].u.preg);
