@@ -210,6 +210,81 @@ static bool pir_call_is_pure_libm_math(const PirModule *mod, const PirFunction *
     return true;
 }
 
+static bool pir_call_is_pure_soft_float(const PirModule *mod, const PirInst *ins) {
+    if (!mod || !ins || ins->op != PIR_OP_CALL || ins->unwind_lpad_id != 0u) {
+        return false;
+    }
+    if (ins->results[0] == PIR_INVALID_ID) {
+        return false;
+    }
+    if (ins->operand_count < 2u ||
+        ins->operands[0].kind != PIR_OPER_SYM || !ins->operands[0].u.sym.is_func ||
+        !ins->operands[0].u.sym.name || ins->operands[0].u.sym.offset != 0) {
+        return false;
+    }
+    uint32_t nargs = ins->operand_count - 1u;
+    if (ins->sig_id < mod->sigs.len) {
+        const PirSigDef *sd = &mod->sigs.data[ins->sig_id];
+        if (sd->cc != PIR_CC_C || sd->is_variadic || sd->param_count != nargs ||
+            sd->cabi_ret.kind != PIR_CABI_RET_NONE ||
+            (sd->attrs & (PIR_FATTR_RETURNS_TWICE | PIR_FATTR_NORETURN)) != 0u) {
+            return false;
+        }
+    }
+    uint32_t fi = pir_mod_find_func(mod, &ins->operands[0]);
+    if (fi == PIR_INVALID_ID) {
+        return false;
+    }
+    const PirFunction *cf = &mod->funcs.data[fi];
+    if (cf->is_defined || cf->is_weak_extern || cf->cc != PIR_CC_C ||
+        cf->is_variadic || cf->param_count != nargs ||
+        cf->cabi_ret.kind != PIR_CABI_RET_NONE ||
+        (cf->attrs & (PIR_FATTR_RETURNS_TWICE | PIR_FATTR_NORETURN)) != 0u ||
+        !cf->name || cf->name[0] != '_' || cf->name[1] != '_') {
+        return false;
+    }
+    uint32_t rcnt = pir_fn_ret_count(cf);
+    if (rcnt == 0u) {
+        return false;
+    }
+    for (uint32_t r = 0u; r < rcnt; ++r) {
+        PirType rty = pir_fn_ret_type(cf, r);
+        if (rty.kind != PIR_TYPE_SCALAR || rty.u.scalar == PIR_SCALAR_PTR ||
+            rty.u.scalar == PIR_SCALAR_VOID || rty.u.scalar == PIR_SCALAR_VALIST) {
+            return false;
+        }
+    }
+    for (uint32_t k = 0u; k < nargs; ++k) {
+        PirType pty = cf->params[k].type;
+        if (cf->params[k].abi_kind != PIR_PARAM_NORMAL ||
+            pty.kind != PIR_TYPE_SCALAR || pty.u.scalar == PIR_SCALAR_PTR ||
+            pty.u.scalar == PIR_SCALAR_VOID || pty.u.scalar == PIR_SCALAR_VALIST) {
+            return false;
+        }
+        const PirOperand *arg = &ins->operands[1u + k];
+        if (arg->call_abi != PIR_PARAM_NORMAL || arg->call_byval_size != 0u) {
+            return false;
+        }
+    }
+
+    static const char *const soft_fp_tbl[] = {
+        "__addsf3", "__adddf3", "__subsf3", "__subdf3",
+        "__mulsf3", "__muldf3", "__divsf3", "__divdf3",
+        "__extendsfdf2", "__truncdfsf2",
+        "__floatsisf", "__floatsidf", "__floatunsisf", "__floatunsidf",
+        "__floatdisf", "__floatdidf", "__floatundisf", "__floatundidf",
+        "__fixsfsi", "__fixdfsi", "__fixunssfsi", "__fixunsdfsi",
+        "__fixsfdi", "__fixdfdi", "__fixunssfdi", "__fixunsdfdi",
+        "__pir_fcmp_sf", "__pir_fcmp_df"
+    };
+    for (size_t i = 0u; i < sizeof(soft_fp_tbl) / sizeof(soft_fp_tbl[0]); ++i) {
+        if (strcmp(cf->name, soft_fp_tbl[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 uint32_t pir_inst_effects(const PirModule *mod, const PirFunction *fn, const PirInst *ins) {
     if (!ins) return PIR_EFF_NONE;
     uint32_t eff = PIR_EFF_NONE;
@@ -388,8 +463,10 @@ uint32_t pir_inst_effects(const PirModule *mod, const PirFunction *fn, const Pir
                     cret   = mod->funcs.data[fi].cabi_ret.kind;
                 }
             }
-            if (pure_flags_ok && pir_call_is_pure_libm_math(mod, fn, ins, cattrs, cret)) {
-                /* Pure external libm math call (scalar f32/f64, 1..3 args): read-none and
+            if (pure_flags_ok &&
+                (pir_call_is_pure_libm_math(mod, fn, ins, cattrs, cret) ||
+                 pir_call_is_pure_soft_float(mod, ins))) {
+                /* Pure external libm math or soft-FP runtime helper call: read-none and
                  * hoistable/CSE-able while preserving PIR_EFF_REAL_CALL for call-pressure passes. */
                 eff |= PIR_EFF_PURE_HOISTABLE | PIR_EFF_REAL_CALL;
             } else if ((cattrs & PIR_FATTR_READONLY) != 0u &&

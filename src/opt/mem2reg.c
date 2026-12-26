@@ -834,6 +834,7 @@ static bool sroa_plan_memcpy_chunks(const PirModule *mod,
                                     uint32_t sal, uint32_t dal,
                                     bool sa_proven_no_ptr,
                                     bool da_proven_no_ptr_read,
+                                    bool local_nonesc,
                                     SroaCopyChunk out_chunks[16],
                                     uint32_t *out_nchunks) {
     if (nbytes == 0u || nbytes > 64u || need_mask == 0u) return false;
@@ -1045,6 +1046,9 @@ static bool sroa_plan_memcpy_chunks(const PirModule *mod,
                          sa_proven_no_ptr ||
                          da_proven_no_ptr_read;
     bool fast_unaligned = (target && target->caps.has_fast_unaligned);
+    uint32_t local_al = 64u;
+    if (da >= 0 && dal < local_al) local_al = dal;
+    if (sa >= 0 && sal < local_al) local_al = sal;
 
     uint32_t nchunks = 0u;
     uint32_t pos = 0u;
@@ -1079,11 +1083,13 @@ static bool sroa_plan_memcpy_chunks(const PirModule *mod,
             continue;
         }
 
+        bool seg_obs_nonptr = byte_non_ptr[pos];
         uint32_t seg_end = pos + 1u;
         while (seg_end < (uint32_t)nbytes &&
                ((need_mask >> seg_end) & UINT64_C(1)) != 0u &&
                ((bnd_mask >> seg_end) & UINT64_C(1)) == 0u &&
-               !byte_is_ptr[seg_end]) {
+               !byte_is_ptr[seg_end] &&
+               byte_non_ptr[seg_end] == seg_obs_nonptr) {
             seg_end++;
         }
         uint32_t seg_len = seg_end - pos;
@@ -1126,7 +1132,10 @@ static bool sroa_plan_memcpy_chunks(const PirModule *mod,
             PirType  cty = pir_type_scalar(PIR_SCALAR_I8);
             if (cur == pos && rem == 8u && use_exact_flt) {
                 if (!fast_unaligned && p_min < 8u) return false;
-                if (8u >= (uint32_t)ptr_bytes && !proven_nonptr) return false;
+                if (8u >= (uint32_t)ptr_bytes && !proven_nonptr &&
+                    !(local_nonesc && seg_obs_nonptr)) {
+                    return false;
+                }
                 csz = 8u;
                 cty = flt_ty;
             } else {
@@ -1136,15 +1145,43 @@ static bool sroa_plan_memcpy_chunks(const PirModule *mod,
                 }
                 uint32_t cap = max_word;
                 if (!fast_unaligned && p_min < cap) cap = p_min;
+                /* For untouched pass-through gaps on a ptr-aligned non-escaping local
+                 * alloca, align up to ptr_bytes boundaries so naturally aligned pointer
+                 * fields are never torn across sub-word chunks. */
+                if (!proven_nonptr && !seg_obs_nonptr && local_nonesc &&
+                    local_al >= (uint32_t)ptr_bytes &&
+                    (uint32_t)ptr_bytes > 1u &&
+                    (cur & ((uint32_t)ptr_bytes - 1u)) != 0u) {
+                    uint32_t next_p = (cur + (uint32_t)ptr_bytes - 1u) &
+                                      ~((uint32_t)ptr_bytes - 1u);
+                    if (cur + rem > next_p && rel_al < cap) {
+                        cap = rel_al;
+                    }
+                }
                 if (rem >= 8u && cap >= 8u) csz = 8u;
                 else if (rem >= 4u && cap >= 4u) csz = 4u;
                 else if (rem >= 2u && cap >= 2u) csz = 2u;
                 else csz = 1u;
 
                 if (csz >= (uint32_t)ptr_bytes && !proven_nonptr) {
-                    return false;
-                }
-                if (cur == pos && csz == seg_len && use_exact_flt) {
+                    if (local_nonesc && seg_obs_nonptr) {
+                        if (cur == pos && csz == seg_len && use_exact_flt) {
+                            cty = flt_ty;
+                        } else {
+                            cty = sroa_int_type_for_bytes(csz);
+                        }
+                    } else if (local_nonesc && !seg_obs_nonptr &&
+                               csz == (uint32_t)ptr_bytes &&
+                               (cur & ((uint32_t)ptr_bytes - 1u)) == 0u &&
+                               local_al >= (uint32_t)ptr_bytes) {
+                        /* Untouched ptr-aligned pass-through field on a non-escaping
+                         * alloca: emit PIR_SCALAR_PTR so pointer/stacksave provenance
+                         * and raw bytes/init_bits are preserved identically. */
+                        cty = pir_type_scalar(PIR_SCALAR_PTR);
+                    } else {
+                        return false;
+                    }
+                } else if (cur == pos && csz == seg_len && use_exact_flt) {
                     cty = flt_ty;
                 } else {
                     cty = sroa_int_type_for_bytes(csz);
@@ -1229,6 +1266,22 @@ static uint32_t sroa_ptr_proven_align(const PirModule *mod, const PirFunction *f
         return (ba < oa) ? ba : oa;
     }
     return 1u;
+}
+
+static PirValueId sroa_resolve_copy_val(const PirFunction *fn, PirValueId v) {
+    for (int depth = 0; depth < 8; ++depth) {
+        if (v == PIR_INVALID_ID || v >= fn->values.len) break;
+        PirInstId did = fn->values.data[v].def_inst;
+        if (did == PIR_INVALID_ID || did >= fn->insts.len) break;
+        const PirInst *d = &fn->insts.data[did];
+        if (d->op == PIR_OP_COPY && d->operand_count == 1u &&
+            d->operands[0].kind == PIR_OPER_VAL && d->operands[0].u.val < fn->values.len) {
+            v = d->operands[0].u.val;
+            continue;
+        }
+        break;
+    }
+    return v;
 }
 
 /* Expand small constant-size memcpy/memmove involving local allocas into scalar
@@ -1350,15 +1403,33 @@ static bool sroa_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
         if (!changed) break;
     }
 
-    /* Compute per-alloca escape, live-read bitsets, and pointer provenance summaries. */
-    bool       *alloc_escaped      = (bool *)calloc(nallocas, sizeof(bool));
-    bool       *has_ext_read       = (bool *)calloc(nallocas, sizeof(bool));
-    bool       *alloc_may_hold_ptr = (bool *)calloc(nallocas, sizeof(bool));
-    bool       *alloc_reads_ptr    = (bool *)calloc(nallocas, sizeof(bool));
-    SroaBitset *live_reads         = (SroaBitset *)calloc(nallocas, sizeof(SroaBitset));
-    if (!alloc_escaped || !has_ext_read || !alloc_may_hold_ptr ||
-        !alloc_reads_ptr || !live_reads) {
+    /* Compute per-alloca escape, live-read/direct-write bitsets, and pointer provenance summaries. */
+    bool       *alloc_escaped        = (bool *)calloc(nallocas, sizeof(bool));
+    bool       *has_ext_read         = (bool *)calloc(nallocas, sizeof(bool));
+    bool       *has_noncopy_ext_read = (bool *)calloc(nallocas, sizeof(bool));
+    bool       *alloc_may_hold_ptr   = (bool *)calloc(nallocas, sizeof(bool));
+    bool       *alloc_reads_ptr      = (bool *)calloc(nallocas, sizeof(bool));
+    bool       *has_memset_wr        = (bool *)calloc(nallocas, sizeof(bool));
+    SroaBitset *live_reads           = (SroaBitset *)calloc(nallocas, sizeof(SroaBitset));
+    SroaBitset *direct_writes        = (SroaBitset *)calloc(nallocas, sizeof(SroaBitset));
+    uint32_t   *copyin_cnt           = (uint32_t *)calloc(nallocas, sizeof(uint32_t));
+    uint32_t   *copyout_cnt          = (uint32_t *)calloc(nallocas, sizeof(uint32_t));
+    PirInstId  *copyin_iid           = (PirInstId *)malloc(nallocas * sizeof(PirInstId));
+    uint32_t   *copyin_idx           = (uint32_t *)calloc(nallocas, sizeof(uint32_t));
+    PirBlockId *copyin_blk           = (PirBlockId *)calloc(nallocas, sizeof(PirBlockId));
+    PirValueId *copyin_src           = (PirValueId *)malloc(nallocas * sizeof(PirValueId));
+    bool       *passthrough_ok       = (bool *)malloc(nallocas * sizeof(bool));
+    if (!alloc_escaped || !has_ext_read || !has_noncopy_ext_read ||
+        !alloc_may_hold_ptr || !alloc_reads_ptr || !has_memset_wr ||
+        !live_reads || !direct_writes || !copyin_cnt || !copyout_cnt ||
+        !copyin_iid || !copyin_idx || !copyin_blk || !copyin_src ||
+        !passthrough_ok) {
         abort();
+    }
+    for (uint32_t ai = 0u; ai < nallocas; ++ai) {
+        copyin_iid[ai]     = PIR_INVALID_ID;
+        copyin_src[ai]     = PIR_INVALID_ID;
+        passthrough_ok[ai] = true;
     }
 
     for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
@@ -1372,10 +1443,11 @@ static bool sroa_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
                     if (bt->args[ai].kind == PIR_OPER_VAL && bt->args[ai].u.val < nvals) {
                         int32_t oa = val_alloc[bt->args[ai].u.val];
                         if (oa >= 0) {
-                            alloc_escaped[oa] = true;
-                            has_ext_read[oa]  = true;
-                            alloc_may_hold_ptr[oa] = true;
-                            alloc_reads_ptr[oa]    = true;
+                            alloc_escaped[oa]        = true;
+                            has_ext_read[oa]         = true;
+                            has_noncopy_ext_read[oa] = true;
+                            alloc_may_hold_ptr[oa]   = true;
+                            alloc_reads_ptr[oa]      = true;
                         }
                     }
                 }
@@ -1385,10 +1457,11 @@ static bool sroa_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
                 if (ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < nvals) {
                     int32_t oa = val_alloc[ins->operands[0].u.val];
                     if (oa >= 0 && (ins->results[0] >= nvals || val_alloc[ins->results[0]] != oa)) {
-                        alloc_escaped[oa] = true;
-                        has_ext_read[oa]  = true;
-                        alloc_may_hold_ptr[oa] = true;
-                        alloc_reads_ptr[oa]    = true;
+                        alloc_escaped[oa]        = true;
+                        has_ext_read[oa]         = true;
+                        has_noncopy_ext_read[oa] = true;
+                        alloc_may_hold_ptr[oa]   = true;
+                        alloc_reads_ptr[oa]      = true;
                     }
                 }
                 continue;
@@ -1397,19 +1470,21 @@ static bool sroa_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
                 if (ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < nvals) {
                     int32_t oa = val_alloc[ins->operands[0].u.val];
                     if (oa >= 0 && (ins->results[0] >= nvals || val_alloc[ins->results[0]] != oa)) {
-                        alloc_escaped[oa] = true;
-                        has_ext_read[oa]  = true;
-                        alloc_may_hold_ptr[oa] = true;
-                        alloc_reads_ptr[oa]    = true;
+                        alloc_escaped[oa]        = true;
+                        has_ext_read[oa]         = true;
+                        has_noncopy_ext_read[oa] = true;
+                        alloc_may_hold_ptr[oa]   = true;
+                        alloc_reads_ptr[oa]      = true;
                     }
                 }
                 if (ins->operands[1].kind == PIR_OPER_VAL && ins->operands[1].u.val < nvals) {
                     int32_t oa = val_alloc[ins->operands[1].u.val];
                     if (oa >= 0) {
-                        alloc_escaped[oa] = true;
-                        has_ext_read[oa]  = true;
-                        alloc_may_hold_ptr[oa] = true;
-                        alloc_reads_ptr[oa]    = true;
+                        alloc_escaped[oa]        = true;
+                        has_ext_read[oa]         = true;
+                        has_noncopy_ext_read[oa] = true;
+                        alloc_may_hold_ptr[oa]   = true;
+                        alloc_reads_ptr[oa]      = true;
                     }
                 }
                 continue;
@@ -1422,10 +1497,11 @@ static bool sroa_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
                     int64_t  po = val_off[ins->operands[0].u.val];
                     if ((ins->flags & PIR_FLAG_VOLATILE) != 0u || sz == 0u || po < 0 ||
                         (uint64_t)po > alloc_size[oa] || (uint64_t)sz > alloc_size[oa] - (uint64_t)po) {
-                        alloc_escaped[oa] = true;
-                        has_ext_read[oa]  = true;
-                        alloc_may_hold_ptr[oa] = true;
-                        alloc_reads_ptr[oa]    = true;
+                        alloc_escaped[oa]        = true;
+                        has_ext_read[oa]         = true;
+                        has_noncopy_ext_read[oa] = true;
+                        alloc_may_hold_ptr[oa]   = true;
+                        alloc_reads_ptr[oa]      = true;
                     } else {
                         sroa_bs_set_range(&live_reads[oa], po, (uint64_t)sz);
                         if (ins->ty.kind == PIR_TYPE_SCALAR && ins->ty.u.scalar == PIR_SCALAR_PTR) {
@@ -1440,10 +1516,11 @@ static bool sroa_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
                 if (ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < nvals) {
                     int32_t oa = val_alloc[ins->operands[0].u.val];
                     if (oa >= 0) {
-                        alloc_escaped[oa] = true;
-                        has_ext_read[oa]  = true;
-                        alloc_may_hold_ptr[oa] = true;
-                        alloc_reads_ptr[oa]    = true;
+                        alloc_escaped[oa]        = true;
+                        has_ext_read[oa]         = true;
+                        has_noncopy_ext_read[oa] = true;
+                        alloc_may_hold_ptr[oa]   = true;
+                        alloc_reads_ptr[oa]      = true;
                     }
                 }
                 if (ins->operands[1].kind == PIR_OPER_VAL && ins->operands[1].u.val < nvals) {
@@ -1453,13 +1530,19 @@ static bool sroa_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
                         int64_t  po = val_off[ins->operands[1].u.val];
                         if ((ins->flags & PIR_FLAG_VOLATILE) != 0u || sz == 0u || po < 0 ||
                             (uint64_t)po > alloc_size[oa] || (uint64_t)sz > alloc_size[oa] - (uint64_t)po) {
-                            alloc_escaped[oa] = true;
-                            has_ext_read[oa]  = true;
-                            alloc_may_hold_ptr[oa] = true;
-                            alloc_reads_ptr[oa]    = true;
-                        } else if (ins->ty.kind == PIR_TYPE_SCALAR &&
-                                   ins->ty.u.scalar == PIR_SCALAR_PTR) {
-                            alloc_may_hold_ptr[oa] = true;
+                            alloc_escaped[oa]        = true;
+                            has_ext_read[oa]         = true;
+                            has_noncopy_ext_read[oa] = true;
+                            alloc_may_hold_ptr[oa]   = true;
+                            alloc_reads_ptr[oa]      = true;
+                        } else {
+                            if (ins->operands[0].kind != PIR_OPER_UNDEF) {
+                                sroa_bs_set_range(&direct_writes[oa], po, (uint64_t)sz);
+                            }
+                            if (ins->ty.kind == PIR_TYPE_SCALAR &&
+                                ins->ty.u.scalar == PIR_SCALAR_PTR) {
+                                alloc_may_hold_ptr[oa] = true;
+                            }
                         }
                     }
                 }
@@ -1478,10 +1561,13 @@ static bool sroa_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
                         int64_t doff = val_off[ins->operands[1].u.val];
                         if (doff < 0 || (uint64_t)doff > alloc_size[da] ||
                             nb > alloc_size[da] - (uint64_t)doff) {
-                            alloc_escaped[da] = true;
-                            has_ext_read[da]  = true;
-                            alloc_may_hold_ptr[da] = true;
-                            alloc_reads_ptr[da]    = true;
+                            alloc_escaped[da]        = true;
+                            has_ext_read[da]         = true;
+                            has_noncopy_ext_read[da] = true;
+                            alloc_may_hold_ptr[da]   = true;
+                            alloc_reads_ptr[da]      = true;
+                        } else {
+                            has_memset_wr[da] = true;
                         }
                     }
                     for (uint32_t oi = 0u; oi < 4u; ++oi) {
@@ -1489,10 +1575,11 @@ static bool sroa_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
                         if (ins->operands[oi].kind == PIR_OPER_VAL && ins->operands[oi].u.val < nvals) {
                             int32_t oa = val_alloc[ins->operands[oi].u.val];
                             if (oa >= 0) {
-                                alloc_escaped[oa] = true;
-                                has_ext_read[oa]  = true;
-                                alloc_may_hold_ptr[oa] = true;
-                                alloc_reads_ptr[oa]    = true;
+                                alloc_escaped[oa]        = true;
+                                has_ext_read[oa]         = true;
+                                has_noncopy_ext_read[oa] = true;
+                                alloc_may_hold_ptr[oa]   = true;
+                                alloc_reads_ptr[oa]      = true;
                             }
                         }
                     }
@@ -1512,10 +1599,22 @@ static bool sroa_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
                         if (doff < 0 || (uint64_t)doff > alloc_size[da] ||
                             nb > alloc_size[da] - (uint64_t)doff) {
                             dst_ok = false;
-                            alloc_escaped[da] = true;
-                            has_ext_read[da]  = true;
-                            alloc_may_hold_ptr[da] = true;
-                            alloc_reads_ptr[da]    = true;
+                            alloc_escaped[da]        = true;
+                            has_ext_read[da]         = true;
+                            has_noncopy_ext_read[da] = true;
+                            alloc_may_hold_ptr[da]   = true;
+                            alloc_reads_ptr[da]      = true;
+                        } else {
+                            copyin_cnt[da]++;
+                            if (copyin_cnt[da] == 1u && b == 0u && sa < 0 &&
+                                doff == 0 && nb == alloc_size[da] && nb <= max_copy_bytes) {
+                                copyin_iid[da] = blk->insts.data[j];
+                                copyin_idx[da] = j;
+                                copyin_blk[da] = b;
+                                copyin_src[da] = sroa_resolve_copy_val(fn, ins->operands[2].u.val);
+                            } else {
+                                passthrough_ok[da] = false;
+                            }
                         }
                     }
                     if (sa >= 0) {
@@ -1523,13 +1622,24 @@ static bool sroa_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
                         if (soff < 0 || (uint64_t)soff > alloc_size[sa] ||
                             nb > alloc_size[sa] - (uint64_t)soff) {
                             src_ok = false;
-                            alloc_escaped[sa] = true;
-                            has_ext_read[sa]  = true;
-                            alloc_may_hold_ptr[sa] = true;
-                            alloc_reads_ptr[sa]    = true;
-                        } else if (da < 0 || !dst_ok) {
-                            has_ext_read[sa]    = true;
-                            alloc_reads_ptr[sa] = true;
+                            alloc_escaped[sa]        = true;
+                            has_ext_read[sa]         = true;
+                            has_noncopy_ext_read[sa] = true;
+                            alloc_may_hold_ptr[sa]   = true;
+                            alloc_reads_ptr[sa]      = true;
+                        } else {
+                            copyout_cnt[sa]++;
+                            if (!(da < 0 && soff == 0 && nb == alloc_size[sa] &&
+                                  nb <= max_copy_bytes)) {
+                                passthrough_ok[sa] = false;
+                            }
+                            if (da < 0 || !dst_ok) {
+                                has_ext_read[sa]    = true;
+                                alloc_reads_ptr[sa] = true;
+                                if (!dst_ok || nb > max_copy_bytes) {
+                                    has_noncopy_ext_read[sa] = true;
+                                }
+                            }
                         }
                     }
                     if (da >= 0 && dst_ok && (sa < 0 || !src_ok)) {
@@ -1540,10 +1650,11 @@ static bool sroa_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
                         if (ins->operands[oi].kind == PIR_OPER_VAL && ins->operands[oi].u.val < nvals) {
                             int32_t oa = val_alloc[ins->operands[oi].u.val];
                             if (oa >= 0) {
-                                alloc_escaped[oa] = true;
-                                has_ext_read[oa]  = true;
-                                alloc_may_hold_ptr[oa] = true;
-                                alloc_reads_ptr[oa]    = true;
+                                alloc_escaped[oa]        = true;
+                                has_ext_read[oa]         = true;
+                                has_noncopy_ext_read[oa] = true;
+                                alloc_may_hold_ptr[oa]   = true;
+                                alloc_reads_ptr[oa]      = true;
                             }
                         }
                     }
@@ -1554,10 +1665,11 @@ static bool sroa_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
                 if (ins->operands[oi].kind == PIR_OPER_VAL && ins->operands[oi].u.val < nvals) {
                     int32_t oa = val_alloc[ins->operands[oi].u.val];
                     if (oa >= 0) {
-                        alloc_escaped[oa] = true;
-                        has_ext_read[oa]  = true;
-                        alloc_may_hold_ptr[oa] = true;
-                        alloc_reads_ptr[oa]    = true;
+                        alloc_escaped[oa]        = true;
+                        has_ext_read[oa]         = true;
+                        has_noncopy_ext_read[oa] = true;
+                        alloc_may_hold_ptr[oa]   = true;
+                        alloc_reads_ptr[oa]      = true;
                     }
                 }
             }
@@ -1596,6 +1708,11 @@ static bool sroa_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
                 }
                 if (has_ext_read[da] && !has_ext_read[sa]) {
                     has_ext_read[sa] = true;
+                    prop_chg = true;
+                }
+                if ((has_noncopy_ext_read[da] || alloc_escaped[da] || nb > max_copy_bytes) &&
+                    !has_noncopy_ext_read[sa]) {
+                    has_noncopy_ext_read[sa] = true;
                     prop_chg = true;
                 }
                 if (alloc_reads_ptr[da] && !alloc_reads_ptr[sa]) {
@@ -1641,6 +1758,129 @@ static bool sroa_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
                 if (ai >= 0) has_undef_st[ai] = true;
             }
         }
+    }
+
+    /* Validate same-pointer copy-in / modify / copy-out pass-through elision:
+     * when a non-escaping local struct is copied in once at entry from *p and only
+     * copied back out to the exact same *p with no aliasing writes to *p anywhere
+     * in the function, untouched pass-through fields are a pure no-op. */
+    for (uint32_t ai = 0u; ai < nallocas; ++ai) {
+        if (!passthrough_ok[ai] || alloc_escaped[ai] || has_noncopy_ext_read[ai] ||
+            !has_ext_read[ai] || has_undef_st[ai] || has_memset_wr[ai] ||
+            mcfg.preds[0].len != 0u ||
+            copyin_cnt[ai] != 1u || copyout_cnt[ai] == 0u ||
+            copyin_blk[ai] != 0u || copyin_iid[ai] == PIR_INVALID_ID ||
+            copyin_src[ai] == PIR_INVALID_ID ||
+            alloc_size[ai] == 0u || alloc_size[ai] > max_copy_bytes) {
+            passthrough_ok[ai] = false;
+            continue;
+        }
+        uint64_t full_m = (alloc_size[ai] == 64u)
+                          ? UINT64_MAX
+                          : ((UINT64_C(1) << alloc_size[ai]) - UINT64_C(1));
+        uint64_t rd_m   = sroa_bs_slice_mask(&live_reads[ai], 0, alloc_size[ai]);
+        uint64_t wr_m   = sroa_bs_slice_mask(&direct_writes[ai], 0, alloc_size[ai]);
+        uint64_t cin_m  = rd_m | wr_m;
+        if (wr_m == 0u || (wr_m & full_m) == full_m) {
+            passthrough_ok[ai] = false;
+            continue;
+        }
+        PirOperand cin_src_op = pir_op_val(copyin_src[ai], pir_type_scalar(PIR_SCALAR_PTR));
+        PirPtrInfo cin_info   = pir_alias_decompose(fn, cin_src_op, ptr_bytes);
+        bool ok = true;
+        PirInstId first_cout_iid = PIR_INVALID_ID;
+        for (uint32_t bb = 0u; bb < fn->blocks.len && ok; ++bb) {
+            const PirBlock *blk = &fn->blocks.data[bb];
+            for (uint32_t jj = 0u; jj < blk->insts.len && ok; ++jj) {
+                PirInstId cur_i = blk->insts.data[jj];
+                if (cur_i == copyin_iid[ai]) continue;
+                const PirInst *ins = &fn->insts.data[cur_i];
+                if (ins->op == PIR_OP_STORE && ins->operand_count == 2u) {
+                    if ((ins->flags & PIR_FLAG_VOLATILE) != 0u) {
+                        ok = false;
+                        break;
+                    }
+                    if (ins->operands[1].kind == PIR_OPER_VAL &&
+                        ins->operands[1].u.val < nvals) {
+                        int32_t oa = val_alloc[ins->operands[1].u.val];
+                        if (oa >= 0 && !alloc_escaped[oa]) continue;
+                    }
+                    uint32_t ssz = sroa_type_bytes(ins->ty, ptr_bytes);
+                    if (ssz == 0u) {
+                        ok = false;
+                        break;
+                    }
+                    PirPtrInfo si = pir_alias_decompose(fn, ins->operands[1], ptr_bytes);
+                    if (pir_alias_query_info(mod, &si, ssz, &cin_info,
+                                             (uint32_t)alloc_size[ai], ptr_bytes) != PIR_ALIAS_NO) {
+                        ok = false;
+                        break;
+                    }
+                    continue;
+                }
+                if (ins->op == PIR_OP_CALL && ins->results[0] == PIR_INVALID_ID &&
+                    ins->unwind_lpad_id == 0u && ins->operand_count == 4u) {
+                    PirStdlibMemKind mk = pir_call_stdlib_mem_kind(mod, ins);
+                    if (mk == PIR_STDLIB_MEM_MEMCPY || mk == PIR_STDLIB_MEM_MEMMOVE) {
+                        int32_t c_sa = (ins->operands[2].kind == PIR_OPER_VAL &&
+                                        ins->operands[2].u.val < nvals)
+                                       ? val_alloc[ins->operands[2].u.val] : -1;
+                        int32_t c_da = (ins->operands[1].kind == PIR_OPER_VAL &&
+                                        ins->operands[1].u.val < nvals)
+                                       ? val_alloc[ins->operands[1].u.val] : -1;
+                        if (c_sa == (int32_t)ai) {
+                            if (c_da >= 0 ||
+                                ins->operands[1].kind != PIR_OPER_VAL ||
+                                sroa_resolve_copy_val(fn, ins->operands[1].u.val) != copyin_src[ai] ||
+                                (bb == 0u && jj <= copyin_idx[ai])) {
+                                ok = false;
+                                break;
+                            }
+                            if (first_cout_iid == PIR_INVALID_ID) first_cout_iid = cur_i;
+                            continue;
+                        }
+                        if (c_da >= 0 && !alloc_escaped[c_da]) continue;
+                    } else if (mk == PIR_STDLIB_MEM_MEMSET) {
+                        int32_t c_da = (ins->operands[1].kind == PIR_OPER_VAL &&
+                                        ins->operands[1].u.val < nvals)
+                                       ? val_alloc[ins->operands[1].u.val] : -1;
+                        if (c_da >= 0 && !alloc_escaped[c_da]) continue;
+                    }
+                }
+                if ((pir_inst_effects(mod, fn, ins) &
+                     (PIR_EFF_MAY_WRITE_MEM | PIR_EFF_MEM_BARRIER)) != 0u) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (ok && first_cout_iid != PIR_INVALID_ID) {
+            const PirInst *cin_ins  = &fn->insts.data[copyin_iid[ai]];
+            const PirInst *cout_ins = &fn->insts.data[first_cout_iid];
+            uint32_t cin_dal  = sroa_ptr_proven_align(mod, fn, cin_ins->operands[1], 0);
+            uint32_t cin_sal  = sroa_ptr_proven_align(mod, fn, cin_ins->operands[2], 0);
+            uint32_t cout_dal = sroa_ptr_proven_align(mod, fn, cout_ins->operands[1], 0);
+            uint32_t cout_sal = sroa_ptr_proven_align(mod, fn, cout_ins->operands[2], 0);
+            SroaCopyChunk tmp_chunks[16];
+            uint32_t tmp_n = 0u;
+            if (!sroa_plan_memcpy_chunks(mod, fn, copyin_iid[ai], val_alloc, val_off,
+                                         nvals, ptr_bytes, target,
+                                         (int32_t)ai, 0, -1, 0,
+                                         alloc_size[ai], cin_m, cin_sal, cin_dal,
+                                         false, false, true,
+                                         tmp_chunks, &tmp_n) ||
+                !sroa_plan_memcpy_chunks(mod, fn, first_cout_iid, val_alloc, val_off,
+                                         nvals, ptr_bytes, target,
+                                         -1, 0, (int32_t)ai, 0,
+                                         alloc_size[ai], wr_m, cout_sal, cout_dal,
+                                         !alloc_may_hold_ptr[ai], false, true,
+                                         tmp_chunks, &tmp_n)) {
+                ok = false;
+            }
+        } else {
+            ok = false;
+        }
+        passthrough_ok[ai] = ok;
     }
 
     uint32_t nblks = fn->blocks.len;
@@ -1785,8 +2025,26 @@ static bool sroa_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
                                 } else {
                                     safe_no_pad = true;
                                 }
+                            } else if (da >= 0 && !alloc_escaped[da] &&
+                                       !has_noncopy_ext_read[da] && sa < 0) {
+                                /* Non-escaping local struct copied in from external memory
+                                 * and only read externally via small constant-size copies. */
+                                if (passthrough_ok[da] && dst_off == 0 && nbytes == alloc_size[da]) {
+                                    need_mask = sroa_bs_slice_mask(&live_reads[da], 0, nbytes) |
+                                                sroa_bs_slice_mask(&direct_writes[da], 0, nbytes);
+                                }
+                                if (need_mask != 0u) {
+                                    safe_no_pad = true;
+                                }
                             } else {
-                                if (sa >= 0 && sroa_bs_all_set(&written[sa], src_off, nbytes)) {
+                                if (sa >= 0 && da < 0 && passthrough_ok[sa] &&
+                                    src_off == 0 && nbytes == alloc_size[sa]) {
+                                    need_mask = sroa_bs_slice_mask(&direct_writes[sa], 0, nbytes);
+                                    if (need_mask != 0u &&
+                                        (sroa_bs_slice_mask(&written[sa], src_off, nbytes) & need_mask) == need_mask) {
+                                        safe_no_pad = true;
+                                    }
+                                } else if (sa >= 0 && sroa_bs_all_set(&written[sa], src_off, nbytes)) {
                                     safe_no_pad = true;
                                 }
                                 if (!safe_no_pad && da >= 0) {
@@ -1842,11 +2100,13 @@ static bool sroa_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
                                 uint32_t nchunks = 0u;
                                 bool sa_no_ptr = (sa >= 0 && !alloc_may_hold_ptr[sa]);
                                 bool da_no_ptr_rd = (da >= 0 && !has_ext_read[da] && !alloc_reads_ptr[da]);
+                                bool local_nonesc = (da < 0 || !alloc_escaped[da]) &&
+                                                    (sa < 0 || !alloc_escaped[sa]);
                                 if (sroa_plan_memcpy_chunks(mod, fn, iid, val_alloc, val_off,
                                                             nvals, ptr_bytes, target,
                                                             da, dst_off, sa, src_off,
                                                             nbytes, need_mask, sal, dal,
-                                                            sa_no_ptr, da_no_ptr_rd,
+                                                            sa_no_ptr, da_no_ptr_rd, local_nonesc,
                                                             chunks, &nchunks)) {
                                     rep_changed  = true;
                                     any_expanded = true;
@@ -1964,6 +2224,13 @@ static bool sroa_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
                 }
             }
         }
+        if (b == 0u) {
+            for (uint32_t ai = 0u; ai < nallocas; ++ai) {
+                if (!has_undef_st[ai]) {
+                    entry_written[ai] = written[ai];
+                }
+            }
+        }
         if (dom_written) {
             memcpy(&dom_written[(size_t)b * (size_t)nallocas], written,
                    nallocas * sizeof(SroaBitset));
@@ -1975,9 +2242,19 @@ static bool sroa_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
     pir_cfg_destroy(&mcfg);
     free(entry_written);
     free(written);
+    free(passthrough_ok);
+    free(copyin_src);
+    free(copyin_blk);
+    free(copyin_idx);
+    free(copyin_iid);
+    free(copyout_cnt);
+    free(copyin_cnt);
+    free(direct_writes);
     free(live_reads);
+    free(has_memset_wr);
     free(alloc_reads_ptr);
     free(alloc_may_hold_ptr);
+    free(has_noncopy_ext_read);
     free(has_ext_read);
     free(alloc_escaped);
     free(alloc_size);

@@ -87,6 +87,20 @@ typedef struct {
 } A64PageCacheEntry;
 
 typedef struct {
+    uint8_t vb;
+    uint8_t arr;
+    MVReg   vreg;
+} A64VshMskEntry;
+
+typedef struct {
+    MVReg   src;
+    uint8_t vb;
+    uint8_t arr;
+    bool    is_right;
+    MVReg   vreg;
+} A64VshCntEntry;
+
+typedef struct {
     const PirModule     *mod;
     const PirFunction   *fn;
     const PirTargetSpec *target;
@@ -110,6 +124,10 @@ typedef struct {
     A64PageCacheEntry    page_cache[A64_PAGE_CACHE_CAP];
     uint32_t             page_cache_len;
     uint32_t             page_cache_next;
+    A64VshMskEntry       vsh_msk_cache[4];
+    uint32_t             vsh_msk_len;
+    A64VshCntEntry       vsh_cnt_cache[4];
+    uint32_t             vsh_cnt_len;
     uint32_t             cur_mblk;     /* Active MBlock being populated */
     PirBlockId           cur_pir_blk;  /* Active PIR block being lowered */
 } ISelCtx;
@@ -117,6 +135,8 @@ typedef struct {
 static void a64_page_cache_clear(ISelCtx *c) {
     c->page_cache_len  = 0u;
     c->page_cache_next = 0u;
+    c->vsh_msk_len     = 0u;
+    c->vsh_cnt_len     = 0u;
 }
 
 static MBlock *cur_blk(ISelCtx *c) {
@@ -4660,25 +4680,67 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                         emit_cond_trap(c, MCOND_CS, loc);
                     }
                 }
-                /* Mask shift amounts mod ebits */
-                MVReg msk_s = new_gp(c, ebits == 64u ? 8u : 4u);
-                emit_imm_gp(c, msk_s, ebits - 1u, ebits == 64u ? 8u : 4u, loc);
-                MVReg msk_v = new_fp(c, vb);
-                MInst dp = minst_make(MI_A64_VDUP_GP, vb, loc);
-                dp.arr = arr; dp.op_count = 2u; dp.ops[0] = mop_vreg_def(msk_v); dp.ops[1] = mop_vreg_use(msk_s);
-                emit(c, dp);
-                MVReg sh_v = new_fp(c, vb);
-                MInst an = minst_make(MI_A64_VAND, vb, loc);
-                an.arr = (vb == 8u) ? MARR_8B : MARR_16B;
-                an.op_count = 3u; an.ops[0] = mop_vreg_def(sh_v); an.ops[1] = mop_vreg_use(b); an.ops[2] = mop_vreg_use(msk_v);
-                emit(c, an);
-                if (inst->op == PIR_OP_SHR || inst->op == PIR_OP_SAR) {
-                    /* NEON right shift uses negative shift count in sshl/ushl */
-                    MVReg neg_v = new_fp(c, vb);
-                    MInst ng = minst_make(MI_A64_VNEG, vb, loc);
-                    ng.arr = arr; ng.op_count = 2u; ng.ops[0] = mop_vreg_def(neg_v); ng.ops[1] = mop_vreg_use(sh_v);
-                    emit(c, ng);
-                    sh_v = neg_v;
+                /* Mask shift amounts mod ebits (caching mask & masked/negated count per block). */
+                bool is_right = (inst->op == PIR_OP_SHR || inst->op == PIR_OP_SAR);
+                MVReg sh_v = MVREG_NONE;
+                for (uint32_t ci = 0u; ci < c->vsh_cnt_len; ++ci) {
+                    if (c->vsh_cnt_cache[ci].src == b &&
+                        c->vsh_cnt_cache[ci].vb == vb &&
+                        c->vsh_cnt_cache[ci].arr == (uint8_t)arr &&
+                        c->vsh_cnt_cache[ci].is_right == is_right) {
+                        sh_v = c->vsh_cnt_cache[ci].vreg;
+                        break;
+                    }
+                }
+                if (sh_v == MVREG_NONE) {
+                    MVReg msk_v = MVREG_NONE;
+                    for (uint32_t mi = 0u; mi < c->vsh_msk_len; ++mi) {
+                        if (c->vsh_msk_cache[mi].vb == vb &&
+                            c->vsh_msk_cache[mi].arr == (uint8_t)arr) {
+                            msk_v = c->vsh_msk_cache[mi].vreg;
+                            break;
+                        }
+                    }
+                    if (msk_v == MVREG_NONE) {
+                        MVReg msk_s = new_gp(c, ebits == 64u ? 8u : 4u);
+                        emit_imm_gp(c, msk_s, ebits - 1u, ebits == 64u ? 8u : 4u, loc);
+                        msk_v = new_fp(c, vb);
+                        MInst dp = minst_make(MI_A64_VDUP_GP, vb, loc);
+                        dp.arr = arr; dp.op_count = 2u;
+                        dp.ops[0] = mop_vreg_def(msk_v); dp.ops[1] = mop_vreg_use(msk_s);
+                        emit(c, dp);
+                        if (c->vsh_msk_len < 4u) {
+                            c->vsh_msk_cache[c->vsh_msk_len].vb   = vb;
+                            c->vsh_msk_cache[c->vsh_msk_len].arr  = (uint8_t)arr;
+                            c->vsh_msk_cache[c->vsh_msk_len].vreg = msk_v;
+                            c->vsh_msk_len++;
+                        }
+                    }
+                    sh_v = new_fp(c, vb);
+                    MInst an = minst_make(MI_A64_VAND, vb, loc);
+                    an.arr = (vb == 8u) ? MARR_8B : MARR_16B;
+                    an.op_count = 3u;
+                    an.ops[0] = mop_vreg_def(sh_v);
+                    an.ops[1] = mop_vreg_use(b);
+                    an.ops[2] = mop_vreg_use(msk_v);
+                    emit(c, an);
+                    if (is_right) {
+                        /* NEON right shift uses negative shift count in sshl/ushl */
+                        MVReg neg_v = new_fp(c, vb);
+                        MInst ng = minst_make(MI_A64_VNEG, vb, loc);
+                        ng.arr = arr; ng.op_count = 2u;
+                        ng.ops[0] = mop_vreg_def(neg_v); ng.ops[1] = mop_vreg_use(sh_v);
+                        emit(c, ng);
+                        sh_v = neg_v;
+                    }
+                    if (c->vsh_cnt_len < 4u) {
+                        c->vsh_cnt_cache[c->vsh_cnt_len].src      = b;
+                        c->vsh_cnt_cache[c->vsh_cnt_len].vb       = vb;
+                        c->vsh_cnt_cache[c->vsh_cnt_len].arr      = (uint8_t)arr;
+                        c->vsh_cnt_cache[c->vsh_cnt_len].is_right = is_right;
+                        c->vsh_cnt_cache[c->vsh_cnt_len].vreg     = sh_v;
+                        c->vsh_cnt_len++;
+                    }
                 }
                 MInst sh = minst_make(inst->op == PIR_OP_SAR ? MI_A64_VSHL_S : MI_A64_VSHL_U, vb, loc);
                 sh.arr = arr; sh.op_count = 3u;

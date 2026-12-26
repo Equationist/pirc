@@ -328,7 +328,8 @@ void pir_isel_reorder_cfg_hot_cold(const PirModule *mod, const PirFunction *fn, 
     }
 
     uint16_t *ldepth = (uint16_t *)calloc(nb, sizeof(uint16_t));
-    if (!ldepth) abort();
+    uint8_t  *is_pure_latch = (uint8_t *)calloc(nb, sizeof(uint8_t));
+    if (!ldepth || !is_pure_latch) abort();
     for (uint32_t li = 0u; li < loops.loops.len; ++li) {
         const PirLoop *lp = &loops.loops.data[li];
         for (uint32_t k = 0u; k < lp->blocks.len; ++k) {
@@ -336,13 +337,29 @@ void pir_isel_reorder_cfg_hot_cold(const PirModule *mod, const PirFunction *fn, 
             if (lb < nb && ldepth[lb] < 65535u) ldepth[lb]++;
         }
     }
-    pir_loops_destroy(&loops);
-    pir_dom_destroy(&dom);
+    for (uint32_t li = 0u; li < loops.loops.len; ++li) {
+        const PirLoop *lp = &loops.loops.data[li];
+        PirBlockId lh = lp->header;
+        if (lh >= nb) continue;
+        uint16_t hd = ldepth[lh];
+        for (uint32_t k = 0u; k < lp->blocks.len; ++k) {
+            PirBlockId lb = lp->blocks.data[k];
+            if (lb == lh || lb >= nb || ldepth[lb] != hd || is_cold[lb]) continue;
+            uint32_t lns = cfg->succs[lb].len;
+            for (uint32_t s = 0u; s < lns; ++s) {
+                if (cfg->succs[lb].data[s] == lh) {
+                    is_pure_latch[lb] = 1u;
+                    break;
+                }
+            }
+        }
+    }
 
     /* Build flat bucketed successor table (O(V+E)):
      *   bucket 0 (visited FIRST -> sunk to END of RPO): cold blocks
      *   bucket 1 (visited SECOND -> placed after loop): hot loop-exit blocks
-     *   bucket 2 (visited LAST -> placed immediately after pred in RPO): hot in-loop / same-depth */
+     *   bucket 2 (visited THIRD -> placed at end of loop, after internal body): backedge latch
+     *   bucket 3 (visited LAST -> placed immediately after pred in RPO): hot body / deeper loop */
     uint32_t total_edges = 0u;
     for (uint32_t ri = 0u; ri < rlen; ++ri) {
         PirBlockId b = cfg->rpo[ri];
@@ -359,7 +376,7 @@ void pir_isel_reorder_cfg_hot_cold(const PirModule *mod, const PirFunction *fn, 
         succ_off[b] = cursor;
         uint32_t ns = cfg->succs[b].len;
         uint16_t bd = ldepth[b];
-        for (uint32_t bucket = 0u; bucket < 3u; ++bucket) {
+        for (uint32_t bucket = 0u; bucket < 4u; ++bucket) {
             for (uint32_t s = 0u; s < ns; ++s) {
                 PirBlockId sb = cfg->succs[b].data[s];
                 uint32_t sb_bkt;
@@ -367,8 +384,10 @@ void pir_isel_reorder_cfg_hot_cold(const PirModule *mod, const PirFunction *fn, 
                     sb_bkt = 0u;
                 } else if (sb < nb && ldepth[sb] < bd) {
                     sb_bkt = 1u;
-                } else {
+                } else if (sb < nb && bd > 0u && ldepth[sb] == bd && is_pure_latch[sb]) {
                     sb_bkt = 2u;
+                } else {
+                    sb_bkt = 3u;
                 }
                 if (sb_bkt == bucket) {
                     ord_succs[cursor++] = sb;
@@ -414,6 +433,111 @@ void pir_isel_reorder_cfg_hot_cold(const PirModule *mod, const PirFunction *fn, 
         for (uint32_t i = 0u; i < po_len; ++i) {
             new_rpo[i] = postorder[po_len - 1u - i];
         }
+
+        /* Dominance-safe natural-loop contiguity & backedge latch placement (innermost first):
+         * Keep each loop's header first, all non-must_cold loop blocks contiguous after the
+         * header (pushing any interleaved loop exits out), and pin non-dominating backedge
+         * latch blocks to the end of the loop's hot body so hot internal blocks fall through. */
+        if (has_loops) {
+            uint32_t nl = loops.loops.len;
+            uint32_t *l_order = (uint32_t *)malloc(nl * sizeof(uint32_t));
+            PirBlockId *tmp_rpo = (PirBlockId *)malloc(po_len * sizeof(PirBlockId));
+            if (!l_order || !tmp_rpo) abort();
+            for (uint32_t li = 0u; li < nl; ++li) l_order[li] = li;
+            for (uint32_t li = 1u; li < nl; ++li) {
+                uint32_t key = l_order[li];
+                uint32_t klen = loops.loops.data[key].blocks.len;
+                uint32_t k = li;
+                while (k > 0u && loops.loops.data[l_order[k - 1u]].blocks.len > klen) {
+                    l_order[k] = l_order[k - 1u];
+                    k--;
+                }
+                l_order[k] = key;
+            }
+
+            for (uint32_t oi = 0u; oi < nl; ++oi) {
+                const PirLoop *lp = &loops.loops.data[l_order[oi]];
+                PirBlockId lh = lp->header;
+                if (lh >= nb || must_cold[lh] || lp->blocks.len <= 1u) continue;
+
+                uint32_t h_pos = po_len;
+                for (uint32_t i = 0u; i < po_len; ++i) {
+                    if (new_rpo[i] == lh) {
+                        h_pos = i;
+                        break;
+                    }
+                }
+                if (h_pos >= po_len) continue;
+
+                uint32_t last_pos = h_pos;
+                for (uint32_t i = h_pos + 1u; i < po_len; ++i) {
+                    PirBlockId b = new_rpo[i];
+                    if (b < lp->num_blocks && lp->in_loop[b] && !must_cold[b]) {
+                        last_pos = i;
+                    }
+                }
+                if (last_pos <= h_pos) continue;
+
+                /* Step A: pull all non-must_cold blocks of lp contiguous right after lh. */
+                uint32_t t_in = 0u;
+                for (uint32_t i = h_pos + 1u; i <= last_pos; ++i) {
+                    PirBlockId b = new_rpo[i];
+                    if (b < lp->num_blocks && lp->in_loop[b] && !must_cold[b]) {
+                        tmp_rpo[t_in++] = b;
+                    }
+                }
+                uint32_t end_lp = h_pos + t_in;
+                uint32_t t_tot = t_in;
+                for (uint32_t i = h_pos + 1u; i <= last_pos; ++i) {
+                    PirBlockId b = new_rpo[i];
+                    if (!(b < lp->num_blocks && lp->in_loop[b] && !must_cold[b])) {
+                        tmp_rpo[t_tot++] = b;
+                    }
+                }
+                memcpy(&new_rpo[h_pos + 1u], tmp_rpo, (size_t)t_tot * sizeof(PirBlockId));
+
+                /* Step B: pin own-depth backedge latches to the end of lp's hot body
+                 * whenever doing so preserves all dominance relations. */
+                uint32_t hot_end = end_lp;
+                while (hot_end > h_pos && is_cold[new_rpo[hot_end]]) {
+                    hot_end--;
+                }
+                uint16_t hd = ldepth[lh];
+                for (uint32_t p = hot_end; p > h_pos; --p) {
+                    PirBlockId b = new_rpo[p];
+                    if (b >= nb || is_cold[b] || ldepth[b] != hd) continue;
+                    bool is_back = false;
+                    uint32_t bns = cfg->succs[b].len;
+                    for (uint32_t s = 0u; s < bns; ++s) {
+                        if (cfg->succs[b].data[s] == lh) {
+                            is_back = true;
+                            break;
+                        }
+                    }
+                    if (!is_back) continue;
+                    if (p == hot_end) {
+                        hot_end--;
+                        continue;
+                    }
+                    bool dom_after = false;
+                    for (uint32_t k = p + 1u; k <= hot_end; ++k) {
+                        if (pir_dom_dominates(&dom, b, new_rpo[k])) {
+                            dom_after = true;
+                            break;
+                        }
+                    }
+                    if (!dom_after) {
+                        memmove(&new_rpo[p], &new_rpo[p + 1u],
+                                (size_t)(hot_end - p) * sizeof(PirBlockId));
+                        new_rpo[hot_end] = b;
+                        hot_end--;
+                    }
+                }
+            }
+            free(tmp_rpo);
+            free(l_order);
+        }
+
         /* Stable-partition must_cold blocks to the very end: since no path leaves a must_cold
          * block to a non-cold block, all dominance and natural-loop header invariants hold. */
         uint32_t out_i = 0u;
@@ -432,6 +556,8 @@ void pir_isel_reorder_cfg_hot_cold(const PirModule *mod, const PirFunction *fn, 
         }
     }
 
+    pir_loops_destroy(&loops);
+    pir_dom_destroy(&dom);
     free(new_rpo);
     free(postorder);
     free(stack_idx);
@@ -439,6 +565,7 @@ void pir_isel_reorder_cfg_hot_cold(const PirModule *mod, const PirFunction *fn, 
     free(vis);
     free(ord_succs);
     free(succ_off);
+    free(is_pure_latch);
     free(ldepth);
     free(is_cold);
     free(must_cold);

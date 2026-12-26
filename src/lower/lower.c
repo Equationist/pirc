@@ -2401,6 +2401,35 @@ static bool pir_lower_tailcalls(PirModule *mod, const PirTargetSpec *target,
     return true;
 }
 
+static bool fn_has_soft_fp(const PirFunction *fn, bool soft_f32, bool soft_f64) {
+    if (!soft_f32 && !soft_f64) return false;
+    for (uint32_t v = 0u; v < fn->values.len; ++v) {
+        PirType ty = fn->values.data[v].type;
+        if (ty.kind == PIR_TYPE_SCALAR &&
+            ((soft_f32 && ty.u.scalar == PIR_SCALAR_F32) ||
+             (soft_f64 && ty.u.scalar == PIR_SCALAR_F64))) {
+            return true;
+        }
+    }
+    for (uint32_t i = 0u; i < fn->insts.len; ++i) {
+        const PirInst *ins = &fn->insts.data[i];
+        if (ins->ty.kind == PIR_TYPE_SCALAR &&
+            ((soft_f32 && ins->ty.u.scalar == PIR_SCALAR_F32) ||
+             (soft_f64 && ins->ty.u.scalar == PIR_SCALAR_F64))) {
+            return true;
+        }
+        for (uint32_t k = 0u; k < ins->operand_count; ++k) {
+            PirType oty = ins->operands[k].type;
+            if (oty.kind == PIR_TYPE_SCALAR &&
+                ((soft_f32 && oty.u.scalar == PIR_SCALAR_F32) ||
+                 (soft_f64 && oty.u.scalar == PIR_SCALAR_F64))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool pir_lower_module_ex(PirModule *mod, const PirTargetSpec *target, int opt_level, PirDiag *diag) {
     pir_layout_cache_ensure(mod);
 
@@ -2453,24 +2482,27 @@ bool pir_lower_module_ex(PirModule *mod, const PirTargetSpec *target, int opt_le
     if (!pir_legalize_optional_ops(mod, target, diag)) return false;
     if (!maybe_verify(mod, PIR_VERIFY_MID, target, diag)) return false;
 
-    if (!pir_legalize_soft_float(mod, target, diag))   return false;
-    maybe_sanitize_dbg(mod);
-    if (!maybe_verify(mod, PIR_VERIFY_MID, target, diag)) return false;
-
-    /* Pre-i64 optimization on 32-bit targets at -O2/-O3: promote i64 allocas and fold
+    bool ran_pre_i64 = false;
+    /* Pre-i64 optimization on 32-bit targets at -O2/-O3: promote i64/soft-FP allocas and fold
      * 64-bit array bounds/range checks (e.g. Ada/Algol 68 descriptors and counted loop IVs)
-     * BEFORE pir_legalize_i64 splits every i64 value into (lo, hi) i32 pairs. */
+     * and scalar soft-FP constants BEFORE pir_legalize_soft_float and pir_legalize_i64 lower
+     * soft-FP to libcalls and split every i64 value into (lo, hi) i32 pairs. */
     if (opt_level >= 2 && target->caps.max_int_bits == 32u) {
+        ran_pre_i64 = true;
         pir_sanitize_dbg_insts(mod);
         PirTargetSpec pre_i64_t = *target;
         pre_i64_t.caps.max_int_bits = 64u;
         pre_i64_t.caps.has_ovf_ops  = true;
         /* Prevent GVN from re-synthesizing optional ops already lowered by pir_legalize_optional_ops. */
-        pre_i64_t.caps.has_hw_rot      = false;
-        pre_i64_t.caps.has_bitops      = false;
-        pre_i64_t.caps.has_hw_bitrev   = false;
-        pre_i64_t.caps.has_hw_popcnt64 = false;
-        pre_i64_t.caps.has_mul_wide    = false;
+        pre_i64_t.caps.has_hw_rot        = false;
+        pre_i64_t.caps.has_bitops        = false;
+        pre_i64_t.caps.has_hw_bitrev     = false;
+        pre_i64_t.caps.has_hw_popcnt64   = false;
+        pre_i64_t.caps.has_mul_wide      = false;
+        pre_i64_t.caps.has_hw_fabs_fsqrt = false;
+        pre_i64_t.caps.has_hw_fma        = false;
+        pre_i64_t.caps.has_hw_fmin_fmax  = false;
+        pre_i64_t.caps.has_hw_round_fp   = false;
         bool o3 = (opt_level >= 3);
         bool pre_inl = pir_opt_inline_ex(mod, &pre_i64_t, o3);
         bool pre_ipa = o3 && pir_opt_ipa_params(mod, &pre_i64_t);
@@ -2530,6 +2562,58 @@ bool pir_lower_module_ex(PirModule *mod, const PirTargetSpec *target, int opt_le
         maybe_sanitize_dbg(mod);
         if (!maybe_verify(mod, PIR_VERIFY_MID, target, diag)) return false;
     }
+
+    /* Pre-soft-float constant folding & alloca promotion for all remaining soft-FP cases
+     * (32-bit -O1, 16-bit MCUs at -O1..-O3 without inlining, and 64-bit soft-FP). */
+    bool soft_f32 = !target->caps.has_hw_fp;
+    bool soft_f64 = !target->caps.has_hw_f64;
+    if (!ran_pre_i64 && opt_level >= 1 && (soft_f32 || soft_f64)) {
+        bool any_sf = false;
+        for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
+            const PirFunction *fn = &mod->funcs.data[fi];
+            if (!fn->is_defined || fn->naked_asm != NULL) continue;
+            if (fn_has_soft_fp(fn, soft_f32, soft_f64)) {
+                any_sf = true;
+                break;
+            }
+        }
+        if (any_sf) {
+            pir_sanitize_dbg_insts(mod);
+            PirTargetSpec pre_sf_t = *target;
+            pre_sf_t.caps.has_ovf_ops       = true;
+            pre_sf_t.caps.has_hw_rot        = false;
+            pre_sf_t.caps.has_bitops        = false;
+            pre_sf_t.caps.has_hw_bitrev     = false;
+            pre_sf_t.caps.has_hw_popcnt64   = false;
+            pre_sf_t.caps.has_mul_wide      = false;
+            pre_sf_t.caps.has_hw_fabs_fsqrt = false;
+            pre_sf_t.caps.has_hw_fma        = false;
+            pre_sf_t.caps.has_hw_fmin_fmax  = false;
+            pre_sf_t.caps.has_hw_round_fp   = false;
+            bool aggr = (opt_level >= 2);
+            bool o3   = (opt_level >= 3);
+            for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
+                PirFunction *fn = &mod->funcs.data[fi];
+                if (!fn->is_defined || fn->naked_asm != NULL) continue;
+                if (!fn_has_soft_fp(fn, soft_f32, soft_f64)) continue;
+                pir_opt_simplify_cfg_ex(mod, fn, &pre_sf_t, aggr);
+                pir_opt_mem2reg_ex(mod, fn, &pre_sf_t, o3);
+                bool gvn_ch = pir_opt_gvn_ex(mod, fn, &pre_sf_t, aggr, o3, false);
+                pir_opt_dce_ex(mod, fn);
+                if (gvn_ch) {
+                    pir_opt_simplify_cfg_ex(mod, fn, &pre_sf_t, aggr);
+                    pir_opt_gvn_ex(mod, fn, &pre_sf_t, aggr, o3, false);
+                    pir_opt_dce_ex(mod, fn);
+                }
+            }
+            maybe_sanitize_dbg(mod);
+            if (!maybe_verify(mod, PIR_VERIFY_MID, target, diag)) return false;
+        }
+    }
+
+    if (!pir_legalize_soft_float(mod, target, diag))   return false;
+    maybe_sanitize_dbg(mod);
+    if (!maybe_verify(mod, PIR_VERIFY_MID, target, diag)) return false;
 
     if (!pir_legalize_i64(mod, target, diag))          return false;
     if (!target->caps.has_trap_arith && !pir_legalize_optional_ops(mod, target, diag)) return false;
