@@ -6607,6 +6607,143 @@ static void fwd_phi_add_conn(FwdPhiInfo *fi, const MFunc *mf, const uint8_t *rem
     }
 }
 
+static bool minst_is_call_op(const MInst *ins) {
+    if (ins->is_call) return true;
+    MOpcode op = ins->op;
+    return op == MI_A64_BL || op == MI_A64_BLR ||
+           op == MI_X64_CALL || op == MI_X64_CALL_IND ||
+           op == MI_RV32_CALL || op == MI_RV32_CALL_IND ||
+           op == MI_PPC_CALL || op == MI_PPC_CALL_IND ||
+           op == MI_AVR_CALL || op == MI_AVR_ICALL ||
+           op == MI_T2_CALL || op == MI_T2_CALL_IND;
+}
+
+static bool pir_fn_has_rt_sig_direct_call(const PirModule *mod, const PirFunction *fn) {
+    if (!mod || !fn) return false;
+    for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+        const PirBlock *blk = &fn->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+            if (ins->op != PIR_OP_CALL && ins->op != PIR_OP_INVOKE &&
+                ins->op != PIR_OP_TAILCALL) {
+                continue;
+            }
+            if (ins->sig_id < mod->sigs.len &&
+                (mod->sigs.data[ins->sig_id].attrs & PIR_FATTR_RETURNS_TWICE) != 0u) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool pir_fn_sym_has_rt_sig_call(const PirModule *mod, const PirFunction *fn,
+                                       const char *name) {
+    if (!mod || !fn || !name) return false;
+    const char *raw_name = pir_sym_is_raw(name) ? (name + 1) : name;
+    for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+        const PirBlock *blk = &fn->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+            if (ins->op != PIR_OP_CALL && ins->op != PIR_OP_INVOKE &&
+                ins->op != PIR_OP_TAILCALL) {
+                continue;
+            }
+            if (ins->sig_id >= mod->sigs.len ||
+                (mod->sigs.data[ins->sig_id].attrs & PIR_FATTR_RETURNS_TWICE) == 0u) {
+                continue;
+            }
+            if (ins->operand_count >= 1u && ins->operands[0].kind == PIR_OPER_SYM &&
+                ins->operands[0].u.sym.name) {
+                const char *cname = ins->operands[0].u.sym.name;
+                const char *craw  = pir_sym_is_raw(cname) ? (cname + 1) : cname;
+                if (strcmp(cname, name) == 0 || strcmp(craw, raw_name) == 0) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+/* For functions calling returns_twice (setjmp/vfork/getcontext), mark every vreg whose
+ * live-interval bounding span [iv_start, iv_end] covers any returns_twice call (or any
+ * indirect call) so it receives an unshared dedicated spill slot. If no matching call
+ * site is found in MIR, fall back conservatively by disabling spill-slot reuse. */
+static uint8_t *build_returns_twice_pin(const MFunc *mf, const LiveInterval *v_ivs,
+                                        uint32_t nv, bool *reuse_spill_slots_io) {
+    uint32_t nb = mf->blocks.len;
+    bool has_sig_rt = pir_fn_has_rt_sig_direct_call(mf->pir_mod, mf->pir_fn);
+    uint32_t *rt_pos = NULL;
+    uint32_t  rt_len = 0u;
+    uint32_t  rt_cap = 0u;
+
+    uint32_t cur_pos = 2u;
+    for (uint32_t b = 0u; b < nb; ++b) {
+        const MBlock *blk = &mf->blocks.data[b];
+        uint32_t bs = cur_pos;
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const MInst *ins = &blk->insts.data[j];
+            if (!minst_is_call_op(ins)) continue;
+            bool has_sym = false;
+            bool is_rt   = false;
+            for (uint8_t k = 0u; k < ins->op_count; ++k) {
+                if (ins->ops[k].kind == MOP_SYM) {
+                    has_sym = true;
+                    const char *sname = ins->ops[k].u.sym.name;
+                    if (pir_sym_is_returns_twice(mf->pir_mod, sname) ||
+                        (has_sig_rt && pir_fn_sym_has_rt_sig_call(mf->pir_mod, mf->pir_fn, sname))) {
+                        is_rt = true;
+                        break;
+                    }
+                }
+            }
+            if (!has_sym) {
+                /* Indirect call: conservatively treat as returns_twice. */
+                is_rt = true;
+            }
+            if (is_rt) {
+                uint32_t pos = bs + 2u + j * 2u;
+                if (rt_len == rt_cap) {
+                    uint32_t ncap = rt_cap ? rt_cap * 2u : 8u;
+                    rt_pos = (uint32_t *)realloc(rt_pos, (size_t)ncap * sizeof(uint32_t));
+                    if (!rt_pos) abort();
+                    rt_cap = ncap;
+                }
+                rt_pos[rt_len++] = pos;
+            }
+        }
+        cur_pos += 2u + blk->insts.len * 2u;
+    }
+
+    if (rt_len == 0u) {
+        free(rt_pos);
+        *reuse_spill_slots_io = false;
+        return NULL;
+    }
+
+    uint8_t *rt_pin = (uint8_t *)calloc((size_t)nv, sizeof(uint8_t));
+    if (!rt_pin) abort();
+
+    for (uint32_t v = 0u; v < nv; ++v) {
+        if (v_ivs[v].len == 0u) continue;
+        uint32_t vs = iv_start(&v_ivs[v]);
+        uint32_t ve = iv_end(&v_ivs[v]);
+        uint32_t lo = 0u, hi = rt_len;
+        while (lo < hi) {
+            uint32_t mid = lo + ((hi - lo) >> 1u);
+            if (rt_pos[mid] < vs) lo = mid + 1u;
+            else hi = mid;
+        }
+        if (lo < rt_len && rt_pos[lo] <= ve) {
+            rt_pin[v] = 1u;
+        }
+    }
+
+    free(rt_pos);
+    return rt_pin;
+}
+
 /* Post-allocation pass-through / forwarding PHI spill-slot coalescing:
  * Moves pure forwarding vregs (only def'd by MI_PCOPY and only used by MI_PCOPY/MI_COPY)
  * from a physical reg onto their dominant spilled partner's slot S when non-interfering
@@ -6615,6 +6752,7 @@ static void fwd_phi_add_conn(FwdPhiInfo *fi, const MFunc *mf, const uint8_t *rem
 static void coalesce_forwarding_phi_slots(MFunc *mf, const ArchRegDesc *desc,
                                           const uint32_t *blk_weight,
                                           const uint8_t *remat_ok,
+                                          const uint8_t *rt_pin,
                                           const MPReg *spill_preg,
                                           LiveInterval *v_ivs,
                                           const uint32_t *spill_slot_ids,
@@ -6634,7 +6772,8 @@ static void coalesce_forwarding_phi_slots(MFunc *mf, const ArchRegDesc *desc,
     for (uint32_t v = 0u; v < nv; ++v) {
         const MVRegInfo *vi = &mf->vregs.data[v];
         if (vi->assigned_preg != MREG_NONE && vi->fixed_preg == MREG_NONE &&
-            !remat_ok[v] && !v_ivs[v].cold_split && v_ivs[v].len > 0u) {
+            !remat_ok[v] && !(rt_pin && rt_pin[v]) &&
+            !v_ivs[v].cold_split && v_ivs[v].len > 0u) {
             fwd_state[v] = 1u;
         }
     }
@@ -7022,10 +7161,15 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
                           v_ivs, fixed_ivs, explicit_fixed_ivs, &call_iv, &cold);
 
     /* Commit assignments & allocate spill slots, coloring non-overlapping spill intervals
-     * on all targets when returns_twice / setjmp / vfork / getcontext is absent. */
+     * on all targets. When mf->has_returns_twice_call is set, any vreg whose bounding
+     * interval [iv_start, iv_end] spans a returns_twice (or indirect) call is pinned to
+     * its own unshared stack slot so longjmp can never observe clobbered spill memory. */
     bool reuse_spill_slots = (ra_arch != PIR_ARCH_UNKNOWN) &&
-                             !mf->has_returns_twice_call &&
                              !(mf->pir_fn && (mf->pir_fn->attrs & PIR_FATTR_RETURNS_TWICE) != 0u);
+    uint8_t *rt_pin = NULL;
+    if (reuse_spill_slots && mf->has_returns_twice_call && nv > 0u) {
+        rt_pin = build_returns_twice_pin(mf, v_ivs, nv, &reuse_spill_slots);
+    }
     uint32_t *spill_slot_ids       = NULL;
     uint32_t *spill_slot_sz        = NULL;
     uint32_t *spill_slot_al        = NULL;
@@ -7047,9 +7191,11 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
         for (uint32_t i = 0u; i < nv; ++i) spill_v_next[i] = UINT32_MAX;
     }
 
-    /* Secondary GP spill-register promotion for split-regfile ISAs (e.g. Thumb-1 r8..r10). */
+    /* Secondary GP spill-register promotion for split-regfile ISAs (e.g. Thumb-1 r8..r10).
+     * Keep gated on !mf->has_returns_twice_call since registers are not preserved if clobbered
+     * before longjmp, whereas stack slots are. */
     MPReg *spill_preg = NULL;
-    if (desc->spill_gp_regs_len > 0u && nv > 0u && reuse_spill_slots) {
+    if (desc->spill_gp_regs_len > 0u && nv > 0u && reuse_spill_slots && !mf->has_returns_twice_call) {
         uint32_t max_gp_bytes = mf->target ? mf->target->ptr_bytes : 4u;
         uint32_t *cands = (uint32_t *)malloc((size_t)nv * sizeof(uint32_t));
         uint32_t  ncands = 0u;
@@ -7157,7 +7303,7 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
                 uint32_t sz = vbytes >= min_sz ? vbytes : min_sz;
                 uint32_t al = (desc->fixed_spill_align != 0u) ? (uint32_t)desc->fixed_spill_align : sz;
                 int32_t chosen_slot = -1;
-                if (reuse_spill_slots && v_ivs[v].len > 0u) {
+                if (reuse_spill_slots && !(rt_pin && rt_pin[v]) && v_ivs[v].len > 0u) {
                     uint32_t v_start = iv_start(&v_ivs[v]);
                     uint32_t v_end   = iv_end(&v_ivs[v]);
                     for (uint32_t s = 0u; s < num_spill_slots; ++s) {
@@ -7217,12 +7363,13 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
         }
     }
     if (reuse_spill_slots && num_spill_slots > 0u) {
-        coalesce_forwarding_phi_slots(mf, desc, blk_weight, remat_ok, spill_preg, v_ivs,
+        coalesce_forwarding_phi_slots(mf, desc, blk_weight, remat_ok, rt_pin, spill_preg, v_ivs,
                                       spill_slot_ids, spill_slot_sz, spill_slot_al,
                                       spill_slot_head, spill_slot_min_start, spill_slot_max_end,
                                       spill_v_next, num_spill_slots);
     }
 
+    free(rt_pin);
     free(spill_slot_ids);
     free(spill_slot_sz);
     free(spill_slot_al);

@@ -4425,20 +4425,205 @@ static bool pir_opt_sink_const_addr(PirModule *mod, PirFunction *fn,
     return changed;
 }
 
-/* Color non-escaping local alloca.ptr slots (>= 16 bytes) whose CFG lifetimes
- * (fwd_reach ∩ bwd_reach with intra-block interval refinement) are strictly disjoint.
+/* 256-bit bitset helpers for alloca slot coloring (supports up to 256 local slots). */
+enum { COLOR_SLOT_WORDS = 4u, MAX_COLOR_SLOTS = 256u };
+
+typedef struct {
+    uint64_t w[COLOR_SLOT_WORDS];
+} ColorBits;
+
+static inline bool cbits_is_zero(ColorBits a) {
+    return (a.w[0] | a.w[1] | a.w[2] | a.w[3]) == 0u;
+}
+static inline bool cbits_test(ColorBits a, uint32_t bit) {
+    return (a.w[bit >> 6u] & (UINT64_C(1) << (bit & 63u))) != 0u;
+}
+static inline void cbits_set(ColorBits *a, uint32_t bit) {
+    a->w[bit >> 6u] |= (UINT64_C(1) << (bit & 63u));
+}
+static inline void cbits_clear(ColorBits *a, uint32_t bit) {
+    a->w[bit >> 6u] &= ~(UINT64_C(1) << (bit & 63u));
+}
+static inline bool cbits_disjoint(ColorBits a, ColorBits b) {
+    return ((a.w[0] & b.w[0]) | (a.w[1] & b.w[1]) |
+            (a.w[2] & b.w[2]) | (a.w[3] & b.w[3])) == 0u;
+}
+static inline void cbits_or_eq(ColorBits *dst, ColorBits src) {
+    for (uint32_t i = 0u; i < COLOR_SLOT_WORDS; ++i) dst->w[i] |= src.w[i];
+}
+static inline bool cbits_or_eq_chg(ColorBits *dst, ColorBits src) {
+    bool chg = false;
+    for (uint32_t i = 0u; i < COLOR_SLOT_WORDS; ++i) {
+        uint64_t nv = dst->w[i] | src.w[i];
+        if (nv != dst->w[i]) { dst->w[i] = nv; chg = true; }
+    }
+    return chg;
+}
+static inline ColorBits cbits_and(ColorBits a, ColorBits b) {
+    ColorBits r;
+    for (uint32_t i = 0u; i < COLOR_SLOT_WORDS; ++i) r.w[i] = a.w[i] & b.w[i];
+    return r;
+}
+static inline ColorBits cbits_or(ColorBits a, ColorBits b) {
+    ColorBits r;
+    for (uint32_t i = 0u; i < COLOR_SLOT_WORDS; ++i) r.w[i] = a.w[i] | b.w[i];
+    return r;
+}
+static inline ColorBits cbits_andnot(ColorBits a, ColorBits b) {
+    ColorBits r;
+    for (uint32_t i = 0u; i < COLOR_SLOT_WORDS; ++i) r.w[i] = a.w[i] & ~b.w[i];
+    return r;
+}
+
+static inline uint32_t cbits_ctz64(uint64_t x) {
+    uint32_t n = 0u;
+    if ((x & UINT64_C(0xFFFFFFFF)) == 0u) { n += 32u; x >>= 32u; }
+    if ((x & UINT64_C(0xFFFF)) == 0u)     { n += 16u; x >>= 16u; }
+    if ((x & UINT64_C(0xFF)) == 0u)       { n += 8u;  x >>= 8u;  }
+    if ((x & UINT64_C(0xF)) == 0u)        { n += 4u;  x >>= 4u;  }
+    if ((x & UINT64_C(0x3)) == 0u)        { n += 2u;  x >>= 2u;  }
+    if ((x & UINT64_C(0x1)) == 0u)        { n += 1u; }
+    return n;
+}
+
+static inline uint64_t color_byte_mask(uint64_t off, uint64_t len) {
+    if (len == 0u || off >= 64u) return 0u;
+    if (off + len >= 64u) len = 64u - off;
+    uint64_t m = (len >= 64u) ? ~UINT64_C(0) : ((UINT64_C(1) << len) - 1u);
+    return m << off;
+}
+
+/* Classify an instruction's effect on candidate slot `si` (size `sz`), given
+ * constant pointer offsets from the slot base:
+ *   Returns 2 = full unconditional overwrite of all `sz` bytes (without reading `si`),
+ *           1 = partial constant-offset overwrite of `sz <= 64` bytes (sets `*out_wmask`,
+ *               without reading `si`),
+ *           0 = read / unknown / read-modify-write touch (if `sz <= 64` and exact read
+ *               range is known, sets `*out_rmask`, else `*out_rmask = full_mask`). */
+static int color_classify_slot_touch(const PirModule *mod, const PirFunction *fn,
+                                     const PirInst *ins, uint8_t ptr_bytes,
+                                     const PirInstId *root_alloca,
+                                     const int64_t *val_off, const bool *val_off_ok,
+                                     uint32_t nvals, PirInstId slot_iid, uint64_t sz,
+                                     uint64_t *out_wmask, uint64_t *out_rmask) {
+    uint64_t full_m = (sz <= 64u) ? color_byte_mask(0u, sz) : ~UINT64_C(0);
+    *out_wmask = 0u;
+    *out_rmask = full_m;
+    if ((ins->flags & PIR_FLAG_VOLATILE) != 0u) return 0;
+
+    /* Helper: check whether operand `op` derives from `slot_iid`. */
+    if (ins->op == PIR_OP_LOAD && ins->operand_count >= 1u &&
+        ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < nvals) {
+        PirValueId pv = ins->operands[0].u.val;
+        if (root_alloca[pv] == slot_iid && sz <= 64u && val_off_ok[pv] && val_off[pv] >= 0) {
+            uint64_t off = (uint64_t)val_off[pv];
+            uint32_t bits = pir_type_bits(ins->ty, ptr_bytes);
+            uint64_t nb   = (uint64_t)((bits + 7u) / 8u);
+            if (nb > 0u && off < sz && off + nb <= sz) {
+                *out_rmask = color_byte_mask(off, nb);
+            }
+        }
+        return 0;
+    }
+
+    if (ins->op == PIR_OP_STORE && ins->operand_count >= 2u &&
+        ins->operands[1].kind == PIR_OPER_VAL && ins->operands[1].u.val < nvals) {
+        if (ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < nvals &&
+            root_alloca[ins->operands[0].u.val] == slot_iid) {
+            return 0;
+        }
+        PirValueId pv = ins->operands[1].u.val;
+        if (root_alloca[pv] == slot_iid && val_off_ok[pv] && val_off[pv] >= 0) {
+            uint64_t off = (uint64_t)val_off[pv];
+            uint32_t bits = pir_type_bits(ins->ty, ptr_bytes);
+            uint64_t nb   = (uint64_t)((bits + 7u) / 8u);
+            if (off == 0u && nb == sz) {
+                *out_wmask = full_m;
+                *out_rmask = 0u;
+                return 2;
+            }
+            if (sz <= 64u && nb > 0u && off < sz && off + nb <= sz) {
+                *out_wmask = color_byte_mask(off, nb);
+                *out_rmask = 0u;
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    bool is_mem_op = false;
+    bool has_src   = false;
+    PirOperand dst_op = {0}, src_op = {0}, len_op = {0};
+    if (ins->op == PIR_OP_MEMSET && ins->operand_count >= 3u) {
+        is_mem_op = true;
+        dst_op = ins->operands[0];
+        len_op = ins->operands[2];
+    } else if ((ins->op == PIR_OP_MEMCPY || ins->op == PIR_OP_MEMMOVE) &&
+               ins->operand_count >= 3u) {
+        is_mem_op = true;
+        has_src   = true;
+        dst_op = ins->operands[0];
+        src_op = ins->operands[1];
+        len_op = ins->operands[2];
+    } else if (ins->op == PIR_OP_CALL && ins->operand_count == 4u) {
+        PirStdlibMemKind mk = pir_call_stdlib_mem_kind(mod, ins);
+        if (mk == PIR_STDLIB_MEM_MEMSET) {
+            is_mem_op = true;
+            dst_op = ins->operands[1];
+            len_op = ins->operands[3];
+        } else if (mk == PIR_STDLIB_MEM_MEMCPY || mk == PIR_STDLIB_MEM_MEMMOVE) {
+            is_mem_op = true;
+            has_src   = true;
+            dst_op = ins->operands[1];
+            src_op = ins->operands[2];
+            len_op = ins->operands[3];
+        }
+    }
+
+    if (is_mem_op && dst_op.kind == PIR_OPER_VAL && dst_op.u.val < nvals) {
+        bool src_same = has_src && src_op.kind == PIR_OPER_VAL &&
+                        src_op.u.val < nvals && root_alloca[src_op.u.val] == slot_iid;
+        if (!src_same && root_alloca[dst_op.u.val] == slot_iid) {
+            uint64_t nb = 0u;
+            if (pir_op_const_int(fn, len_op, &nb) && val_off_ok[dst_op.u.val] &&
+                val_off[dst_op.u.val] >= 0) {
+                uint64_t off = (uint64_t)val_off[dst_op.u.val];
+                if (off == 0u && nb == sz) {
+                    *out_wmask = full_m;
+                    *out_rmask = 0u;
+                    return 2;
+                }
+                if (sz <= 64u && nb > 0u && off < sz && off + nb <= sz) {
+                    *out_wmask = color_byte_mask(off, nb);
+                    *out_rmask = 0u;
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+/* Color non-escaping local alloca.ptr slots (>= 8 bytes) whose CFG lifetimes are
+ * strictly disjoint. Uses exact kill-aware backward liveness (with intra-block byte
+ * masks for <= 64B slots) for slots fully overwritten before every read so loop/switch-
+ * local temporaries (e.g. VM case scratch structs) collapse onto a single stack slot,
+ * while retaining conservative fwd_reach ∩ bwd_reach for partial-init slots.
  * Runs late in pir_opt_module after all alias-dependent passes so stack frames shrink
  * across every backend without disturbing earlier optimization passes. */
-static bool pir_opt_color_alloca_slots(PirModule *mod, PirFunction *fn) {
+static bool pir_opt_color_alloca_slots(PirModule *mod, PirFunction *fn,
+                                       const PirTargetSpec *target) {
     if (!fn || fn->blocks.len == 0u || fn->insts.len == 0u || fn->values.len == 0u) return false;
+    uint8_t ptr_bytes = (target && target->ptr_bytes > 0u) ? target->ptr_bytes : 8u;
     if ((fn->attrs & PIR_FATTR_RETURNS_TWICE) != 0u) return false;
     uint32_t ncand_entry = 0u;
     {
         const PirBlock *eb0 = &fn->blocks.data[0];
         for (uint32_t j = 0u; j < eb0->insts.len; ++j) {
             const PirInst *ins = &fn->insts.data[eb0->insts.data[j]];
-            if (ins->op == PIR_OP_ALLOCA_PTR && ins->imm_u64 >= 16u &&
-                ins->results[0] != PIR_INVALID_ID) {
+            if (ins->op == PIR_OP_ALLOCA_PTR && ins->imm_u64 >= 8u &&
+                ins->results[0] != PIR_INVALID_ID &&
+                fn->values.data[ins->results[0]].type.addrspace == 0u) {
                 if (++ncand_entry >= 2u) break;
             }
         }
@@ -4476,8 +4661,8 @@ static bool pir_opt_color_alloca_slots(PirModule *mod, PirFunction *fn) {
         }
     }
 
-    enum { MAX_COLOR_SLOTS = 64u };
     PirInstId slots[MAX_COLOR_SLOTS];
+    uint64_t  slot_sz[MAX_COLOR_SLOTS];
     uint32_t  nslots = 0u;
     int32_t  *inst_to_slot = (int32_t *)malloc(ninsts * sizeof(int32_t));
     if (!inst_to_slot) abort();
@@ -4487,10 +4672,13 @@ static bool pir_opt_color_alloca_slots(PirModule *mod, PirFunction *fn) {
     for (uint32_t j = 0u; j < eblk->insts.len && nslots < MAX_COLOR_SLOTS; ++j) {
         PirInstId iid = eblk->insts.data[j];
         const PirInst *ins = &fn->insts.data[iid];
-        if (ins->op == PIR_OP_ALLOCA_PTR && ins->imm_u64 >= 16u &&
-            non_esc[iid] && !has_dbg[iid] && ins->results[0] != PIR_INVALID_ID) {
+        if (ins->op == PIR_OP_ALLOCA_PTR && ins->imm_u64 >= 8u &&
+            non_esc[iid] && !has_dbg[iid] && ins->results[0] != PIR_INVALID_ID &&
+            fn->values.data[ins->results[0]].type.addrspace == 0u) {
             inst_to_slot[iid] = (int32_t)nslots;
-            slots[nslots++] = iid;
+            slots[nslots]     = iid;
+            slot_sz[nslots]   = ins->imm_u64;
+            nslots++;
         }
     }
     free(non_esc);
@@ -4502,19 +4690,67 @@ static bool pir_opt_color_alloca_slots(PirModule *mod, PirFunction *fn) {
         return false;
     }
 
-    /* Record per-block [first_touch, last_touch] for every candidate slot (ignoring
-     * pure address-derivation ops; any load/store/memop/other use counts as a touch). */
-    uint32_t *blk_first = (uint32_t *)malloc((size_t)nslots * (size_t)nblks * sizeof(uint32_t));
-    uint32_t *blk_last  = (uint32_t *)malloc((size_t)nslots * (size_t)nblks * sizeof(uint32_t));
-    uint64_t *touch_mask = (uint64_t *)calloc(nblks, sizeof(uint64_t));
-    if (!blk_first || !blk_last || !touch_mask) abort();
+    /* Propagate exact constant byte offsets from each candidate alloca base. */
+    int64_t *val_off    = (int64_t *)calloc(nvals, sizeof(int64_t));
+    bool    *val_off_ok = (bool *)calloc(nvals, sizeof(bool));
+    if (!val_off || !val_off_ok) abort();
+    for (uint32_t s = 0u; s < nslots; ++s) {
+        PirValueId rv = fn->insts.data[slots[s]].results[0];
+        if (rv < nvals) { val_off[rv] = 0; val_off_ok[rv] = true; }
+    }
+    for (uint32_t pass = 0u; pass < 4u; ++pass) {
+        bool ochg = false;
+        for (uint32_t b = 0u; b < nblks; ++b) {
+            const PirBlock *blk = &fn->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+                PirValueId rv = ins->results[0];
+                if (rv >= nvals || val_off_ok[rv]) continue;
+                if ((ins->op == PIR_OP_COPY || pir_inst_is_ptr_bitcast(ins)) &&
+                    ins->operand_count >= 1u && ins->operands[0].kind == PIR_OPER_VAL &&
+                    ins->operands[0].u.val < nvals && val_off_ok[ins->operands[0].u.val]) {
+                    val_off[rv]    = val_off[ins->operands[0].u.val];
+                    val_off_ok[rv] = true;
+                    ochg = true;
+                } else if (ins->op == PIR_OP_PTR_ADD && ins->operand_count == 2u &&
+                           ins->operands[0].kind == PIR_OPER_VAL &&
+                           ins->operands[0].u.val < nvals &&
+                           val_off_ok[ins->operands[0].u.val]) {
+                    int64_t delta = 0;
+                    if (pir_op_const_i64(fn, ins->operands[1], &delta)) {
+                        int64_t bo = val_off[ins->operands[0].u.val];
+                        if (!((delta > 0 && bo > INT64_MAX - delta) ||
+                              (delta < 0 && bo < INT64_MIN - delta))) {
+                            val_off[rv]    = bo + delta;
+                            val_off_ok[rv] = true;
+                            ochg = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!ochg) break;
+    }
+
+    /* Record per-block touch masks, [first_touch, last_touch], and kill-aware
+     * backward transfer summaries (blk_use, blk_kill). */
+    uint32_t  *blk_first  = (uint32_t *)malloc((size_t)nslots * (size_t)nblks * sizeof(uint32_t));
+    uint32_t  *blk_last   = (uint32_t *)malloc((size_t)nslots * (size_t)nblks * sizeof(uint32_t));
+    ColorBits *touch_mask = (ColorBits *)calloc(nblks, sizeof(ColorBits));
+    ColorBits *blk_use    = (ColorBits *)calloc(nblks, sizeof(ColorBits));
+    ColorBits *blk_kill   = (ColorBits *)calloc(nblks, sizeof(ColorBits));
+    if (!blk_first || !blk_last || !touch_mask || !blk_use || !blk_kill) abort();
     for (size_t i = 0u; i < (size_t)nslots * (size_t)nblks; ++i) {
         blk_first[i] = UINT32_MAX;
         blk_last[i]  = 0u;
     }
 
+    uint64_t req_b[MAX_COLOR_SLOTS];
+    uint64_t cov_b[MAX_COLOR_SLOTS];
+
     for (uint32_t b = 0u; b < nblks; ++b) {
         const PirBlock *blk = &fn->blocks.data[b];
+        /* First pass (forward): collect touches and [blk_first, blk_last]. */
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
             if (ins->op == PIR_OP_ALLOCA_PTR || ins->op == PIR_OP_PTR_ADD ||
@@ -4531,7 +4767,7 @@ static bool pir_opt_color_alloca_slots(PirModule *mod, PirFunction *fn) {
                 size_t idx = (size_t)si * (size_t)nblks + (size_t)b;
                 if (j < blk_first[idx]) blk_first[idx] = j;
                 if (j > blk_last[idx])  blk_last[idx]  = j;
-                touch_mask[b] |= (UINT64_C(1) << (unsigned)si);
+                cbits_set(&touch_mask[b], (uint32_t)si);
             }
             uint32_t nt = pir_inst_target_count(ins);
             for (uint32_t ti = 0u; ti < nt; ++ti) {
@@ -4546,84 +4782,278 @@ static bool pir_opt_color_alloca_slots(PirModule *mod, PirFunction *fn) {
                     size_t idx = (size_t)si * (size_t)nblks + (size_t)b;
                     if (j < blk_first[idx]) blk_first[idx] = j;
                     if (j > blk_last[idx])  blk_last[idx]  = j;
-                    touch_mask[b] |= (UINT64_C(1) << (unsigned)si);
+                    cbits_set(&touch_mask[b], (uint32_t)si);
+                }
+            }
+        }
+        if (cbits_is_zero(touch_mask[b])) continue;
+
+        /* Backward pass over touched slots in block `b` to compute blk_use & blk_kill. */
+        for (uint32_t s = 0u; s < nslots; ++s) {
+            req_b[s] = 0u;
+            cov_b[s] = 0u;
+        }
+        for (uint32_t j = blk->insts.len; j-- > 0u; ) {
+            const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+            if (ins->op == PIR_OP_ALLOCA_PTR || ins->op == PIR_OP_PTR_ADD ||
+                ins->op == PIR_OP_BITCAST || ins->op == PIR_OP_COPY ||
+                ins->op == PIR_OP_DBG_DECLARE || ins->op == PIR_OP_DBG_VALUE) {
+                continue;
+            }
+            ColorBits itouch = {{0u, 0u, 0u, 0u}};
+            for (uint32_t k = 0u; k < ins->operand_count; ++k) {
+                if (ins->operands[k].kind != PIR_OPER_VAL || ins->operands[k].u.val >= nvals) continue;
+                PirInstId ra = root_alloca[ins->operands[k].u.val];
+                if (ra < ninsts && inst_to_slot[ra] >= 0) {
+                    cbits_set(&itouch, (uint32_t)inst_to_slot[ra]);
+                }
+            }
+            uint32_t nt = pir_inst_target_count(ins);
+            for (uint32_t ti = 0u; ti < nt; ++ti) {
+                const PirBranchTarget *bt = pir_inst_target_const(ins, ti);
+                for (uint32_t ai = 0u; ai < bt->arg_count; ++ai) {
+                    PirOperand op = bt->args[ai];
+                    if (op.kind != PIR_OPER_VAL || op.u.val >= nvals) continue;
+                    PirInstId ra = root_alloca[op.u.val];
+                    if (ra < ninsts && inst_to_slot[ra] >= 0) {
+                        cbits_set(&itouch, (uint32_t)inst_to_slot[ra]);
+                    }
+                }
+            }
+            if (cbits_is_zero(itouch)) continue;
+            for (uint32_t w = 0u; w < COLOR_SLOT_WORDS; ++w) {
+                uint64_t m = itouch.w[w];
+                while (m != 0u) {
+                    uint32_t bit = cbits_ctz64(m);
+                    m &= (m - 1u);
+                    uint32_t s = (w << 6u) | bit;
+                    uint64_t wm = 0u, rm = 0u;
+                    int kind = color_classify_slot_touch(mod, fn, ins, ptr_bytes, root_alloca,
+                                                         val_off, val_off_ok, nvals,
+                                                         slots[s], slot_sz[s], &wm, &rm);
+                    uint64_t full_m = (slot_sz[s] <= 64u) ? color_byte_mask(0u, slot_sz[s]) : ~UINT64_C(0);
+                    if (kind == 2) {
+                        req_b[s] = 0u;
+                        cov_b[s] = full_m;
+                        cbits_clear(&blk_use[b], s);
+                        cbits_set(&blk_kill[b], s);
+                    } else if (kind == 1) {
+                        req_b[s] &= ~wm;
+                        cov_b[s] |= wm;
+                        if (req_b[s] == 0u) cbits_clear(&blk_use[b], s);
+                        if (cov_b[s] == full_m) cbits_set(&blk_kill[b], s);
+                    } else {
+                        req_b[s] |= rm;
+                        cov_b[s] &= ~rm;
+                        cbits_set(&blk_use[b], s);
+                        cbits_clear(&blk_kill[b], s);
+                    }
                 }
             }
         }
     }
 
-    /* Compute forward reachability from any touch and backward reachability to any touch
-     * across the CFG (bitmasks over nslots <= 64). A slot is live at entry of b iff
-     * some pred has fwd bit set AND b has bwd bit set; live at exit of b iff b has fwd
-     * bit set AND some succ has bwd bit set. */
     PirCfg cfg;
     pir_cfg_build(&cfg, fn);
-    uint64_t *fwd_out = (uint64_t *)calloc(nblks, sizeof(uint64_t));
-    uint64_t *bwd_in  = (uint64_t *)calloc(nblks, sizeof(uint64_t));
-    if (!fwd_out || !bwd_in) abort();
+
+    /* 1. Kill-aware backward liveness (k_in / k_out). */
+    ColorBits *k_in  = (ColorBits *)calloc(nblks, sizeof(ColorBits));
+    ColorBits *k_out = (ColorBits *)calloc(nblks, sizeof(ColorBits));
+    /* 2. Conservative fwd_out / bwd_in fallback for partial-init slots (k_in[0] set). */
+    ColorBits *fwd_out = (ColorBits *)calloc(nblks, sizeof(ColorBits));
+    ColorBits *bwd_in  = (ColorBits *)calloc(nblks, sizeof(ColorBits));
+    if (!k_in || !k_out || !fwd_out || !bwd_in) abort();
     for (uint32_t b = 0u; b < nblks; ++b) {
+        k_in[b]    = blk_use[b];
         fwd_out[b] = touch_mask[b];
         bwd_in[b]  = touch_mask[b];
     }
+
     bool fp_chg = true;
-    while (fp_chg) {
-        fp_chg = false;
-        for (uint32_t ri = 0u; ri < cfg.rpo_len; ++ri) {
-            PirBlockId b = cfg.rpo[ri];
-            uint64_t in_m = 0u;
-            for (uint32_t pi = 0u; pi < cfg.preds[b].len; ++pi) {
-                in_m |= fwd_out[cfg.preds[b].data[pi]];
-            }
-            uint64_t nv = fwd_out[b] | in_m;
-            if (nv != fwd_out[b]) { fwd_out[b] = nv; fp_chg = true; }
-        }
-    }
-    fp_chg = true;
     while (fp_chg) {
         fp_chg = false;
         for (uint32_t ri = cfg.rpo_len; ri-- > 0u; ) {
             PirBlockId b = cfg.rpo[ri];
-            uint64_t out_m = 0u;
+            ColorBits out_m = {{0u, 0u, 0u, 0u}};
             for (uint32_t si = 0u; si < cfg.succs[b].len; ++si) {
-                out_m |= bwd_in[cfg.succs[b].data[si]];
+                cbits_or_eq(&out_m, k_in[cfg.succs[b].data[si]]);
             }
-            uint64_t nv = bwd_in[b] | out_m;
-            if (nv != bwd_in[b]) { bwd_in[b] = nv; fp_chg = true; }
+            k_out[b] = out_m;
+            ColorBits in_m = cbits_or(blk_use[b], cbits_andnot(out_m, blk_kill[b]));
+            if (cbits_or_eq_chg(&k_in[b], in_m)) fp_chg = true;
         }
     }
 
-    uint64_t *interf = (uint64_t *)calloc(nslots, sizeof(uint64_t));
+    /* Any slot with k_in[0] == 0 is provably fully overwritten before every read on every
+     * CFG path, so kill-aware liveness is exact and preserves uninit-byte semantics. */
+    ColorBits clean_mask = {{0u, 0u, 0u, 0u}};
+    ColorBits dirty_mask = {{0u, 0u, 0u, 0u}};
+    for (uint32_t s = 0u; s < nslots; ++s) {
+        if (!cbits_test(k_in[0], s)) cbits_set(&clean_mask, s);
+        else cbits_set(&dirty_mask, s);
+    }
+
+    if (!cbits_is_zero(dirty_mask)) {
+        fp_chg = true;
+        while (fp_chg) {
+            fp_chg = false;
+            for (uint32_t ri = 0u; ri < cfg.rpo_len; ++ri) {
+                PirBlockId b = cfg.rpo[ri];
+                ColorBits in_m = {{0u, 0u, 0u, 0u}};
+                for (uint32_t pi = 0u; pi < cfg.preds[b].len; ++pi) {
+                    cbits_or_eq(&in_m, fwd_out[cfg.preds[b].data[pi]]);
+                }
+                if (cbits_or_eq_chg(&fwd_out[b], in_m)) fp_chg = true;
+            }
+        }
+        fp_chg = true;
+        while (fp_chg) {
+            fp_chg = false;
+            for (uint32_t ri = cfg.rpo_len; ri-- > 0u; ) {
+                PirBlockId b = cfg.rpo[ri];
+                ColorBits out_m = {{0u, 0u, 0u, 0u}};
+                for (uint32_t si = 0u; si < cfg.succs[b].len; ++si) {
+                    cbits_or_eq(&out_m, bwd_in[cfg.succs[b].data[si]]);
+                }
+                if (cbits_or_eq_chg(&bwd_in[b], out_m)) fp_chg = true;
+            }
+        }
+    }
+
+    /* Build exact interference graph via per-block backward walk. */
+    ColorBits *interf = (ColorBits *)calloc(nslots, sizeof(ColorBits));
     if (!interf) abort();
+    uint64_t live_b[MAX_COLOR_SLOTS];
+
     for (uint32_t b = 0u; b < nblks; ++b) {
         if (!cfg.reachable[b]) continue;
-        uint64_t live_in = 0u;
-        for (uint32_t pi = 0u; pi < cfg.preds[b].len; ++pi) {
-            live_in |= fwd_out[cfg.preds[b].data[pi]];
+        ColorBits df_in = {{0u, 0u, 0u, 0u}};
+        ColorBits df_out = {{0u, 0u, 0u, 0u}};
+        if (!cbits_is_zero(dirty_mask)) {
+            for (uint32_t pi = 0u; pi < cfg.preds[b].len; ++pi) {
+                cbits_or_eq(&df_in, fwd_out[cfg.preds[b].data[pi]]);
+            }
+            df_in = cbits_and(cbits_and(df_in, bwd_in[b]), dirty_mask);
+            for (uint32_t si = 0u; si < cfg.succs[b].len; ++si) {
+                cbits_or_eq(&df_out, bwd_in[cfg.succs[b].data[si]]);
+            }
+            df_out = cbits_and(cbits_and(df_out, fwd_out[b]), dirty_mask);
         }
-        live_in &= bwd_in[b];
 
-        uint64_t live_out = 0u;
-        for (uint32_t si = 0u; si < cfg.succs[b].len; ++si) {
-            live_out |= bwd_in[cfg.succs[b].data[si]];
+        ColorBits eff_in  = cbits_or(cbits_and(k_in[b], clean_mask), df_in);
+        ColorBits eff_out = cbits_or(cbits_and(k_out[b], clean_mask), df_out);
+
+        /* Record all pairs simultaneously live at block entry or block exit. */
+        ColorBits boundary[2] = { eff_in, eff_out };
+        for (uint32_t bi = 0u; bi < 2u; ++bi) {
+            ColorBits bm = boundary[bi];
+            if (cbits_is_zero(bm)) continue;
+            for (uint32_t w = 0u; w < COLOR_SLOT_WORDS; ++w) {
+                uint64_t m = bm.w[w];
+                while (m != 0u) {
+                    uint32_t bit = cbits_ctz64(m);
+                    m &= (m - 1u);
+                    uint32_t s = (w << 6u) | bit;
+                    ColorBits others = bm;
+                    cbits_clear(&others, s);
+                    cbits_or_eq(&interf[s], others);
+                }
+            }
         }
-        live_out &= fwd_out[b];
 
-        uint64_t active = live_in | live_out | touch_mask[b];
-        if (active == 0u || (active & (active - 1u)) == 0u) continue;
-        for (uint32_t s1 = 0u; s1 < nslots; ++s1) {
-            uint64_t bit1 = UINT64_C(1) << s1;
-            if ((active & bit1) == 0u) continue;
-            uint32_t lo1 = (live_in & bit1) ? 0u : blk_first[(size_t)s1 * nblks + b];
-            uint32_t hi1 = (live_out & bit1) ? UINT32_MAX : blk_last[(size_t)s1 * nblks + b];
-            for (uint32_t s2 = s1 + 1u; s2 < nslots; ++s2) {
-                uint64_t bit2 = UINT64_C(1) << s2;
-                if ((active & bit2) == 0u) continue;
-                if ((interf[s1] & bit2) != 0u) continue;
-                uint32_t lo2 = (live_in & bit2) ? 0u : blk_first[(size_t)s2 * nblks + b];
-                uint32_t hi2 = (live_out & bit2) ? UINT32_MAX : blk_last[(size_t)s2 * nblks + b];
-                if (lo1 <= hi2 && lo2 <= hi1) {
-                    interf[s1] |= bit2;
-                    interf[s2] |= bit1;
+        if (cbits_is_zero(touch_mask[b])) continue;
+
+        /* Walk block `b` backward from eff_out to refine intra-block interference. */
+        ColorBits live = eff_out;
+        for (uint32_t s = 0u; s < nslots; ++s) {
+            if (cbits_test(live, s)) {
+                live_b[s] = (slot_sz[s] <= 64u) ? color_byte_mask(0u, slot_sz[s]) : ~UINT64_C(0);
+            } else {
+                live_b[s] = 0u;
+            }
+        }
+        const PirBlock *blk = &fn->blocks.data[b];
+        for (uint32_t j = blk->insts.len; j-- > 0u; ) {
+            const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+            if (ins->op == PIR_OP_ALLOCA_PTR || ins->op == PIR_OP_PTR_ADD ||
+                ins->op == PIR_OP_BITCAST || ins->op == PIR_OP_COPY ||
+                ins->op == PIR_OP_DBG_DECLARE || ins->op == PIR_OP_DBG_VALUE) {
+                continue;
+            }
+            ColorBits itouch = {{0u, 0u, 0u, 0u}};
+            for (uint32_t k = 0u; k < ins->operand_count; ++k) {
+                if (ins->operands[k].kind != PIR_OPER_VAL || ins->operands[k].u.val >= nvals) continue;
+                PirInstId ra = root_alloca[ins->operands[k].u.val];
+                if (ra < ninsts && inst_to_slot[ra] >= 0) {
+                    cbits_set(&itouch, (uint32_t)inst_to_slot[ra]);
+                }
+            }
+            uint32_t nt = pir_inst_target_count(ins);
+            for (uint32_t ti = 0u; ti < nt; ++ti) {
+                const PirBranchTarget *bt = pir_inst_target_const(ins, ti);
+                for (uint32_t ai = 0u; ai < bt->arg_count; ++ai) {
+                    PirOperand op = bt->args[ai];
+                    if (op.kind != PIR_OPER_VAL || op.u.val >= nvals) continue;
+                    PirInstId ra = root_alloca[op.u.val];
+                    if (ra < ninsts && inst_to_slot[ra] >= 0) {
+                        cbits_set(&itouch, (uint32_t)inst_to_slot[ra]);
+                    }
+                }
+            }
+            if (cbits_is_zero(itouch)) continue;
+
+            /* Every slot touched at instruction `j` interferes with every other live/touched slot. */
+            ColorBits active_here = cbits_or(live, itouch);
+            for (uint32_t w = 0u; w < COLOR_SLOT_WORDS; ++w) {
+                uint64_t m = itouch.w[w];
+                while (m != 0u) {
+                    uint32_t bit = cbits_ctz64(m);
+                    m &= (m - 1u);
+                    uint32_t s = (w << 6u) | bit;
+                    ColorBits others = active_here;
+                    cbits_clear(&others, s);
+                    cbits_or_eq(&interf[s], others);
+                    for (uint32_t ow = 0u; ow < COLOR_SLOT_WORDS; ++ow) {
+                        uint64_t om = others.w[ow];
+                        while (om != 0u) {
+                            uint32_t ob = cbits_ctz64(om);
+                            om &= (om - 1u);
+                            cbits_set(&interf[(ow << 6u) | ob], s);
+                        }
+                    }
+                }
+            }
+
+            /* Update live state walking backward past instruction `j`. */
+            for (uint32_t w = 0u; w < COLOR_SLOT_WORDS; ++w) {
+                uint64_t m = itouch.w[w];
+                while (m != 0u) {
+                    uint32_t bit = cbits_ctz64(m);
+                    m &= (m - 1u);
+                    uint32_t s = (w << 6u) | bit;
+                    if (cbits_test(clean_mask, s)) {
+                        uint64_t wm = 0u, rm = 0u;
+                        int kind = color_classify_slot_touch(mod, fn, ins, ptr_bytes, root_alloca,
+                                                             val_off, val_off_ok, nvals,
+                                                             slots[s], slot_sz[s], &wm, &rm);
+                        if (kind == 2) {
+                            live_b[s] = 0u;
+                            cbits_clear(&live, s);
+                        } else if (kind == 1) {
+                            live_b[s] &= ~wm;
+                            if (live_b[s] == 0u) cbits_clear(&live, s);
+                        } else {
+                            live_b[s] |= rm;
+                            cbits_set(&live, s);
+                        }
+                    } else {
+                        if (!cbits_test(eff_in, s) &&
+                            j <= blk_first[(size_t)s * (size_t)nblks + (size_t)b]) {
+                            cbits_clear(&live, s);
+                        } else {
+                            cbits_set(&live, s);
+                        }
+                    }
                 }
             }
         }
@@ -4634,18 +5064,18 @@ static bool pir_opt_color_alloca_slots(PirModule *mod, PirFunction *fn) {
     for (uint32_t i = 0u; i < nslots; ++i) order[i] = i;
     for (uint32_t i = 1u; i < nslots; ++i) {
         uint32_t key = order[i];
-        uint64_t ksz = fn->insts.data[slots[key]].imm_u64;
+        uint64_t ksz = slot_sz[key];
         uint32_t k = i;
-        while (k > 0u && fn->insts.data[slots[order[k - 1u]]].imm_u64 < ksz) {
+        while (k > 0u && slot_sz[order[k - 1u]] < ksz) {
             order[k] = order[k - 1u];
             k--;
         }
         order[k] = key;
     }
 
-    uint32_t color_rep[MAX_COLOR_SLOTS];
-    uint64_t color_members[MAX_COLOR_SLOTS];
-    uint32_t ncolors = 0u;
+    uint32_t  color_rep[MAX_COLOR_SLOTS];
+    ColorBits color_members[MAX_COLOR_SLOTS];
+    uint32_t  ncolors = 0u;
     PirValueId *val_alias = (PirValueId *)malloc(nvals * sizeof(PirValueId));
     bool *dead_inst = (bool *)calloc(ninsts, sizeof(bool));
     if (!val_alias || !dead_inst) abort();
@@ -4656,17 +5086,18 @@ static bool pir_opt_color_alloca_slots(PirModule *mod, PirFunction *fn) {
         uint32_t s = order[oi];
         uint32_t chosen = UINT32_MAX;
         for (uint32_t c = 0u; c < ncolors; ++c) {
-            if ((color_members[c] & interf[s]) == 0u) {
+            if (cbits_disjoint(color_members[c], interf[s])) {
                 chosen = c;
                 break;
             }
         }
         if (chosen == UINT32_MAX) {
-            color_rep[ncolors]     = s;
-            color_members[ncolors] = (UINT64_C(1) << s);
+            color_rep[ncolors] = s;
+            memset(&color_members[ncolors], 0, sizeof(ColorBits));
+            cbits_set(&color_members[ncolors], s);
             ncolors++;
         } else {
-            color_members[chosen] |= (UINT64_C(1) << s);
+            cbits_set(&color_members[chosen], s);
             PirInst *rep_ins = &fn->insts.data[slots[color_rep[chosen]]];
             PirInst *cur_ins = &fn->insts.data[slots[s]];
             if (cur_ins->imm_u64 > rep_ins->imm_u64) {
@@ -4712,10 +5143,16 @@ static bool pir_opt_color_alloca_slots(PirModule *mod, PirFunction *fn) {
     free(interf);
     free(fwd_out);
     free(bwd_in);
+    free(k_out);
+    free(k_in);
     pir_cfg_destroy(&cfg);
+    free(blk_kill);
+    free(blk_use);
     free(touch_mask);
     free(blk_last);
     free(blk_first);
+    free(val_off_ok);
+    free(val_off);
     free(inst_to_slot);
     free(root_alloca);
     return changed;
@@ -5948,7 +6385,7 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
 
     if (opt_level >= 2) {
         OPT_TRY(run_target(&pipe, pir_opt_promote_const_alloca_dyn, NULL));
-        OPT_TRY(run_simple(&pipe, pir_opt_color_alloca_slots, NULL));
+        OPT_TRY(run_target(&pipe, pir_opt_color_alloca_slots, NULL));
         OPT_TRY(run_target(&pipe, pir_opt_sink_const_addr, NULL));
         OPT_TRY(run_simple(&pipe, pir_opt_edge_split_ex, NULL));
     }

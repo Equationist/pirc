@@ -1700,6 +1700,7 @@ typedef struct {
 
 typedef struct {
     PirArena              arena;
+    const PirModule      *pir_mod;
     const PirFunction    *pir_fn;
     uint32_t              fn_index;
     const PirTargetSpec  *target;
@@ -1764,6 +1765,10 @@ void     mblock_push(MBlock *blk, MInst inst);
  * When skip_nops is true, ignores MI_NOP instructions when identifying single-jump blocks. */
 void     mfunc_build_blk_redir(const MFunc *mf, MOpcode jmp_op, bool skip_nops,
                                uint32_t **out_redir);
+
+/* Returns true if symbol `name` (or its alias target / declaration in `mod`) is a
+ * returns_twice function such as setjmp, _setjmp, sigsetjmp, vfork, or getcontext. */
+bool     pir_sym_is_returns_twice(const PirModule *mod, const char *name);
 
 /* Operand & Instruction constructors */
 MInst    minst_make(MOpcode op, uint8_t width, uint32_t loc_idx);

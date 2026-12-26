@@ -1047,23 +1047,33 @@ static bool try_match_x64_vec_minmax_select(const X64ISelCtx *c, PirBlockId bid,
     return false;
 }
 
+static bool x64_avx512_fcmp_pred(PirOpcode op, uint8_t *out_pred) {
+    /* AVX / AVX-512 5-bit quiet (non-signaling on QNaN) FP comparison predicates:
+     *   0x00 EQ_OQ  (OEQ), 0x0C NEQ_OQ (ONE), 0x11 LT_OQ  (OLT), 0x12 LE_OQ  (OLE),
+     *   0x1E GT_OQ  (OGT), 0x1D GE_OQ  (OGE), 0x08 EQ_UQ  (UEQ), 0x04 NEQ_UQ (UNE),
+     *   0x19 NGE_UQ (ULT), 0x1A NGT_UQ (ULE), 0x16 NLE_UQ (UGT), 0x15 NLT_UQ (UGE).
+     * Bit 2 (0x04) is the exact IEEE-754 logical negation for all 12 predicates. */
+    if      (op == PIR_OP_FCMP_OEQ) { *out_pred = 0x00u; return true; }
+    else if (op == PIR_OP_FCMP_ONE) { *out_pred = 0x0Cu; return true; }
+    else if (op == PIR_OP_FCMP_OLT) { *out_pred = 0x11u; return true; }
+    else if (op == PIR_OP_FCMP_OLE) { *out_pred = 0x12u; return true; }
+    else if (op == PIR_OP_FCMP_OGT) { *out_pred = 0x1Eu; return true; }
+    else if (op == PIR_OP_FCMP_OGE) { *out_pred = 0x1Du; return true; }
+    else if (op == PIR_OP_FCMP_UEQ) { *out_pred = 0x08u; return true; }
+    else if (op == PIR_OP_FCMP_UNE) { *out_pred = 0x04u; return true; }
+    else if (op == PIR_OP_FCMP_ULT) { *out_pred = 0x19u; return true; }
+    else if (op == PIR_OP_FCMP_ULE) { *out_pred = 0x1Au; return true; }
+    else if (op == PIR_OP_FCMP_UGT) { *out_pred = 0x16u; return true; }
+    else if (op == PIR_OP_FCMP_UGE) { *out_pred = 0x15u; return true; }
+    return false;
+}
+
 static bool x64_avx512_cmp_kind_pred(PirOpcode op, PirScalarType el,
                                      uint32_t *out_kind, uint8_t *out_pred, bool *out_swap) {
     *out_swap = false;
     if (pir_scalar_is_float(el)) {
-        if (op < PIR_OP_FCMP_OEQ || op > PIR_OP_FCMP_UGE) return false;
+        if (!x64_avx512_fcmp_pred(op, out_pred)) return false;
         *out_kind = (el == PIR_SCALAR_F32) ? 8u : 9u;
-        if      (op == PIR_OP_FCMP_OEQ) { *out_pred = 0u; }
-        else if (op == PIR_OP_FCMP_OLT) { *out_pred = 1u; }
-        else if (op == PIR_OP_FCMP_OLE) { *out_pred = 2u; }
-        else if (op == PIR_OP_FCMP_OGT) { *out_pred = 1u; *out_swap = true; }
-        else if (op == PIR_OP_FCMP_OGE) { *out_pred = 2u; *out_swap = true; }
-        else if (op == PIR_OP_FCMP_UNE) { *out_pred = 4u; }
-        else if (op == PIR_OP_FCMP_UGE) { *out_pred = 5u; }
-        else if (op == PIR_OP_FCMP_UGT) { *out_pred = 6u; }
-        else if (op == PIR_OP_FCMP_ULE) { *out_pred = 5u; *out_swap = true; }
-        else if (op == PIR_OP_FCMP_ULT) { *out_pred = 6u; *out_swap = true; }
-        else                            { return false; } /* ONE/UEQ require 2 preds */
         return true;
     }
     if (op < PIR_OP_CMP_EQ || op > PIR_OP_CMP_GE_U) return false;
@@ -5858,6 +5868,44 @@ static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
             MVReg fv = mat_op(c, &inst->operands[2], loc);
             bool mat_clean = (c->mf->blocks.data[c->cur_mblk].insts.len == before_mat);
 
+            /* AVX-512VL branchless scalar f32/f64 select: vcmpss/vcmpsd k1 + vmovss/vmovsd {k1}. */
+            if (is_fp && (w == 4u || w == 8u) &&
+                c->target->caps.max_simd_bits >= 512u && c->target->caps.has_avx512_vl &&
+                inst->operands[0].kind == PIR_OPER_VAL) {
+                PirValueId cv = inst->operands[0].u.val;
+                const PirValueDef *vd = &c->fn->values.data[cv];
+                if (vd->def_inst != PIR_INVALID_ID && vd->def_block == cur_pir_blk &&
+                    c->memop_fold_op[vd->def_inst] < 0) {
+                    const PirInst *ci = &c->fn->insts.data[vd->def_inst];
+                    uint8_t fpred = 0u;
+                    if (ci->operand_count == 2u && ci->ty.kind == PIR_TYPE_SCALAR &&
+                        (ci->ty.u.scalar == PIR_SCALAR_F32 || ci->ty.u.scalar == PIR_SCALAR_F64) &&
+                        x64_avx512_fcmp_pred(ci->op, &fpred)) {
+                        uint8_t cmp_w = pir_type_vreg_bytes(ci->ty);
+                        uint32_t cmp_kind = (cmp_w == 4u) ? 8u : 9u;
+                        uint32_t sel_kind = (w == 4u) ? 8u : 9u;
+                        MVReg ra = mat_op(c, &ci->operands[0], loc);
+                        MVReg rb = mat_op(c, &ci->operands[1], loc);
+                        c->last_flags_cmp_id = PIR_INVALID_ID;
+                        bool comm = should_commute_2addr(c, &inst->operands[2],
+                                                         &inst->operands[1], cur_pir_blk);
+                        emit_copy(c, dst0, comm ? tv : fv, w, loc);
+                        MInst cm = minst_make_2(MI_X64_VPCMP_MASK, cmp_w, loc,
+                            mop_vreg_use(ra), mop_vreg_use(rb));
+                        cm.aux_id    = cmp_kind;
+                        cm.aux_width = comm ? (uint8_t)(fpred ^ 0x04u) : fpred;
+                        cm.aux_lane2 = 1u; /* compare to k1 only (vcmpss/vcmpsd) */
+                        emit(c, cm);
+                        MInst mg = minst_make_2(MI_X64_VPCMP_MASK, w, loc,
+                            mop_vreg_defuse(dst0), mop_vreg_use(comm ? fv : tv));
+                        mg.aux_id    = sel_kind;
+                        mg.aux_lane2 = 2u; /* masked merge dst{k1}, dst, tv (vmovss/vmovsd) */
+                        emit(c, mg);
+                        return true;
+                    }
+                }
+            }
+
             MCond sel_cond = MCOND_NE;
             bool fused_cmp = false;
             PirInstId next_flags_id = PIR_INVALID_ID;
@@ -7890,8 +7938,11 @@ static void analyze_fusion(X64ISelCtx *c, const PirCfg *cfg) {
     uint32_t *inst_pos       = (uint32_t *)calloc((size_t)fn->insts.len + 1u, sizeof(uint32_t));
     uint32_t *cmp_emit_pos   = (uint32_t *)calloc((size_t)fn->insts.len + 1u, sizeof(uint32_t));
     uint32_t *blk_uses       = (uint32_t *)calloc((size_t)fn->values.len + 1u, sizeof(uint32_t));
+    uint32_t *fp_sel_uses    = (uint32_t *)calloc((size_t)fn->values.len + 1u, sizeof(uint32_t));
     uint32_t *shl_uses       = (uint32_t *)calloc((size_t)fn->values.len + 1u, sizeof(uint32_t));
-    if (!is_fusion_root || !cmp_no_memop || !inst_pos || !cmp_emit_pos || !blk_uses || !shl_uses) abort();
+    if (!is_fusion_root || !cmp_no_memop || !inst_pos || !cmp_emit_pos ||
+        !blk_uses || !fp_sel_uses || !shl_uses) abort();
+    bool has_avx512_vl = (c->target->caps.max_simd_bits >= 512u && c->target->caps.has_avx512_vl);
 
     for (uint32_t ri = 0u; ri < cfg->rpo_len; ++ri) {
         PirBlockId bid = cfg->rpo[ri];
@@ -7908,6 +7959,9 @@ static void analyze_fusion(X64ISelCtx *c, const PirCfg *cfg) {
                 PirValueId cv = si->operands[0].u.val;
                 if (cv < fn->values.len && fn->values.data[cv].def_block == bid) {
                     blk_uses[cv]++;
+                    if (pir_type_rclass(si->ty) == MREG_CLASS_FP) {
+                        fp_sel_uses[cv]++;
+                    }
                 }
             }
         }
@@ -7950,12 +8004,20 @@ static void analyze_fusion(X64ISelCtx *c, const PirCfg *cfg) {
                     if (prev->ty.kind == PIR_TYPE_SCALAR) {
                         MCond dummy;
                         bool dswap;
+                        bool prev_is_fcmp = (prev->op >= PIR_OP_FCMP_OEQ && prev->op <= PIR_OP_FCMP_UGE);
+                        bool avx512_fp_sel = has_avx512_vl && prev_is_fcmp &&
+                                             prev->operand_count == 2u &&
+                                             (prev->ty.u.scalar == PIR_SCALAR_F32 ||
+                                              prev->ty.u.scalar == PIR_SCALAR_F64) &&
+                                             fp_sel_uses[cv] == c->val_uses[cv];
                         if ((prev->op >= PIR_OP_CMP_EQ && prev->op <= PIR_OP_CMP_GE_U) ||
-                            (prev->op >= PIR_OP_FCMP_OEQ && prev->op <= PIR_OP_FCMP_UGE &&
-                             x64_fcmp_single(prev->op, &dummy, &dswap))) {
+                            (prev_is_fcmp && (x64_fcmp_single(prev->op, &dummy, &dswap) || avx512_fp_sel))) {
                             c->inst_fused[vd->def_inst] = true;
                             cmp_emit_pos[vd->def_inst]  = j;
-                            if (c->val_uses[cv] > 1u) cmp_no_memop[vd->def_inst] = true;
+                            if (c->val_uses[cv] > 1u ||
+                                (has_avx512_vl && prev_is_fcmp && fp_sel_uses[cv] > 0u)) {
+                                cmp_no_memop[vd->def_inst] = true;
+                            }
                             is_fusion_root[iid] = true;
                         }
                     }
@@ -8840,6 +8902,7 @@ static void analyze_fusion(X64ISelCtx *c, const PirCfg *cfg) {
     free(inst_pos);
     free(cmp_emit_pos);
     free(blk_uses);
+    free(fp_sel_uses);
     free(shl_uses);
 }
 

@@ -898,6 +898,7 @@ typedef enum {
 
 typedef struct {
     uint16_t       max_simd_bits;   /* 0, 128, 256, or 512 */
+    uint16_t       prefer_vec_bits; /* preferred auto-vectorization width (0 -> max_simd_bits) */
     uint8_t        max_int_bits;    /* 16, 32, or 64 (0 treated as 64) */
     uint8_t        max_ret_regs;    /* Max native LIR multi-value return regs (1..8; 0 treated as 1) */
     PirUnwindModel unwind_model;    /* shadow_stack (default) or table (PC-range rel32 LSDA) */

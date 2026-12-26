@@ -2454,12 +2454,59 @@ static const PirBackendDesc *find_backend_desc(PirArch arch) {
     return NULL;
 }
 
+static bool pir_name_is_returns_twice_sym(const char *s) {
+    if (!s) return false;
+    if (pir_is_returns_twice_name(s) || strcmp(s, "qsetjmp") == 0) return true;
+    if (pir_sym_is_raw(s)) {
+        const char *r = s + 1;
+        if (pir_is_returns_twice_name(r) || strcmp(r, "qsetjmp") == 0) return true;
+    }
+    return false;
+}
+
+bool pir_sym_is_returns_twice(const PirModule *mod, const char *name) {
+    if (!name) return false;
+    if (pir_name_is_returns_twice_sym(name)) return true;
+    if (!mod) return false;
+
+    const char *raw_name = pir_sym_is_raw(name) ? (name + 1) : name;
+    const char *canon = name;
+    for (uint32_t step = 0u; step < mod->aliases.len; ++step) {
+        bool found = false;
+        for (uint32_t i = 0u; i < mod->aliases.len; ++i) {
+            const PirAlias *al = &mod->aliases.data[i];
+            if (al->name && al->target && strcmp(al->name, canon) == 0) {
+                canon = al->target;
+                found = true;
+                break;
+            }
+        }
+        if (!found) break;
+    }
+    if (canon != name && pir_name_is_returns_twice_sym(canon)) return true;
+
+    const char *canon_raw = pir_sym_is_raw(canon) ? (canon + 1) : canon;
+    for (uint32_t i = 0u; i < mod->funcs.len; ++i) {
+        const PirFunction *f = &mod->funcs.data[i];
+        if (!f->name || (f->attrs & PIR_FATTR_RETURNS_TWICE) == 0u) continue;
+        const char *f_raw = pir_sym_is_raw(f->name) ? (f->name + 1) : f->name;
+        if (strcmp(f->name, name) == 0 || strcmp(f->name, canon) == 0 ||
+            strcmp(f_raw, raw_name) == 0 || strcmp(f_raw, canon_raw) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool pir_backend_lower_function(const PirBackendDesc *bd, const PirModule *mod,
                                        const PirFunction *fn, uint32_t fi,
                                        const PirTargetSpec *target, PirAsmBaseCtx *dbg_ctx,
                                        MFunc *out_mf, PirDiag *diag) {
     bool ok = bd->isel_func(mod, fn, fi, target, out_mf, diag);
-    if (ok) out_mf->has_returns_twice_call = pir_fn_has_returns_twice(mod, fn);
+    if (ok) {
+        out_mf->pir_mod = mod;
+        out_mf->has_returns_twice_call = pir_fn_has_returns_twice(mod, fn);
+    }
 #ifdef PIR_VERIFY_ALL
     if (ok) ok = pir_mir_verify_pre_ra(out_mf, diag);
 #endif

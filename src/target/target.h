@@ -134,6 +134,16 @@ static inline bool pir_arm_has_ldrex_subword(const PirTargetSpec *target) {
     return pir_arm_has_mls(target);
 }
 
+/* Preferred auto-vectorization width (decoupled from hardware max_simd_bits). */
+static inline uint16_t pir_target_prefer_vec_bits(const PirTargetSpec *target) {
+    if (!target) return 0u;
+    if (target->caps.prefer_vec_bits > 0u &&
+        target->caps.prefer_vec_bits <= target->caps.max_simd_bits) {
+        return target->caps.prefer_vec_bits;
+    }
+    return target->caps.max_simd_bits;
+}
+
 /* Native hardware strided vector load/store support (RVV vlse/vsse). */
 static inline bool pir_target_has_hw_strided_vec_mem(const PirTargetSpec *target) {
     return target != NULL && target->arch == PIR_ARCH_RV64 && target->caps.max_simd_bits >= 128u;

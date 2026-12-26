@@ -1766,6 +1766,27 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_X64_VPCMP_MASK: {
+            if (w == 4u || w == 8u) {
+                /* Scalar FP AVX-512 compare-to-k1 (vcmpss/vcmpsd) and masked merge (vmovss/vmovsd). */
+                bool is_f64 = (w == 8u);
+                uint8_t pp = is_f64 ? 3u : 2u; /* F2=sd, F3=ss */
+                if (ins->aux_lane2 == 1u) {
+                    /* EVEX.LIG.{F3,F2}.0F.W{0,1} C2 /r ib : vcmp{ss,sd} k1, s1, s2, imm8 */
+                    uint32_t s1 = rnum(ins->ops[0].u.preg);
+                    uint32_t s2 = rnum(ins->ops[1].u.preg);
+                    emit_evex(ctx, 1u, pp, 0u, is_f64, 1u, s1, 0u, s2);
+                    b1(ctx, 0xC2u); emit_modrm_reg(ctx, 1u, s2); b1(ctx, ins->aux_width);
+                    return true;
+                }
+                if (ins->aux_lane2 == 2u) {
+                    /* EVEX.LIG.{F3,F2}.0F.W{0,1} 10 /r : vmov{ss,sd} dst{k1}, dst, tv */
+                    uint32_t d  = rnum(ins->ops[0].u.preg);
+                    uint32_t tv = rnum(ins->ops[1].u.preg);
+                    emit_evex_k(ctx, 1u, pp, 0u, is_f64, d, d, 0u, tv, 1u, false, false);
+                    b1(ctx, 0x10u); emit_modrm_reg(ctx, d, tv);
+                    return true;
+                }
+            }
             uint32_t kind = (ins->aux_id < 10u) ? ins->aux_id : 2u;
             uint8_t ll = (w == 64u) ? 2u : (w == 32u) ? 1u : 0u;
             static const uint8_t C_MM[10] = { 3u, 3u, 3u, 3u, 3u, 3u, 3u, 3u, 1u, 1u };

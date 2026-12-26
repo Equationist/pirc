@@ -25,6 +25,7 @@
 #include <string.h>
 
 #include "lower/lower.h"
+#include "target/target.h"
 
 #define SLP_MAX_VF    32u
 #define SLP_MAX_NODES 96u
@@ -153,7 +154,7 @@ static bool slp_vec_type_for_lane(const PirTargetSpec *target, PirType ty,
         case PIR_SCALAR_VALIST:
             return false;
     }
-    if (vt == PIR_VEC_NONE || pir_vec_bits(vt) > target->caps.max_simd_bits) {
+    if (vt == PIR_VEC_NONE || pir_vec_bits(vt) > pir_target_prefer_vec_bits(target)) {
         return false;
     }
     if (out_eb) *out_eb = eb;
@@ -166,7 +167,7 @@ static bool slp_vec_for_scalar_bits(const PirTargetSpec *target, PirType ty,
                                     uint32_t *out_eb, PirVecType *out_vt) {
     if (ty.kind != PIR_TYPE_SCALAR) return false;
     if (vec_bits == 256u) {
-        if (!target || target->caps.max_simd_bits < 256u) return false;
+        if (!target || pir_target_prefer_vec_bits(target) < 256u) return false;
         if (ty.u.scalar == PIR_SCALAR_F64) { *out_vf = 4u;  *out_eb = 8u; *out_vt = PIR_VEC_V4F64;  return true; }
         if (ty.u.scalar == PIR_SCALAR_F32) {
             if (!target->caps.has_hw_vec_f32) return false;
@@ -1751,7 +1752,7 @@ static bool slp_try_store_seeds_width(SlpCtx *ctx, uint32_t vec_bits) {
 }
 
 static bool slp_try_store_seeds(SlpCtx *ctx) {
-    if (ctx->target && ctx->target->caps.max_simd_bits >= 256u) {
+    if (ctx->target && pir_target_prefer_vec_bits(ctx->target) >= 256u) {
         if (slp_try_store_seeds_width(ctx, 256u)) return true;
     }
     if (slp_try_store_seeds_width(ctx, 128u)) return true;
@@ -1894,7 +1895,7 @@ static bool slp_try_reduction_seeds(SlpCtx *ctx) {
         uint32_t vf = 0u, eb = 0u;
         PirVecType vt = PIR_VEC_NONE;
         uint32_t try_bits[3] = { 256u, 128u, 64u };
-        uint32_t bstart = (ctx->target && ctx->target->caps.max_simd_bits >= 256u) ? 0u : 1u;
+        uint32_t bstart = (ctx->target && pir_target_prefer_vec_bits(ctx->target) >= 256u) ? 0u : 1u;
         for (uint32_t bi = bstart; bi < 3u; ++bi) {
         if (!slp_vec_for_scalar_bits(ctx->target, ins->ty, try_bits[bi], &vf, &eb, &vt)) continue;
 
@@ -2103,7 +2104,7 @@ static bool slp_optimize_block(PirModule *mod, PirFunction *fn, const PirTargetS
 }
 
 bool pir_opt_slp_vec(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) {
-    if (!target || target->ptr_bytes != 8u || target->caps.max_simd_bits < 128u) {
+    if (!target || target->ptr_bytes != 8u || pir_target_prefer_vec_bits(target) < 128u) {
         return false;
     }
     if (fn->blocks.len == 0u || fn->values.len == 0u) return false;

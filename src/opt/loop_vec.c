@@ -123,9 +123,10 @@ static bool operand_outside_loop(const PirFunction *fn, const PirLoop *loop, Pir
 static bool is_vectorizable_elem_type(const PirTargetSpec *target, PirType ty,
                                       uint32_t *out_bytes, uint32_t *out_vf) {
     if (ty.kind != PIR_TYPE_SCALAR) return false;
+    uint16_t pref_bits = pir_target_prefer_vec_bits(target);
     uint32_t vec_bits = 128u;
-    if (target && target->caps.max_simd_bits >= 512u)      vec_bits = 512u;
-    else if (target && target->caps.max_simd_bits >= 256u) vec_bits = 256u;
+    if (pref_bits >= 512u)      vec_bits = 512u;
+    else if (pref_bits >= 256u) vec_bits = 256u;
     switch (ty.u.scalar) {
         case PIR_SCALAR_I8:  *out_bytes = 1u; *out_vf = vec_bits / 8u;  return true;
         case PIR_SCALAR_I16: *out_bytes = 2u; *out_vf = vec_bits / 16u; return true;
@@ -3534,8 +3535,9 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
      * (vf=4, unroll=2, step=8) and split v4i16 <-> 2x v2i32/v2i64 (vf=2, unroll=2, step=4)
      * on 128-bit SIMD. */
     {
-        uint32_t vec_bits = (target->caps.max_simd_bits >= 512u) ? 512u
-                          : (target->caps.max_simd_bits >= 256u) ? 256u : 128u;
+        uint16_t pref_bits = pir_target_prefer_vec_bits(target);
+        uint32_t vec_bits = (pref_bits >= 512u) ? 512u
+                          : (pref_bits >= 256u) ? 256u : 128u;
         vf = vec_bits / (max_elem_bytes * 8u);
         bool split_i8_128  = false;
         bool split_i16_128 = false;
@@ -3572,7 +3574,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
             PirVecType dvt = vec_type_for_scalar_lane(dsc, vf);
             if (!(split_i8_128 && dsc == PIR_SCALAR_I8) &&
                 !(split_i16_128 && dsc == PIR_SCALAR_I16)) {
-                if (dvt == PIR_VEC_NONE || pir_vec_bits(dvt) > target->caps.max_simd_bits) {
+                if (dvt == PIR_VEC_NONE || pir_vec_bits(dvt) > pref_bits) {
                     goto cleanup;
                 }
             }
@@ -3582,7 +3584,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                 PirVecType svt = vec_type_for_scalar_lane(ssc, vf);
                 if (!(split_i8_128 && ssc == PIR_SCALAR_I8) &&
                     !(split_i16_128 && ssc == PIR_SCALAR_I16)) {
-                    if (svt == PIR_VEC_NONE || pir_vec_bits(svt) > target->caps.max_simd_bits) {
+                    if (svt == PIR_VEC_NONE || pir_vec_bits(svt) > pref_bits) {
                         goto cleanup;
                     }
                 }
@@ -6378,6 +6380,7 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
         }
 
         /* Backward closure over DAG operands */
+        uint16_t pref_bits = pir_target_prefer_vec_bits(target);
         uint32_t load_cnt = 0u;
         for (int j = (int)nb - 1; j >= 0; --j) {
             if (!in_dag[j]) continue;
@@ -6391,7 +6394,7 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
             if (dsc == PIR_SCALAR_I8)  dag_has_i8  = true;
             if (dsc == PIR_SCALAR_I16) dag_has_i16 = true;
             PirVecType vt = vec_type_for_scalar_lane(dsc, vf);
-            if (vt != PIR_VEC_NONE && pir_vec_bits(vt) > target->caps.max_simd_bits) {
+            if (vt != PIR_VEC_NONE && pir_vec_bits(vt) > pref_bits) {
                 goto red_fail;
             }
             if (vt == PIR_VEC_NONE) {
@@ -6547,7 +6550,7 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
                     if (st.u.scalar == PIR_SCALAR_I8)  dag_has_i8  = true;
                     if (st.u.scalar == PIR_SCALAR_I16) dag_has_i16 = true;
                     PirVecType svt = vec_type_for_scalar_lane(st.u.scalar, vf);
-                    if (svt != PIR_VEC_NONE && pir_vec_bits(svt) <= target->caps.max_simd_bits) {
+                    if (svt != PIR_VEC_NONE && pir_vec_bits(svt) <= pref_bits) {
                         ok_op = true;
                     } else if (st.u.scalar == PIR_SCALAR_I8 && vf == 4u && acc_bytes == 4u &&
                                (dsc == PIR_SCALAR_I16 || dsc == PIR_SCALAR_I32)) {
@@ -6569,8 +6572,8 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
                     !(dsc == PIR_SCALAR_I16 && vf == 2u)) {
                     PirVecType svt = vec_type_for_scalar_lane(st.u.scalar, vf);
                     PirVecType dvt = vec_type_for_scalar_lane(dsc, vf);
-                    if (svt != PIR_VEC_NONE && pir_vec_bits(svt) <= target->caps.max_simd_bits &&
-                        dvt != PIR_VEC_NONE && pir_vec_bits(dvt) <= target->caps.max_simd_bits) {
+                    if (svt != PIR_VEC_NONE && pir_vec_bits(svt) <= pref_bits &&
+                        dvt != PIR_VEC_NONE && pir_vec_bits(dvt) <= pref_bits) {
                         ok_op = true;
                     }
                 }
@@ -6588,7 +6591,7 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
                     if ((sbits == dbits && (dbits == 32u || dbits == 64u)) ||
                         (dbits == 32u && (sbits == 8u || sbits == 16u))) {
                         PirVecType svt = vec_type_for_scalar_lane(st.u.scalar, vf);
-                        if (svt != PIR_VEC_NONE && pir_vec_bits(svt) <= target->caps.max_simd_bits) {
+                        if (svt != PIR_VEC_NONE && pir_vec_bits(svt) <= pref_bits) {
                             ok_op = true;
                         } else if (st.u.scalar == PIR_SCALAR_I8 && vf == 4u && acc_bytes == 4u) {
                             dag_has_split_i8 = true;
@@ -8365,7 +8368,7 @@ static bool try_vectorize_xcorr_loop(PirModule *mod, PirFunction *fn,
     if (!matched_orient) goto xc_fail;
 
     /* Choose SIMD width and unroll factor (vf must be a multiple of U). */
-    const uint32_t vf = (target->caps.max_simd_bits >= 256u) ? 8u : 4u;
+    const uint32_t vf = (pir_target_prefer_vec_bits(target) >= 256u) ? 8u : 4u;
     if ((vf % U) != 0u) goto xc_fail;
     const uint32_t unroll = (vf == 4u) ? 2u : 1u;
     const uint32_t elems_per_iter = vf * unroll; /* 8 elements = 32 MACs on 4-acc */
@@ -8820,9 +8823,10 @@ static bool try_vectorize_u8_sad_loop(PirModule *mod, PirFunction *fn,
     if (lim_i64 < 0 || lim_i64 > 256) return false;
     int64_t trips = is_inclusive ? (lim_i64 + 1) : lim_i64;
     if (trips < 8 || trips > 256) return false;
+    uint16_t pref_bits = pir_target_prefer_vec_bits(target);
     uint32_t sad_vf = 8u;
-    if (target && target->caps.max_simd_bits >= 512u && trips >= 32)      sad_vf = 32u;
-    else if (target && target->caps.max_simd_bits >= 256u && trips >= 16) sad_vf = 16u;
+    if (pref_bits >= 512u && trips >= 32)      sad_vf = 32u;
+    else if (pref_bits >= 256u && trips >= 16) sad_vf = 16u;
     int64_t vlimit = (trips / (int64_t)sad_vf) * (int64_t)sad_vf;
 
     PirOperand iv_back  = bterm->targets[0].args[iv_idx];
@@ -10092,7 +10096,7 @@ static bool try_vectorize_outer_reduction_nest(PirModule *mod, PirFunction *fn,
 
     /* Choose vector width VF and accumulator vector type. */
     bool     split_2x4 = (!acc_is_fp && has_i8_load);
-    uint32_t simd_bytes = (target->caps.max_simd_bits >= 256u) ? 32u : 16u;
+    uint32_t simd_bytes = (pir_target_prefer_vec_bits(target) >= 256u) ? 32u : 16u;
     if (split_2x4) simd_bytes = 16u;
     uint32_t acc_eb = pir_scalar_bits(acc_ty.u.scalar, 8u) / 8u;
     uint32_t vf     = split_2x4 ? 8u : (simd_bytes / acc_eb);
@@ -11473,7 +11477,7 @@ static bool lv_try_unswitch_inner_loop(PirModule *mod, PirFunction *fn,
 
 bool pir_opt_loop_vec_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *target, bool o3) {
     if (fn->blocks.len < 2u) return false;
-    if (!target || target->ptr_bytes != 8u || target->caps.max_simd_bits < 128u) return false;
+    if (!target || target->ptr_bytes != 8u || pir_target_prefer_vec_bits(target) < 128u) return false;
 
     bool any_changed = false;
     uint32_t ifc_cnt  = 0u;
