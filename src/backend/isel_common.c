@@ -1111,14 +1111,17 @@ static bool isel_switch_can_skip_bounds_check(const PirFunction *fn, const PirIn
     uint64_t mask = isel_scalar_int_mask(inst->ty, &bits);
     if (bits == 0u) return false;
 
-    uint64_t max_u = mask;
-    PirOperand cur = inst->operands[0];
-    uint32_t cur_bits = bits;
-    uint64_t cur_mask = mask;
+    uint64_t max_u      = mask;
+    uint64_t trunc_mask = mask;
+    uint64_t sext_limit = UINT64_MAX;
+    PirOperand cur      = inst->operands[0];
+    uint32_t cur_bits   = bits;
+    uint64_t cur_mask   = mask;
 
-    for (uint32_t depth = 0u; depth < 4u; ++depth) {
+    for (uint32_t depth = 0u; depth < 8u; ++depth) {
         uint64_t cv = 0u;
         if (isel_op_imm_u64(fn, cur, cur_mask, &cv)) {
+            cv &= trunc_mask;
             if (cv < max_u) max_u = cv;
             break;
         }
@@ -1138,7 +1141,37 @@ static bool isel_switch_can_skip_bounds_check(const PirFunction *fn, const PirIn
             uint32_t sbits = 0u;
             uint64_t smask = isel_scalar_int_mask(sty, &sbits);
             if (sbits == 0u || sbits >= cur_bits) break;
-            if (smask < max_u) max_u = smask;
+            trunc_mask &= smask;
+            if (trunc_mask < max_u) max_u = trunc_mask;
+            cur = d->operands[0];
+            cur_bits = sbits;
+            cur_mask = smask;
+            continue;
+        }
+        if (d->op == PIR_OP_TRUNC && d->operand_count >= 1u) {
+            PirType sty = (d->operands[0].kind == PIR_OPER_VAL &&
+                           d->operands[0].u.val < fn->values.len)
+                          ? fn->values.data[d->operands[0].u.val].type
+                          : d->operands[0].type;
+            uint32_t sbits = 0u;
+            uint64_t smask = isel_scalar_int_mask(sty, &sbits);
+            if (sbits == 0u || sbits <= cur_bits) break;
+            cur = d->operands[0];
+            cur_bits = sbits;
+            cur_mask = smask;
+            continue;
+        }
+        if (d->op == PIR_OP_SEXT && d->operand_count >= 1u) {
+            PirType sty = (d->operands[0].kind == PIR_OPER_VAL &&
+                           d->operands[0].u.val < fn->values.len)
+                          ? fn->values.data[d->operands[0].u.val].type
+                          : d->operands[0].type;
+            uint32_t sbits = 0u;
+            uint64_t smask = isel_scalar_int_mask(sty, &sbits);
+            if (sbits <= 1u || sbits >= cur_bits) break;
+            uint64_t slim = (UINT64_C(1) << (sbits - 1u)) - 1u;
+            if (slim < sext_limit) sext_limit = slim;
+            trunc_mask &= smask;
             cur = d->operands[0];
             cur_bits = sbits;
             cur_mask = smask;
@@ -1148,8 +1181,14 @@ static bool isel_switch_can_skip_bounds_check(const PirFunction *fn, const PirIn
             uint64_t m0 = 0u, m1 = 0u;
             bool c0 = isel_op_imm_u64(fn, d->operands[0], cur_mask, &m0);
             bool c1 = isel_op_imm_u64(fn, d->operands[1], cur_mask, &m1);
-            if (c0 && m0 < max_u) max_u = m0;
-            if (c1 && m1 < max_u) max_u = m1;
+            if (c0) {
+                uint64_t b0 = m0 & trunc_mask;
+                if (b0 < max_u) max_u = b0;
+            }
+            if (c1) {
+                uint64_t b1 = m1 & trunc_mask;
+                if (b1 < max_u) max_u = b1;
+            }
             if (c1 && !c0) { cur = d->operands[0]; continue; }
             if (c0 && !c1) { cur = d->operands[1]; continue; }
             break;
@@ -1157,7 +1196,7 @@ static bool isel_switch_can_skip_bounds_check(const PirFunction *fn, const PirIn
         if (d->op == PIR_OP_SHR && d->operand_count == 2u) {
             uint64_t sh = 0u;
             if (isel_op_imm_u64(fn, d->operands[1], cur_mask, &sh) && sh > 0u && sh < cur_bits) {
-                uint64_t sm = (UINT64_C(1) << (cur_bits - (uint32_t)sh)) - 1u;
+                uint64_t sm = cur_mask >> (uint32_t)sh;
                 if (sm < max_u) max_u = sm;
             }
             break;
@@ -1172,7 +1211,7 @@ static bool isel_switch_can_skip_bounds_check(const PirFunction *fn, const PirIn
         break;
     }
 
-    if (max_u >= (uint64_t)plan->span) return false;
+    if (max_u > sext_limit || max_u >= (uint64_t)plan->span) return false;
     /* When plan->use_signed is true, ISel sign-extends the switch value from `bits`
      * to register width; require the sign bit of `bits` to be provably 0 so sign-
      * extension and zero-extension produce the identical value in [0, max_u]. */
@@ -4813,6 +4852,9 @@ static bool is_already_zext_subword_d(const PirFunction *fn, const uint8_t *load
     if (sc == PIR_SCALAR_I16 && d->op == PIR_OP_ZEXT && d->operand_count == 1u &&
         d->operands[0].type.kind == PIR_TYPE_SCALAR &&
         d->operands[0].type.u.scalar == PIR_SCALAR_I8) {
+        return true;
+    }
+    if (sc == PIR_SCALAR_I16 && d->op == PIR_OP_BSWAP && pir_type_eq(d->ty, ty)) {
         return true;
     }
     if (depth > 0 && d->op == PIR_OP_SELECT && d->operand_count == 3u && pir_type_eq(d->ty, ty)) {

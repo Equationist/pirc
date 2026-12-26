@@ -975,14 +975,15 @@ package body Cg_Expr_Ops is
                            Firsts : Str_Array_4;
                            Lasts  : Str_Array_4;
                            ND_E   : constant Natural := Max_Nat (1, Min_Nat (ETI.NDims, Max_Array_Dims));
+                           Desc_E : constant String := Get_Arr_Desc_Type (Ctx, ND_E);
                         begin
                            for D_I in 1 .. ND_E loop
                               Emit_Index_Bounds (Ctx, ETI.Dims (D_I).Idx_Type, Firsts (D_I), Lasts (D_I));
                            end loop;
                            Cg_Expr_Arrays.Emit_Constrained_Array_Check (Ctx, Comp_T, ETI, Src_E,
                              Dst_Firsts => Firsts, Dst_Lasts => Lasts);
-                           Emit_Entry_Alloca (Ctx.E, TmpD & " = alloca @__ada_arr_desc, align " & Al_Arr_Desc (Ctx));
-                           Emit_Store_Arr_Desc (Ctx, TmpD, To_String (Src_E.Reg), Firsts, Lasts, ND_E);
+                           Emit_Entry_Alloca (Ctx.E, TmpD & " = alloca " & Desc_E & ", align " & Al_Arr_Desc (Ctx));
+                           Emit_Store_Arr_Desc (Ctx, TmpD, To_String (Src_E.Reg), Firsts, Lasts, ND_E, Desc_Ty => Desc_E);
                            Out_Ptr := To_Unbounded_String (TmpD);
                         end;
                      else
@@ -1124,20 +1125,37 @@ package body Cg_Expr_Ops is
                end if;
             end;
          else
-            if Ctx.Enable_Checks then
-               Emit_Inst (Ctx.E, Bytes & ", " & Byt_Ovf & " = mul_ovf_s.i64 " & Tot64 & ", " & Img (ESz));
-               Emit_Check_Fail_If (Ctx, Byt_Ovf, Storage_Error_Tag (Ctx));
-            else
-               Emit_Inst (Ctx.E, Bytes & " = mul.i64 " & Tot64 & ", " & Img (ESz));
-            end if;
-            Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", Bytes & ", " & Img (EAl), "ptr", Buf_U);
-            Emit_Inst (Ctx.E, LBy & " = mul.i64 " & To_String (L_Len) & ", " & Img (ESz));
-            Emit_Inst (Ctx.E, "memcpy " & To_String (Buf_U) & ", " & To_String (L_Ptr) & ", " & LBy & ", align " &
-              Img (Effective_Align (EAl, Natural (Sel_Int (L_Is_Elem, Integer (EAl), Integer (L.Align))))));
-            Emit_Inst (Ctx.E, Dst2 & " = ptr_add.i64 " & To_String (Buf_U) & ", " & LBy & " [inbounds]");
-            Emit_Inst (Ctx.E, RBy & " = mul.i64 " & To_String (R_Len) & ", " & Img (ESz));
-            Emit_Inst (Ctx.E, "memcpy " & Dst2 & ", " & To_String (R_Ptr) & ", " & RBy & ", align " &
-              Img (Effective_Align (EAl, Natural (Sel_Int (R_Is_Elem, Integer (EAl), Integer (R_V.Align))))));
+            declare
+               Bytes_Eff : Unbounded_String;
+            begin
+               if ESz = 1 then
+                  Bytes_Eff := To_Unbounded_String (Tot64);
+               elsif Ctx.Enable_Checks then
+                  Emit_Inst (Ctx.E, Bytes & ", " & Byt_Ovf & " = mul_ovf_s.i64 " & Tot64 & ", " & Img (ESz));
+                  Emit_Check_Fail_If (Ctx, Byt_Ovf, Storage_Error_Tag (Ctx));
+                  Bytes_Eff := To_Unbounded_String (Bytes);
+               else
+                  Emit_Inst (Ctx.E, Bytes & " = mul.i64 " & Tot64 & ", " & Img (ESz));
+                  Bytes_Eff := To_Unbounded_String (Bytes);
+               end if;
+               Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", To_String (Bytes_Eff) & ", " & Img (EAl), "ptr", Buf_U);
+            end;
+            declare
+               LBy_S : constant String := Sel_Str (ESz = 1, To_String (L_Len), LBy);
+               RBy_S : constant String := Sel_Str (ESz = 1, To_String (R_Len), RBy);
+            begin
+               if ESz > 1 then
+                  Emit_Inst (Ctx.E, LBy & " = mul.i64 " & To_String (L_Len) & ", " & Img (ESz));
+               end if;
+               Emit_Inst (Ctx.E, "memcpy " & To_String (Buf_U) & ", " & To_String (L_Ptr) & ", " & LBy_S & ", align " &
+                 Img (Effective_Align (EAl, Natural (Sel_Int (L_Is_Elem, Integer (EAl), Integer (L.Align))))));
+               Emit_Inst (Ctx.E, Dst2 & " = ptr_add.i64 " & To_String (Buf_U) & ", " & LBy_S & " [inbounds]");
+               if ESz > 1 then
+                  Emit_Inst (Ctx.E, RBy & " = mul.i64 " & To_String (R_Len) & ", " & Img (ESz));
+               end if;
+               Emit_Inst (Ctx.E, "memcpy " & Dst2 & ", " & To_String (R_Ptr) & ", " & RBy_S & ", align " &
+                 Img (Effective_Align (EAl, Natural (Sel_Int (R_Is_Elem, Integer (EAl), Integer (R_V.Align))))));
+            end;
             -- P6-W5.8: Deep-copy any embedded dynamic array descriptors so result never aliases operands!
             if Is_DE or else Cg_Expr_Composite.Type_Has_Dyn_Arr (Ctx, Comp_T) then
                declare
@@ -1525,13 +1543,14 @@ package body Cg_Expr_Ops is
             declare
                UV1, UV2 : Expr_Val;
                ND       : constant Natural := Max_Nat (1, Min_Nat (VTI.NDims, Max_Array_Dims));
+               D_Ty     : constant String := Get_Arr_Desc_Type (Ctx, ND);
                DAl      : Natural := Target_Arr_Desc_Align (Ctx);
             begin
                if Align_Override > 0 then
                   DAl := Min_Nat (Target_Arr_Desc_Align (Ctx), Align_Override);
                end if;
-               Emit_Unpack_Arr_Desc (Ctx, P1_Reg, RT, UV1, Align => DAl);
-               Emit_Unpack_Arr_Desc (Ctx, P2_Reg, RT, UV2, Align => DAl);
+               Emit_Unpack_Arr_Desc (Ctx, P1_Reg, RT, UV1, Desc_Ty => D_Ty, Align => DAl);
+               Emit_Unpack_Arr_Desc (Ctx, P2_Reg, RT, UV2, Desc_Ty => D_Ty, Align => DAl);
                return Emit_Array_Slice_Equal (UV1, UV2, VTI.Elem_Type, ND, Depth + 1);
             end;
          elsif VTI.Kind = TK_Scalar then

@@ -92,7 +92,10 @@ package Cg_Stmt is
    function Find_Gen_Subunit_Body (Ctx : Context; Item : TREE) return TREE;
    function Is_Gen_Subunit_Stub (Ctx : Context; Item : TREE) return Boolean;
    function Is_RTL_Generic (Gen_Id : TREE) return Boolean;
-   function Tree_Uses_SS (Ctx : Context; Node : TREE) return Boolean;
+   function Tree_Uses_SS
+     (Ctx               : Context;
+      Node              : TREE;
+      Skip_Self_Managed : Boolean := False) return Boolean;
    procedure Map_Decl_List_Ids (Ctx : Context; Gen_DS : TREE; Inst_DS : TREE);
 
    procedure Scan_Tree_For_Captures
@@ -261,6 +264,10 @@ package Cg_Stmt is
       No_Alias   : Boolean := False);
 
    function Contains_Ext_Stub (Ctx : Context; Node : TREE) return Boolean;
+   function Stmt_Tree_Can_Exec_User_Code
+     (Ctx   : Context;
+      Node  : TREE;
+      Depth : Natural := 0) return Boolean;
    function Resolve_Generic_Body (Ctx : Context; Gen_Id : TREE) return TREE;
    function Get_Generic_Param_List (Ctx : Context; Gen_Id : TREE) return TREE;
    procedure Bind_One_Formal_Type_Subst

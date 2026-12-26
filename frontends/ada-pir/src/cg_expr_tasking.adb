@@ -6,6 +6,7 @@ with DIANATTR; use DIANATTR;
 with Diana_Util; use Diana_Util;
 with Pir_Emit; use Pir_Emit;
 with Cg_Expr_Checks;
+with Cg_Expr_Scalar;
 
 package body Cg_Expr_Tasking is
 
@@ -359,16 +360,10 @@ package body Cg_Expr_Tasking is
       Ns  : constant String := Next_Reg (Ctx.E, "dni");
    begin
       if PT = "f32" or else PT = "f64" then
-         declare
-            Chk : constant String := A83_Strings.Sel_Str (Ctx.Enable_Checks, "1", "0");
-            NsU : Unbounded_String;
-         begin
-            F64 := To_Unbounded_String (Emit_Scalar_Coerce (Ctx, To_String (V.Reg), PT, "f64"));
-            Emit_Inst (Ctx.E, Sc & " = fmul.f64 " & To_String (F64) & ", 1.0E+9");
-            Emit_Call_Or_Invoke (Ctx, "@__ada_f64_to_i64_round",
-              Sc & ", -1152921504606846975, 1152921504606846975, " & Chk, "i64", NsU);
-            return To_String (NsU);
-         end;
+         F64 := To_Unbounded_String (Emit_Scalar_Coerce (Ctx, To_String (V.Reg), PT, "f64"));
+         Emit_Inst (Ctx.E, Sc & " = fmul.f64 " & To_String (F64) & ", 1.0E+9");
+         return Cg_Expr_Scalar.Emit_F64_To_I64_Round
+           (Ctx, Sc, "-1152921504606846975", "1152921504606846975", Ctx.Enable_Checks);
       elsif Is_Fixed_Type (Subst_Resolve_Type (Ctx, V.Ada_Type)) then
          declare
             Fl : constant String := Next_Reg (Ctx.E, "dfl");

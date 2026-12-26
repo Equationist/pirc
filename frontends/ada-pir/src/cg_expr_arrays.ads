@@ -74,7 +74,8 @@ package Cg_Expr_Arrays is
      (Ctx      : Context;
       First_64 : String;
       Last_64  : String;
-      Exc_Tag  : String := "") return String;
+      Exc_Tag  : String := "";
+      No_Ovf   : Boolean := False) return String;
 
    function Emit_Range_End_Checked_I64
      (Ctx        : Context;
@@ -108,7 +109,8 @@ package Cg_Expr_Arrays is
       Elem_Sz       : Natural;
       Tot_Elems     : out Unbounded_String;
       Tot_Bytes     : out Unbounded_String;
-      Is_Bit_Packed : Boolean := False);
+      Is_Bit_Packed : Boolean := False;
+      Idx_Fits_I32  : Boolean := False);
 
    procedure Static_Array_Total_Elems
      (TI        : Type_Info;

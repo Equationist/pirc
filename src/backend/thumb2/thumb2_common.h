@@ -172,6 +172,88 @@ static inline bool t2_common_inst_preserves_flags_and_reg(const MInst *mid, MPRe
     }
 }
 
+/* True iff `mid` does not overwrite `dst` and can be safely re-encoded using a
+ * 32-bit Thumb-2 non-flag-setting (`S=0`) instruction so preceding `subs`/`adds`
+ * flags survive across `mid` into a zero-branch (Peephole C). */
+static inline bool t2_common_can_force_nosetflags_alu(const MInst *mid, MPReg dst) {
+    if (mid->is_call || mid->is_volatile) return false;
+    for (uint8_t k = 0u; k < mid->op_count; ++k) {
+        if (mid->ops[k].kind == MOP_PREG && mid->ops[k].is_def && mid->ops[k].u.preg == dst) {
+            return false;
+        }
+    }
+    switch ((unsigned)mid->op) {
+        case MI_T2_ADD:
+        case MI_T2_SUB:
+            if (mid->aux_id != 0u || mid->op_count < 3u) return false;
+            return mid->ops[0].kind == MOP_PREG && mid->ops[1].kind == MOP_PREG &&
+                   mid->ops[2].kind == MOP_PREG &&
+                   mid->ops[0].u.preg < 16u && mid->ops[0].u.preg != T2_SP && mid->ops[0].u.preg != T2_PC &&
+                   mid->ops[1].u.preg < 16u && mid->ops[1].u.preg != T2_SP && mid->ops[1].u.preg != T2_PC &&
+                   mid->ops[2].u.preg < 16u && mid->ops[2].u.preg != T2_SP && mid->ops[2].u.preg != T2_PC;
+        case MI_T2_AND:
+        case MI_T2_OR:
+        case MI_T2_XOR:
+            if (mid->aux_id != 0u || mid->op_count < 3u) return false;
+            return mid->ops[0].kind == MOP_PREG && mid->ops[1].kind == MOP_PREG &&
+                   mid->ops[2].kind == MOP_PREG &&
+                   mid->ops[0].u.preg < 16u && mid->ops[0].u.preg != T2_SP && mid->ops[0].u.preg != T2_PC &&
+                   mid->ops[1].u.preg < 16u && mid->ops[1].u.preg != T2_SP && mid->ops[1].u.preg != T2_PC &&
+                   mid->ops[2].u.preg < 16u && mid->ops[2].u.preg != T2_SP && mid->ops[2].u.preg != T2_PC;
+        case MI_T2_ADDI: {
+            if (mid->aux_id != 0u || mid->op_count < 3u ||
+                mid->ops[0].kind != MOP_PREG || mid->ops[1].kind != MOP_PREG ||
+                mid->ops[2].kind != MOP_IMM) {
+                return false;
+            }
+            MPReg d = mid->ops[0].u.preg, s = mid->ops[1].u.preg;
+            if (d >= 16u || d == T2_SP || d == T2_PC || s >= 16u || s == T2_SP || s == T2_PC) {
+                return false;
+            }
+            int32_t s32 = (int32_t)mid->ops[2].u.imm;
+            if (s32 >= -4095 && s32 <= 4095) return true;
+            if (s32 == INT32_MIN) return false;
+            uint32_t mag = (s32 < 0) ? (uint32_t)(-(int64_t)s32) : (uint32_t)s32;
+            return t2_is_mod_imm(mag);
+        }
+        case MI_T2_ANDI:
+        case MI_T2_ORI:
+        case MI_T2_XORI: {
+            if (mid->op_count < 3u ||
+                mid->ops[0].kind != MOP_PREG || mid->ops[1].kind != MOP_PREG ||
+                mid->ops[2].kind != MOP_IMM) {
+                return false;
+            }
+            MPReg d = mid->ops[0].u.preg, s = mid->ops[1].u.preg;
+            if (d >= 16u || d == T2_SP || d == T2_PC || s >= 16u || s == T2_SP || s == T2_PC) {
+                return false;
+            }
+            uint32_t imm = (uint32_t)mid->ops[2].u.imm;
+            if (t2_is_mod_imm(imm)) return true;
+            if (mid->op == MI_T2_ANDI) {
+                return imm == 0xFFu || imm == 0xFFFFu || t2_is_mod_imm(~imm) ||
+                       (imm > 0u && imm != 0xFFFFFFFFu && (imm & (imm + 1u)) == 0u);
+            }
+            if (mid->op == MI_T2_ORI) return t2_is_mod_imm(~imm);
+            return imm == 0xFFFFFFFFu;
+        }
+        case MI_T2_SHLI:
+        case MI_T2_LSRI:
+        case MI_T2_ASRI: {
+            if (mid->op_count < 3u ||
+                mid->ops[0].kind != MOP_PREG || mid->ops[1].kind != MOP_PREG ||
+                mid->ops[2].kind != MOP_IMM) {
+                return false;
+            }
+            MPReg d = mid->ops[0].u.preg, s = mid->ops[1].u.preg;
+            return d < 16u && d != T2_SP && d != T2_PC &&
+                   s < 16u && s != T2_SP && s != T2_PC;
+        }
+        default:
+            return false;
+    }
+}
+
 static inline bool t2_common_inst_touches_reg(const MInst *ins, MPReg r) {
     for (uint8_t k = 0u; k < ins->op_count; ++k) {
         if (ins->ops[k].kind == MOP_PREG && ins->ops[k].u.preg == r) return true;

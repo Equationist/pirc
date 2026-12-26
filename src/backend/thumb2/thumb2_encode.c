@@ -32,6 +32,9 @@
 typedef enum {
     T2_FIX_B24 = 0,       /* 32-bit unconditional B.W (T4, +/-16 MiB) */
     T2_FIX_BCC20,         /* 32-bit conditional B<cc>.W (T3, +/-1 MiB) */
+    T2_FIX_B11,           /* 16-bit unconditional B (T2, +/-2046 B) */
+    T2_FIX_B8,            /* 16-bit conditional B<cc> (T1, +/-254 B) */
+    T2_FIX_CBZ,           /* 16-bit forward CBZ/CBNZ (T1, 0..126 B) */
     T2_FIX_TBB_ENTRY,     /* 8-bit halfword delta entry in TBB table */
     T2_FIX_TBH_ENTRY,     /* 16-bit halfword delta entry in TBH table */
     T2_FIX_JT_ABS32,      /* 32-bit Thumb address entry in fallback jump table */
@@ -53,13 +56,22 @@ typedef struct {
     uint32_t             cur_blk;
     const uint32_t      *blk_redir;
     bool                *blk_skip;
+    const uint64_t      *blk_off;
+    uint64_t             cur_post_max_bytes;
     bool                 need_branch_relax;
     bool                 r12_valid;
     uint32_t             r12_val;
+    bool                 r12_sp_valid;
+    int32_t              r12_sp_off;
     T2Fixup             *fixups;
     uint32_t             fix_len;
     uint32_t             fix_cap;
 } T2EncCtx;
+
+static inline void t2_inv_r12(T2EncCtx *ctx) {
+    ctx->r12_valid    = false;
+    ctx->r12_sp_valid = false;
+}
 
 static inline uint32_t gnum(MPReg r) { return t2_reg_num(r) & 15u; }
 static inline uint32_t dnum(MPReg r) { return t2_reg_num(r) & 15u; }
@@ -338,12 +350,14 @@ static void enc_li32_cached(T2EncCtx *ctx, uint32_t rd, uint32_t val) {
         if (ctx->r12_valid && !t2_encode_mod_imm(val, &dummy) && !t2_encode_mod_imm(~val, &dummy) &&
             (ctx->r12_val & 0xFFFFu) == (val & 0xFFFFu)) {
             enc_movt(ctx, 12u, (uint16_t)((val >> 16u) & 0xFFFFu));
-            ctx->r12_val = val;
+            ctx->r12_val      = val;
+            ctx->r12_sp_valid = false;
             return;
         }
         enc_li32(ctx, 12u, val);
-        ctx->r12_valid = true;
-        ctx->r12_val   = val;
+        ctx->r12_valid    = true;
+        ctx->r12_val      = val;
+        ctx->r12_sp_valid = false;
         return;
     }
     enc_li32(ctx, rd, val);
@@ -474,8 +488,7 @@ static void enc_cmp_imm32(T2EncCtx *ctx, uint32_t lhs, uint32_t imm) {
     }
 }
 
-static void enc_add_imm32(T2EncCtx *ctx, uint32_t dst, uint32_t src, int64_t imm) {
-    int32_t s32 = (int32_t)imm;
+static void enc_add_imm32_raw(T2EncCtx *ctx, uint32_t dst, uint32_t src, int32_t s32) {
     if (s32 == 0) {
         if (dst != src) enc_mov_rr(ctx, dst, src);
         return;
@@ -542,8 +555,27 @@ static void enc_add_imm32(T2EncCtx *ctx, uint32_t dst, uint32_t src, int64_t imm
     enc_dp_shifted(ctx, 0x8u, 0u, src, dst, tmp, 0u, 0u); /* add.w dst, src, tmp */
 }
 
+static void enc_add_imm32(T2EncCtx *ctx, uint32_t dst, uint32_t src, int64_t imm) {
+    int32_t s32 = (int32_t)imm;
+    if (dst == 12u && src == 13u && ctx->r12_sp_valid && ctx->r12_sp_off == s32) {
+        return;
+    }
+    enc_add_imm32_raw(ctx, dst, src, s32);
+    if (dst == 13u) {
+        ctx->r12_sp_valid = false;
+    }
+    if (dst == 12u && src == 13u) {
+        ctx->r12_valid    = false;
+        ctx->r12_sp_valid = true;
+        ctx->r12_sp_off   = s32;
+    } else if (dst == 12u) {
+        t2_inv_r12(ctx);
+    }
+}
+
 static void enc_push_mask(T2EncCtx *ctx, uint32_t mask) {
     if (mask == 0u) return;
+    ctx->r12_sp_valid = false;
     if ((mask & ~0x40FFu) == 0u) {
         emit16(ctx, (uint16_t)(0xB400u | (((mask >> 14u) & 1u) << 8u) | (mask & 0xFFu)));
         return;
@@ -560,6 +592,8 @@ static void enc_push_mask(T2EncCtx *ctx, uint32_t mask) {
 
 static void enc_pop_mask(T2EncCtx *ctx, uint32_t mask) {
     if (mask == 0u) return;
+    ctx->r12_sp_valid = false;
+    if ((mask & (1u << 12u)) != 0u) ctx->r12_valid = false;
     if ((mask & ~0x80FFu) == 0u) {
         emit16(ctx, (uint16_t)(0xBC00u | (((mask >> 15u) & 1u) << 8u) | (mask & 0xFFu)));
         return;
@@ -710,22 +744,83 @@ static void enc_bcc_w(T2EncCtx *ctx, uint32_t cond, int32_t imm) {
     emit32_t2(ctx, hw1, hw2);
 }
 
-static void enc_b_block(T2EncCtx *ctx, uint32_t tgt_blk) {
+static uint64_t t2_inst_max_bytes(const MFunc *mf, const MInst *mi);
+
+/* Conservative upper bound on emitted bytes between the end of the current
+ * branch in `from_blk` (including `post_bytes` remaining in `from_blk`) and
+ * the entry of forward target block `tgt_blk`. Returns UINT64_MAX if not a
+ * safe forward branch. */
+static uint64_t t2_max_fwd_bytes(const T2EncCtx *ctx, const MFunc *mf,
+                                 uint32_t from_blk, uint64_t post_bytes, uint32_t tgt_blk) {
+    if (!mf || ctx->need_branch_relax || tgt_blk <= from_blk || tgt_blk >= mf->blocks.len) {
+        return UINT64_MAX;
+    }
+    uint64_t total = post_bytes;
+    for (uint32_t bi = from_blk + 1u; bi < tgt_blk; ++bi) {
+        if (ctx->blk_skip && ctx->blk_skip[bi]) continue;
+        const MBlock *mb = &mf->blocks.data[bi];
+        bool has_cond_br = false;
+        for (uint32_t ii = 0u; ii < mb->insts.len; ++ii) {
+            const MInst *mi = &mb->insts.data[ii];
+            total += t2_inst_max_bytes(mf, mi);
+            uint8_t dummy = 0u;
+            if (arm_is_cond_br(mi->op, &dummy)) has_cond_br = true;
+        }
+        /* Account for CFG IT-block or phi-backedge hoisting up to 4 insns (<=16B) from a later block. */
+        if (has_cond_br) total += 16u;
+        if (total > 4096u) return total;
+    }
+    return total;
+}
+
+static uint64_t t2_remaining_blk_max_bytes(const MFunc *mf, const MBlock *blk,
+                                           uint32_t after_j, const uint8_t *skip) {
+    uint64_t total = 0u;
+    for (uint32_t ri = after_j + 1u; ri < blk->insts.len; ++ri) {
+        if (skip && skip[ri]) continue;
+        total += t2_inst_max_bytes(mf, &blk->insts.data[ri]);
+    }
+    return total;
+}
+
+static void enc_b_block(T2EncCtx *ctx, const MFunc *mf, uint32_t tgt_blk) {
     uint64_t pos = cur_pos(ctx);
+    if (ctx->blk_off && tgt_blk <= ctx->cur_blk) {
+        int64_t delta = (int64_t)ctx->blk_off[tgt_blk] - (int64_t)(pos + 4u);
+        if ((delta & 1) == 0 && delta >= -2048 && delta <= 2046) {
+            emit16(ctx, (uint16_t)(0xE000u | (((uint32_t)(int32_t)delta >> 1u) & 0x7FFu)));
+            return;
+        }
+    } else if (mf && t2_max_fwd_bytes(ctx, mf, ctx->cur_blk, ctx->cur_post_max_bytes, tgt_blk) <= 2048u) {
+        emit16(ctx, 0xE000u);
+        add_fixup(ctx, T2_FIX_B11, ctx->cur_sec, pos, tgt_blk, 0u, 0u);
+        return;
+    }
     enc_b_w(ctx, 0);
     add_fixup(ctx, T2_FIX_B24, ctx->cur_sec, pos, tgt_blk, 0u, 0u);
 }
 
-static void enc_bcc_block(T2EncCtx *ctx, MCond cc, uint32_t tgt_blk) {
+static void enc_bcc_block(T2EncCtx *ctx, const MFunc *mf, MCond cc, uint32_t tgt_blk) {
+    uint32_t c = arm_cond(cc);
+    uint64_t pos = cur_pos(ctx);
+    if (ctx->blk_off && tgt_blk <= ctx->cur_blk) {
+        int64_t delta = (int64_t)ctx->blk_off[tgt_blk] - (int64_t)(pos + 4u);
+        if ((delta & 1) == 0 && delta >= -256 && delta <= 254) {
+            emit16(ctx, (uint16_t)(0xD000u | (c << 8u) | (((uint32_t)(int32_t)delta >> 1u) & 0xFFu)));
+            return;
+        }
+    } else if (mf && t2_max_fwd_bytes(ctx, mf, ctx->cur_blk, ctx->cur_post_max_bytes, tgt_blk) <= 256u) {
+        emit16(ctx, (uint16_t)(0xD000u | (c << 8u)));
+        add_fixup(ctx, T2_FIX_B8, ctx->cur_sec, pos, tgt_blk, c, 0u);
+        return;
+    }
     if (!ctx->need_branch_relax) {
-        uint32_t c = arm_cond(cc);
-        uint64_t pos = cur_pos(ctx);
         enc_bcc_w(ctx, c, 0);
         add_fixup(ctx, T2_FIX_BCC20, ctx->cur_sec, pos, tgt_blk, c, 0u);
     } else {
         uint32_t inv = arm_cond(pir_asm_invert_cond(cc));
         enc_bcc_w(ctx, inv, 4); /* skip over 4-byte b.w */
-        enc_b_block(ctx, tgt_blk);
+        enc_b_block(ctx, mf, tgt_blk);
     }
 }
 
@@ -1081,6 +1176,7 @@ static bool encode_inst(T2EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint16_t hw1   = (ins->op == MI_T2_VPUSH) ? 0xED2Du : 0xECBDu;
             uint16_t hw2   = (uint16_t)((first << 12u) | 0x0B00u | ((cnt * 2u) & 0xFFu));
             emit32_t2(ctx, hw1, hw2);
+            ctx->r12_sp_valid = false;
             return true;
         }
 
@@ -1370,12 +1466,12 @@ static bool encode_inst(T2EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             } else if (d != s) {
                 enc_li32_cached(ctx, d, imm);
                 enc_dp_shifted(ctx, op4, 0u, s, d, d, 0u, 0u);
-                if (d == 12u) ctx->r12_valid = false;
+                if (d == 12u) t2_inv_r12(ctx);
             } else {
                 uint32_t tmp = pick_tmp_num(d, s);
                 enc_li32_cached(ctx, tmp, imm);
                 enc_dp_shifted(ctx, op4, 0u, s, d, tmp, 0u, 0u);
-                if (d == 12u) ctx->r12_valid = false;
+                if (d == 12u) t2_inv_r12(ctx);
             }
             return true;
         }
@@ -1972,7 +2068,7 @@ static bool encode_inst(T2EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_T2_B:
-            enc_b_block(ctx, redir_blk(ctx, ins->ops[0].u.block_id));
+            enc_b_block(ctx, mf, redir_blk(ctx, ins->ops[0].u.block_id));
             return true;
 
         case MI_T2_BC:
@@ -1980,7 +2076,7 @@ static bool encode_inst(T2EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_T2_TST_BR: {
             MCond cc = MCOND_EQ;
             if (!enc_cond_cmp(ctx, ins, &cc)) return false;
-            enc_bcc_block(ctx, cc, redir_blk(ctx, ins->ops[3].u.block_id));
+            enc_bcc_block(ctx, mf, cc, redir_blk(ctx, ins->ops[3].u.block_id));
             return true;
         }
 
@@ -1995,15 +2091,25 @@ static bool encode_inst(T2EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                                (uint16_t)(((sd >> 1u) << 12u) | 0x0A40u | ((sm & 1u) << 5u) | (sm >> 1u)));
             }
             emit32_t2(ctx, 0xEEF1u, 0xFA10u); /* vmrs APSR_nzcv, FPSCR */
-            enc_bcc_block(ctx, cc, redir_blk(ctx, ins->ops[3].u.block_id));
+            enc_bcc_block(ctx, mf, cc, redir_blk(ctx, ins->ops[3].u.block_id));
             return true;
         }
 
         case MI_T2_BR_NZ:
         case MI_T2_BR_Z: {
+            uint32_t rn = gnum(ins->ops[0].u.preg);
+            uint32_t tgt_blk = redir_blk(ctx, ins->ops[1].u.block_id);
+            if (is_lo(rn) &&
+                t2_max_fwd_bytes(ctx, mf, ctx->cur_blk, ctx->cur_post_max_bytes, tgt_blk) <= 128u) {
+                uint64_t pos = cur_pos(ctx);
+                uint16_t base = (ins->op == MI_T2_BR_NZ) ? 0xB900u : 0xB100u;
+                emit16(ctx, (uint16_t)(base | rn));
+                add_fixup(ctx, T2_FIX_CBZ, ctx->cur_sec, pos, tgt_blk, 0u, 0u);
+                return true;
+            }
             MCond cc = MCOND_EQ;
             if (!enc_cond_cmp(ctx, ins, &cc)) return false;
-            enc_bcc_block(ctx, cc, redir_blk(ctx, ins->ops[1].u.block_id));
+            enc_bcc_block(ctx, mf, cc, tgt_blk);
             return true;
         }
 
@@ -2035,7 +2141,7 @@ static bool encode_inst(T2EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t def_b = redir_blk(ctx, jt->default_blk);
 
             enc_cmp_imm32(ctx, idx, jt->num_entries);
-            enc_bcc_block(ctx, MCOND_CS, def_b);
+            enc_bcc_block(ctx, NULL, MCOND_CS, def_b);
 
             uint32_t max_fwd_tgt = ctx->cur_blk;
             uint32_t *bwd_tgts   = NULL;
@@ -2089,7 +2195,7 @@ static bool encode_inst(T2EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                     if (!tr_pos) abort();
                     for (uint32_t ti = 0u; ti < nbwd; ++ti) {
                         tr_pos[ti] = cur_pos(ctx);
-                        enc_b_block(ctx, bwd_tgts[ti]);
+                        enc_b_block(ctx, NULL, bwd_tgts[ti]);
                     }
                     for (uint32_t k = 0u; k < jt->num_entries; ++k) {
                         uint32_t tb = redir_blk(ctx, jt->targets[k]);
@@ -2123,7 +2229,7 @@ static bool encode_inst(T2EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                     if (!tr_pos) abort();
                     for (uint32_t ti = 0u; ti < nbwd; ++ti) {
                         tr_pos[ti] = cur_pos(ctx);
-                        enc_b_block(ctx, bwd_tgts[ti]);
+                        enc_b_block(ctx, NULL, bwd_tgts[ti]);
                     }
                     for (uint32_t k = 0u; k < jt->num_entries; ++k) {
                         uint32_t tb = redir_blk(ctx, jt->targets[k]);
@@ -2291,7 +2397,7 @@ static bool t2_enc_try_pred_alu_select(T2EncCtx *ctx, const MInst *alu, const MI
     if (preload_r12) {
         enc_li32_cached(ctx, 12u, preload_val);
     } else if (d_n == 12u) {
-        ctx->r12_valid = false;
+        t2_inv_r12(ctx);
     }
 
     if (is_tst) {
@@ -2307,7 +2413,7 @@ static bool t2_enc_try_pred_alu_select(T2EncCtx *ctx, const MInst *alu, const MI
         }
     } else if (sel->ops[2].kind == MOP_IMM) {
         enc_cmp_imm32(ctx, lhs_n, (uint32_t)sel->ops[2].u.imm);
-        if (!t2_common_preserves_r12(sel)) ctx->r12_valid = false;
+        if (!t2_common_preserves_r12(sel)) t2_inv_r12(ctx);
     } else {
         enc_cmp_rr(ctx, lhs_n, gnum(sel->ops[2].u.preg));
     }
@@ -2454,8 +2560,8 @@ static bool t2_enc_try_phi_backedge(T2EncCtx *ctx, const MFunc *mf,
         if (edge_blk == UINT32_MAX) skip[q] = 1u;
     }
     MCond loop_cc = invert_loop_cc ? pir_asm_invert_cond(cc) : cc;
-    enc_bcc_block(ctx, loop_cc, loop_blk);
-    ctx->r12_valid = false;
+    enc_bcc_block(ctx, mf, loop_cc, loop_blk);
+    t2_inv_r12(ctx);
 
     uint32_t fall_blk = next_live;
     if (edge_blk != UINT32_MAX) {
@@ -2471,9 +2577,85 @@ static bool t2_enc_try_phi_backedge(T2EncCtx *ctx, const MFunc *mf,
         skip[p] = 1u;
     }
     if (exit_blk != fall_blk) {
-        enc_b_block(ctx, exit_blk);
+        ctx->cur_post_max_bytes = 0u;
+        enc_b_block(ctx, mf, exit_blk);
     }
     return true;
+}
+
+/* Re-encode an ALU instruction using a 32-bit Thumb-2 non-flag-setting (`S=0`)
+ * form so preceding `subs`/`adds` flags survive across it (Peephole C).
+ * Caller guarantees `t2_common_can_force_nosetflags_alu(ins, dst)` is true. */
+static void encode_inst_nosetflags(T2EncCtx *ctx, const MInst *ins) {
+    uint32_t d = gnum(ins->ops[0].u.preg);
+    uint32_t a = gnum(ins->ops[1].u.preg);
+    switch ((unsigned)ins->op) {
+        case MI_T2_ADD:
+            enc_dp_shifted(ctx, 0x8u, 0u, a, d, gnum(ins->ops[2].u.preg), 0u, 0u); /* add.w */
+            break;
+        case MI_T2_SUB:
+            enc_dp_shifted(ctx, 0xDu, 0u, a, d, gnum(ins->ops[2].u.preg), 0u, 0u); /* sub.w */
+            break;
+        case MI_T2_AND:
+            enc_dp_shifted(ctx, (ins->aux_lane2 == 1u) ? 0x1u : 0x0u, 0u,
+                           a, d, gnum(ins->ops[2].u.preg), 0u, 0u); /* bic.w / and.w */
+            break;
+        case MI_T2_OR:
+            enc_dp_shifted(ctx, 0x2u, 0u, a, d, gnum(ins->ops[2].u.preg), 0u, 0u); /* orr.w */
+            break;
+        case MI_T2_XOR:
+            enc_dp_shifted(ctx, 0x4u, 0u, a, d, gnum(ins->ops[2].u.preg), 0u, 0u); /* eor.w */
+            break;
+        case MI_T2_ADDI: {
+            int32_t s32 = (int32_t)ins->ops[2].u.imm;
+            uint32_t imm12 = 0u;
+            if (s32 == 0) {
+                if (d != a) enc_mov_rr(ctx, d, a);
+            } else if (s32 > 0 && s32 <= 4095) {
+                enc_addw_subw(ctx, false, d, a, (uint32_t)s32);
+            } else if (s32 < 0 && s32 >= -4095) {
+                enc_addw_subw(ctx, true, d, a, (uint32_t)(-s32));
+            } else if (s32 > 0) {
+                (void)t2_encode_mod_imm((uint32_t)s32, &imm12);
+                enc_dp_mod_imm(ctx, 0x8u, 0u, a, d, imm12); /* add.w */
+            } else {
+                uint32_t mag = (uint32_t)(-(int64_t)s32);
+                (void)t2_encode_mod_imm(mag, &imm12);
+                enc_dp_mod_imm(ctx, 0xDu, 0u, a, d, imm12); /* sub.w */
+            }
+            break;
+        }
+        case MI_T2_ANDI:
+        case MI_T2_ORI:
+        case MI_T2_XORI: {
+            uint32_t imm = (uint32_t)ins->ops[2].u.imm;
+            if (ins->op == MI_T2_XORI && imm == 0xFFFFFFFFu) {
+                enc_dp_shifted(ctx, 0x3u, 0u, 15u, d, a, 0u, 0u); /* mvn.w */
+            } else {
+                (void)encode_inst(ctx, NULL, ins);
+            }
+            break;
+        }
+        case MI_T2_SHLI:
+        case MI_T2_LSRI:
+        case MI_T2_ASRI: {
+            uint32_t sh = (uint32_t)ins->ops[2].u.imm & 31u;
+            bool is_ror = (ins->op == MI_T2_LSRI && ins->aux_id == 1u);
+            if (sh == 0u) {
+                if (d != a) enc_mov_rr(ctx, d, a);
+            } else if (is_ror) {
+                enc_dp_shifted(ctx, 0x2u, 0u, 15u, d, a, 3u, sh); /* ror.w */
+            } else {
+                uint32_t st = (ins->op == MI_T2_SHLI) ? 0u
+                            : (ins->op == MI_T2_LSRI) ? 1u : 2u;
+                enc_dp_shifted(ctx, 0x2u, 0u, 15u, d, a, st, sh); /* lsl/lsr/asr.w */
+            }
+            break;
+        }
+        default:
+            abort();
+    }
+    if (d == 12u) t2_inv_r12(ctx);
 }
 
 /* Encode a single Thumb-2 instruction inside an IT block (guaranteed 1-to-1
@@ -2691,7 +2873,7 @@ static bool t2_enc_try_it_cfg(T2EncCtx *ctx, const MFunc *mf, const uint32_t *pr
         ctx->blk_skip[plan.arm2_blk] = true;
     }
     if (plan.consume_nxt_br) skip[nxt] = 1u;
-    ctx->r12_valid = false;
+    t2_inv_r12(ctx);
     return true;
 }
 
@@ -2749,13 +2931,15 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
 
     uint64_t *blk_off = (uint64_t *)calloc((size_t)nb + 1u, sizeof(uint64_t));
     if (!blk_off) abort();
+    ctx->blk_off = blk_off;
 
     bool ok = true;
     for (uint32_t b = 0u; b < nb && ok; ++b) {
         if (b > 0u && blk_skip && blk_skip[b]) continue;
-        ctx->cur_blk   = b;
-        ctx->r12_valid = false;
-        blk_off[b]     = cur_pos(ctx);
+        ctx->cur_blk            = b;
+        ctx->cur_post_max_bytes = 0u;
+        t2_inv_r12(ctx);
+        blk_off[b]              = cur_pos(ctx);
 
         uint32_t next_live = UINT32_MAX;
         for (uint32_t nb_i = b + 1u; nb_i < nb; ++nb_i) {
@@ -2787,9 +2971,11 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
             }
         }
 
-        uint32_t elide_br_idx = UINT32_MAX;
-        MCond    elide_br_cc  = MCOND_EQ;
-        uint32_t elide_br_raw = 0u;
+        uint32_t elide_br_idx     = UINT32_MAX;
+        MCond    elide_br_cc      = MCOND_EQ;
+        uint32_t elide_br_raw     = 0u;
+        uint32_t force_wide_idx[2] = { UINT32_MAX, UINT32_MAX };
+        uint32_t n_force_wide      = 0u;
 
         for (uint32_t j = 0u; j < ninst && ok; ++j) {
             if (skip[j]) continue;
@@ -2827,7 +3013,7 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                     st2.ops[0].u.preg = s;
                     bool keep_r12 = t2_common_preserves_r12(&st2);
                     ok = encode_inst(ctx, mf, &st2);
-                    if (!keep_r12) ctx->r12_valid = false;
+                    if (!keep_r12) t2_inv_r12(ctx);
                     skip[nxt] = 1u;
                     continue;
                 }
@@ -2854,7 +3040,7 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                     mem2.ops[3].u.imm  = (int64_t)sh;
                     ok = encode_inst(ctx, mf, &mem2);
                     if (mem2.op == MI_T2_LD_IDX && mem2.ops[0].u.preg == T2_R12) {
-                        ctx->r12_valid = false;
+                        t2_inv_r12(ctx);
                     }
                     skip[nxt] = 1u;
                     continue;
@@ -2871,6 +3057,7 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
 
             if (j == elide_br_idx) {
                 elide_br_idx = UINT32_MAX;
+                n_force_wide = 0u;
                 if (t2_enc_try_phi_backedge(ctx, mf, blk, b, next_live, live_in,
                                             j, nxt, skip, true, elide_br_cc, elide_br_raw)) {
                     continue;
@@ -2889,22 +3076,34 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                     uint32_t f_blk = redir_blk(ctx, blk->insts.data[nxt].ops[0].u.block_id);
                     if (t_blk == next_live) {
                         if (f_blk != next_live) {
-                            enc_bcc_block(ctx, pir_asm_invert_cond(elide_br_cc), f_blk);
+                            ctx->cur_post_max_bytes = 0u;
+                            enc_bcc_block(ctx, mf, pir_asm_invert_cond(elide_br_cc), f_blk);
                         }
-                        ctx->r12_valid = false;
+                        t2_inv_r12(ctx);
                         skip[nxt] = 1u;
                         continue;
                     }
                     if (t_blk > b && f_blk <= b) {
-                        enc_bcc_block(ctx, pir_asm_invert_cond(elide_br_cc), f_blk);
-                        enc_b_block(ctx, t_blk);
-                        ctx->r12_valid = false;
+                        ctx->cur_post_max_bytes = 4u;
+                        enc_bcc_block(ctx, mf, pir_asm_invert_cond(elide_br_cc), f_blk);
+                        ctx->cur_post_max_bytes = 0u;
+                        enc_b_block(ctx, mf, t_blk);
+                        t2_inv_r12(ctx);
                         skip[nxt] = 1u;
                         continue;
                     }
                 }
-                enc_bcc_block(ctx, elide_br_cc, t_blk);
-                ctx->r12_valid = false;
+                ctx->cur_post_max_bytes = t2_remaining_blk_max_bytes(mf, blk, j, skip);
+                enc_bcc_block(ctx, mf, elide_br_cc, t_blk);
+                t2_inv_r12(ctx);
+                continue;
+            }
+
+            /* Intervening ALU promoted to 32-bit non-flag-setting form for Peephole C. */
+            if (elide_br_idx != UINT32_MAX &&
+                ((n_force_wide >= 1u && j == force_wide_idx[0]) ||
+                 (n_force_wide >= 2u && j == force_wide_idx[1]))) {
+                encode_inst_nosetflags(ctx, ins);
                 continue;
             }
 
@@ -2926,7 +3125,7 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                             enc_st_postinc(ctx, gnum(vr), gnum(rn), (int32_t)k, ins1->width);
                         }
                         if (rn == T2_R12 || (ins1->op == MI_T2_LD && vr == T2_R12)) {
-                            ctx->r12_valid = false;
+                            t2_inv_r12(ctx);
                         }
                         skip[nxt] = 1u;
                         continue;
@@ -2960,7 +3159,7 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                                 } else {
                                     enc_st_postinc(ctx, gnum(vr), gnum(rn), (int32_t)k, ins->width);
                                 }
-                                if (ins->op == MI_T2_LD && vr == T2_R12) ctx->r12_valid = false;
+                                if (ins->op == MI_T2_LD && vr == T2_R12) t2_inv_r12(ctx);
                                 skip[m] = 1u;
                                 folded = true;
                             } else if (is_fp && ins->width == 4u && k == 4) {
@@ -2994,7 +3193,7 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                     uint16_t hw1 = (uint16_t)(0xE940u | (U << 7u) | (L << 4u) | gnum(rn));
                     uint16_t hw2 = (uint16_t)((gnum(rt) << 12u) | (gnum(rt2) << 8u) | imm8);
                     emit32_t2(ctx, hw1, hw2);
-                    if (is_ld && (rt == T2_R12 || rt2 == T2_R12)) ctx->r12_valid = false;
+                    if (is_ld && (rt == T2_R12 || rt2 == T2_R12)) t2_inv_r12(ctx);
                     skip[nxt] = 1u;
                     continue;
                 }
@@ -3036,21 +3235,23 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                 if (br_match) {
                     if (is_ovf) {
                         if (!enc_ovf_alu(ctx, ins)) { ok = false; break; }
-                        if (ins->ops[0].u.preg == T2_R12) ctx->r12_valid = false;
+                        if (ins->ops[0].u.preg == T2_R12) t2_inv_r12(ctx);
                     } else if (ins->op == MI_T2_CMP_SET) {
                         enc_cmp_rr(ctx, gnum(ins->ops[1].u.preg), gnum(ins->ops[2].u.preg));
                     } else {
                         enc_cmp_imm32(ctx, gnum(ins->ops[1].u.preg), (uint32_t)ins->ops[2].u.imm);
-                        if (!t2_common_preserves_r12(ins)) ctx->r12_valid = false;
+                        if (!t2_common_preserves_r12(ins)) t2_inv_r12(ctx);
                     }
                     elide_br_idx = scan;
                     elide_br_cc  = br_cc;
                     elide_br_raw = t_raw;
+                    n_force_wide = 0u;
                     continue;
                 }
             }
 
-            /* Peephole C: Flag-setting ADDI (adds/subs) + zero-equality branch -> elide cmp #0! */
+            /* Peephole C: Flag-setting ADDI (adds/subs) + zero-equality branch -> elide cmp #0!
+             * Allows up to 2 intervening ALU ops to be promoted to 32-bit S=0 forms so flags survive. */
             if (elide_br_idx == UINT32_MAX && ins->op == MI_T2_ADDI && ins->aux_id == 0u &&
                 nxt < ninst && ins->ops[0].kind == MOP_PREG && ins->ops[1].kind == MOP_PREG) {
                 MPReg dst = ins->ops[0].u.preg;
@@ -3059,7 +3260,10 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                 if (t2_common_can_emit_adds_subs_imm32(dst, src, s32)) {
                     uint32_t scan = nxt;
                     uint32_t skipped_mid = 0u;
+                    uint32_t cand_wide[2] = { UINT32_MAX, UINT32_MAX };
+                    uint32_t n_cand_wide = 0u;
                     bool br_match = false;
+                    bool br_is_cbz_kind = false;
                     MCond br_cc = MCOND_EQ;
                     uint32_t t_raw = 0u;
                     while (scan < ninst) {
@@ -3067,9 +3271,10 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                         const MInst *br = &blk->insts.data[scan];
                         if ((br->op == MI_T2_BR_Z || br->op == MI_T2_BR_NZ) &&
                             br->ops[0].u.preg == dst && br->ops[1].kind == MOP_BLOCK) {
-                            br_match = true;
-                            br_cc    = (br->op == MI_T2_BR_Z) ? MCOND_EQ : MCOND_NE;
-                            t_raw    = br->ops[1].u.block_id;
+                            br_match       = true;
+                            br_is_cbz_kind = true;
+                            br_cc          = (br->op == MI_T2_BR_Z) ? MCOND_EQ : MCOND_NE;
+                            t_raw          = br->ops[1].u.block_id;
                             break;
                         }
                         if (br->op == MI_T2_BCI && br->ops[0].u.preg == dst &&
@@ -3081,18 +3286,37 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                             t_raw    = br->ops[3].u.block_id;
                             break;
                         }
-                        if (skipped_mid >= 4u || !t2_common_inst_preserves_flags_and_reg(br, dst)) {
-                            break;
+                        if (skipped_mid >= 4u) break;
+                        if (t2_common_inst_preserves_flags_and_reg(br, dst)) {
+                            skipped_mid++;
+                            scan++;
+                            continue;
                         }
-                        skipped_mid++;
-                        scan++;
+                        if (n_cand_wide < 2u && t2_common_can_force_nosetflags_alu(br, dst)) {
+                            cand_wide[n_cand_wide++] = scan;
+                            skipped_mid++;
+                            scan++;
+                            continue;
+                        }
+                        break;
+                    }
+                    /* If promoting 1..2 ALU ops to 32-bit, prefer 16-bit cbz/cbnz when already eligible. */
+                    if (br_match && n_cand_wide > 0u && br_is_cbz_kind && is_lo(gnum(dst))) {
+                        uint32_t t_blk = redir_blk(ctx, t_raw);
+                        uint64_t rem_b = t2_remaining_blk_max_bytes(mf, blk, scan, skip);
+                        if (t2_max_fwd_bytes(ctx, mf, b, rem_b, t_blk) <= 128u) {
+                            br_match = false;
+                        }
                     }
                     if (br_match) {
                         enc_adds_subs_imm32(ctx, gnum(dst), gnum(src), s32);
-                        if (dst == T2_R12) ctx->r12_valid = false;
-                        elide_br_idx = scan;
-                        elide_br_cc  = br_cc;
-                        elide_br_raw = t_raw;
+                        if (dst == T2_R12) t2_inv_r12(ctx);
+                        elide_br_idx      = scan;
+                        elide_br_cc       = br_cc;
+                        elide_br_raw      = t_raw;
+                        force_wide_idx[0] = cand_wide[0];
+                        force_wide_idx[1] = cand_wide[1];
+                        n_force_wide      = n_cand_wide;
                         continue;
                     }
                 }
@@ -3116,13 +3340,13 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                     }
                 } else if (ins->ops[2].kind == MOP_IMM) {
                     enc_cmp_imm32(ctx, lhs_n, (uint32_t)ins->ops[2].u.imm);
-                    if (!t2_common_preserves_r12(ins)) ctx->r12_valid = false;
+                    if (!t2_common_preserves_r12(ins)) t2_inv_r12(ctx);
                 } else {
                     enc_cmp_rr(ctx, lhs_n, gnum(ins->ops[2].u.preg));
                 }
                 MPReg dr0 = ins->ops[0].u.preg;
                 MPReg dr1 = ins1->ops[0].u.preg;
-                if (dr0 == T2_R12 || dr1 == T2_R12) ctx->r12_valid = false;
+                if (dr0 == T2_R12 || dr1 == T2_R12) t2_inv_r12(ctx);
                 bool d0_is_t = (ins->ops[3].kind == MOP_PREG && ins->ops[3].u.preg == dr0);
                 bool d0_is_f = (ins->ops[4].kind == MOP_PREG && ins->ops[4].u.preg == dr0);
                 bool d1_is_t = (ins1->ops[3].kind == MOP_PREG && ins1->ops[3].u.preg == dr1);
@@ -3158,7 +3382,7 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                 while (cur_k < ninst && skip[cur_k]) cur_k++;
                 while (cur_k < ninst && t2_common_cmp_select_same_cmp(prev, &blk->insts.data[cur_k])) {
                     t2_enc_cmp_select_body(ctx, &blk->insts.data[cur_k]);
-                    if (blk->insts.data[cur_k].ops[0].u.preg == T2_R12) ctx->r12_valid = false;
+                    if (blk->insts.data[cur_k].ops[0].u.preg == T2_R12) t2_inv_r12(ctx);
                     skip[cur_k] = 1u;
                     prev = &blk->insts.data[cur_k];
                     cur_k++;
@@ -3176,13 +3400,13 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                 if (elide_tail_frame && after_nxt == ninst && n1->op == MI_T2_POP &&
                     (uint32_t)n1->ops[0].u.imm == tail_ret_mask) {
                     enc_tail_b_sym(ctx, ins->ops[0].u.sym.name);
-                    ctx->r12_valid = false;
+                    t2_inv_r12(ctx);
                     skip[nxt] = 1u;
                     continue;
                 }
                 if (after_nxt == ninst && n1->op == MI_T2_RET) {
                     enc_tail_b_sym(ctx, ins->ops[0].u.sym.name);
-                    ctx->r12_valid = false;
+                    t2_inv_r12(ctx);
                     skip[nxt] = 1u;
                     continue;
                 }
@@ -3193,7 +3417,7 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                         pop_lr.ops[0].u.imm = (int64_t)((pm & ~(1u << 15u)) | (1u << 14u));
                         ok = encode_inst(ctx, mf, &pop_lr);
                         enc_tail_b_sym(ctx, ins->ops[0].u.sym.name);
-                        ctx->r12_valid = false;
+                        t2_inv_r12(ctx);
                         skip[nxt] = 1u;
                         continue;
                     }
@@ -3209,7 +3433,7 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                         ok = encode_inst(ctx, mf, n1);
                         if (ok) ok = encode_inst(ctx, mf, &pop_lr);
                         enc_tail_b_sym(ctx, ins->ops[0].u.sym.name);
-                        ctx->r12_valid = false;
+                        t2_inv_r12(ctx);
                         skip[nxt] = 1u;
                         skip[after_nxt] = 1u;
                         continue;
@@ -3219,7 +3443,7 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
             if (elide_tail_frame && ins->op == MI_T2_POP &&
                 (uint32_t)ins->ops[0].u.imm == tail_ret_mask) {
                 emit16(ctx, 0x4770u); /* bx lr */
-                ctx->r12_valid = false;
+                t2_inv_r12(ctx);
                 continue;
             }
 
@@ -3257,9 +3481,10 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                         else if (inv.op == MI_T2_BR_Z)  inv.op = MI_T2_BR_NZ;
                         else                            inv.ops[2].u.cond = pir_asm_invert_cond(inv.ops[2].u.cond);
                         inv.ops[tgt_idx].u.block_id = alt_bid;
+                        ctx->cur_post_max_bytes = 0u;
                         ok = encode_inst(ctx, mf, &inv);
                     }
-                    ctx->r12_valid = false;
+                    t2_inv_r12(ctx);
                     skip[nxt] = 1u;
                     continue;
                 }
@@ -3269,9 +3494,11 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                     else if (inv.op == MI_T2_BR_Z)  inv.op = MI_T2_BR_NZ;
                     else                            inv.ops[2].u.cond = pir_asm_invert_cond(inv.ops[2].u.cond);
                     inv.ops[tgt_idx].u.block_id = alt_bid;
+                    ctx->cur_post_max_bytes = 4u;
                     ok = encode_inst(ctx, mf, &inv);
-                    enc_b_block(ctx, t_blk);
-                    ctx->r12_valid = false;
+                    ctx->cur_post_max_bytes = 0u;
+                    enc_b_block(ctx, mf, t_blk);
+                    t2_inv_r12(ctx);
                     skip[nxt] = 1u;
                     continue;
                 }
@@ -3283,15 +3510,39 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                 continue;
             }
 
+            if (ins->op == MI_T2_B || ins->op == MI_T2_BC || ins->op == MI_T2_BCI ||
+                ins->op == MI_T2_TST_BR || ins->op == MI_T2_FBC ||
+                ins->op == MI_T2_BR_Z || ins->op == MI_T2_BR_NZ) {
+                ctx->cur_post_max_bytes = t2_remaining_blk_max_bytes(mf, blk, j, skip);
+            } else {
+                ctx->cur_post_max_bytes = 0u;
+            }
+
             bool keep_r12 = t2_common_preserves_r12(ins);
-            bool def_r12  = (ins->op_count >= 1u && ins->ops[0].kind == MOP_PREG &&
-                             ins->ops[0].is_def && ins->ops[0].u.preg == T2_R12);
+            bool def_r12  = false;
+            bool def_sp   = (ins->op == MI_T2_ADJ_SP || ins->op == MI_T2_PUSH || ins->op == MI_T2_POP ||
+                             ins->op == MI_T2_VPUSH || ins->op == MI_T2_VPOP);
+            for (uint8_t dk = 0u; dk < ins->op_count; ++dk) {
+                if (ins->ops[dk].kind == MOP_PREG && ins->ops[dk].is_def) {
+                    if (ins->ops[dk].u.preg == T2_R12) def_r12 = true;
+                    if (ins->ops[dk].u.preg == T2_SP)  def_sp  = true;
+                }
+            }
+            bool is_r12_sp_addi = (ins->op == MI_T2_ADDI && ins->aux_id == 0u &&
+                                   ins->op_count >= 3u &&
+                                   ins->ops[0].kind == MOP_PREG && ins->ops[0].u.preg == T2_R12 &&
+                                   ins->ops[1].kind == MOP_PREG && ins->ops[1].u.preg == T2_SP &&
+                                   ins->ops[2].kind == MOP_IMM);
             ok = encode_inst(ctx, mf, ins);
-            if (def_r12 && ins->op != MI_T2_LI) {
-                ctx->r12_valid = false;
-            } else if (!keep_r12 && ins->op != MI_T2_LI && ins->op != MI_T2_LOAD_IMM_FP &&
+            if (def_sp) {
+                ctx->r12_sp_valid = false;
+            }
+            if (def_r12 && ins->op != MI_T2_LI && !is_r12_sp_addi) {
+                t2_inv_r12(ctx);
+            } else if (!keep_r12 && ins->op != MI_T2_LI && !is_r12_sp_addi &&
+                       ins->op != MI_T2_LOAD_IMM_FP &&
                        ins->op != MI_T2_ANDI && ins->op != MI_T2_ORI && ins->op != MI_T2_XORI) {
-                ctx->r12_valid = false;
+                t2_inv_r12(ctx);
             }
         }
 
@@ -3323,6 +3574,45 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
             uint16_t hw1 = 0u, hw2 = 0u;
             make_bcc_w(fx->cond, (int32_t)delta, &hw1, &hw2);
             patch32_t2(ctx, fx->sec_idx, fx->pos, hw1, hw2);
+        } else if (fx->kind == T2_FIX_B11) {
+            int64_t delta = (int64_t)dst - (int64_t)(fx->pos + 4u);
+            if (delta == -2) {
+                pir_obj_patch_u16_le(ctx->base.obj, fx->sec_idx, fx->pos, 0xBF00u); /* nop */
+            } else if (delta < -2048 || delta > 2046 || (delta & 1) != 0) {
+                ok = false;
+                break;
+            } else {
+                uint16_t hw = (uint16_t)(0xE000u | (((uint32_t)(int32_t)delta >> 1u) & 0x7FFu));
+                pir_obj_patch_u16_le(ctx->base.obj, fx->sec_idx, fx->pos, hw);
+            }
+        } else if (fx->kind == T2_FIX_B8) {
+            int64_t delta = (int64_t)dst - (int64_t)(fx->pos + 4u);
+            if (delta == -2) {
+                pir_obj_patch_u16_le(ctx->base.obj, fx->sec_idx, fx->pos, 0xBF00u); /* nop */
+            } else if (delta < -256 || delta > 254 || (delta & 1) != 0) {
+                ok = false;
+                break;
+            } else {
+                uint16_t hw = (uint16_t)(0xD000u | ((fx->cond & 0xFu) << 8u) |
+                                         (((uint32_t)(int32_t)delta >> 1u) & 0xFFu));
+                pir_obj_patch_u16_le(ctx->base.obj, fx->sec_idx, fx->pos, hw);
+            }
+        } else if (fx->kind == T2_FIX_CBZ) {
+            int64_t delta = (int64_t)dst - (int64_t)(fx->pos + 4u);
+            if (delta == -2) {
+                pir_obj_patch_u16_le(ctx->base.obj, fx->sec_idx, fx->pos, 0xBF00u); /* nop */
+            } else if (delta < 0 || delta > 126 || (delta & 1) != 0) {
+                ok = false;
+                break;
+            } else {
+                const uint8_t *p = ctx->base.obj->secs[fx->sec_idx].data + fx->pos;
+                uint16_t orig = (uint16_t)((uint16_t)p[0] | (uint16_t)((uint16_t)p[1] << 8u));
+                uint32_t imm6 = (uint32_t)delta >> 1u;
+                uint32_t ibit = (imm6 >> 5u) & 1u;
+                uint32_t imm5 = imm6 & 0x1Fu;
+                uint16_t patched = (uint16_t)((orig & 0xFD07u) | (ibit << 9u) | (imm5 << 3u));
+                pir_obj_patch_u16_le(ctx->base.obj, fx->sec_idx, fx->pos, patched);
+            }
         } else if (fx->kind == T2_FIX_TBB_ENTRY) {
             if (dst < fx->jt_base || ((dst - fx->jt_base) & 1u) != 0u ||
                 ((dst - fx->jt_base) >> 1u) > 255u) {
@@ -3353,6 +3643,7 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
 
     pir_obj_set_sym_size(ctx->base.obj, fn_sym, cur_pos(ctx) - fn_start);
 
+    ctx->blk_off   = NULL;
     free(blk_off);
     ctx->blk_redir = NULL;
     ctx->blk_skip  = NULL;

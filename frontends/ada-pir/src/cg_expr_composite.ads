@@ -31,11 +31,19 @@ package Cg_Expr_Composite is
       No_Alias     : Boolean := False);
 
    procedure Emit_Default_Init
-     (Ctx            : Context;
-      Dst_Ptr        : String;
-      Dst_Type       : TREE;
-      Activate_Tasks : Boolean := False;
-      Max_Align      : Natural := 8);
+     (Ctx                 : Context;
+      Dst_Ptr             : String;
+      Dst_Type            : TREE;
+      Activate_Tasks      : Boolean := False;
+      Max_Align           : Natural := 8;
+      Allow_Stack_Dyn_Arr : Boolean := False);
+
+   -- Single-block heap allocation for `new Disc_Rec(Discs)` with top-level dynamic constrained array fields
+   procedure Try_Emit_Single_Block_Rec_Alloc
+     (Ctx     : Context;
+      Alloc_T : TREE;
+      Out_Ptr : out Unbounded_String;
+      Handled : out Boolean);
 
    function Find_Enum_Rep_Type (Ctx : Context; T : TREE) return TREE;
    function Enum_Rep_Has_Negative (BT : TREE) return Boolean;

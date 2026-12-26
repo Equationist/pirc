@@ -14,6 +14,8 @@ package Cg_Expr_Checks is
 
    function Format_U64_Imm_For_Pir (Val : Unsigned_64) return String;
 
+   procedure Parse_Static_I64 (S : String; Ok : out Boolean; Val : out Integer_64);
+
    procedure Emit_Always_Raise
      (Ctx    : Context;
       Tag    : String := "";

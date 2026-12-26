@@ -7,12 +7,12 @@
  * Descriptor-Driven Post-RA Intra-Block Latency List Scheduler for In-Order
  * and Multi-Issue RISC/Mainframe Cores.
  *
- * Targets: Thumb-2, ARM32, RV32, RV32EC, RV64, LoongArch64, MIPS32, MIPS64,
- *          PPC32, PPC64, SPARC32, SPARC64, s390x, Xtensa.
+ * Targets: Thumb-1, Thumb-2, ARM32, RV32, RV32EC, RV64, LoongArch64, MIPS32,
+ *          MIPS64, PPC32, PPC64, SPARC32, SPARC64, s390x, Xtensa.
  * Runs right after frame lowering (identically for ASM and direct-obj emission),
  * reordering maximal barrier-free regions to hide load-use, multiply, and
- * floating-point pipeline latencies, with optional caller/window-saved scratch
- * anti-dependency (WAR/WAW) renaming.
+ * floating-point pipeline latencies, with optional caller/window-saved GP and
+ * scalar FP scratch anti-dependency (WAR/WAW) renaming.
  */
 
 #include "backend/backend.h"
@@ -51,6 +51,12 @@ typedef struct {
     uint64_t       call_clobber_gp_mask;  /* GP regs clobbered by calls */
     uint64_t       rename_gp_mask;        /* All valid GP register bits for this arch */
     uint64_t       no_rename_mask;        /* Special/reserved GP regs never renamed away */
+    uint64_t       rename_fp_cand_mask;   /* Caller-saved FP regs safe for WAR/WAW renaming (bits 32..63) */
+    uint64_t       prime_rename_fp_mask;  /* Compact/compressed FP subset preferred on tie-breaks */
+    uint64_t       call_arg_fp_mask;      /* FP regs conservatively used by calls (bits 32..63) */
+    uint64_t       ret_fp_mask;           /* FP regs conservatively live-out at exit blocks (bits 32..63) */
+    uint64_t       call_clobber_fp_mask;  /* FP regs clobbered by calls (bits 32..63) */
+    uint64_t       rename_fp_mask;        /* All valid FP register bits for this arch (bits 32..63) */
 } SchedArchDesc;
 
 /* =========================================================================
@@ -881,6 +887,11 @@ static bool sched_analyze_xtensa(const MInst *ins, const PirTargetSpec *target, 
 #define T2_CALL_CLOB_MASK      (SCHED_RANGE(T2_R0, T2_R3) | SCHED_BIT(12u) | SCHED_BIT(T2_LR))
 #define T2_NO_RENAME_MASK      (SCHED_BIT(10u) | SCHED_BIT(11u) | SCHED_BIT(12u) | \
                                 SCHED_BIT(T2_SP) | SCHED_BIT(T2_LR) | SCHED_BIT(T2_PC))
+#define T2_FP_RENAME_CAND_MASK SCHED_RANGE(32u, 47u) /* s0..s15 caller-saved */
+#define T2_FP_CALL_ARG_MASK    SCHED_RANGE(32u, 47u) /* s0..s15 */
+#define T2_FP_RET_MASK         SCHED_RANGE(32u, 39u) /* s0..s7 (d0..d3, incl. HFA) */
+#define T2_FP_CALL_CLOB_MASK   SCHED_RANGE(32u, 47u) /* s0..s15 */
+#define SCHED_FP_ALL_MASK      (UINT64_C(0xFFFFFFFF) << 32u)
 
 #define RV_RENAME_CAND_MASK \
     (SCHED_RANGE(RV32_A0, RV32_A7) | SCHED_RANGE(RV32_T0, RV32_T2) | SCHED_RANGE(RV32_T3, RV32_T6))
@@ -893,6 +904,13 @@ static bool sched_analyze_xtensa(const MInst *ins, const PirTargetSpec *target, 
 #define RV_NO_RENAME_MASK \
     (SCHED_BIT(RV32_ZERO) | SCHED_BIT(RV32_RA) | SCHED_BIT(RV32_SP) | \
      SCHED_BIT(RV32_GP_REG) | SCHED_BIT(RV32_TP) | SCHED_BIT(RV32_S0))
+#define RV_FP_RENAME_CAND_MASK \
+    (SCHED_RANGE(RV32_FP(0u), RV32_FP(7u)) | SCHED_RANGE(RV32_FP(10u), RV32_FP(17u)) | \
+     SCHED_RANGE(RV32_FP(28u), RV32_FP(31u)))
+#define RV_FP_PRIME_RENAME_MASK SCHED_RANGE(RV32_FP(10u), RV32_FP(15u))
+#define RV_FP_CALL_ARG_MASK     SCHED_RANGE(RV32_FP(10u), RV32_FP(17u))
+#define RV_FP_RET_MASK          SCHED_RANGE(RV32_FP(10u), RV32_FP(11u))
+#define RV_FP_CALL_CLOB_MASK    RV_FP_RENAME_CAND_MASK
 
 #define RV32EC_RENAME_CAND_MASK (SCHED_RANGE(RV32_A0, RV32_A5) | SCHED_RANGE(RV32_T0, RV32_T2))
 #define RV32EC_CALL_ARG_MASK    SCHED_RANGE(RV32_A0, RV32_A5)
@@ -946,46 +964,63 @@ static bool sched_analyze_xtensa(const MInst *ins, const PirTargetSpec *target, 
 static const SchedArchDesc SCHED_ARCH_TABLE[] = {
     { PIR_ARCH_THUMB2,      sched_analyze_t2,     true,
       T2_RENAME_CAND_MASK, T2_RENAME_CAND_MASK, T2_CALL_ARG_MASK, T2_RET_MASK, T2_CALL_CLOB_MASK,
-      UINT64_C(0xFFFF), T2_NO_RENAME_MASK },
+      UINT64_C(0xFFFF), T2_NO_RENAME_MASK,
+      T2_FP_RENAME_CAND_MASK, 0u, T2_FP_CALL_ARG_MASK, T2_FP_RET_MASK, T2_FP_CALL_CLOB_MASK,
+      SCHED_FP_ALL_MASK },
     { PIR_ARCH_ARM32,       sched_analyze_t2,     false,
       T2_RENAME_CAND_MASK, 0u, T2_CALL_ARG_MASK, T2_RET_MASK, T2_CALL_CLOB_MASK,
-      UINT64_C(0xFFFF), T2_NO_RENAME_MASK },
+      UINT64_C(0xFFFF), T2_NO_RENAME_MASK,
+      0u, 0u, 0u, 0u, 0u, 0u },
     { PIR_ARCH_RV32,        sched_analyze_rv,     false,
       RV_RENAME_CAND_MASK, RV_PRIME_RENAME_MASK, RV_CALL_ARG_MASK, RV_RET_MASK, RV_CALL_CLOB_MASK,
-      UINT64_C(0xFFFFFFFF), RV_NO_RENAME_MASK },
+      UINT64_C(0xFFFFFFFF), RV_NO_RENAME_MASK,
+      RV_FP_RENAME_CAND_MASK, RV_FP_PRIME_RENAME_MASK, RV_FP_CALL_ARG_MASK, RV_FP_RET_MASK,
+      RV_FP_CALL_CLOB_MASK, SCHED_FP_ALL_MASK },
     { PIR_ARCH_RV32EC,      sched_analyze_rv,     false,
       RV32EC_RENAME_CAND_MASK, RV_PRIME_RENAME_MASK, RV32EC_CALL_ARG_MASK, RV_RET_MASK, RV32EC_CALL_CLOB_MASK,
-      UINT64_C(0xFFFF), RV_NO_RENAME_MASK },
+      UINT64_C(0xFFFF), RV_NO_RENAME_MASK,
+      0u, 0u, 0u, 0u, 0u, 0u },
     { PIR_ARCH_RV64,        sched_analyze_rv,     false,
       RV_RENAME_CAND_MASK, RV_PRIME_RENAME_MASK, RV_CALL_ARG_MASK, RV_RET_MASK, RV_CALL_CLOB_MASK,
-      UINT64_C(0xFFFFFFFF), RV_NO_RENAME_MASK },
+      UINT64_C(0xFFFFFFFF), RV_NO_RENAME_MASK,
+      RV_FP_RENAME_CAND_MASK, RV_FP_PRIME_RENAME_MASK, RV_FP_CALL_ARG_MASK, RV_FP_RET_MASK,
+      RV_FP_CALL_CLOB_MASK, SCHED_FP_ALL_MASK },
     { PIR_ARCH_LOONGARCH64, sched_analyze_rv,     false,
       RV_RENAME_CAND_MASK, 0u, RV_CALL_ARG_MASK, RV_RET_MASK, RV_CALL_CLOB_MASK,
-      UINT64_C(0xFFFFFFFF), RV_NO_RENAME_MASK },
+      UINT64_C(0xFFFFFFFF), RV_NO_RENAME_MASK,
+      0u, 0u, 0u, 0u, 0u, 0u },
     { PIR_ARCH_MIPS32,      sched_analyze_mips,   false,
       MIPS_RENAME_CAND_MASK, 0u, MIPS32_CALL_ARG_MASK, MIPS_RET_MASK, MIPS_CALL_CLOB_MASK,
-      UINT64_C(0xFFFFFFFF), MIPS_NO_RENAME_MASK },
+      UINT64_C(0xFFFFFFFF), MIPS_NO_RENAME_MASK,
+      0u, 0u, 0u, 0u, 0u, 0u },
     { PIR_ARCH_MIPS64,      sched_analyze_mips,   false,
       MIPS_RENAME_CAND_MASK, 0u, MIPS64_CALL_ARG_MASK, MIPS_RET_MASK, MIPS_CALL_CLOB_MASK,
-      UINT64_C(0xFFFFFFFF), MIPS_NO_RENAME_MASK },
+      UINT64_C(0xFFFFFFFF), MIPS_NO_RENAME_MASK,
+      0u, 0u, 0u, 0u, 0u, 0u },
     { PIR_ARCH_PPC32,       sched_analyze_ppc,    false,
       PPC_RENAME_CAND_MASK, 0u, PPC_CALL_ARG_MASK, PPC_RET_MASK, PPC_CALL_CLOB_MASK,
-      UINT64_C(0xFFFFFFFF), PPC_NO_RENAME_MASK },
+      UINT64_C(0xFFFFFFFF), PPC_NO_RENAME_MASK,
+      0u, 0u, 0u, 0u, 0u, 0u },
     { PIR_ARCH_PPC64,       sched_analyze_ppc,    false,
       PPC_RENAME_CAND_MASK, 0u, PPC_CALL_ARG_MASK, PPC_RET_MASK, PPC_CALL_CLOB_MASK,
-      UINT64_C(0xFFFFFFFF), PPC_NO_RENAME_MASK },
+      UINT64_C(0xFFFFFFFF), PPC_NO_RENAME_MASK,
+      0u, 0u, 0u, 0u, 0u, 0u },
     { PIR_ARCH_SPARC32,     sched_analyze_sparc,  false,
       SPARC_RENAME_CAND_MASK, 0u, SPARC_CALL_ARG_MASK, SPARC_RET_MASK, SPARC_CALL_CLOB_MASK,
-      UINT64_C(0xFFFFFFFF), SPARC_NO_RENAME_MASK },
+      UINT64_C(0xFFFFFFFF), SPARC_NO_RENAME_MASK,
+      0u, 0u, 0u, 0u, 0u, 0u },
     { PIR_ARCH_SPARC64,     sched_analyze_sparc,  false,
       SPARC_RENAME_CAND_MASK, 0u, SPARC_CALL_ARG_MASK, SPARC_RET_MASK, SPARC_CALL_CLOB_MASK,
-      UINT64_C(0xFFFFFFFF), SPARC_NO_RENAME_MASK },
+      UINT64_C(0xFFFFFFFF), SPARC_NO_RENAME_MASK,
+      0u, 0u, 0u, 0u, 0u, 0u },
     { PIR_ARCH_S390X,       sched_analyze_s390x,  false,
       S390_RENAME_CAND_MASK, 0u, S390_CALL_ARG_MASK, S390_RET_MASK, S390_CALL_CLOB_MASK,
-      UINT64_C(0xFFFF), S390_NO_RENAME_MASK },
+      UINT64_C(0xFFFF), S390_NO_RENAME_MASK,
+      0u, 0u, 0u, 0u, 0u, 0u },
     { PIR_ARCH_XTENSA,      sched_analyze_xtensa, false,
       XT_RENAME_CAND_MASK, 0u, XT_CALL_ARG_MASK, XT_RET_MASK, XT_CALL_CLOB_MASK,
-      UINT64_C(0xFFFF), XT_NO_RENAME_MASK },
+      UINT64_C(0xFFFF), XT_NO_RENAME_MASK,
+      0u, 0u, 0u, 0u, 0u, 0u },
 };
 
 static const SchedArchDesc *sched_find_desc(PirArch arch) {
@@ -1021,10 +1056,13 @@ static bool sched_mem_disjoint(const SchedNode *ni, const SchedNode *nj,
     return (a1 <= b0) || (b1 <= a0);
 }
 
-/* Memory-clustering affinity score when cluster_mem is enabled:
- *   2 = adjacent 32-bit same-base, same-kind [base, #off +/- 4] pair (feeds Thumb-2
+/* Memory-clustering affinity score when cluster_mem is enabled (Cortex-M4F):
+ *   3 = adjacent 32-bit same-base, same-kind [base, #off +/- 4] pair (feeds Thumb-2
  *       LDRD/STRD fusion and 1-cycle pipelined Cortex-M4 LSU bursts)
- *   1 = any back-to-back load/store (feeds 1-cycle pipelined Cortex-M4 LSU bursts)
+ *   2 = any back-to-back same-kind load-after-load or store-after-store (even with
+ *       different base regs: ldr/ldrb/ldrh/vldr -> ldr/ldrb/ldrh/vldr pipelines at
+ *       1 cycle on Cortex-M4F and launches independent load chains early)
+ *   1 = mixed back-to-back load/store (still pipelines at 1 cycle on Cortex-M4F LSU)
  *   0 = non-memory or unrelated */
 static uint8_t sched_mem_cluster_score(const MInst *insts, const SchedNode *nodes,
                                        uint32_t prev_idx, uint32_t cur_idx) {
@@ -1059,9 +1097,12 @@ static uint8_t sched_mem_cluster_score(const MInst *insts, const SchedNode *node
                         }
                     }
                 }
-                if (pair_ok) return 2u;
+                if (pair_ok) return 3u;
             }
         }
+    }
+    if (pn->is_load == cn->is_load && pn->is_store == cn->is_store) {
+        return 2u;
     }
     return 1u;
 }
@@ -1089,9 +1130,12 @@ static void sched_region(MInst *insts, const SchedNode *nodes, uint32_t n, bool 
             uint8_t edge = 0u; /* stored as latency + 1 */
             if ((nodes[i].def_mask & nodes[j].use_mask) != 0u) {
                 uint8_t e = (uint8_t)(nodes[i].lat + 1u);
-                if (cluster_mem && nodes[i].is_load &&
-                    (nodes[i].def_mask & nodes[j].addr_use_mask) != 0u && e < 3u) {
-                    e = 3u; /* Cortex-M4 AGU load-use hazard: separate by >=1 op */
+                if (cluster_mem && nodes[i].is_load) {
+                    if ((nodes[i].def_mask & nodes[j].addr_use_mask) != 0u) {
+                        if (e < 3u) e = 3u; /* Cortex-M4 AGU load-use hazard: separate by >=1 op */
+                    } else if (nodes[j].is_store) {
+                        e = 2u; /* Cortex-M4 LSU forwards load data to back-to-back STR (1 cyc) */
+                    }
                 }
                 if (e > edge) edge = e;
             }
@@ -1193,38 +1237,96 @@ static void sched_region(MInst *insts, const SchedNode *nodes, uint32_t n, bool 
     memcpy(insts, tmp, (size_t)n * sizeof(MInst));
 }
 
-/* Conservative single-instruction GP use/def masks over rename_gp_mask. */
-static void sched_inst_gp_use_def(const MInst *ins, const PirTargetSpec *target,
-                                  const SchedArchDesc *desc,
-                                  uint64_t *out_use, uint64_t *out_def) {
+static bool sched_mfunc_uses_rvv(const MFunc *mf) {
+    if (!mf || !mf->target || mf->target->arch != PIR_ARCH_RV64) return false;
+    for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
+        const MBlock *blk = &mf->blocks.data[b];
+        for (uint32_t k = 0u; k < blk->insts.len; ++k) {
+            MOpcode op = blk->insts.data[k].op;
+            if (op >= MI_VEC_LD && op <= MI_VEC_ABI_COPY) return true;
+        }
+    }
+    return false;
+}
+
+static uint64_t sched_active_fp_mask(const MFunc *mf, const SchedArchDesc *desc) {
+    if (desc->rename_fp_cand_mask == 0u || !mf || !mf->target || !mf->target->caps.has_hw_fp) {
+        return 0u;
+    }
+    /* On RV64 with RVV, v0..v31 share MREG_CLASS_FP physical numbers with f0..f31;
+     * restrict scalar FP renaming to functions without RVV vector instructions. */
+    if (desc->arch == PIR_ARCH_RV64 && sched_mfunc_uses_rvv(mf)) {
+        return 0u;
+    }
+    return desc->rename_fp_mask;
+}
+
+static bool sched_inst_is_any_call(const MInst *ins) {
+    return ins->is_call ||
+           ins->op == MI_T2_CALL || ins->op == MI_T2_CALL_IND ||
+           ins->op == MI_RV32_CALL || ins->op == MI_RV32_CALL_IND;
+}
+
+/* Conservative single-instruction GP (bits 0..31) + FP (bits 32..63) use/def masks. */
+static void sched_inst_use_def(const MInst *ins, const PirTargetSpec *target,
+                               const SchedArchDesc *desc, uint64_t fp_mask,
+                               uint64_t *out_use, uint64_t *out_def) {
+    uint64_t track_mask = desc->rename_gp_mask | fp_mask;
     uint64_t use = 0u, def = 0u;
     SchedNode nd;
     if (desc->analyze(ins, target, &nd)) {
-        use = nd.use_mask & desc->rename_gp_mask;
-        def = nd.def_mask & desc->rename_gp_mask;
+        use = nd.use_mask & track_mask;
+        def = nd.def_mask & track_mask;
     } else {
+        if (fp_mask != 0u && desc->arch == PIR_ARCH_THUMB2) {
+            if (ins->op == MI_T2_VPUSH && ins->op_count >= 2u &&
+                ins->ops[0].kind == MOP_IMM && ins->ops[1].kind == MOP_IMM) {
+                uint32_t first = (uint32_t)ins->ops[0].u.imm;
+                uint32_t cnt   = (uint32_t)ins->ops[1].u.imm;
+                for (uint32_t q = 0u; q < cnt && first + q < 16u; ++q) {
+                    use |= (UINT64_C(3) << (32u + 2u * (first + q))) & fp_mask;
+                }
+            } else if (ins->op == MI_T2_VPOP && ins->op_count >= 2u &&
+                       ins->ops[0].kind == MOP_IMM && ins->ops[1].kind == MOP_IMM) {
+                uint32_t first = (uint32_t)ins->ops[0].u.imm;
+                uint32_t cnt   = (uint32_t)ins->ops[1].u.imm;
+                for (uint32_t q = 0u; q < cnt && first + q < 16u; ++q) {
+                    def |= (UINT64_C(3) << (32u + 2u * (first + q))) & fp_mask;
+                }
+            }
+        }
+        if (mopcode_is_trap(ins->op)) {
+            use |= track_mask;
+        }
         for (uint8_t m = 0u; m < ins->op_count; ++m) {
-            if (ins->ops[m].kind != MOP_PREG) continue;
+            if (ins->ops[m].kind != MOP_PREG || !ins->ops[m].is_use) continue;
             MPReg r = ins->ops[m].u.preg;
             if (r >= 64u) continue;
-            uint64_t bbit = UINT64_C(1) << r;
-            if ((bbit & desc->rename_gp_mask) == 0u) continue;
-            if (ins->ops[m].is_use) use |= bbit;
+            if (desc->arch == PIR_ARCH_THUMB2 && r >= 32u) {
+                if (fp_mask != 0u) {
+                    use |= sched_t2_reg_bit(r, true) & fp_mask;
+                }
+            } else {
+                uint64_t bbit = UINT64_C(1) << r;
+                if ((bbit & track_mask) != 0u) use |= bbit;
+            }
         }
-        if (ins->is_call) {
-            def |= desc->call_clobber_gp_mask & desc->rename_gp_mask;
-            use |= desc->call_arg_gp_mask & desc->rename_gp_mask;
+        if (sched_inst_is_any_call(ins)) {
+            def |= (desc->call_clobber_gp_mask & desc->rename_gp_mask) |
+                   (desc->call_clobber_fp_mask & fp_mask);
+            use |= (desc->call_arg_gp_mask & desc->rename_gp_mask) |
+                   (desc->call_arg_fp_mask & fp_mask);
         }
     }
     *out_use = use;
     *out_def = def;
 }
 
-/* Conservative single-instruction backward GP liveness step over rename_gp_mask. */
-static uint64_t sched_step_gp_live_back(const MInst *ins, const PirTargetSpec *target,
-                                        const SchedArchDesc *desc, uint64_t live) {
+/* Conservative single-instruction backward GP + FP liveness step. */
+static uint64_t sched_step_live_back(const MInst *ins, const PirTargetSpec *target,
+                                     const SchedArchDesc *desc, uint64_t fp_mask, uint64_t live) {
     uint64_t use = 0u, def = 0u;
-    sched_inst_gp_use_def(ins, target, desc, &use, &def);
+    sched_inst_use_def(ins, target, desc, fp_mask, &use, &def);
     return (live & ~def) | use;
 }
 
@@ -1243,14 +1345,16 @@ static bool sched_inst_has_cf(const MInst *ins) {
     return false;
 }
 
-/* Live GP registers required by control-flow targets of instruction `ins`
+/* Live GP + FP registers required by control-flow targets of instruction `ins`
  * (branch target blocks, jump-table targets, or function return values). */
 static uint64_t sched_inst_branch_live_out(const MFunc *mf, const SchedArchDesc *desc,
-                                           const MInst *ins, const uint64_t *live_in) {
+                                           uint64_t fp_mask, const MInst *ins,
+                                           const uint64_t *live_in) {
     uint32_t nb = mf->blocks.len;
     uint64_t lo = 0u;
     if (sched_inst_is_ret(ins)) {
-        lo |= (desc->ret_gp_mask & desc->rename_gp_mask);
+        lo |= (desc->ret_gp_mask & desc->rename_gp_mask) |
+              (desc->ret_fp_mask & fp_mask);
     }
     for (uint8_t m = 0u; m < ins->op_count; ++m) {
         if (ins->ops[m].kind == MOP_BLOCK) {
@@ -1270,7 +1374,7 @@ static uint64_t sched_inst_branch_live_out(const MFunc *mf, const SchedArchDesc 
     return lo;
 }
 
-/* Fallthrough GP liveness at the end of block b (0 if block ends in an unconditional
+/* Fallthrough GP + FP liveness at the end of block b (0 if block ends in an unconditional
  * terminator; otherwise live_in[b + 1]). */
 static uint64_t sched_block_fallthrough_live_out(const MFunc *mf, uint32_t b,
                                                  const uint64_t *live_in) {
@@ -1289,11 +1393,11 @@ static uint64_t sched_block_fallthrough_live_out(const MFunc *mf, uint32_t b,
            ? 0u : live_in[b + 1u];
 }
 
-/* Exact conservative backward dataflow for GP liveness across MFunc blocks,
+/* Exact conservative backward dataflow for GP + FP liveness across MFunc blocks,
  * honoring mid-block conditional branches (e.g. post-RA switch tail-duplication)
  * directly at their instruction position so subsequent defs cannot kill live branch-out regs. */
-static void sched_compute_gp_liveness(const MFunc *mf, const SchedArchDesc *desc,
-                                      uint64_t *out_live_in) {
+static void sched_compute_liveness(const MFunc *mf, const SchedArchDesc *desc,
+                                   uint64_t fp_mask, uint64_t *out_live_in) {
     uint32_t nb = mf->blocks.len;
     if (nb == 0u) return;
 
@@ -1319,7 +1423,7 @@ static void sched_compute_gp_liveness(const MFunc *mf, const SchedArchDesc *desc
                 first_cf = k;
             }
             uint64_t iu = 0u, id = 0u;
-            sched_inst_gp_use_def(ins, mf->target, desc, &iu, &id);
+            sched_inst_use_def(ins, mf->target, desc, fp_mask, &iu, &id);
             use  = (use & ~id) | iu;
             def |= id;
         }
@@ -1343,7 +1447,7 @@ static void sched_compute_gp_liveness(const MFunc *mf, const SchedArchDesc *desc
                 for (uint32_t k = blk_cf_start[b]; k < blk->insts.len; ++k) {
                     const MInst *ins = &blk->insts.data[k];
                     if (ins->op != MI_NOP) {
-                        lo |= sched_inst_branch_live_out(mf, desc, ins, out_live_in);
+                        lo |= sched_inst_branch_live_out(mf, desc, fp_mask, ins, out_live_in);
                     }
                 }
                 live = (lo & ~blk_def[b]) | blk_use[b];
@@ -1352,8 +1456,8 @@ static void sched_compute_gp_liveness(const MFunc *mf, const SchedArchDesc *desc
                 for (uint32_t k = blk->insts.len; k-- > 0u; ) {
                     const MInst *ins = &blk->insts.data[k];
                     if (ins->op == MI_NOP) continue;
-                    live |= sched_inst_branch_live_out(mf, desc, ins, out_live_in);
-                    live  = sched_step_gp_live_back(ins, mf->target, desc, live);
+                    live |= sched_inst_branch_live_out(mf, desc, fp_mask, ins, out_live_in);
+                    live  = sched_step_live_back(ins, mf->target, desc, fp_mask, live);
                 }
             }
             if (live != out_live_in[b]) {
@@ -1546,6 +1650,191 @@ static void sched_rename_anti_deps(MInst *insts, SchedNode *nodes, uint32_t n,
     }
 }
 
+static MPReg sched_fp_bit_to_preg(PirArch arch, uint32_t idx) {
+    if (arch == PIR_ARCH_THUMB2) {
+        return (MPReg)(((idx & 1u) != 0u) ? (48u + (idx >> 1u)) : (32u + (idx >> 1u)));
+    }
+    return (MPReg)(32u + idx);
+}
+
+static bool sched_t2_fp_inst_forbids_rename(const MInst *ins) {
+    if (ins->width == 8u) return true;
+    switch ((unsigned)ins->op) {
+        case MI_T2_FCVT_F2F:
+        case MI_T2_VMOV_G2D:
+        case MI_T2_VMOV_D2G:
+        case MI_T2_PACK_S2:
+        case MI_T2_UNPACK_S:
+        case MI_T2_VPUSH:
+        case MI_T2_VPOP:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/* Post-RA intra-region scalar FP anti-dependency (WAR/WAW) renaming using caller-saved
+ * FP registers provably untouched in the region and dead after the region:
+ *   - RV32F / RV64D (non-RVV): f0..f7, f10..f17, f28..f31
+ *   - Thumb-2 (Cortex-M4F): single-precision s0..s15 only (never d* pairs) */
+static void sched_rename_fp_anti_deps(MInst *insts, SchedNode *nodes, uint32_t n,
+                                      const SchedArchDesc *desc, const PirTargetSpec *target,
+                                      uint64_t fp_mask, uint64_t live_after_region) {
+    if (fp_mask == 0u || desc->rename_fp_cand_mask == 0u || n < 4u) return;
+
+    uint64_t region_touched = 0u;
+    for (uint32_t k = 0u; k < n; ++k) {
+        region_touched |= (nodes[k].def_mask | nodes[k].use_mask);
+    }
+
+    uint64_t avail_mask = (desc->rename_fp_cand_mask & fp_mask) &
+                          ~region_touched & ~live_after_region;
+    if (avail_mask == 0u) return;
+
+    /* Order candidate FP indices (0..31 -> bits 32..63) deterministically. */
+    uint8_t  cands[32];
+    uint32_t ncands = 0u;
+    uint64_t prime_mask = desc->prime_rename_fp_mask;
+    if ((desc->arch == PIR_ARCH_RV32 || desc->arch == PIR_ARCH_RV64) &&
+        target && !target->caps.has_rvc) {
+        prime_mask = 0u;
+    }
+    uint64_t prime_avail = avail_mask & prime_mask;
+    for (uint32_t idx = 0u; idx < 32u; ++idx) {
+        if ((prime_avail & (UINT64_C(1) << (32u + idx))) != 0u) cands[ncands++] = (uint8_t)idx;
+    }
+    uint64_t rest_avail = avail_mask & ~prime_avail;
+    for (uint32_t idx = 0u; idx < 32u; ++idx) {
+        if ((rest_avail & (UINT64_C(1) << (32u + idx))) != 0u) cands[ncands++] = (uint8_t)idx;
+    }
+    if (ncands == 0u) return;
+
+    uint32_t busy_until[32];
+    uint32_t last_touch[32];
+    memset(busy_until, 0, sizeof(busy_until));
+    memset(last_touch, 0, sizeof(last_touch));
+
+    bool is_t2 = (desc->arch == PIR_ARCH_THUMB2);
+
+    for (uint32_t i = 0u; i < n; ++i) {
+        uint64_t dm = nodes[i].def_mask & fp_mask;
+        bool try_rename = (dm != 0u && (dm & (dm - 1u)) == 0u &&
+                           (nodes[i].use_mask & dm) == 0u &&
+                           (dm & avail_mask) == 0u &&
+                           (!is_t2 || !sched_t2_fp_inst_forbids_rename(&insts[i])));
+        if (try_rename) {
+            uint32_t orig_idx = 0u;
+            uint64_t tmp = dm >> 32u;
+            while ((tmp & 1u) == 0u) { tmp >>= 1u; orig_idx++; }
+            MPReg r = sched_fp_bit_to_preg(desc->arch, orig_idx);
+
+            uint32_t j = UINT32_MAX;
+            uint32_t last_use = 0u;
+            bool has_use = false;
+            for (uint32_t k = i + 1u; k < n; ++k) {
+                bool u = (nodes[k].use_mask & dm) != 0u;
+                bool d = (nodes[k].def_mask & dm) != 0u;
+                if (d && !u) {
+                    j = k;
+                    break;
+                }
+                if (u) {
+                    has_use = true;
+                    last_use = k;
+                }
+            }
+            if (j == UINT32_MAX && (live_after_region & dm) == 0u) {
+                j = n;
+            }
+
+            if (j != UINT32_MAX && has_use && (last_use - i) <= 12u) {
+                bool all_explicit = true;
+                for (uint32_t k = i; k <= last_use; ++k) {
+                    bool need_def = (nodes[k].def_mask & dm) != 0u;
+                    bool need_use = (nodes[k].use_mask & dm) != 0u;
+                    if (!need_def && !need_use) continue;
+                    if (is_t2 && sched_t2_fp_inst_forbids_rename(&insts[k])) {
+                        all_explicit = false;
+                        break;
+                    }
+                    bool got_def = false, got_use = false;
+                    uint64_t expl_fp_def_mask = 0u;
+                    for (uint8_t m = 0u; m < insts[k].op_count; ++m) {
+                        if (insts[k].ops[m].kind != MOP_PREG) continue;
+                        MPReg op_r = insts[k].ops[m].u.preg;
+                        if (insts[k].ops[m].is_def && op_r >= 32u && op_r < 64u) {
+                            expl_fp_def_mask |= is_t2 ? sched_t2_reg_bit(op_r, false)
+                                                      : (UINT64_C(1) << op_r);
+                        }
+                        if (op_r == r) {
+                            if (insts[k].ops[m].is_def) got_def = true;
+                            if (insts[k].ops[m].is_use) got_use = true;
+                        }
+                    }
+                    if ((need_def && !got_def) || (need_use && !got_use)) {
+                        all_explicit = false;
+                        break;
+                    }
+                    uint64_t k_fp_def = nodes[k].def_mask & fp_mask;
+                    if ((k_fp_def & ~expl_fp_def_mask) != 0u &&
+                        (k_fp_def & dm) != 0u &&
+                        (k_fp_def & (k_fp_def - 1u)) != 0u) {
+                        all_explicit = false;
+                        break;
+                    }
+                }
+
+                if (all_explicit) {
+                    uint32_t best_idx = orig_idx;
+                    uint32_t best_touch = last_touch[orig_idx];
+                    bool want_cand_on_tie = (j < n);
+                    if (want_cand_on_tie || best_touch > 0u) {
+                        for (uint32_t c = 0u; c < ncands; ++c) {
+                            uint32_t cidx = cands[c];
+                            if (busy_until[cidx] > i) continue;
+                            uint32_t ct = last_touch[cidx];
+                            if (ct < best_touch ||
+                                (ct == best_touch && best_idx == orig_idx && want_cand_on_tie)) {
+                                best_touch = ct;
+                                best_idx = cidx;
+                            }
+                        }
+                    }
+
+                    if (best_idx != orig_idx) {
+                        MPReg best_r = sched_fp_bit_to_preg(desc->arch, best_idx);
+                        uint64_t nbit = UINT64_C(1) << (32u + best_idx);
+                        for (uint32_t k = i; k <= last_use; ++k) {
+                            if (((nodes[k].def_mask | nodes[k].use_mask) & dm) == 0u) continue;
+                            for (uint8_t m = 0u; m < insts[k].op_count; ++m) {
+                                if (insts[k].ops[m].kind == MOP_PREG &&
+                                    insts[k].ops[m].u.preg == r) {
+                                    insts[k].ops[m].u.preg = best_r;
+                                }
+                            }
+                            if (nodes[k].def_mask & dm) {
+                                nodes[k].def_mask = (nodes[k].def_mask & ~dm) | nbit;
+                            }
+                            if (nodes[k].use_mask & dm) {
+                                nodes[k].use_mask = (nodes[k].use_mask & ~dm) | nbit;
+                            }
+                        }
+                        busy_until[best_idx] = last_use + 1u;
+                    }
+                }
+            }
+        }
+
+        uint64_t touched = ((nodes[i].def_mask | nodes[i].use_mask) & fp_mask) >> 32u;
+        for (uint32_t idx = 0u; idx < 32u && touched != 0u; ++idx) {
+            if ((touched & (UINT64_C(1) << idx)) != 0u) {
+                last_touch[idx] = i + 1u;
+                touched &= ~(UINT64_C(1) << idx);
+            }
+        }
+    }
+}
+
 void pir_sched_run(MFunc *mf) {
     if (!mf || !mf->target) return;
     const SchedArchDesc *desc = sched_find_desc(mf->target->arch);
@@ -1554,11 +1843,14 @@ void pir_sched_run(MFunc *mf) {
     uint32_t nb = mf->blocks.len;
     if (nb == 0u) return;
 
+    uint64_t fp_mask = sched_active_fp_mask(mf, desc);
+    bool do_rename = (desc->rename_cand_mask != 0u || fp_mask != 0u);
+
     uint64_t *live_in = NULL;
-    if (desc->rename_cand_mask != 0u) {
+    if (do_rename) {
         live_in = (uint64_t *)calloc(nb, sizeof(uint64_t));
         if (!live_in) abort();
-        sched_compute_gp_liveness(mf, desc, live_in);
+        sched_compute_liveness(mf, desc, fp_mask, live_in);
     }
 
     uint64_t *live_after_inst = NULL;
@@ -1582,8 +1874,8 @@ void pir_sched_run(MFunc *mf) {
             for (uint32_t k = ninst; k-- > 0u; ) {
                 const MInst *ins = &blk->insts.data[k];
                 if (ins->op != MI_NOP) {
-                    lv |= sched_inst_branch_live_out(mf, desc, ins, live_in);
-                    lv  = sched_step_gp_live_back(ins, mf->target, desc, lv);
+                    lv |= sched_inst_branch_live_out(mf, desc, fp_mask, ins, live_in);
+                    lv  = sched_step_live_back(ins, mf->target, desc, fp_mask, lv);
                 }
                 live_after_inst[k] = lv;
             }
@@ -1600,8 +1892,15 @@ void pir_sched_run(MFunc *mf) {
             }
             if (rlen >= 3u) {
                 if (live_in) {
-                    sched_rename_anti_deps(&blk->insts.data[i], nodes, rlen,
-                                           desc, mf->target, live_after_inst[i + rlen]);
+                    if (desc->rename_cand_mask != 0u) {
+                        sched_rename_anti_deps(&blk->insts.data[i], nodes, rlen,
+                                               desc, mf->target, live_after_inst[i + rlen]);
+                    }
+                    if (fp_mask != 0u) {
+                        sched_rename_fp_anti_deps(&blk->insts.data[i], nodes, rlen,
+                                                  desc, mf->target, fp_mask,
+                                                  live_after_inst[i + rlen]);
+                    }
                 }
                 sched_region(&blk->insts.data[i], nodes, rlen, desc->cluster_mem);
             }

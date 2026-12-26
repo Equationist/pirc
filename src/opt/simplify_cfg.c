@@ -5829,6 +5829,67 @@ static bool pu_op_depends_on_loop_hdr_param(const PirFunction *fn, const PirLoop
     return false;
 }
 
+static bool scfg_label_starts_with(const char *lbl, const char *pfx) {
+    if (!lbl) return false;
+    size_t n = strlen(pfx);
+    return strncmp(lbl, pfx, n) == 0;
+}
+
+static bool scfg_edge_is_vec_epilogue(const PirFunction *fn, PirBlockId src, PirBlockId dst) {
+    if (src >= fn->blocks.len) return false;
+    const PirBlock *sblk = &fn->blocks.data[src];
+    const char *lbl = sblk->label;
+    if (!lbl || sblk->insts.len == 0u) return false;
+    const PirInst *sterm = &fn->insts.data[sblk->insts.data[sblk->insts.len - 1u]];
+    if (scfg_label_starts_with(lbl, "vguard_") ||
+        scfg_label_starts_with(lbl, "valias_") ||
+        scfg_label_starts_with(lbl, "rv_guard_") ||
+        scfg_label_starts_with(lbl, "on_guard_")) {
+        /* Vectorizer guard false-edge falls back to the scalar loop. */
+        return sterm->op == PIR_OP_BR && sterm->targets[1].target == dst;
+    }
+    if (scfg_label_starts_with(lbl, "vtail_") ||
+        scfg_label_starts_with(lbl, "rv_exit_") ||
+        scfg_label_starts_with(lbl, "on_tail_")) {
+        /* Vectorizer tail-check true-edge (or unconditional jmp) enters the scalar epilogue;
+         * the false-edge is the no-tail exit to post-loop code. */
+        if (sterm->op == PIR_OP_JMP) return sterm->targets[0].target == dst;
+        if (sterm->op == PIR_OP_BR)  return sterm->targets[0].target == dst;
+        return false;
+    }
+    if (scfg_label_starts_with(lbl, "vhdr_")) {
+        /* Direct vector-header exit into a non-rotated scalar epilogue passes loop params;
+         * elided-tail exits to post-loop code pass 0 args. */
+        return sterm->op == PIR_OP_BR &&
+               sterm->targets[0].target == dst &&
+               sterm->targets[0].arg_count > 0u;
+    }
+    return false;
+}
+
+static bool scfg_is_vec_epilogue_loop(const PirFunction *fn, const PirCfg *cfg,
+                                      PirBlockId b, PirBlockId pre_bid) {
+    const char *blbl = fn->blocks.data[b].label;
+    if (scfg_label_starts_with(blbl, "vtail_") ||
+        scfg_label_starts_with(blbl, "rv_exit_") ||
+        scfg_label_starts_with(blbl, "sad_exit_") ||
+        scfg_label_starts_with(blbl, "on_tail_") ||
+        scfg_label_starts_with(blbl, "vec_ep")) {
+        return true;
+    }
+    if (scfg_edge_is_vec_epilogue(fn, pre_bid, b)) return true;
+    for (uint32_t i = 0u; i < cfg->preds[pre_bid].len; ++i) {
+        PirBlockId p = cfg->preds[pre_bid].data[i];
+        if (p == b) continue;
+        if (scfg_edge_is_vec_epilogue(fn, p, pre_bid)) return true;
+        if (p < cfg->num_blocks && cfg->preds[p].len == 1u) {
+            PirBlockId gp = cfg->preds[p].data[0];
+            if (gp != b && scfg_edge_is_vec_epilogue(fn, gp, p)) return true;
+        }
+    }
+    return false;
+}
+
 static bool try_partial_unroll_block(PirModule *mod, PirFunction *fn, const PirCfg *cfg,
                                      const PirLoopInfo *li, const PirTargetSpec *target,
                                      PirBlockId b) {
@@ -5868,6 +5929,10 @@ static bool try_partial_unroll_block(PirModule *mod, PirFunction *fn, const PirC
         else if (pterm->targets[1].target == b && pterm->targets[0].target != b) pre_ti = 1u;
     }
     if (pre_ti == UINT32_MAX || pterm->targets[pre_ti].arg_count != blk->params.len) {
+        return false;
+    }
+    /* Skip scalar cleanup/epilogue loops generated for vectorized loops (execute < VF iters). */
+    if (scfg_is_vec_epilogue_loop(fn, cfg, b, pre_bid)) {
         return false;
     }
 
@@ -6094,10 +6159,11 @@ static bool try_partial_unroll_block(PirModule *mod, PirFunction *fn, const PirC
         }
         if (!ok_ord) return false;
         uint64_t dist = is_down ? ((init_c - lim_c) & mask) : ((lim_c - init_c) & mask);
-        if (dist < step_const * (uint64_t)(ufactor * 2u)) return false;
-
         bool is_incl = (cont_op == PIR_OP_CMP_LE_S || cont_op == PIR_OP_CMP_LE_U ||
                         cont_op == PIR_OP_CMP_GE_S || cont_op == PIR_OP_CMP_GE_U);
+        uint64_t trips_est = (dist / step_const) + (is_incl ? 1u : 0u);
+        if (trips_est < 16u || dist < step_const * (uint64_t)(ufactor * 2u)) return false;
+
         if ((dist % step_const) == 0u) {
             bool no_ovf = true;
             uint64_t eff_lim_c = lim_c;

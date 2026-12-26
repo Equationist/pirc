@@ -2630,9 +2630,12 @@ static void verify_function(Verifier *v, const PirFunction *fn) {
     verify_params_and_ret(v, fn->name, fn->src_line, fn->cc, fn->attrs, fn->params,
                           fn->param_count, fn->is_variadic,
                           fn->ret_type, fn->ret_types, fn->ret_count, &fn->cabi_ret);
-    if ((fn->attrs & PIR_FATTR_INLINE) != 0u && (fn->attrs & PIR_FATTR_NOINLINE) != 0u) {
+    if ((fn->attrs & (PIR_FATTR_INLINE | PIR_FATTR_ALWAYS_INLINE)) != 0u &&
+        (fn->attrs & PIR_FATTR_NOINLINE) != 0u) {
         pir_diag_error(v->diag, fn->src_line, 0u,
-                       "function '@%s' cannot have both 'inline' and 'noinline'", fn->name);
+                       "function '@%s' cannot have both '%s' and 'noinline'",
+                       fn->name,
+                       (fn->attrs & PIR_FATTR_ALWAYS_INLINE) != 0u ? "always_inline" : "inline");
     }
 
     if (fn->linkage == PIR_LINK_EXTERN) {
@@ -3529,9 +3532,12 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
         if ((s->attrs & PIR_FATTR_NAKED) != 0u) {
             pir_diag_error(diag, s->src_line, 0u, "signature '@%s' cannot be naked", s->name);
         }
-        if ((s->attrs & PIR_FATTR_INLINE) != 0u && (s->attrs & PIR_FATTR_NOINLINE) != 0u) {
+        if ((s->attrs & (PIR_FATTR_INLINE | PIR_FATTR_ALWAYS_INLINE)) != 0u &&
+            (s->attrs & PIR_FATTR_NOINLINE) != 0u) {
             pir_diag_error(diag, s->src_line, 0u,
-                           "signature '@%s' cannot have both 'inline' and 'noinline'", s->name);
+                           "signature '@%s' cannot have both '%s' and 'noinline'",
+                           s->name,
+                           (s->attrs & PIR_FATTR_ALWAYS_INLINE) != 0u ? "always_inline" : "inline");
         }
         verify_params_and_ret(&v, s->name, s->src_line, s->cc, s->attrs, s->params,
                               s->param_count, s->is_variadic,

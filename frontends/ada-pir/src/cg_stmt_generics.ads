@@ -13,7 +13,10 @@ package Cg_Stmt_Generics is
    function Find_Gen_Subunit_Body (Ctx : Context; Item : TREE) return TREE;
    function Is_Gen_Subunit_Stub (Ctx : Context; Item : TREE) return Boolean;
    function Is_RTL_Generic (Gen_Id : TREE) return Boolean;
-   function Tree_Uses_SS (Ctx : Context; Node : TREE) return Boolean;
+   function Tree_Uses_SS
+     (Ctx               : Context;
+      Node              : TREE;
+      Skip_Self_Managed : Boolean := False) return Boolean;
    procedure Map_Decl_List_Ids (Ctx : Context; Gen_DS : TREE; Inst_DS : TREE);
 
    procedure Scan_Tree_For_Captures

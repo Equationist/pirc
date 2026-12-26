@@ -682,7 +682,11 @@ package body Cg_Stmt_Generics is
    -- Secondary Stack Pre-Scan
    -- =========================================================================
 
-   function Tree_Uses_SS_Rec (Ctx : Context; Node : TREE; Gen_Depth : Natural) return Boolean is
+   function Tree_Uses_SS_Rec
+     (Ctx               : Context;
+      Node              : TREE;
+      Gen_Depth         : Natural;
+      Skip_Self_Managed : Boolean := False) return Boolean is
       K : NODE_NAME;
 
       function Static_Bool_Arr_Fits_Stack (EN : TREE; Depth : Natural := 0) return Boolean is
@@ -831,6 +835,23 @@ package body Cg_Stmt_Generics is
       K := KIND (Node);
       if K not in CLASS_ALL_SOURCE or else K = DN_SUBPROGRAM_BODY or else K = DN_TASK_BODY then
          return False;
+      end if;
+      if Skip_Self_Managed and then not Ctx.Cur_Ret_Uncon then
+         if K = DN_BLOCK then
+            -- Inner block emits its own SS mark/release & CK_SS_Mark cleanup
+            return False;
+         elsif K = DN_LOOP then
+            -- Inner loop emits its own SS mark/release for body (and while-cond);
+            -- only check a `for` loop's discrete range evaluated once in outer scope.
+            declare
+               It_N : constant TREE := D (AS_ITERATION, Node);
+            begin
+               if not Is_Void_Tree (It_N) and then (KIND (It_N) = DN_FOR or else KIND (It_N) = DN_REVERSE) then
+                  return Tree_Uses_SS_Rec (Ctx, D (AS_DISCRETE_RANGE, It_N), Gen_Depth, False);
+               end if;
+            end;
+            return False;
+         end if;
       end if;
 
       if K = DN_FUNCTION_CALL or else K = DN_NULLARY_CALL then
@@ -1091,14 +1112,14 @@ package body Cg_Stmt_Generics is
          begin
             while not IS_EMPTY (L) loop
                POP (L, Item);
-               if Tree_Uses_SS_Rec (Ctx, Item, Gen_Depth) then
+               if Tree_Uses_SS_Rec (Ctx, Item, Gen_Depth, Skip_Self_Managed) then
                   return True;
                end if;
             end loop;
          end;
       else
          for I in 1 .. ARITIES'Pos (ARITY (Node)) loop
-            if Tree_Uses_SS_Rec (Ctx, DABS (I, Node), Gen_Depth) then
+            if Tree_Uses_SS_Rec (Ctx, DABS (I, Node), Gen_Depth, Skip_Self_Managed) then
                return True;
             end if;
          end loop;
@@ -1106,9 +1127,12 @@ package body Cg_Stmt_Generics is
       return False;
    end Tree_Uses_SS_Rec;
 
-   function Tree_Uses_SS (Ctx : Context; Node : TREE) return Boolean is
+   function Tree_Uses_SS
+     (Ctx               : Context;
+      Node              : TREE;
+      Skip_Self_Managed : Boolean := False) return Boolean is
    begin
-      return Tree_Uses_SS_Rec (Ctx, Node, 0);
+      return Tree_Uses_SS_Rec (Ctx, Node, 0, Skip_Self_Managed);
    end Tree_Uses_SS;
 
    -- =========================================================================
@@ -2421,6 +2445,7 @@ package body Cg_Stmt_Generics is
             then
                Ctx.Gen_Export_Pfx := To_Unbounded_String (Qualified_Ada_Name (Inst_Id) & "__");
             end if;
+            Scan_Readonly_Body_Vars (Ctx, Bdy_Block);
             Emit_Decl_Items (Ctx, D (AS_ITEM_S, Bdy_Block),
               Is_Global  => Gen_Is_Global or else Body_Only,
               Export_All => Export_All or else Body_Only,
@@ -2519,6 +2544,8 @@ package body Cg_Stmt_Generics is
          Post_Spec_Exc : U32_Str_Maps.Map;
          Saved_In_GB   : constant Boolean := Ctx.In_Gen_Body;
          Saved_NGens   : Nested_Gen_Vecs.Vector;
+         Saved_No_Elab : U32_Sets.Set;
+         Saved_RO_Vars : U32_Sets.Set;
          Var_Ovl       : Var_Maps.Overlay_State;
          Subp_Ovl      : Subp_Maps.Overlay_State;
          Task_Ovl      : Task_Maps.Overlay_State;
@@ -2537,6 +2564,8 @@ package body Cg_Stmt_Generics is
             Task_Maps.Restore_Overlay (Ctx.Tasks, Task_Ovl);
             Ctx.In_Gen_Body          := Saved_In_GB;
             Ctx.Gen_Body_Nested_Gens := Saved_NGens;
+            Ctx.No_Elab_Check_Subps  := Saved_No_Elab;
+            Ctx.Readonly_Vars        := Saved_RO_Vars;
             Ctx.Generic_Subst        := Saved_Sub;
             Ctx.Gen_Inst_Tag         := Saved_Tag;
             Ctx.Gen_Local_Exc_Tags   := Post_Spec_Exc;
@@ -2546,6 +2575,8 @@ package body Cg_Stmt_Generics is
          U32_Str_Maps.Copy_Map (Saved_Exc, Ctx.Gen_Local_Exc_Tags);
          U32_Str_Maps.Copy_Map (Post_Spec_Exc, Ctx.Gen_Local_Exc_Tags);
          Nested_Gen_Vecs.Copy_Vector (Saved_NGens, Ctx.Gen_Body_Nested_Gens);
+         U32_Sets.Copy_Set (Saved_No_Elab, Ctx.No_Elab_Check_Subps);
+         U32_Sets.Copy_Set (Saved_RO_Vars, Ctx.Readonly_Vars);
          Ctx.Gen_Inst_Tag := Saved_Tag & "_gi" & Tree_Key_Str (Inst_Id);
          Nested_Gen_Vecs.Clear (Ctx.Gen_Body_Nested_Gens);
 
@@ -2566,16 +2597,25 @@ package body Cg_Stmt_Generics is
                   Ctx.Cur_Task_Group_Id := Pkg_Gid;
                end if;
                if not Body_Only and then not Is_Void_Tree (ISpec) and then KIND (ISpec) = DN_PACKAGE_SPEC then
-                  if not Gen_Is_Global and then not Export_All
-                    and then not Ctx.Has_Stubs and then not Ctx.In_Subunit and then not Ctx.In_Local_Subu_Pkg
-                    and then not Is_Void_Tree (GBody) and then KIND (GBody) = DN_PACKAGE_BODY
-                    and then not Is_Void_Tree (D (AS_BODY, GBody)) and then KIND (D (AS_BODY, GBody)) = DN_BLOCK_BODY
-                    and then not Tree_Can_Exec_User_Code (Ctx, D (AS_DECL_S1, ISpec))
-                    and then not Tree_Can_Exec_User_Code (Ctx, D (AS_DECL_S2, ISpec))
-                    and then not Tree_Can_Exec_User_Code (Ctx, D (AS_ITEM_S, D (AS_BODY, GBody)))
-                  then
-                     Mark_Spec_Subps_No_Elab_Check (Ctx, ISpec);
-                  end if;
+                  declare
+                     GB_Blk : TREE := CONST_VOID;
+                  begin
+                     if not Is_Void_Tree (GBody) then
+                        if KIND (GBody) = DN_PACKAGE_BODY then
+                           GB_Blk := D (AS_BODY, GBody);
+                        elsif KIND (GBody) = DN_BLOCK_BODY then
+                           GB_Blk := GBody;
+                        end if;
+                     end if;
+                     if not Ctx.Has_Stubs and then not Ctx.In_Subunit and then not Ctx.In_Local_Subu_Pkg
+                       and then not Is_Void_Tree (GB_Blk) and then KIND (GB_Blk) = DN_BLOCK_BODY
+                       and then not Stmt_Tree_Can_Exec_User_Code (Ctx, D (AS_DECL_S1, ISpec))
+                       and then not Stmt_Tree_Can_Exec_User_Code (Ctx, D (AS_DECL_S2, ISpec))
+                       and then not Stmt_Tree_Can_Exec_User_Code (Ctx, D (AS_ITEM_S, GB_Blk))
+                     then
+                        Mark_Spec_Subps_No_Elab_Check (Ctx, ISpec);
+                     end if;
+                  end;
                   Emit_Decl_Items (Ctx, D (AS_DECL_S1, ISpec), Is_Global => Gen_Is_Global, Export_All => Export_All, Has_Dyn => Sub_Dyn);
                   if Sub_Dyn then Has_Dyn := True; end if;
                   Emit_Decl_Items (Ctx, D (AS_DECL_S2, ISpec), Is_Global => Gen_Is_Global, Export_All => Export_All, Has_Dyn => Sub_Dyn);

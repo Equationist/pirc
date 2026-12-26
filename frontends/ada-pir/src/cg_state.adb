@@ -295,10 +295,63 @@ package body Cg_State is
         + (2 * Max_Array_Dims + 1) * 8;
    end Target_Arr_Desc_Size;
 
+   function Target_Arr_Desc_Size_ND (Ctx : Context; NDims : Natural) return Natural is
+      ND : constant Natural := Max_Nat (1, Min_Nat (NDims, Max_Array_Dims));
+   begin
+      return Align_Up (Target_Ptr_Bytes (Ctx), Target_Scalar_Align (Ctx, 8))
+        + 2 * ND * 8;
+   end Target_Arr_Desc_Size_ND;
+
    function Target_Arr_Desc_Align (Ctx : Context) return Natural is
    begin
       return Max_Nat (Target_Ptr_Align (Ctx), Target_Scalar_Align (Ctx, 8));
    end Target_Arr_Desc_Align;
+
+   procedure Try_Parse_I64_Lit
+     (S   : String;
+      Val : out Integer_64;
+      Ok  : out Boolean)
+   is
+      Neg : Boolean := False;
+      Idx : Positive;
+      Acc : Integer_64 := 0;
+   begin
+      Val := 0;
+      Ok  := False;
+      if S'Length = 0 then
+         return;
+      end if;
+      Idx := S'First;
+      if S (Idx) = '-' then
+         Neg := True;
+         if Idx = S'Last then
+            return;
+         end if;
+         Idx := Idx + 1;
+      end if;
+      for I in Idx .. S'Last loop
+         if S (I) < '0' or else S (I) > '9' then
+            return;
+         end if;
+         declare
+            D : constant Integer_64 := Integer_64 (Character'Pos (S (I)) - Character'Pos ('0'));
+         begin
+            if Neg then
+               if Acc < (Integer_64'First + D) / 10 then
+                  return;
+               end if;
+               Acc := Acc * 10 - D;
+            else
+               if Acc > (Integer_64'Last - D) / 10 then
+                  return;
+               end if;
+               Acc := Acc * 10 + D;
+            end if;
+         end;
+      end loop;
+      Val := Acc;
+      Ok  := True;
+   end Try_Parse_I64_Lit;
 
    function Al_Ptr (Ctx : Context) return String is
    begin
@@ -501,11 +554,12 @@ package body Cg_State is
    end Has_Saved_Type_Range;
 
    procedure Eval_Static_Int_Ctx
-     (Ctx   : Context;
-      Node  : TREE;
-      Val   : out Integer_64;
-      Valid : out Boolean;
-      Depth : Natural := 0)
+     (Ctx          : Context;
+      Node         : TREE;
+      Val          : out Integer_64;
+      Valid        : out Boolean;
+      Depth        : Natural := 0;
+      Ignore_Discs : Boolean := False)
    is
       SV  : TREE;
       Ovf : Boolean;
@@ -524,7 +578,7 @@ package body Cg_State is
       end if;
       K := KIND (Node);
       if K = DN_PARENTHESIZED then
-         Eval_Static_Int_Ctx (Ctx, D (AS_EXP, Node), Val, Valid, Depth + 1);
+         Eval_Static_Int_Ctx (Ctx, D (AS_EXP, Node), Val, Valid, Depth + 1, Ignore_Discs);
          return;
       elsif K = DN_USED_OBJECT_ID or else K = DN_USED_NAME_ID then
          declare
@@ -532,6 +586,9 @@ package body Cg_State is
             DK  : Unsigned_32;
          begin
             if Is_Void_Tree (Def) then
+               return;
+            end if;
+            if Ignore_Discs and then KIND (Def) = DN_DISCRIMINANT_ID then
                return;
             end if;
             DK := Tree_Key (Def);
@@ -558,7 +615,7 @@ package body Cg_State is
                   OSt : Boolean;
                   OLo, OHi : Integer_64;
                begin
-                  Eval_Static_Int_Ctx (Ctx, D (SM_INIT_EXP, Def), IV, IOk, Depth + 1);
+                  Eval_Static_Int_Ctx (Ctx, D (SM_INIT_EXP, Def), IV, IOk, Depth + 1, Ignore_Discs);
                   if IOk and then not Is_Void_Tree (OT)
                     and then (KIND (OT) = DN_INTEGER or else KIND (OT) = DN_ENUMERATION)
                   then
@@ -590,7 +647,7 @@ package body Cg_State is
                         Lo, Hi : Integer_64;
                      begin
                         if not Is_Void_Tree (TS) and then not Has_Saved_Type_Range (Ctx, TS) then
-                           Get_Discrete_Bounds_Ctx (Ctx, TS, St, Lo, Hi);
+                           Get_Discrete_Bounds_Ctx (Ctx, TS, St, Lo, Hi, Ignore_Discs);
                            if St then
                               if Sym_Name (AD) = "FIRST" then
                                  Val := Lo;
@@ -607,6 +664,37 @@ package body Cg_State is
          end;
          return;
       elsif K = DN_FUNCTION_CALL then
+         declare
+            Des_N : TREE := D (AS_NAME, Node);
+         begin
+            while not Is_Void_Tree (Des_N) and then KIND (Des_N) = DN_SELECTED loop
+               Des_N := D (AS_DESIGNATOR, Des_N);
+            end loop;
+            if not Is_Void_Tree (Des_N) and then KIND (Des_N) = DN_ATTRIBUTE
+              and then not Is_Void_Tree (D (AS_USED_NAME_ID, Des_N))
+              and then Sym_Name (D (AS_USED_NAME_ID, Des_N)) = "POS"
+            then
+               declare
+                  NP_P : constant TREE := D (SM_NORMALIZED_PARAM_S, Node);
+                  PL_P : SEQ_TYPE := MAKE;
+                  A1_P : TREE := CONST_VOID;
+               begin
+                  if not Is_Void_Tree (NP_P) and then not IS_EMPTY (LIST (NP_P)) then
+                     PL_P := LIST (NP_P);
+                  elsif not Is_Void_Tree (D (AS_GENERAL_ASSOC_S, Node)) then
+                     PL_P := LIST (D (AS_GENERAL_ASSOC_S, Node));
+                  end if;
+                  if not IS_EMPTY (PL_P) then
+                     POP (PL_P, A1_P);
+                     if KIND (A1_P) = DN_ASSOC or else KIND (A1_P) = DN_NAMED then
+                        A1_P := D (AS_EXP, A1_P);
+                     end if;
+                     Eval_Static_Int_Ctx (Ctx, A1_P, Val, Valid, Depth + 1, Ignore_Discs);
+                  end if;
+               end;
+               return;
+            end if;
+         end;
          declare
             FN_Def : constant TREE :=
               Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (D (AS_NAME, Node))));
@@ -644,7 +732,7 @@ package body Cg_State is
                   A2 := D (AS_EXP, A2);
                end if;
                if Op_P in 4 .. 6 then
-                  Eval_Static_Int_Ctx (Ctx, A1, V1, Ok1, Depth + 1);
+                  Eval_Static_Int_Ctx (Ctx, A1, V1, Ok1, Depth + 1, Ignore_Discs);
                   if not Ok1 then return; end if;
                   if Op_P = 4 then
                      Res_V := V1; Res_Ok := True;
@@ -654,8 +742,8 @@ package body Cg_State is
                      Res_V := abs V1; Res_Ok := True;
                   end if;
                elsif Op_P in 13 .. 18 then
-                  Eval_Static_Int_Ctx (Ctx, A1, V1, Ok1, Depth + 1);
-                  Eval_Static_Int_Ctx (Ctx, A2, V2, Ok2, Depth + 1);
+                  Eval_Static_Int_Ctx (Ctx, A1, V1, Ok1, Depth + 1, Ignore_Discs);
+                  Eval_Static_Int_Ctx (Ctx, A2, V2, Ok2, Depth + 1, Ignore_Discs);
                   if not Ok1 or else not Ok2 then return; end if;
                   if Op_P = 13 then
                      if V1 >= -Safe_L and then V1 <= Safe_L and then V2 >= -Safe_L and then V2 <= Safe_L then
@@ -708,11 +796,12 @@ package body Cg_State is
    end Eval_Static_Int_Ctx;
 
    procedure Get_Discrete_Bounds_Ctx
-     (Ctx    : Context;
-      T      : TREE;
-      Static : out Boolean;
-      First  : out Integer_64;
-      Last   : out Integer_64)
+     (Ctx          : Context;
+      T            : TREE;
+      Static       : out Boolean;
+      First        : out Integer_64;
+      Last         : out Integer_64;
+      Ignore_Discs : Boolean := False)
    is
       R      : constant TREE := Subst_Resolve_Type (Ctx, T);
       St     : Boolean := False;
@@ -730,9 +819,9 @@ package body Cg_State is
                   Ok1, Ok2 : Boolean;
                   L_V, H_V : Integer_64;
                begin
-                  Eval_Static_Int_Ctx (Ctx, D (AS_EXP1, Rng), L_V, Ok1);
+                  Eval_Static_Int_Ctx (Ctx, D (AS_EXP1, Rng), L_V, Ok1, Ignore_Discs => Ignore_Discs);
                   if Ok1 then
-                     Eval_Static_Int_Ctx (Ctx, D (AS_EXP2, Rng), H_V, Ok2);
+                     Eval_Static_Int_Ctx (Ctx, D (AS_EXP2, Rng), H_V, Ok2, Ignore_Discs => Ignore_Discs);
                      if Ok2 then
                         St := True;
                         Lo := L_V;
@@ -1172,12 +1261,24 @@ package body Cg_State is
       then
          return False;
       end if;
+      if K = DN_INSTANTIATION then
+         declare
+            GID : constant TREE := Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (D (AS_NAME, Node))));
+         begin
+            if not Is_Void_Tree (GID) and then Is_Predefined_Top_Decl (GID)
+              and then (Sym_Name (GID) = "UNCHECKED_DEALLOCATION"
+                        or else Sym_Name (GID) = "UNCHECKED_CONVERSION")
+            then
+               return False;
+            end if;
+         end;
+         return True;
+      end if;
       if K = DN_NULLARY_CALL
         or else K = DN_PROCEDURE_CALL
         or else K = DN_ENTRY_CALL
         or else K = DN_QUALIFIED_ALLOCATOR
         or else K = DN_SUBTYPE_ALLOCATOR
-        or else K = DN_INSTANTIATION
         or else K = DN_PACKAGE_BODY
         or else K = DN_TASK_DECL
         or else K = DN_TASK_SPEC
@@ -1187,10 +1288,20 @@ package body Cg_State is
       end if;
       if K = DN_FUNCTION_CALL then
          declare
-            FN_Def : constant TREE :=
-              Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (D (AS_NAME, Node))));
+            Des_N  : TREE := D (AS_NAME, Node);
+            FN_Def : TREE;
             NP     : constant TREE := D (SM_NORMALIZED_PARAM_S, Node);
          begin
+            while not Is_Void_Tree (Des_N) and then KIND (Des_N) = DN_SELECTED loop
+               Des_N := D (AS_DESIGNATOR, Des_N);
+            end loop;
+            if not Is_Void_Tree (Des_N) and then KIND (Des_N) = DN_ATTRIBUTE then
+               if not Is_Void_Tree (NP) then
+                  return Tree_Can_Exec_User_Code (Ctx, NP);
+               end if;
+               return Tree_Can_Exec_User_Code (Ctx, D (AS_GENERAL_ASSOC_S, Node));
+            end if;
+            FN_Def := Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (D (AS_NAME, Node))));
             if Is_Void_Tree (FN_Def) or else KIND (FN_Def) /= DN_BLTN_OPERATOR_ID then
                return True;
             end if;
@@ -1297,6 +1408,7 @@ package body Cg_State is
       Snap.Cur_Ret_Comp                := Ctx.Cur_Ret_Comp;
       Snap.Cur_Ret_Uncon               := Ctx.Cur_Ret_Uncon;
       Snap.Cur_Ret_Ptr                 := Ctx.Cur_Ret_Ptr;
+      Snap.Cur_NRVO_Var_Key            := Ctx.Cur_NRVO_Var_Key;
       Snap.Cur_Frame_Reg               := Ctx.Cur_Frame_Reg;
       Snap.Cur_SL_Reg                  := Ctx.Cur_SL_Reg;
       Snap.Cur_Master_Reg              := Ctx.Cur_Master_Reg;
@@ -1321,6 +1433,7 @@ package body Cg_State is
 
    procedure Reset_Subp_State (Ctx : Context) is
    begin
+      Ctx.Cur_NRVO_Var_Key            := 0;
       Ctx.Cur_Frame_Reg               := Null_Unbounded_String;
       Ctx.Cur_Master_Reg              := Null_Unbounded_String;
       Ctx.Cur_Task_Reg                := Null_Unbounded_String;
@@ -1349,6 +1462,7 @@ package body Cg_State is
       Ctx.Cur_Ret_Comp                := Snap.Cur_Ret_Comp;
       Ctx.Cur_Ret_Uncon               := Snap.Cur_Ret_Uncon;
       Ctx.Cur_Ret_Ptr                 := Snap.Cur_Ret_Ptr;
+      Ctx.Cur_NRVO_Var_Key            := Snap.Cur_NRVO_Var_Key;
       Ctx.Cur_Frame_Reg               := Snap.Cur_Frame_Reg;
       Ctx.Cur_SL_Reg                  := Snap.Cur_SL_Reg;
       Ctx.Cur_Master_Reg              := Snap.Cur_Master_Reg;
@@ -2114,10 +2228,256 @@ package body Cg_State is
       return Name;
    end Get_Arr_Desc_Type;
 
+   procedure Scan_Readonly_Body_Vars (Ctx : Context; Block_Node : TREE) is
+      Cands   : U32_Sets.Set;
+      Mutated : U32_Sets.Set;
+      Item_S  : TREE;
+
+      procedure Mark_Name_Mutated (N : TREE) is
+         Cur : TREE := N;
+      begin
+         while not Is_Void_Tree (Cur) loop
+            case KIND (Cur) is
+               when DN_PARENTHESIZED | DN_CONVERSION =>
+                  Cur := D (AS_EXP, Cur);
+               when DN_INDEXED | DN_SLICE | DN_SELECTED | DN_ALL =>
+                  Cur := D (AS_NAME, Cur);
+               when DN_USED_OBJECT_ID | DN_USED_NAME_ID =>
+                  declare
+                     Def : constant TREE := Canonical_Def (Subst_Tree (Ctx, D (SM_DEFN, Cur)));
+                  begin
+                     if not Is_Void_Tree (Def) and then U32_Sets.Contains (Cands, Tree_Key (Def)) then
+                        U32_Sets.Include (Mutated, Tree_Key (Def));
+                     end if;
+                  end;
+                  return;
+               when others =>
+                  return;
+            end case;
+         end loop;
+      end Mark_Name_Mutated;
+
+      procedure Mark_All_In_Tree (N : TREE) is
+         K : NODE_NAME;
+      begin
+         if Is_Void_Tree (N) or else N.TPG <= 0 or else N.TLN = 0 then
+            return;
+         end if;
+         K := KIND (N);
+         if K not in CLASS_ALL_SOURCE then
+            return;
+         end if;
+         if K = DN_USED_OBJECT_ID or else K = DN_USED_NAME_ID then
+            declare
+               Def : constant TREE := Canonical_Def (Subst_Tree (Ctx, D (SM_DEFN, N)));
+            begin
+               if not Is_Void_Tree (Def) and then U32_Sets.Contains (Cands, Tree_Key (Def)) then
+                  U32_Sets.Include (Mutated, Tree_Key (Def));
+               end if;
+            end;
+            return;
+         end if;
+         if ARITY (N) = ARBITRARY then
+            declare
+               L  : SEQ_TYPE := LIST (N);
+               It : TREE;
+            begin
+               while not IS_EMPTY (L) loop
+                  POP (L, It);
+                  Mark_All_In_Tree (It);
+               end loop;
+            end;
+         else
+            for I in 1 .. ARITIES'Pos (ARITY (N)) loop
+               Mark_All_In_Tree (DABS (I, N));
+            end loop;
+         end if;
+      end Mark_All_In_Tree;
+
+      procedure Walk_Body (N : TREE) is
+         K : NODE_NAME;
+      begin
+         if Is_Void_Tree (N) or else N.TPG <= 0 or else N.TLN = 0 then
+            return;
+         end if;
+         K := KIND (N);
+         if K not in CLASS_ALL_SOURCE then
+            return;
+         end if;
+         if K = DN_ASSIGN then
+            Mark_Name_Mutated (D (AS_NAME, N));
+            Walk_Body (D (AS_NAME, N));
+            Walk_Body (D (AS_EXP, N));
+            return;
+         elsif K = DN_RENAMES_OBJ_DECL then
+            Mark_All_In_Tree (D (AS_NAME, N));
+            return;
+         elsif K = DN_ADDRESS then
+            Mark_All_In_Tree (N);
+            return;
+         elsif K = DN_ATTRIBUTE then
+            declare
+               AN : constant TREE := D (AS_USED_NAME_ID, N);
+            begin
+               if not Is_Void_Tree (AN) and then Sym_Name (AN) = "ADDRESS" then
+                  Mark_Name_Mutated (D (AS_NAME, N));
+               end if;
+            end;
+         elsif K = DN_PROCEDURE_CALL or else K = DN_FUNCTION_CALL or else K = DN_ENTRY_CALL then
+            declare
+               Des   : constant TREE := D (AS_NAME, N);
+               Def   : TREE := Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (Des)));
+               AttrR : TREE := CONST_VOID;
+               SpecN : TREE := CONST_VOID;
+               AL_N  : TREE := D (SM_NORMALIZED_PARAM_S, N);
+               Handled_Call : Boolean := False;
+            begin
+               if Is_Void_Tree (AL_N) then
+                  AL_N := D (AS_GENERAL_ASSOC_S, N);
+               end if;
+               if not Is_Void_Tree (Def) then
+                  Unwrap_Subp_Def (Ctx, Def, AttrR);
+                  if KIND (Def) = DN_BLTN_OPERATOR_ID or else not Is_Void_Tree (AttrR) then
+                     Handled_Call := True;
+                  elsif KIND (Def) = DN_PROCEDURE_ID or else KIND (Def) = DN_FUNCTION_ID
+                    or else KIND (Def) = DN_OPERATOR_ID or else KIND (Def) = DN_ENTRY_ID
+                  then
+                     SpecN := D (SM_SPEC, Def);
+                     if not Is_Void_Tree (SpecN) and then not Is_Void_Tree (D (AS_PARAM_S, SpecN))
+                       and then not Is_Void_Tree (AL_N)
+                     then
+                        declare
+                           FL : SEQ_TYPE := LIST (D (AS_PARAM_S, SpecN));
+                           AL : SEQ_TYPE := LIST (AL_N);
+                           FP : TREE;
+                        begin
+                           while not IS_EMPTY (FL) loop
+                              POP (FL, FP);
+                              declare
+                                 Mode : constant NODE_NAME := KIND (FP);
+                                 FNS  : SEQ_TYPE := LIST (D (AS_SOURCE_NAME_S, FP));
+                                 FID  : TREE;
+                                 Act  : TREE;
+                              begin
+                                 while not IS_EMPTY (FNS) loop
+                                    POP (FNS, FID);
+                                    if not IS_EMPTY (AL) then
+                                       POP (AL, Act);
+                                       if KIND (Act) = DN_ASSOC or else KIND (Act) = DN_NAMED then
+                                          Act := D (AS_EXP, Act);
+                                       end if;
+                                       if Mode /= DN_IN then
+                                          Mark_Name_Mutated (Act);
+                                       end if;
+                                       Walk_Body (Act);
+                                    end if;
+                                 end loop;
+                              end;
+                           end loop;
+                           Handled_Call := True;
+                        end;
+                     end if;
+                  end if;
+               end if;
+               if Handled_Call then
+                  if Is_Void_Tree (SpecN) and then not Is_Void_Tree (AL_N) then
+                     Walk_Body (AL_N);
+                  end if;
+                  Walk_Body (Des);
+                  return;
+               else
+                  -- Unknown/generic/formal call: conservatively mark all referenced candidates mutated
+                  Mark_All_In_Tree (N);
+                  return;
+               end if;
+            end;
+         elsif K = DN_STUB or else K = DN_INSTANTIATION or else K = DN_GENERIC_DECL then
+            -- Conservative: separate subunits / nested generics may mutate body variables
+            Mark_All_In_Tree (N);
+            return;
+         end if;
+         if ARITY (N) = ARBITRARY then
+            declare
+               L  : SEQ_TYPE := LIST (N);
+               It : TREE;
+            begin
+               while not IS_EMPTY (L) loop
+                  POP (L, It);
+                  Walk_Body (It);
+               end loop;
+            end;
+         else
+            for I in 1 .. ARITIES'Pos (ARITY (N)) loop
+               Walk_Body (DABS (I, N));
+            end loop;
+         end if;
+      end Walk_Body;
+   begin
+      if Is_Void_Tree (Block_Node) or else KIND (Block_Node) /= DN_BLOCK_BODY then
+         return;
+      end if;
+      Item_S := D (AS_ITEM_S, Block_Node);
+      if Is_Void_Tree (Item_S) then
+         return;
+      end if;
+      -- Collect top-level private variable declarations in Block_Node with an initializer
+      declare
+         L    : SEQ_TYPE := LIST (Item_S);
+         Item : TREE;
+      begin
+         while not IS_EMPTY (L) loop
+            POP (L, Item);
+            if KIND (Item) = DN_VARIABLE_DECL and then not Is_Void_Tree (D (AS_EXP, Item)) then
+               declare
+                  NS  : SEQ_TYPE := LIST (D (AS_SOURCE_NAME_S, Item));
+                  VID : TREE;
+               begin
+                  while not IS_EMPTY (NS) loop
+                     POP (NS, VID);
+                     declare
+                        Can_V : constant TREE := Canonical_Def (VID);
+                     begin
+                        if not Is_Void_Tree (Can_V)
+                          and then Is_Void_Tree (D (SM_ADDRESS, VID))
+                          and then Is_Void_Tree (D (SM_ADDRESS, Can_V))
+                        then
+                           U32_Sets.Include (Cands, Tree_Key (Can_V));
+                        end if;
+                     end;
+                  end loop;
+               end;
+            elsif KIND (Item) = DN_STUB then
+               -- Separate subunit could mutate any body variable
+               return;
+            end if;
+         end loop;
+      end;
+      if U32_Sets.Is_Empty (Cands) then
+         return;
+      end if;
+      Walk_Body (Item_S);
+      Walk_Body (D (AS_STM_S, Block_Node));
+      Walk_Body (D (AS_ALTERNATIVE_S, Block_Node));
+      declare
+         C : U32_Sets.Cursor := U32_Sets.First (Cands);
+      begin
+         while U32_Sets.Has_Element (C) loop
+            declare
+               K : constant Unsigned_32 := U32_Sets.Element (C);
+            begin
+               if not U32_Sets.Contains (Mutated, K) then
+                  U32_Sets.Include (Ctx.Readonly_Vars, K);
+               end if;
+            end;
+            U32_Sets.Next (C);
+         end loop;
+      end;
+   end Scan_Readonly_Body_Vars;
+
    function Elem_Storage_Size (Ctx : Context; ETI : Type_Info) return Natural is
    begin
       if ETI.Kind = TK_Constrained_Array and then ETI.Is_Dynamic then
-         return Target_Arr_Desc_Size (Ctx);
+         return Target_Arr_Desc_Size_ND (Ctx, ETI.NDims);
       end if;
       return Max_Nat (1, Align_Up (ETI.Byte_Size, Max_Nat (1, ETI.Align)));
    end Elem_Storage_Size;
@@ -2135,12 +2495,10 @@ package body Cg_State is
       TI         : Type_Info;
       Exact_Dims : Boolean := False) return String
    is
+      pragma Unreferenced (Exact_Dims);
    begin
       if TI.Kind = TK_Constrained_Array and then TI.Is_Dynamic then
-         if Exact_Dims then
-            return Get_Arr_Desc_Type (Ctx, TI.NDims);
-         end if;
-         return "@__ada_arr_desc";
+         return Get_Arr_Desc_Type (Ctx, TI.NDims);
       end if;
       return To_String (TI.Pir_Type);
    end Elem_Storage_Pir_Type;
@@ -2988,7 +3346,7 @@ package body Cg_State is
                   St : Boolean;
                   Lo, Hi : Integer_64;
                begin
-                  Get_Discrete_Bounds_Ctx (Ctx, Idx_T, St, Lo, Hi);
+                  Get_Discrete_Bounds_Ctx (Ctx, Idx_T, St, Lo, Hi, Ignore_Discs => True);
                   Info.Dims (Dim) := (Is_Static => St, First => Lo, Last => Hi, Idx_Type => Idx_T);
                   if not St and then not Is_Void_Tree (Idx_T) and then not Saved_Range_Maps.Contains (Ctx.Saved_Type_Ranges, Tree_Key (Idx_T)) then
                      -- Register deterministic cross-CU symbol for external library named constrained array subtypes

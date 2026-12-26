@@ -1046,6 +1046,8 @@ typedef enum {
     MI_X64_ALU_MI,      /* aux_id=ADD/SUB/AND/OR/XOR_RI: op <qual> [base+disp], imm32 */
     MI_X64_TEST_RR,
     MI_X64_TEST_RI,
+    MI_X64_TEST_MI,     /* test <qual> [base+disp], imm */
+    MI_X64_TEST_MI_IDX, /* test <qual> [base + idx*scale + disp], imm */
     MI_X64_BT_RR,       /* bt bit_base(r32/64), bit_idx(r32/64) -> sets CF */
     MI_X64_SETCC,       /* set<cc> dst8; movzx dst32, dst8 */
     MI_X64_CMOVCC,      /* cmov<cc> dst, src */
@@ -1164,6 +1166,17 @@ typedef enum {
     MI_X64_PMINUW,      /* [v]pminuw dst, src (width=16/32/64; SSE4.1/AVX2) */
     MI_X64_PMAXUD,      /* [v]pmaxud dst, src (width=16/32/64; SSE4.1/AVX2) */
     MI_X64_PMINUD,      /* [v]pminud dst, src (width=16/32/64; SSE4.1/AVX2) */
+    MI_X64_PMINSB,      /* [v]pminsb dst, src (width=16/32/64; SSE4.1/AVX2/AVX-512BW) */
+    MI_X64_PMAXSB,      /* [v]pmaxsb dst, src (width=16/32/64; SSE4.1/AVX2/AVX-512BW) */
+    MI_X64_PMINSW,      /* [v]pminsw dst, src (width=16/32/64; SSE2/AVX2/AVX-512BW) */
+    MI_X64_PMAXSW,      /* [v]pmaxsw dst, src (width=16/32/64; SSE2/AVX2/AVX-512BW) */
+    MI_X64_PMINSD,      /* [v]pminsd dst, src (width=16/32/64; SSE4.1/AVX2/AVX-512F) */
+    MI_X64_PMAXSD,      /* [v]pmaxsd dst, src (width=16/32/64; SSE4.1/AVX2/AVX-512F) */
+    MI_X64_MINPS,       /* [v]minps dst, src (width=16/32/64; SSE/AVX/AVX-512F) */
+    MI_X64_MAXPS,       /* [v]maxps dst, src (width=16/32/64; SSE/AVX/AVX-512F) */
+    MI_X64_MINPD,       /* [v]minpd dst, src (width=16/32/64; SSE2/AVX/AVX-512F) */
+    MI_X64_MAXPD,       /* [v]maxpd dst, src (width=16/32/64; SSE2/AVX/AVX-512F) */
+    MI_X64_PBLENDVB,    /* vpblendvb dst, fv, tv, mask (width=16/32; VEX AVX/AVX2) */
     MI_X64_PSLLW_I,     /* [v]psllw dst, imm8 (aux_width=imm8, width=16/32/64) */
     MI_X64_PSLLD_I,     /* [v]pslld dst, imm8 (aux_width=imm8, width=16/32/64) */
     MI_X64_PSLLQ_I,     /* [v]psllq dst, imm8 (aux_width=imm8, width=16/32/64) */

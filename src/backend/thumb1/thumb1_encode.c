@@ -37,6 +37,7 @@ typedef enum {
     T1_ALU_ASR,
     T1_ALU_ROR,
     T1_ALU_ORR,
+    T1_ALU_BIC,
     T1_ALU_MUL,
 } T1AluOp;
 
@@ -294,6 +295,7 @@ static uint16_t t1_alu2(T1AluOp op, uint32_t rdn, uint32_t rm) {
         case T1_ALU_ROR: base = 0x41C0u; break;
         case T1_ALU_ORR: base = 0x4300u; break;
         case T1_ALU_MUL: base = 0x4340u; break;
+        case T1_ALU_BIC: base = 0x4380u; break;
         case T1_ALU_ADD:
         case T1_ALU_SUB: abort();
     }
@@ -2099,8 +2101,13 @@ static bool encode_inst(T1EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_T2_AND:
-            emit_binop_rr(ctx, T1_ALU_AND, false, true,
-                          ins->ops[0].u.preg, ins->ops[1].u.preg, ins->ops[2].u.preg);
+            if (ins->aux_lane2 == 1u) {
+                emit_binop_rr(ctx, T1_ALU_BIC, false, false,
+                              ins->ops[0].u.preg, ins->ops[1].u.preg, ins->ops[2].u.preg);
+            } else {
+                emit_binop_rr(ctx, T1_ALU_AND, false, true,
+                              ins->ops[0].u.preg, ins->ops[1].u.preg, ins->ops[2].u.preg);
+            }
             return true;
 
         case MI_T2_OR:
@@ -3154,7 +3161,7 @@ static bool t1_emit_function_pass(T1EncCtx *ctx, const MFunc *mf,
                     uint32_t m = (uint32_t)ins->ops[1].u.imm;
                     const MInst *i1 = &blk->insts.data[j + 1u];
                     if (m != 0u && (m & (m - 1u)) == 0u &&
-                        i1->op == MI_T2_AND && is_lo(i1->ops[0].u.preg) &&
+                        i1->op == MI_T2_AND && i1->aux_lane2 == 0u && is_lo(i1->ops[0].u.preg) &&
                         ((i1->ops[1].u.preg == hi0 && is_lo(i1->ops[2].u.preg)) ||
                          (i1->ops[2].u.preg == hi0 && is_lo(i1->ops[1].u.preg))) &&
                         (live_after[j + 1u] & reg_bit(hi0)) == 0u) {
@@ -3387,7 +3394,8 @@ static bool t1_emit_function_pass(T1EncCtx *ctx, const MFunc *mf,
                     (live_after[j + 1u] & reg_bit(ins->ops[0].u.preg)) == 0u &&
                     ((d == fv && tv == ins->ops[0].u.preg) || (d == tv && fv == ins->ops[0].u.preg))) {
                     MPReg a = ins->ops[1].u.preg, b2 = ins->ops[2].u.preg;
-                    bool comm = (ins->op != MI_T2_SUB);
+                    bool is_bic = (ins->op == MI_T2_AND && ins->aux_lane2 == 1u);
+                    bool comm = (ins->op != MI_T2_SUB && !is_bic);
                     if (a == d || (comm && b2 == d)) {
                         MPReg other = (a == d) ? b2 : a;
                         MCond cc = is_csel ? (MCond)sel->aux_id : MCOND_NE;
@@ -3414,6 +3422,7 @@ static bool t1_emit_function_pass(T1EncCtx *ctx, const MFunc *mf,
                         else if (ins->op == MI_T2_SUB) emit16(ctx, t1_subs_rrr(rnum(d), rnum(d), rnum(other)));
                         else if (ins->op == MI_T2_XOR) emit16(ctx, t1_alu2(T1_ALU_EOR, rnum(d), rnum(other)));
                         else if (ins->op == MI_T2_OR)  emit16(ctx, t1_alu2(T1_ALU_ORR, rnum(d), rnum(other)));
+                        else if (is_bic)               emit16(ctx, t1_alu2(T1_ALU_BIC, rnum(d), rnum(other)));
                         else                           emit16(ctx, t1_alu2(T1_ALU_AND, rnum(d), rnum(other)));
                         patch_b8(ctx, bp, cur_pos(ctx));
                         inv_flags(ctx);
@@ -3535,7 +3544,8 @@ static bool t1_emit_function_pass(T1EncCtx *ctx, const MFunc *mf,
                         continue;
                     }
                     if (ins->op == MI_T2_LI &&
-                        (nxt->op == MI_T2_AND || nxt->op == MI_T2_OR || nxt->op == MI_T2_XOR) &&
+                        ((nxt->op == MI_T2_AND && nxt->aux_lane2 == 0u) ||
+                         nxt->op == MI_T2_OR || nxt->op == MI_T2_XOR) &&
                         nxt->ops[1].u.preg != nxt->ops[2].u.preg) {
                         MPReg other = (nxt->ops[1].u.preg == hi) ? nxt->ops[2].u.preg : nxt->ops[1].u.preg;
                         MOpcode iop = (nxt->op == MI_T2_AND) ? MI_T2_ANDI

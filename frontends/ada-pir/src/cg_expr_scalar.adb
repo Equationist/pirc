@@ -334,6 +334,77 @@ package body Cg_Expr_Scalar is
       end if;
    end Emit_Int_Convert;
 
+   function Emit_F64_To_I64_Round
+     (Ctx      : Context;
+      F64_Reg  : String;
+      Lo_64    : String;
+      Hi_64    : String;
+      Do_Check : Boolean;
+      Tag      : String := "") return String
+   is
+      R_Reg             : constant String := Next_Reg (Ctx.E, "f2ir");
+      V_Reg             : constant String := Next_Reg (Ctx.E, "f2iv");
+      Lo_Ok, Hi_Ok      : Boolean := False;
+      Lo_V, Hi_V        : Integer_64 := 0;
+      Max_Exact_F64_Int : constant Integer_64 := 9_007_199_254_740_992; -- 2**53
+   begin
+      -- Ada LRM 4.6(7): round to nearest integer, ties away from zero (matches PIR round.f64 / frinta)
+      Emit_Inst (Ctx.E, R_Reg & " = round.f64 " & F64_Reg);
+      if Do_Check then
+         Cg_Expr_Checks.Parse_Static_I64 (Lo_64, Lo_Ok, Lo_V);
+         Cg_Expr_Checks.Parse_Static_I64 (Hi_64, Hi_Ok, Hi_V);
+         if Lo_Ok and then Hi_Ok
+           and then Lo_V >= -Max_Exact_F64_Int
+           and then Hi_V <= Max_Exact_F64_Int
+         then
+            -- Both bounds are exact in IEEE-754 f64: single ordered [Lo_V, Hi_V] check
+            -- rejects NaN, +/-Inf, and out-of-range values before exact trap-free fptosi.i64.
+            declare
+               Lo_C : constant String := Next_Reg (Ctx.E, "f2il");
+               Hi_C : constant String := Next_Reg (Ctx.E, "f2ih");
+               C1   : constant String := Next_Reg (Ctx.E, "f2i1");
+               C2   : constant String := Next_Reg (Ctx.E, "f2i2");
+               InR  : constant String := Next_Reg (Ctx.E, "f2ii");
+               Bad  : constant String := Next_Reg (Ctx.E, "f2ib");
+            begin
+               Emit_Inst (Ctx.E, Lo_C & " = const.f64 " & Lo_64 & ".0");
+               Emit_Inst (Ctx.E, Hi_C & " = const.f64 " & Hi_64 & ".0");
+               Emit_Inst (Ctx.E, C1 & " = fcmp_oge.f64 " & R_Reg & ", " & Lo_C);
+               Emit_Inst (Ctx.E, C2 & " = fcmp_ole.f64 " & R_Reg & ", " & Hi_C);
+               Emit_Inst (Ctx.E, InR & " = and.i8 " & C1 & ", " & C2);
+               Emit_Inst (Ctx.E, Bad & " = xor.i8 " & InR & ", 1");
+               Emit_Check_Fail_If (Ctx, Bad, Tag => Tag);
+            end;
+            Emit_Inst (Ctx.E, V_Reg & " = fptosi.i64 " & R_Reg);
+            return V_Reg;
+         else
+            -- General i64 path: check R_Reg in [-2^63, 2^63) (also rejects NaN & +/-Inf)
+            -- so fptosi.i64 is 100% exact and trap-free, then check exact i64 subtype bounds.
+            declare
+               Lo_C : constant String := Next_Reg (Ctx.E, "f2il");
+               Hi_C : constant String := Next_Reg (Ctx.E, "f2ih");
+               C1   : constant String := Next_Reg (Ctx.E, "f2i1");
+               C2   : constant String := Next_Reg (Ctx.E, "f2i2");
+               InR  : constant String := Next_Reg (Ctx.E, "f2ii");
+               Bad  : constant String := Next_Reg (Ctx.E, "f2ib");
+            begin
+               Emit_Inst (Ctx.E, Lo_C & " = const.f64 -9223372036854775808.0");
+               Emit_Inst (Ctx.E, Hi_C & " = const.f64 9223372036854775808.0");
+               Emit_Inst (Ctx.E, C1 & " = fcmp_oge.f64 " & R_Reg & ", " & Lo_C);
+               Emit_Inst (Ctx.E, C2 & " = fcmp_olt.f64 " & R_Reg & ", " & Hi_C);
+               Emit_Inst (Ctx.E, InR & " = and.i8 " & C1 & ", " & C2);
+               Emit_Inst (Ctx.E, Bad & " = xor.i8 " & InR & ", 1");
+               Emit_Check_Fail_If (Ctx, Bad, Tag => Tag);
+            end;
+            Emit_Inst (Ctx.E, V_Reg & " = fptosi.i64 " & R_Reg);
+            Emit_I64_Bounds_Check (Ctx, V_Reg, Lo_64, Hi_64, Tag => Tag);
+            return V_Reg;
+         end if;
+      end if;
+      Emit_Inst (Ctx.E, V_Reg & " = fptosi.i64 " & R_Reg);
+      return V_Reg;
+   end Emit_F64_To_I64_Round;
+
    function Emit_Scalar_Coerce
      (Ctx         : Context;
       Val_Reg     : String;
@@ -369,8 +440,6 @@ package body Cg_Expr_Scalar is
       elsif (From_Ty = "f64" or else From_Ty = "f32") and then To_Ty /= "ptr" then
          declare
             F64        : Unbounded_String := To_Unbounded_String (Val_Reg);
-            V64        : Unbounded_String;
-            Chk        : constant String := A83_Strings.Sel_Str (Ctx.Enable_Checks, "1", "0");
             MinB, MaxB : Long_Integer;
          begin
             Get_Pir_Int_Bounds (To_Ty, Is_Unsigned, MinB, MaxB);
@@ -378,13 +447,16 @@ package body Cg_Expr_Scalar is
                declare
                   Ex : constant String := Next_Reg (Ctx.E, "f2ie");
                begin
-                  Emit_Inst (Ctx.E, Ex & " = fpext.f64 " & Val_Reg);
+                  Emit_Inst (Ctx.E, Ex & " = fpext.f64 " & Cast_Operand (Val_Reg, "f32"));
                   F64 := To_Unbounded_String (Ex);
                end;
             end if;
-            Emit_Call_Or_Invoke (Ctx, "@__ada_f64_to_i64_round",
-              To_String (F64) & ", " & Img (MinB) & ", " & Img (MaxB) & ", " & Chk, "i64", V64);
-            return Emit_Int_Convert (Ctx, To_String (V64), "i64", To_Ty);
+            declare
+               V64 : constant String :=
+                 Emit_F64_To_I64_Round (Ctx, To_String (F64), Img (MinB), Img (MaxB), Ctx.Enable_Checks);
+            begin
+               return Emit_Int_Convert (Ctx, V64, "i64", To_Ty);
+            end;
          end;
       else
          return Emit_Int_Convert (Ctx, Val_Reg, From_Ty, To_Ty, Is_Unsigned => Is_Unsigned);
@@ -401,9 +473,7 @@ package body Cg_Expr_Scalar is
    is
       F64        : Unbounded_String := To_Unbounded_String (F_Reg);
       Div        : constant String := Next_Reg (Ctx.E, "f2xd");
-      V64        : Unbounded_String;
       Sm         : constant IEEE_Float_64 := Fixed_Small (Subst_Resolve_Type (Ctx, Fixed_T));
-      Chk        : constant String := A83_Strings.Sel_Str (Ctx.Enable_Checks and then Tag'Length = 0, "1", "0");
       MinB, MaxB : Long_Integer;
    begin
       Get_Pir_Int_Bounds (Dst_Pir, Is_Unsigned => False, Min_Val => MinB, Max_Val => MaxB);
@@ -411,39 +481,20 @@ package body Cg_Expr_Scalar is
          declare
             Ex : constant String := Next_Reg (Ctx.E, "f2xe");
          begin
-            Emit_Inst (Ctx.E, Ex & " = fpext.f64 " & F_Reg);
+            Emit_Inst (Ctx.E, Ex & " = fpext.f64 " & Cast_Operand (F_Reg, "f32"));
             F64 := To_Unbounded_String (Ex);
          end;
       end if;
       Emit_Inst (Ctx.E, Div & " = fdiv.f64 " & To_String (F64) & ", " & Format_Float64 (Sm));
-      if Tag'Length > 0 then
-         -- Validate finite i64 range before rounding so out-of-range raises Tag (e.g. DATA_ERROR) instead of saturating
-         declare
-            Lo_C : constant String := Next_Reg (Ctx.E, "f2xl");
-            Hi_C : constant String := Next_Reg (Ctx.E, "f2xh");
-            C1   : constant String := Next_Reg (Ctx.E, "f2x1");
-            C2   : constant String := Next_Reg (Ctx.E, "f2x2");
-            InR  : constant String := Next_Reg (Ctx.E, "f2xi");
-            Bad  : constant String := Next_Reg (Ctx.E, "f2xb");
-         begin
-            Emit_Inst (Ctx.E, Lo_C & " = const.f64 -9223372036854775808.0");
-            Emit_Inst (Ctx.E, Hi_C & " = const.f64 9223372036854775808.0");
-            Emit_Inst (Ctx.E, C1 & " = fcmp_oge.f64 " & Div & ", " & Lo_C);
-            Emit_Inst (Ctx.E, C2 & " = fcmp_olt.f64 " & Div & ", " & Hi_C);
-            Emit_Inst (Ctx.E, InR & " = and.i8 " & C1 & ", " & C2);
-            Emit_Inst (Ctx.E, Bad & " = xor.i8 " & InR & ", 1");
-            Emit_Check_Fail_If (Ctx, Bad, Tag => Tag);
-         end;
-         Emit_Call_Or_Invoke (Ctx, "@__ada_f64_to_i64_round",
-           Div & ", -9223372036854775808, 9223372036854775807, 0", "i64", V64);
-         if Dst_Pir /= "i64" then
-            Emit_I64_Bounds_Check (Ctx, To_String (V64), Img (MinB), Img (MaxB), Tag => Tag);
-         end if;
-      else
-         Emit_Call_Or_Invoke (Ctx, "@__ada_f64_to_i64_round",
-           Div & ", " & Img (MinB) & ", " & Img (MaxB) & ", " & Chk, "i64", V64);
-      end if;
-      return Emit_Int_Convert (Ctx, To_String (V64), "i64", Dst_Pir);
+      declare
+         V64 : constant String :=
+           Emit_F64_To_I64_Round
+             (Ctx, Div, Img (MinB), Img (MaxB),
+              Do_Check => (Tag'Length > 0) or else Ctx.Enable_Checks,
+              Tag      => Tag);
+      begin
+         return Emit_Int_Convert (Ctx, V64, "i64", Dst_Pir);
+      end;
    end Emit_F64_To_Fixed_Ticks;
 
    -- Shared helper: emit a float constant safely without overflowing f32/f64 PIR immediates
@@ -1079,7 +1130,8 @@ package body Cg_Expr_Scalar is
      (Ctx     : Context;
       Tgt     : Scalar_Target;
       Dst_T   : TREE := CONST_VOID;
-      Dst_Pir : String := "") return String
+      Dst_Pir : String := "";
+      Src_Exp : TREE := CONST_VOID) return String
    is
       Cur_R : Unbounded_String;
       Cur_P : Unbounded_String := Tgt.Inner_Pir;
@@ -1122,23 +1174,33 @@ package body Cg_Expr_Scalar is
       end loop;
       if not Is_Void_Tree (Dst_T) and then Dst_Pir /= "" then
          declare
-            Fin_R : constant String :=
-              Emit_Typed_Scalar_Convert (Ctx, To_String (Cur_R), Cur_T, To_String (Cur_P), Dst_T, Dst_Pir, Check_Range => True);
+            Eff_Exp : TREE := CONST_VOID;
          begin
-            Emit_Discriminant_Check (Ctx, Fin_R, Dst_T, Is_Access => True);
-            return Fin_R;
+            if Tgt.N_Convs = 0 and then not Tgt.Is_Shared then
+               Eff_Exp := Src_Exp;
+            end if;
+            declare
+               Fin_R : constant String :=
+                 Emit_Typed_Scalar_Convert
+                   (Ctx, To_String (Cur_R), Cur_T, To_String (Cur_P), Dst_T, Dst_Pir,
+                    Check_Range => True, Src_Exp => Eff_Exp);
+            begin
+               Emit_Discriminant_Check (Ctx, Fin_R, Dst_T, Is_Access => True);
+               return Fin_R;
+            end;
          end;
       end if;
       return To_String (Cur_R);
    end Emit_Load_Scalar_Target;
 
    procedure Emit_Store_Scalar_Target
-     (Ctx     : Context;
-      Tgt     : Scalar_Target;
-      Val_Reg : String;
-      Val_Pir : String;
-      Val_T   : TREE;
-      Val_Exp : TREE := CONST_VOID)
+     (Ctx             : Context;
+      Tgt             : Scalar_Target;
+      Val_Reg         : String;
+      Val_Pir         : String;
+      Val_T           : TREE;
+      Val_Exp         : TREE := CONST_VOID;
+      Trust_Src_Range : Boolean := False)
    is
       Cur_R : Unbounded_String := To_Unbounded_String (Val_Reg);
       Cur_P : Unbounded_String := To_Unbounded_String (Val_Pir);
@@ -1171,12 +1233,29 @@ package body Cg_Expr_Scalar is
          if Length (Tgt.Rec_Ptr) > 0 and then not Is_Void_Tree (Tgt.Rec_Type) then
             Bind_Record_Discs_For_Component (Ctx, To_String (Tgt.Rec_Ptr), Tgt.Rec_Type, DScp);
          end if;
-         Fin_R := To_Unbounded_String
-           (Emit_Typed_Scalar_Convert
-              (Ctx, To_String (Cur_R), Cur_T, To_String (Cur_P),
-               Tgt.Inner_T, To_String (Tgt.Inner_Pir),
-               Check_Range => True,
-               Src_Exp     => Eff_Exp));
+         declare
+            Do_Chk : Boolean := True;
+         begin
+            if Trust_Src_Range and then Tgt.N_Convs = 0 and then not Tgt.Is_Shared then
+               declare
+                  ST_R : constant TREE := Subst_Resolve_Type (Ctx, Cur_T);
+                  DT_R : constant TREE := Subst_Resolve_Type (Ctx, Tgt.Inner_T);
+               begin
+                  if not Is_Void_Tree (ST_R) and then ST_R = DT_R
+                    and then Is_Discrete_Type (DT_R)
+                    and then not Has_Saved_Type_Range (Ctx, DT_R)
+                  then
+                     Do_Chk := False;
+                  end if;
+               end;
+            end if;
+            Fin_R := To_Unbounded_String
+              (Emit_Typed_Scalar_Convert
+                 (Ctx, To_String (Cur_R), Cur_T, To_String (Cur_P),
+                  Tgt.Inner_T, To_String (Tgt.Inner_Pir),
+                  Check_Range => Do_Chk,
+                  Src_Exp     => Eff_Exp));
+         end;
          Emit_Discriminant_Check (Ctx, To_String (Fin_R), Tgt.Inner_T, Is_Access => True);
          Restore_Temp_Vars (Ctx, DScp);
          Pop_Var_Saved_Overlay (Ctx, Ov);
@@ -1277,21 +1356,18 @@ package body Cg_Expr_Scalar is
    begin
       if not Is_Void_Tree (DT) then
          declare
-            Chk        : constant String := A83_Strings.Sel_Str (Ctx.Enable_Checks, "1", "0");
             UnsD       : constant Boolean := Is_Unsigned_Scalar (DT, Dst_Pir);
             MinB, MaxB : Long_Integer;
 
             function Round_F64_To_Dst (F64_Reg : String) return String is
-               V64 : Unbounded_String;
-               R   : Unbounded_String;
+               V64 : constant String :=
+                 Emit_F64_To_I64_Round (Ctx, F64_Reg, Img (MinB), Img (MaxB), Ctx.Enable_Checks);
+               R   : constant String := Emit_Int_Convert (Ctx, V64, "i64", Dst_Pir);
             begin
-               Emit_Call_Or_Invoke (Ctx, "@__ada_f64_to_i64_round",
-                 F64_Reg & ", " & Img (MinB) & ", " & Img (MaxB) & ", " & Chk, "i64", V64);
-               R := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (V64), "i64", Dst_Pir));
                if Check_Range then
-                  Emit_Range_Check (Ctx, To_String (R), Dst_Pir, DT);
+                  Emit_Range_Check (Ctx, R, Dst_Pir, DT);
                end if;
-               return To_String (R);
+               return R;
             end Round_F64_To_Dst;
          begin
             Get_Pir_Int_Bounds (Dst_Pir, UnsD, MinB, MaxB);

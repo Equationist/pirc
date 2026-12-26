@@ -1393,13 +1393,17 @@ bool pir_i386_frame_lower(MFunc *mf, PirDiag *diag) {
     }
 
     X86FoldCfg fold_cfg = {
-        .is_64         = false,
-        .allow_rip_sym = false,
-        .scr_gp_mask   = (1u << (x64_reg_num(I386_SCRATCH_GP0) & 7u)) |
-                         (edi_promoted ? 0u : (1u << (x64_reg_num(I386_SCRATCH_GP1) & 7u))),
-        .scr_fp_mask   = (1u << (x64_reg_num(I386_SCRATCH_FP0) & 7u)) |
-                         (1u << (x64_reg_num(I386_SCRATCH_FP1) & 7u)) |
-                         (1u << (x64_reg_num(I386_SCRATCH_FP2) & 7u)),
+        .is_64               = false,
+        .allow_rip_sym       = false,
+        .use_vex             = false,
+        .allow_test_mi       = false,
+        .scr_gp_mask         = (1u << (x64_reg_num(I386_SCRATCH_GP0) & 7u)) |
+                               (edi_promoted ? 0u : (1u << (x64_reg_num(I386_SCRATCH_GP1) & 7u))),
+        .scr_fp_mask         = (1u << (x64_reg_num(I386_SCRATCH_FP0) & 7u)) |
+                               (1u << (x64_reg_num(I386_SCRATCH_FP1) & 7u)) |
+                               (1u << (x64_reg_num(I386_SCRATCH_FP2) & 7u)),
+        .caller_clob_gp_mask = 0u,
+        .caller_clob_fp_mask = 0u,
     };
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
         x86_cisc_fold_block(&mf->blocks.data[b], &fold_cfg);

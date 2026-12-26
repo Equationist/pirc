@@ -130,6 +130,12 @@ package Cg_State is
       Loop_I64_Reg    : Unbounded_String;
       -- True when Pir_Name / Desc_Global / Con_Global / Bit_Idx_Global is a subunit display key
       Is_Display_Sym  : Boolean := False;
+      -- True when a local dynamic array was allocated directly on Secondary Stack for NRVO return
+      Is_NRVO_SS      : Boolean := False;
+      -- True when a local fixed-size composite was placed directly in %__ret for NRVO return
+      Is_NRVO_Comp    : Boolean := False;
+      -- True when VK_Global points to immutable .rodata storage
+      Is_RO_Global    : Boolean := False;
    end record;
 
    package Var_Maps is new A83_Hash_Maps
@@ -500,6 +506,7 @@ package Cg_State is
       Cur_Ret_Comp      : Boolean := False;
       Cur_Ret_Uncon     : Boolean := False;
       Cur_Ret_Ptr       : Unbounded_String;
+      Cur_NRVO_Var_Key  : Unsigned_32 := 0;
       Cur_Frame_Reg     : Unbounded_String;
       Cur_SL_Reg        : Unbounded_String;
       Cur_Master_Reg    : Unbounded_String;
@@ -511,6 +518,7 @@ package Cg_State is
       Pkg_Task_Groups   : I64_Maps.Map;  -- local package task group IDs (PID key -> group_id)
       Pkgs_With_Bodies  : U32_Sets.Set;  -- package ID keys known to have a package body in this CU
       No_Elab_Check_Subps : U32_Sets.Set; -- local subp keys proven elaborated before any possible call
+      Readonly_Vars       : U32_Sets.Set; -- local/body variable keys proven never mutated or aliased
       In_Local_Subu_Pkg : Boolean := False; -- True while elaborating a non-library separate package body
       Cur_Task_Group_Id : Integer_64 := 0;
       Next_Task_Group_Id : Integer_64 := 1;
@@ -563,7 +571,17 @@ package Cg_State is
    function Target_Scalar_Align (Ctx : Context; Nat_Bytes : Natural) return Natural;
    function Target_Align_For_Type (Ctx : Context; Pir_Type : String) return Natural;
    function Target_Arr_Desc_Size (Ctx : Context) return Natural;
+   function Target_Arr_Desc_Size_ND (Ctx : Context; NDims : Natural) return Natural;
    function Target_Arr_Desc_Align (Ctx : Context) return Natural;
+
+   -- Parse a signed decimal integer literal string (no leading '%') into Integer_64
+   procedure Try_Parse_I64_Lit
+     (S   : String;
+      Val : out Integer_64;
+      Ok  : out Boolean);
+
+   -- True when T has a pre-evaluated dynamic scalar range saved in Saved_Type_Ranges
+   function Has_Saved_Type_Range (Ctx : Context; T : TREE) return Boolean;
    function Al_Ptr (Ctx : Context) return String;
    function Al_I64 (Ctx : Context) return String;
    function Al_I32 (Ctx : Context) return String;
@@ -588,6 +606,7 @@ package Cg_State is
       Cur_Ret_Comp                : Boolean := False;
       Cur_Ret_Uncon               : Boolean := False;
       Cur_Ret_Ptr                 : Unbounded_String;
+      Cur_NRVO_Var_Key            : Unsigned_32 := 0;
       Cur_Frame_Reg               : Unbounded_String;
       Cur_SL_Reg                  : Unbounded_String;
       Cur_Master_Reg              : Unbounded_String;
@@ -631,18 +650,20 @@ package Cg_State is
 
    -- Context-aware compile-time integer constant folding, discrete bounds, and static range inference
    procedure Eval_Static_Int_Ctx
-     (Ctx   : Context;
-      Node  : TREE;
-      Val   : out Integer_64;
-      Valid : out Boolean;
-      Depth : Natural := 0);
+     (Ctx          : Context;
+      Node         : TREE;
+      Val          : out Integer_64;
+      Valid        : out Boolean;
+      Depth        : Natural := 0;
+      Ignore_Discs : Boolean := False);
 
    procedure Get_Discrete_Bounds_Ctx
-     (Ctx    : Context;
-      T      : TREE;
-      Static : out Boolean;
-      First  : out Integer_64;
-      Last   : out Integer_64);
+     (Ctx          : Context;
+      T            : TREE;
+      Static       : out Boolean;
+      First        : out Integer_64;
+      Last         : out Integer_64;
+      Ignore_Discs : Boolean := False);
 
    procedure Infer_Static_Int_Range
      (Ctx     : Context;
@@ -845,8 +866,11 @@ package Cg_State is
       Release_SS    : Boolean := True;
       Restore_SP    : Boolean := True);
 
+   -- Scan a package body block for private variable declarations that are never mutated/aliased
+   procedure Scan_Readonly_Body_Vars (Ctx : Context; Block_Node : TREE);
+
    -- Storage byte size / alignment / PIR type of an element stored inside an array or record
-   -- (dynamic constrained arrays are stored inline as @__ada_arr_desc structs).
+   -- (dynamic constrained arrays are stored inline as compact @__ada_arr_desc_<ND> structs).
    function Elem_Storage_Size (Ctx : Context; ETI : Type_Info) return Natural;
    function Elem_Storage_Align (Ctx : Context; ETI : Type_Info) return Natural;
    function Elem_Storage_Pir_Type

@@ -2208,15 +2208,11 @@ package body Cg_Expr_RTL is
       begin
          if Dur_PT = "f32" or else Dur_PT = "f64" then
             declare
-               F64   : constant String := Emit_Scalar_Coerce (Ctx, Dur_Reg, Dur_PT, "f64");
-               Sc    : constant String := Next_Reg (Ctx.E, Pfx);
-               Chk   : constant String := A83_Strings.Sel_Str (Ctx.Enable_Checks, "1", "0");
-               Dur_R : Unbounded_String;
+               F64 : constant String := Emit_Scalar_Coerce (Ctx, Dur_Reg, Dur_PT, "f64");
+               Sc  : constant String := Next_Reg (Ctx.E, Pfx);
             begin
                Emit_Inst (Ctx.E, Sc & " = fmul.f64 " & F64 & ", 1.0E+9");
-               Emit_Call_Or_Invoke (Ctx, "@__ada_f64_to_i64_round",
-                 Sc & ", " & Lo_Ns & ", " & Hi_Ns & ", " & Chk, "i64", Dur_R);
-               return To_String (Dur_R);
+               return Cg_Expr_Scalar.Emit_F64_To_I64_Round (Ctx, Sc, Lo_Ns, Hi_Ns, Ctx.Enable_Checks);
             end;
          else
             declare

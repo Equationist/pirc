@@ -939,28 +939,49 @@ package body Cg_Expr_Arrays is
      (Ctx      : Context;
       First_64 : String;
       Last_64  : String;
-      Exc_Tag  : String := "") return String
+      Exc_Tag  : String := "";
+      No_Ovf   : Boolean := False) return String
    is
-      Ge  : constant String := Next_Reg (Ctx.E, "dlcg");
-      D64 : constant String := Next_Reg (Ctx.E, "dlcd");
-      N64 : constant String := Next_Reg (Ctx.E, "dlcn");
-      Res : constant String := Next_Reg (Ctx.E, "dlcr");
+      FV, LV : Integer_64 := 0;
+      FO, LO : Boolean := False;
    begin
-      Emit_Inst (Ctx.E, Ge  & " = cmp_ge_s.i64 " & Last_64 & ", " & First_64);
-      Emit_Inst (Ctx.E, D64 & " = sub.i64 " & Last_64 & ", " & First_64);
-      if Ctx.Enable_Checks then
-         declare
-            Ovf : constant String := Next_Reg (Ctx.E, "dlco");
-            Bad : constant String := Next_Reg (Ctx.E, "dlcb");
-         begin
-            Emit_Inst (Ctx.E, Ovf & " = cmp_ge_u.i64 " & D64 & ", 9223372036854775807");
-            Emit_Inst (Ctx.E, Bad & " = and.i8 " & Ge & ", " & Ovf);
-            Emit_Check_Fail_If (Ctx, Bad, Tag => Exc_Tag);
-         end;
+      Try_Parse_I64_Lit (First_64, FV, FO);
+      Try_Parse_I64_Lit (Last_64, LV, LO);
+      if FO and then LO then
+         if LV < FV then
+            return "0";
+         elsif FV >= 0 or else LV <= Integer_64'Last + FV then
+            declare
+               Diff : constant Integer_64 := LV - FV;
+            begin
+               if Diff < Integer_64'Last then
+                  return Img (Long_Integer (Diff + 1));
+               end if;
+            end;
+         end if;
       end if;
-      Emit_Inst (Ctx.E, N64 & " = add.i64 " & D64 & ", 1");
-      Emit_Inst (Ctx.E, Res & " = select.i64 " & Ge & ", " & N64 & ", 0");
-      return Res;
+      declare
+         Ge  : constant String := Next_Reg (Ctx.E, "dlcg");
+         D64 : constant String := Next_Reg (Ctx.E, "dlcd");
+         N64 : constant String := Next_Reg (Ctx.E, "dlcn");
+         Res : constant String := Next_Reg (Ctx.E, "dlcr");
+      begin
+         Emit_Inst (Ctx.E, Ge  & " = cmp_ge_s.i64 " & Last_64 & ", " & First_64);
+         Emit_Inst (Ctx.E, D64 & " = sub.i64 " & Last_64 & ", " & First_64);
+         if Ctx.Enable_Checks and then not No_Ovf then
+            declare
+               Ovf : constant String := Next_Reg (Ctx.E, "dlco");
+               Bad : constant String := Next_Reg (Ctx.E, "dlcb");
+            begin
+               Emit_Inst (Ctx.E, Ovf & " = cmp_ge_u.i64 " & D64 & ", 9223372036854775807");
+               Emit_Inst (Ctx.E, Bad & " = and.i8 " & Ge & ", " & Ovf);
+               Emit_Check_Fail_If (Ctx, Bad, Tag => Exc_Tag);
+            end;
+         end if;
+         Emit_Inst (Ctx.E, N64 & " = add.i64 " & D64 & ", 1");
+         Emit_Inst (Ctx.E, Res & " = select.i64 " & Ge & ", " & N64 & ", 0");
+         return Res;
+      end;
    end Emit_Dim_Len_Checked_I64;
 
    function Emit_Range_End_Checked_I64
@@ -1344,7 +1365,8 @@ package body Cg_Expr_Arrays is
       Elem_Sz       : Natural;
       Tot_Elems     : out Unbounded_String;
       Tot_Bytes     : out Unbounded_String;
-      Is_Bit_Packed : Boolean := False)
+      Is_Bit_Packed : Boolean := False;
+      Idx_Fits_I32  : Boolean := False)
    is
       ND    : constant Natural := Max_Nat (1, Min_Nat (NDims, Max_Array_Dims));
       ESz   : constant Natural := Max_Nat (1, Elem_Sz);
@@ -1352,21 +1374,41 @@ package body Cg_Expr_Arrays is
    begin
       if ND = 1 then
          declare
-            Len1 : constant String := Emit_Dim_Len_Checked_I64 (Ctx, To_String (Firsts (1)), To_String (Lasts (1)), Storage_Error_Tag (Ctx));
+            Len1 : constant String := Emit_Dim_Len_Checked_I64
+              (Ctx, To_String (Firsts (1)), To_String (Lasts (1)), Storage_Error_Tag (Ctx), No_Ovf => Idx_Fits_I32);
          begin
             Tot_Elems := To_Unbounded_String (Len1);
             if Is_Bit_Packed then
                Tot_Bytes := To_Unbounded_String (Emit_Packed_Byte_Size (Ctx, Len1));
+            elsif ESz = 1 then
+               Tot_Bytes := To_Unbounded_String (Len1);
             else
                declare
-                  Byt : constant String := Next_Reg (Ctx.E, "asb");
-                  Ovf : constant String := Next_Reg (Ctx.E, "asov");
+                  LV : Integer_64 := 0;
+                  LO : Boolean := False;
                begin
-                  Emit_Inst (Ctx.E, Byt & ", " & Ovf & " = mul_ovf_s.i64 " & Len1 & ", " & Img (ESz));
-                  if Ctx.Enable_Checks then
-                     Emit_Check_Fail_If (Ctx, Ovf, Storage_Error_Tag (Ctx));
+                  Try_Parse_I64_Lit (Len1, LV, LO);
+                  if LO and then LV >= 0 and then LV <= Integer_64'Last / Integer_64 (ESz) then
+                     Tot_Bytes := To_Unbounded_String (Img (Long_Integer (LV * Integer_64 (ESz))));
+                  elsif Idx_Fits_I32 and then ESz <= 1_000_000_000 then
+                     declare
+                        Byt : constant String := Next_Reg (Ctx.E, "asb");
+                     begin
+                        Emit_Inst (Ctx.E, Byt & " = mul.i64 " & Len1 & ", " & Img (ESz));
+                        Tot_Bytes := To_Unbounded_String (Byt);
+                     end;
+                  else
+                     declare
+                        Byt : constant String := Next_Reg (Ctx.E, "asb");
+                        Ovf : constant String := Next_Reg (Ctx.E, "asov");
+                     begin
+                        Emit_Inst (Ctx.E, Byt & ", " & Ovf & " = mul_ovf_s.i64 " & Len1 & ", " & Img (ESz));
+                        if Ctx.Enable_Checks then
+                           Emit_Check_Fail_If (Ctx, Ovf, Storage_Error_Tag (Ctx));
+                        end if;
+                        Tot_Bytes := To_Unbounded_String (Byt);
+                     end;
                   end if;
-                  Tot_Bytes := To_Unbounded_String (Byt);
                end;
             end if;
          end;
@@ -1415,6 +1457,8 @@ package body Cg_Expr_Arrays is
             end loop;
             if Is_Bit_Packed then
                Byt_R := To_Unbounded_String (Emit_Packed_Byte_Size (Ctx, To_String (Cur)));
+            elsif ESz = 1 then
+               Byt_R := Cur;
             else
                declare
                   Byt  : constant String := Next_Reg (Ctx.E, "asb");
@@ -1829,9 +1873,46 @@ package body Cg_Expr_Arrays is
       Any_Mis : Unbounded_String;
       L_Null  : Unbounded_String;
       R_Null  : Unbounded_String;
+
+      function Dim1_Idx_Fits_I32 (T : TREE) return Boolean is
+         RT : constant TREE := Subst_Resolve_Type (Ctx, T);
+         TI : Type_Info;
+      begin
+         if Is_Void_Tree (RT) then
+            return False;
+         end if;
+         TI := Get_Type_Info (Ctx, RT);
+         if (TI.Kind = TK_Constrained_Array or else TI.Kind = TK_Unconstrained_Array)
+           and then TI.NDims >= 1 and then not Is_Void_Tree (TI.Dims (1).Idx_Type)
+         then
+            declare
+               BT : constant TREE := Subst_Base_Type (Ctx, TI.Dims (1).Idx_Type);
+            begin
+               return not Is_Void_Tree (BT) and then Is_Discrete_Type (BT) and then Scalar_Bits (BT) <= 32;
+            end;
+         end if;
+         return False;
+      end Dim1_Idx_Fits_I32;
    begin
       if not Ctx.Enable_Checks then
          return;
+      end if;
+      -- Fast path for 1-D arrays with <=32-bit index base types (e.g. String):
+      -- compute exact overflow-free i64 lengths so backend GVN/CSE merges with 'Length / byte-size!
+      if ND = 1 and then Dim1_Idx_Fits_I32 (LHS.Ada_Type) and then Dim1_Idx_Fits_I32 (RHS.Ada_Type) then
+         declare
+            LF, LL, RF, RL : Unbounded_String;
+            LLen, RLen     : Unbounded_String;
+            Mis            : constant String := Next_Reg (Ctx.E, "almis");
+         begin
+            Get_Array_Dim_Bounds (Ctx, LHS, 1, LF, LL);
+            Get_Array_Dim_Bounds (Ctx, RHS, 1, RF, RL);
+            LLen := To_Unbounded_String (Emit_Dim_Len_Checked_I64 (Ctx, To_String (LF), To_String (LL), No_Ovf => True));
+            RLen := To_Unbounded_String (Emit_Dim_Len_Checked_I64 (Ctx, To_String (RF), To_String (RL), No_Ovf => True));
+            Emit_Inst (Ctx.E, Mis & " = cmp_ne.i64 " & To_String (LLen) & ", " & To_String (RLen));
+            Emit_Check_Fail_If (Ctx, Mis);
+            return;
+         end;
       end if;
       for D_I in 1 .. ND loop
          declare

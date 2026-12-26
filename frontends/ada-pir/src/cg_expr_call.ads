@@ -31,6 +31,7 @@ package Cg_Expr_Call is
       Tgt            : Scalar_Target;
       Src_Pir        : Unbounded_String;
       Src_Align      : Natural := 4;
+      Was_In_Out     : Boolean := False;
       Tmp_Val        : Expr_Val;
    end record;
 

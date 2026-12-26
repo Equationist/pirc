@@ -236,11 +236,12 @@ package Cg_Expr is
 
    -- Emit default initialization (discriminants, default record components, null access, tasks) into Dst_Ptr
    procedure Emit_Default_Init
-     (Ctx            : Context;
-      Dst_Ptr        : String;
-      Dst_Type       : TREE;
-      Activate_Tasks : Boolean := False;
-      Max_Align      : Natural := 8);
+     (Ctx                 : Context;
+      Dst_Ptr             : String;
+      Dst_Type            : TREE;
+      Activate_Tasks      : Boolean := False;
+      Max_Align           : Natural := 8;
+      Allow_Stack_Dyn_Arr : Boolean := False);
 
    -- Create an Ada 83 task handle (ptr) for Task_Spec in current master
    function Emit_Create_Task_Handle
@@ -405,15 +406,17 @@ package Cg_Expr is
      (Ctx     : Context;
       Tgt     : Scalar_Target;
       Dst_T   : TREE := CONST_VOID;
-      Dst_Pir : String := "") return String;
+      Dst_Pir : String := "";
+      Src_Exp : TREE := CONST_VOID) return String;
 
    procedure Emit_Store_Scalar_Target
-     (Ctx     : Context;
-      Tgt     : Scalar_Target;
-      Val_Reg : String;
-      Val_Pir : String;
-      Val_T   : TREE;
-      Val_Exp : TREE := CONST_VOID);
+     (Ctx             : Context;
+      Tgt             : Scalar_Target;
+      Val_Reg         : String;
+      Val_Pir         : String;
+      Val_T           : TREE;
+      Val_Exp         : TREE := CONST_VOID;
+      Trust_Src_Range : Boolean := False);
 
    -- LRM 13.3: Encode/decode custom enumeration SM_REP codes at memory load/store boundaries
    function Emit_Mem_Encode_Scalar
@@ -524,7 +527,8 @@ package Cg_Expr is
      (Ctx      : Context;
       First_64 : String;
       Last_64  : String;
-      Exc_Tag  : String := "") return String;
+      Exc_Tag  : String := "";
+      No_Ovf   : Boolean := False) return String;
 
    type Bool_Array_4 is array (1 .. Max_Array_Dims) of Boolean;
 
@@ -555,7 +559,8 @@ package Cg_Expr is
       Elem_Sz       : Natural;
       Tot_Elems     : out Unbounded_String;
       Tot_Bytes     : out Unbounded_String;
-      Is_Bit_Packed : Boolean := False);
+      Is_Bit_Packed : Boolean := False;
+      Idx_Fits_I32  : Boolean := False);
 
    -- Emit Ada 83 LRM 5.2.1(2) array length check across dims 1..NDims (with null-to-null allowance)
    procedure Emit_Array_Length_Check

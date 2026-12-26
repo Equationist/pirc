@@ -7,6 +7,7 @@ with Diana_Util; use Diana_Util;
 with Pir_Emit; use Pir_Emit;
 with Cg_Expr_Arrays;
 with Cg_Expr_Checks;
+with Cg_Expr_Composite;
 
 package body Cg_Expr_Alloc is
 
@@ -708,25 +709,33 @@ package body Cg_Expr_Alloc is
                   Use_SS    : Boolean := False;
                   Init_P    : Unbounded_String;
                   SS_Mk     : Unbounded_String;
+                  SBA_Done  : Boolean := False;
                begin
-                  if Use_Tmp then
-                     Emit_Temp_Buffer_Begin (Ctx, Img (Sz_S), Al_S, Sz_S, Init_P, SS_Mk, Use_SS);
+                  if DTI.Kind = TK_Record and then not Use_Tmp then
+                     Cg_Expr_Composite.Try_Emit_Single_Block_Rec_Alloc (Ctx, Alloc_T, Ptr_R, SBA_Done);
+                  end if;
+                  if SBA_Done then
+                     Emit_Discriminant_Check (Ctx, To_String (Ptr_R), ET, Is_Access => True);
                   else
-                     Emit_Acc_Alloc (Img (Sz_S), Ptr_R, Align => Al_S);
-                     Init_P := Ptr_R;
-                  end if;
-                  if Has_Tasks then
-                     Begin_Alloc_Master_Guard (G);
-                  end if;
-                  Emit_Default_Init (Ctx, To_String (Init_P), Alloc_T, Activate_Tasks => False);
-                  Emit_Discriminant_Check (Ctx, To_String (Init_P), ET, Is_Access => True);
-                  if Use_Tmp then
-                     Emit_Acc_Alloc (Img (Sz_S), Ptr_R, Align => Al_S);
-                     Emit_Inst (Ctx.E, "memcpy " & To_String (Ptr_R) & ", " & To_String (Init_P) & ", " & Img (Sz_S) & ", align " & Img (Al_S));
-                     Emit_Temp_Buffer_End (Ctx, To_String (SS_Mk), Use_SS);
-                  end if;
-                  if Has_Tasks then
-                     End_Alloc_Master_Guard (G);
+                     if Use_Tmp then
+                        Emit_Temp_Buffer_Begin (Ctx, Img (Sz_S), Al_S, Sz_S, Init_P, SS_Mk, Use_SS);
+                     else
+                        Emit_Acc_Alloc (Img (Sz_S), Ptr_R, Align => Al_S);
+                        Init_P := Ptr_R;
+                     end if;
+                     if Has_Tasks then
+                        Begin_Alloc_Master_Guard (G);
+                     end if;
+                     Emit_Default_Init (Ctx, To_String (Init_P), Alloc_T, Activate_Tasks => False);
+                     Emit_Discriminant_Check (Ctx, To_String (Init_P), ET, Is_Access => True);
+                     if Use_Tmp then
+                        Emit_Acc_Alloc (Img (Sz_S), Ptr_R, Align => Al_S);
+                        Emit_Inst (Ctx.E, "memcpy " & To_String (Ptr_R) & ", " & To_String (Init_P) & ", " & Img (Sz_S) & ", align " & Img (Al_S));
+                        Emit_Temp_Buffer_End (Ctx, To_String (SS_Mk), Use_SS);
+                     end if;
+                     if Has_Tasks then
+                        End_Alloc_Master_Guard (G);
+                     end if;
                   end if;
                end;
             end if;

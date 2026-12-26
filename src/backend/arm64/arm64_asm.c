@@ -382,7 +382,23 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_A64_ADD_RI: case MI_A64_ADDS_RI:
-        case MI_A64_SUB_RI: case MI_A64_SUBS_RI:
+        case MI_A64_SUB_RI: case MI_A64_SUBS_RI: {
+            bool is_sub = (ins->op == MI_A64_SUB_RI || ins->op == MI_A64_SUBS_RI);
+            bool set_f  = (ins->op == MI_A64_ADDS_RI || ins->op == MI_A64_SUBS_RI);
+            int64_t imm = ins->ops[2].u.imm;
+            if (imm < 0) is_sub = !is_sub;
+            uint64_t u = (imm < 0) ? (0u - (uint64_t)imm) : (uint64_t)imm;
+            const char *m = is_sub ? (set_f ? "subs" : "sub") : (set_f ? "adds" : "add");
+            fmt_gp(r0, sizeof(r0), ins->ops[0].u.preg, ins->width);
+            fmt_gp(r1, sizeof(r1), ins->ops[1].u.preg, ins->width);
+            if (u > 0xFFFu && (u & 0xFFFu) == 0u && (u >> 12u) <= 0xFFFu) {
+                fprintf(out, "\t%s %s, %s, #%" PRIu64 ", lsl #12\n", m, r0, r1, u >> 12u);
+            } else {
+                fprintf(out, "\t%s %s, %s, #%" PRIu64 "\n", m, r0, r1, u);
+            }
+            return;
+        }
+
         case MI_A64_LSL_RI: case MI_A64_LSR_RI: case MI_A64_ASR_RI:
         case MI_A64_ROR_RI:
             fmt_gp(r0, sizeof(r0), ins->ops[0].u.preg, ins->width);
@@ -451,10 +467,19 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             fprintf(out, "\tcmp %s, %s\n", r0, r1);
             return;
 
-        case MI_A64_CMP_RI:
+        case MI_A64_CMP_RI: {
+            int64_t imm = ins->ops[1].u.imm;
+            bool is_cmn = (imm < 0);
+            uint64_t u = is_cmn ? (0u - (uint64_t)imm) : (uint64_t)imm;
+            const char *m = is_cmn ? "cmn" : "cmp";
             fmt_gp(r0, sizeof(r0), ins->ops[0].u.preg, ins->width);
-            fprintf(out, "\tcmp %s, #%" PRId64 "\n", r0, ins->ops[1].u.imm);
+            if (u > 0xFFFu && (u & 0xFFFu) == 0u && (u >> 12u) <= 0xFFFu) {
+                fprintf(out, "\t%s %s, #%" PRIu64 ", lsl #12\n", m, r0, u >> 12u);
+            } else {
+                fprintf(out, "\t%s %s, #%" PRIu64 "\n", m, r0, u);
+            }
             return;
+        }
 
         case MI_A64_CMP_SXTW:
             fmt_gp(r0, sizeof(r0), ins->ops[0].u.preg, 8u);
@@ -801,11 +826,16 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             fprintf(out, "\t%s %s, %s\n", ins->op == MI_A64_SCVTF ? "scvtf" : "ucvtf", r0, r1);
             return;
 
-        case MI_A64_FCVTZS: case MI_A64_FCVTZU:
+        case MI_A64_FCVTZS: case MI_A64_FCVTZU: {
+            bool is_s = (ins->op == MI_A64_FCVTZS);
+            const char *m = (ins->aux_id == 1u) ? (is_s ? "fcvtms" : "fcvtmu")
+                          : (ins->aux_id == 2u) ? (is_s ? "fcvtps" : "fcvtpu")
+                                                : (is_s ? "fcvtzs" : "fcvtzu");
             fmt_gp(r0, sizeof(r0), ins->ops[0].u.preg, ins->width);
             fmt_fp(r1, sizeof(r1), ins->ops[1].u.preg, ins->aux_width);
-            fprintf(out, "\t%s %s, %s\n", ins->op == MI_A64_FCVTZS ? "fcvtzs" : "fcvtzu", r0, r1);
+            fprintf(out, "\t%s %s, %s\n", m, r0, r1);
             return;
+        }
 
         /* NEON SIMD */
         case MI_A64_VADD:  case MI_A64_VSUB:  case MI_A64_VMUL:  case MI_A64_VMLA:  case MI_A64_VUQSUB:

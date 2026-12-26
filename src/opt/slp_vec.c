@@ -27,8 +27,8 @@
 #include "lower/lower.h"
 
 #define SLP_MAX_VF    32u
-#define SLP_MAX_NODES 64u
-#define SLP_MAX_DEPTH 12u
+#define SLP_MAX_NODES 96u
+#define SLP_MAX_DEPTH 16u
 
 typedef enum {
     SLP_RED_NONE = 0,
@@ -55,7 +55,7 @@ typedef enum {
     SLP_NODE_SPLAT = 0,
     SLP_NODE_LOAD,
     SLP_NODE_OP,
-    SLP_NODE_ALTOP,        /* mixed fadd/fsub lanes -> fneg + shuffle + fadd */
+    SLP_NODE_ALTOP,        /* mixed add/sub or fadd/fsub lanes -> neg + shuffle + add */
     SLP_NODE_PARTIAL_FNEG, /* mixed fneg(x)/x lanes -> fneg + shuffle */
     SLP_NODE_SHUF,         /* permutation/broadcast of an existing SLP node */
     SLP_NODE_GATHER
@@ -404,7 +404,8 @@ static int32_t slp_find_existing_node(const SlpCtx *ctx, const PirOperand *ops,
                                       uint32_t vf, PirType scalar_ty, bool is_mask) {
     for (uint32_t i = 0u; i < ctx->nnodes; ++i) {
         const SlpNode *n = &ctx->nodes[i];
-        if (n->vf != vf || n->is_mask != is_mask || !pir_type_eq(n->scalar_ty, scalar_ty)) continue;
+        if (n->vf != vf || n->is_mask != is_mask) continue;
+        if (!is_mask && !pir_type_eq(n->scalar_ty, scalar_ty)) continue;
         bool eq = true;
         for (uint32_t k = 0u; k < vf; ++k) {
             if (!pir_operand_eq_exact(n->lanes[k], ops[k])) { eq = false; break; }
@@ -492,7 +493,6 @@ static int32_t slp_build_node(SlpCtx *ctx, const PirOperand *ops, uint32_t vf,
     if (ctx->nnodes >= SLP_MAX_NODES) return -1;
 
     PirType vty = pir_type_vec(vt);
-    PirType res_vty = is_mask ? pir_type_vec(pir_vec_mask_type(vt)) : vty;
 
     /* 0. Permutation/broadcast of an already-built vector node (e.g. [b.i, b.r] or [a.r, a.r]). */
     int32_t perm_id = slp_find_perm_node(ctx, ops, vf, scalar_ty, vty, is_mask);
@@ -632,17 +632,26 @@ static int32_t slp_build_node(SlpCtx *ctx, const PirOperand *ops, uint32_t vf,
         }
     }
 
-    /* 3. Isomorphic pure vectorizable ops -> SLP_OP. */
+    /* 3. Isomorphic pure vectorizable ops -> SLP_OP (including cross-width SELECT cmp masks). */
     if (all_local_insts) {
         const PirInst *i0 = &ctx->fn->insts.data[lane_iids[0]];
-        bool iso = slp_op_is_legal(ctx->target, i0, scalar_ty, vt, is_mask) &&
+        PirType    op_sc_ty = scalar_ty;
+        uint32_t   op_eb    = eb;
+        PirVecType op_vt    = vt;
+        bool       op_ty_ok = true;
+        if (is_mask && !pir_type_eq(i0->ty, scalar_ty)) {
+            op_sc_ty = i0->ty;
+            op_ty_ok = slp_vec_type_for_lane(ctx->target, op_sc_ty, vf, &op_eb, &op_vt);
+        }
+        bool iso = op_ty_ok &&
+                   slp_op_is_legal(ctx->target, i0, op_sc_ty, op_vt, is_mask) &&
                    i0->operand_count >= 1u && i0->operand_count <= 3u;
         uint32_t shared_flags = slp_vec_flags(i0->op, i0->flags);
         for (uint32_t k = 1u; k < vf && iso; ++k) {
             const PirInst *ik = &ctx->fn->insts.data[lane_iids[k]];
             if (ik->op != i0->op || !pir_type_eq(ik->ty, i0->ty) ||
                 ik->operand_count != i0->operand_count ||
-                !slp_op_is_legal(ctx->target, ik, scalar_ty, vt, is_mask)) {
+                !slp_op_is_legal(ctx->target, ik, op_sc_ty, op_vt, is_mask)) {
                 iso = false;
                 break;
             }
@@ -662,15 +671,17 @@ static int32_t slp_build_node(SlpCtx *ctx, const PirOperand *ops, uint32_t vf,
             }
         }
         if (iso) {
+            PirType op_vty     = pir_type_vec(op_vt);
+            PirType op_res_vty = is_mask ? pir_type_vec(pir_vec_mask_type(op_vt)) : op_vty;
             uint32_t saved_nnodes = ctx->nnodes;
             uint32_t nid = ctx->nnodes++;
             SlpNode *n = &ctx->nodes[nid];
             memset(n, 0, sizeof(*n));
             n->kind       = SLP_NODE_OP;
             n->is_mask    = is_mask;
-            n->scalar_ty  = scalar_ty;
-            n->vec_ty     = vty;
-            n->res_vec_ty = res_vty;
+            n->scalar_ty  = op_sc_ty;
+            n->vec_ty     = op_vty;
+            n->res_vec_ty = op_res_vty;
             n->op         = i0->op;
             n->flags      = shared_flags;
             n->vf         = vf;
@@ -710,7 +721,7 @@ static int32_t slp_build_node(SlpCtx *ctx, const PirOperand *ops, uint32_t vf,
             bool ok_children = true;
             for (uint32_t oi = 0u; oi < n->op_count; ++oi) {
                 bool child_mask = (n->op == PIR_OP_SELECT && oi == 0u);
-                int32_t cid = slp_build_node(ctx, child_ops[oi], vf, eb, scalar_ty, vt,
+                int32_t cid = slp_build_node(ctx, child_ops[oi], vf, op_eb, op_sc_ty, op_vt,
                                              child_mask, depth + 1u);
                 if (cid < 0) { ok_children = false; break; }
                 ctx->nodes[nid].children[oi] = cid;
@@ -721,36 +732,67 @@ static int32_t slp_build_node(SlpCtx *ctx, const PirOperand *ops, uint32_t vf,
         }
     }
 
-    /* 3a. Isomorphic integer widening/narrowing casts (SEXT / ZEXT / TRUNC) -> SLP_OP
-     *     with a child vector node of the source scalar type (same vf, legal src/dst vec). */
-    if (all_local_insts && !is_mask && pir_type_is_int(scalar_ty)) {
+    /* 3a. Isomorphic numeric casts (SEXT/ZEXT/TRUNC/SITOFP/UITOFP/FPEXT/FPTRUNC/FPTOSI[unsafe]/
+     *     FPTOUI[unsafe]) -> SLP_OP with a child vector node of the source scalar type (same vf). */
+    if (all_local_insts && !is_mask) {
         const PirInst *i0 = &ctx->fn->insts.data[lane_iids[0]];
         uint32_t trap_flags = PIR_FLAG_TRAP | PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U;
-        bool cast_ok = (i0->op == PIR_OP_SEXT || i0->op == PIR_OP_ZEXT || i0->op == PIR_OP_TRUNC) &&
+        PirOpcode cop = i0->op;
+        bool is_cast_op = (cop == PIR_OP_SEXT   || cop == PIR_OP_ZEXT   || cop == PIR_OP_TRUNC   ||
+                           cop == PIR_OP_SITOFP || cop == PIR_OP_UITOFP ||
+                           cop == PIR_OP_FPEXT  || cop == PIR_OP_FPTRUNC ||
+                           cop == PIR_OP_FPTOSI || cop == PIR_OP_FPTOUI);
+        bool cast_ok = is_cast_op &&
                        i0->operand_count == 1u &&
                        (i0->flags & trap_flags) == 0u &&
                        pir_inst_result_count(i0) == 1u &&
                        pir_type_eq(i0->ty, scalar_ty);
+        uint32_t cast_flags = PIR_FLAG_NONE;
         PirType src_ty = cast_ok ? slp_operand_type(ctx->fn, i0->operands[0])
                                  : pir_type_scalar(PIR_SCALAR_VOID);
         uint32_t src_eb = 0u;
         PirVecType src_vt = PIR_VEC_NONE;
         if (cast_ok) {
-            if (src_ty.kind != PIR_TYPE_SCALAR || !pir_type_is_int(src_ty)) {
+            if (src_ty.kind != PIR_TYPE_SCALAR ||
+                !slp_vec_type_for_lane(ctx->target, src_ty, vf, &src_eb, &src_vt)) {
                 cast_ok = false;
             } else {
                 uint32_t sb = pir_scalar_bits(src_ty.u.scalar, 8u);
                 uint32_t db = pir_scalar_bits(scalar_ty.u.scalar, 8u);
-                bool dir_ok = (i0->op == PIR_OP_TRUNC) ? (db < sb) : (db > sb);
-                if (!dir_ok || !slp_vec_type_for_lane(ctx->target, src_ty, vf, &src_eb, &src_vt)) {
-                    cast_ok = false;
+                if (cop == PIR_OP_SEXT || cop == PIR_OP_ZEXT || cop == PIR_OP_TRUNC) {
+                    bool dir_ok = (cop == PIR_OP_TRUNC) ? (db < sb) : (db > sb);
+                    if (!pir_type_is_int(src_ty) || !pir_type_is_int(scalar_ty) || !dir_ok) {
+                        cast_ok = false;
+                    }
+                } else if (cop == PIR_OP_SITOFP || cop == PIR_OP_UITOFP) {
+                    bool w_ok = (sb == db && (db == 32u || db == 64u)) ||
+                                (db == 32u && (sb == 8u || sb == 16u) &&
+                                 slp_vec_type_for_lane(ctx->target, pir_type_scalar(PIR_SCALAR_I32),
+                                                       vf, NULL, NULL));
+                    if (!pir_type_is_int(src_ty) || !pir_type_is_float(scalar_ty) || !w_ok) {
+                        cast_ok = false;
+                    }
+                } else if (cop == PIR_OP_FPEXT || cop == PIR_OP_FPTRUNC) {
+                    bool fp_ok = (cop == PIR_OP_FPEXT)
+                               ? (src_ty.u.scalar == PIR_SCALAR_F32 && scalar_ty.u.scalar == PIR_SCALAR_F64)
+                               : (src_ty.u.scalar == PIR_SCALAR_F64 && scalar_ty.u.scalar == PIR_SCALAR_F32);
+                    if (!fp_ok) cast_ok = false;
+                } else { /* PIR_OP_FPTOSI / PIR_OP_FPTOUI */
+                    if (!pir_type_is_float(src_ty) || !pir_type_is_int(scalar_ty) ||
+                        sb != db || (db != 32u && db != 64u) ||
+                        (i0->flags & PIR_FLAG_UNSAFE) == 0u) {
+                        cast_ok = false;
+                    } else {
+                        cast_flags = PIR_FLAG_UNSAFE;
+                    }
                 }
             }
         }
         for (uint32_t k = 1u; k < vf && cast_ok; ++k) {
             const PirInst *ik = &ctx->fn->insts.data[lane_iids[k]];
-            if (ik->op != i0->op || ik->operand_count != 1u ||
+            if (ik->op != cop || ik->operand_count != 1u ||
                 (ik->flags & trap_flags) != 0u ||
+                (cast_flags != PIR_FLAG_NONE && (ik->flags & cast_flags) != cast_flags) ||
                 pir_inst_result_count(ik) != 1u ||
                 !pir_type_eq(ik->ty, scalar_ty) ||
                 !pir_type_eq(slp_operand_type(ctx->fn, ik->operands[0]), src_ty)) {
@@ -767,8 +809,8 @@ static int32_t slp_build_node(SlpCtx *ctx, const PirOperand *ops, uint32_t vf,
             n->scalar_ty  = scalar_ty;
             n->vec_ty     = vty;
             n->res_vec_ty = vty;
-            n->op         = i0->op;
-            n->flags      = PIR_FLAG_NONE;
+            n->op         = cop;
+            n->flags      = cast_flags;
             n->vf         = vf;
             n->op_count   = 1u;
             n->children[0] = n->children[1] = n->children[2] = -1;
@@ -790,24 +832,30 @@ static int32_t slp_build_node(SlpCtx *ctx, const PirOperand *ops, uint32_t vf,
         }
     }
 
-    /* 3b. Alternating FP fadd / fsub lanes (e.g. complex butterflies / complex mul) -> ALTOP. */
-    if (all_local_insts && !is_mask && pir_type_is_float(scalar_ty)) {
+    /* 3b. Alternating FP fadd/fsub or integer add/sub lanes (butterflies, IDCT/DCT) -> ALTOP. */
+    if (all_local_insts && !is_mask && (pir_type_is_float(scalar_ty) || pir_type_is_int(scalar_ty))) {
         const PirInst *i0 = &ctx->fn->insts.data[lane_iids[0]];
-        bool alt_ok = (i0->op == PIR_OP_FADD || i0->op == PIR_OP_FSUB) &&
+        bool is_fp = pir_type_is_float(scalar_ty);
+        PirOpcode add_op = is_fp ? PIR_OP_FADD : PIR_OP_ADD;
+        PirOpcode sub_op = is_fp ? PIR_OP_FSUB : PIR_OP_SUB;
+        uint32_t trap_flags = PIR_FLAG_TRAP | PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U;
+        bool alt_ok = (i0->op == add_op || i0->op == sub_op) &&
+                      (i0->flags & trap_flags) == 0u &&
                       i0->operand_count == 2u && pir_type_eq(i0->ty, scalar_ty);
         uint32_t shared_flags = slp_vec_flags(i0->op, i0->flags);
         uint32_t n_add = 0u, n_sub = 0u;
         uint8_t  sub_mask[SLP_MAX_VF] = { 0 };
         for (uint32_t k = 0u; k < vf && alt_ok; ++k) {
             const PirInst *ik = &ctx->fn->insts.data[lane_iids[k]];
-            if ((ik->op != PIR_OP_FADD && ik->op != PIR_OP_FSUB) ||
+            if ((ik->op != add_op && ik->op != sub_op) ||
+                (ik->flags & trap_flags) != 0u ||
                 ik->operand_count != 2u || !pir_type_eq(ik->ty, scalar_ty) ||
                 slp_vec_flags(ik->op, ik->flags) != shared_flags) {
                 alt_ok = false;
                 break;
             }
-            if (ik->op == PIR_OP_FSUB) { sub_mask[k] = 1u; n_sub++; }
-            else                       { sub_mask[k] = 0u; n_add++; }
+            if (ik->op == sub_op) { sub_mask[k] = 1u; n_sub++; }
+            else                  { sub_mask[k] = 0u; n_add++; }
         }
         if (alt_ok && n_add > 0u && n_sub > 0u) {
             uint32_t saved_nnodes = ctx->nnodes;
@@ -819,7 +867,7 @@ static int32_t slp_build_node(SlpCtx *ctx, const PirOperand *ops, uint32_t vf,
             n->scalar_ty  = scalar_ty;
             n->vec_ty     = vty;
             n->res_vec_ty = vty;
-            n->op         = PIR_OP_FADD;
+            n->op         = add_op;
             n->flags      = shared_flags;
             n->vf         = vf;
             n->op_count   = 2u;
@@ -1025,15 +1073,33 @@ static bool slp_compute_schedule_and_cost(SlpCtx *ctx, const int32_t *root_ids, 
                 sc_cost += n->vf;
                 vc_cost += steps;
                 vec_work_nodes++;
+            } else if (n->op == PIR_OP_SITOFP || n->op == PIR_OP_UITOFP) {
+                uint32_t sb = pir_scalar_bits(ctx->nodes[n->children[0]].scalar_ty.u.scalar, 8u);
+                uint32_t db = pir_scalar_bits(n->scalar_ty.u.scalar, 8u);
+                uint32_t ext_steps = (sb < db) ? ((db / sb >= 4u) ? 2u : 1u) : 0u;
+                sc_cost += n->vf;
+                vc_cost += 1u + ext_steps;
+                vec_work_nodes++;
             } else {
                 uint32_t w = (n->op == PIR_OP_FDIV || n->op == PIR_OP_FMA) ? 2u : 1u;
+                uint32_t mask_cast = 0u;
+                if (n->op == PIR_OP_SELECT && n->children[0] >= 0) {
+                    PirVecType c_mvt = ctx->nodes[n->children[0]].res_vec_ty.u.vec;
+                    PirVecType w_mvt = pir_vec_mask_type(n->vec_ty.u.vec);
+                    if (c_mvt != w_mvt) {
+                        uint32_t cb = pir_scalar_bits(pir_vec_elem_scalar(c_mvt), 8u);
+                        uint32_t wb = pir_scalar_bits(pir_vec_elem_scalar(w_mvt), 8u);
+                        uint32_t ratio = (cb > wb) ? (cb / wb) : (wb / cb);
+                        mask_cast = (ratio >= 8u) ? 3u : (ratio >= 4u) ? 2u : 1u;
+                    }
+                }
                 sc_cost += n->vf * w;
-                vc_cost += w;
+                vc_cost += w + mask_cast;
                 vec_work_nodes++;
             }
         } else if (n->kind == SLP_NODE_ALTOP) {
             sc_cost += n->vf;
-            vc_cost += 2u; /* fneg + shuffle + fadd (fast bitwise sign flip) */
+            vc_cost += pir_type_is_float(n->scalar_ty) ? 2u : 3u;
             vec_work_nodes++;
         } else if (n->kind == SLP_NODE_PARTIAL_FNEG) {
             uint32_t nneg = 0u;
@@ -1116,6 +1182,44 @@ static bool slp_compute_schedule_and_cost(SlpCtx *ctx, const int32_t *root_ids, 
     }
 
     return vec_work_nodes >= 1u && vc_cost + 1u <= sc_cost;
+}
+
+static PirValueId slp_emit_vec_int_cast_chain(SlpCtx *ctx, PirInstIdVec *out, PirOpcode op,
+                                              PirValueId cur_v, PirType cur_vty,
+                                              PirScalarType cur_sc, PirScalarType dst_sc,
+                                              PirType dst_vty, uint32_t vf,
+                                              uint32_t sline, uint32_t sloc) {
+    while (cur_sc != dst_sc) {
+        PirScalarType next_sc;
+        if (op == PIR_OP_TRUNC) {
+            next_sc = (cur_sc == PIR_SCALAR_I64) ? PIR_SCALAR_I32
+                    : (cur_sc == PIR_SCALAR_I32) ? PIR_SCALAR_I16 : PIR_SCALAR_I8;
+        } else {
+            next_sc = (cur_sc == PIR_SCALAR_I8)  ? PIR_SCALAR_I16
+                    : (cur_sc == PIR_SCALAR_I16) ? PIR_SCALAR_I32 : PIR_SCALAR_I64;
+        }
+        PirVecType next_vt = PIR_VEC_NONE;
+        PirType next_vty = dst_vty;
+        if (next_sc != dst_sc &&
+            slp_vec_type_for_lane(ctx->target, pir_type_scalar(next_sc), vf, NULL, &next_vt)) {
+            next_vty = pir_type_vec(next_vt);
+        } else {
+            next_sc  = dst_sc;
+            next_vty = dst_vty;
+        }
+        PirValueId nv = pir_fn_new_val(ctx->mod, ctx->fn, "slp_cv", next_vty,
+                                       ctx->bid, PIR_INVALID_ID, 0u);
+        PirInst cv = pir_make_inst(op, next_vty, sline, sloc);
+        cv.operand_count = 1u;
+        cv.operands      = pir_alloc_ops(ctx->mod, 1u);
+        cv.operands[0]   = pir_op_val(cur_v, cur_vty);
+        cv.results[0]    = nv;
+        pir_fn_append_inst(ctx->fn, out, cv);
+        cur_v   = nv;
+        cur_vty = next_vty;
+        cur_sc  = next_sc;
+    }
+    return cur_v;
 }
 
 static PirValueId slp_emit_node_rec(SlpCtx *ctx, int32_t nid, PirInstIdVec *out,
@@ -1208,13 +1312,34 @@ static PirValueId slp_emit_node_rec(SlpCtx *ctx, int32_t nid, PirInstIdVec *out,
     } else if (n->kind == SLP_NODE_ALTOP) {
         uint32_t aln = ctx->fn->insts.data[n->insts[0]].src_line;
         uint32_t alc = ctx->fn->insts.data[n->insts[0]].loc_idx;
-        PirValueId vneg = pir_fn_new_val(ctx->mod, ctx->fn, "slp_ng", n->vec_ty, ctx->bid, PIR_INVALID_ID, 0u);
-        PirInst ng = pir_make_inst(PIR_OP_FNEG, n->vec_ty, aln, alc);
-        ng.operand_count = 1u;
-        ng.operands      = pir_alloc_ops(ctx->mod, 1u);
-        ng.operands[0]   = pir_op_val(cvals[1], n->vec_ty);
-        ng.results[0]    = vneg;
-        pir_fn_append_inst(ctx->fn, out, ng);
+        PirValueId vneg = PIR_INVALID_ID;
+        if (pir_type_is_float(n->scalar_ty)) {
+            vneg = pir_fn_new_val(ctx->mod, ctx->fn, "slp_ng", n->vec_ty, ctx->bid, PIR_INVALID_ID, 0u);
+            PirInst ng = pir_make_inst(PIR_OP_FNEG, n->vec_ty, aln, alc);
+            ng.operand_count = 1u;
+            ng.operands      = pir_alloc_ops(ctx->mod, 1u);
+            ng.operands[0]   = pir_op_val(cvals[1], n->vec_ty);
+            ng.results[0]    = vneg;
+            pir_fn_append_inst(ctx->fn, out, ng);
+        } else {
+            PirValueId vzero = pir_fn_new_val(ctx->mod, ctx->fn, "slp_z0", n->vec_ty, ctx->bid, PIR_INVALID_ID, 0u);
+            PirInst zsp = pir_make_inst(PIR_OP_SPLAT, n->vec_ty, aln, alc);
+            zsp.operand_count = 1u;
+            zsp.operands      = pir_alloc_ops(ctx->mod, 1u);
+            zsp.operands[0]   = pir_op_imm_i(0u, false, n->scalar_ty);
+            zsp.results[0]    = vzero;
+            pir_fn_append_inst(ctx->fn, out, zsp);
+
+            vneg = pir_fn_new_val(ctx->mod, ctx->fn, "slp_ng", n->vec_ty, ctx->bid, PIR_INVALID_ID, 0u);
+            PirInst ng = pir_make_inst(PIR_OP_SUB, n->vec_ty, aln, alc);
+            ng.flags         = PIR_FLAG_NONE;
+            ng.operand_count = 2u;
+            ng.operands      = pir_alloc_ops(ctx->mod, 2u);
+            ng.operands[0]   = pir_op_val(vzero, n->vec_ty);
+            ng.operands[1]   = pir_op_val(cvals[1], n->vec_ty);
+            ng.results[0]    = vneg;
+            pir_fn_append_inst(ctx->fn, out, ng);
+        }
 
         PirValueId vrhs = pir_fn_new_val(ctx->mod, ctx->fn, "slp_as", n->vec_ty, ctx->bid, PIR_INVALID_ID, 0u);
         PirInst sh = pir_make_inst(PIR_OP_SHUFFLE, n->vec_ty, aln, alc);
@@ -1231,7 +1356,7 @@ static PirValueId slp_emit_node_rec(SlpCtx *ctx, int32_t nid, PirInstIdVec *out,
         pir_fn_append_inst(ctx->fn, out, sh);
 
         vv = pir_fn_new_val(ctx->mod, ctx->fn, "slp_ao", n->res_vec_ty, ctx->bid, PIR_INVALID_ID, 0u);
-        PirInst vi = pir_make_inst(PIR_OP_FADD, n->vec_ty, aln, alc);
+        PirInst vi = pir_make_inst(n->op, n->vec_ty, aln, alc);
         vi.flags         = n->flags;
         vi.operand_count = 2u;
         vi.operands      = pir_alloc_ops(ctx->mod, 2u);
@@ -1243,50 +1368,56 @@ static PirValueId slp_emit_node_rec(SlpCtx *ctx, int32_t nid, PirInstIdVec *out,
         /* Emit single-step 2x cast chain (i8<->i16<->i32<->i64) so every SIMD backend
          * lowers each cast natively without scalar extract/insert fallback. */
         const PirInst *i0 = &ctx->fn->insts.data[n->insts[0]];
-        PirScalarType cur_sc = ctx->nodes[n->children[0]].scalar_ty.u.scalar;
-        PirScalarType dst_sc = n->scalar_ty.u.scalar;
-        PirType cur_vty = ctx->nodes[n->children[0]].res_vec_ty;
-        PirValueId cur_v = cvals[0];
-        while (cur_sc != dst_sc) {
-            PirScalarType next_sc;
-            if (n->op == PIR_OP_TRUNC) {
-                next_sc = (cur_sc == PIR_SCALAR_I64) ? PIR_SCALAR_I32
-                        : (cur_sc == PIR_SCALAR_I32) ? PIR_SCALAR_I16 : PIR_SCALAR_I8;
-            } else {
-                next_sc = (cur_sc == PIR_SCALAR_I8)  ? PIR_SCALAR_I16
-                        : (cur_sc == PIR_SCALAR_I16) ? PIR_SCALAR_I32 : PIR_SCALAR_I64;
-            }
-            PirVecType next_vt = PIR_VEC_NONE;
-            PirType next_vty = n->res_vec_ty;
-            if (next_sc != dst_sc &&
-                slp_vec_type_for_lane(ctx->target, pir_type_scalar(next_sc), n->vf, NULL, &next_vt)) {
-                next_vty = pir_type_vec(next_vt);
-            } else {
-                next_sc  = dst_sc;
-                next_vty = n->res_vec_ty;
-            }
-            PirValueId nv = pir_fn_new_val(ctx->mod, ctx->fn, "slp_cv", next_vty,
-                                           ctx->bid, PIR_INVALID_ID, 0u);
-            PirInst cv = pir_make_inst(n->op, next_vty, i0->src_line, i0->loc_idx);
-            cv.operand_count = 1u;
-            cv.operands      = pir_alloc_ops(ctx->mod, 1u);
-            cv.operands[0]   = pir_op_val(cur_v, cur_vty);
-            cv.results[0]    = nv;
-            pir_fn_append_inst(ctx->fn, out, cv);
-            cur_v   = nv;
-            cur_vty = next_vty;
-            cur_sc  = next_sc;
-        }
-        vv = cur_v;
+        vv = slp_emit_vec_int_cast_chain(ctx, out, n->op, cvals[0],
+                                         ctx->nodes[n->children[0]].res_vec_ty,
+                                         ctx->nodes[n->children[0]].scalar_ty.u.scalar,
+                                         n->scalar_ty.u.scalar, n->res_vec_ty, n->vf,
+                                         i0->src_line, i0->loc_idx);
+    } else if ((n->op == PIR_OP_SITOFP || n->op == PIR_OP_UITOFP) &&
+               n->scalar_ty.u.scalar == PIR_SCALAR_F32 &&
+               (ctx->nodes[n->children[0]].scalar_ty.u.scalar == PIR_SCALAR_I8 ||
+                ctx->nodes[n->children[0]].scalar_ty.u.scalar == PIR_SCALAR_I16)) {
+        const PirInst *i0 = &ctx->fn->insts.data[n->insts[0]];
+        PirVecType w32_vt = PIR_VEC_NONE;
+        slp_vec_type_for_lane(ctx->target, pir_type_scalar(PIR_SCALAR_I32), n->vf, NULL, &w32_vt);
+        PirType w32_vty = pir_type_vec(w32_vt);
+        PirOpcode ext_op = (n->op == PIR_OP_SITOFP) ? PIR_OP_SEXT : PIR_OP_ZEXT;
+        PirValueId w32 = slp_emit_vec_int_cast_chain(ctx, out, ext_op, cvals[0],
+                                                     ctx->nodes[n->children[0]].res_vec_ty,
+                                                     ctx->nodes[n->children[0]].scalar_ty.u.scalar,
+                                                     PIR_SCALAR_I32, w32_vty, n->vf,
+                                                     i0->src_line, i0->loc_idx);
+        vv = pir_fn_new_val(ctx->mod, ctx->fn, "slp_cf", n->res_vec_ty, ctx->bid, PIR_INVALID_ID, 0u);
+        PirInst cv = pir_make_inst(n->op, n->vec_ty, i0->src_line, i0->loc_idx);
+        cv.operand_count = 1u;
+        cv.operands      = pir_alloc_ops(ctx->mod, 1u);
+        cv.operands[0]   = pir_op_val(w32, w32_vty);
+        cv.results[0]    = vv;
+        pir_fn_append_inst(ctx->fn, out, cv);
     } else {
         const PirInst *i0 = &ctx->fn->insts.data[n->insts[0]];
+        if (n->op == PIR_OP_SELECT && n->children[0] >= 0) {
+            PirType c0_ty   = ctx->nodes[n->children[0]].res_vec_ty;
+            PirVecType w_vt = pir_vec_mask_type(n->vec_ty.u.vec);
+            if (c0_ty.u.vec != w_vt) {
+                PirScalarType c_sc = pir_vec_elem_scalar(c0_ty.u.vec);
+                PirScalarType w_sc = pir_vec_elem_scalar(w_vt);
+                PirOpcode mop = (pir_scalar_bits(c_sc, 8u) < pir_scalar_bits(w_sc, 8u))
+                              ? PIR_OP_SEXT : PIR_OP_TRUNC;
+                cvals[0] = slp_emit_vec_int_cast_chain(ctx, out, mop, cvals[0], c0_ty,
+                                                       c_sc, w_sc, pir_type_vec(w_vt), n->vf,
+                                                       i0->src_line, i0->loc_idx);
+            }
+        }
         vv = pir_fn_new_val(ctx->mod, ctx->fn, "slp_op", n->res_vec_ty, ctx->bid, PIR_INVALID_ID, 0u);
         PirInst vi = pir_make_inst(n->op, n->vec_ty, i0->src_line, i0->loc_idx);
         vi.flags         = n->flags;
         vi.operand_count = n->op_count;
         vi.operands      = pir_alloc_ops(ctx->mod, n->op_count);
         for (uint32_t oi = 0u; oi < n->op_count; ++oi) {
-            PirType cty = ctx->nodes[n->children[oi]].res_vec_ty;
+            PirType cty = (n->op == PIR_OP_SELECT && oi == 0u)
+                        ? pir_type_vec(pir_vec_mask_type(n->vec_ty.u.vec))
+                        : ctx->nodes[n->children[oi]].res_vec_ty;
             vi.operands[oi] = pir_op_val(cvals[oi], cty);
         }
         vi.results[0] = vv;

@@ -6,6 +6,7 @@ with DIANATTR; use DIANATTR;
 with Diana_Util; use Diana_Util;
 with Pir_Emit; use Pir_Emit;
 with Cg_Expr; use Cg_Expr;
+with Cg_Expr_Composite;
 with Cg_Expr_Scalar;
 with Cg_Expr_Call;
 with Cg_Stmt_Decls;
@@ -30,9 +31,12 @@ package body Cg_Stmt is
       return Cg_Stmt_Generics.Is_RTL_Generic (Gen_Id);
    end Is_RTL_Generic;
 
-   function Tree_Uses_SS (Ctx : Context; Node : TREE) return Boolean is
+   function Tree_Uses_SS
+     (Ctx               : Context;
+      Node              : TREE;
+      Skip_Self_Managed : Boolean := False) return Boolean is
    begin
-      return Cg_Stmt_Generics.Tree_Uses_SS (Ctx, Node);
+      return Cg_Stmt_Generics.Tree_Uses_SS (Ctx, Node, Skip_Self_Managed);
    end Tree_Uses_SS;
 
    procedure Map_Decl_List_Ids (Ctx : Context; Gen_DS : TREE; Inst_DS : TREE) is
@@ -855,6 +859,394 @@ package body Cg_Stmt is
       return CONST_VOID;
    end Get_Generic_Param_List;
 
+   -- Sound Ada 83 LRM 3.9 elaboration-order analysis: returns True if elaborating Node
+   -- might execute any user subprogram outside a self-contained local package body.
+   -- Handles RTL generic instantiations, user generic package instantiations whose bodies
+   -- have no elaboration calls, and self-contained nested package bodies (e.g. Floating_Characteristics).
+   function Stmt_Tree_Can_Exec_User_Code
+     (Ctx   : Context;
+      Node  : TREE;
+      Depth : Natural := 0) return Boolean
+   is
+      K : NODE_NAME;
+
+      function Pkg_Body_Can_Call_External
+        (PB_Node   : TREE;
+         Bdy_Block : TREE;
+         Next_D    : Natural) return Boolean
+      is
+         PID          : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, PB_Node));
+         Local_Bodies : Tree_Maps.Map;
+         Visited      : U32_Sets.Set;
+
+         function Walk_Local (N : TREE; WD : Natural) return Boolean is
+            NK : NODE_NAME;
+         begin
+            if Is_Void_Tree (N) or else N.TPG <= 0 or else N.TLN = 0 then
+               return False;
+            end if;
+            if WD > 8 then
+               return True;
+            end if;
+            NK := KIND (N);
+            if NK not in CLASS_ALL_SOURCE
+              or else NK = DN_SUBPROGRAM_BODY
+              or else NK = DN_TASK_BODY
+              or else NK = DN_GENERIC_DECL
+            then
+               return False;
+            end if;
+            if NK = DN_ENTRY_CALL
+              or else NK = DN_QUALIFIED_ALLOCATOR
+              or else NK = DN_SUBTYPE_ALLOCATOR
+              or else NK = DN_TASK_DECL
+              or else NK = DN_TASK_SPEC
+              or else NK = DN_STUB
+              or else NK = DN_INSTANTIATION
+              or else NK = DN_PACKAGE_BODY
+            then
+               return True;
+            end if;
+            if NK = DN_PACKAGE_DECL or else NK = DN_SUBPROG_ENTRY_DECL then
+               declare
+                  UK : constant TREE := D (AS_UNIT_KIND, N);
+               begin
+                  if not Is_Void_Tree (UK) and then KIND (UK) = DN_INSTANTIATION then
+                     declare
+                        GId : constant TREE :=
+                          Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (D (AS_NAME, UK))));
+                     begin
+                        if Is_Void_Tree (GId) or else not Is_RTL_Generic (GId) then
+                           return True;
+                        end if;
+                        if Walk_Local (D (AS_GENERAL_ASSOC_S, UK), WD + 1)
+                          or else Walk_Local (Get_Generic_Param_List (Ctx, GId), WD + 1)
+                        then
+                           return True;
+                        end if;
+                        if NK = DN_PACKAGE_DECL then
+                           declare
+                              IID : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, N));
+                              ISp : TREE := CONST_VOID;
+                           begin
+                              if not Is_Void_Tree (IID) and then KIND (IID) = DN_PACKAGE_ID then
+                                 ISp := D (SM_SPEC, IID);
+                              end if;
+                              if not Is_Void_Tree (ISp) and then KIND (ISp) = DN_PACKAGE_SPEC then
+                                 return Walk_Local (D (AS_DECL_S1, ISp), WD + 1)
+                                   or else Walk_Local (D (AS_DECL_S2, ISp), WD + 1);
+                              end if;
+                           end;
+                        end if;
+                        return False;
+                     end;
+                  end if;
+               end;
+            elsif NK = DN_VARIABLE_DECL or else NK = DN_CONSTANT_DECL then
+               -- Guard against default component initializers on non-scalar outer types (c39006a)
+               declare
+                  NS : SEQ_TYPE := LIST (D (AS_SOURCE_NAME_S, N));
+                  ID : TREE;
+               begin
+                  while not IS_EMPTY (NS) loop
+                     POP (NS, ID);
+                     declare
+                        OT  : constant TREE := Subst_Resolve_Type (Ctx, D (SM_OBJ_TYPE, ID));
+                        OTK : NODE_NAME;
+                     begin
+                        if Is_Void_Tree (OT) then
+                           return True;
+                        end if;
+                        OTK := KIND (OT);
+                        if OTK = DN_RECORD then
+                           if Walk_Local (OT, WD + 1) then
+                              return True;
+                           end if;
+                        elsif OTK /= DN_INTEGER
+                          and then OTK /= DN_ENUMERATION
+                          and then OTK /= DN_FLOAT
+                          and then OTK /= DN_FIXED
+                          and then OTK /= DN_ACCESS
+                        then
+                           return True;
+                        end if;
+                     end;
+                  end loop;
+               end;
+            elsif NK = DN_PROCEDURE_CALL or else NK = DN_FUNCTION_CALL or else NK = DN_NULLARY_CALL then
+               declare
+                  Callee : constant TREE :=
+                    Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (D (AS_NAME, N))));
+               begin
+                  if Is_Void_Tree (Callee) then
+                     return True;
+                  end if;
+                  if NK /= DN_NULLARY_CALL then
+                     declare
+                        NP : constant TREE := D (SM_NORMALIZED_PARAM_S, N);
+                     begin
+                        if not Is_Void_Tree (NP) then
+                           if Walk_Local (NP, WD) then
+                              return True;
+                           end if;
+                        elsif Walk_Local (D (AS_GENERAL_ASSOC_S, N), WD) then
+                           return True;
+                        end if;
+                     end;
+                  end if;
+                  if KIND (Callee) = DN_BLTN_OPERATOR_ID then
+                     return False;
+                  elsif Tree_Maps.Contains (Local_Bodies, Tree_Key (Callee)) then
+                     declare
+                        CK : constant Unsigned_32 := Tree_Key (Callee);
+                        CB : constant TREE := Tree_Maps.Element (Local_Bodies, CK);
+                     begin
+                        if not U32_Sets.Contains (Visited, CK) then
+                           U32_Sets.Include (Visited, CK);
+                           -- Check spec & body formal default expressions (c39006d)
+                           if (KIND (Callee) = DN_PROCEDURE_ID
+                               or else KIND (Callee) = DN_FUNCTION_ID
+                               or else KIND (Callee) = DN_OPERATOR_ID)
+                             and then Walk_Local (D (SM_SPEC, Callee), WD + 1)
+                           then
+                              return True;
+                           end if;
+                           if Walk_Local (D (AS_HEADER, CB), WD + 1)
+                             or else Walk_Local (D (AS_BODY, CB), WD + 1)
+                           then
+                              return True;
+                           end if;
+                        end if;
+                        return False;
+                     end;
+                  else
+                     return True;
+                  end if;
+               end;
+            end if;
+
+            if ARITY (N) = ARBITRARY then
+               declare
+                  L  : SEQ_TYPE := LIST (N);
+                  It : TREE;
+               begin
+                  while not IS_EMPTY (L) loop
+                     POP (L, It);
+                     if Walk_Local (It, WD) then
+                        return True;
+                     end if;
+                  end loop;
+               end;
+            else
+               for I in 1 .. ARITIES'Pos (ARITY (N)) loop
+                  if Walk_Local (DABS (I, N), WD) then
+                     return True;
+                  end if;
+               end loop;
+            end if;
+            return False;
+         end Walk_Local;
+      begin
+         if not Is_Void_Tree (PID) and then KIND (PID) = DN_PACKAGE_ID then
+            declare
+               PSp : constant TREE := D (SM_SPEC, PID);
+            begin
+               if not Is_Void_Tree (PSp) and then KIND (PSp) = DN_PACKAGE_SPEC then
+                  if Stmt_Tree_Can_Exec_User_Code (Ctx, D (AS_DECL_S1, PSp), Next_D)
+                    or else Stmt_Tree_Can_Exec_User_Code (Ctx, D (AS_DECL_S2, PSp), Next_D)
+                  then
+                     return True;
+                  end if;
+               end if;
+            end;
+         end if;
+
+         -- Collect direct non-stub subprogram bodies defined inside this package body
+         if not Is_Void_Tree (D (AS_ITEM_S, Bdy_Block)) then
+            declare
+               L  : SEQ_TYPE := LIST (D (AS_ITEM_S, Bdy_Block));
+               It : TREE;
+            begin
+               while not IS_EMPTY (L) loop
+                  POP (L, It);
+                  if KIND (It) = DN_SUBPROGRAM_BODY
+                    and then not Is_Void_Tree (D (AS_BODY, It))
+                    and then KIND (D (AS_BODY, It)) /= DN_STUB
+                  then
+                     declare
+                        SID : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, It));
+                     begin
+                        if not Is_Void_Tree (SID) and then KIND (SID) /= DN_GENERIC_ID then
+                           Tree_Maps.Include (Local_Bodies, Tree_Key (SID), It);
+                        end if;
+                     end;
+                  end if;
+               end loop;
+            end;
+         end if;
+
+         return Walk_Local (D (AS_ITEM_S, Bdy_Block), 0)
+           or else Walk_Local (D (AS_STM_S, Bdy_Block), 0)
+           or else Walk_Local (D (AS_ALTERNATIVE_S, Bdy_Block), 0);
+      end Pkg_Body_Can_Call_External;
+   begin
+      if Is_Void_Tree (Node) or else Node.TPG <= 0 or else Node.TLN = 0 then
+         return False;
+      end if;
+      if Depth > 6 then
+         return True;
+      end if;
+      K := KIND (Node);
+      if K not in CLASS_ALL_SOURCE
+        or else K = DN_SUBPROGRAM_BODY
+        or else K = DN_TASK_BODY
+        or else K = DN_GENERIC_DECL
+      then
+         return False;
+      end if;
+      if K = DN_NULLARY_CALL
+        or else K = DN_PROCEDURE_CALL
+        or else K = DN_ENTRY_CALL
+        or else K = DN_QUALIFIED_ALLOCATOR
+        or else K = DN_SUBTYPE_ALLOCATOR
+        or else K = DN_INSTANTIATION
+        or else K = DN_TASK_DECL
+        or else K = DN_TASK_SPEC
+        or else K = DN_STUB
+      then
+         return True;
+      end if;
+      if K = DN_PACKAGE_BODY then
+         declare
+            Bdy : constant TREE := D (AS_BODY, Node);
+         begin
+            if Is_Void_Tree (Bdy) or else KIND (Bdy) /= DN_BLOCK_BODY then
+               return True;
+            end if;
+            return Pkg_Body_Can_Call_External (Node, Bdy, Depth + 1);
+         end;
+      end if;
+      if K = DN_PACKAGE_DECL or else K = DN_SUBPROG_ENTRY_DECL then
+         declare
+            UK : constant TREE := D (AS_UNIT_KIND, Node);
+         begin
+            if not Is_Void_Tree (UK) and then KIND (UK) = DN_INSTANTIATION then
+               declare
+                  GId : constant TREE :=
+                    Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (D (AS_NAME, UK))));
+               begin
+                  if Is_Void_Tree (GId) then
+                     return True;
+                  end if;
+                  if Stmt_Tree_Can_Exec_User_Code (Ctx, D (AS_GENERAL_ASSOC_S, UK), Depth + 1)
+                    or else Stmt_Tree_Can_Exec_User_Code (Ctx, Get_Generic_Param_List (Ctx, GId), Depth + 1)
+                  then
+                     return True;
+                  end if;
+                  if Is_RTL_Generic (GId) then
+                     if K = DN_PACKAGE_DECL then
+                        declare
+                           IID : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, Node));
+                           ISp : TREE := CONST_VOID;
+                        begin
+                           if not Is_Void_Tree (IID) and then KIND (IID) = DN_PACKAGE_ID then
+                              ISp := D (SM_SPEC, IID);
+                           end if;
+                           if Is_Void_Tree (ISp) or else KIND (ISp) /= DN_PACKAGE_SPEC then
+                              return True;
+                           end if;
+                           return Stmt_Tree_Can_Exec_User_Code (Ctx, D (AS_DECL_S1, ISp), Depth + 1)
+                             or else Stmt_Tree_Can_Exec_User_Code (Ctx, D (AS_DECL_S2, ISp), Depth + 1);
+                        end;
+                     end if;
+                     return False;
+                  elsif K = DN_PACKAGE_DECL then
+                     declare
+                        IID : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, Node));
+                        ISp : TREE := CONST_VOID;
+                        GB  : constant TREE := Resolve_Generic_Body (Ctx, GId);
+                     begin
+                        if not Is_Void_Tree (IID) and then KIND (IID) = DN_PACKAGE_ID then
+                           ISp := D (SM_SPEC, IID);
+                        end if;
+                        if Is_Void_Tree (ISp) or else KIND (ISp) /= DN_PACKAGE_SPEC then
+                           return True;
+                        end if;
+                        if Stmt_Tree_Can_Exec_User_Code (Ctx, D (AS_DECL_S1, ISp), Depth + 1)
+                          or else Stmt_Tree_Can_Exec_User_Code (Ctx, D (AS_DECL_S2, ISp), Depth + 1)
+                        then
+                           return True;
+                        end if;
+                        declare
+                           GB_Blk : TREE := CONST_VOID;
+                        begin
+                           if not Is_Void_Tree (GB) then
+                              if KIND (GB) = DN_PACKAGE_BODY then
+                                 GB_Blk := D (AS_BODY, GB);
+                              elsif KIND (GB) = DN_BLOCK_BODY then
+                                 GB_Blk := GB;
+                              end if;
+                           end if;
+                           if Is_Void_Tree (GB_Blk) or else KIND (GB_Blk) /= DN_BLOCK_BODY then
+                              return True;
+                           end if;
+                           return Stmt_Tree_Can_Exec_User_Code (Ctx, GB_Blk, Depth + 1);
+                        end;
+                     end;
+                  else
+                     return True;
+                  end if;
+               end;
+            end if;
+         end;
+      end if;
+      if K = DN_FUNCTION_CALL then
+         declare
+            Des_N  : TREE := D (AS_NAME, Node);
+            FN_Def : TREE;
+            NP     : constant TREE := D (SM_NORMALIZED_PARAM_S, Node);
+         begin
+            while not Is_Void_Tree (Des_N) and then KIND (Des_N) = DN_SELECTED loop
+               Des_N := D (AS_DESIGNATOR, Des_N);
+            end loop;
+            if not Is_Void_Tree (Des_N) and then KIND (Des_N) = DN_ATTRIBUTE then
+               if not Is_Void_Tree (NP) then
+                  return Stmt_Tree_Can_Exec_User_Code (Ctx, NP, Depth);
+               end if;
+               return Stmt_Tree_Can_Exec_User_Code (Ctx, D (AS_GENERAL_ASSOC_S, Node), Depth);
+            end if;
+            FN_Def := Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (D (AS_NAME, Node))));
+            if Is_Void_Tree (FN_Def) or else KIND (FN_Def) /= DN_BLTN_OPERATOR_ID then
+               return True;
+            end if;
+            if not Is_Void_Tree (NP) then
+               return Stmt_Tree_Can_Exec_User_Code (Ctx, NP, Depth);
+            end if;
+            return Stmt_Tree_Can_Exec_User_Code (Ctx, D (AS_GENERAL_ASSOC_S, Node), Depth);
+         end;
+      end if;
+      if ARITY (Node) = ARBITRARY then
+         declare
+            L    : SEQ_TYPE := LIST (Node);
+            Item : TREE;
+         begin
+            while not IS_EMPTY (L) loop
+               POP (L, Item);
+               if Stmt_Tree_Can_Exec_User_Code (Ctx, Item, Depth) then
+                  return True;
+               end if;
+            end loop;
+         end;
+      else
+         for I in 1 .. ARITIES'Pos (ARITY (Node)) loop
+            if Stmt_Tree_Can_Exec_User_Code (Ctx, DABS (I, Node), Depth) then
+               return True;
+            end if;
+         end loop;
+      end if;
+      return False;
+   end Stmt_Tree_Can_Exec_User_Code;
+
    procedure Bind_One_Formal_Type_Subst
      (Ctx   : Context;
       FItem : TREE;
@@ -1108,8 +1500,17 @@ package body Cg_Stmt is
             CO    : constant Copy_Out_Entry := Copy_Out_Vecs.Element (Ctx.Copy_Outs, I);
             Chk_V : constant String :=
               Emit_Mem_Decode_Scalar (Ctx, To_String (CO_Vals (I)), To_String (CO.Pir_Type), CO.Ada_Type);
+            RT_CO : constant TREE := Subst_Resolve_Type (Ctx, CO.Ada_Type);
+            BT_CO : constant TREE := Base_Of_Type (Ctx, CO.Ada_Type);
+            Skip_Uncon_Base : constant Boolean :=
+              not Is_Void_Tree (RT_CO) and then not Is_Void_Tree (BT_CO)
+              and then RT_CO = BT_CO
+              and then (KIND (RT_CO) = DN_ENUMERATION or else KIND (RT_CO) = DN_INTEGER)
+              and then not Has_Saved_Type_Range (Ctx, RT_CO);
          begin
-            Emit_Range_Check (Ctx, Chk_V, To_String (CO.Pir_Type), CO.Ada_Type);
+            if not Skip_Uncon_Base then
+               Emit_Range_Check (Ctx, Chk_V, To_String (CO.Pir_Type), CO.Ada_Type);
+            end if;
             Emit_Inst (Ctx.E,
               "store." & To_String (CO.Pir_Type) & " " & To_String (CO_Vals (I)) &
               ", " & To_String (CO.Ptr_Reg) & ", align " & Img (CO.Align));
@@ -1175,7 +1576,7 @@ package body Cg_Stmt is
         and then Tree_Uses_SS (Ctx, D (AS_EXP, Iter));
    begin
       Cond_SS := C_SS;
-      Loop_SS := Tree_Uses_SS (Ctx, BStms) or else C_SS;
+      Loop_SS := Tree_Uses_SS (Ctx, BStms, Skip_Self_Managed => not Ctx.Cur_Ret_Uncon) or else C_SS;
    end Loop_Needs_SS;
 
    -- =========================================================================
@@ -2856,8 +3257,35 @@ package body Cg_Stmt is
          if DTI.Kind = TK_Record then
             Emit_Record_Assign_Disc_Checks (LHS, RHS);
          end if;
-         Emit_Copy_Composite (Ctx, To_String (LHS.Reg), RHS, LHS.Ada_Type,
-           Dst_Bit_Off => To_String (LHS.Bit_Idx_Reg));
+         declare
+            RHS_No_Alias : Boolean := False;
+            Unw_R        : TREE := RHS_Node;
+         begin
+            while not Is_Void_Tree (Unw_R) and then KIND (Unw_R) = DN_PARENTHESIZED loop
+               Unw_R := D (AS_EXP, Unw_R);
+            end loop;
+            if not Is_Void_Tree (Unw_R) and then KIND (Unw_R) = DN_USED_OBJECT_ID then
+               declare
+                  RDef : constant TREE := Canonical_Def (Subst_Tree (Ctx, D (SM_DEFN, Unw_R)));
+               begin
+                  if not Is_Void_Tree (RDef) then
+                     if KIND (RDef) = DN_CONSTANT_ID
+                       and then not DB (SM_RENAMES_OBJ, RDef)
+                       and then Is_Void_Tree (D (SM_ADDRESS, RDef))
+                     then
+                        RHS_No_Alias := True;
+                     elsif Var_Maps.Contains (Ctx.Vars, Tree_Key (RDef))
+                       and then Var_Maps.Element (Ctx.Vars, Tree_Key (RDef)).Is_RO_Global
+                     then
+                        RHS_No_Alias := True;
+                     end if;
+                  end if;
+               end;
+            end if;
+            Emit_Copy_Composite (Ctx, To_String (LHS.Reg), RHS, LHS.Ada_Type,
+              Dst_Bit_Off => To_String (LHS.Bit_Idx_Reg),
+              No_Alias    => RHS_No_Alias);
+         end;
       end;
    end Emit_Assign_Stm;
 
@@ -3004,9 +3432,17 @@ package body Cg_Stmt is
                end if;
 
                declare
-                  Byt : Unbounded_String;
+                  Byt     : Unbounded_String;
+                  Fit_I32 : Boolean := False;
                begin
-                  Emit_Array_Byte_Size_I64 (Ctx, Firsts, Lasts, ND, ESz, Tot64, Byt, Is_Bit_Packed => RTI.Is_Bit_Packed);
+                  if ND = 1 and then RTI.NDims >= 1 and then not Is_Void_Tree (RTI.Dims (1).Idx_Type) then
+                     declare
+                        IBT : constant TREE := Subst_Base_Type (Ctx, RTI.Dims (1).Idx_Type);
+                     begin
+                        Fit_I32 := not Is_Void_Tree (IBT) and then Is_Discrete_Type (IBT) and then Scalar_Bits (IBT) <= 32;
+                     end;
+                  end if;
+                  Emit_Array_Byte_Size_I64 (Ctx, Firsts, Lasts, ND, ESz, Tot64, Byt, Is_Bit_Packed => RTI.Is_Bit_Packed, Idx_Fits_I32 => Fit_I32);
                   Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", To_String (Byt) & ", " & Img (EAl), "ptr", SS_Ptr);
                end;
                Emit_Init_Composite (Ctx, To_String (SS_Ptr), Ctx.Cur_Ret_Type, Unw_Exp, Firsts, Lasts, No_Alias => True);
@@ -3034,22 +3470,64 @@ package body Cg_Stmt is
                         Get_Array_Dim_Bounds (Ctx, Src, D_Idx, Firsts (D_Idx), Lasts (D_Idx));
                      end loop;
                   end if;
-                  if Src.Is_Fresh_SS
-                    and then Src.Is_Bit_Packed = RTI.Is_Bit_Packed
-                    and then Length (Src.Bit_Idx_Reg) = 0
-                    and then Src.Align >= EAl
-                    and then not Is_Void_Tree (Src.Ada_Type)
-                    and then Subst_Base_Type (Ctx, Src.Ada_Type) = Subst_Base_Type (Ctx, Ctx.Cur_Ret_Type)
-                    and then (not Ctx.Enable_Checks
-                              or else Subst_Resolve_Type (Ctx, Get_Type_Info (Ctx, Src.Ada_Type).Elem_Type)
-                                      = Subst_Resolve_Type (Ctx, RTI.Elem_Type))
-                  then
-                     SS_Ptr := Src.Reg;
-                  else
-                     Emit_Array_Byte_Size_I64 (Ctx, Firsts, Lasts, ND, ESz, Tot64, Byt, Is_Bit_Packed => RTI.Is_Bit_Packed);
-                     Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", To_String (Byt) & ", " & Img (EAl), "ptr", SS_Ptr);
-                     Emit_Copy_Composite (Ctx, To_String (SS_Ptr), Src, Ctx.Cur_Ret_Type, No_Alias => True);
-                  end if;
+                  declare
+                     Is_NRVO : Boolean := False;
+                  begin
+                     if not Is_Void_Tree (Unw_Exp) and then KIND (Unw_Exp) = DN_USED_OBJECT_ID then
+                        declare
+                           RD : constant TREE := Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (Unw_Exp)));
+                        begin
+                           if not Is_Void_Tree (RD) and then Var_Maps.Contains (Ctx.Vars, Tree_Key (RD)) then
+                              declare
+                                 VI : constant Var_Info := Var_Maps.Element (Ctx.Vars, Tree_Key (RD));
+                              begin
+                                 Is_NRVO := VI.Is_NRVO_SS and then VI.Owner_Subp = Ctx.Cur_Subp_Key;
+                              end;
+                           end if;
+                        end;
+                     end if;
+                     if (Src.Is_Fresh_SS or else Is_NRVO)
+                       and then Src.Is_Bit_Packed = RTI.Is_Bit_Packed
+                       and then Length (Src.Bit_Idx_Reg) = 0
+                       and then Src.Align >= EAl
+                       and then not Is_Void_Tree (Src.Ada_Type)
+                       and then Subst_Base_Type (Ctx, Src.Ada_Type) = Subst_Base_Type (Ctx, Ctx.Cur_Ret_Type)
+                       and then (not Ctx.Enable_Checks
+                                 or else Subst_Resolve_Type (Ctx, Get_Type_Info (Ctx, Src.Ada_Type).Elem_Type)
+                                         = Subst_Resolve_Type (Ctx, RTI.Elem_Type))
+                     then
+                        SS_Ptr := Src.Reg;
+                     else
+                        declare
+                           Fit_I32 : Boolean := False;
+                        begin
+                           if ND = 1 and then RTI.NDims >= 1 and then not Is_Void_Tree (RTI.Dims (1).Idx_Type) then
+                              declare
+                                 IBT : constant TREE := Subst_Base_Type (Ctx, RTI.Dims (1).Idx_Type);
+                              begin
+                                 Fit_I32 := not Is_Void_Tree (IBT) and then Is_Discrete_Type (IBT) and then Scalar_Bits (IBT) <= 32;
+                              end;
+                           end if;
+                           Emit_Array_Byte_Size_I64 (Ctx, Firsts, Lasts, ND, ESz, Tot64, Byt, Is_Bit_Packed => RTI.Is_Bit_Packed, Idx_Fits_I32 => Fit_I32);
+                        end;
+                        Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", To_String (Byt) & ", " & Img (EAl), "ptr", SS_Ptr);
+                        if not RTI.Is_Bit_Packed and then not Src.Is_Bit_Packed
+                          and then Length (Src.Bit_Idx_Reg) = 0
+                          and then not (ETI.Kind = TK_Constrained_Array and then ETI.Is_Dynamic)
+                          and then not Cg_Expr_Composite.Type_Has_Dyn_Arr (Ctx, RTI.Elem_Type)
+                        then
+                           declare
+                              Mem_Al : constant Natural := Max_Nat (1, Min_Nat (EAl, Max_Nat (1, Src.Align)));
+                           begin
+                              Emit_Inst (Ctx.E,
+                                "memcpy " & To_String (SS_Ptr) & ", " & To_String (Src.Reg) & ", " &
+                                To_String (Byt) & ", align " & Img (Mem_Al));
+                           end;
+                        else
+                           Emit_Copy_Composite (Ctx, To_String (SS_Ptr), Src, Ctx.Cur_Ret_Type, No_Alias => True);
+                        end if;
+                     end if;
+                  end;
                end;
             end if;
 
@@ -3061,14 +3539,30 @@ package body Cg_Stmt is
          end;
       elsif Ctx.Cur_Ret_Comp then
          declare
-            Ret_T  : constant TREE := Ctx.Cur_Ret_Type;
-            Ret_TI : constant Type_Info := Get_Type_Info (Ctx, Ret_T);
-            Unw_E  : TREE := Exp;
+            Ret_T        : constant TREE := Ctx.Cur_Ret_Type;
+            Ret_TI       : constant Type_Info := Get_Type_Info (Ctx, Ret_T);
+            Unw_E        : TREE := Exp;
+            Is_Comp_NRVO : Boolean := False;
          begin
             while not Is_Void_Tree (Unw_E) and then KIND (Unw_E) = DN_PARENTHESIZED loop
                Unw_E := D (AS_EXP, Unw_E);
             end loop;
-            if Ret_TI.Kind = TK_Constrained_Array
+            if not Is_Void_Tree (Unw_E) and then KIND (Unw_E) = DN_USED_OBJECT_ID then
+               declare
+                  RD : constant TREE := Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (Unw_E)));
+               begin
+                  if not Is_Void_Tree (RD) and then Var_Maps.Contains (Ctx.Vars, Tree_Key (RD)) then
+                     declare
+                        VI : constant Var_Info := Var_Maps.Element (Ctx.Vars, Tree_Key (RD));
+                     begin
+                        Is_Comp_NRVO := VI.Is_NRVO_Comp and then VI.Owner_Subp = Ctx.Cur_Subp_Key;
+                     end;
+                  end if;
+               end;
+            end if;
+            if Is_Comp_NRVO then
+               null; -- Already constructed directly in %__ret!
+            elsif Ret_TI.Kind = TK_Constrained_Array
               and then not Is_Void_Tree (Unw_E) and then KIND (Unw_E) = DN_AGGREGATE
               and then Is_Named_No_Others_Agg (Unw_E, Max_Int (1, Min_Int (Ret_TI.NDims, Max_Array_Dims)))
             then

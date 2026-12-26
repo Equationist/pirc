@@ -202,7 +202,8 @@ typedef enum {
     PIR_FATTR_INLINE        = 1u << 5,
     PIR_FATTR_NOINLINE      = 1u << 6,
     PIR_FATTR_NAKED         = 1u << 7,
-    PIR_FATTR_RETURNS_TWICE = 1u << 8
+    PIR_FATTR_RETURNS_TWICE = 1u << 8,
+    PIR_FATTR_ALWAYS_INLINE = 1u << 9
 } PirFuncAttrs;
 
 typedef struct {
@@ -1321,7 +1322,7 @@ typedef struct {
 #define PIR_MEM_ORDER_COUNT ((uint32_t)PIR_ORDER_SEQ_CST + 1u)
 #define PIR_RMW_OP_COUNT    ((uint32_t)PIR_RMW_MAX_U + 1u)
 #define PIR_SEM_FLAG_COUNT  12u
-#define PIR_FUNC_ATTR_COUNT 9u
+#define PIR_FUNC_ATTR_COUNT 10u
 
 extern const PirVecInfo  PIR_VEC_INFO[PIR_VEC_COUNT];
 extern const PirOpInfo   PIR_OP_INFO[PIR_OP_COUNT];

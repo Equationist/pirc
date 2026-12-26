@@ -307,7 +307,8 @@ static bool encode_inst(Rv32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_RV32_MV: {
             uint32_t d = rnum(ins->ops[0].u.preg);
             if (ins->op_count == 5u) {
-                if (ins->ops[1].kind == MOP_PREG && d == rnum(ins->ops[1].u.preg)) {
+                if (ins->aux_id == 0u && ins->ops[1].kind == MOP_PREG &&
+                    d == rnum(ins->ops[1].u.preg)) {
                     return true;
                 }
                 MCond inv_cc = pir_asm_invert_cond(ins->ops[4].u.cond);
@@ -330,7 +331,9 @@ static bool encode_inst(Rv32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                     bb = swap ? rs1 : rs2;
                     emit32(ctx, rv_b(0, bb, ba, f3));
                 }
-                if (ins->ops[1].kind == MOP_IMM) {
+                if (ins->aux_id == 1u) {
+                    emit32(ctx, rv_r(0x20u, rnum(ins->ops[1].u.preg), 0u, 0u, d, 0x33u)); /* sub d, zero, s */
+                } else if (ins->ops[1].kind == MOP_IMM) {
                     enc_li32(ctx, d, ins->ops[1].u.imm);
                 } else {
                     uint32_t s = rnum(ins->ops[1].u.preg);

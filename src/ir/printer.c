@@ -229,6 +229,7 @@ const PirFlagName PIR_FUNC_ATTR_NAMES[PIR_FUNC_ATTR_COUNT] = {
     { "noreturn",      PIR_FATTR_NORETURN      },
     { "readonly",      PIR_FATTR_READONLY      },
     { "inline",        PIR_FATTR_INLINE        },
+    { "always_inline", PIR_FATTR_ALWAYS_INLINE },
     { "noinline",      PIR_FATTR_NOINLINE      },
     { "naked",         PIR_FATTR_NAKED         },
     { "returns_twice", PIR_FATTR_RETURNS_TWICE },

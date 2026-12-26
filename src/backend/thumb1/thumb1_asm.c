@@ -1750,8 +1750,13 @@ static void emit_inst(T1AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_T2_AND:
-            emit_binop_rr(ctx, "ands", false, true,
-                          ins->ops[0].u.preg, ins->ops[1].u.preg, ins->ops[2].u.preg);
+            if (ins->aux_lane2 == 1u) {
+                emit_binop_rr(ctx, "bics", false, false,
+                              ins->ops[0].u.preg, ins->ops[1].u.preg, ins->ops[2].u.preg);
+            } else {
+                emit_binop_rr(ctx, "ands", false, true,
+                              ins->ops[0].u.preg, ins->ops[1].u.preg, ins->ops[2].u.preg);
+            }
             return;
 
         case MI_T2_OR:
@@ -2962,7 +2967,7 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
                     uint32_t m = (uint32_t)ins->ops[1].u.imm;
                     const MInst *i1 = &blk->insts.data[j + 1u];
                     if (m != 0u && (m & (m - 1u)) == 0u &&
-                        i1->op == MI_T2_AND && is_lo(i1->ops[0].u.preg) &&
+                        i1->op == MI_T2_AND && i1->aux_lane2 == 0u && is_lo(i1->ops[0].u.preg) &&
                         ((i1->ops[1].u.preg == hi0 && is_lo(i1->ops[2].u.preg)) ||
                          (i1->ops[2].u.preg == hi0 && is_lo(i1->ops[1].u.preg))) &&
                         (live_after[j + 1u] & reg_bit(hi0)) == 0u) {
@@ -3213,11 +3218,13 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
                     (live_after[j + 1u] & reg_bit(ins->ops[0].u.preg)) == 0u &&
                     ((d == fv && tv == ins->ops[0].u.preg) || (d == tv && fv == ins->ops[0].u.preg))) {
                     MPReg a = ins->ops[1].u.preg, b2 = ins->ops[2].u.preg;
-                    bool comm = (ins->op != MI_T2_SUB);
+                    bool is_bic = (ins->op == MI_T2_AND && ins->aux_lane2 == 1u);
+                    bool comm = (ins->op != MI_T2_SUB && !is_bic);
                     if (a == d || (comm && b2 == d)) {
                         MPReg other = (a == d) ? b2 : a;
                         const char *mn = (ins->op == MI_T2_XOR) ? "eors"
                                        : (ins->op == MI_T2_OR)  ? "orrs"
+                                       : is_bic                 ? "bics"
                                        : (ins->op == MI_T2_AND) ? "ands"
                                        : (ins->op == MI_T2_ADD) ? "adds" : "subs";
                         MCond cc = is_csel ? (MCond)sel->aux_id : MCOND_NE;
@@ -3384,7 +3391,8 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
                     }
                     /* Special case: `LI hi, imm` + `AND/OR/XOR d, a, hi` -> `ANDI/ORI/XORI d, a, imm`! */
                     if (ins->op == MI_T2_LI &&
-                        (nxt->op == MI_T2_AND || nxt->op == MI_T2_OR || nxt->op == MI_T2_XOR) &&
+                        ((nxt->op == MI_T2_AND && nxt->aux_lane2 == 0u) ||
+                         nxt->op == MI_T2_OR || nxt->op == MI_T2_XOR) &&
                         nxt->ops[1].u.preg != nxt->ops[2].u.preg) {
                         MPReg other = (nxt->ops[1].u.preg == hi) ? nxt->ops[2].u.preg : nxt->ops[1].u.preg;
                         MOpcode iop = (nxt->op == MI_T2_AND) ? MI_T2_ANDI

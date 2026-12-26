@@ -3737,6 +3737,39 @@ static void t2_analyze_fusion(T2ISelCtx *c) {
             }
         }
         free(rot_fused_uses);
+    } else {
+        /* Thumb-1 supports native 16-bit `bics Rdn, Rm` for unshifted reg-reg AND(x, ~y). */
+        for (uint32_t b = 0u; b < nb; ++b) {
+            const PirBlock *blk = &fn->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                PirInstId iid = blk->insts.data[j];
+                const PirInst *inst = &fn->insts.data[iid];
+                uint8_t aw = t2_val_width(inst->ty);
+                if (inst->op != PIR_OP_AND || c->inst_fused[iid] || c->is_fusion_root[iid] ||
+                    (aw != 1u && aw != 2u && aw != 4u) ||
+                    inst->operands[0].kind != PIR_OPER_VAL ||
+                    inst->operands[1].kind != PIR_OPER_VAL) {
+                    continue;
+                }
+                for (uint32_t step = 0u; step < 2u; ++step) {
+                    uint32_t k = 1u - step;
+                    PirInstId xiid = PIR_INVALID_ID;
+                    PirOperand not_src;
+                    if (pir_isel_match_bitnot_operand(fn, c->val_uses, c->inst_fused,
+                                                      c->is_fusion_root, false, b,
+                                                      &inst->operands[k], inst->ty,
+                                                      &xiid, &not_src) &&
+                        not_src.kind == PIR_OPER_VAL) {
+                        c->inst_fused[xiid]    = 1u;
+                        c->is_fusion_root[iid] = 1u;
+                        c->alu_sh_op[iid]      = 5u;
+                        c->alu_sh_amt[iid]     = 0u;
+                        c->alu_sh_side[iid]    = (uint8_t)k;
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     free(ptr_folded);

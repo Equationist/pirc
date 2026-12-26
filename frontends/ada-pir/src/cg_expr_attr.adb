@@ -527,12 +527,20 @@ package body Cg_Expr_Attr is
    is
    begin
       if Ctx.Enable_Checks and then Int_Bits_Of_Pir (PT_Str) < 64 then
-         Emit_Range_Check (Ctx, V64_Reg, "i64", Subst_Base_Type (Ctx, ET));
          declare
+            Base_ET    : constant TREE := Subst_Base_Type (Ctx, ET);
             MinB, MaxB : Long_Integer;
+            St         : Boolean := False;
+            Lo, Hi     : Integer_64 := 0;
          begin
+            Emit_Range_Check (Ctx, V64_Reg, "i64", Base_ET);
             Cg_Expr_Scalar.Get_Pir_Int_Bounds (PT_Str, Is_Unsigned_Scalar (ET, PT_Str), MinB, MaxB);
-            Emit_I64_Bounds_Check (Ctx, V64_Reg, Img (MinB), Img (MaxB));
+            if not Is_Void_Tree (Base_ET) and then Is_Discrete_Type (Base_ET) then
+               Get_Discrete_Bounds_Ctx (Ctx, Base_ET, St, Lo, Hi);
+            end if;
+            if not (St and then Lo >= Integer_64 (MinB) and then Hi <= Integer_64 (MaxB)) then
+               Emit_I64_Bounds_Check (Ctx, V64_Reg, Img (MinB), Img (MaxB));
+            end if;
          end;
       end if;
       return Emit_Int_Convert (Ctx, V64_Reg, "i64", PT_Str);
@@ -766,17 +774,57 @@ package body Cg_Expr_Attr is
    is
       Dim : Natural := 1;
 
-      function Pick_Bound_Or_Len (F_R, L_R : Unbounded_String) return Expr_Val is
+      function Pick_Bound_Or_Len (F_R, L_R : Unbounded_String; Idx_T : TREE := CONST_VOID) return Expr_Val is
+         No_Ovf_I32 : Boolean := False;
+         Idx_BT     : TREE := CONST_VOID;
       begin
          if AName = "FIRST" then
             return Make_Attr_Scalar (Emit_Int_Convert (Ctx, To_String (F_R), "i64", PT_Str), PT_Str, ET, Align);
          elsif AName = "LAST" then
             return Make_Attr_Scalar (Emit_Int_Convert (Ctx, To_String (L_R), "i64", PT_Str), PT_Str, ET, Align);
          else
+            if not Is_Void_Tree (Idx_T) then
+               Idx_BT := Subst_Base_Type (Ctx, Idx_T);
+               if not Is_Void_Tree (Idx_BT) and then Is_Discrete_Type (Idx_BT) and then Scalar_Bits (Idx_BT) <= 32 then
+                  No_Ovf_I32 := True;
+               end if;
+            end if;
             declare
-               L64 : constant String := Emit_Dim_Len_Checked_I64 (Ctx, To_String (F_R), To_String (L_R));
+               L64       : constant String := Emit_Dim_Len_Checked_I64 (Ctx, To_String (F_R), To_String (L_R), No_Ovf => No_Ovf_I32);
+               Skip_Nar  : Boolean := False;
             begin
-               return Make_Attr_Scalar (Emit_Checked_I64_Attr_Narrow (Ctx, L64, ET, PT_Str), PT_Str, ET, Align);
+               if No_Ovf_I32 and then Int_Bits_Of_Pir (PT_Str) < 64 then
+                  declare
+                     ISt            : Boolean := False;
+                     ILo, IHi       : Integer_64 := 0;
+                     BSt            : Boolean := False;
+                     BLo, BHi       : Integer_64 := 0;
+                     Base_ET        : constant TREE := Subst_Base_Type (Ctx, ET);
+                     MinB, MaxB     : Long_Integer;
+                     Max_Len        : Integer_64;
+                  begin
+                     Get_Discrete_Bounds_Ctx (Ctx, Subst_Resolve_Type (Ctx, Idx_T), ISt, ILo, IHi);
+                     if ISt and then IHi >= ILo then
+                        Max_Len := (IHi - ILo) + 1;
+                        Cg_Expr_Scalar.Get_Pir_Int_Bounds (PT_Str, Is_Unsigned_Scalar (ET, PT_Str), MinB, MaxB);
+                        if Integer_64 (MinB) <= 0 and then Max_Len <= Integer_64 (MaxB) then
+                           if Is_Void_Tree (Base_ET) or else not Is_Discrete_Type (Base_ET) then
+                              Skip_Nar := True;
+                           else
+                              Get_Discrete_Bounds_Ctx (Ctx, Base_ET, BSt, BLo, BHi);
+                              if BSt and then BLo <= 0 and then Max_Len <= BHi then
+                                 Skip_Nar := True;
+                              end if;
+                           end if;
+                        end if;
+                     end if;
+                  end;
+               end if;
+               if Skip_Nar then
+                  return Make_Attr_Scalar (Emit_Int_Convert (Ctx, L64, "i64", PT_Str), PT_Str, ET, Align);
+               else
+                  return Make_Attr_Scalar (Emit_Checked_I64_Attr_Narrow (Ctx, L64, ET, PT_Str), PT_Str, ET, Align);
+               end if;
             end;
          end if;
       end Pick_Bound_Or_Len;
@@ -977,7 +1025,7 @@ package body Cg_Expr_Attr is
                         F_R, L_R : Unbounded_String;
                      begin
                         Emit_Index_Bounds (Ctx, ATI.Dims (Dim).Idx_Type, F_R, L_R);
-                        return Pick_Bound_Or_Len (F_R, L_R);
+                        return Pick_Bound_Or_Len (F_R, L_R, ATI.Dims (Dim).Idx_Type);
                      end;
                   end if;
                end;
@@ -989,10 +1037,22 @@ package body Cg_Expr_Attr is
       declare
          AV       : Expr_Val := Emit_LValue (Ctx, Pfx);
          F_R, L_R : Unbounded_String;
+         Idx_T    : TREE := CONST_VOID;
       begin
          Emit_Deref_Access_Val (Ctx, AV, Pfx, Unpack_Uncon_Arr => True);
          Get_Array_Dim_Bounds (Ctx, AV, Dim, F_R, L_R);
-         return Pick_Bound_Or_Len (F_R, L_R);
+         if not Is_Void_Tree (AV.Ada_Type) then
+            declare
+               ATI : constant Type_Info := Get_Type_Info (Ctx, Subst_Resolve_Type (Ctx, AV.Ada_Type));
+            begin
+               if (ATI.Kind = TK_Constrained_Array or else ATI.Kind = TK_Unconstrained_Array)
+                 and then Dim <= ATI.NDims
+               then
+                  Idx_T := ATI.Dims (Dim).Idx_Type;
+               end if;
+            end;
+         end if;
+         return Pick_Bound_Or_Len (F_R, L_R, Idx_T);
       end;
    end Emit_Array_Bounds_Attr;
 
@@ -1824,16 +1884,17 @@ package body Cg_Expr_Attr is
                            return Make_Attr_Scalar (To_String (R_Out), PT_Str, ET, Align);
                         else
                            declare
-                              Chk        : constant String := A83_Strings.Sel_Str (Ctx.Enable_Checks, "1", "0");
                               MinB, MaxB : Long_Integer;
-                              V64        : Unbounded_String;
                               Sc         : constant String := Cg_Expr_Scalar.Emit_Fixed_Ticks_To_F64 (Ctx, To_String (Ticks), BT, "fl");
                            begin
                               Cg_Expr_Scalar.Get_Pir_Int_Bounds (PT_Str, Is_Unsigned_Scalar (ET, PT_Str), MinB, MaxB);
-                              Emit_Call_Or_Invoke (Ctx, "@__ada_f64_to_i64_round",
-                                Sc & ", " & Img (MinB) & ", " & Img (MaxB) & ", " & Chk, "i64", V64);
-                              return Make_Attr_Scalar
-                                (Emit_Int_Convert (Ctx, To_String (V64), "i64", PT_Str), PT_Str, ET, Align);
+                              declare
+                                 V64 : constant String :=
+                                   Cg_Expr_Scalar.Emit_F64_To_I64_Round (Ctx, Sc, Img (MinB), Img (MaxB), Ctx.Enable_Checks);
+                              begin
+                                 return Make_Attr_Scalar
+                                   (Emit_Int_Convert (Ctx, V64, "i64", PT_Str), PT_Str, ET, Align);
+                              end;
                            end;
                         end if;
                      end;

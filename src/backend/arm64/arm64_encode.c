@@ -167,10 +167,9 @@ static void enc_addsub_imm(A64EncCtx *ctx, uint32_t sf, bool is_sub, bool set_fl
                            uint32_t rd, uint32_t rn, int64_t imm) {
     if (imm < 0) {
         is_sub = !is_sub;
-        imm = -imm;
     }
     uint32_t sh = 0u;
-    uint64_t u = (uint64_t)imm;
+    uint64_t u = (imm < 0) ? (0u - (uint64_t)imm) : (uint64_t)imm;
     if (u > 0xFFFu && (u & 0xFFFu) == 0u && (u >> 12u) <= 0xFFFu) {
         sh = 1u;
         u >>= 12u;
@@ -1051,7 +1050,10 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_A64_FCVTZS: case MI_A64_FCVTZU: {
             uint32_t ftype = (ins->aux_width == 8u) ? 1u : 0u;
             uint32_t opc   = (ins->op == MI_A64_FCVTZS) ? 0x0u : 0x1u;
-            emit32(ctx, (sf << 31u) | 0x1E380000u | (ftype << 22u) | (opc << 16u)
+            uint32_t base  = (ins->aux_id == 1u) ? 0x1E300000u
+                           : (ins->aux_id == 2u) ? 0x1E280000u
+                                                 : 0x1E380000u;
+            emit32(ctx, (sf << 31u) | base | (ftype << 22u) | (opc << 16u)
                       | (fp_num(ins->ops[1].u.preg) << 5u) | gp_num(ins->ops[0].u.preg));
             return true;
         }

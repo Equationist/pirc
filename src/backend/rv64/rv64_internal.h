@@ -89,16 +89,30 @@ static inline bool rv64_vstate_need_emit(Rv64VState *st, uint32_t vl, uint32_t s
     return true;
 }
 
+/* True when a 32-byte (256-bit) MIR vector instruction runs on RV64 --caps=rvv (max_simd_bits == 128),
+ * where 256-bit vectors are represented as even-aligned LMUL=m2 register pairs (v2k..v2k+1).
+ * Works identically on VLEN=128 (4 lanes/reg x 2 regs) and VLEN=512 (8 lanes in v2k). */
+static inline bool rv64_is_lmul2_arr(const MFunc *mf, MVecArr arr, uint8_t width) {
+    if (!mf || !mf->target || mf->target->caps.max_simd_bits != 128u) return false;
+    if (width == 32u) return true;
+    return arr != MARR_NONE && pir_isel_vec_arr_mem_bytes(arr) == 32u;
+}
+
 /* Check whether active RVV vstate can transfer `nb` bytes in a single unmasked
- * EMUL=m1 vle/vse instruction without changing vtype or vl (zero vsetivli thrashing,
- * and exact `nb`-byte transfer across VLEN=128/256/512). */
+ * EMUL=m1 (or EMUL=m2 when `is_lmul2`) vle/vse instruction without changing vtype or vl
+ * (zero vsetivli thrashing, and exact `nb`-byte transfer across VLEN=128/256/512). */
 static inline bool rv64_vstate_try_reuse_spill(const Rv64VState *st, uint32_t nb,
-                                               uint32_t *out_width_f3) {
+                                               bool is_lmul2, uint32_t *out_width_f3) {
     if (!st->valid || st->vl == 0u || nb == 0u || (nb % st->vl) != 0u) return false;
     uint32_t eew_b = nb / st->vl;
-    if (eew_b != 1u && eew_b != 2u && eew_b != 4u && eew_b != 8u) return false;
+    if (is_lmul2) {
+        if (eew_b != 4u) return false; /* keep LMUL=m2 spill/reload strictly vle32.v/vse32.v (vl=8) */
+    } else if (eew_b != 1u && eew_b != 2u && eew_b != 4u && eew_b != 8u) {
+        return false;
+    }
     uint32_t lmul_x8 = rv64_lmul_x8(st->lmul);
-    if ((eew_b * 8u) * lmul_x8 != st->sew_bits * 8u) return false;
+    uint32_t target_emul_x8 = is_lmul2 ? 16u : 8u;
+    if ((eew_b * 8u) * lmul_x8 != st->sew_bits * target_emul_x8) return false;
     if (out_width_f3) {
         *out_width_f3 = (eew_b == 1u) ? 0u : (eew_b == 2u) ? 5u : (eew_b == 4u) ? 6u : 7u;
     }
@@ -110,11 +124,27 @@ static inline bool rv64_vstate_try_reuse_spill(const Rv64VState *st, uint32_t nb
  * so vtype matches subsequent arithmetic ops (zero vsetvli thrashing).
  * When ins->aux_width == 0xFEu on v8i8/v4i16 loads feeding vsext/vzext.vf2, use
  * SEW = 2*EEW, LMUL=m1 (EMUL=mf2, legal RVV 1.0) to match subsequent vsext.vf2!
+ * When ins->aux_width == 0xFDu on LMUL=m2 MARR_8S loads feeding a (vl=8, e16, m1)
+ * widening loop, use SEW=16, LMUL=m1 with vle32.v (EMUL=(32/16)*1=m2, 32B exact)!
  * When ins->aux_width == 0xFFu (RV64 spill/reload), prefer ins->arr's natural
  * element width when falling back from vstate reuse. */
-static inline void rv64_vec_ldst_cfg(const MInst *ins, uint32_t *out_vl,
+static inline void rv64_vec_ldst_cfg(const MFunc *mf, const MInst *ins, uint32_t *out_vl,
                                      uint32_t *out_sew, uint8_t *out_lmul,
                                      uint32_t *out_width_f3) {
+    if (ins->op_count < 4u && rv64_is_lmul2_arr(mf, ins->arr, ins->width)) {
+        if (ins->op == MI_VEC_LD && ins->aux_width == 0xFDu) {
+            *out_vl       = 8u;
+            *out_sew      = 16u;
+            *out_lmul     = RV64_LMUL_M1;
+            *out_width_f3 = 6u; /* vle32.v: EEW=32, SEW=16, LMUL=m1 => EMUL=m2 (32B exact) */
+        } else {
+            *out_vl       = 8u;
+            *out_sew      = 32u;
+            *out_lmul     = RV64_LMUL_M2;
+            *out_width_f3 = 6u; /* vle32.v / vse32.v (32B exact on VLEN=128/256/512) */
+        }
+        return;
+    }
     if (ins->op_count >= 4u) {
         /* Strided vector load/store (vlse/vsse): EEW == element size, vl == lane count. */
         uint8_t eb  = pir_isel_vec_arr_elem_bytes(ins->arr);
@@ -183,7 +213,7 @@ static inline void rv64_vec_ldst_cfg(const MInst *ins, uint32_t *out_vl,
     *out_width_f3 = 0u;
 }
 
-static inline void rv64_vec_ldst_resolve(const MInst *ins, const Rv64VState *st,
+static inline void rv64_vec_ldst_resolve(const MFunc *mf, const MInst *ins, const Rv64VState *st,
                                          bool *out_reused, uint32_t *out_vl,
                                          uint32_t *out_sew, uint8_t *out_lmul,
                                          uint32_t *out_width_f3) {
@@ -191,7 +221,8 @@ static inline void rv64_vec_ldst_resolve(const MInst *ins, const Rv64VState *st,
         uint32_t nb = (ins->width == 8u || ins->width == 16u ||
                        ins->width == 32u || ins->width == 64u)
                       ? (uint32_t)ins->width : (uint32_t)pir_isel_vec_arr_mem_bytes(ins->arr);
-        if (rv64_vstate_try_reuse_spill(st, nb, out_width_f3)) {
+        bool is_m2 = rv64_is_lmul2_arr(mf, ins->arr, ins->width);
+        if (rv64_vstate_try_reuse_spill(st, nb, is_m2, out_width_f3)) {
             *out_reused = true;
             *out_vl     = st->vl;
             *out_sew    = st->sew_bits;
@@ -200,7 +231,7 @@ static inline void rv64_vec_ldst_resolve(const MInst *ins, const Rv64VState *st,
         }
     }
     *out_reused = false;
-    rv64_vec_ldst_cfg(ins, out_vl, out_sew, out_lmul, out_width_f3);
+    rv64_vec_ldst_cfg(mf, ins, out_vl, out_sew, out_lmul, out_width_f3);
 }
 
 static inline bool rv64_vec_op_is_imm(const MInst *ins) {
@@ -214,7 +245,7 @@ static inline bool rv64_vec_op_is_vx(const MInst *ins) {
 
 /* Simulate the final RVV vtype/vl state after emitting `ins`. Conservative on complex
  * multi-step shuffles/selects so cross-block CSE is always 100% sound. */
-static inline void rv64_vstate_step_inst(const MInst *ins, Rv64VState *st) {
+static inline void rv64_vstate_step_inst(const MFunc *mf, const MInst *ins, Rv64VState *st) {
     switch ((unsigned)ins->op) {
         case MI_RV32_CALL:
         case MI_RV32_CALL_IND:
@@ -228,13 +259,17 @@ static inline void rv64_vstate_step_inst(const MInst *ins, Rv64VState *st) {
             uint32_t vl = 0u, sew = 0u, wf3 = 0u;
             uint8_t lmul = RV64_LMUL_M1;
             bool reused = false;
-            rv64_vec_ldst_resolve(ins, st, &reused, &vl, &sew, &lmul, &wf3);
+            rv64_vec_ldst_resolve(mf, ins, st, &reused, &vl, &sew, &lmul, &wf3);
             if (!reused) {
                 (void)rv64_vstate_need_emit(st, vl, sew, lmul, false);
             }
             return;
         }
         case MI_VEC_ZERO: {
+            if (rv64_is_lmul2_arr(mf, ins->arr, ins->width)) {
+                (void)rv64_vstate_need_emit(st, 8u, 32u, RV64_LMUL_M2, false);
+                return;
+            }
             uint32_t nb = (ins->width >= 16u) ? (uint32_t)ins->width : 16u;
             (void)rv64_vstate_need_emit(st, nb, 8u, RV64_LMUL_M1, false);
             return;
@@ -252,7 +287,13 @@ static inline void rv64_vstate_step_inst(const MInst *ins, Rv64VState *st) {
             }
             return;
         }
-        case MI_VEC_SPLAT:
+        case MI_VEC_SPLAT: {
+            uint32_t vl  = pir_isel_vec_arr_lanes(ins->arr);
+            uint32_t sew = (uint32_t)pir_isel_vec_arr_elem_bytes(ins->arr) * 8u;
+            uint8_t lmul = rv64_is_lmul2_arr(mf, ins->arr, ins->width) ? RV64_LMUL_M2 : RV64_LMUL_M1;
+            (void)rv64_vstate_need_emit(st, vl, sew, lmul, false);
+            return;
+        }
         case MI_VEC_EXTRACT:
         case MI_VEC_INSERT:
         case MI_VEC_FMA:
@@ -291,7 +332,8 @@ static inline void rv64_vstate_step_inst(const MInst *ins, Rv64VState *st) {
         case MI_VEC_WMACC: {
             uint32_t vl  = pir_isel_vec_arr_lanes(ins->arr);
             uint32_t sew = (uint32_t)pir_isel_vec_arr_elem_bytes(ins->arr) * 4u;
-            (void)rv64_vstate_need_emit(st, vl, sew, RV64_LMUL_MF2, false);
+            uint8_t lmul = rv64_is_lmul2_arr(mf, ins->arr, ins->width) ? RV64_LMUL_M1 : RV64_LMUL_MF2;
+            (void)rv64_vstate_need_emit(st, vl, sew, lmul, false);
             return;
         }
         case MI_VEC_CVT: {
@@ -334,9 +376,17 @@ static inline void rv64_vstate_step_inst(const MInst *ins, Rv64VState *st) {
         }
         case MI_VEC_SHUFFLE:
             if (ins->aux_width > 0u) {
-                uint32_t vl  = pir_isel_vec_arr_lanes(ins->arr);
-                uint32_t sew = (uint32_t)pir_isel_vec_arr_elem_bytes(ins->arr) * 8u;
-                (void)rv64_vstate_need_emit(st, vl, sew, RV64_LMUL_M1, false);
+                if (ins->aux_id == 2u) {
+                    (void)rv64_vstate_need_emit(st, 8u, 32u, RV64_LMUL_M2, false);
+                } else if (ins->aux_id == 3u && ins->aux_width == 1u) {
+                    /* Pure vmv1r.v low-half extract: preserves vstate unchanged. */
+                } else if (ins->aux_id == 3u && ins->aux_width == 4u) {
+                    (void)rv64_vstate_need_emit(st, 4u, 32u, RV64_LMUL_M2, false);
+                } else {
+                    uint32_t vl  = pir_isel_vec_arr_lanes(ins->arr);
+                    uint32_t sew = (uint32_t)pir_isel_vec_arr_elem_bytes(ins->arr) * 8u;
+                    (void)rv64_vstate_need_emit(st, vl, sew, RV64_LMUL_M1, false);
+                }
             } else {
                 rv64_vstate_reset(st);
             }
@@ -396,7 +446,7 @@ static inline Rv64VState *rv64_vstate_compute_entry(const MFunc *mf, const uint3
             uint32_t nsucc = 0u;
             for (uint32_t j = 0u; j < blk->insts.len; ++j) {
                 const MInst *ins = &blk->insts.data[j];
-                rv64_vstate_step_inst(ins, &st);
+                rv64_vstate_step_inst(mf, ins, &st);
                 if (ins->op == MI_RV32_J) {
                     uint32_t tb = ins->ops[0].u.block_id;
                     if (blk_redir && tb < nb) tb = blk_redir[tb];

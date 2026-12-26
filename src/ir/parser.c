@@ -3135,7 +3135,7 @@ static void resolve_sym_ops(const PirModule *mod, PirOperand *ops, uint32_t coun
 
 static bool extern_func_well_formed(const PirFunction *fn) {
     if ((fn->attrs & PIR_FATTR_NAKED) != 0u) return false;
-    if ((fn->attrs & PIR_FATTR_INLINE) != 0u &&
+    if ((fn->attrs & (PIR_FATTR_INLINE | PIR_FATTR_ALWAYS_INLINE)) != 0u &&
         (fn->attrs & PIR_FATTR_NOINLINE) != 0u) return false;
     if ((fn->attrs & PIR_FATTR_RET_SIGNEXT) != 0u &&
         (fn->attrs & PIR_FATTR_RET_ZEROEXT) != 0u) return false;
@@ -3179,7 +3179,7 @@ static bool func_sigs_compatible(const PirFunction *ext, const PirFunction *def)
     uint32_t brc = pir_fn_ret_count(def);
     const uint32_t ret_ext_mask   = PIR_FATTR_RET_SIGNEXT | PIR_FATTR_RET_ZEROEXT;
     const uint32_t pattr_ext_mask = PIR_PATTR_SIGNEXT | PIR_PATTR_ZEROEXT;
-    const uint32_t inl_mask       = PIR_FATTR_INLINE | PIR_FATTR_NOINLINE;
+    const uint32_t inl_mask       = PIR_FATTR_INLINE | PIR_FATTR_ALWAYS_INLINE | PIR_FATTR_NOINLINE;
     if (ext->cc != def->cc || ext->is_variadic != def->is_variadic ||
         ext->param_count != def->param_count || arc != brc ||
         (ext->attrs & ret_ext_mask) != (def->attrs & ret_ext_mask) ||

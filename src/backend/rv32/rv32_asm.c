@@ -101,7 +101,8 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
 
         case MI_RV32_MV:
             if (ins->op_count == 5u) {
-                if (ins->ops[1].kind == MOP_PREG && ins->ops[0].u.preg == ins->ops[1].u.preg) {
+                if (ins->aux_id == 0u && ins->ops[1].kind == MOP_PREG &&
+                    ins->ops[0].u.preg == ins->ops[1].u.preg) {
                     return;
                 }
                 bool swap = false;
@@ -112,7 +113,10 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 const char *b = swap ? lhs : rhs;
                 uint32_t seq = ctx->local_seq++;
                 fprintf(out, "\t%s %s, %s, %sCMOV%u\n", inv, a, b, lp, seq);
-                if (ins->ops[1].kind == MOP_IMM) {
+                if (ins->aux_id == 1u) {
+                    fprintf(out, "\tsub %s, zero, %s\n",
+                            gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg));
+                } else if (ins->ops[1].kind == MOP_IMM) {
                     fprintf(out, "\tli %s, %" PRId64 "\n", gp_name(ins->ops[0].u.preg), ins->ops[1].u.imm);
                 } else {
                     fprintf(out, "\tmv %s, %s\n", gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg));

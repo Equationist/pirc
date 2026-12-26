@@ -53,6 +53,14 @@ package Cg_Expr_Scalar is
       To_Ty       : String;
       Is_Unsigned : Boolean := False) return String;
 
+   function Emit_F64_To_I64_Round
+     (Ctx      : Context;
+      F64_Reg  : String;
+      Lo_64    : String;
+      Hi_64    : String;
+      Do_Check : Boolean;
+      Tag      : String := "") return String;
+
    function Emit_Scalar_Coerce
      (Ctx         : Context;
       Val_Reg     : String;
@@ -131,15 +139,17 @@ package Cg_Expr_Scalar is
      (Ctx     : Context;
       Tgt     : Scalar_Target;
       Dst_T   : TREE := CONST_VOID;
-      Dst_Pir : String := "") return String;
+      Dst_Pir : String := "";
+      Src_Exp : TREE := CONST_VOID) return String;
 
    procedure Emit_Store_Scalar_Target
-     (Ctx     : Context;
-      Tgt     : Scalar_Target;
-      Val_Reg : String;
-      Val_Pir : String;
-      Val_T   : TREE;
-      Val_Exp : TREE := CONST_VOID);
+     (Ctx             : Context;
+      Tgt             : Scalar_Target;
+      Val_Reg         : String;
+      Val_Pir         : String;
+      Val_T           : TREE;
+      Val_Exp         : TREE := CONST_VOID;
+      Trust_Src_Range : Boolean := False);
 
    function Emit_Mem_Encode_Scalar
      (Ctx     : Context;

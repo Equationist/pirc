@@ -762,6 +762,159 @@ package body Cg_Stmt_Subps is
       end;
    end Emit_Main_Priority_Pragma;
 
+   function Find_SS_NRVO_Candidate
+     (Ctx        : Context;
+      Block_B    : TREE;
+      Ret_Type   : TREE;
+      Fixed_Comp : Boolean := False) return Unsigned_32
+   is
+      Found_Key : Unsigned_32 := 0;
+      Conflict  : Boolean := False;
+      RTI       : Type_Info;
+
+      procedure Scan_Returns (N : TREE) is
+         K : NODE_NAME;
+      begin
+         if Conflict or else Is_Void_Tree (N) or else N.TPG <= 0 or else N.TLN = 0 then
+            return;
+         end if;
+         K := KIND (N);
+         if K not in CLASS_ALL_SOURCE
+           or else K = DN_SUBPROGRAM_BODY
+           or else K = DN_TASK_BODY
+           or else K = DN_PACKAGE_BODY
+           or else K = DN_GENERIC_DECL
+         then
+            return;
+         end if;
+         if K = DN_RETURN then
+            declare
+               E : TREE := D (AS_EXP, N);
+            begin
+               while not Is_Void_Tree (E) and then KIND (E) = DN_PARENTHESIZED loop
+                  E := D (AS_EXP, E);
+               end loop;
+               if not Is_Void_Tree (E) and then KIND (E) = DN_USED_OBJECT_ID then
+                  declare
+                     Def : constant TREE := Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (E)));
+                  begin
+                     if not Is_Void_Tree (Def) then
+                        declare
+                           DK : constant Unsigned_32 := Tree_Key (Def);
+                        begin
+                           if Found_Key = 0 then
+                              Found_Key := DK;
+                           elsif Found_Key /= DK then
+                              Conflict := True;
+                           end if;
+                        end;
+                     else
+                        Conflict := True;
+                     end if;
+                  end;
+               else
+                  Conflict := True;
+               end if;
+            end;
+            return;
+         end if;
+         if ARITY (N) = ARBITRARY then
+            declare
+               L  : SEQ_TYPE := LIST (N);
+               It : TREE;
+            begin
+               while not Conflict and then not IS_EMPTY (L) loop
+                  POP (L, It);
+                  Scan_Returns (It);
+               end loop;
+            end;
+         else
+            for I in 1 .. ARITIES'Pos (ARITY (N)) loop
+               Scan_Returns (DABS (I, N));
+               exit when Conflict;
+            end loop;
+         end if;
+      end Scan_Returns;
+   begin
+      if Is_Void_Tree (Block_B) or else KIND (Block_B) /= DN_BLOCK_BODY
+        or else Is_Void_Tree (Ret_Type)
+      then
+         return 0;
+      end if;
+      RTI := Get_Type_Info (Ctx, Ret_Type);
+      if Fixed_Comp then
+         if not ((RTI.Kind = TK_Constrained_Array and then not RTI.Is_Dynamic) or else RTI.Kind = TK_Record) then
+            return 0;
+         end if;
+         -- For fixed-size composite NRVO, require no exception handlers in Block_B so %__ret is not partially mutated on catch
+         if not Is_Void_Tree (D (AS_ALTERNATIVE_S, Block_B))
+           and then not IS_EMPTY (LIST (D (AS_ALTERNATIVE_S, Block_B)))
+         then
+            return 0;
+         end if;
+      else
+         if RTI.Kind /= TK_Unconstrained_Array then
+            return 0;
+         end if;
+      end if;
+      if Item_List_Has_Tasks (Ctx, D (AS_ITEM_S, Block_B)) then
+         return 0;
+      end if;
+      Scan_Returns (D (AS_STM_S, Block_B));
+      Scan_Returns (D (AS_ALTERNATIVE_S, Block_B));
+      if Conflict or else Found_Key = 0 or else Is_Void_Tree (D (AS_ITEM_S, Block_B)) then
+         return 0;
+      end if;
+      -- Confirm Found_Key is a single-identifier top-level local variable in Block_B
+      declare
+         L  : SEQ_TYPE := LIST (D (AS_ITEM_S, Block_B));
+         It : TREE;
+      begin
+         while not IS_EMPTY (L) loop
+            POP (L, It);
+            if KIND (It) = DN_VARIABLE_DECL and then not Is_Void_Tree (D (AS_SOURCE_NAME_S, It)) then
+               declare
+                  NS  : SEQ_TYPE := LIST (D (AS_SOURCE_NAME_S, It));
+                  VID : TREE;
+               begin
+                  if not IS_EMPTY (NS) then
+                     POP (NS, VID);
+                     if IS_EMPTY (NS) then
+                        declare
+                           Can_V : constant TREE := Canonical_Def (VID);
+                        begin
+                           if not Is_Void_Tree (Can_V) and then Tree_Key (Can_V) = Found_Key then
+                              if Fixed_Comp then
+                                 declare
+                                    VT  : constant TREE := Subst_Resolve_Type (Ctx, D (SM_OBJ_TYPE, VID));
+                                    VTI : constant Type_Info := Get_Type_Info (Ctx, VT);
+                                    RT_R : constant TREE := Subst_Resolve_Type (Ctx, Ret_Type);
+                                 begin
+                                    if Is_Void_Tree (D (SM_ADDRESS, VID))
+                                      and then Is_Void_Tree (D (SM_ADDRESS, Can_V))
+                                      and then VT = RT_R
+                                      and then VTI.Kind = RTI.Kind
+                                      and then VTI.Byte_Size = RTI.Byte_Size
+                                      and then VTI.Align = RTI.Align
+                                      and then not VTI.Is_Dynamic
+                                    then
+                                       return Found_Key;
+                                    end if;
+                                    return 0;
+                                 end;
+                              end if;
+                              return Found_Key;
+                           end if;
+                        end;
+                     end if;
+                  end if;
+               end;
+            end if;
+         end loop;
+      end;
+      return 0;
+   end Find_SS_NRVO_Candidate;
+
    procedure Emit_Subp_Elab_Check
      (Ctx              : Context;
       Subp_Id          : TREE;
@@ -1290,6 +1443,14 @@ package body Cg_Stmt_Subps is
             if Need_Stub_Unwind then
                Stub_Exc_Lbl := To_Unbounded_String (Next_Label (Ctx.E, "subp_sexc"));
                Push_Handler (Ctx, To_String (Stub_Exc_Lbl), Is_Cleanup => True);
+            end if;
+
+            if SI.Is_Function and then not Subp_Has_Stubs then
+               if SI.Ret_Uncon_Arr then
+                  Ctx.Cur_NRVO_Var_Key := Find_SS_NRVO_Candidate (Ctx, Block_B, Ctx.Cur_Ret_Type, Fixed_Comp => False);
+               elsif SI.Ret_Composite then
+                  Ctx.Cur_NRVO_Var_Key := Find_SS_NRVO_Candidate (Ctx, Block_B, Ctx.Cur_Ret_Type, Fixed_Comp => True);
+               end if;
             end if;
 
             Emit_Block_Body (Ctx, Block_B, Is_Subp => True, Has_Stubs => Subp_Has_Stubs);

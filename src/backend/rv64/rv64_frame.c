@@ -702,7 +702,9 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                                 new_c    = const_known[snum];
                                 new_v    = const_val[snum];
                             } else if (ins->op_count == 5u && sext32_known[dnum]) {
-                                if (ins->ops[1].kind == MOP_IMM) {
+                                if (ins->aux_id == 1u) {
+                                    new_sext = (ins->width == 4u); /* subw always sext32; 64-bit sub(-INT32_MIN) does not */
+                                } else if (ins->ops[1].kind == MOP_IMM) {
                                     int64_t iv = ins->ops[1].u.imm;
                                     new_sext = (iv >= INT32_MIN && iv <= INT32_MAX);
                                 } else if (ins->ops[1].kind == MOP_PREG &&

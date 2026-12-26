@@ -65,16 +65,20 @@ static const char *gp_name(MPReg p, uint8_t width) {
     return R64[n];
 }
 
+static bool x64_is_hi_xmm(MPReg p) {
+    return (x64_reg_num(p) & 31u) >= 16u;
+}
+
 static void fmt_xmm(char *buf, size_t cap, MPReg p) {
-    snprintf(buf, cap, "xmm%u", x64_reg_num(p) & 15u);
+    snprintf(buf, cap, "xmm%u", x64_reg_num(p) & 31u);
 }
 
 static void fmt_ymm(char *buf, size_t cap, MPReg p) {
-    snprintf(buf, cap, "ymm%u", x64_reg_num(p) & 15u);
+    snprintf(buf, cap, "ymm%u", x64_reg_num(p) & 31u);
 }
 
 static void fmt_zmm(char *buf, size_t cap, MPReg p) {
-    snprintf(buf, cap, "zmm%u", x64_reg_num(p) & 15u);
+    snprintf(buf, cap, "zmm%u", x64_reg_num(p) & 31u);
 }
 
 static void fmt_vec_reg(char *buf, size_t cap, MPReg p, uint8_t width) {
@@ -172,13 +176,14 @@ static void emit_xmm_load_store(FILE *out, const PirTargetSpec *target, bool use
         return;
     }
     if (width == 32u) {
+        const char *m32 = x64_is_hi_xmm(reg) ? "vmovdqu32" : "vmovdqu";
         fmt_ymm(xb, sizeof(xb), reg);
         if (is_load) {
-            fprintf(out, "\tvmovdqu %s, ymmword ptr ", xb);
+            fprintf(out, "\t%s %s, ymmword ptr ", m32, xb);
             emit_mem_op(out, target, base, disp, idx_mem);
             fputc('\n', out);
         } else {
-            fputs("\tvmovdqu ymmword ptr ", out);
+            fprintf(out, "\t%s ymmword ptr ", m32);
             emit_mem_op(out, target, base, disp, idx_mem);
             fprintf(out, ", %s\n", xb);
         }
@@ -582,6 +587,20 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             return;
         }
 
+        case MI_X64_TEST_MI:
+        case MI_X64_TEST_MI_IDX: {
+            const char *imem = NULL;
+            if (ins->op == MI_X64_TEST_MI_IDX) {
+                fmt_mem_idx(mem, sizeof(mem), ins->ops[1].u.preg, ins->ops[2].u.preg,
+                            ins->aux_width, ins->ops[3].u.imm);
+                imem = mem;
+            }
+            fprintf(out, "\ttest %s ", pir_asm_x86_ptr_qual(ins->width));
+            emit_mem_op(out, target, &ins->ops[1], ins->ops[2].u.imm, imem);
+            fprintf(out, ", %" PRId64 "\n", ins->ops[0].u.imm);
+            return;
+        }
+
         case MI_X64_IMUL_RRI:
             fprintf(out, "\timul %s, %s, %" PRId64 "\n",
                     gp_name(ins->ops[0].u.preg, ins->width),
@@ -789,9 +808,12 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                 return;
             }
             if (ins->width == 32u) {
+                const char *m32 = (x64_is_hi_xmm(ins->ops[0].u.preg) ||
+                                   x64_is_hi_xmm(ins->ops[1].u.preg))
+                                  ? "vmovdqu32" : "vmovdqu";
                 fmt_ymm(x0, sizeof(x0), ins->ops[0].u.preg);
                 fmt_ymm(x1, sizeof(x1), ins->ops[1].u.preg);
-                fprintf(out, "\tvmovdqu %s, %s\n", x0, x1);
+                fprintf(out, "\t%s %s, %s\n", m32, x0, x1);
                 return;
             }
             fmt_xmm(x0, sizeof(x0), ins->ops[0].u.preg);
@@ -840,7 +862,8 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                 if (vw == 64u) {
                     fprintf(out, "\tvmovdqu32 %s, zmmword ptr [rip + %sFP%u_%u]\n", x0, lp, mf->fn_index, idx);
                 } else if (vw == 32u) {
-                    fprintf(out, "\tvmovdqu %s, ymmword ptr [rip + %sFP%u_%u]\n", x0, lp, mf->fn_index, idx);
+                    const char *m32 = x64_is_hi_xmm(ins->ops[0].u.preg) ? "vmovdqu32" : "vmovdqu";
+                    fprintf(out, "\t%s %s, ymmword ptr [rip + %sFP%u_%u]\n", m32, x0, lp, mf->fn_index, idx);
                 } else {
                     fprintf(out, "\t%s %s, xmmword ptr [rip + %sFP%u_%u]\n",
                             use_vex ? "vmovups" : "movups", x0, lp, mf->fn_index, idx);
@@ -869,6 +892,10 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                              ins->aux_id == (uint32_t)MI_X64_UCOMISD);
             bool is_3op   = (ins->op == MI_X64_FP_RM) ? (ins->op_count == 4u)
                                                       : (ins->op_count == 5u);
+            bool is_bcast = (ins->aux_lane2 == 1u);
+            bool hi_reg   = x64_is_hi_xmm(ins->ops[0].u.preg) ||
+                            (is_3op && x64_is_hi_xmm(ins->ops[1].u.preg));
+            bool evex_int = (ins->width == 64u || hi_reg || is_bcast);
             uint32_t mbase = is_3op ? 2u : 1u;
             const char *m = (ins->aux_id == (uint32_t)MI_X64_ADDSS)   ? "addss"
                           : (ins->aux_id == (uint32_t)MI_X64_ADDSD)   ? "addsd"
@@ -894,11 +921,18 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                           : (ins->aux_id == (uint32_t)MI_X64_PSUBW)   ? "psubw"
                           : (ins->aux_id == (uint32_t)MI_X64_PSUBD)   ? "psubd"
                           : (ins->aux_id == (uint32_t)MI_X64_PSUBQ)   ? "psubq"
-                          : (ins->aux_id == (uint32_t)MI_X64_PAND)    ? (ins->width == 64u ? "pandd" : "pand")
-                          : (ins->aux_id == (uint32_t)MI_X64_POR)     ? (ins->width == 64u ? "pord" : "por")
-                          : (ins->aux_id == (uint32_t)MI_X64_PXOR)    ? (ins->width == 64u ? "pxord" : "pxor")
+                          : (ins->aux_id == (uint32_t)MI_X64_PAND)    ? (evex_int ? "pandd" : "pand")
+                          : (ins->aux_id == (uint32_t)MI_X64_POR)     ? (evex_int ? "pord" : "por")
+                          : (ins->aux_id == (uint32_t)MI_X64_PXOR)    ? (evex_int ? "pxord" : "pxor")
                           : (ins->aux_id == (uint32_t)MI_X64_UCOMISS) ? "ucomiss" : "ucomisd";
-            const char *qual = (ins->width == 64u) ? "zmmword ptr"
+            bool bcast_q = (ins->aux_id == (uint32_t)MI_X64_ADDPD ||
+                            ins->aux_id == (uint32_t)MI_X64_SUBPD ||
+                            ins->aux_id == (uint32_t)MI_X64_MULPD ||
+                            ins->aux_id == (uint32_t)MI_X64_DIVPD ||
+                            ins->aux_id == (uint32_t)MI_X64_PADDQ ||
+                            ins->aux_id == (uint32_t)MI_X64_PSUBQ);
+            const char *qual = is_bcast ? (bcast_q ? "qword ptr" : "dword ptr")
+                             : (ins->width == 64u) ? "zmmword ptr"
                              : (ins->width == 32u) ? "ymmword ptr"
                              : (ins->width == 16u) ? "xmmword ptr"
                              : pir_asm_x86_ptr_qual(ins->width);
@@ -908,7 +942,7 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                             ins->aux_width, ins->ops[mbase + 2u].u.imm);
                 imem = mem;
             }
-            bool vex = (ins->width == 64u || ins->width == 32u || use_vex || is_3op);
+            bool vex = (ins->width == 64u || ins->width == 32u || use_vex || is_3op || hi_reg || is_bcast);
             fmt_vec_reg(x0, sizeof(x0), ins->ops[0].u.preg, ins->width >= 16u ? ins->width : 16u);
             if (vex && !is_ucomi) {
                 MPReg r1 = is_3op ? ins->ops[1].u.preg : ins->ops[0].u.preg;
@@ -918,6 +952,9 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                 fprintf(out, "\t%s%s %s, %s ", vex ? "v" : "", m, x0, qual);
             }
             emit_mem_op(out, target, &ins->ops[mbase], ins->ops[mbase + 1u].u.imm, imem);
+            if (is_bcast) {
+                fprintf(out, "{1to%u}", (unsigned)(ins->width / (bcast_q ? 8u : 4u)));
+            }
             fputc('\n', out);
             return;
         }
@@ -1028,16 +1065,22 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_X64_ROUNDSS:
         case MI_X64_ROUNDSD: {
-            const char *m = (ins->op == MI_X64_ROUNDSD) ? "roundsd" : "roundss";
+            bool is_sd = (ins->op == MI_X64_ROUNDSD);
+            bool hi = x64_is_hi_xmm(ins->ops[0].u.preg) || x64_is_hi_xmm(ins->ops[1].u.preg);
             fmt_xmm(x0, sizeof(x0), ins->ops[0].u.preg);
             fmt_xmm(x1, sizeof(x1), ins->ops[1].u.preg);
-            if (use_vex) {
-                fprintf(out, "\tv%s %s, %s, %s, %u\n", m, x0, x1, x1, (unsigned)ins->aux_width);
+            if (hi) {
+                fprintf(out, "\t%s %s, %s, %s, %u\n",
+                        is_sd ? "vrndscalesd" : "vrndscaless", x0, x1, x1, (unsigned)ins->aux_width);
+            } else if (use_vex) {
+                fprintf(out, "\tv%s %s, %s, %s, %u\n",
+                        is_sd ? "roundsd" : "roundss", x0, x1, x1, (unsigned)ins->aux_width);
             } else {
                 if (ins->ops[0].u.preg != ins->ops[1].u.preg) {
                     fprintf(out, "\txorps %s, %s\n", x0, x0);
                 }
-                fprintf(out, "\t%s %s, %s, %u\n", m, x0, x1, (unsigned)ins->aux_width);
+                fprintf(out, "\t%s %s, %s, %u\n",
+                        is_sd ? "roundsd" : "roundss", x0, x1, (unsigned)ins->aux_width);
             }
             return;
         }
@@ -1049,6 +1092,7 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             static const char *FMA_FORM[3] = { "213", "231", "132" };
             bool is_scalar = (ins->width == 4u || (ins->width == 8u && ins->aux_width == 8u));
             bool is_f64    = (ins->aux_width == 8u);
+            bool is_bcast  = (ins->op != MI_X64_VFMADD213 && (ins->aux_lane2 & 0x80u) != 0u);
             uint32_t sign  = ins->aux_id & 3u;
             uint32_t form  = (ins->aux_id >> 2u) & 3u;
             if (form >= 3u) form = 0u;
@@ -1060,18 +1104,22 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                 fmt_vec_reg(x2, sizeof(x2), ins->ops[2].u.preg, ins->width);
                 fprintf(out, "\t%s%s%s %s, %s, %s\n", FMA_SIGN[sign], FMA_FORM[form], sfx, x0, x1, x2);
             } else {
-                const char *qual = (ins->width == 64u) ? "zmmword ptr"
+                const char *qual = is_bcast ? (is_f64 ? "qword ptr" : "dword ptr")
+                                 : (ins->width == 64u) ? "zmmword ptr"
                                  : (ins->width == 32u) ? "ymmword ptr"
                                  : (ins->width == 16u) ? "xmmword ptr"
                                  : pir_asm_x86_ptr_qual(ins->width);
                 const char *imem = NULL;
                 if (ins->op == MI_X64_VFMADD213_RM_IDX) {
                     fmt_mem_idx(mem, sizeof(mem), ins->ops[2].u.preg, ins->ops[3].u.preg,
-                                ins->aux_lane2, ins->ops[4].u.imm);
+                                (uint8_t)(ins->aux_lane2 & 3u), ins->ops[4].u.imm);
                     imem = mem;
                 }
                 fprintf(out, "\t%s%s%s %s, %s, %s ", FMA_SIGN[sign], FMA_FORM[form], sfx, x0, x1, qual);
                 emit_mem_op(out, target, &ins->ops[2], ins->ops[3].u.imm, imem);
+                if (is_bcast) {
+                    fprintf(out, "{1to%u}", (unsigned)(ins->width / (is_f64 ? 8u : 4u)));
+                }
                 fputc('\n', out);
             }
             return;
@@ -1116,12 +1164,49 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_X64_PMAXUB: case MI_X64_PMINUB:
         case MI_X64_PMAXUW: case MI_X64_PMINUW:
         case MI_X64_PMAXUD: case MI_X64_PMINUD:
+        case MI_X64_PMINSB: case MI_X64_PMAXSB:
+        case MI_X64_PMINSW: case MI_X64_PMAXSW:
+        case MI_X64_PMINSD: case MI_X64_PMAXSD:
+        case MI_X64_MINPS:  case MI_X64_MAXPS:
+        case MI_X64_MINPD:  case MI_X64_MAXPD:
         case MI_X64_CVTDQ2PS: case MI_X64_CVTTPS2DQ: {
-            if (ins->op == MI_X64_PCMPEQD && ins->width == 64u && ins->op_count == 1u) {
-                fmt_zmm(x0, sizeof(x0), ins->ops[0].u.preg);
+            MPReg r0 = ins->ops[0].u.preg;
+            MPReg r1 = (ins->op_count == 3u) ? ins->ops[1].u.preg : r0;
+            MPReg r2 = (ins->op_count == 3u) ? ins->ops[2].u.preg
+                                             : (ins->op_count >= 2u ? ins->ops[1].u.preg : r0);
+            bool any_hi = x64_is_hi_xmm(r0) || x64_is_hi_xmm(r1) || x64_is_hi_xmm(r2);
+            if (ins->op == MI_X64_PCMPEQD && ins->op_count == 1u &&
+                (ins->width == 64u || x64_is_hi_xmm(r0))) {
+                fmt_vec_reg(x0, sizeof(x0), r0, ins->width);
                 fprintf(out, "\tvpternlogd %s, %s, %s, 255\n", x0, x0, x0);
                 return;
             }
+            if (any_hi &&
+                (ins->op == MI_X64_PCMPEQB || ins->op == MI_X64_PCMPEQW ||
+                 ins->op == MI_X64_PCMPEQD || ins->op == MI_X64_PCMPEQQ ||
+                 ins->op == MI_X64_PCMPGTB || ins->op == MI_X64_PCMPGTW ||
+                 ins->op == MI_X64_PCMPGTD || ins->op == MI_X64_PCMPGTQ)) {
+                const char *cm = (ins->op == MI_X64_PCMPEQB) ? "vpcmpeqb"
+                               : (ins->op == MI_X64_PCMPEQW) ? "vpcmpeqw"
+                               : (ins->op == MI_X64_PCMPEQD) ? "vpcmpeqd"
+                               : (ins->op == MI_X64_PCMPEQQ) ? "vpcmpeqq"
+                               : (ins->op == MI_X64_PCMPGTB) ? "vpcmpgtb"
+                               : (ins->op == MI_X64_PCMPGTW) ? "vpcmpgtw"
+                               : (ins->op == MI_X64_PCMPGTD) ? "vpcmpgtd" : "vpcmpgtq";
+                const char *mm = (ins->op == MI_X64_PCMPEQB || ins->op == MI_X64_PCMPGTB) ? "vpmovm2b"
+                               : (ins->op == MI_X64_PCMPEQW || ins->op == MI_X64_PCMPGTW) ? "vpmovm2w"
+                               : (ins->op == MI_X64_PCMPEQD || ins->op == MI_X64_PCMPGTD) ? "vpmovm2d"
+                                                                                          : "vpmovm2q";
+                char x2[16];
+                uint8_t vw = (ins->width == 64u) ? 64u : (ins->width == 32u) ? 32u : 16u;
+                fmt_vec_reg(x0, sizeof(x0), r0, vw);
+                fmt_vec_reg(x1, sizeof(x1), r1, vw);
+                fmt_vec_reg(x2, sizeof(x2), r2, vw);
+                fprintf(out, "\t%s k1, %s, %s\n", cm, x1, x2);
+                fprintf(out, "\t%s %s, k1\n", mm, x0);
+                return;
+            }
+            bool evex_int = (ins->width == 64u || any_hi);
             const char *m = (ins->op == MI_X64_ADDSS)     ? "addss"
                           : (ins->op == MI_X64_ADDSD)     ? "addsd"
                           : (ins->op == MI_X64_SUBSS)     ? "subss"
@@ -1152,10 +1237,10 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                           : (ins->op == MI_X64_PMADDWD)   ? "pmaddwd"
                           : (ins->op == MI_X64_VPMULLD)   ? "pmulld"
                           : (ins->op == MI_X64_VPMULLQ)   ? "pmullq"
-                          : (ins->op == MI_X64_PAND)      ? (ins->width == 64u ? "pandd" : "pand")
-                          : (ins->op == MI_X64_POR)       ? (ins->width == 64u ? "pord" : "por")
-                          : (ins->op == MI_X64_PXOR)      ? (ins->width == 64u ? "pxord" : "pxor")
-                          : (ins->op == MI_X64_PANDN)     ? (ins->width == 64u ? "pandnd" : "pandn")
+                          : (ins->op == MI_X64_PAND)      ? (evex_int ? "pandd" : "pand")
+                          : (ins->op == MI_X64_POR)       ? (evex_int ? "pord" : "por")
+                          : (ins->op == MI_X64_PXOR)      ? (evex_int ? "pxord" : "pxor")
+                          : (ins->op == MI_X64_PANDN)     ? (evex_int ? "pandnd" : "pandn")
                           : (ins->op == MI_X64_ADDPS)     ? "addps"
                           : (ins->op == MI_X64_ADDPD)     ? "addpd"
                           : (ins->op == MI_X64_SUBPS)     ? "subps"
@@ -1188,6 +1273,16 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                           : (ins->op == MI_X64_PMINUW)    ? "pminuw"
                           : (ins->op == MI_X64_PMAXUD)    ? "pmaxud"
                           : (ins->op == MI_X64_PMINUD)    ? "pminud"
+                          : (ins->op == MI_X64_PMINSB)    ? "pminsb"
+                          : (ins->op == MI_X64_PMAXSB)    ? "pmaxsb"
+                          : (ins->op == MI_X64_PMINSW)    ? "pminsw"
+                          : (ins->op == MI_X64_PMAXSW)    ? "pmaxsw"
+                          : (ins->op == MI_X64_PMINSD)    ? "pminsd"
+                          : (ins->op == MI_X64_PMAXSD)    ? "pmaxsd"
+                          : (ins->op == MI_X64_MINPS)     ? "minps"
+                          : (ins->op == MI_X64_MAXPS)     ? "maxps"
+                          : (ins->op == MI_X64_MINPD)     ? "minpd"
+                          : (ins->op == MI_X64_MAXPD)     ? "maxpd"
                           : (ins->op == MI_X64_CVTDQ2PS)  ? "cvtdq2ps" : "cvttps2dq";
             if (ins->width == 32u || ins->width == 64u) {
                 fmt_vec_reg(x0, sizeof(x0), ins->ops[0].u.preg, ins->width);
@@ -1294,23 +1389,75 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_X64_SHUFPS: {
             const char *m = (ins->op == MI_X64_CMPPS) ? "cmpps"
                           : (ins->op == MI_X64_CMPPD) ? "cmppd" : "shufps";
-            if (ins->width == 32u || use_vex || ins->op_count == 3u) {
+            bool is_3op = (ins->op_count == 3u);
+            MPReg r0 = ins->ops[0].u.preg;
+            MPReg r1 = is_3op ? ins->ops[1].u.preg : r0;
+            MPReg r2 = is_3op ? ins->ops[2].u.preg : ins->ops[1].u.preg;
+            if ((ins->op == MI_X64_CMPPS || ins->op == MI_X64_CMPPD) &&
+                (x64_is_hi_xmm(r0) || x64_is_hi_xmm(r1) || x64_is_hi_xmm(r2))) {
                 char x2[16];
-                bool is_3op = (ins->op_count == 3u);
-                fmt_vec_reg(x0, sizeof(x0), ins->ops[0].u.preg, ins->width);
-                fmt_vec_reg(x1, sizeof(x1), is_3op ? ins->ops[1].u.preg : ins->ops[0].u.preg, ins->width);
-                fmt_vec_reg(x2, sizeof(x2), is_3op ? ins->ops[2].u.preg : ins->ops[1].u.preg, ins->width);
+                uint8_t vw = (ins->width == 64u) ? 64u : (ins->width == 32u) ? 32u : 16u;
+                fmt_vec_reg(x0, sizeof(x0), r0, vw);
+                fmt_vec_reg(x1, sizeof(x1), r1, vw);
+                fmt_vec_reg(x2, sizeof(x2), r2, vw);
+                fprintf(out, "\tv%s k1, %s, %s, %u\n", m, x1, x2, (unsigned)ins->aux_width);
+                fprintf(out, "\t%s %s, k1\n",
+                        ins->op == MI_X64_CMPPD ? "vpmovm2q" : "vpmovm2d", x0);
+                return;
+            }
+            if (ins->width == 32u || use_vex || is_3op) {
+                char x2[16];
+                fmt_vec_reg(x0, sizeof(x0), r0, ins->width);
+                fmt_vec_reg(x1, sizeof(x1), r1, ins->width);
+                fmt_vec_reg(x2, sizeof(x2), r2, ins->width);
                 fprintf(out, "\tv%s %s, %s, %s, %u\n", m, x0, x1, x2, (unsigned)ins->aux_width);
                 return;
             }
-            fmt_xmm(x0, sizeof(x0), ins->ops[0].u.preg);
-            fmt_xmm(x1, sizeof(x1), ins->ops[1].u.preg);
+            fmt_xmm(x0, sizeof(x0), r0);
+            fmt_xmm(x1, sizeof(x1), r2);
             fprintf(out, "\t%s %s, %s, %u\n", m, x0, x1, (unsigned)ins->aux_width);
             return;
         }
 
+        case MI_X64_PBLENDVB: {
+            MPReg rd = ins->ops[0].u.preg;
+            MPReg rf = ins->ops[1].u.preg;
+            MPReg rt = ins->ops[2].u.preg;
+            MPReg rm = ins->ops[3].u.preg;
+            char x2[16], x3[16];
+            if (ins->aux_id == 1u) {
+                uint8_t vw = (ins->width == 64u) ? 64u : (ins->width == 32u) ? 32u : 16u;
+                fmt_vec_reg(x0, sizeof(x0), rd, vw);
+                if (rd == rm) {
+                    fmt_vec_reg(x1, sizeof(x1), rt, vw);
+                    fmt_vec_reg(x2, sizeof(x2), rf, vw);
+                    fprintf(out, "\tvpternlogd %s, %s, %s, 202\n", x0, x1, x2); /* 0xCA */
+                } else if (rd == rt) {
+                    fmt_vec_reg(x1, sizeof(x1), rm, vw);
+                    fmt_vec_reg(x2, sizeof(x2), rf, vw);
+                    fprintf(out, "\tvpternlogd %s, %s, %s, 226\n", x0, x1, x2); /* 0xE2 */
+                } else {
+                    if (rd != rf) {
+                        fmt_vec_reg(x1, sizeof(x1), rf, vw);
+                        fprintf(out, "\t%s %s, %s\n", (vw == 16u) ? "vmovaps" : "vmovdqu32", x0, x1);
+                    }
+                    fmt_vec_reg(x1, sizeof(x1), rm, vw);
+                    fmt_vec_reg(x2, sizeof(x2), rt, vw);
+                    fprintf(out, "\tvpternlogd %s, %s, %s, 184\n", x0, x1, x2); /* 0xB8 */
+                }
+                return;
+            }
+            fmt_vec_reg(x0, sizeof(x0), rd, ins->width);
+            fmt_vec_reg(x1, sizeof(x1), rf, ins->width);
+            fmt_vec_reg(x2, sizeof(x2), rt, ins->width);
+            fmt_vec_reg(x3, sizeof(x3), rm, ins->width);
+            fprintf(out, "\tvpblendvb %s, %s, %s, %s\n", x0, x1, x2, x3);
+            return;
+        }
+
         case MI_X64_VPCMP_MASK: {
-            /* aux_id: 0=i8, 1=i16, 2=i32, 3=i64, 4=u8, 5=u16, 6=u32, 7=u64, 8=f32, 9=f64 */
+            /* aux_id: 0=i8, 1=i16, 2=i32, 3=i64, 4=u8, 5=u16, 6=u32, 7=u64, 8=f32, 9=f64
+             * aux_lane2: 0=cmp+vpmovm2*, 1=cmp-to-k1 only, 2=masked merge vmov*{k1} only */
             static const char *CMP_M[10] = {
                 "vpcmpb", "vpcmpw", "vpcmpd", "vpcmpq",
                 "vpcmpub", "vpcmpuw", "vpcmpud", "vpcmpuq",
@@ -1321,12 +1468,30 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                 "vpmovm2b", "vpmovm2w", "vpmovm2d", "vpmovm2q",
                 "vpmovm2d", "vpmovm2q"
             };
+            static const char *MRG_M[10] = {
+                "vmovdqu8", "vmovdqu16", "vmovdqa32", "vmovdqa64",
+                "vmovdqu8", "vmovdqu16", "vmovdqa32", "vmovdqa64",
+                "vmovaps",  "vmovapd"
+            };
             uint32_t kind = (ins->aux_id < 10u) ? ins->aux_id : 2u;
+            uint8_t vw = (ins->width == 64u) ? 64u : (ins->width == 32u) ? 32u : 16u;
+            if (ins->aux_lane2 == 1u) {
+                fmt_vec_reg(x0, sizeof(x0), ins->ops[0].u.preg, vw);
+                fmt_vec_reg(x1, sizeof(x1), ins->ops[1].u.preg, vw);
+                fprintf(out, "\t%s k1, %s, %s, %u\n", CMP_M[kind], x0, x1, (unsigned)ins->aux_width);
+                return;
+            }
+            if (ins->aux_lane2 == 2u) {
+                fmt_vec_reg(x0, sizeof(x0), ins->ops[0].u.preg, vw);
+                fmt_vec_reg(x1, sizeof(x1), ins->ops[1].u.preg, vw);
+                fprintf(out, "\t%s %s{k1}, %s\n", MRG_M[kind], x0, x1);
+                return;
+            }
             bool is_3op = (ins->op_count == 3u);
             char x2[16];
-            fmt_zmm(x0, sizeof(x0), ins->ops[0].u.preg);
-            fmt_zmm(x1, sizeof(x1), is_3op ? ins->ops[1].u.preg : ins->ops[0].u.preg);
-            fmt_zmm(x2, sizeof(x2), is_3op ? ins->ops[2].u.preg : ins->ops[1].u.preg);
+            fmt_vec_reg(x0, sizeof(x0), ins->ops[0].u.preg, vw);
+            fmt_vec_reg(x1, sizeof(x1), is_3op ? ins->ops[1].u.preg : ins->ops[0].u.preg, vw);
+            fmt_vec_reg(x2, sizeof(x2), is_3op ? ins->ops[2].u.preg : ins->ops[1].u.preg, vw);
             fprintf(out, "\t%s k1, %s, %s, %u\n", CMP_M[kind], x1, x2, (unsigned)ins->aux_width);
             fprintf(out, "\t%s %s, k1\n", MOV_M[kind], x0);
             return;
@@ -1371,10 +1536,26 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_X64_VPERM2I128: {
+            MPReg rd = ins->ops[0].u.preg;
+            MPReg rs1 = ins->ops[1].u.preg;
+            MPReg rs2 = ins->ops[2].u.preg;
             char x2[16];
-            fmt_ymm(x0, sizeof(x0), ins->ops[0].u.preg);
-            fmt_ymm(x1, sizeof(x1), ins->ops[1].u.preg);
-            fmt_ymm(x2, sizeof(x2), ins->ops[2].u.preg);
+            if (x64_is_hi_xmm(rd) || x64_is_hi_xmm(rs1) || x64_is_hi_xmm(rs2)) {
+                uint8_t imm = ins->aux_width;
+                uint8_t lo_sel = imm & 3u;
+                uint8_t hi_sel = (imm >> 4u) & 3u;
+                MPReg ra = (lo_sel >= 2u) ? rs2 : rs1;
+                MPReg rb = (hi_sel >= 2u) ? rs2 : rs1;
+                uint8_t simm = (uint8_t)((lo_sel & 1u) | ((hi_sel & 1u) << 1u));
+                fmt_ymm(x0, sizeof(x0), rd);
+                fmt_ymm(x1, sizeof(x1), ra);
+                fmt_ymm(x2, sizeof(x2), rb);
+                fprintf(out, "\tvshufi64x2 %s, %s, %s, %u\n", x0, x1, x2, (unsigned)simm);
+                return;
+            }
+            fmt_ymm(x0, sizeof(x0), rd);
+            fmt_ymm(x1, sizeof(x1), rs1);
+            fmt_ymm(x2, sizeof(x2), rs2);
             fprintf(out, "\tvperm2i128 %s, %s, %s, %u\n", x0, x1, x2, (unsigned)ins->aux_width);
             return;
         }

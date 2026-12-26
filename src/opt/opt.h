@@ -41,7 +41,11 @@ bool pir_opt_mem2reg_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *ta
 void pir_opt_gvn(PirModule *mod, PirFunction *fn, const PirTargetSpec *target, bool aggressive);
 bool pir_opt_gvn_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *target,
                     bool aggressive, bool o3, bool lower_divrem);
+bool pir_opt_gvn_full(PirModule *mod, PirFunction *fn, const PirTargetSpec *target,
+                      bool aggressive, bool o3, bool lower_divrem, bool reassoc_ptr64);
 bool pir_opt_licm(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
+bool pir_opt_licm_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *target,
+                     bool allow_load_sr);
 bool pir_opt_loop_unswitch(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 bool pir_opt_iv_sr_late(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 bool pir_opt_dse(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);

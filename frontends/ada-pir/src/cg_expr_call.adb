@@ -714,7 +714,8 @@ package body Cg_Expr_Call is
                            end if;
                            if Mode = DN_IN_OUT then
                               declare
-                                 In_V : constant String := Emit_Load_Scalar_Target (Ctx, Tgt, FT, To_String (FTI.Pir_Type));
+                                 In_V : constant String :=
+                                   Emit_Load_Scalar_Target (Ctx, Tgt, FT, To_String (FTI.Pir_Type), Src_Exp => Act);
                               begin
                                  Cg_Expr_Scalar.Emit_Store_Scalar_Encoded (Ctx, In_V, To_String (FTI.Pir_Type), FT, To_String (Tmp_Slot), Al_F);
                               end;
@@ -731,12 +732,13 @@ package body Cg_Expr_Call is
                                  end if;
                               end;
                            end if;
-                           CB.Kind      := CBK_Scalar_Out;
-                           CB.Tgt       := Tgt;
-                           CB.Tmp_Ptr   := Tmp_Slot;
-                           CB.Src_Pir   := FTI.Pir_Type;
-                           CB.Src_Align := Al_F;
-                           CB.Src_T     := FT;
+                           CB.Kind       := CBK_Scalar_Out;
+                           CB.Tgt        := Tgt;
+                           CB.Tmp_Ptr    := Tmp_Slot;
+                           CB.Src_Pir    := FTI.Pir_Type;
+                           CB.Src_Align  := Al_F;
+                           CB.Src_T      := FT;
+                           CB.Was_In_Out := (Mode = DN_IN_OUT);
                            CB_Vecs.Append (MS.Copy_Backs, CB);
                            if not Is_Entry then
                               Add_Call_Arg (MS, To_String (Tmp_Slot));
@@ -825,12 +827,20 @@ package body Cg_Expr_Call is
                   end if;
                when CBK_Scalar_Out =>
                   declare
-                     Lv  : constant String := Next_Reg (Ctx.E, "vco");
-                     Dec : Unbounded_String;
+                     Lv       : constant String := Next_Reg (Ctx.E, "vco");
+                     Dec      : Unbounded_String;
+                     RT_CB    : constant TREE := Subst_Resolve_Type (Ctx, CB.Src_T);
+                     BT_CB    : constant TREE := Base_Of_Type (Ctx, CB.Src_T);
+                     Trust_CB : constant Boolean :=
+                       CB.Was_In_Out
+                       or else (not Is_Void_Tree (RT_CB) and then not Is_Void_Tree (BT_CB)
+                                and then RT_CB = BT_CB
+                                and then (KIND (RT_CB) = DN_ENUMERATION or else KIND (RT_CB) = DN_INTEGER));
                   begin
                      Emit_Inst (Ctx.E, Lv & " = load." & To_String (CB.Src_Pir) & " " & To_String (CB.Tmp_Ptr) & ", align " & Img (CB.Src_Align));
                      Dec := To_Unbounded_String (Emit_Mem_Decode_Scalar (Ctx, Lv, To_String (CB.Src_Pir), CB.Src_T));
-                     Emit_Store_Scalar_Target (Ctx, CB.Tgt, To_String (Dec), To_String (CB.Src_Pir), CB.Src_T);
+                     Emit_Store_Scalar_Target (Ctx, CB.Tgt, To_String (Dec), To_String (CB.Src_Pir), CB.Src_T,
+                       Trust_Src_Range => Trust_CB);
                   end;
                when CBK_Bit_Slice_Out =>
                   Emit_Packed_Bit_Copy

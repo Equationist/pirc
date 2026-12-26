@@ -3929,8 +3929,10 @@ static PirVal gen_expr(Node *node) {
         is_bitint_mem(node->m.rhs->ty))
       error_tok(node->tok, "wide _BitInt(>64) arithmetic/comparison is not yet supported in PIR backend");
 
-    /* ISO C99 FP_CONTRACT ON: contract single-expression a*b +/- c and c +/- a*b into hardware fma. */
+    /* ISO C99 FP_CONTRACT ON: contract single-expression a*b +/- c and c +/- a*b into hardware fma.
+     * Skip on Thumb/FPv4-SP where 3-cycle destructive vfma.f32 is slower than 2-cycle vmul+vadd. */
     if (!node->no_fp_contract && pir_tinfo.has_hw_fma &&
+        strncmp(pir_tinfo.arch, "thumb", 5) != 0 &&
         (node->kind == ND_ADD || node->kind == ND_SUB) &&
         is_flonum(node->ty) && !is_complex(node->ty) &&
         (node->ty->kind == TY_FLOAT || node->ty->kind == TY_DOUBLE)) {
@@ -5089,7 +5091,9 @@ void emit_text(Obj *fn) {
     sb_printf(&hdr, ", readonly");
   if (fn->is_noinline)
     sb_printf(&hdr, ", noinline");
-  else if (fn->is_inline || fn->is_always_inline)
+  else if (fn->is_always_inline)
+    sb_printf(&hdr, ", always_inline");
+  else if (fn->is_inline)
     sb_printf(&hdr, ", inline");
   if (fn->section_name) {
     sb_printf(&hdr, ", section ");
@@ -5107,7 +5111,9 @@ void emit_text(Obj *fn) {
       sb_printf(&ihdr, ", readonly");
     if (fn->is_noinline)
       sb_printf(&ihdr, ", noinline");
-    else if (fn->is_inline || fn->is_always_inline)
+    else if (fn->is_always_inline)
+      sb_printf(&ihdr, ", always_inline");
+    else if (fn->is_inline)
       sb_printf(&ihdr, ", inline");
     if (opt_g && ctx.dbg_sp_id)
       sb_printf(&ihdr, ", !dbg %s", ctx.dbg_sp_id);

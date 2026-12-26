@@ -2096,9 +2096,29 @@ package body Cg_Expr_Checks is
       Last_64  : String;
       Idx_Type : TREE)
    is
+      IT       : constant TREE := Subst_Resolve_Type (Ctx, Idx_Type);
+      St       : Boolean := False;
+      Lo, Hi   : Integer_64 := 0;
+      FV, LV   : Integer_64 := 0;
+      F_Lit    : Boolean := False;
+      L_Lit    : Boolean := False;
+      F_Ok     : Boolean := False;
+      L_Ok     : Boolean := False;
    begin
       if not Ctx.Enable_Checks or else Is_Void_Tree (Idx_Type) then
          return;
+      end if;
+      if not Is_Void_Tree (IT) and then Is_Discrete_Type (IT) and then not Has_Saved_Type_Range (Ctx, IT) then
+         Get_Discrete_Bounds_Ctx (Ctx, IT, St, Lo, Hi);
+         if St then
+            Try_Parse_I64_Lit (First_64, FV, F_Lit);
+            Try_Parse_I64_Lit (Last_64, LV, L_Lit);
+            F_Ok := F_Lit and then FV >= Lo and then FV <= Hi;
+            L_Ok := L_Lit and then LV >= Lo and then LV <= Hi;
+            if F_Ok and then L_Ok then
+               return;
+            end if;
+         end if;
       end if;
       declare
          NE  : constant String := Next_Reg (Ctx.E, "nnne");
@@ -2108,8 +2128,12 @@ package body Cg_Expr_Checks is
          Emit_Inst (Ctx.E, NE & " = cmp_le_s.i64 " & First_64 & ", " & Last_64);
          Emit_Term (Ctx.E, "br " & NE & ", " & L_C & ", " & L_O);
          Emit_Label (Ctx.E, L_C);
-         Emit_Range_Check (Ctx, First_64, "i64", Idx_Type);
-         Emit_Range_Check (Ctx, Last_64, "i64", Idx_Type);
+         if not F_Ok then
+            Emit_Range_Check (Ctx, First_64, "i64", Idx_Type);
+         end if;
+         if not L_Ok then
+            Emit_Range_Check (Ctx, Last_64, "i64", Idx_Type);
+         end if;
          Emit_Term (Ctx.E, "jmp " & L_O);
          Emit_Label (Ctx.E, L_O);
       end;

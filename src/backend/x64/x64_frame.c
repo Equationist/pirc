@@ -36,7 +36,7 @@ static void emit_x64_lea_off(MInstVec *out, MPReg dst, MPReg base, int64_t off, 
 static void emit_x64_mem_ex(MInstVec *out, bool is_load, MPReg reg, MPReg base, int64_t off,
                             uint8_t width, bool is_signed, uint8_t aux_lane2,
                             MPReg addr_scratch, uint32_t loc) {
-    bool is_fp = x64_is_fp_preg(reg);
+    bool is_fp = pir_x86_is_fp_preg(reg);
     MOpcode mop = is_fp ? (is_load ? MI_X64_MOVX_RM : MI_X64_MOVX_MR)
                         : (is_load ? MI_X64_MOV_RM  : MI_X64_MOV_MR);
     if (fits_i32(off)) {
@@ -132,7 +132,7 @@ static void x64_post_fold_cleanup(MBlock *blk, const X86FoldCfg *cfg) {
 
         MPReg d = ins->ops[0].u.preg;
         bool dead = false;
-        if (!x64_is_fp_preg(d)) {
+        if (!pir_x86_is_fp_preg(d)) {
             if (d == X64_RSP) continue;
             switch ((unsigned)ins->op) {
                 case MI_X64_MOV_RR:
@@ -178,13 +178,22 @@ static void x64_post_fold_cleanup(MBlock *blk, const X86FoldCfg *cfg) {
     }
 }
 
-static void x64_cisc_fold_block(MBlock *blk, bool use_vex) {
+static void x64_cisc_fold_block(MBlock *blk, bool use_vex, bool use_avx512, bool is_win64) {
+    const uint32_t clob_gp = is_win64
+        ? ((1u << 0u) | (1u << 1u) | (1u << 2u) | (1u << 8u) | (1u << 9u) | (1u << 10u) | (1u << 11u))
+        : ((1u << 0u) | (1u << 1u) | (1u << 2u) | (1u << 6u) | (1u << 7u) | (1u << 8u) | (1u << 9u) |
+           (1u << 10u) | (1u << 11u));
+    const uint32_t clob_fp = is_win64 ? 0xFFFF003Fu : 0xFFFFFFFFu;
     const X86FoldCfg cfg = {
-        .is_64         = true,
-        .allow_rip_sym = true,
-        .use_vex       = use_vex,
-        .scr_gp_mask   = (1u << 10u) | (1u << 11u), /* X64_SCRATCH_GP0 (r10) | X64_SCRATCH_GP1 (r11) */
-        .scr_fp_mask   = (1u << 14u) | (1u << 15u), /* X64_SCRATCH_FP1 (xmm14) | X64_SCRATCH_FP2 (xmm15) */
+        .is_64               = true,
+        .allow_rip_sym       = true,
+        .use_vex             = use_vex,
+        .allow_test_mi       = true,
+        .scr_gp_mask         = (1u << 10u) | (1u << 11u), /* X64_SCRATCH_GP0 (r10) | X64_SCRATCH_GP1 (r11) */
+        .scr_fp_mask         = (1u << 14u) | (1u << 15u), /* X64_SCRATCH_FP1 (xmm14) | X64_SCRATCH_FP2 (xmm15) */
+        .caller_clob_gp_mask = clob_gp,
+        .caller_clob_fp_mask = clob_fp,
+        .use_avx512          = use_avx512,
     };
     x86_cisc_fold_block(blk, &cfg);
     x64_post_fold_cleanup(blk, &cfg);
@@ -203,9 +212,13 @@ static void x64_cisc_fold_block(MBlock *blk, bool use_vex) {
  * .cfi_remember_state: CFA stays at rsp+8 through block 1, then switches
  * to rbp+16 inside block 2 for all remaining blocks.
  */
+static bool x64_sw_is_fp_preg(MPReg p) {
+    return pir_x86_is_fp_preg(p);
+}
+
 static bool x64_sw_is_cs_gp(MPReg p, const void *ctx) {
     bool is_win64 = *(const bool *)ctx;
-    if (x64_is_fp_preg(p)) return false;
+    if (pir_x86_is_fp_preg(p)) return false;
     if (p == X64_RBX || p == X64_RBP || p == X64_R12 || p == X64_R13 || p == X64_R14 || p == X64_R15) {
         return true;
     }
@@ -215,12 +228,12 @@ static bool x64_sw_is_cs_gp(MPReg p, const void *ctx) {
 
 static bool x64_sw_is_cs_fp(MPReg p, const void *ctx) {
     bool is_win64 = *(const bool *)ctx;
-    return is_win64 && x64_is_fp_preg(p) && x64_reg_num(p) >= 6u && x64_reg_num(p) <= 15u;
+    return is_win64 && pir_x86_is_fp_preg(p) && x64_reg_num(p) >= 6u && x64_reg_num(p) <= 15u;
 }
 
 static bool x64_sw_is_safe_arg_gp(MPReg p, const void *ctx) {
     bool is_win64 = *(const bool *)ctx;
-    if (x64_is_fp_preg(p)) return false;
+    if (pir_x86_is_fp_preg(p)) return false;
     if (p == X64_RAX || p == X64_RCX || p == X64_RDX || p == X64_R8 || p == X64_R9) return true;
     if (!is_win64 && (p == X64_RSI || p == X64_RDI)) return true;
     return false;
@@ -328,7 +341,7 @@ static bool x64_try_shrink_wrap(MFunc *mf, bool use_red_zone, bool has_prologue,
         .uncond_br_width     = 0u,
         .li_retarget_op      = MI_NOP,
         .li_retarget_scratch = 0u,
-        .is_fp_preg          = x64_is_fp_preg,
+        .is_fp_preg          = x64_sw_is_fp_preg,
         .reg_num             = x64_reg_num,
         .is_cs_gp            = x64_sw_is_cs_gp,
         .is_cs_fp            = x64_sw_is_cs_fp,
@@ -352,12 +365,9 @@ bool pir_x64_can_omit_fp(const MFunc *mf) {
     if (mf->pir_fn && (mf->pir_fn->attrs & PIR_FATTR_RETURNS_TWICE) != 0u) return false;
     if (mf->pir_fn && mf->pir_fn->dbg_id != PIR_INVALID_ID) return false;
     if (mf->dbg_vars.len > 0u) return false;
-    if (mf->max_out_args_align > 16u || mf->x64_uses_wide_vec || mf->x64_ret_wide_vec) return false;
+    if (mf->max_out_args_align > 16u) return false;
     for (uint32_t i = 0u; i < mf->slots.len; ++i) {
-        if (mf->slots.data[i].align > 16u) return false;
-    }
-    for (uint32_t v = 0u; v < mf->vregs.len; ++v) {
-        if (mf->vregs.data[v].byte_size > 16u) return false;
+        if (!mf->slots.data[i].is_spill && mf->slots.data[i].align > 16u) return false;
     }
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
         const MBlock *blk = &mf->blocks.data[b];
@@ -498,6 +508,7 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                 uint64_t sz = sl->size > 0u ? sl->size : 1u;
                 if ((pass == 0u) != (sz <= 64u)) continue;
                 uint64_t al = sl->align > 0u ? (uint64_t)sl->align : 1u;
+                if (sl->is_spill && al > 16u) al = 16u;
                 cur = pir_frame_align_up_u64(cur, al);
                 sl->fp_offset = (int64_t)cur;
                 cur += sz;
@@ -861,7 +872,7 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                 MPReg d = ins.ops[0].u.preg;
                 MPReg s = ins.ops[1].u.preg;
                 if (d == s) continue;
-                MInst mv = minst_make(x64_is_fp_preg(d) ? MI_X64_MOVX_RR : MI_X64_MOV_RR,
+                MInst mv = minst_make(pir_x86_is_fp_preg(d) ? MI_X64_MOVX_RR : MI_X64_MOV_RR,
                                       ins.width, loc);
                 mv.op_count = 2u; mv.ops[0] = mop_preg_def(d); mv.ops[1] = mop_preg_use(s);
                 PIR_VEC_PUSH(&out, mv);
@@ -893,7 +904,7 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                 if (is_al_slot && slot_base_via_spill) {
                     /* For GP loads, compute address directly in dst (clobbers zero scratch regs).
                      * For FP/SIMD loads (e.g. 32B/64B vector spills), use r11 only (never r10). */
-                    MPReg base = x64_is_fp_preg(dst) ? X64_SCRATCH_GP1 : dst;
+                    MPReg base = pir_x86_is_fp_preg(dst) ? X64_SCRATCH_GP1 : dst;
                     emit_x64_mem(&out, true, base, X64_RBP, aligned_base_off, 8u, false, base, loc);
                     if (!fits_i32(off)) {
                         emit_x64_add_off_inplace(&out, base, off, loc);
@@ -904,7 +915,7 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                                     ins.aux_lane2, base, loc);
                 } else {
                     MPReg base = is_al_slot ? X64_RSP : frame_base;
-                    MPReg scratch = x64_is_fp_preg(dst) ? X64_SCRATCH_GP1 : dst;
+                    MPReg scratch = pir_x86_is_fp_preg(dst) ? X64_SCRATCH_GP1 : dst;
                     emit_x64_mem_ex(&out, true, dst, base, off, ins.width, ins.is_signed,
                                     ins.aux_lane2, scratch, loc);
                 }
@@ -1031,7 +1042,7 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
             if (ins.op == MI_LOAD_INARG) {
                 MPReg dst = ins.ops[0].u.preg;
                 int64_t off = inarg_base_off + ins.ops[1].u.imm;
-                MPReg scratch = x64_is_fp_preg(dst) ? X64_SCRATCH_GP1 : dst;
+                MPReg scratch = pir_x86_is_fp_preg(dst) ? X64_SCRATCH_GP1 : dst;
                 emit_x64_mem(&out, true, dst, frame_base, off, ins.width, ins.is_signed, scratch, loc);
                 continue;
             }
@@ -1211,7 +1222,8 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
 
         PIR_VEC_FREE(&blk->insts);
         blk->insts = out;
-        x64_cisc_fold_block(blk, pir_x64_use_vex(mf->target));
+        bool use_avx512 = (mf->target->caps.max_simd_bits >= 512u && mf->target->caps.has_avx512_vl);
+        x64_cisc_fold_block(blk, pir_x64_use_vex(mf->target), use_avx512, is_win64);
     }
     free(ymm_dirty_in);
 

@@ -1199,6 +1199,14 @@ static bool *find_nonescaping_allocas_ex(const PirModule *mod, const PirFunction
                 ins->op == PIR_OP_LOAD) {
                 continue;
             }
+            if ((ins->op == PIR_OP_CMP_EQ || ins->op == PIR_OP_CMP_NE) &&
+                ins->operand_count == 2u) {
+                int64_t cv = 0;
+                if ((pir_op_const_i64(fn, ins->operands[0], &cv) && cv == 0) ||
+                    (pir_op_const_i64(fn, ins->operands[1], &cv) && cv == 0)) {
+                    continue;
+                }
+            }
             if (ins->op == PIR_OP_PTR_ADD || ins->op == PIR_OP_COPY ||
                 pir_inst_is_ptr_bitcast(ins)) {
                 if (ins->operand_count >= 2u && ins->operands[1].kind == PIR_OPER_VAL &&
@@ -1502,7 +1510,9 @@ typedef struct {
     bool     gvn_aggr;
     bool     gvn_o3;
     bool     gvn_divrem;
+    bool     gvn_rptr64;
     uint64_t licm_epoch;
+    bool     licm_load_sr;
     uint64_t dse_epoch;
     uint64_t lvec_epoch;
     bool     lvec_o3;
@@ -2898,7 +2908,12 @@ static bool pir_opt_reassoc_fast_accum_chains(PirModule *mod, PirFunction *fn,
  * vector via `has_hw_vec_fma`). Only transforms `[fast]` FP ops so strict IEEE 754
  * semantics are preserved. */
 static bool pir_opt_fma_contract(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) {
-    if (!target || (!target->caps.has_hw_fma && !target->caps.has_hw_vec_fma)) return false;
+    if (!target) return false;
+    /* On Cortex-M4F FPv4-SP (Thumb-2), scalar vfma.f32 takes 3 cycles whereas
+     * vmul.f32 + vadd.f32 takes 2 cycles; keep has_hw_fma for explicit fmaf(),
+     * but skip [fast] scalar contraction here. */
+    bool scalar_fma_ok = target->caps.has_hw_fma && target->arch != PIR_ARCH_THUMB2;
+    if (!scalar_fma_ok && !target->caps.has_hw_vec_fma) return false;
     if (fn->values.len == 0u) return false;
 
     bool has_fast_fp = false;
@@ -2924,7 +2939,7 @@ static bool pir_opt_fma_contract(PirModule *mod, PirFunction *fn, const PirTarge
     if (orig_ninsts && !skip_fma) abort();
 
     for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
-        if (target->caps.has_hw_fma && skip_fma) {
+        if (scalar_fma_ok && skip_fma) {
             fma_mark_serial_scalar_accum_chains(fn, b, skip_fma, orig_ninsts);
         }
         for (uint32_t j = 0u; j < fn->blocks.data[b].insts.len; ++j) {
@@ -2938,7 +2953,7 @@ static bool pir_opt_fma_contract(PirModule *mod, PirFunction *fn, const PirTarge
                 iid < orig_ninsts && skip_fma[iid]) {
                 continue;
             }
-            bool hw_ok = (ins->ty.kind == PIR_TYPE_SCALAR && target->caps.has_hw_fma) ||
+            bool hw_ok = (ins->ty.kind == PIR_TYPE_SCALAR && scalar_fma_ok) ||
                          (ins->ty.kind == PIR_TYPE_VECTOR && target->caps.has_hw_vec_fma &&
                           pir_vec_bits(ins->ty.u.vec) <= target->caps.max_simd_bits);
             if (!hw_ok) continue;
@@ -3050,19 +3065,19 @@ static bool run_mem2reg(OptPipe *p, bool o3) {
     return verify_after_pass(p->mod, p->target, p->diag, ch);
 }
 
-static bool run_gvn_ex(OptPipe *p, bool aggressive, bool o3, bool lower_divrem) {
+static bool run_gvn_full(OptPipe *p, bool aggressive, bool o3, bool lower_divrem, bool reassoc_ptr64) {
     pipe_ensure_fn_state(p);
     bool ch = false;
     for (uint32_t fi = 0u; fi < p->mod->funcs.len; ++fi) {
         if (!pipe_fn_eligible(p->mod, fi)) continue;
         OptFnState *st = &p->fn_st[fi];
         if (st->gvn_epoch == st->epoch &&
-            st->gvn_aggr == aggressive && st->gvn_o3 == o3 &&
-            st->gvn_divrem == lower_divrem) {
+            (st->gvn_aggr || !aggressive) && (st->gvn_o3 || !o3) &&
+            (st->gvn_divrem || !lower_divrem) && (st->gvn_rptr64 || !reassoc_ptr64)) {
             continue;
         }
-        if (pir_opt_gvn_ex(p->mod, &p->mod->funcs.data[fi], p->target,
-                           aggressive, o3, lower_divrem)) {
+        if (pir_opt_gvn_full(p->mod, &p->mod->funcs.data[fi], p->target,
+                             aggressive, o3, lower_divrem, reassoc_ptr64)) {
             st->epoch++;
             ch = true;
         } else {
@@ -3070,30 +3085,40 @@ static bool run_gvn_ex(OptPipe *p, bool aggressive, bool o3, bool lower_divrem) 
             st->gvn_aggr   = aggressive;
             st->gvn_o3     = o3;
             st->gvn_divrem = lower_divrem;
+            st->gvn_rptr64 = reassoc_ptr64;
         }
     }
     return verify_after_pass(p->mod, p->target, p->diag, ch);
 }
 
-static bool run_gvn(OptPipe *p, bool aggressive, bool o3) {
-    return run_gvn_ex(p, aggressive, o3, true);
+static bool run_gvn_ex(OptPipe *p, bool aggressive, bool o3, bool lower_divrem) {
+    return run_gvn_full(p, aggressive, o3, lower_divrem, false);
 }
 
-static bool run_licm(OptPipe *p) {
+static bool run_gvn(OptPipe *p, bool aggressive, bool o3) {
+    return run_gvn_full(p, aggressive, o3, true, false);
+}
+
+static bool run_licm_ex(OptPipe *p, bool allow_load_sr) {
     pipe_ensure_fn_state(p);
     bool ch = false;
     for (uint32_t fi = 0u; fi < p->mod->funcs.len; ++fi) {
         if (!pipe_fn_eligible(p->mod, fi)) continue;
         OptFnState *st = &p->fn_st[fi];
-        if (st->licm_epoch == st->epoch) continue;
-        if (pir_opt_licm(p->mod, &p->mod->funcs.data[fi], p->target)) {
+        if (st->licm_epoch == st->epoch && (st->licm_load_sr || !allow_load_sr)) continue;
+        if (pir_opt_licm_ex(p->mod, &p->mod->funcs.data[fi], p->target, allow_load_sr)) {
             st->epoch++;
             ch = true;
         } else {
-            st->licm_epoch = st->epoch;
+            st->licm_epoch   = st->epoch;
+            st->licm_load_sr = allow_load_sr;
         }
     }
     return verify_after_pass(p->mod, p->target, p->diag, ch);
+}
+
+static bool run_licm(OptPipe *p) {
+    return run_licm_ex(p, false);
 }
 
 static bool run_loop_unswitch(OptPipe *p, bool *changed_out) {
@@ -4134,6 +4159,7 @@ static bool pir_opt_sink_const_addr(PirModule *mod, PirFunction *fn,
                             if (p == dst || p == PIR_INVALID_ID) { dst = b; break; }
                             dst = p;
                         }
+                        if (ldepth[dst] > ldepth[b]) dst = b;
                     }
                     if (dst != b && dst != 0u && fn->blocks.data[dst].insts.len > 0u) {
                         /* Insert at start of dst (safe: dst > 0 has no allocas; operands dominate b -> dst). */
@@ -4307,6 +4333,9 @@ static bool pir_opt_sink_const_addr(PirModule *mod, PirFunction *fn,
                 if (db == pre) continue;
                 if (lp_uses[v] < 2u && !lp_deep[v]) continue;
                 if (!opt_is_sinkable_const_addr(mod, dins)) continue;
+                /* Never sink a symbol address (PIR_OP_ADDR) into a deeper loop block
+                 * (e.g. an inner-loop preheader inside an outer loop). */
+                if (dins->op == PIR_OP_ADDR && db < nb && ldepth[pre] > ldepth[db]) continue;
                 /* Skip tiny constants (0..255) that are trivial immediates on most ISAs. */
                 uint64_t cv = 0u;
                 if (dins->op == PIR_OP_CONST && pir_type_is_int(dins->ty) &&
@@ -5419,8 +5448,8 @@ bool pir_opt_promote_const_alloca_dyn(PirModule *mod, PirFunction *fn,
 
     uint8_t pb = target ? target->ptr_bytes : 8u;
     uint64_t max_cond   = (pb <= 2u) ? 128u  : (pb == 4u) ? 1024u : 4096u;
-    uint64_t max_uncond = (pb <= 2u) ? 128u  : (pb == 4u) ? 2048u : 4096u;
-    uint64_t max_total  = (pb <= 2u) ? 256u  : (pb == 4u) ? 4096u : 8192u;
+    uint64_t max_uncond = (pb <= 2u) ? 128u  : (pb == 4u) ? 2048u : 32768u;
+    uint64_t max_total  = (pb <= 2u) ? 256u  : (pb == 4u) ? 4096u : 65536u;
     uint32_t native_al  = pir_target_max_native_alloca_align(target);
 
     /* Collect reachable return blocks so we know whether a block executes unconditionally. */
@@ -5848,9 +5877,10 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
                 OPT_TRY(run_dce(&pipe));
             }
         }
-        OPT_TRY(run_licm(&pipe));
+        OPT_TRY(run_gvn_full(&pipe, true, o3, true, true));
+        OPT_TRY(run_licm_ex(&pipe, true));
         if (o3) {
-            OPT_TRY(run_gvn(&pipe, true, true));
+            OPT_TRY(run_gvn_full(&pipe, true, true, true, true));
         }
         OPT_TRY(run_nounwind_and_dead_setjmp(&pipe, o3));
         OPT_TRY(run_target(&pipe, pir_opt_reassoc_fast_accum_chains, NULL));
@@ -5870,8 +5900,13 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
                 OPT_TRY(run_dce(&pipe));
             }
         }
-        OPT_TRY(run_target(&pipe, pir_opt_iv_sr_late, NULL));
-        OPT_TRY(run_target(&pipe, pir_opt_divrem_to_mulsub, NULL));
+        bool any_late_sr = false;
+        bool any_divrem  = false;
+        OPT_TRY(run_target(&pipe, pir_opt_iv_sr_late, &any_late_sr));
+        OPT_TRY(run_target(&pipe, pir_opt_divrem_to_mulsub, &any_divrem));
+        if (any_late_sr || any_divrem) {
+            OPT_TRY(run_gvn_ex(&pipe, false, false, false));
+        }
         OPT_TRY(run_target(&pipe, pir_opt_fma_contract, NULL));
         OPT_TRY(run_dce(&pipe));
         if (o3) {

@@ -14,6 +14,15 @@ static void emit_mov_u64(MInstVec *out, MPReg dst, uint64_t val, uint32_t loc) {
     pir_a64_emit_mov_imm(out, mop_preg_def(dst), mop_preg_defuse(dst), val, 8u, loc);
 }
 
+static bool a64_is_addsub_uimm(uint64_t u) {
+    return u <= 4095u || (u <= (UINT64_C(4095) << 12u) && (u & 0xFFFu) == 0u);
+}
+
+static bool a64_is_addsub_signed_imm(int64_t off) {
+    uint64_t mag = (off < 0) ? (0u - (uint64_t)off) : (uint64_t)off;
+    return a64_is_addsub_uimm(mag);
+}
+
 /* Compute dst = base + signed_off using at most 1 scratch reg (which may equal dst). */
 static void emit_add_signed_off(MInstVec *out, MPReg dst, MPReg base, int64_t off,
                                 MPReg scratch, uint32_t loc) {
@@ -29,17 +38,17 @@ static void emit_add_signed_off(MInstVec *out, MPReg dst, MPReg base, int64_t of
         }
         return;
     }
-    if (off > 0 && off <= 4095) {
+    if (off > 0 && a64_is_addsub_uimm((uint64_t)off)) {
         PIR_VEC_PUSH(out, minst_make_3(MI_A64_ADD_RI, 8u, loc,
             mop_preg_def(dst), mop_preg_use(base), mop_imm(off)));
         return;
     }
-    if (off < 0 && -off <= 4095) {
+    if (off < 0 && a64_is_addsub_uimm(0u - (uint64_t)off)) {
         PIR_VEC_PUSH(out, minst_make_3(MI_A64_SUB_RI, 8u, loc,
             mop_preg_def(dst), mop_preg_use(base), mop_imm(-off)));
         return;
     }
-    uint64_t mag = (off < 0) ? (uint64_t)(-off) : (uint64_t)off;
+    uint64_t mag = (off < 0) ? (0u - (uint64_t)off) : (uint64_t)off;
     emit_mov_u64(out, scratch, mag, loc);
     PIR_VEC_PUSH(out, minst_make_3(off < 0 ? MI_A64_SUB_RR : MI_A64_ADD_RR, 8u, loc,
         mop_preg_def(dst), mop_preg_use(base), mop_preg_use(scratch)));
@@ -136,7 +145,7 @@ static void emit_sp_adjust(MInstVec *out, bool is_sub, uint64_t bytes,
         PIR_VEC_PUSH(out, pr);
         return;
     }
-    if (bytes <= 4095u) {
+    if (a64_is_addsub_uimm(bytes)) {
         PIR_VEC_PUSH(out, minst_make_3(is_sub ? MI_A64_SUB_RI : MI_A64_ADD_RI, 8u, loc,
             mop_preg_def(A64_SP), mop_preg_use(A64_SP), mop_imm((int64_t)bytes)));
         return;
@@ -2026,6 +2035,68 @@ static bool a64_post_ra_is_pure(const MInst *ins) {
     }
 }
 
+static bool a64_post_ra_preserves_flags(const MInst *ins) {
+    if (ins->is_call || ins->is_volatile) return false;
+    switch ((unsigned)ins->op) {
+        case MI_A64_MOVZ: case MI_A64_MOVN: case MI_A64_MOVK: case MI_A64_MOV_RR:
+        case MI_A64_ADD_RR: case MI_A64_ADD_RI: case MI_A64_SUB_RR: case MI_A64_SUB_RI:
+        case MI_A64_ADC: case MI_A64_SBC: case MI_A64_EXTR: case MI_A64_UBFX:
+        case MI_A64_MUL: case MI_A64_MADD: case MI_A64_MSUB:
+        case MI_A64_SMULL: case MI_A64_UMULL: case MI_A64_SMULH: case MI_A64_UMULH:
+        case MI_A64_AND_RR: case MI_A64_ORR_RR: case MI_A64_EOR_RR:
+        case MI_A64_AND_RI: case MI_A64_ORR_RI: case MI_A64_EOR_RI:
+        case MI_A64_LSL_RR: case MI_A64_LSR_RR: case MI_A64_ASR_RR: case MI_A64_ROR_RR:
+        case MI_A64_LSL_RI: case MI_A64_LSR_RI: case MI_A64_ASR_RI: case MI_A64_ROR_RI:
+        case MI_A64_CLZ: case MI_A64_RBIT: case MI_A64_REV: case MI_A64_REV16:
+        case MI_A64_SXTB: case MI_A64_SXTH: case MI_A64_SXTW:
+        case MI_A64_UXTB: case MI_A64_UXTH:
+        case MI_A64_CSET: case MI_A64_CSEL: case MI_A64_CSINC: case MI_A64_CNEG:
+        case MI_A64_LDR: case MI_A64_STR: case MI_A64_LDR_REG: case MI_A64_STR_REG:
+        case MI_A64_LDP: case MI_A64_STP:
+        case MI_A64_SYM_ADDR:
+        case MI_A64_FMOV_RR: case MI_A64_FMOV_IMM: case MI_A64_FMOV_G2F: case MI_A64_FMOV_F2G:
+        case MI_A64_FADD: case MI_A64_FSUB: case MI_A64_FMUL: case MI_A64_FDIV:
+        case MI_A64_FMADD: case MI_A64_FMINNM: case MI_A64_FMAXNM:
+        case MI_A64_FNEG: case MI_A64_FABS: case MI_A64_FSQRT:
+        case MI_A64_FRINTM: case MI_A64_FRINTP: case MI_A64_FRINTZ: case MI_A64_FRINTA:
+        case MI_A64_FCSEL: case MI_A64_FCVT:
+        case MI_A64_SCVTF: case MI_A64_UCVTF: case MI_A64_FCVTZS: case MI_A64_FCVTZU:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static void emit_arm64_epilogue(MInstVec *out, const MFunc *mf,
+                                const MPReg *cs_gp, uint32_t n_cs_gp,
+                                const int64_t *cs_gp_off, uint32_t n_gp_pairs,
+                                const MPReg *cs_fp, uint32_t n_cs_fp,
+                                const int64_t *cs_fp_off, uint32_t n_fp_pairs,
+                                const A64LazyCsrPlan *lazy_plan, bool with_lazy,
+                                bool need_stack_realign, bool is_win64_va,
+                                uint32_t loc) {
+    if (with_lazy && lazy_plan && lazy_plan->active) {
+        emit_arm64_cs_restores(out, lazy_plan->lazy_fp, lazy_plan->n_lazy_fp,
+                               lazy_plan->lazy_fp_off, lazy_plan->n_lazy_fp_pairs, loc);
+        emit_arm64_cs_restores(out, lazy_plan->lazy_gp, lazy_plan->n_lazy_gp,
+                               lazy_plan->lazy_gp_off, lazy_plan->n_lazy_gp_pairs, loc);
+    }
+    emit_arm64_cs_restores(out, cs_fp, n_cs_fp, cs_fp_off, n_fp_pairs, loc);
+    emit_arm64_cs_restores(out, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs, loc);
+    if (mf->local_frame_size > 0u || mf->has_alloca_dyn || need_stack_realign) {
+        MInst rst_sp = minst_make_1(MI_A64_MOV_SP, 8u, loc, mop_preg_use(A64_FP_REG));
+        rst_sp.aux_id   = 1u;
+        PIR_VEC_PUSH(out, rst_sp);
+    }
+    MInst ldp_fp = minst_make_4(MI_A64_LDP, 8u, loc,
+        mop_preg_def(A64_FP_REG), mop_preg_def(A64_LR_REG), mop_preg_defuse(A64_SP), mop_imm(16));
+    ldp_fp.addr_mode = MADDR_POST_INDEX;
+    PIR_VEC_PUSH(out, ldp_fp);
+    if (is_win64_va) {
+        emit_sp_adjust(out, false, 64u, 0, loc);
+    }
+}
+
 bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
     (void)diag;
     bool is_darwin      = (mf->target->os == PIR_OS_MACOS);
@@ -2300,9 +2371,55 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
         }
     }
 
+    /* Plan multi-return epilogue tail-merging: when a full epilogue (excluding `ret`) has >= 3
+     * instructions and >= 2 non-early-return MI_A64_RET sites require that exact epilogue, emit
+     * ONE shared epilogue block at the end of the function and branch to it with a single `b`.
+     * Never merges shrink-wrapped early-return blocks, lazy vs eager epilogues, or tail calls. */
+    uint32_t orig_nblks = mf->blocks.len;
+    uint32_t shared_epi_eager_blk = UINT32_MAX;
+    uint32_t shared_epi_lazy_blk  = UINT32_MAX;
+    if (!omit_leaf_fp) {
+        MInstVec tmp_epi = {0};
+        emit_arm64_epilogue(&tmp_epi, mf, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs,
+                            cs_fp, n_cs_fp, cs_fp_off, n_fp_pairs,
+                            &lazy_plan, false, need_stack_realign, is_win64_va, 0u);
+        uint32_t epi_len_eager = tmp_epi.len;
+        PIR_VEC_FREE(&tmp_epi);
+
+        uint32_t epi_len_lazy = 0u;
+        if (lazy_plan.active) {
+            MInstVec tmp_lepi = {0};
+            emit_arm64_epilogue(&tmp_lepi, mf, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs,
+                                cs_fp, n_cs_fp, cs_fp_off, n_fp_pairs,
+                                &lazy_plan, true, need_stack_realign, is_win64_va, 0u);
+            epi_len_lazy = tmp_lepi.len;
+            PIR_VEC_FREE(&tmp_lepi);
+        }
+
+        uint32_t n_ret_eager = 0u, n_ret_lazy = 0u;
+        for (uint32_t b = 0u; b < orig_nblks; ++b) {
+            if (b >= first_early_blk && b < prologue_blk) continue;
+            const MBlock *blk = &mf->blocks.data[b];
+            bool need_lazy = (lazy_plan.active && b < lazy_plan.orig_nblks && lazy_plan.blk_in_r[b]);
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                if (blk->insts.data[j].op == MI_A64_RET) {
+                    if (need_lazy) n_ret_lazy++;
+                    else           n_ret_eager++;
+                }
+            }
+        }
+        uint32_t next_new_blk = orig_nblks;
+        if (epi_len_eager >= 3u && n_ret_eager >= 2u) {
+            shared_epi_eager_blk = next_new_blk++;
+        }
+        if (lazy_plan.active && epi_len_lazy >= 3u && n_ret_lazy >= 2u) {
+            shared_epi_lazy_blk = next_new_blk++;
+        }
+    }
+
     /* 3. Rewrite every block: prepend prologue in prologue_blk (unless leaf-omitted),
      *    expand pseudo-ops, expand epilogue before RET/TAIL (except in early_ret blocks). */
-    for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
+    for (uint32_t b = 0u; b < orig_nblks; ++b) {
         MBlock *blk = &mf->blocks.data[b];
         MInstVec out = {0};
 
@@ -2353,9 +2470,9 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                 } else {
                     MPReg base = is_al_slot ? A64_SP : A64_FP_REG;
                     if (!need_stack_realign && !mf->has_alloca_dyn &&
-                        (off < -4095 || off > 4095)) {
+                        !a64_is_addsub_signed_imm(off)) {
                         int64_t sp_off = (int64_t)mf->local_frame_size + off;
-                        if (sp_off >= 0 && sp_off <= 4095) {
+                        if (sp_off >= 0 && a64_is_addsub_uimm((uint64_t)sp_off)) {
                             base = A64_SP;
                             off  = sp_off;
                         }
@@ -2535,28 +2652,17 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                     PIR_VEC_PUSH(&out, ins);
                     continue;
                 }
-                /* Epilogue: restore callee-saved FP & GP pairs, mov sp, x29, ldp x29, x30, [sp], #16, ret */
-                if (lazy_plan.active && b < lazy_plan.orig_nblks && lazy_plan.blk_in_r[b]) {
-                    emit_arm64_cs_restores(&out, lazy_plan.lazy_fp, lazy_plan.n_lazy_fp,
-                                           lazy_plan.lazy_fp_off, lazy_plan.n_lazy_fp_pairs, loc);
-                    emit_arm64_cs_restores(&out, lazy_plan.lazy_gp, lazy_plan.n_lazy_gp,
-                                           lazy_plan.lazy_gp_off, lazy_plan.n_lazy_gp_pairs, loc);
+                bool need_lazy = (lazy_plan.active && b < lazy_plan.orig_nblks && lazy_plan.blk_in_r[b]);
+                if (ins.op == MI_A64_RET) {
+                    uint32_t shared_blk = need_lazy ? shared_epi_lazy_blk : shared_epi_eager_blk;
+                    if (shared_blk != UINT32_MAX) {
+                        PIR_VEC_PUSH(&out, minst_make_1(MI_A64_B, 4u, loc, mop_block(shared_blk)));
+                        continue;
+                    }
                 }
-                emit_arm64_cs_restores(&out, cs_fp, n_cs_fp, cs_fp_off, n_fp_pairs, loc);
-                emit_arm64_cs_restores(&out, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs, loc);
-                if (mf->local_frame_size > 0u || mf->has_alloca_dyn || need_stack_realign) {
-                    MInst rst_sp = minst_make_1(MI_A64_MOV_SP, 8u, loc, mop_preg_use(A64_FP_REG));
-                    rst_sp.aux_id   = 1u;
-                    PIR_VEC_PUSH(&out, rst_sp);
-                }
-                MInst ldp_fp = minst_make_4(MI_A64_LDP, 8u, loc,
-                    mop_preg_def(A64_FP_REG), mop_preg_def(A64_LR_REG), mop_preg_defuse(A64_SP), mop_imm(16));
-                ldp_fp.addr_mode = MADDR_POST_INDEX;
-                PIR_VEC_PUSH(&out, ldp_fp);
-                if (is_win64_va) {
-                    emit_sp_adjust(&out, false, 64u, 0, loc);
-                }
-
+                emit_arm64_epilogue(&out, mf, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs,
+                                    cs_fp, n_cs_fp, cs_fp_off, n_fp_pairs,
+                                    &lazy_plan, need_lazy, need_stack_realign, is_win64_va, loc);
                 PIR_VEC_PUSH(&out, ins);
                 continue;
             }
@@ -2566,6 +2672,30 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
 
         PIR_VEC_FREE(&blk->insts);
         blk->insts = out;
+    }
+
+    /* Materialize shared epilogue block(s) in exact reserved ID order. */
+    if (shared_epi_eager_blk != UINT32_MAX) {
+        MBlock eb;
+        memset(&eb, 0, sizeof(eb));
+        eb.id    = shared_epi_eager_blk;
+        eb.label = "epilogue";
+        emit_arm64_epilogue(&eb.insts, mf, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs,
+                            cs_fp, n_cs_fp, cs_fp_off, n_fp_pairs,
+                            &lazy_plan, false, need_stack_realign, is_win64_va, 0u);
+        PIR_VEC_PUSH(&eb.insts, minst_make(MI_A64_RET, 4u, 0u));
+        PIR_VEC_PUSH(&mf->blocks, eb);
+    }
+    if (shared_epi_lazy_blk != UINT32_MAX) {
+        MBlock eb;
+        memset(&eb, 0, sizeof(eb));
+        eb.id    = shared_epi_lazy_blk;
+        eb.label = "epilogue_lazy";
+        emit_arm64_epilogue(&eb.insts, mf, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs,
+                            cs_fp, n_cs_fp, cs_fp_off, n_fp_pairs,
+                            &lazy_plan, true, need_stack_realign, is_win64_va, 0u);
+        PIR_VEC_PUSH(&eb.insts, minst_make(MI_A64_RET, 4u, 0u));
+        PIR_VEC_PUSH(&mf->blocks, eb);
     }
     a64_lazy_csr_free(&lazy_plan);
 
@@ -3035,9 +3165,66 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
             m0->op_count = 0u;
         }
 
-        /* 5b. Same-block dead pure-def elimination (O(M) backward pass).
+        /* 5b. Redundant identical compare elimination within a basic block. */
+        {
+            bool have_cmp = false;
+            MInst last_cmp;
+            memset(&last_cmp, 0, sizeof(last_cmp));
+            for (uint32_t j = 0u; j < len; ++j) {
+                MInst *mi = &insts[j];
+                if (mi->op == MI_NOP) continue;
+                if (mi->op == MI_A64_CMP_RR || mi->op == MI_A64_CMP_RI ||
+                    mi->op == MI_A64_CMP_SXTW || mi->op == MI_A64_CMP_ASR63 ||
+                    mi->op == MI_A64_FCMP) {
+                    bool same = false;
+                    if (have_cmp && mi->op == last_cmp.op && mi->width == last_cmp.width &&
+                        mi->op_count == last_cmp.op_count && mi->op_count == 2u &&
+                        mi->ops[0].kind == MOP_PREG && last_cmp.ops[0].kind == MOP_PREG &&
+                        mi->ops[0].u.preg == last_cmp.ops[0].u.preg) {
+                        if (mi->op == MI_A64_CMP_RI) {
+                            same = (mi->ops[1].kind == MOP_IMM && last_cmp.ops[1].kind == MOP_IMM &&
+                                    mi->ops[1].u.imm == last_cmp.ops[1].u.imm);
+                        } else {
+                            same = (mi->ops[1].kind == MOP_PREG && last_cmp.ops[1].kind == MOP_PREG &&
+                                    mi->ops[1].u.preg == last_cmp.ops[1].u.preg);
+                        }
+                    }
+                    if (same) {
+                        mi->op = MI_NOP;
+                        mi->op_count = 0u;
+                    } else {
+                        have_cmp = true;
+                        last_cmp = *mi;
+                    }
+                    continue;
+                }
+                if (!have_cmp) continue;
+                if (!a64_post_ra_preserves_flags(mi)) {
+                    have_cmp = false;
+                    continue;
+                }
+                for (uint8_t oi = 0u; oi < mi->op_count; ++oi) {
+                    if (mi->ops[oi].kind != MOP_PREG || !mi->ops[oi].is_def) continue;
+                    MPReg d = mi->ops[oi].u.preg;
+                    if ((last_cmp.ops[0].kind == MOP_PREG && last_cmp.ops[0].u.preg == d) ||
+                        (last_cmp.op_count >= 2u && last_cmp.ops[1].kind == MOP_PREG &&
+                         last_cmp.ops[1].u.preg == d)) {
+                        have_cmp = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        /* 5c. Same-block dead pure-def elimination (O(M) backward pass).
+         *     RA scratch regs x15..x17 are never live across block exits, branches, returns,
+         *     or standard calls (except Win64 __chkstk which reads x15), so dead `movz w15/x15, #0`
+         *     left behind by wzr/xzr zero-store forwarding are eliminated cleanly.
          *     Never touches x18 (Darwin reserved), x29 (FP), x30 (LR), or sp. */
-        uint64_t dead_mask = 0u;
+        const uint64_t a64_scratch_mask = (UINT64_C(1) << A64_SCRATCH_GP0) |
+                                          (UINT64_C(1) << A64_SCRATCH_GP1) |
+                                          (UINT64_C(1) << A64_SCRATCH_GP2);
+        uint64_t dead_mask = a64_scratch_mask;
         for (uint32_t j = len; j-- > 0u; ) {
             MInst *ins = &insts[j];
             if (ins->op == MI_NOP) continue;
@@ -3051,7 +3238,26 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                 ins->op == MI_A64_ATOMIC_RMW || ins->op == MI_A64_ATOMIC_CAS ||
                 ins->op == MI_A64_MOV_SP || ins->op == MI_A64_TLS_ADDR ||
                 ins->op == MI_A64_UDF) {
-                dead_mask = 0u;
+                bool scratch_dead_before =
+                    !ins->is_volatile &&
+                    (ins->op == MI_A64_B || ins->op == MI_A64_BCOND ||
+                     ins->op == MI_A64_CBZ || ins->op == MI_A64_CBNZ ||
+                     ins->op == MI_A64_TBZ || ins->op == MI_A64_TBNZ ||
+                     ins->op == MI_A64_RET || ins->op == MI_A64_TAIL_B ||
+                     ins->op == MI_A64_TAIL_BR || ins->op == MI_A64_SWITCH_TBL ||
+                     ins->op == MI_A64_BLR ||
+                     (ins->op == MI_A64_BL &&
+                      !(ins->op_count >= 1u && ins->ops[0].kind == MOP_SYM &&
+                        ins->ops[0].u.sym.name && strcmp(ins->ops[0].u.sym.name, "__chkstk") == 0)));
+                dead_mask = scratch_dead_before ? a64_scratch_mask : 0u;
+                if (dead_mask != 0u) {
+                    for (uint8_t oi = 0u; oi < ins->op_count; ++oi) {
+                        if (ins->ops[oi].kind == MOP_PREG && ins->ops[oi].is_use &&
+                            ins->ops[oi].u.preg < 64u) {
+                            dead_mask &= ~(UINT64_C(1) << ins->ops[oi].u.preg);
+                        }
+                    }
+                }
                 continue;
             }
             if (a64_post_ra_is_pure(ins)) {
