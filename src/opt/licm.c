@@ -24,11 +24,78 @@ static bool op_is_invariant(const PirFunction *fn, const PirLoop *lp, PirOperand
     return !lp->in_loop[db];
 }
 
-static bool all_ops_invariant(const PirFunction *fn, const PirLoop *lp, const PirInst *ins) {
+static bool licm_op_is_hoist_inv(const PirModule *mod, const PirFunction *fn,
+                                 const PirLoop *lp, PirOperand op, uint32_t depth) {
+    if (op_is_invariant(fn, lp, op)) return true;
+    if (depth >= 4u || op.kind != PIR_OPER_VAL || op.u.val >= fn->values.len) return false;
+    PirInstId did = fn->values.data[op.u.val].def_inst;
+    if (did == PIR_INVALID_ID || did >= fn->insts.len) return false;
+    const PirInst *dins = &fn->insts.data[did];
+    if ((pir_inst_effects(mod, fn, dins) & PIR_EFF_PURE_HOISTABLE) == 0u) return false;
+    if (dins->op == PIR_OP_CONST) {
+        return dins->operand_count == 1u && dins->operands[0].kind != PIR_OPER_VAL;
+    }
+    if (dins->op == PIR_OP_ADDR) {
+        return dins->operand_count == 1u && dins->operands[0].kind == PIR_OPER_SYM &&
+               !pir_op_is_tls_sym(mod, &dins->operands[0]);
+    }
+    int64_t off = 0;
+    if (pir_ptr_add_const_offset(dins, &off)) {
+        return licm_op_is_hoist_inv(mod, fn, lp, dins->operands[0], depth + 1u);
+    }
+    return false;
+}
+
+static bool licm_all_ops_hoist_inv(const PirModule *mod, const PirFunction *fn,
+                                   const PirLoop *lp, const PirInst *ins) {
+    if (ins->op == PIR_OP_COPY && ins->operand_count >= 1u &&
+        !op_is_invariant(fn, lp, ins->operands[0])) {
+        return false;
+    }
     for (uint32_t i = 0u; i < ins->operand_count; ++i) {
-        if (!op_is_invariant(fn, lp, ins->operands[i])) return false;
+        if (!licm_op_is_hoist_inv(mod, fn, lp, ins->operands[i], 0u)) return false;
     }
     return true;
+}
+
+static bool licm_call_is_noreturn(const PirModule *mod, const PirInst *ins) {
+    if (!mod || !ins) return false;
+    if (ins->op != PIR_OP_CALL && ins->op != PIR_OP_CALL_INDIRECT &&
+        ins->op != PIR_OP_INVOKE && ins->op != PIR_OP_INVOKE_INDIRECT &&
+        ins->op != PIR_OP_TAILCALL && ins->op != PIR_OP_TAILCALL_INDIRECT) {
+        return false;
+    }
+    uint32_t cattrs = 0u;
+    if (ins->sig_id < mod->sigs.len) {
+        cattrs = mod->sigs.data[ins->sig_id].attrs;
+    } else if ((ins->op == PIR_OP_CALL || ins->op == PIR_OP_INVOKE || ins->op == PIR_OP_TAILCALL) &&
+               ins->operand_count >= 1u && ins->operands[0].kind == PIR_OPER_SYM) {
+        uint32_t fi = pir_mod_find_func(mod, &ins->operands[0]);
+        if (fi != PIR_INVALID_ID && fi < mod->funcs.len) {
+            cattrs = mod->funcs.data[fi].attrs;
+        }
+    }
+    return (cattrs & PIR_FATTR_NORETURN) != 0u;
+}
+
+static bool licm_inst_halts_loop(const PirModule *mod, const PirLoop *lp, const PirInst *ins) {
+    if (ins->op == PIR_OP_TRAP || ins->op == PIR_OP_UNREACHABLE ||
+        ins->op == PIR_OP_RET || ins->op == PIR_OP_RESUME ||
+        ins->op == PIR_OP_TAILCALL || ins->op == PIR_OP_TAILCALL_INDIRECT) {
+        return true;
+    }
+    if ((ins->op == PIR_OP_CALL || ins->op == PIR_OP_CALL_INDIRECT) &&
+        ins->unwind_lpad_id == 0u && licm_call_is_noreturn(mod, ins)) {
+        return true;
+    }
+    if ((ins->op == PIR_OP_INVOKE || ins->op == PIR_OP_INVOKE_INDIRECT) &&
+        licm_call_is_noreturn(mod, ins)) {
+        PirBlockId uw = ins->targets[1].target;
+        if (uw >= lp->num_blocks || !lp->in_loop[uw]) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static bool licm_call_is_inline_memop(const PirModule *mod, const PirFunction *fn,
@@ -52,23 +119,98 @@ static bool licm_call_is_inline_memop(const PirModule *mod, const PirFunction *f
 }
 
 static uint32_t loop_scan_effects(const PirModule *mod, const PirFunction *fn,
-                                  const PirTargetSpec *target, const PirLoop *lp) {
+                                  const PirTargetSpec *target, const PirCfg *cfg,
+                                  const PirLoop *lp) {
+    bool any_halts = false;
+    if (cfg != NULL) {
+        for (uint32_t bi = 0u; bi < lp->blocks.len && !any_halts; ++bi) {
+            const PirBlock *blk = &fn->blocks.data[lp->blocks.data[bi]];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                if (licm_inst_halts_loop(mod, lp, &fn->insts.data[blk->insts.data[j]])) {
+                    any_halts = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    uint32_t nb = fn->blocks.len;
+    bool stack_halts[256];
+    bool stack_reach[256];
+    PirBlockId stack_stk[256];
+    bool *halts = NULL;
+    bool *reaches_latch = NULL;
+    PirBlockId *stk = NULL;
+
+    if (any_halts && cfg != NULL && nb > 0u) {
+        if (nb <= 256u) {
+            halts = stack_halts;
+            reaches_latch = stack_reach;
+            stk = stack_stk;
+            memset(halts, 0, nb * sizeof(bool));
+            memset(reaches_latch, 0, nb * sizeof(bool));
+        } else {
+            halts = (bool *)calloc(nb, sizeof(bool));
+            reaches_latch = (bool *)calloc(nb, sizeof(bool));
+            stk = (PirBlockId *)malloc(nb * sizeof(PirBlockId));
+            if (!halts || !reaches_latch || !stk) abort();
+        }
+        for (uint32_t bi = 0u; bi < lp->blocks.len; ++bi) {
+            PirBlockId b = lp->blocks.data[bi];
+            const PirBlock *blk = &fn->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                if (licm_inst_halts_loop(mod, lp, &fn->insts.data[blk->insts.data[j]])) {
+                    halts[b] = true;
+                    break;
+                }
+            }
+        }
+        uint32_t top = 0u;
+        PirBlockId hdr = lp->header;
+        for (uint32_t pi = 0u; pi < cfg->preds[hdr].len; ++pi) {
+            PirBlockId u = cfg->preds[hdr].data[pi];
+            if (u < nb && u < lp->num_blocks && lp->in_loop[u] &&
+                cfg->reachable[u] && !halts[u] && !reaches_latch[u]) {
+                reaches_latch[u] = true;
+                stk[top++] = u;
+            }
+        }
+        while (top > 0u) {
+            PirBlockId cur = stk[--top];
+            for (uint32_t pi = 0u; pi < cfg->preds[cur].len; ++pi) {
+                PirBlockId p = cfg->preds[cur].data[pi];
+                if (p < nb && p < lp->num_blocks && lp->in_loop[p] &&
+                    cfg->reachable[p] && !halts[p] && !reaches_latch[p]) {
+                    reaches_latch[p] = true;
+                    stk[top++] = p;
+                }
+            }
+        }
+    }
+
     uint32_t eff = PIR_EFF_NONE;
     for (uint32_t bi = 0u; bi < lp->blocks.len; ++bi) {
-        const PirBlock *blk = &fn->blocks.data[lp->blocks.data[bi]];
+        PirBlockId b = lp->blocks.data[bi];
+        bool blk_reaches_latch = (!reaches_latch || (b < nb && reaches_latch[b]));
+        const PirBlock *blk = &fn->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
             uint32_t ie = pir_inst_effects(mod, fn, ins);
-            if ((ie & PIR_EFF_REAL_CALL) != 0u && licm_call_is_inline_memop(mod, fn, target, ins)) {
+            if ((ie & PIR_EFF_REAL_CALL) != 0u &&
+                (!blk_reaches_latch || licm_call_is_inline_memop(mod, fn, target, ins))) {
                 ie &= ~(uint32_t)PIR_EFF_REAL_CALL;
             }
             eff |= ie;
         }
     }
+
+    if (halts && halts != stack_halts) free(halts);
+    if (reaches_latch && reaches_latch != stack_reach) free(reaches_latch);
+    if (stk && stk != stack_stk) free(stk);
     return eff;
 }
 
-static bool alloca_init_dominates(const PirFunction *fn, const PirDom *dom,
+static bool alloca_init_dominates(const PirModule *mod, const PirFunction *fn, const PirDom *dom,
                                   PirBlockId target_blk, PirInstId alloca_id,
                                   uint64_t load_off, uint32_t load_sz, uint8_t ptr_bytes) {
     for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
@@ -76,15 +218,37 @@ static bool alloca_init_dominates(const PirFunction *fn, const PirDom *dom,
         const PirBlock *blk = &fn->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const PirInst *st = &fn->insts.data[blk->insts.data[j]];
-            if (st->op != PIR_OP_STORE || st->operand_count != 2u) continue;
-            uint32_t ssz = pir_type_bits(st->ty, ptr_bytes) / 8u;
-            if (ssz < load_sz) continue;
-            PirPtrInfo spi = pir_alias_decompose(fn, st->operands[1], ptr_bytes);
-            if (spi.kind == PIR_PTR_ALLOCA && spi.obj_id == alloca_id &&
-                spi.has_offset && spi.offset >= 0 &&
-                (uint64_t)spi.offset <= load_off &&
-                load_off - (uint64_t)spi.offset <= (uint64_t)(ssz - load_sz)) {
-                return true;
+            if (st->op == PIR_OP_STORE && st->operand_count == 2u) {
+                uint32_t ssz = pir_type_bits(st->ty, ptr_bytes) / 8u;
+                if (ssz < load_sz) continue;
+                PirPtrInfo spi = pir_alias_decompose(fn, st->operands[1], ptr_bytes);
+                if (spi.kind == PIR_PTR_ALLOCA && spi.obj_id == alloca_id &&
+                    spi.has_offset && spi.offset >= 0 &&
+                    (uint64_t)spi.offset <= load_off &&
+                    load_off - (uint64_t)spi.offset <= (uint64_t)(ssz - load_sz)) {
+                    return true;
+                }
+            } else if ((st->op == PIR_OP_MEMSET || st->op == PIR_OP_MEMCPY ||
+                        st->op == PIR_OP_MEMMOVE) && st->operand_count == 3u) {
+                uint64_t mlen = 0u;
+                if (pir_op_const_int(fn, st->operands[2], &mlen) && mlen >= (uint64_t)load_sz) {
+                    PirPtrInfo spi = pir_alias_decompose(fn, st->operands[0], ptr_bytes);
+                    if (spi.kind == PIR_PTR_ALLOCA && spi.obj_id == alloca_id &&
+                        spi.has_offset && spi.offset >= 0 &&
+                        (uint64_t)spi.offset <= load_off &&
+                        load_off - (uint64_t)spi.offset <= mlen - (uint64_t)load_sz) {
+                        return true;
+                    }
+                }
+            } else if (st->op == PIR_OP_CALL &&
+                       (pir_inst_effects(mod, fn, st) & PIR_EFF_MAY_WRITE_MEM) != 0u) {
+                for (uint32_t k = 1u; k < st->operand_count; ++k) {
+                    PirPtrInfo spi = pir_alias_decompose(fn, st->operands[k], ptr_bytes);
+                    if (spi.kind == PIR_PTR_ALLOCA && spi.obj_id == alloca_id &&
+                        (!spi.has_offset || (spi.offset >= 0 && (uint64_t)spi.offset <= load_off))) {
+                        return true;
+                    }
+                }
             }
         }
     }
@@ -95,6 +259,8 @@ typedef struct {
     const PirFunction *fn;
     bool              *non_esc;
     uint32_t           cap;
+    PirInstId         *root_alloca;
+    uint32_t           val_cap;
 } LicmNonEsc;
 
 static bool licm_ptr_unknown_not_truncated(const PirFunction *fn, const PirPtrInfo *u) {
@@ -158,6 +324,7 @@ static bool licm_call_arg_nocapture(const PirModule *mod, const PirInst *ins,
     if (fi == PIR_INVALID_ID || fi >= mod->funcs.len) return false;
     const PirFunction *sub = &mod->funcs.data[fi];
     if ((sub->attrs & PIR_FATTR_READONLY) != 0u &&
+        (sub->attrs & PIR_FATTR_RETURNS_TWICE) == 0u &&
         (ret_unused || pir_fn_ret_count(sub) == 0u)) {
         return true;
     }
@@ -167,7 +334,7 @@ static bool licm_call_arg_nocapture(const PirModule *mod, const PirInst *ins,
 
 static bool licm_callee_param_nocapture(const PirModule *mod, const PirFunction *callee,
                                         uint32_t param_idx, uint32_t depth) {
-    if (!mod || !callee || depth >= 2u) return false;
+    if (!mod || !callee || depth >= 4u) return false;
     if (!callee->is_defined || callee->is_weak_extern || callee->linkage == PIR_LINK_WEAK ||
         callee->naked_asm != NULL || callee->is_variadic ||
         (callee->attrs & PIR_FATTR_RETURNS_TWICE) != 0u) {
@@ -206,6 +373,14 @@ static bool licm_callee_param_nocapture(const PirModule *mod, const PirFunction 
                         pir_inst_is_ptr_bitcast(ins)) {
                         if (ins->operands[0].kind == PIR_OPER_VAL &&
                             ins->operands[0].u.val < nvals && taint[ins->operands[0].u.val]) {
+                            taint[ins->results[0]] = 1u;
+                            chg = true;
+                        }
+                    } else if (ins->op == PIR_OP_SELECT && ins->operand_count == 3u) {
+                        if ((ins->operands[1].kind == PIR_OPER_VAL &&
+                             ins->operands[1].u.val < nvals && taint[ins->operands[1].u.val]) ||
+                            (ins->operands[2].kind == PIR_OPER_VAL &&
+                             ins->operands[2].u.val < nvals && taint[ins->operands[2].u.val])) {
                             taint[ins->results[0]] = 1u;
                             chg = true;
                         }
@@ -265,6 +440,30 @@ static bool licm_callee_param_nocapture(const PirModule *mod, const PirFunction 
             if (ins->op == PIR_OP_STORE && ins->operand_count >= 2u) {
                 if (ins->operands[0].kind == PIR_OPER_VAL &&
                     ins->operands[0].u.val < nvals && taint[ins->operands[0].u.val]) {
+                    ok = false;
+                }
+                continue;
+            }
+            if (ins->op == PIR_OP_SELECT && ins->operand_count == 3u) {
+                if (ins->operands[0].kind == PIR_OPER_VAL &&
+                    ins->operands[0].u.val < nvals && taint[ins->operands[0].u.val]) {
+                    ok = false;
+                }
+                continue;
+            }
+            if ((ins->op == PIR_OP_MEMCPY || ins->op == PIR_OP_MEMMOVE) &&
+                ins->operand_count == 3u) {
+                if (ins->operands[2].kind == PIR_OPER_VAL &&
+                    ins->operands[2].u.val < nvals && taint[ins->operands[2].u.val]) {
+                    ok = false;
+                }
+                continue;
+            }
+            if (ins->op == PIR_OP_MEMSET && ins->operand_count == 3u) {
+                if ((ins->operands[1].kind == PIR_OPER_VAL &&
+                     ins->operands[1].u.val < nvals && taint[ins->operands[1].u.val]) ||
+                    (ins->operands[2].kind == PIR_OPER_VAL &&
+                     ins->operands[2].u.val < nvals && taint[ins->operands[2].u.val])) {
                     ok = false;
                 }
                 continue;
@@ -330,10 +529,33 @@ static bool licm_nocapture_call_filter(const PirModule *mod, const PirFunction *
     (void)inst_pos;
     (void)iid;
     (void)user;
-    if (ins->op != PIR_OP_CALL) return false;
     uint32_t nvals = fn->values.len;
-    bool ret_unused = (ins->results[0] == PIR_INVALID_ID ||
-                       (ins->results[0] < nvals && use_count[ins->results[0]] == 0u));
+    if ((ins->op == PIR_OP_MEMCPY || ins->op == PIR_OP_MEMMOVE) && ins->operand_count == 3u) {
+        if (ins->operands[2].kind == PIR_OPER_VAL && ins->operands[2].u.val < nvals) {
+            PirInstId a2 = root_alloca[ins->operands[2].u.val];
+            if (a2 != PIR_INVALID_ID) non_esc[a2] = false;
+        }
+        return true;
+    }
+    if (ins->op == PIR_OP_MEMSET && ins->operand_count == 3u) {
+        for (uint32_t k = 1u; k < 3u; ++k) {
+            if (ins->operands[k].kind == PIR_OPER_VAL && ins->operands[k].u.val < nvals) {
+                PirInstId ak = root_alloca[ins->operands[k].u.val];
+                if (ak != PIR_INVALID_ID) non_esc[ak] = false;
+            }
+        }
+        return true;
+    }
+    if (ins->op != PIR_OP_CALL) return false;
+    bool ret_unused = true;
+    uint32_t rc = pir_inst_result_count(ins);
+    for (uint32_t r = 0u; r < rc; ++r) {
+        PirValueId rv = pir_inst_result(ins, r);
+        if (rv != PIR_INVALID_ID && rv < nvals && use_count[rv] > 0u) {
+            ret_unused = false;
+            break;
+        }
+    }
     if (ins->operand_count >= 1u && ins->operands[0].kind == PIR_OPER_VAL &&
         ins->operands[0].u.val < nvals) {
         PirInstId a0 = root_alloca[ins->operands[0].u.val];
@@ -345,6 +567,68 @@ static bool licm_nocapture_call_filter(const PirModule *mod, const PirFunction *
         if (a == PIR_INVALID_ID || !non_esc[a]) continue;
         if (!licm_call_arg_nocapture(mod, ins, k, ret_unused, 0u)) {
             non_esc[a] = false;
+        }
+    }
+    return true;
+}
+
+static bool licm_op_may_point_to_alloca(const PirFunction *fn, const LicmNonEsc *non_esc,
+                                        PirOperand op, PirInstId alloca_id, uint8_t ptr_bytes) {
+    if (op.kind != PIR_OPER_VAL || op.u.val >= fn->values.len) return false;
+    PirValueId v = op.u.val;
+    if (non_esc && non_esc->root_alloca && v < non_esc->val_cap) {
+        return non_esc->root_alloca[v] == alloca_id;
+    }
+    PirPtrInfo pi = pir_alias_decompose(fn, op, ptr_bytes);
+    if (pi.kind == PIR_PTR_ALLOCA && pi.obj_id == alloca_id) return true;
+    if (!licm_ptr_unknown_not_truncated(fn, &pi)) return true;
+    return false;
+}
+
+static bool licm_inst_ignores_alloca(const PirModule *mod, const PirFunction *fn,
+                                     const LicmNonEsc *non_esc, const PirInst *ins,
+                                     PirInstId alloca_id, uint8_t ptr_bytes,
+                                     bool *has_local_unwind_out) {
+    if (ins->op == PIR_OP_STACKRESTORE || ins->op == PIR_OP_FENCE ||
+        ins->op == PIR_OP_INVOKE || ins->op == PIR_OP_INVOKE_INDIRECT ||
+        ins->op == PIR_OP_RESUME ||
+        ((ins->op == PIR_OP_LOAD || ins->op == PIR_OP_STORE) &&
+         (ins->flags & PIR_FLAG_VOLATILE) != 0u) ||
+        pir_call_is_returns_twice(mod, ins)) {
+        return false;
+    }
+    if (ins->unwind_lpad_id != 0u && has_local_unwind_out) {
+        *has_local_unwind_out = true;
+    }
+    for (uint32_t k = 0u; k < ins->operand_count; ++k) {
+        if (licm_op_may_point_to_alloca(fn, non_esc, ins->operands[k], alloca_id, ptr_bytes)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool licm_loop_calls_ignore_alloca(const PirModule *mod, const PirFunction *fn,
+                                          const PirLoop *lp, const LicmNonEsc *non_esc,
+                                          PirInstId alloca_id, uint8_t ptr_bytes,
+                                          bool *has_local_unwind_out) {
+    if (has_local_unwind_out) *has_local_unwind_out = false;
+    for (uint32_t bi = 0u; bi < lp->blocks.len; ++bi) {
+        const PirBlock *blk = &fn->blocks.data[lp->blocks.data[bi]];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+            if ((ins->op == PIR_OP_LOAD || ins->op == PIR_OP_STORE) &&
+                (ins->flags & PIR_FLAG_VOLATILE) == 0u) {
+                continue;
+            }
+            if (ins->op == PIR_OP_STACKRESTORE ||
+                (pir_inst_effects(mod, fn, ins) &
+                 (PIR_EFF_MAY_WRITE_MEM | PIR_EFF_MEM_BARRIER | PIR_EFF_REAL_CALL)) != 0u) {
+                if (!licm_inst_ignores_alloca(mod, fn, non_esc, ins, alloca_id,
+                                              ptr_bytes, has_local_unwind_out)) {
+                    return false;
+                }
+            }
         }
     }
     return true;
@@ -733,7 +1017,7 @@ static bool licm_ptr_is_deref_safe(const PirModule *mod, const PirFunction *fn,
             (uint64_t)sz <= al->imm_u64 - (uint64_t)pi.offset &&
             (req_align <= 1u ||
              (al_align >= req_align && ((uint64_t)pi.offset % req_align) == 0u)) &&
-            alloca_init_dominates(fn, dom, at_blk, pi.obj_id,
+            alloca_init_dominates(mod, fn, dom, at_blk, pi.obj_id,
                                   (uint64_t)pi.offset, sz, target->ptr_bytes)) {
             return true;
         }
@@ -1020,11 +1304,22 @@ static bool load_is_safe_to_hoist(const PirModule *mod, const PirFunction *fn,
                                   PirBlockId b, uint32_t inst_idx,
                                   const PirInst *ins, bool has_barrier,
                                   const LicmNonEsc *non_esc, LicmLoopStoreList *stores) {
-    if (ins->op != PIR_OP_LOAD || (ins->flags & PIR_FLAG_VOLATILE) || has_barrier) return false;
-    if (!licm_op_is_inv_or_inv_const_pa(fn, lp, ins->operands[0], NULL)) return false;
+    if (ins->op != PIR_OP_LOAD || (ins->flags & PIR_FLAG_VOLATILE)) return false;
+    if (!licm_op_is_hoist_inv(mod, fn, lp, ins->operands[0], 0u)) return false;
 
     uint32_t lsz = pir_type_bits(ins->ty, target->ptr_bytes) / 8u;
     if (lsz == 0u) return false;
+
+    PirPtrInfo linfo = pir_alias_decompose(fn, ins->operands[0], target->ptr_bytes);
+    if (has_barrier) {
+        bool l_non_esc = (linfo.kind == PIR_PTR_ALLOCA && non_esc && non_esc->non_esc &&
+                          linfo.obj_id < non_esc->cap && non_esc->non_esc[linfo.obj_id]);
+        if (!l_non_esc ||
+            !licm_loop_calls_ignore_alloca(mod, fn, lp, non_esc, linfo.obj_id,
+                                           target->ptr_bytes, NULL)) {
+            return false;
+        }
+    }
 
     if (!stores->built) {
         licm_collect_loop_stores(fn, target, lp, stores);
@@ -1032,7 +1327,6 @@ static bool load_is_safe_to_hoist(const PirModule *mod, const PirFunction *fn,
 
     /* Verify no store inside the loop may alias this load. */
     if (stores->len > 0u) {
-        PirPtrInfo linfo = pir_alias_decompose(fn, ins->operands[0], target->ptr_bytes);
         for (uint32_t si = 0u; si < stores->len; ++si) {
             const LicmLoopStore *ls = &stores->data[si];
             if (pir_tbaa_noalias(ins->tbaa, ls->tbaa)) {
@@ -1079,6 +1373,42 @@ static PirInstId licm_insert_before_term(PirFunction *fn, PirBlockId blk_id, Pir
     uint32_t len = fn->blocks.data[blk_id].insts.len;
     uint32_t pos = (len > 0u) ? (len - 1u) : 0u;
     return pir_block_insert_inst_at(fn, blk_id, pos, new_ins);
+}
+
+/* Clone an un-hoisted loop-internal pure CONST, non-TLS ADDR, or const ptr_add chain into
+ * `pre` before its terminator so a hoisted consumer has valid SSA dominance while leaving
+ * the original in-loop definition intact for any remaining in-loop rematerialized uses. */
+static PirOperand licm_materialize_in_preheader(PirModule *mod, PirFunction *fn,
+                                                const PirLoop *lp, PirBlockId pre,
+                                                PirOperand op, uint32_t depth,
+                                                uint8_t *pa_all_fold, uint32_t pa_fold_cap) {
+    if (op_is_invariant(fn, lp, op) || depth >= 4u) return op;
+    if (op.kind != PIR_OPER_VAL || op.u.val >= fn->values.len) return op;
+    PirValueId orig_v = op.u.val;
+    PirInstId did = fn->values.data[orig_v].def_inst;
+    if (did == PIR_INVALID_ID || did >= fn->insts.len) return op;
+
+    PirInst copy = fn->insts.data[did];
+    PirType vty  = fn->values.data[orig_v].type;
+    PirOperand *ops = pir_alloc_ops(mod, copy.operand_count);
+    for (uint32_t k = 0u; k < copy.operand_count; ++k) {
+        ops[k] = copy.operands[k];
+    }
+    for (uint32_t k = 0u; k < copy.operand_count; ++k) {
+        if (!op_is_invariant(fn, lp, ops[k])) {
+            ops[k] = licm_materialize_in_preheader(mod, fn, lp, pre, ops[k], depth + 1u,
+                                                   pa_all_fold, pa_fold_cap);
+        }
+    }
+    copy.operands = ops;
+    pir_inst_clear_spec_flags(&copy);
+    PirValueId nv = pir_fn_new_val(mod, fn, "lhoist_m", vty, pre, PIR_INVALID_ID, 0u);
+    copy.results[0] = nv;
+    licm_insert_before_term(fn, pre, copy);
+    if (pa_all_fold && orig_v < pa_fold_cap && copy.op == PIR_OP_PTR_ADD) {
+        pa_all_fold[orig_v] = 2u;
+    }
+    return pir_op_val(nv, vty);
 }
 
 static void licm_remove_inst_at(PirFunction *fn, PirBlockId blk_id, uint32_t pos) {
@@ -4276,6 +4606,38 @@ static bool licm_store_guaranteed_on_entry(const PirModule *mod, const PirFuncti
     return ok;
 }
 
+/* Mark every block in lp reachable from cfg->succs[sb] without passing through lp->header.
+ * Any non-child block b != sb with !after_st[b] is guaranteed not to follow sb in the same
+ * loop iteration, so a MUST-alias load in b reads the iteration-entry header value. */
+static void licm_mark_blocks_after_in_loop(const PirCfg *cfg, const PirLoop *lp,
+                                           PirBlockId sb, bool *after_st, uint32_t nb) {
+    memset(after_st, 0, nb * sizeof(bool));
+    PirBlockId stack_buf[256];
+    PirBlockId *stk = (nb <= 256u) ? stack_buf : (PirBlockId *)malloc(nb * sizeof(PirBlockId));
+    if (!stk) abort();
+    uint32_t top = 0u;
+    for (uint32_t si = 0u; si < cfg->succs[sb].len; ++si) {
+        PirBlockId nxt = cfg->succs[sb].data[si];
+        if (nxt != lp->header && nxt < nb && nxt < lp->num_blocks &&
+            lp->in_loop[nxt] && !after_st[nxt]) {
+            after_st[nxt] = true;
+            stk[top++] = nxt;
+        }
+    }
+    while (top > 0u) {
+        PirBlockId cur = stk[--top];
+        for (uint32_t si = 0u; si < cfg->succs[cur].len; ++si) {
+            PirBlockId nxt = cfg->succs[cur].data[si];
+            if (nxt != lp->header && nxt < nb && nxt < lp->num_blocks &&
+                lp->in_loop[nxt] && !after_st[nxt]) {
+                after_st[nxt] = true;
+                stk[top++] = nxt;
+            }
+        }
+    }
+    if (stk != stack_buf) free(stk);
+}
+
 /* Loop-carried store-to-load forwarding (Case A: alias-free, keeps store in loop, e.g. matmult-int)
  * and full invariant memory scalar promotion (Case B: sinks store to unique exit, e.g. xgboost). */
 static bool licm_try_promote_inv_mem(PirModule *mod, PirFunction *fn, const PirTargetSpec *target,
@@ -4283,7 +4645,8 @@ static bool licm_try_promote_inv_mem(PirModule *mod, PirFunction *fn, const PirT
                                      uint32_t lidx, bool has_barrier, bool has_call,
                                      const LicmNonEsc *non_esc, bool *rebuilt_needed) {
     PirLoop *lp = &li->loops.data[lidx];
-    if (has_barrier || has_call) return false;
+    bool only_non_esc = (has_barrier || has_call);
+    if (only_non_esc && (!non_esc || !non_esc->non_esc)) return false;
     PirBlockId latch = PIR_INVALID_ID;
     if (!licm_find_single_latch(cfg, lp, &latch)) return false;
     /* Refuse to add a header block parameter if lp->header has any unreachable predecessor,
@@ -4413,12 +4776,16 @@ static bool licm_try_promote_inv_mem(PirModule *mod, PirFunction *fn, const PirT
         }
     }
 
+    bool *after_st = (bool *)calloc(fn->blocks.len > 0u ? fn->blocks.len : 1u, sizeof(bool));
+    if (!after_st) abort();
+
     bool promoted = false;
     for (uint32_t bi = 0u; bi < lp->blocks.len && !promoted; ++bi) {
         PirBlockId sb = lp->blocks.data[bi];
         if (in_child[sb]) continue;
         /* Store must execute unconditionally on every backedge iteration. */
         if (!pir_dom_dominates(dom, sb, latch)) continue;
+        licm_mark_blocks_after_in_loop(cfg, lp, sb, after_st, fn->blocks.len);
         const PirBlock *sblk = &fn->blocks.data[sb];
 
         for (uint32_t sj = 0u; sj < sblk->insts.len && !promoted; ++sj) {
@@ -4429,10 +4796,35 @@ static bool licm_try_promote_inv_mem(PirModule *mod, PirFunction *fn, const PirT
             bool uses_fp = pir_type_is_float(st->ty) && target->caps.alloc_fpr > 0u;
             if (uses_fp ? (hdr_fp_params >= fp_budget) : (hdr_gp_params >= gp_budget)) continue;
             PirOperand ptr = st->operands[1];
-            const PirInst *ptr_pa_def = NULL;
-            if (!licm_op_is_inv_or_inv_const_pa(fn, lp, ptr, &ptr_pa_def)) continue;
+            if (!licm_op_is_hoist_inv(mod, fn, lp, ptr, 0u)) continue;
             uint32_t ssz = pir_type_bits(st->ty, target->ptr_bytes) / 8u;
             if (ssz == 0u) continue;
+
+            PirPtrInfo pinfo = pir_alias_decompose(fn, ptr, target->ptr_bytes);
+            bool ptr_non_esc = (pinfo.kind == PIR_PTR_ALLOCA && non_esc && non_esc->non_esc &&
+                                pinfo.obj_id < non_esc->cap && non_esc->non_esc[pinfo.obj_id]);
+            bool has_local_unwind = false;
+            if (only_non_esc) {
+                if (!ptr_non_esc ||
+                    !licm_loop_calls_ignore_alloca(mod, fn, lp, non_esc, pinfo.obj_id,
+                                                   target->ptr_bytes, &has_local_unwind)) {
+                    continue;
+                }
+            }
+            bool ptr_non_esc_writable = false;
+            if (ptr_non_esc && pinfo.has_offset && pinfo.offset >= 0 &&
+                pinfo.obj_id < fn->insts.len &&
+                fn->insts.data[pinfo.obj_id].op == PIR_OP_ALLOCA_PTR) {
+                const PirInst *al = &fn->insts.data[pinfo.obj_id];
+                uint32_t al_align = al->align ? al->align : 1u;
+                uint32_t req_align = (st->align > 0u) ? st->align : ssz;
+                if ((uint64_t)pinfo.offset <= al->imm_u64 &&
+                    (uint64_t)ssz <= al->imm_u64 - (uint64_t)pinfo.offset &&
+                    (req_align <= 1u ||
+                     (al_align >= req_align && ((uint64_t)pinfo.offset % req_align) == 0u))) {
+                    ptr_non_esc_writable = true;
+                }
+            }
 
             /* Verify NO other store in lp may alias ptr. */
             bool other_store_aliases = false;
@@ -4456,7 +4848,7 @@ static bool licm_try_promote_inv_mem(PirModule *mod, PirFunction *fn, const PirT
 
             /* Collect all MUST-alias loads of same type occurring before st on every path,
              * and check whether any other load may alias ptr (blocks Case B store sinking). */
-            bool can_sink_this = can_sink_exit;
+            bool can_sink_this = can_sink_exit && !has_local_unwind;
             uint32_t must_load_count = 0u;
             bool bad_load = false;
             for (uint32_t bi2 = 0u; bi2 < lp->blocks.len && !bad_load; ++bi2) {
@@ -4472,8 +4864,7 @@ static bool licm_try_promote_inv_mem(PirModule *mod, PirFunction *fn, const PirT
                     if (ar == PIR_ALIAS_MUST && pir_type_eq(i2->ty, st->ty) &&
                         (i2->flags & PIR_FLAG_VOLATILE) == 0u && !in_child[b2id]) {
                         /* Load must happen strictly before st in the same iteration. */
-                        bool before_st = (b2id == sb) ? (j2 < sj)
-                                                      : (pir_dom_dominates(dom, b2id, sb) && !pir_dom_dominates(dom, sb, b2id));
+                        bool before_st = (b2id == sb) ? (j2 < sj) : !after_st[b2id];
                         if (before_st) {
                             must_load_count++;
                             continue;
@@ -4497,6 +4888,7 @@ static bool licm_try_promote_inv_mem(PirModule *mod, PirFunction *fn, const PirT
             if (pre == PIR_INVALID_ID) continue;
             if (fn->blocks.len != prev_nblks) {
                 *rebuilt_needed = true;
+                free(after_st);
                 free(in_child);
                 return true;
             }
@@ -4510,22 +4902,6 @@ static bool licm_try_promote_inv_mem(PirModule *mod, PirFunction *fn, const PirT
                     }
                 }
                 if (!all_preds_accounted) continue;
-            }
-
-            /* If ptr was an un-hoisted loop-internal const ptr_add(inv_base, imm), materialize
-             * a preheader copy so preheader load & sunk exit store have SSA-valid dominance. */
-            PirOperand pre_ptr = ptr;
-            if (ptr_pa_def != NULL) {
-                PirInst pa_copy = *ptr_pa_def;
-                pa_copy.operands = pir_alloc_ops(mod, pa_copy.operand_count);
-                memcpy(pa_copy.operands, ptr_pa_def->operands,
-                       pa_copy.operand_count * sizeof(PirOperand));
-                PirType pty = fn->values.data[ptr.u.val].type;
-                PirValueId pv = pir_fn_new_val(mod, fn, "lprom_pa", pty, pre, PIR_INVALID_ID, 0u);
-                pa_copy.results[0] = pv;
-                licm_insert_before_term(fn, pre, pa_copy);
-                pre_ptr = pir_op_val(pv, pty);
-                st = &fn->insts.data[st_id];
             }
 
             /* Try to forward an existing store in preheader to ptr (zero speculation & saves a load!). */
@@ -4558,16 +4934,27 @@ static bool licm_try_promote_inv_mem(PirModule *mod, PirFunction *fn, const PirT
             }
             bool st_guaranteed = licm_store_guaranteed_on_entry(mod, fn, cfg, lp, pre, sb, sj, in_child);
 
-            /* Otherwise emit a preheader load if proven safe to dereference. */
             if (!has_init) {
                 bool deref_safe = st_guaranteed ||
                                   licm_ptr_is_deref_safe(mod, fn, target, cfg, dom, lp, lp->header,
                                                          ptr, ssz, st->align);
                 if (!deref_safe) continue;
                 /* If st is not guaranteed to execute on entry and ptr was not written in preheader,
-                 * do not speculatively sink the store to unique_exit (could write on 0 trips / rodata). */
-                if (!st_guaranteed) can_sink_this = false;
+                 * only sink the store to unique_exit when ptr is a writable, non-escaping,
+                 * in-bounds, aligned local stack alloca (storing back the loaded value on 0 trips
+                 * is race-free and fault-free). */
+                if (!st_guaranteed && !ptr_non_esc_writable) can_sink_this = false;
+            }
 
+            /* Materialize any un-hoisted loop-internal CONST/ADDR/const-ptr_add chain for ptr
+             * in the preheader so preheader load & sunk exit store have SSA-valid dominance. */
+            PirOperand pre_ptr = op_is_invariant(fn, lp, ptr)
+                               ? ptr
+                               : licm_materialize_in_preheader(mod, fn, lp, pre, ptr, 0u, NULL, 0u);
+            st = &fn->insts.data[st_id];
+
+            /* Otherwise emit a preheader load. */
+            if (!has_init) {
                 PirType load_ty = st->ty;
                 PirValueId lv = pir_fn_new_val(mod, fn, "lprom_init", load_ty, pre, PIR_INVALID_ID, 0u);
                 PirInst lins = pir_make_inst(PIR_OP_LOAD, load_ty, st->src_line, st->loc_idx);
@@ -4620,8 +5007,7 @@ static bool licm_try_promote_inv_mem(PirModule *mod, PirFunction *fn, const PirT
                     if (i2->op == PIR_OP_LOAD && (i2->flags & PIR_FLAG_VOLATILE) == 0u &&
                         pir_type_eq(i2->ty, sty) && !in_child[b2id]) {
                         uint32_t lsz = pir_type_bits(i2->ty, target->ptr_bytes) / 8u;
-                        bool before_st = (b2id == sb) ? (j2 < sj)
-                                                      : (pir_dom_dominates(dom, b2id, sb) && !pir_dom_dominates(dom, sb, b2id));
+                        bool before_st = (b2id == sb) ? (j2 < sj) : !after_st[b2id];
                         if (before_st &&
                             licm_alias_query(mod, fn, non_esc, ptr, ssz, i2->operands[0], lsz,
                                              target->ptr_bytes) == PIR_ALIAS_MUST) {
@@ -4651,9 +5037,6 @@ static bool licm_try_promote_inv_mem(PirModule *mod, PirFunction *fn, const PirT
                 /* Unless ptr is a provably non-escaping local alloca, do not sink the store
                  * past any trapping/call instruction in lp (store must be visible on trap). */
                 if (exit_val_known) {
-                    PirPtrInfo pinfo = pir_alias_decompose(fn, ptr, target->ptr_bytes);
-                    bool ptr_non_esc = (pinfo.kind == PIR_PTR_ALLOCA && non_esc && non_esc->non_esc &&
-                                        pinfo.obj_id < non_esc->cap && non_esc->non_esc[pinfo.obj_id]);
                     if (!ptr_non_esc) {
                         for (uint32_t bi2 = 0u; bi2 < lp->blocks.len && exit_val_known; ++bi2) {
                             PirBlockId b2id = lp->blocks.data[bi2];
@@ -4730,6 +5113,7 @@ static bool licm_try_promote_inv_mem(PirModule *mod, PirFunction *fn, const PirT
         }
     }
 
+    free(after_st);
     free(in_child);
     return promoted;
 }
@@ -5293,6 +5677,9 @@ static bool licm_lc_segment_alias_free(const PirModule *mod, const PirFunction *
                                        PirOperand ref_ptr, uint32_t ref_sz, uint8_t ptr_bytes) {
     const PirBlock *blk = &fn->blocks.data[blk_id];
     if (end_j > blk->insts.len) end_j = blk->insts.len;
+    PirPtrInfo ref_info = pir_alias_decompose(fn, ref_ptr, ptr_bytes);
+    bool ref_non_esc = (ref_info.kind == PIR_PTR_ALLOCA && non_esc && non_esc->non_esc &&
+                        ref_info.obj_id < non_esc->cap && non_esc->non_esc[ref_info.obj_id]);
     for (uint32_t j = start_j; j < end_j; ++j) {
         const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
         if (ins->op == PIR_OP_STORE) {
@@ -5305,7 +5692,11 @@ static bool licm_lc_segment_alias_free(const PirModule *mod, const PirFunction *
             }
         } else if ((pir_inst_effects(mod, fn, ins) &
                     (PIR_EFF_MAY_WRITE_MEM | PIR_EFF_MEM_BARRIER | PIR_EFF_REAL_CALL)) != 0u) {
-            return false;
+            if (!ref_non_esc ||
+                !licm_inst_ignores_alloca(mod, fn, non_esc, ins, ref_info.obj_id,
+                                          ptr_bytes, NULL)) {
+                return false;
+            }
         }
     }
     return true;
@@ -5566,7 +5957,9 @@ static bool licm_try_loop_carried_sr(PirModule *mod, PirFunction *fn, const PirT
                                      uint32_t lidx, bool has_barrier, bool has_call,
                                      const LicmNonEsc *non_esc, bool *rebuilt_needed) {
     PirLoop *lp = &li->loops.data[lidx];
-    if (!target || has_barrier || has_call) return false;
+    if (!target) return false;
+    bool only_non_esc = (has_barrier || has_call);
+    if (only_non_esc && (!non_esc || !non_esc->non_esc)) return false;
     if (lp->blocks.len == 0u || lp->blocks.len > 2u) return false;
 
     PirBlockId h = lp->header;
@@ -5637,6 +6030,13 @@ static bool licm_try_loop_carried_sr(PirModule *mod, PirFunction *fn, const PirT
             if (uses_fp ? (hdr_fp_params >= fp_budget) : (hdr_gp_params >= gp_budget)) continue;
             uint32_t ssz = pir_type_bits(st->ty, ptr_bytes) / 8u;
             if (ssz == 0u) continue;
+            if (only_non_esc) {
+                PirPtrInfo spi = pir_alias_decompose(fn, st->operands[1], ptr_bytes);
+                if (spi.kind != PIR_PTR_ALLOCA || spi.obj_id >= non_esc->cap ||
+                    !non_esc->non_esc[spi.obj_id]) {
+                    continue;
+                }
+            }
 
             LicmLcAddr st_a;
             if (!licm_lc_decompose_ptr(mod, fn, cfg, lp, st->operands[1], ptr_bytes, latch, &st_a)) {
@@ -7111,7 +7511,9 @@ static bool licm_try_loop_carried_load_sr(PirModule *mod, PirFunction *fn,
                                           bool has_barrier, bool has_call,
                                           const LicmNonEsc *non_esc, bool *rebuilt_needed) {
     PirLoop *lp = &li->loops.data[lidx];
-    if (!target || has_barrier || has_call) return false;
+    if (!target) return false;
+    bool only_non_esc = (has_barrier || has_call);
+    if (only_non_esc && (!non_esc || !non_esc->non_esc)) return false;
     if (lp->blocks.len == 0u || lp->blocks.len > 2u) return false;
 
     PirBlockId h = lp->header;
@@ -7200,6 +7602,13 @@ static bool licm_try_loop_carried_load_sr(PirModule *mod, PirFunction *fn,
             }
             uint32_t ssz = pir_type_bits(src->ty, ptr_bytes) / 8u;
             if (ssz < 4u) continue;
+            if (only_non_esc) {
+                PirPtrInfo spi = pir_alias_decompose(fn, src->operands[0], ptr_bytes);
+                if (spi.kind != PIR_PTR_ALLOCA || spi.obj_id >= non_esc->cap ||
+                    !non_esc->non_esc[spi.obj_id]) {
+                    continue;
+                }
+            }
 
             LicmLcAddr src_a;
             if (!licm_lc_decompose_ptr(mod, fn, cfg, lp, src->operands[0], ptr_bytes, latch, &src_a)) {
@@ -7413,7 +7822,7 @@ static bool licm_try_sink_past_inner_loop(const PirModule *mod, PirFunction *fn,
     }
 
     /* Check whether lp has any memory writes / calls (determines if loads can sink). */
-    uint32_t leff = loop_scan_effects(mod, fn, target, lp);
+    uint32_t leff = loop_scan_effects(mod, fn, target, cfg, lp);
     bool lp_readonly = ((leff & (PIR_EFF_MAY_WRITE_MEM | PIR_EFF_MEM_BARRIER | PIR_EFF_REAL_CALL)) == 0u);
 
     /* Walk preheader backwards so sinking a load allows sinking its address calculation too. */
@@ -8132,6 +8541,7 @@ static bool licm_hoist_increases_gp_pressure(const PirFunction *fn, const PirLoo
     uint32_t freed_ops = 0u;
     for (uint32_t k = 0u; k < ins->operand_count; ++k) {
         if (ins->operands[k].kind != PIR_OPER_VAL) continue;
+        if (!op_is_invariant(fn, lp, ins->operands[k])) continue;
         PirValueId v = ins->operands[k].u.val;
         if (v >= fn->values.len) continue;
         if (pir_type_is_float(fn->values.data[v].type) ||
@@ -8188,7 +8598,32 @@ static bool licm_const_only_used_in_cold(const PirFunction *fn, const PirCfg *cf
     return has_cold_use;
 }
 
-static bool licm_block_behind_mid_loop_exit(const PirCfg *cfg, const PirDom *dom,
+static bool licm_block_is_trap_exit(const PirModule *mod, const PirFunction *fn, PirBlockId b) {
+    PirBlockId cur = b;
+    for (uint32_t hop = 0u; hop < 4u && cur < fn->blocks.len; ++hop) {
+        const PirBlock *blk = &fn->blocks.data[cur];
+        if (blk->insts.len == 0u) return false;
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+            if (ins->op == PIR_OP_TRAP || ins->op == PIR_OP_UNREACHABLE) return true;
+            if ((ins->op == PIR_OP_CALL || ins->op == PIR_OP_CALL_INDIRECT ||
+                 ins->op == PIR_OP_TAILCALL || ins->op == PIR_OP_TAILCALL_INDIRECT) &&
+                ins->unwind_lpad_id == 0u && licm_call_is_noreturn(mod, ins)) {
+                return true;
+            }
+        }
+        const PirInst *term = &fn->insts.data[blk->insts.data[blk->insts.len - 1u]];
+        if (term->op == PIR_OP_JMP && term->targets[0].target != cur) {
+            cur = term->targets[0].target;
+            continue;
+        }
+        break;
+    }
+    return false;
+}
+
+static bool licm_block_behind_mid_loop_exit(const PirModule *mod, const PirFunction *fn,
+                                            const PirCfg *cfg, const PirDom *dom,
                                             const PirLoop *lp, PirBlockId b) {
     if (b == lp->header || lp->blocks.len <= 2u) return false;
     PirBlockId cur = dom->idom[b];
@@ -8198,6 +8633,7 @@ static bool licm_block_behind_mid_loop_exit(const PirCfg *cfg, const PirDom *dom
         for (uint32_t si = 0u; si < cfg->succs[cur].len; ++si) {
             PirBlockId dst = cfg->succs[cur].data[si];
             if (dst >= lp->num_blocks || !lp->in_loop[dst]) {
+                if (licm_block_is_trap_exit(mod, fn, dst)) continue;
                 return true;
             }
         }
@@ -10254,11 +10690,13 @@ bool pir_opt_licm_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *targe
         uint32_t *order = licm_sort_loops_innermost(&li);
 
         LicmNonEsc non_esc;
-        non_esc.fn      = fn;
-        non_esc.non_esc = pir_fn_find_nonescaping_allocas(mod, fn, true,
-                                                          licm_nocapture_call_filter,
-                                                          NULL, NULL);
-        non_esc.cap     = fn->insts.len;
+        non_esc.fn          = fn;
+        non_esc.root_alloca = NULL;
+        non_esc.non_esc     = pir_fn_find_nonescaping_allocas(mod, fn, true,
+                                                              licm_nocapture_call_filter,
+                                                              NULL, &non_esc.root_alloca);
+        non_esc.cap         = fn->insts.len;
+        non_esc.val_cap     = fn->values.len;
 
         uint32_t pa_fold_cap = 0u;
         uint8_t *pa_all_fold = licm_build_pa_all_fold(fn, target, &pa_fold_cap);
@@ -10279,7 +10717,7 @@ bool pir_opt_licm_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *targe
                 lp->blocks.data[k] = key;
             }
 
-            uint32_t leff    = loop_scan_effects(mod, fn, target, lp);
+            uint32_t leff    = loop_scan_effects(mod, fn, target, &cfg, lp);
             bool has_barrier = (leff & PIR_EFF_MEM_BARRIER) != 0u;
             bool has_call    = (leff & PIR_EFF_REAL_CALL) != 0u;
             uint32_t addr_hoist_lim = target->caps.addr_hoist_limit;
@@ -10315,7 +10753,7 @@ bool pir_opt_licm_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *targe
                         bool hoisted_gp_inc  = false;
 
                         if ((pir_inst_effects(mod, fn, ins) & PIR_EFF_PURE_HOISTABLE) != 0u &&
-                            all_ops_invariant(fn, lp, ins)) {
+                            licm_all_ops_hoist_inv(mod, fn, lp, ins)) {
                             /* 128-bit vector regs are caller-saved on AAPCS64 and SysV x64, and
                              * trivial constants / symbol addresses / constant-offset ptr_add are
                              * cheaper to fold or rematerialize than to hold in callee-saved regs
@@ -10334,7 +10772,8 @@ bool pir_opt_licm_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *targe
                                                      licm_const_only_used_in_cold(fn, &cfg, &dom, lp,
                                                                                   ins->results[0]) ||
                                                      (pir_type_is_int(ins->ty) &&
-                                                      licm_block_behind_mid_loop_exit(&cfg, &dom, lp, b))));
+                                                      licm_block_behind_mid_loop_exit(mod, fn, &cfg,
+                                                                                      &dom, lp, b))));
                             bool skip_cold_gp = false;
                             if (!b_dom_latches && !skip_cold_const && licm_is_cheap_cold_gp_op(ins)) {
                                 bool is_ic = (ins->op >= PIR_OP_CMP_EQ && ins->op <= PIR_OP_CMP_GE_U);
@@ -10371,7 +10810,8 @@ bool pir_opt_licm_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *targe
                                                           has_barrier, &non_esc, &loop_stores)) {
                             bool is_fp_load = pir_type_is_float(ins->ty) ||
                                               ins->ty.kind == PIR_TYPE_VECTOR;
-                            if (!is_fp_load || fp_load_cap == 0u || fp_pres < fp_load_cap) {
+                            if (!(has_call && ins->ty.kind == PIR_TYPE_VECTOR) &&
+                                (!is_fp_load || fp_load_cap == 0u || fp_pres < fp_load_cap)) {
                                 can_hoist = true;
                                 hoisted_fp_load = is_fp_load;
                                 if (!is_fp_load &&
@@ -10388,22 +10828,37 @@ bool pir_opt_licm_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *targe
                                 j++;
                                 continue;
                             }
-                            /* If hoisting a load whose pointer is an un-hoisted loop-internal
-                             * const ptr_add(inv_base, imm), materialize a preheader ptr_add for it. */
-                            const PirInst *cur_ins = &fn->insts.data[iid];
-                            const PirInst *pa_def = NULL;
-                            if (cur_ins->op == PIR_OP_LOAD &&
-                                licm_op_is_inv_or_inv_const_pa(fn, lp, cur_ins->operands[0], &pa_def) &&
-                                pa_def != NULL) {
-                                PirInst pa_copy = *pa_def;
-                                pa_copy.operands = pir_alloc_ops(mod, pa_copy.operand_count);
-                                memcpy(pa_copy.operands, pa_def->operands,
-                                       pa_copy.operand_count * sizeof(PirOperand));
-                                PirType pty = fn->values.data[cur_ins->operands[0].u.val].type;
-                                PirValueId pv = pir_fn_new_val(mod, fn, "lhoist_pa", pty, pre, PIR_INVALID_ID, 0u);
-                                pa_copy.results[0] = pv;
-                                licm_insert_before_term(fn, pre, pa_copy);
-                                fn->insts.data[iid].operands[0] = pir_op_val(pv, pty);
+                            /* Materialize any un-hoisted loop-internal CONST / non-TLS ADDR /
+                             * const ptr_add operands into `pre` before hoisting `iid` so the
+                             * hoisted instruction has SSA-valid dominance while remaining in-loop
+                             * uses keep their local rematerializable definition. */
+                            uint32_t op_cnt = fn->insts.data[iid].operand_count;
+                            PirOperand mat_orig[8];
+                            PirOperand mat_repl[8];
+                            uint32_t n_mat = 0u;
+                            for (uint32_t k = 0u; k < op_cnt; ++k) {
+                                PirOperand op = fn->insts.data[iid].operands[k];
+                                if (!op_is_invariant(fn, lp, op)) {
+                                    PirOperand mat;
+                                    bool reused = false;
+                                    for (uint32_t m = 0u; m < n_mat; ++m) {
+                                        if (pir_operand_eq_exact(mat_orig[m], op)) {
+                                            mat = mat_repl[m];
+                                            reused = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!reused) {
+                                        mat = licm_materialize_in_preheader(mod, fn, lp, pre, op, 0u,
+                                                                            pa_all_fold, pa_fold_cap);
+                                        if (n_mat < 8u) {
+                                            mat_orig[n_mat] = op;
+                                            mat_repl[n_mat] = mat;
+                                            n_mat++;
+                                        }
+                                    }
+                                    fn->insts.data[iid].operands[k] = mat;
+                                }
                             }
                             hoist_inst(fn, b, j, pre);
                             if (hoisted_fp_load) fp_pres++;
@@ -10455,7 +10910,7 @@ bool pir_opt_licm_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *targe
         if (!rebuilt_needed && !hoisted_any) {
             for (uint32_t oi = 0u; oi < nl && !rebuilt_needed; ++oi) {
                 uint32_t lidx = order[oi];
-                uint32_t leff = loop_scan_effects(mod, fn, target, &li.loops.data[lidx]);
+                uint32_t leff = loop_scan_effects(mod, fn, target, &cfg, &li.loops.data[lidx]);
                 bool has_barrier = (leff & PIR_EFF_MEM_BARRIER) != 0u;
                 bool has_call    = (leff & PIR_EFF_REAL_CALL) != 0u;
                 if (licm_try_hoist_dual_bound_exit(mod, fn, &cfg, &dom,
@@ -10502,6 +10957,7 @@ bool pir_opt_licm_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *targe
 
         PIR_VEC_FREE(&loop_stores);
         free(pa_all_fold);
+        free(non_esc.root_alloca);
         free(non_esc.non_esc);
         free(order);
         pir_loops_destroy(&li);
@@ -10551,7 +11007,7 @@ static bool licm_localize_loop_addrs(PirModule *mod, PirFunction *fn, const PirT
         /* Innermost loops only (no nested loop header strictly inside lp). */
         if (!pir_loop_is_innermost(li, lidx)) continue;
 
-        uint32_t leff = loop_scan_effects(mod, fn, target, lp);
+        uint32_t leff = loop_scan_effects(mod, fn, target, cfg, lp);
         if ((leff & PIR_EFF_REAL_CALL) != 0u) continue;
 
         /* Require an existing unique non-loop preheader jumping unconditionally to header
@@ -10702,7 +11158,7 @@ bool pir_opt_iv_sr_late(PirModule *mod, PirFunction *fn, const PirTargetSpec *ta
         bool rebuilt_needed = false;
         for (uint32_t oi = 0u; oi < nl && !rebuilt_needed; ++oi) {
             uint32_t lidx = order[oi];
-            uint32_t leff = loop_scan_effects(mod, fn, target, &li.loops.data[lidx]);
+            uint32_t leff = loop_scan_effects(mod, fn, target, &cfg, &li.loops.data[lidx]);
             bool has_call = (leff & PIR_EFF_REAL_CALL) != 0u;
             if (licm_try_iv_sr(mod, fn, target, &cfg, &li, lidx, has_call, true, &rebuilt_needed)) {
                 changed = true;

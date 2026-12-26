@@ -156,7 +156,7 @@ static void emit_sp_adjust(MInstVec *out, bool is_sub, uint64_t bytes,
         mop_preg_def(A64_SP), mop_preg_use(A64_SP), mop_preg_use(A64_SCRATCH_GP1)));
 }
 
-static void emit_arm64_cs_saves(MInstVec *out,
+static void emit_arm64_cs_saves(MInstVec *out, MPReg base_reg,
                                 const MPReg *regs, uint32_t n_regs,
                                 const int64_t *pair_off, uint32_t n_pairs,
                                 uint32_t loc) {
@@ -165,17 +165,17 @@ static void emit_arm64_cs_saves(MInstVec *out,
         if (i * 2u + 1u < n_regs) {
             MPReg r1 = regs[i * 2u + 1u];
             MInst stp = minst_make_4(MI_A64_STP, 8u, loc,
-                mop_preg_use(r0), mop_preg_use(r1), mop_preg_use(A64_FP_REG), mop_imm(pair_off[i]));
+                mop_preg_use(r0), mop_preg_use(r1), mop_preg_use(base_reg), mop_imm(pair_off[i]));
             stp.addr_mode = MADDR_OFFSET;
             PIR_VEC_PUSH(out, stp);
         } else {
-            emit_mem_at_base_off(out, false, r0, A64_FP_REG, pair_off[i],
+            emit_mem_at_base_off(out, false, r0, base_reg, pair_off[i],
                                  8u, false, A64_SCRATCH_GP1, loc);
         }
     }
 }
 
-static void emit_arm64_cs_restores(MInstVec *out,
+static void emit_arm64_cs_restores(MInstVec *out, MPReg base_reg,
                                    const MPReg *regs, uint32_t n_regs,
                                    const int64_t *pair_off, uint32_t n_pairs,
                                    uint32_t loc) {
@@ -184,17 +184,17 @@ static void emit_arm64_cs_restores(MInstVec *out,
         if (i * 2u + 1u < n_regs) {
             MPReg r1 = regs[i * 2u + 1u];
             MInst ldp = minst_make_4(MI_A64_LDP, 8u, loc,
-                mop_preg_def(r0), mop_preg_def(r1), mop_preg_use(A64_FP_REG), mop_imm(pair_off[i]));
+                mop_preg_def(r0), mop_preg_def(r1), mop_preg_use(base_reg), mop_imm(pair_off[i]));
             ldp.addr_mode = MADDR_OFFSET;
             PIR_VEC_PUSH(out, ldp);
         } else {
-            emit_mem_at_base_off(out, true, r0, A64_FP_REG, pair_off[i],
+            emit_mem_at_base_off(out, true, r0, base_reg, pair_off[i],
                                  8u, false, A64_SCRATCH_GP1, loc);
         }
     }
 }
 
-static void emit_arm64_prologue(MInstVec *out, const MFunc *mf,
+static void emit_arm64_prologue(MInstVec *out, const MFunc *mf, bool leaf_no_fp,
                                 const MPReg *cs_gp, uint32_t n_cs_gp,
                                 const int64_t *cs_gp_off, uint32_t n_gp_pairs,
                                 const MPReg *cs_fp, uint32_t n_cs_fp,
@@ -203,6 +203,54 @@ static void emit_arm64_prologue(MInstVec *out, const MFunc *mf,
                                 bool need_stack_realign, uint64_t align_req,
                                 uint64_t max_sp_drop, bool save_aligned_base,
                                 int64_t aligned_base_off, uint32_t ploc) {
+    if (leaf_no_fp) {
+        uint64_t fsz = mf->local_frame_size;
+        if (fsz == 0u) return;
+        bool fold_gp_pair = (n_cs_gp >= 2u && fsz <= 496u);
+        bool fold_gp_one  = (n_cs_gp == 1u && fsz <= 240u);
+        bool fold_fp_pair = (n_cs_gp == 0u && n_cs_fp >= 2u && fsz <= 496u);
+        bool fold_fp_one  = (n_cs_gp == 0u && n_cs_fp == 1u && fsz <= 240u);
+        uint32_t gp_start = 0u, fp_start = 0u;
+        if (fold_gp_pair) {
+            MInst stp = minst_make_4(MI_A64_STP, 8u, ploc,
+                mop_preg_use(cs_gp[0]), mop_preg_use(cs_gp[1]),
+                mop_preg_defuse(A64_SP), mop_imm(-(int64_t)fsz));
+            stp.addr_mode = MADDR_PRE_INDEX;
+            PIR_VEC_PUSH(out, stp);
+            gp_start = 1u;
+        } else if (fold_gp_one) {
+            MInst st = minst_make_3(MI_A64_STR, 8u, ploc,
+                mop_preg_use(cs_gp[0]), mop_preg_defuse(A64_SP), mop_imm(-(int64_t)fsz));
+            st.addr_mode = MADDR_PRE_INDEX;
+            PIR_VEC_PUSH(out, st);
+            gp_start = 1u;
+        } else if (fold_fp_pair) {
+            MInst stp = minst_make_4(MI_A64_STP, 8u, ploc,
+                mop_preg_use(cs_fp[0]), mop_preg_use(cs_fp[1]),
+                mop_preg_defuse(A64_SP), mop_imm(-(int64_t)fsz));
+            stp.addr_mode = MADDR_PRE_INDEX;
+            PIR_VEC_PUSH(out, stp);
+            fp_start = 1u;
+        } else if (fold_fp_one) {
+            MInst st = minst_make_3(MI_A64_STR, 8u, ploc,
+                mop_preg_use(cs_fp[0]), mop_preg_defuse(A64_SP), mop_imm(-(int64_t)fsz));
+            st.addr_mode = MADDR_PRE_INDEX;
+            PIR_VEC_PUSH(out, st);
+            fp_start = 1u;
+        } else {
+            emit_sp_adjust(out, true, fsz, 0, ploc);
+        }
+        if (gp_start < n_gp_pairs) {
+            emit_arm64_cs_saves(out, A64_SP, cs_gp + gp_start * 2u, n_cs_gp - gp_start * 2u,
+                                cs_gp_off + gp_start, n_gp_pairs - gp_start, ploc);
+        }
+        if (fp_start < n_fp_pairs) {
+            emit_arm64_cs_saves(out, A64_SP, cs_fp + fp_start * 2u, n_cs_fp - fp_start * 2u,
+                                cs_fp_off + fp_start, n_fp_pairs - fp_start, ploc);
+        }
+        return;
+    }
+
     /* Win64 ARM64 variadic: reserve 64B GP home area directly below caller's stack args
      * so homed x0..x7 at [x29+16..79] are contiguous with caller stack args at [x29+80..]. */
     if (is_win64_va) {
@@ -240,10 +288,10 @@ static void emit_arm64_prologue(MInstVec *out, const MFunc *mf,
     }
 
     /* Save callee-saved GP pairs right below x29 (always within stp range!). */
-    emit_arm64_cs_saves(out, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs, ploc);
+    emit_arm64_cs_saves(out, A64_FP_REG, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs, ploc);
 
     /* Save callee-saved FP pairs (d8..d15, 8 bytes each). */
-    emit_arm64_cs_saves(out, cs_fp, n_cs_fp, cs_fp_off, n_fp_pairs, ploc);
+    emit_arm64_cs_saves(out, A64_FP_REG, cs_fp, n_cs_fp, cs_fp_off, n_fp_pairs, ploc);
 
     /* Win64 ARM64 variadic prologue: home remaining GP arg regs x[va_fixed_gp..7] into [x29+16..79]. */
     if (is_win64_va) {
@@ -2124,38 +2172,82 @@ static void a64_td_invert_cond_br(MInst *ins) {
     else if (ins->op == MI_A64_BCOND) ins->ops[0] = mop_cond(pir_asm_invert_cond(ins->ops[0].u.cond));
 }
 
-/* True if [off, off + w) off x29 lies strictly within non-escaped, direct-FP-only
- * local/spill slots in [-256, 0). Such slots cannot be aliased by arbitrary non-FP/SP pointers. */
-static bool a64_is_private_fp_slot(const uint64_t priv_fp_bytes[4],
-                                   MPReg base, int64_t off, int64_t w) {
-    if (base != A64_FP_REG || w <= 0 || off < -256 || off + w > 0) return false;
-    for (int64_t b = off; b < off + w; ++b) {
-        uint32_t idx = (uint32_t)(-1 - b);
-        if ((priv_fp_bytes[idx >> 6u] & (UINT64_C(1) << (idx & 63u))) == 0u) {
+typedef struct {
+    int64_t lo;
+    int64_t hi;
+} A64PrivRange;
+
+typedef struct {
+    A64PrivRange *ranges;
+    uint32_t      len;
+    bool          sp_based;     /* true: ranges are SP-relative; false: FP-relative */
+    bool          has_fp_frame; /* true: x29 == SP + frame_size when sp_based */
+    int64_t       frame_size;
+} A64PrivSlots;
+
+static int a64_priv_range_cmp(const void *a, const void *b) {
+    const A64PrivRange *ra = (const A64PrivRange *)a;
+    const A64PrivRange *rb = (const A64PrivRange *)b;
+    if (ra->lo < rb->lo) return -1;
+    if (ra->lo > rb->lo) return 1;
+    if (ra->hi < rb->hi) return -1;
+    if (ra->hi > rb->hi) return 1;
+    return 0;
+}
+
+/* True if [off, off + w) off SP/x29 lies strictly within non-escaped, direct-slot-only
+ * local/spill stack slots (never touched by MI_FRAME_ADDR). Such slots cannot be aliased
+ * by arbitrary non-FP/SP pointer registers. */
+static bool a64_is_private_slot(const A64PrivSlots *priv,
+                                MPReg base, int64_t off, int64_t w) {
+    if (!priv || priv->len == 0u || w <= 0) return false;
+    int64_t qlo = 0;
+    if (priv->sp_based) {
+        if (base == A64_SP) {
+            qlo = off;
+        } else if (priv->has_fp_frame && base == A64_FP_REG) {
+            qlo = off + priv->frame_size;
+        } else {
+            return false;
+        }
+    } else {
+        if (priv->has_fp_frame && base == A64_FP_REG) {
+            qlo = off;
+        } else {
             return false;
         }
     }
-    return true;
+    int64_t qhi = qlo + w;
+    uint32_t lo = 0u, hi = priv->len;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1u);
+        if (priv->ranges[mid].hi <= qlo) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo < priv->len && priv->ranges[lo].lo <= qlo && qhi <= priv->ranges[lo].hi;
 }
 
-static bool a64_mem_disjoint(const MFunc *mf, const uint64_t priv_fp_bytes[4],
+static bool a64_mem_disjoint(const A64PrivSlots *priv,
                              bool fixed_sp_frame,
                              MPReg b1, int64_t o1, int64_t w1,
                              MPReg b2, int64_t o2, int64_t w2) {
     if (b1 == b2) {
         return (o1 + w1 <= o2 || o2 + w2 <= o1);
     }
-    if (fixed_sp_frame &&
+    if (fixed_sp_frame && priv && priv->has_fp_frame &&
         ((b1 == A64_FP_REG && b2 == A64_SP) || (b1 == A64_SP && b2 == A64_FP_REG))) {
-        int64_t fo1 = (b1 == A64_SP) ? (o1 - (int64_t)mf->local_frame_size) : o1;
-        int64_t fo2 = (b2 == A64_SP) ? (o2 - (int64_t)mf->local_frame_size) : o2;
+        int64_t fo1 = (b1 == A64_SP) ? (o1 - priv->frame_size) : o1;
+        int64_t fo2 = (b2 == A64_SP) ? (o2 - priv->frame_size) : o2;
         return (fo1 + w1 <= fo2 || fo2 + w2 <= fo1);
     }
-    if (a64_is_private_fp_slot(priv_fp_bytes, b1, o1, w1) &&
+    if (a64_is_private_slot(priv, b1, o1, w1) &&
         b2 != A64_FP_REG && b2 != A64_SP) {
         return true;
     }
-    if (a64_is_private_fp_slot(priv_fp_bytes, b2, o2, w2) &&
+    if (a64_is_private_slot(priv, b2, o2, w2) &&
         b1 != A64_FP_REG && b1 != A64_SP) {
         return true;
     }
@@ -2699,7 +2791,7 @@ static void a64_tail_merge_trampolines(MFunc *mf, uint32_t prologue_blk, bool ha
     free(remap);
 }
 
-static void emit_arm64_epilogue(MInstVec *out, const MFunc *mf,
+static void emit_arm64_epilogue(MInstVec *out, const MFunc *mf, bool leaf_no_fp,
                                 const MPReg *cs_gp, uint32_t n_cs_gp,
                                 const int64_t *cs_gp_off, uint32_t n_gp_pairs,
                                 const MPReg *cs_fp, uint32_t n_cs_fp,
@@ -2707,14 +2799,59 @@ static void emit_arm64_epilogue(MInstVec *out, const MFunc *mf,
                                 const A64LazyCsrPlan *lazy_plan, bool with_lazy,
                                 bool need_stack_realign, bool is_win64_va,
                                 uint32_t loc) {
+    if (leaf_no_fp) {
+        uint64_t fsz = mf->local_frame_size;
+        if (fsz == 0u) return;
+        bool fold_gp_pair = (n_cs_gp >= 2u && fsz <= 496u);
+        bool fold_gp_one  = (n_cs_gp == 1u && fsz <= 240u);
+        bool fold_fp_pair = (n_cs_gp == 0u && n_cs_fp >= 2u && fsz <= 496u);
+        bool fold_fp_one  = (n_cs_gp == 0u && n_cs_fp == 1u && fsz <= 240u);
+        uint32_t gp_start = (fold_gp_pair || fold_gp_one) ? 1u : 0u;
+        uint32_t fp_start = (fold_fp_pair || fold_fp_one) ? 1u : 0u;
+        if (fp_start < n_fp_pairs) {
+            emit_arm64_cs_restores(out, A64_SP, cs_fp + fp_start * 2u, n_cs_fp - fp_start * 2u,
+                                   cs_fp_off + fp_start, n_fp_pairs - fp_start, loc);
+        }
+        if (gp_start < n_gp_pairs) {
+            emit_arm64_cs_restores(out, A64_SP, cs_gp + gp_start * 2u, n_cs_gp - gp_start * 2u,
+                                   cs_gp_off + gp_start, n_gp_pairs - gp_start, loc);
+        }
+        if (fold_gp_pair) {
+            MInst ldp = minst_make_4(MI_A64_LDP, 8u, loc,
+                mop_preg_def(cs_gp[0]), mop_preg_def(cs_gp[1]),
+                mop_preg_defuse(A64_SP), mop_imm((int64_t)fsz));
+            ldp.addr_mode = MADDR_POST_INDEX;
+            PIR_VEC_PUSH(out, ldp);
+        } else if (fold_gp_one) {
+            MInst ld = minst_make_3(MI_A64_LDR, 8u, loc,
+                mop_preg_def(cs_gp[0]), mop_preg_defuse(A64_SP), mop_imm((int64_t)fsz));
+            ld.addr_mode = MADDR_POST_INDEX;
+            PIR_VEC_PUSH(out, ld);
+        } else if (fold_fp_pair) {
+            MInst ldp = minst_make_4(MI_A64_LDP, 8u, loc,
+                mop_preg_def(cs_fp[0]), mop_preg_def(cs_fp[1]),
+                mop_preg_defuse(A64_SP), mop_imm((int64_t)fsz));
+            ldp.addr_mode = MADDR_POST_INDEX;
+            PIR_VEC_PUSH(out, ldp);
+        } else if (fold_fp_one) {
+            MInst ld = minst_make_3(MI_A64_LDR, 8u, loc,
+                mop_preg_def(cs_fp[0]), mop_preg_defuse(A64_SP), mop_imm((int64_t)fsz));
+            ld.addr_mode = MADDR_POST_INDEX;
+            PIR_VEC_PUSH(out, ld);
+        } else {
+            emit_sp_adjust(out, false, fsz, 0, loc);
+        }
+        return;
+    }
+
     if (with_lazy && lazy_plan && lazy_plan->active) {
-        emit_arm64_cs_restores(out, lazy_plan->lazy_fp, lazy_plan->n_lazy_fp,
+        emit_arm64_cs_restores(out, A64_FP_REG, lazy_plan->lazy_fp, lazy_plan->n_lazy_fp,
                                lazy_plan->lazy_fp_off, lazy_plan->n_lazy_fp_pairs, loc);
-        emit_arm64_cs_restores(out, lazy_plan->lazy_gp, lazy_plan->n_lazy_gp,
+        emit_arm64_cs_restores(out, A64_FP_REG, lazy_plan->lazy_gp, lazy_plan->n_lazy_gp,
                                lazy_plan->lazy_gp_off, lazy_plan->n_lazy_gp_pairs, loc);
     }
-    emit_arm64_cs_restores(out, cs_fp, n_cs_fp, cs_fp_off, n_fp_pairs, loc);
-    emit_arm64_cs_restores(out, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs, loc);
+    emit_arm64_cs_restores(out, A64_FP_REG, cs_fp, n_cs_fp, cs_fp_off, n_fp_pairs, loc);
+    emit_arm64_cs_restores(out, A64_FP_REG, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs, loc);
     if (mf->local_frame_size > 0u || mf->has_alloca_dyn || need_stack_realign) {
         MInst rst_sp = minst_make_1(MI_A64_MOV_SP, 8u, loc, mop_preg_use(A64_FP_REG));
         rst_sp.aux_id   = 1u;
@@ -2868,43 +3005,103 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                                     : ((max_sp_drop >= 4096u)  ? 2 : 0);
     }
 
-    /* Pure zero-frame leaf omission: when a function has no debug metadata, no calls,
-     * no callee-saved regs, no local stack slots, no dynamic alloca, is non-variadic,
-     * and never touches x29/stack args, omit the frame pointer push/pop completely. */
+    /* Leaf frame-pointer omission:
+     *   - zero_frame_leaf: pure leaf with no CSRs, no stack slots, no inargs -> zero prologue/epilogue.
+     *   - leaf_no_fp: leaf function (no calls, no stack probes, no dynamic alloca/realign,
+     *     non-variadic, no debug/unwind table) that omits x29/x30 and addresses CSRs, local
+     *     slots, and incoming stack args directly off SP. */
     bool has_dbg = (mf->pir_fn && mf->pir_fn->dbg_id != PIR_INVALID_ID);
-    bool omit_leaf_fp = (!has_dbg && n_cs_gp == 0u && n_cs_fp == 0u &&
-                         mf->local_frame_size == 0u && !mf->has_alloca_dyn &&
-                         !mf->is_variadic && !is_linux_va && !is_win64_va &&
-                         mf->slots.len == 0u && mf->max_out_args_bytes == 0u);
-    if (omit_leaf_fp) {
-        for (uint32_t b = 0u; b < mf->blocks.len && omit_leaf_fp; ++b) {
+    bool is_pure_leaf = (!has_dbg && !need_stack_realign && probe_mode == 0 &&
+                         !mf->has_alloca_dyn && !mf->is_variadic && !is_linux_va && !is_win64_va &&
+                         !mf->has_returns_twice_call && mf->max_out_args_bytes == 0u);
+    bool has_inarg   = false;
+    bool has_tail_br = false;
+    if (is_pure_leaf) {
+        for (uint32_t b = 0u; b < mf->blocks.len && is_pure_leaf; ++b) {
             const MBlock *blk = &mf->blocks.data[b];
-            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            for (uint32_t j = 0u; j < blk->insts.len && is_pure_leaf; ++j) {
                 const MInst *ins = &blk->insts.data[j];
                 if (ins->is_call || ins->op == MI_A64_BL || ins->op == MI_A64_BLR ||
-                    ins->op == MI_A64_TLS_ADDR || ins->op == MI_LOAD_INARG ||
-                    ins->op == MI_STORE_OUTARG || ins->op == MI_FRAME_ADDR ||
-                    ins->op == MI_LOAD_SLOT || ins->op == MI_STORE_SLOT ||
-                    ins->op == MI_VA_START || ins->op == MI_A64_MOV_SP) {
-                    omit_leaf_fp = false;
+                    ins->op == MI_A64_TLS_ADDR || ins->op == MI_STORE_OUTARG ||
+                    ins->op == MI_VA_START || ins->op == MI_A64_MOV_SP ||
+                    ins->op == MI_CALL_ADJ_DOWN || ins->op == MI_CALL_ADJ_UP) {
+                    is_pure_leaf = false;
                     break;
+                }
+                if (ins->op == MI_LOAD_INARG) has_inarg = true;
+                if (ins->op == MI_A64_TAIL_BR) has_tail_br = true;
+                for (uint8_t k = 0u; k < ins->op_count; ++k) {
+                    const MOperand *op = &ins->ops[k];
+                    if (op->kind != MOP_PREG) continue;
+                    MPReg p = op->u.preg;
+                    if (p == A64_FP_REG || p == A64_LR_REG) {
+                        is_pure_leaf = false;
+                        break;
+                    }
+                    if (p == A64_SP &&
+                        (op->is_def || a64_sw_op_uses_sp_at(ins, k) ||
+                         ((ins->op == MI_A64_LDP || ins->op == MI_A64_STP) && k == 2u))) {
+                        is_pure_leaf = false;
+                        break;
+                    }
                 }
             }
         }
     }
-    mf->omit_fp = omit_leaf_fp;
+    bool zero_frame_leaf = (is_pure_leaf && n_cs_gp == 0u && n_cs_fp == 0u &&
+                            mf->local_frame_size == 0u && mf->slots.len == 0u && !has_inarg);
+    bool leaf_no_fp = zero_frame_leaf;
+    if (!zero_frame_leaf && is_pure_leaf && mf->dbg_vars.len == 0u &&
+        mf->target->caps.unwind_model != PIR_UNWIND_TABLE) {
+        /* Test positive SP-relative layout: CSRs at [sp, #0..], then small slots, then large slots. */
+        uint64_t sp_cur = ((uint64_t)n_gp_pairs + (uint64_t)n_fp_pairs) * 16u;
+        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+            for (uint32_t i = 0u; i < mf->slots.len; ++i) {
+                const MStackSlot *sl = &mf->slots.data[i];
+                uint64_t sz = sl->size > 0u ? sl->size : 1u;
+                if ((pass == 0u) != (sz <= 64u)) continue;
+                uint64_t al = sl->align > 0u ? (uint64_t)sl->align : 1u;
+                sp_cur = pir_frame_align_up_u64(sp_cur, al) + sz;
+            }
+        }
+        uint64_t new_fsz = pir_frame_align_up_u64(sp_cur, 16u);
+        uint64_t probe_thresh = is_darwin ? 16384u : 4096u;
+        if (new_fsz < probe_thresh && (!has_tail_br || a64_is_addsub_uimm(new_fsz))) {
+            leaf_no_fp = true;
+            uint64_t cpos = 0u;
+            for (uint32_t i = 0u; i < n_gp_pairs; ++i) {
+                cs_gp_off[i] = (int64_t)cpos;
+                cpos += 16u;
+            }
+            for (uint32_t i = 0u; i < n_fp_pairs; ++i) {
+                cs_fp_off[i] = (int64_t)cpos;
+                cpos += 16u;
+            }
+            for (uint32_t pass = 0u; pass < 2u; ++pass) {
+                for (uint32_t i = 0u; i < mf->slots.len; ++i) {
+                    MStackSlot *sl = &mf->slots.data[i];
+                    uint64_t sz = sl->size > 0u ? sl->size : 1u;
+                    if ((pass == 0u) != (sz <= 64u)) continue;
+                    uint64_t al = sl->align > 0u ? (uint64_t)sl->align : 1u;
+                    cpos = pir_frame_align_up_u64(cpos, al);
+                    sl->fp_offset = (int64_t)cpos;
+                    cpos += sz;
+                }
+            }
+            mf->local_frame_size = new_fsz;
+            if (new_fsz == 0u) zero_frame_leaf = true;
+        }
+    }
+    mf->omit_fp = leaf_no_fp;
 
-    uint32_t prologue_blk = 0u, first_early_blk = UINT32_MAX;
-    (void)a64_try_shrink_wrap(mf, omit_leaf_fp, has_dbg,
-                              need_stack_realign, probe_mode,
-                              is_linux_va, is_win64_va,
-                              &prologue_blk, &first_early_blk);
-
-    /* Cold-block full-frame shrink-wrapping when hot CFG is frame-free and all
-     * calls/frame accesses/CSRs live inside isolated cold sink blocks. */
+    /* Try cold-block full-frame shrink-wrapping BEFORE entry-guard shrink-wrapping:
+     * when the entire hot CFG is frame-free and all calls/frame accesses/CSRs live inside
+     * isolated cold sink blocks, cold-sink SW eliminates the prologue on EVERY hot path
+     * (instead of entry-guard SW grabbing a single early return and forcing a frame on
+     * the main hot path). */
     A64ColdSinkPlan cold_plan;
     memset(&cold_plan, 0, sizeof(cold_plan));
-    if (!omit_leaf_fp && prologue_blk == 0u && !has_dbg && mf->dbg_vars.len == 0u &&
+    if (!zero_frame_leaf && !has_dbg && mf->dbg_vars.len == 0u &&
         mf->target->caps.unwind_model != PIR_UNWIND_TABLE &&
         !need_stack_realign && probe_mode == 0 &&
         !mf->is_variadic && !is_linux_va && !is_win64_va &&
@@ -2920,7 +3117,8 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
             memset(&tb, 0, sizeof(tb));
             tb.id    = tbid;
             tb.label = "sw_cold_prol";
-            emit_arm64_prologue(&tb.insts, mf, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs,
+            emit_arm64_prologue(&tb.insts, mf, leaf_no_fp,
+                                cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs,
                                 cs_fp, n_cs_fp, cs_fp_off, n_fp_pairs,
                                 probe_mode, is_linux_va, is_win64_va,
                                 need_stack_realign, align_req, max_sp_drop,
@@ -2958,10 +3156,19 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
         }
     }
 
+    uint32_t prologue_blk = 0u, first_early_blk = UINT32_MAX;
+    if (!cold_plan.active) {
+        (void)a64_try_shrink_wrap(mf, zero_frame_leaf, has_dbg,
+                                  need_stack_realign, probe_mode,
+                                  is_linux_va, is_win64_va,
+                                  &prologue_blk, &first_early_blk);
+    }
+
     /* Partial / lazy CSR shrink-wrapping when full-frame shrink-wrap did not apply. */
     A64LazyCsrPlan lazy_plan;
     memset(&lazy_plan, 0, sizeof(lazy_plan));
-    if (!omit_leaf_fp && !cold_plan.active && prologue_blk == 0u && !has_dbg && mf->dbg_vars.len == 0u &&
+    if (!zero_frame_leaf && !leaf_no_fp && !cold_plan.active && prologue_blk == 0u &&
+        !has_dbg && mf->dbg_vars.len == 0u &&
         !need_stack_realign && !mf->is_variadic && !is_linux_va && !is_win64_va &&
         !mf->has_alloca_dyn && !mf->has_returns_twice_call &&
         (n_cs_gp + n_cs_fp) >= 2u &&
@@ -3007,9 +3214,9 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
             memset(&tb, 0, sizeof(tb));
             tb.id    = tbid;
             tb.label = "sw_lazy_save";
-            emit_arm64_cs_saves(&tb.insts, lazy_plan.lazy_gp, lazy_plan.n_lazy_gp,
+            emit_arm64_cs_saves(&tb.insts, A64_FP_REG, lazy_plan.lazy_gp, lazy_plan.n_lazy_gp,
                                 lazy_plan.lazy_gp_off, lazy_plan.n_lazy_gp_pairs, 0u);
-            emit_arm64_cs_saves(&tb.insts, lazy_plan.lazy_fp, lazy_plan.n_lazy_fp,
+            emit_arm64_cs_saves(&tb.insts, A64_FP_REG, lazy_plan.lazy_fp, lazy_plan.n_lazy_fp,
                                 lazy_plan.lazy_fp_off, lazy_plan.n_lazy_fp_pairs, 0u);
             PIR_VEC_PUSH(&tb.insts, minst_make_1(MI_A64_B, 0u, 0u, mop_block(v)));
             PIR_VEC_PUSH(&mf->blocks, tb);
@@ -3045,17 +3252,16 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
         }
     }
 
-    /* Track non-escaped, direct-FP-only stack slots (spill slots & non-addr-taken locals)
-     * so post-RA ldp/stp pairing can safely reorder them across unrelated heap/pointer ops. */
+    /* Track non-escaped, direct-slot-only stack slots (spill slots & non-addr-taken locals)
+     * so post-RA ldp/stp pairing can safely reorder them across unrelated heap/pointer ops
+     * for both x29-relative and sp-relative addressing. */
     uint8_t *slot_priv = NULL;
-    if (!omit_leaf_fp && mf->slots.len > 0u) {
+    if (!zero_frame_leaf && mf->slots.len > 0u) {
         slot_priv = (uint8_t *)calloc(mf->slots.len, sizeof(uint8_t));
         if (!slot_priv) abort();
         for (uint32_t i = 0u; i < mf->slots.len; ++i) {
             const MStackSlot *sl = &mf->slots.data[i];
-            int64_t sz = (int64_t)(sl->size > 0u ? sl->size : 1u);
-            if ((!need_stack_realign || sl->align <= 16u) &&
-                sl->fp_offset >= -256 && sl->fp_offset + sz <= 0) {
+            if (!need_stack_realign || sl->align <= 16u) {
                 slot_priv[i] = 1u;
             }
         }
@@ -3068,9 +3274,9 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
     uint32_t orig_nblks = mf->blocks.len;
     uint32_t shared_epi_eager_blk = UINT32_MAX;
     uint32_t shared_epi_lazy_blk  = UINT32_MAX;
-    if (!omit_leaf_fp) {
+    if (!zero_frame_leaf) {
         MInstVec tmp_epi = {0};
-        emit_arm64_epilogue(&tmp_epi, mf, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs,
+        emit_arm64_epilogue(&tmp_epi, mf, leaf_no_fp, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs,
                             cs_fp, n_cs_fp, cs_fp_off, n_fp_pairs,
                             &lazy_plan, false, need_stack_realign, is_win64_va, 0u);
         uint32_t epi_len_eager = tmp_epi.len;
@@ -3079,7 +3285,7 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
         uint32_t epi_len_lazy = 0u;
         if (lazy_plan.active) {
             MInstVec tmp_lepi = {0};
-            emit_arm64_epilogue(&tmp_lepi, mf, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs,
+            emit_arm64_epilogue(&tmp_lepi, mf, leaf_no_fp, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs,
                                 cs_fp, n_cs_fp, cs_fp_off, n_fp_pairs,
                                 &lazy_plan, true, need_stack_realign, is_win64_va, 0u);
             epi_len_lazy = tmp_lepi.len;
@@ -3108,25 +3314,25 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
         }
     }
 
-    /* 3. Rewrite every block: prepend prologue in prologue_blk (unless leaf-omitted),
+    /* 3. Rewrite every block: prepend prologue in prologue_blk (unless zero-frame leaf),
      *    expand pseudo-ops, expand epilogue before RET/TAIL (except in early_ret blocks). */
     for (uint32_t b = 0u; b < orig_nblks; ++b) {
         MBlock *blk = &mf->blocks.data[b];
         MInstVec out = {0};
 
-        if ((b == prologue_blk && !omit_leaf_fp && !cold_plan.active) ||
+        if ((b == prologue_blk && !zero_frame_leaf && !cold_plan.active) ||
             (cold_plan.active && b < cold_plan.orig_nblks && cold_plan.blk_prepend[b])) {
             uint32_t ploc = 0u;
-            emit_arm64_prologue(&out, mf, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs,
+            emit_arm64_prologue(&out, mf, leaf_no_fp, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs,
                                 cs_fp, n_cs_fp, cs_fp_off, n_fp_pairs,
                                 probe_mode, is_linux_va, is_win64_va,
                                 need_stack_realign, align_req, max_sp_drop,
                                 slot_base_via_spill, aligned_base_off, ploc);
         }
         if (lazy_plan.active && b < lazy_plan.orig_nblks && lazy_plan.blk_prepend[b]) {
-            emit_arm64_cs_saves(&out, lazy_plan.lazy_gp, lazy_plan.n_lazy_gp,
+            emit_arm64_cs_saves(&out, A64_FP_REG, lazy_plan.lazy_gp, lazy_plan.n_lazy_gp,
                                 lazy_plan.lazy_gp_off, lazy_plan.n_lazy_gp_pairs, 0u);
-            emit_arm64_cs_saves(&out, lazy_plan.lazy_fp, lazy_plan.n_lazy_fp,
+            emit_arm64_cs_saves(&out, A64_FP_REG, lazy_plan.lazy_fp, lazy_plan.n_lazy_fp,
                                 lazy_plan.lazy_fp_off, lazy_plan.n_lazy_fp_pairs, 0u);
         }
 
@@ -3160,8 +3366,8 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                                          8u, false, dst, loc);
                     emit_add_signed_off_inplace(&out, dst, off, loc);
                 } else {
-                    MPReg base = is_al_slot ? A64_SP : A64_FP_REG;
-                    if (!need_stack_realign && !mf->has_alloca_dyn &&
+                    MPReg base = (leaf_no_fp || is_al_slot) ? A64_SP : A64_FP_REG;
+                    if (!leaf_no_fp && !need_stack_realign && !mf->has_alloca_dyn &&
                         !a64_is_addsub_signed_imm(off)) {
                         int64_t sp_off = (int64_t)mf->local_frame_size + off;
                         if (sp_off >= 0 && a64_is_addsub_uimm((uint64_t)sp_off)) {
@@ -3178,7 +3384,8 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                 MPReg dst = ins.ops[0].u.preg;
                 uint32_t sid = ins.ops[1].u.slot_id;
                 int64_t extra = (ins.op_count >= 3u) ? ins.ops[2].u.imm : 0;
-                int64_t off = mf->slots.data[sid].fp_offset + extra;
+                int64_t raw_off = mf->slots.data[sid].fp_offset + extra;
+                int64_t off = raw_off;
                 bool is_al_slot = (need_stack_realign && mf->slots.data[sid].align > 16u);
                 if (is_al_slot && slot_base_via_spill) {
                     if (slot_priv && sid < mf->slots.len) slot_priv[sid] = 0u;
@@ -3196,8 +3403,9 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                                              ins.is_signed, base_r, loc);
                     }
                 } else {
-                    MPReg base = is_al_slot ? A64_SP : A64_FP_REG;
-                    if (!need_stack_realign && !mf->has_alloca_dyn && !fits_ldr_str_imm(off, ins.width)) {
+                    MPReg base = (leaf_no_fp || is_al_slot) ? A64_SP : A64_FP_REG;
+                    if (!leaf_no_fp && !need_stack_realign && !mf->has_alloca_dyn &&
+                        !fits_ldr_str_imm(off, ins.width)) {
                         int64_t sp_off = (int64_t)mf->local_frame_size + off;
                         if (sp_off >= 0 && fits_ldr_str_imm(sp_off, ins.width)) {
                             base = A64_SP;
@@ -3207,8 +3415,9 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                     if (slot_priv && sid < mf->slots.len) {
                         const MStackSlot *sl = &mf->slots.data[sid];
                         int64_t sz = (int64_t)(sl->size > 0u ? sl->size : 1u);
-                        if (base != A64_FP_REG || !fits_ldr_str_imm(off, ins.width) ||
-                            off < sl->fp_offset || off + (int64_t)ins.width > sl->fp_offset + sz) {
+                        if (!fits_ldr_str_imm(off, ins.width) ||
+                            raw_off < sl->fp_offset ||
+                            raw_off + (int64_t)ins.width > sl->fp_offset + sz) {
                             slot_priv[sid] = 0u;
                         }
                     }
@@ -3222,7 +3431,8 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                 MPReg src = ins.ops[0].u.preg;
                 uint32_t sid = ins.ops[1].u.slot_id;
                 int64_t extra = (ins.op_count >= 3u) ? ins.ops[2].u.imm : 0;
-                int64_t off = mf->slots.data[sid].fp_offset + extra;
+                int64_t raw_off = mf->slots.data[sid].fp_offset + extra;
+                int64_t off = raw_off;
                 bool is_al_slot = (need_stack_realign && mf->slots.data[sid].align > 16u);
                 if (is_al_slot && slot_base_via_spill) {
                     if (slot_priv && sid < mf->slots.len) slot_priv[sid] = 0u;
@@ -3238,8 +3448,9 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                                              false, base_r, loc);
                     }
                 } else {
-                    MPReg base = is_al_slot ? A64_SP : A64_FP_REG;
-                    if (!need_stack_realign && !mf->has_alloca_dyn && !fits_ldr_str_imm(off, ins.width)) {
+                    MPReg base = (leaf_no_fp || is_al_slot) ? A64_SP : A64_FP_REG;
+                    if (!leaf_no_fp && !need_stack_realign && !mf->has_alloca_dyn &&
+                        !fits_ldr_str_imm(off, ins.width)) {
                         int64_t sp_off = (int64_t)mf->local_frame_size + off;
                         if (sp_off >= 0 && fits_ldr_str_imm(sp_off, ins.width)) {
                             base = A64_SP;
@@ -3249,8 +3460,9 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                     if (slot_priv && sid < mf->slots.len) {
                         const MStackSlot *sl = &mf->slots.data[sid];
                         int64_t sz = (int64_t)(sl->size > 0u ? sl->size : 1u);
-                        if (base != A64_FP_REG || !fits_ldr_str_imm(off, ins.width) ||
-                            off < sl->fp_offset || off + (int64_t)ins.width > sl->fp_offset + sz) {
+                        if (!fits_ldr_str_imm(off, ins.width) ||
+                            raw_off < sl->fp_offset ||
+                            raw_off + (int64_t)ins.width > sl->fp_offset + sz) {
                             slot_priv[sid] = 0u;
                         }
                     }
@@ -3262,9 +3474,12 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
             }
             if (ins.op == MI_LOAD_INARG) {
                 MPReg dst = ins.ops[0].u.preg;
-                int64_t off = (is_win64_va ? 80 : 16) + ins.ops[1].u.imm; /* Above saved (x29, x30) [+ 64B Win64 va home] */
+                MPReg base = leaf_no_fp ? A64_SP : A64_FP_REG;
+                int64_t off = leaf_no_fp
+                              ? ((int64_t)mf->local_frame_size + ins.ops[1].u.imm)
+                              : ((is_win64_va ? 80 : 16) + ins.ops[1].u.imm);
                 MPReg scratch = a64_is_fp_preg(dst) ? A64_SCRATCH_GP1 : dst;
-                emit_mem_at_base_off(&out, true, dst, A64_FP_REG, off, ins.width,
+                emit_mem_at_base_off(&out, true, dst, base, off, ins.width,
                                      ins.is_signed, scratch, loc);
                 continue;
             }
@@ -3338,7 +3553,7 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                 continue;
             }
             if (ins.op == MI_A64_RET || ins.op == MI_A64_TAIL_B || ins.op == MI_A64_TAIL_BR) {
-                if (omit_leaf_fp ||
+                if (zero_frame_leaf ||
                     (b >= first_early_blk && b < prologue_blk &&
                      (ins.op == MI_A64_RET || ins.op == MI_A64_TAIL_B)) ||
                     (cold_plan.active && b < cold_plan.orig_nblks && !cold_plan.blk_in_r[b])) {
@@ -3353,7 +3568,7 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                         continue;
                     }
                 }
-                emit_arm64_epilogue(&out, mf, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs,
+                emit_arm64_epilogue(&out, mf, leaf_no_fp, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs,
                                     cs_fp, n_cs_fp, cs_fp_off, n_fp_pairs,
                                     &lazy_plan, need_lazy, need_stack_realign, is_win64_va, loc);
                 PIR_VEC_PUSH(&out, ins);
@@ -3373,7 +3588,7 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
         memset(&eb, 0, sizeof(eb));
         eb.id    = shared_epi_eager_blk;
         eb.label = "epilogue";
-        emit_arm64_epilogue(&eb.insts, mf, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs,
+        emit_arm64_epilogue(&eb.insts, mf, leaf_no_fp, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs,
                             cs_fp, n_cs_fp, cs_fp_off, n_fp_pairs,
                             &lazy_plan, false, need_stack_realign, is_win64_va, 0u);
         PIR_VEC_PUSH(&eb.insts, minst_make(MI_A64_RET, 4u, 0u));
@@ -3384,7 +3599,7 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
         memset(&eb, 0, sizeof(eb));
         eb.id    = shared_epi_lazy_blk;
         eb.label = "epilogue_lazy";
-        emit_arm64_epilogue(&eb.insts, mf, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs,
+        emit_arm64_epilogue(&eb.insts, mf, leaf_no_fp, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs,
                             cs_fp, n_cs_fp, cs_fp_off, n_fp_pairs,
                             &lazy_plan, true, need_stack_realign, is_win64_va, 0u);
         PIR_VEC_PUSH(&eb.insts, minst_make(MI_A64_RET, 4u, 0u));
@@ -3423,23 +3638,52 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                                         (UINT64_C(1) << A64_SCRATCH_FP1) |
                                         (UINT64_C(1) << A64_SCRATCH_FP2);
 
-    uint64_t priv_fp_bytes[4] = { 0u, 0u, 0u, 0u };
+    bool fixed_sp_frame = (!zero_frame_leaf && !need_stack_realign && !mf->has_alloca_dyn);
+    A64PrivSlots priv_slots;
+    memset(&priv_slots, 0, sizeof(priv_slots));
+    priv_slots.sp_based     = fixed_sp_frame;
+    priv_slots.has_fp_frame = (!zero_frame_leaf && !leaf_no_fp);
+    priv_slots.frame_size   = (int64_t)mf->local_frame_size;
     if (slot_priv) {
+        uint32_t n_priv = 0u;
         for (uint32_t i = 0u; i < mf->slots.len; ++i) {
-            if (!slot_priv[i]) continue;
-            const MStackSlot *sl = &mf->slots.data[i];
-            int64_t lo = sl->fp_offset;
-            int64_t hi = lo + (int64_t)(sl->size > 0u ? sl->size : 1u);
-            if (lo < -256 || hi > 0) continue;
-            for (int64_t off_b = lo; off_b < hi; ++off_b) {
-                uint32_t idx = (uint32_t)(-1 - off_b);
-                priv_fp_bytes[idx >> 6u] |= (UINT64_C(1) << (idx & 63u));
+            if (slot_priv[i]) n_priv++;
+        }
+        if (n_priv > 0u && (fixed_sp_frame || priv_slots.has_fp_frame)) {
+            A64PrivRange *rr = (A64PrivRange *)malloc((size_t)n_priv * sizeof(A64PrivRange));
+            if (!rr) abort();
+            uint32_t rc = 0u;
+            for (uint32_t i = 0u; i < mf->slots.len; ++i) {
+                if (!slot_priv[i]) continue;
+                const MStackSlot *sl = &mf->slots.data[i];
+                int64_t sz = (int64_t)(sl->size > 0u ? sl->size : 1u);
+                int64_t lo = fixed_sp_frame
+                             ? (leaf_no_fp ? sl->fp_offset
+                                           : ((int64_t)mf->local_frame_size + sl->fp_offset))
+                             : sl->fp_offset;
+                rr[rc].lo = lo;
+                rr[rc].hi = lo + sz;
+                rc++;
             }
+            if (rc > 1u) {
+                qsort(rr, (size_t)rc, sizeof(A64PrivRange), a64_priv_range_cmp);
+            }
+            uint32_t merged_n = 0u;
+            for (uint32_t i = 0u; i < rc; ++i) {
+                if (merged_n > 0u && rr[merged_n - 1u].hi >= rr[i].lo) {
+                    if (rr[i].hi > rr[merged_n - 1u].hi) {
+                        rr[merged_n - 1u].hi = rr[i].hi;
+                    }
+                } else {
+                    rr[merged_n++] = rr[i];
+                }
+            }
+            priv_slots.ranges = rr;
+            priv_slots.len    = merged_n;
         }
         free(slot_priv);
         slot_priv = NULL;
     }
-    bool fixed_sp_frame = (!omit_leaf_fp && !need_stack_realign && !mf->has_alloca_dyn);
 
     /* Post-RA intra-block peepholes:
      *   1. Drop redundant 64-bit GP / 128-bit FP self-moves & fold zero-imm add/sub.
@@ -3717,7 +3961,7 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                                     break;
                             }
                             if (mid_bar) { span_ok = false; break; }
-                            if (mid_store && !a64_mem_disjoint(mf, priv_fp_bytes, fixed_sp_frame,
+                            if (mid_store && !a64_mem_disjoint(&priv_slots, fixed_sp_frame,
                                                                mid_base, mid_off, mid_w,
                                                                base, o1, step)) {
                                 span_ok = false;
@@ -3947,7 +4191,7 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                                 /* Hoisting load k to j: mid must not read/write r1, nor store to [base, o1]. */
                                 if (rd_r1 || wr_r1) can_hoist_k = false;
                                 if (mid_mem && mid_store) {
-                                    if (!a64_mem_disjoint(mf, priv_fp_bytes, fixed_sp_frame,
+                                    if (!a64_mem_disjoint(&priv_slots, fixed_sp_frame,
                                                           mid_base, mid_off, mid_w,
                                                           base, o1, step)) {
                                         can_hoist_k = false;
@@ -3956,7 +4200,7 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                                 /* Sinking load j to k: mid must not read/write r0, nor store to [base, o0]. */
                                 if (rd_r0 || wr_r0) can_sink_j = false;
                                 if (mid_mem && mid_store) {
-                                    if (!a64_mem_disjoint(mf, priv_fp_bytes, fixed_sp_frame,
+                                    if (!a64_mem_disjoint(&priv_slots, fixed_sp_frame,
                                                           mid_base, mid_off, mid_w,
                                                           base, o0, step)) {
                                         can_sink_j = false;
@@ -3966,7 +4210,7 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                                 /* Sinking store j to k: mid must not overwrite r0, nor touch [base, o0]. */
                                 if (wr_r0) can_sink_j = false;
                                 if (mid_mem) {
-                                    if (!a64_mem_disjoint(mf, priv_fp_bytes, fixed_sp_frame,
+                                    if (!a64_mem_disjoint(&priv_slots, fixed_sp_frame,
                                                           mid_base, mid_off, mid_w,
                                                           base, o0, step)) {
                                         can_sink_j = false;
@@ -3975,7 +4219,7 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                                 /* Hoisting store k to j: mid must not overwrite r1, nor touch [base, o1]. */
                                 if (wr_r1) can_hoist_k = false;
                                 if (mid_mem) {
-                                    if (!a64_mem_disjoint(mf, priv_fp_bytes, fixed_sp_frame,
+                                    if (!a64_mem_disjoint(&priv_slots, fixed_sp_frame,
                                                           mid_base, mid_off, mid_w,
                                                           base, o1, step)) {
                                         can_hoist_k = false;
@@ -4267,6 +4511,7 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
         }
         blk->insts.len = w;
     }
+    free(priv_slots.ranges);
 
     /* Generalized post-RA switch dispatch tail-duplication (BTB specialization). */
     static const PirMirTailDupOps A64_TAIL_DUP_OPS = {
@@ -4286,6 +4531,46 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
 
     /* Deduplicate identical small trampoline/return blocks (<= 3 insts). */
     a64_tail_merge_trampolines(mf, prologue_blk, has_dbg);
+
+    /* Invert fallthrough & loop-latch double branches (`b.cond L_next; b L_other` ->
+     * `b.!cond L_other; b L_next`, and `b.cond L_fwd; b L_back` -> `b.!cond L_back; b L_fwd`)
+     * so fallthrough eliminates `b` and hot multi-block loop latches execute 1 branch per iter. */
+    {
+        uint32_t *blk_redir = NULL;
+        bool     *blk_skip  = NULL;
+        uint32_t *next_live = NULL;
+        pir_asm_build_blk_redir(mf, MI_A64_B, &blk_redir, &blk_skip);
+        pir_asm_build_next_live(mf, blk_redir, &next_live);
+        uint32_t nblks = mf->blocks.len;
+        for (uint32_t b = 0u; b < nblks; ++b) {
+            if (blk_skip && blk_skip[b]) continue;
+            MBlock *blk = &mf->blocks.data[b];
+            uint32_t blen = blk->insts.len;
+            if (blen < 2u) continue;
+            MInst *br_c = &blk->insts.data[blen - 2u];
+            MInst *br_u = &blk->insts.data[blen - 1u];
+            uint32_t tgt_idx = 0u;
+            if (!a64_td_is_cond_br(br_c, &tgt_idx) ||
+                br_u->op != MI_A64_B || br_u->op_count != 1u ||
+                br_u->ops[0].kind != MOP_BLOCK) {
+                continue;
+            }
+            uint32_t raw_t = br_c->ops[tgt_idx].u.block_id;
+            uint32_t raw_f = br_u->ops[0].u.block_id;
+            uint32_t tdst  = (blk_redir && raw_t < nblks) ? blk_redir[raw_t] : raw_t;
+            uint32_t fdst  = (blk_redir && raw_f < nblks) ? blk_redir[raw_f] : raw_f;
+            if (tdst == fdst) continue;
+            uint32_t nl = next_live ? next_live[b] : nblks;
+            if (tdst == nl || (fdst != nl && fdst <= b && tdst > b)) {
+                a64_td_invert_cond_br(br_c);
+                br_c->ops[tgt_idx].u.block_id = raw_f;
+                br_u->ops[0].u.block_id       = raw_t;
+            }
+        }
+        free(next_live);
+        free(blk_skip);
+        free(blk_redir);
+    }
 
     return true;
 }

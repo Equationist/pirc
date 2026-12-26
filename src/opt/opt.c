@@ -5753,6 +5753,257 @@ static bool pir_opt_infer_nounwind(PirModule *mod, const PirTargetSpec *target) 
     return any_marked;
 }
 
+static bool opt_is_std_readonly_extern(const PirFunction *fn) {
+    if (!fn || fn->is_defined || fn->is_weak_extern || fn->cc != PIR_CC_C ||
+        fn->is_variadic || !fn->name || fn->cabi_ret.kind != PIR_CABI_RET_NONE ||
+        (fn->attrs & (PIR_FATTR_RETURNS_TWICE | PIR_FATTR_NORETURN)) != 0u) {
+        return false;
+    }
+    const char *nm = fn->name;
+    return strcmp(nm, "strlen") == 0 || strcmp(nm, "strnlen") == 0 ||
+           strcmp(nm, "strcmp") == 0 || strcmp(nm, "strncmp") == 0 ||
+           strcmp(nm, "bcmp") == 0 || strcmp(nm, "memcmp") == 0 ||
+           strcmp(nm, "memchr") == 0 || strcmp(nm, "strchr") == 0 ||
+           strcmp(nm, "strrchr") == 0;
+}
+
+/* Interprocedural optimistic fixed-point readonly inference on LIR.
+ * Stamps PIR_FATTR_READONLY on non-interposable defined functions whose reachable
+ * CFG never writes caller-visible memory (stores and mem ops solely targeting local
+ * allocas are permitted), never executes volatile/atomic/fence/varargs/exception ops,
+ * and only calls readonly/pure callees. Note: pir_inst_effects keeps PIR_EFF_MAY_TRAP
+ * on readonly calls so traps and non-termination remain soundly preserved. */
+static bool pir_opt_infer_readonly(PirModule *mod, const PirTargetSpec *target) {
+    uint32_t nf = mod->funcs.len;
+    if (nf == 0u) return false;
+
+    uint32_t max_blks = 0u;
+    for (uint32_t fi = 0u; fi < nf; ++fi) {
+        if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].blocks.len > max_blks) {
+            max_blks = mod->funcs.data[fi].blocks.len;
+        }
+    }
+    if (max_blks == 0u) return false;
+
+    uint8_t    *cand_ro = (uint8_t *)calloc(nf, 1u);
+    uint8_t    *reach   = (uint8_t *)malloc(max_blks);
+    PirBlockId *queue   = (PirBlockId *)malloc(max_blks * sizeof(PirBlockId));
+    if (!cand_ro || !reach || !queue) {
+        free(cand_ro);
+        free(reach);
+        free(queue);
+        return false;
+    }
+
+    uint8_t ptr_bytes = target ? target->ptr_bytes : 8u;
+    bool fixed_export = (target != NULL &&
+                         (target->os == PIR_OS_BAREMETAL ||
+                          target->os == PIR_OS_MACOS ||
+                          pir_os_is_win_abi(target->os)));
+
+    for (uint32_t fi = 0u; fi < nf; ++fi) {
+        const PirFunction *fn = &mod->funcs.data[fi];
+        if ((fn->attrs & PIR_FATTR_READONLY) != 0u &&
+            (fn->attrs & (PIR_FATTR_RETURNS_TWICE | PIR_FATTR_NORETURN)) == 0u &&
+            fn->cabi_ret.kind == PIR_CABI_RET_NONE) {
+            cand_ro[fi] = 1u;
+            continue;
+        }
+        if (opt_is_std_readonly_extern(fn)) {
+            cand_ro[fi] = 1u;
+            continue;
+        }
+        if (!fn->is_defined || fn->blocks.len == 0u || fn->naked_asm != NULL ||
+            (fn->attrs & (PIR_FATTR_NAKED | PIR_FATTR_RETURNS_TWICE | PIR_FATTR_NORETURN)) != 0u ||
+            fn->cabi_ret.kind != PIR_CABI_RET_NONE ||
+            fn->linkage == PIR_LINK_WEAK) {
+            continue;
+        }
+        bool has_retbuf = false;
+        for (uint32_t pi = 0u; pi < fn->param_count; ++pi) {
+            if (fn->params[pi].abi_kind == PIR_PARAM_RETBUF) {
+                has_retbuf = true;
+                break;
+            }
+        }
+        if (has_retbuf) continue;
+        bool non_interposable = (fn->linkage == PIR_LINK_INTERNAL ||
+                                 fn->linkage == PIR_LINK_HIDDEN ||
+                                 (fixed_export && fn->linkage == PIR_LINK_EXPORT));
+        if (non_interposable) {
+            cand_ro[fi] = 1u;
+        }
+    }
+
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (uint32_t fi = 0u; fi < nf; ++fi) {
+            if (!cand_ro[fi]) continue;
+            const PirFunction *fn = &mod->funcs.data[fi];
+            if (!fn->is_defined) continue;
+            if ((fn->attrs & PIR_FATTR_READONLY) != 0u) continue;
+            if (fn->blocks.len == 0u) {
+                cand_ro[fi] = 0u;
+                changed = true;
+                continue;
+            }
+
+            uint32_t nb = fn->blocks.len;
+            memset(reach, 0, nb);
+            uint32_t qh = 0u, qt = 0u;
+            reach[0] = 1u;
+            queue[qt++] = 0u;
+
+            bool may_write = false;
+            while (qh < qt && !may_write) {
+                PirBlockId bid = queue[qh++];
+                const PirBlock *blk = &fn->blocks.data[bid];
+                for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                    const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+                    if (pir_inst_is_dbg(ins)) continue;
+                    if ((ins->flags & PIR_FLAG_VOLATILE) != 0u) {
+                        may_write = true;
+                        break;
+                    }
+                    if (ins->op == PIR_OP_STORE) {
+                        if (ins->operand_count < 2u) {
+                            may_write = true;
+                            break;
+                        }
+                        PirPtrInfo dpi = pir_alias_decompose(fn, ins->operands[1], ptr_bytes);
+                        if (dpi.kind != PIR_PTR_ALLOCA || dpi.obj_id >= fn->insts.len) {
+                            may_write = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (ins->op == PIR_OP_MEMSET || ins->op == PIR_OP_MEMCPY ||
+                        ins->op == PIR_OP_MEMMOVE) {
+                        if (ins->operand_count < 1u) {
+                            may_write = true;
+                            break;
+                        }
+                        PirPtrInfo dpi = pir_alias_decompose(fn, ins->operands[0], ptr_bytes);
+                        if (dpi.kind != PIR_PTR_ALLOCA || dpi.obj_id >= fn->insts.len) {
+                            may_write = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (ins->op == PIR_OP_CALL || ins->op == PIR_OP_TAILCALL) {
+                        if (ins->unwind_lpad_id != 0u) {
+                            may_write = true;
+                            break;
+                        }
+                        PirStdlibMemKind mk = pir_call_stdlib_mem_kind(mod, ins);
+                        if (mk == PIR_STDLIB_MEM_MEMCMP) {
+                            continue;
+                        }
+                        if (mk == PIR_STDLIB_MEM_MEMCPY || mk == PIR_STDLIB_MEM_MEMMOVE ||
+                            mk == PIR_STDLIB_MEM_MEMSET) {
+                            PirPtrInfo dpi = pir_alias_decompose(fn, ins->operands[1], ptr_bytes);
+                            if (dpi.kind == PIR_PTR_ALLOCA && dpi.obj_id < fn->insts.len) {
+                                continue;
+                            }
+                            may_write = true;
+                            break;
+                        }
+                        if (ins->op == PIR_OP_CALL) {
+                            uint32_t ceff = pir_inst_effects(mod, fn, ins);
+                            if ((ceff & PIR_EFF_PURE_HOISTABLE) != 0u ||
+                                (ceff & (PIR_EFF_MAY_WRITE_MEM | PIR_EFF_MEM_BARRIER)) == 0u) {
+                                continue;
+                            }
+                        }
+                        bool call_ro = false;
+                        bool sig_bad = false;
+                        if (ins->sig_id < mod->sigs.len) {
+                            const PirSigDef *sd = &mod->sigs.data[ins->sig_id];
+                            if (sd->cabi_ret.kind != PIR_CABI_RET_NONE ||
+                                (sd->attrs & (PIR_FATTR_RETURNS_TWICE | PIR_FATTR_NORETURN)) != 0u) {
+                                sig_bad = true;
+                            } else if ((sd->attrs & PIR_FATTR_READONLY) != 0u) {
+                                call_ro = true;
+                            }
+                        }
+                        if (!call_ro && !sig_bad && ins->operand_count >= 1u &&
+                            ins->operands[0].kind == PIR_OPER_SYM &&
+                            ins->operands[0].u.sym.is_func &&
+                            ins->operands[0].u.sym.offset == 0) {
+                            uint32_t cid = pir_mod_find_func(mod, &ins->operands[0]);
+                            if (cid < nf && cand_ro[cid] &&
+                                mod->funcs.data[cid].cabi_ret.kind == PIR_CABI_RET_NONE &&
+                                (mod->funcs.data[cid].attrs &
+                                 (PIR_FATTR_RETURNS_TWICE | PIR_FATTR_NORETURN)) == 0u) {
+                                call_ro = true;
+                            }
+                        }
+                        if (!call_ro) {
+                            may_write = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (ins->op == PIR_OP_CALL_INDIRECT || ins->op == PIR_OP_TAILCALL_INDIRECT) {
+                        bool call_ro = (ins->unwind_lpad_id == 0u &&
+                                        ins->sig_id < mod->sigs.len &&
+                                        mod->sigs.data[ins->sig_id].cabi_ret.kind == PIR_CABI_RET_NONE &&
+                                        (mod->sigs.data[ins->sig_id].attrs & PIR_FATTR_READONLY) != 0u &&
+                                        (mod->sigs.data[ins->sig_id].attrs &
+                                         (PIR_FATTR_RETURNS_TWICE | PIR_FATTR_NORETURN)) == 0u);
+                        if (!call_ro) {
+                            may_write = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (ins->op == PIR_OP_INVOKE || ins->op == PIR_OP_INVOKE_INDIRECT ||
+                        ins->op == PIR_OP_RESUME) {
+                        may_write = true;
+                        break;
+                    }
+                    uint32_t eff = pir_inst_effects(mod, fn, ins);
+                    if ((eff & (PIR_EFF_MAY_WRITE_MEM | PIR_EFF_MEM_BARRIER)) != 0u) {
+                        may_write = true;
+                        break;
+                    }
+                }
+                if (may_write || blk->insts.len == 0u) continue;
+
+                const PirInst *term = &fn->insts.data[blk->insts.data[blk->insts.len - 1u]];
+                uint32_t nt = pir_inst_target_count(term);
+                for (uint32_t t = 0u; t < nt; ++t) {
+                    PirBlockId succ = pir_inst_target_const(term, t)->target;
+                    if (succ < nb && !reach[succ]) {
+                        reach[succ] = 1u;
+                        queue[qt++] = succ;
+                    }
+                }
+            }
+
+            if (may_write) {
+                cand_ro[fi] = 0u;
+                changed = true;
+            }
+        }
+    }
+
+    bool any_marked = false;
+    for (uint32_t fi = 0u; fi < nf; ++fi) {
+        if (cand_ro[fi] && mod->funcs.data[fi].is_defined &&
+            (mod->funcs.data[fi].attrs & PIR_FATTR_READONLY) == 0u) {
+            mod->funcs.data[fi].attrs |= PIR_FATTR_READONLY;
+            any_marked = true;
+        }
+    }
+
+    free(cand_ro);
+    free(reach);
+    free(queue);
+    return any_marked;
+}
+
 /* Verify along all incoming CFG paths that @__pir_exc_head holds %prev_v right before
  * instruction `stop_pos` in block `start_b` (handles both intra-block loads and loads
  * forwarded across predecessors by GVN from an earlier invoke/pop in the same function). */
@@ -7544,6 +7795,9 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
     if (pir_opt_infer_noreturn(mod, opt_target)) {
         pipe_bump_all(&pipe);
     }
+    if (pir_opt_infer_readonly(mod, opt_target)) {
+        pipe_bump_all(&pipe);
+    }
     OPT_TRY(run_simplify_cfg(&pipe, aggressive));
     if (aggressive) OPT_TRY(run_simple(&pipe, pir_opt_norm_mem_ret, NULL));
     if (aggressive) OPT_TRY(run_target(&pipe, pir_opt_promote_readonly_allocas, NULL));
@@ -7590,6 +7844,9 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
         if (pir_opt_infer_noreturn(mod, opt_target)) {
             pipe_bump_all(&pipe);
             OPT_TRY(run_simplify_cfg(&pipe, true));
+        }
+        if (pir_opt_infer_readonly(mod, opt_target)) {
+            pipe_bump_all(&pipe);
         }
         OPT_TRY(run_nounwind_and_dead_setjmp(&pipe, o3));
         /* Bounded O3 post-inline IPA+inline fixpoint (up to 3 rounds, early-exit when idle):
@@ -7767,6 +8024,7 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
                 OPT_TRY(run_gvn(&pipe, true, true));
                 OPT_TRY(run_simplify_cfg(&pipe, true));
                 OPT_TRY(run_gvn(&pipe, true, true));
+                OPT_TRY(run_dse(&pipe, NULL));
                 OPT_TRY(run_dce(&pipe));
             }
         }
