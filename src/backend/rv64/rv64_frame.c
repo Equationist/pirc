@@ -604,14 +604,25 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
         MBlock *blk = &mf->blocks.data[b];
 
-        /* Pass A: Forward tracking of known-sext32 and known-const GP pregs within block. */
-        bool    sext32_known[32];
-        bool    const_known[32];
-        int64_t const_val[32];
+        /* Pass A: Forward tracking of known-sext32, subword ext, and known-const GP pregs within block. */
+        enum {
+            RV64_PA_ZEXT8  = 1u << 0,
+            RV64_PA_ZEXT16 = 1u << 1,
+            RV64_PA_SEXT8  = 1u << 2,
+            RV64_PA_SEXT16 = 1u << 3
+        };
+        bool     sext32_known[32];
+        uint8_t  sub_ext[32];
+        uint32_t last_uld_idx[32];
+        bool     const_known[32];
+        int64_t  const_val[32];
         memset(sext32_known, 0, sizeof(sext32_known));
+        memset(sub_ext, 0, sizeof(sub_ext));
         memset(const_known, 0, sizeof(const_known));
         memset(const_val, 0, sizeof(const_val));
+        for (uint32_t r = 0u; r < 32u; ++r) last_uld_idx[r] = UINT32_MAX;
         sext32_known[0] = true;
+        sub_ext[0]      = (uint8_t)(RV64_PA_ZEXT8 | RV64_PA_ZEXT16 | RV64_PA_SEXT8 | RV64_PA_SEXT16);
         const_known[0]  = true;
         const_val[0]    = 0;
 
@@ -657,6 +668,122 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                 }
             }
 
+            /* Subword extension elision & lhu/lbu + sext -> lh/lb fusion:
+             *   slli tmp, rs, 48/56; ...; srli/srai rd, tmp, 48/56 */
+            if (ins->op == MI_RV32_SLLI && ins->width == 8u && ins->op_count >= 3u &&
+                ins->ops[0].kind == MOP_PREG && ins->ops[1].kind == MOP_PREG &&
+                ins->ops[2].kind == MOP_IMM &&
+                (ins->ops[2].u.imm == 48 || ins->ops[2].u.imm == 56) &&
+                !rv32_is_fp_preg(ins->ops[0].u.preg) && !rv32_is_fp_preg(ins->ops[1].u.preg)) {
+                MPReg tmp_r = ins->ops[0].u.preg;
+                MPReg rs_r  = ins->ops[1].u.preg;
+                int64_t sh  = ins->ops[2].u.imm;
+                uint32_t snum = rv32_reg_num(rs_r) & 31u;
+                uint32_t wlim = (j + 6u < blk->insts.len) ? (j + 6u) : blk->insts.len;
+                bool rs_read_mid = false;
+                for (uint32_t j2 = j + 1u; j2 < wlim; ++j2) {
+                    MInst *i2 = &blk->insts.data[j2];
+                    if (i2->op == MI_NOP) continue;
+                    if (i2->is_call || i2->op == MI_RV32_BCC || i2->op == MI_RV32_J ||
+                        i2->op == MI_RV32_RET || i2->op == MI_RV32_SWITCH_TBL ||
+                        i2->op == MI_RV32_ATOMIC_RMW || i2->op == MI_RV32_ATOMIC_CAS) {
+                        break;
+                    }
+                    if ((i2->op == MI_RV32_SRLI || i2->op == MI_RV32_SRAI) && i2->width == 8u &&
+                        i2->op_count >= 3u &&
+                        i2->ops[0].kind == MOP_PREG && !rv32_is_fp_preg(i2->ops[0].u.preg) &&
+                        i2->ops[1].kind == MOP_PREG && i2->ops[1].u.preg == tmp_r &&
+                        i2->ops[2].kind == MOP_IMM && i2->ops[2].u.imm == sh) {
+                        MPReg rd_r = i2->ops[0].u.preg;
+                        /* Verify tmp_r is dead after i2 (either rd_r == tmp_r or overwritten before read). */
+                        bool tmp_dead = (rd_r == tmp_r);
+                        if (!tmp_dead) {
+                            for (uint32_t k = j2 + 1u; k < blk->insts.len; ++k) {
+                                const MInst *nk = &blk->insts.data[k];
+                                if (nk->op == MI_NOP) continue;
+                                if (nk->is_call || nk->op == MI_RV32_BCC || nk->op == MI_RV32_J ||
+                                    nk->op == MI_RV32_RET || nk->op == MI_RV32_SWITCH_TBL ||
+                                    nk->op == MI_RV32_ATOMIC_RMW || nk->op == MI_RV32_ATOMIC_CAS) break;
+                                bool r_tmp = false, w_tmp = false;
+                                for (uint32_t oi = 0u; oi < nk->op_count; ++oi) {
+                                    if (nk->ops[oi].kind == MOP_PREG && nk->ops[oi].u.preg == tmp_r) {
+                                        if (nk->ops[oi].is_use) r_tmp = true;
+                                        if (nk->ops[oi].is_def) w_tmp = true;
+                                    }
+                                }
+                                if (r_tmp) break;
+                                if (w_tmp) { tmp_dead = true; break; }
+                            }
+                        }
+                        if (tmp_dead) {
+                            uint8_t need_ext = (i2->op == MI_RV32_SRLI)
+                                ? (uint8_t)((sh == 48) ? RV64_PA_ZEXT16 : RV64_PA_ZEXT8)
+                                : (uint8_t)((sh == 48) ? RV64_PA_SEXT16 : RV64_PA_SEXT8);
+                            bool elide = ((sub_ext[snum] & need_ext) != 0u);
+                            if (!elide && i2->op == MI_RV32_SRAI && !rs_read_mid &&
+                                last_uld_idx[snum] != UINT32_MAX) {
+                                MInst *ld = &blk->insts.data[last_uld_idx[snum]];
+                                if (ld->op == MI_RV32_LD && !ld->is_signed &&
+                                    ((sh == 48 && ld->width == 2u) || (sh == 56 && ld->width == 1u))) {
+                                    /* Verify rs_r is dead after i2 so changing lhu->lh cannot affect later uses. */
+                                    bool rs_dead = (rd_r == rs_r) || (tmp_r == rs_r);
+                                    if (!rs_dead) {
+                                        for (uint32_t k = j2 + 1u; k < blk->insts.len; ++k) {
+                                            const MInst *nk = &blk->insts.data[k];
+                                            if (nk->op == MI_NOP) continue;
+                                            if (nk->is_call || nk->op == MI_RV32_BCC || nk->op == MI_RV32_J ||
+                                                nk->op == MI_RV32_RET || nk->op == MI_RV32_SWITCH_TBL ||
+                                                nk->op == MI_RV32_ATOMIC_RMW || nk->op == MI_RV32_ATOMIC_CAS) break;
+                                            bool r_rs = false, w_rs = false;
+                                            for (uint32_t oi = 0u; oi < nk->op_count; ++oi) {
+                                                if (nk->ops[oi].kind == MOP_PREG && nk->ops[oi].u.preg == rs_r) {
+                                                    if (nk->ops[oi].is_use) r_rs = true;
+                                                    if (nk->ops[oi].is_def) w_rs = true;
+                                                }
+                                            }
+                                            if (r_rs) break;
+                                            if (w_rs) { rs_dead = true; break; }
+                                        }
+                                    }
+                                    if (rs_dead) {
+                                        ld->is_signed = true;
+                                        sub_ext[snum] = (ld->width == 1u)
+                                            ? (uint8_t)(RV64_PA_SEXT8 | RV64_PA_SEXT16)
+                                            : (uint8_t)RV64_PA_SEXT16;
+                                        last_uld_idx[snum] = UINT32_MAX;
+                                        elide = true;
+                                    }
+                                }
+                            }
+                            if (elide) {
+                                ins->op = MI_NOP;
+                                if (rd_r == rs_r) {
+                                    i2->op = MI_NOP;
+                                } else {
+                                    i2->op = MI_RV32_MV;
+                                    i2->width = 8u;
+                                    i2->op_count = 2u;
+                                    i2->ops[1] = mop_preg_use(rs_r);
+                                }
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                    bool stop_scan = false;
+                    for (uint32_t oi = 0u; oi < i2->op_count; ++oi) {
+                        if (i2->ops[oi].kind != MOP_PREG) continue;
+                        if (i2->ops[oi].u.preg == tmp_r) { stop_scan = true; break; }
+                        if (i2->ops[oi].u.preg == rs_r) {
+                            if (i2->ops[oi].is_def) { stop_scan = true; break; }
+                            if (i2->ops[oi].is_use) rs_read_mid = true;
+                        }
+                    }
+                    if (stop_scan) break;
+                }
+                if (ins->op == MI_NOP) continue;
+            }
+
             /* Fold LI r, imm; SLLI r, r, sh; SRAI/SRLI r, r, sh (sh=32,48,56) -> LI r, ext(imm). */
             if (ins->op == MI_RV32_LI && j + 2u < blk->insts.len &&
                 ins->ops[0].kind == MOP_PREG && ins->ops[1].kind == MOP_IMM) {
@@ -698,6 +825,14 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                 }
             }
 
+            /* Any read of a GP reg invalidates its pending unsigned-load fusion candidate. */
+            for (uint32_t oi = 0u; oi < ins->op_count; ++oi) {
+                if (ins->ops[oi].kind == MOP_PREG && ins->ops[oi].is_use &&
+                    !rv32_is_fp_preg(ins->ops[oi].u.preg)) {
+                    last_uld_idx[rv32_reg_num(ins->ops[oi].u.preg) & 31u] = UINT32_MAX;
+                }
+            }
+
             /* Update known state for defined registers. */
             if (ins->is_call) {
                 /* Caller-saved regs clobbered (ra, t0..t6, a0..a7). */
@@ -706,6 +841,8 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                         continue;
                     }
                     sext32_known[r] = false;
+                    sub_ext[r]      = 0u;
+                    last_uld_idx[r] = UINT32_MAX;
                     const_known[r]  = false;
                 }
                 continue;
@@ -713,8 +850,11 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
             if (ins->op == MI_RV32_ATOMIC_RMW || ins->op == MI_RV32_ATOMIC_CAS ||
                 ins->op == MI_RV32_SWITCH_TBL) {
                 memset(sext32_known, 0, sizeof(sext32_known));
+                memset(sub_ext, 0, sizeof(sub_ext));
                 memset(const_known, 0, sizeof(const_known));
+                for (uint32_t r = 0u; r < 32u; ++r) last_uld_idx[r] = UINT32_MAX;
                 sext32_known[0] = true;
+                sub_ext[0]      = (uint8_t)(RV64_PA_ZEXT8 | RV64_PA_ZEXT16 | RV64_PA_SEXT8 | RV64_PA_SEXT16);
                 const_known[0]  = true;
                 continue;
             }
@@ -722,6 +862,8 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
             if (ins->op >= MI_VEC_LD && ins->op <= MI_VEC_ABI_COPY) {
                 for (uint32_t sr = 29u; sr <= 31u; ++sr) {
                     sext32_known[sr] = false;
+                    sub_ext[sr]      = 0u;
+                    last_uld_idx[sr] = UINT32_MAX;
                     const_known[sr]  = false;
                 }
             }
@@ -732,6 +874,8 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                  mf->target->arch == PIR_ARCH_LOONGARCH64)) {
                 for (uint32_t sr = 30u; sr <= 31u; ++sr) {
                     sext32_known[sr] = false;
+                    sub_ext[sr]      = 0u;
+                    last_uld_idx[sr] = UINT32_MAX;
                     const_known[sr]  = false;
                 }
             }
@@ -741,6 +885,8 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                 uint32_t dnum = rv32_reg_num(ins->ops[0].u.preg) & 31u;
                 if (dnum != 0u) {
                     bool new_sext = false;
+                    uint8_t new_sub = 0u;
+                    uint32_t new_uld = UINT32_MAX;
                     bool new_c = false;
                     int64_t new_v = 0;
                     switch ((unsigned)ins->op) {
@@ -749,6 +895,10 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                                 new_c = true;
                                 new_v = ins->ops[1].u.imm;
                                 new_sext = (new_v >= INT32_MIN && new_v <= INT32_MAX);
+                                if (new_v >= 0 && new_v <= 255)   new_sub |= RV64_PA_ZEXT8;
+                                if (new_v >= 0 && new_v <= 65535) new_sub |= RV64_PA_ZEXT16;
+                                if (new_v >= INT8_MIN && new_v <= INT8_MAX)   new_sub |= RV64_PA_SEXT8;
+                                if (new_v >= INT16_MIN && new_v <= INT16_MAX) new_sub |= RV64_PA_SEXT16;
                             }
                             break;
                         case MI_RV32_MV:
@@ -756,6 +906,7 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                                 !rv32_is_fp_preg(ins->ops[1].u.preg)) {
                                 uint32_t snum = rv32_reg_num(ins->ops[1].u.preg) & 31u;
                                 new_sext = sext32_known[snum];
+                                new_sub  = sub_ext[snum];
                                 new_c    = const_known[snum];
                                 new_v    = const_val[snum];
                             } else if (ins->op_count == 5u && sext32_known[dnum]) {
@@ -764,9 +915,17 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                                 } else if (ins->ops[1].kind == MOP_IMM) {
                                     int64_t iv = ins->ops[1].u.imm;
                                     new_sext = (iv >= INT32_MIN && iv <= INT32_MAX);
+                                    uint8_t isub = 0u;
+                                    if (iv >= 0 && iv <= 255)   isub |= RV64_PA_ZEXT8;
+                                    if (iv >= 0 && iv <= 65535) isub |= RV64_PA_ZEXT16;
+                                    if (iv >= INT8_MIN && iv <= INT8_MAX)   isub |= RV64_PA_SEXT8;
+                                    if (iv >= INT16_MIN && iv <= INT16_MAX) isub |= RV64_PA_SEXT16;
+                                    new_sub = (uint8_t)(sub_ext[dnum] & isub);
                                 } else if (ins->ops[1].kind == MOP_PREG &&
                                            !rv32_is_fp_preg(ins->ops[1].u.preg)) {
-                                    new_sext = sext32_known[rv32_reg_num(ins->ops[1].u.preg) & 31u];
+                                    uint32_t snum = rv32_reg_num(ins->ops[1].u.preg) & 31u;
+                                    new_sext = sext32_known[snum];
+                                    new_sub  = (uint8_t)(sub_ext[dnum] & sub_ext[snum]);
                                 }
                             }
                             break;
@@ -774,18 +933,72 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                         case MI_RV32_MUL: case MI_RV32_DIV:  case MI_RV32_DIVU:
                         case MI_RV32_REM: case MI_RV32_REMU:
                         case MI_RV32_SLL: case MI_RV32_SLLI:
-                        case MI_RV32_SRL: case MI_RV32_SRLI:
-                        case MI_RV32_SRA: case MI_RV32_SRAI:
+                        case MI_RV32_SRL:
+                        case MI_RV32_SRA:
                             new_sext = (ins->width == 4u);
+                            break;
+                        case MI_RV32_SRLI:
+                            new_sext = (ins->width == 4u);
+                            if (ins->ops[2].kind == MOP_IMM) {
+                                int64_t sh = ins->ops[2].u.imm;
+                                if (ins->width == 8u) {
+                                    if (sh >= 48) new_sub |= RV64_PA_ZEXT16;
+                                    if (sh >= 49) new_sub |= RV64_PA_SEXT16;
+                                    if (sh >= 56) new_sub |= RV64_PA_ZEXT8;
+                                    if (sh >= 57) new_sub |= RV64_PA_SEXT8;
+                                    if (sh >= 33) new_sext = true;
+                                } else if (ins->width == 4u) {
+                                    if (sh >= 16) new_sub |= RV64_PA_ZEXT16;
+                                    if (sh >= 17) new_sub |= RV64_PA_SEXT16;
+                                    if (sh >= 24) new_sub |= RV64_PA_ZEXT8;
+                                    if (sh >= 25) new_sub |= RV64_PA_SEXT8;
+                                }
+                            }
+                            break;
+                        case MI_RV32_SRAI:
+                            new_sext = (ins->width == 4u);
+                            if (ins->ops[2].kind == MOP_IMM) {
+                                int64_t sh = ins->ops[2].u.imm;
+                                if (ins->width == 8u) {
+                                    if (sh >= 32) new_sext = true;
+                                    if (sh >= 48) new_sub |= RV64_PA_SEXT16;
+                                    if (sh >= 56) new_sub |= RV64_PA_SEXT8;
+                                } else if (ins->width == 4u) {
+                                    if (sh >= 16) new_sub |= RV64_PA_SEXT16;
+                                    if (sh >= 24) new_sub |= RV64_PA_SEXT8;
+                                }
+                            }
                             break;
                         case MI_RV32_LD:
                             new_sext = (ins->width < 4u) || (ins->width == 4u && ins->is_signed);
+                            if (ins->width == 1u) {
+                                if (ins->is_signed) {
+                                    new_sub = (uint8_t)(RV64_PA_SEXT8 | RV64_PA_SEXT16);
+                                } else {
+                                    new_sub = (uint8_t)(RV64_PA_ZEXT8 | RV64_PA_ZEXT16 | RV64_PA_SEXT16);
+                                    new_uld = j;
+                                }
+                            } else if (ins->width == 2u) {
+                                if (ins->is_signed) {
+                                    new_sub = (uint8_t)RV64_PA_SEXT16;
+                                } else {
+                                    new_sub = (uint8_t)RV64_PA_ZEXT16;
+                                    new_uld = j;
+                                }
+                            }
                             break;
                         case MI_RV32_ANDI:
                             if (ins->ops[2].kind == MOP_IMM && ins->ops[2].u.imm >= 0) {
+                                int64_t mask = ins->ops[2].u.imm;
                                 new_sext = true;
+                                if (mask <= 0xFFFF) new_sub |= RV64_PA_ZEXT16;
+                                if (mask <= 0x7FFF) new_sub |= RV64_PA_SEXT16;
+                                if (mask <= 0xFF)   new_sub |= RV64_PA_ZEXT8;
+                                if (mask <= 0x7F)   new_sub |= RV64_PA_SEXT8;
                             } else if (ins->ops[1].kind == MOP_PREG && !rv32_is_fp_preg(ins->ops[1].u.preg)) {
-                                new_sext = sext32_known[rv32_reg_num(ins->ops[1].u.preg) & 31u];
+                                uint32_t snum = rv32_reg_num(ins->ops[1].u.preg) & 31u;
+                                new_sext = sext32_known[snum];
+                                new_sub  = sub_ext[snum];
                             }
                             break;
                         case MI_RV32_ORI: case MI_RV32_XORI:
@@ -796,14 +1009,17 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                         case MI_RV32_AND: case MI_RV32_OR: case MI_RV32_XOR:
                             if (ins->ops[1].kind == MOP_PREG && ins->ops[2].kind == MOP_PREG &&
                                 !rv32_is_fp_preg(ins->ops[1].u.preg) && !rv32_is_fp_preg(ins->ops[2].u.preg)) {
-                                new_sext = sext32_known[rv32_reg_num(ins->ops[1].u.preg) & 31u] &&
-                                           sext32_known[rv32_reg_num(ins->ops[2].u.preg) & 31u];
+                                uint32_t s1 = rv32_reg_num(ins->ops[1].u.preg) & 31u;
+                                uint32_t s2 = rv32_reg_num(ins->ops[2].u.preg) & 31u;
+                                new_sext = sext32_known[s1] && sext32_known[s2];
+                                new_sub  = (uint8_t)(sub_ext[s1] & sub_ext[s2]);
                             }
                             break;
                         case MI_RV32_SLT: case MI_RV32_SLTI: case MI_RV32_SLTU: case MI_RV32_SLTIU:
                         case MI_RV32_SEQZ: case MI_RV32_SNEZ:
                         case MI_RV32_FEQ: case MI_RV32_FLT: case MI_RV32_FLE:
                             new_sext = true;
+                            new_sub  = (uint8_t)(RV64_PA_ZEXT8 | RV64_PA_ZEXT16 | RV64_PA_SEXT8 | RV64_PA_SEXT16);
                             break;
                         case MI_RV32_FCVT_W_F: case MI_RV32_FCVT_WU_F:
                             new_sext = (ins->aux_width == 4u);
@@ -816,6 +1032,8 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                             break;
                     }
                     sext32_known[dnum] = new_sext;
+                    sub_ext[dnum]      = new_sub;
+                    last_uld_idx[dnum] = new_uld;
                     const_known[dnum]  = new_c;
                     const_val[dnum]    = new_v;
                 }

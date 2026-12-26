@@ -404,6 +404,167 @@ static void enc_adds_subs_imm32(T2EncCtx *ctx, uint32_t dst, uint32_t src, int32
     }
 }
 
+/* True iff `ins` can be emitted in a flag-setting (S=1) Thumb-2 form setting N=bit31(dst)
+ * and Z=(dst==0) without clobbering r12/scratch regs or using SP/PC. */
+static bool t2_can_emit_setflags_alu(const MInst *ins, MPReg *out_dst, bool *out_grew_to_32) {
+    if (ins->is_call || ins->is_volatile || ins->op_count < 3u) return false;
+    if (ins->ops[0].kind != MOP_PREG || ins->ops[1].kind != MOP_PREG) return false;
+    MPReg dst = ins->ops[0].u.preg;
+    MPReg src = ins->ops[1].u.preg;
+    if (dst >= 16u || dst == T2_SP || dst == T2_PC ||
+        src >= 16u || src == T2_SP || src == T2_PC) {
+        return false;
+    }
+    *out_dst        = dst;
+    *out_grew_to_32 = false;
+
+    switch ((unsigned)ins->op) {
+        case MI_T2_ADDI: {
+            if (ins->aux_id != 0u || ins->ops[2].kind != MOP_IMM) return false;
+            int32_t s32 = (int32_t)ins->ops[2].u.imm;
+            return t2_common_can_emit_adds_subs_imm32(dst, src, s32);
+        }
+        case MI_T2_ADD:
+        case MI_T2_SUB: {
+            if (ins->aux_id == 6u || ins->aux_id == 8u) return false;
+            if (ins->aux_id > 4u &&
+                !(ins->op == MI_T2_SUB && ins->aux_id == 7u && ins->aux_width > 0u)) {
+                return false;
+            }
+            if (ins->ops[2].kind != MOP_PREG) return false;
+            MPReg rhs = ins->ops[2].u.preg;
+            if (rhs >= 16u || rhs == T2_SP || rhs == T2_PC) return false;
+            if (ins->op == MI_T2_ADD && ins->aux_id == 0u &&
+                !(is_lo(gnum(dst)) && is_lo(gnum(src)) && is_lo(gnum(rhs))) &&
+                (dst == src || dst == rhs)) {
+                *out_grew_to_32 = true; /* 16-bit add hi-reg does not set flags; adds.w is 32-bit */
+            }
+            return true;
+        }
+        case MI_T2_AND:
+        case MI_T2_OR:
+        case MI_T2_XOR: {
+            if (ins->aux_id > 4u) return false;
+            if (ins->ops[2].kind != MOP_PREG) return false;
+            MPReg rhs = ins->ops[2].u.preg;
+            if (rhs >= 16u || rhs == T2_SP || rhs == T2_PC) return false;
+            return true;
+        }
+        case MI_T2_ANDI:
+        case MI_T2_ORI:
+        case MI_T2_XORI: {
+            if (ins->ops[2].kind != MOP_IMM) return false;
+            uint32_t imm = (uint32_t)ins->ops[2].u.imm;
+            if (t2_is_mod_imm(imm)) {
+                if (ins->op == MI_T2_ANDI && imm == 0xFFu &&
+                    is_lo(gnum(dst)) && is_lo(gnum(src))) {
+                    *out_grew_to_32 = true; /* uxtb is 16-bit; ands.w #0xff is 32-bit */
+                }
+                return true;
+            }
+            return (ins->op == MI_T2_ANDI && t2_is_mod_imm(~imm));
+        }
+        default:
+            return false;
+    }
+}
+
+static void t2_enc_setflags_alu(T2EncCtx *ctx, const MInst *ins) {
+    uint32_t d = gnum(ins->ops[0].u.preg);
+    uint32_t a = gnum(ins->ops[1].u.preg);
+    switch ((unsigned)ins->op) {
+        case MI_T2_ADDI:
+            enc_adds_subs_imm32(ctx, d, a, (int32_t)ins->ops[2].u.imm);
+            return;
+        case MI_T2_ADD:
+        case MI_T2_SUB: {
+            uint32_t b = gnum(ins->ops[2].u.preg);
+            uint32_t op4 = (ins->op == MI_T2_ADD) ? 0x8u : 0xDu;
+            if (ins->op == MI_T2_SUB && ins->aux_id == 7u && ins->aux_width > 0u) {
+                enc_dp_shifted(ctx, 0xEu, 1u, a, d, b, 0u, ins->aux_width); /* rsbs.w */
+            } else if (ins->aux_id >= 1u && ins->aux_id <= 4u && ins->aux_width > 0u) {
+                enc_dp_shifted(ctx, op4, 1u, a, d, b, ins->aux_id - 1u, ins->aux_width);
+            } else if (is_lo(d) && is_lo(a) && is_lo(b)) {
+                uint16_t hw = (ins->op == MI_T2_ADD) ? 0x1800u : 0x1A00u;
+                emit16(ctx, (uint16_t)(hw | (b << 6u) | (a << 3u) | d));
+            } else {
+                enc_dp_shifted(ctx, op4, 1u, a, d, b, 0u, 0u);
+            }
+            return;
+        }
+        case MI_T2_AND:
+        case MI_T2_OR:
+        case MI_T2_XOR: {
+            uint32_t b = gnum(ins->ops[2].u.preg);
+            bool has_sh = (ins->aux_id >= 1u && ins->aux_id <= 4u && ins->aux_width > 0u);
+            if (ins->op == MI_T2_AND && ins->aux_lane2 == 1u) {
+                if (has_sh) {
+                    enc_dp_shifted(ctx, 0x1u, 1u, a, d, b, ins->aux_id - 1u, ins->aux_width);
+                } else if (d == a && is_lo(d) && is_lo(b)) {
+                    emit16(ctx, (uint16_t)(0x4380u | (b << 3u) | d)); /* bics */
+                } else {
+                    enc_dp_shifted(ctx, 0x1u, 1u, a, d, b, 0u, 0u);   /* bics.w */
+                }
+                return;
+            }
+            uint32_t op4 = (ins->op == MI_T2_AND) ? 0x0u : (ins->op == MI_T2_OR) ? 0x2u : 0x4u;
+            if (has_sh) {
+                enc_dp_shifted(ctx, op4, 1u, a, d, b, ins->aux_id - 1u, ins->aux_width);
+            } else if (is_lo(d) && is_lo(a) && is_lo(b) && (d == a || d == b)) {
+                uint32_t other = (d == a) ? b : a;
+                uint16_t hw = (ins->op == MI_T2_AND) ? 0x4000u
+                            : (ins->op == MI_T2_OR)  ? 0x4300u : 0x4040u;
+                emit16(ctx, (uint16_t)(hw | (other << 3u) | d));
+            } else {
+                enc_dp_shifted(ctx, op4, 1u, a, d, b, 0u, 0u);
+            }
+            return;
+        }
+        case MI_T2_ANDI:
+        case MI_T2_ORI:
+        case MI_T2_XORI: {
+            uint32_t imm = (uint32_t)ins->ops[2].u.imm;
+            uint32_t imm12 = 0u;
+            if (t2_encode_mod_imm(imm, &imm12)) {
+                uint32_t op4 = (ins->op == MI_T2_ANDI) ? 0x0u
+                             : (ins->op == MI_T2_ORI)  ? 0x2u : 0x4u;
+                enc_dp_mod_imm(ctx, op4, 1u, a, d, imm12);
+            } else if (ins->op == MI_T2_ANDI && t2_encode_mod_imm(~imm, &imm12)) {
+                enc_dp_mod_imm(ctx, 0x1u, 1u, a, d, imm12); /* bics.w */
+            }
+            return;
+        }
+        default:
+            return;
+    }
+}
+
+static bool t2_enc_inst_safe_for_shift_scan(const MInst *mid, MPReg d, MPReg s) {
+    if (mid->is_call || mid->is_volatile) return false;
+    switch ((unsigned)mid->op) {
+        case MI_T2_B: case MI_T2_BC: case MI_T2_BCI: case MI_T2_TST_BR:
+        case MI_T2_FBC: case MI_T2_BR_Z: case MI_T2_BR_NZ: case MI_T2_RET:
+        case MI_T2_CALL: case MI_T2_CALL_IND: case MI_T2_TRAP: case MI_T2_SWITCH_TBL:
+        case MI_T2_PUSH: case MI_T2_POP: case MI_T2_DMB:
+        case MI_T2_ATOMIC_LD: case MI_T2_ATOMIC_ST:
+        case MI_T2_ATOMIC_RMW: case MI_T2_ATOMIC_CAS:
+            return false;
+        default:
+            break;
+    }
+    if (t2_common_inst_touches_reg(mid, d)) return false;
+    for (uint8_t k = 0u; k < mid->op_count; ++k) {
+        if (mid->ops[k].kind == MOP_PREG && mid->ops[k].is_def && mid->ops[k].u.preg == s) {
+            return false;
+        }
+    }
+    if ((s == T2_R12 || s == T2_R11 || d == T2_R12 || d == T2_R11) &&
+        !t2_common_preserves_r12(mid)) {
+        return false;
+    }
+    return true;
+}
+
 static void enc_ld_postinc(T2EncCtx *ctx, uint32_t rt, uint32_t rn, int32_t k,
                            uint8_t width, bool is_signed) {
     uint32_t u_bit = (k >= 0) ? 1u : 0u;
@@ -2976,6 +3137,11 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
         uint32_t elide_br_raw     = 0u;
         uint32_t force_wide_idx[2] = { UINT32_MAX, UINT32_MAX };
         uint32_t n_force_wide      = 0u;
+        uint32_t fold_sh_idx       = UINT32_MAX;
+        MPReg    fold_sh_reg       = 0u;
+        MPReg    fold_sh_src       = 0u;
+        uint32_t fold_sh_kind      = 0u;
+        uint8_t  fold_sh_amt       = 0u;
 
         for (uint32_t j = 0u; j < ninst && ok; ++j) {
             if (skip[j]) continue;
@@ -2988,8 +3154,26 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
             uint32_t nxt = j + 1u;
             while (nxt < ninst && skip[nxt]) nxt++;
 
+            /* Complete deferred Peephole 0e shifted-ALU fold (e.g. `mov.w ip, r3, lsl #8;
+             * bic.w sl, sl, #0xff00; orr.w sl, sl, ip` -> `bic.w ...; orr.w sl, sl, r3, lsl #8`). */
+            if (j == fold_sh_idx) {
+                fold_sh_idx = UINT32_MAX;
+                MInst alu2 = *ins;
+                if (alu2.ops[1].u.preg == fold_sh_reg) {
+                    MOperand tmp_op = alu2.ops[2];
+                    alu2.ops[1] = tmp_op;
+                }
+                alu2.ops[2]    = mop_preg_use(fold_sh_src);
+                alu2.aux_id    = fold_sh_kind;
+                alu2.aux_width = fold_sh_amt;
+                ok = encode_inst(ctx, mf, &alu2);
+                if (alu2.ops[0].u.preg == T2_R12) t2_inv_r12(ctx);
+                continue;
+            }
+
             /* Peephole 0a: Dead pure GP def (LI / MOV / EXT whose dst is dead immediately after). */
-            if ((ins->op == MI_T2_LI || ins->op == MI_T2_MOV || ins->op == MI_T2_EXT) &&
+            if (fold_sh_idx == UINT32_MAX &&
+                (ins->op == MI_T2_LI || ins->op == MI_T2_MOV || ins->op == MI_T2_EXT) &&
                 ins->op_count >= 1u && ins->ops[0].kind == MOP_PREG) {
                 MPReg dr = ins->ops[0].u.preg;
                 if (dr < 16u && dr != T2_SP && dr != T2_PC &&
@@ -2999,7 +3183,7 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
             }
 
             /* Peephole 0b: Dead uxtb rd, rs before byte store strb rd, [...] when rd is dead after. */
-            if (elide_br_idx == UINT32_MAX && ins->op == MI_T2_EXT &&
+            if (elide_br_idx == UINT32_MAX && fold_sh_idx == UINT32_MAX && ins->op == MI_T2_EXT &&
                 ins->width == 1u && !ins->is_signed && nxt < ninst &&
                 ins->ops[0].kind == MOP_PREG && ins->ops[1].kind == MOP_PREG) {
                 MPReg d = ins->ops[0].u.preg, s = ins->ops[1].u.preg;
@@ -3020,7 +3204,8 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
             }
 
             /* Peephole 0c: Fold LSLI idx, src, #1..3 into immediately following unshifted LD_IDX/ST_IDX. */
-            if (elide_br_idx == UINT32_MAX && ins->op == MI_T2_SHLI && ins->aux_id == 0u &&
+            if (elide_br_idx == UINT32_MAX && fold_sh_idx == UINT32_MAX &&
+                ins->op == MI_T2_SHLI && ins->aux_id == 0u &&
                 nxt < ninst && ins->ops[0].kind == MOP_PREG && ins->ops[1].kind == MOP_PREG &&
                 ins->ops[2].kind == MOP_IMM) {
                 MPReg d = ins->ops[0].u.preg, s = ins->ops[1].u.preg;
@@ -3047,8 +3232,66 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                 }
             }
 
+            /* Peephole 0e: Fold dead-after-use SHLI/LSRI/ASRI/RORI into an ALU op within 1..2
+             * instructions (e.g. `mov.w ip, r3, lsl #8; bic.w sl, sl, #0xff00; orr.w sl, sl, ip`
+             * -> `bic.w sl, sl, #0xff00; orr.w sl, sl, r3, lsl #8`). */
+            if (elide_br_idx == UINT32_MAX && fold_sh_idx == UINT32_MAX &&
+                ((ins->op == MI_T2_SHLI && ins->aux_id == 0u) ||
+                 (ins->op == MI_T2_LSRI && (ins->aux_id == 0u || ins->aux_id == 1u)) ||
+                 (ins->op == MI_T2_ASRI && ins->aux_id == 0u)) &&
+                nxt < ninst && ins->op_count >= 3u &&
+                ins->ops[0].kind == MOP_PREG && ins->ops[1].kind == MOP_PREG &&
+                ins->ops[2].kind == MOP_IMM) {
+                MPReg d = ins->ops[0].u.preg, s = ins->ops[1].u.preg;
+                uint32_t sh = (uint32_t)ins->ops[2].u.imm & 31u;
+                if (sh >= 1u && sh <= 31u && d < 16u && s < 16u &&
+                    d != T2_SP && d != T2_PC && s != T2_SP && s != T2_PC) {
+                    uint32_t sh_kind = (ins->op == MI_T2_SHLI) ? 1u
+                                     : (ins->op == MI_T2_ASRI) ? 3u
+                                     : (ins->aux_id == 1u)     ? 4u : 2u;
+                    uint32_t scan = nxt;
+                    uint32_t skipped_mid = 0u;
+                    while (scan < ninst) {
+                        if (skip[scan]) { scan++; continue; }
+                        const MInst *cand = &blk->insts.data[scan];
+                        bool is_alu = (cand->op == MI_T2_ADD || cand->op == MI_T2_SUB ||
+                                       cand->op == MI_T2_AND || cand->op == MI_T2_OR ||
+                                       cand->op == MI_T2_XOR);
+                        if (is_alu && cand->aux_id == 0u && cand->op_count == 3u &&
+                            cand->ops[0].kind == MOP_PREG && cand->ops[1].kind == MOP_PREG &&
+                            cand->ops[2].kind == MOP_PREG &&
+                            cand->ops[0].u.preg < 16u && cand->ops[0].u.preg != T2_SP && cand->ops[0].u.preg != T2_PC &&
+                            cand->ops[1].u.preg < 16u && cand->ops[1].u.preg != T2_SP && cand->ops[1].u.preg != T2_PC &&
+                            cand->ops[2].u.preg < 16u && cand->ops[2].u.preg != T2_SP && cand->ops[2].u.preg != T2_PC &&
+                            cand->ops[1].u.preg != cand->ops[2].u.preg &&
+                            ((live_after[scan] & (UINT64_C(1) << d)) == 0u ||
+                             cand->ops[0].u.preg == d)) {
+                            bool comm = (cand->op == MI_T2_ADD || cand->op == MI_T2_OR ||
+                                         cand->op == MI_T2_XOR ||
+                                         (cand->op == MI_T2_AND && cand->aux_lane2 == 0u));
+                            if (cand->ops[2].u.preg == d || (comm && cand->ops[1].u.preg == d)) {
+                                fold_sh_idx  = scan;
+                                fold_sh_reg  = d;
+                                fold_sh_src  = s;
+                                fold_sh_kind = sh_kind;
+                                fold_sh_amt  = (uint8_t)sh;
+                                break;
+                            }
+                        }
+                        if (skipped_mid >= 2u || !t2_enc_inst_safe_for_shift_scan(cand, d, s)) {
+                            break;
+                        }
+                        skipped_mid++;
+                        scan++;
+                    }
+                    if (fold_sh_idx != UINT32_MAX) {
+                        continue;
+                    }
+                }
+            }
+
             /* Peephole 0d: Predicated ALU inside IT block for `<alu> tmp, ...; CMP_SELECT(dr, ..., tmp/dr)`. */
-            if (elide_br_idx == UINT32_MAX && nxt < ninst &&
+            if (elide_br_idx == UINT32_MAX && fold_sh_idx == UINT32_MAX && nxt < ninst &&
                 blk->insts.data[nxt].op == MI_T2_CMP_SELECT &&
                 t2_enc_try_pred_alu_select(ctx, ins, &blk->insts.data[nxt], live_after[nxt])) {
                 skip[nxt] = 1u;
@@ -3108,7 +3351,8 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
             }
 
             /* Peephole A: Pre-increment ADDI rn, rn, #k + LD/ST rd, [rn, #-k] -> post-inc [rn], #k! */
-            if (elide_br_idx == UINT32_MAX && ins->op == MI_T2_ADDI && ins->aux_id == 0u && nxt < ninst &&
+            if (elide_br_idx == UINT32_MAX && fold_sh_idx == UINT32_MAX &&
+                ins->op == MI_T2_ADDI && ins->aux_id == 0u && nxt < ninst &&
                 ins->ops[0].kind == MOP_PREG && ins->ops[1].kind == MOP_PREG &&
                 ins->ops[0].u.preg == ins->ops[1].u.preg) {
                 MPReg rn = ins->ops[0].u.preg;
@@ -3135,7 +3379,7 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
 
             /* Peephole B: Zero-offset LD/ST/VLD/VST + later ADDI rn, rn, #k in same block
              * -> single post-increment instruction! */
-            if (elide_br_idx == UINT32_MAX &&
+            if (elide_br_idx == UINT32_MAX && fold_sh_idx == UINT32_MAX &&
                 (ins->op == MI_T2_LD || ins->op == MI_T2_ST ||
                  ins->op == MI_T2_VLD || ins->op == MI_T2_VST) &&
                 ins->ops[2].u.imm == 0) {
@@ -3180,7 +3424,7 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
             }
 
             /* Peephole B2: Fuse adjacent aligned 32-bit load/store pair into Thumb-2 LDRD / STRD! */
-            if (elide_br_idx == UINT32_MAX && nxt < ninst &&
+            if (elide_br_idx == UINT32_MAX && fold_sh_idx == UINT32_MAX && nxt < ninst &&
                 (ins->op == MI_T2_LD || ins->op == MI_T2_ST)) {
                 bool is_ld = false;
                 MPReg rt = 0u, rt2 = 0u, rn = 0u;
@@ -3201,7 +3445,7 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
 
             /* Peephole C2: Overflow ALU (aux_id==8) or CMP_SET/CMPI_SET whose boolean dst is only
              * consumed by BR_Z/BR_NZ (dead after branch) -> elide ite + mov #1/#0 + cmp #0! */
-            if (elide_br_idx == UINT32_MAX && nxt < ninst &&
+            if (elide_br_idx == UINT32_MAX && fold_sh_idx == UINT32_MAX && nxt < ninst &&
                 (((ins->op == MI_T2_ADD || ins->op == MI_T2_SUB) && ins->aux_id == 8u && ins->op_count == 4u) ||
                  ins->op == MI_T2_CMP_SET || ins->op == MI_T2_CMPI_SET)) {
                 bool is_ovf = (ins->op == MI_T2_ADD || ins->op == MI_T2_SUB);
@@ -3250,14 +3494,15 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                 }
             }
 
-            /* Peephole C: Flag-setting ADDI (adds/subs) + zero-equality branch -> elide cmp #0!
+            /* Peephole C: Flag-setting ALU (adds/subs/ands/bics/orrs/eors) + zero-compare branch ->
+             * elide cmp #0! `cmp rd, #0` always clears V=0 and sets N=bit31(rd), Z=(rd==0), so:
+             *   EQ -> EQ, NE -> NE, LT (N!=0) -> MI (N==1), GE (N==0) -> PL (N==0)
+             * is 100% bit-exact for all 32-bit results including INT32_MIN.
              * Allows up to 2 intervening ALU ops to be promoted to 32-bit S=0 forms so flags survive. */
-            if (elide_br_idx == UINT32_MAX && ins->op == MI_T2_ADDI && ins->aux_id == 0u &&
-                nxt < ninst && ins->ops[0].kind == MOP_PREG && ins->ops[1].kind == MOP_PREG) {
-                MPReg dst = ins->ops[0].u.preg;
-                MPReg src = ins->ops[1].u.preg;
-                int32_t s32 = (int32_t)ins->ops[2].u.imm;
-                if (t2_common_can_emit_adds_subs_imm32(dst, src, s32)) {
+            if (elide_br_idx == UINT32_MAX && fold_sh_idx == UINT32_MAX && nxt < ninst) {
+                MPReg dst = 0u;
+                bool ins_grew_32 = false;
+                if (t2_can_emit_setflags_alu(ins, &dst, &ins_grew_32)) {
                     uint32_t scan = nxt;
                     uint32_t skipped_mid = 0u;
                     uint32_t cand_wide[2] = { UINT32_MAX, UINT32_MAX };
@@ -3279,12 +3524,20 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                         }
                         if (br->op == MI_T2_BCI && br->ops[0].u.preg == dst &&
                             br->ops[1].kind == MOP_IMM && br->ops[1].u.imm == 0 &&
-                            (br->ops[2].u.cond == MCOND_EQ || br->ops[2].u.cond == MCOND_NE) &&
                             br->ops[3].kind == MOP_BLOCK) {
-                            br_match = true;
-                            br_cc    = br->ops[2].u.cond;
-                            t_raw    = br->ops[3].u.block_id;
-                            break;
+                            MCond raw_cc = br->ops[2].u.cond;
+                            if (raw_cc == MCOND_EQ || raw_cc == MCOND_NE) {
+                                br_match = true;
+                                br_cc    = raw_cc;
+                                t_raw    = br->ops[3].u.block_id;
+                                break;
+                            }
+                            if (raw_cc == MCOND_LT || raw_cc == MCOND_GE) {
+                                br_match = true;
+                                br_cc    = (raw_cc == MCOND_LT) ? MCOND_MI : MCOND_PL;
+                                t_raw    = br->ops[3].u.block_id;
+                                break;
+                            }
                         }
                         if (skipped_mid >= 4u) break;
                         if (t2_common_inst_preserves_flags_and_reg(br, dst)) {
@@ -3300,8 +3553,9 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                         }
                         break;
                     }
-                    /* If promoting 1..2 ALU ops to 32-bit, prefer 16-bit cbz/cbnz when already eligible. */
-                    if (br_match && n_cand_wide > 0u && br_is_cbz_kind && is_lo(gnum(dst))) {
+                    /* If promoting ins or 1..2 ALU ops to 32-bit, prefer 16-bit cbz/cbnz when eligible. */
+                    if (br_match && (n_cand_wide > 0u || ins_grew_32) &&
+                        br_is_cbz_kind && is_lo(gnum(dst))) {
                         uint32_t t_blk = redir_blk(ctx, t_raw);
                         uint64_t rem_b = t2_remaining_blk_max_bytes(mf, blk, scan, skip);
                         if (t2_max_fwd_bytes(ctx, mf, b, rem_b, t_blk) <= 128u) {
@@ -3309,7 +3563,7 @@ static bool t2_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                         }
                     }
                     if (br_match) {
-                        enc_adds_subs_imm32(ctx, gnum(dst), gnum(src), s32);
+                        t2_enc_setflags_alu(ctx, ins);
                         if (dst == T2_R12) t2_inv_r12(ctx);
                         elide_br_idx      = scan;
                         elide_br_cc       = br_cc;
