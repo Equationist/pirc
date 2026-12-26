@@ -2053,11 +2053,13 @@ void pir_opt_prune_dead_internal_funcs(PirModule *mod) {
     pir_symmap_destroy(&fn_map);
 }
 
-/* Promote initialized internal .data globals that are never written and never escape
- * (only reached by non-volatile loads and null/equality comparisons through addr/copy/
- * ptr_add/select chains) to PIR_GSEG_RODATA so GVN can fold constant loads and alias
- * analysis can treat them as immutable. */
-static bool pir_opt_promote_readonly_internal_globals(PirModule *mod) {
+/* Promote initialized (and bounded zero-initialized) internal .data/.bss globals
+ * that are never written and never escape (only reached by non-volatile loads and
+ * null/equality comparisons through addr/copy/ptr_add/select chains) to
+ * PIR_GSEG_RODATA so GVN can fold constant loads and alias analysis can treat them
+ * as immutable. */
+static bool pir_opt_promote_readonly_internal_globals(PirModule *mod,
+                                                      const PirTargetSpec *target) {
     uint32_t ng = mod->globals.len;
     if (ng == 0u || mod->module_asms.len > 0u) return false;
 
@@ -2067,25 +2069,33 @@ static bool pir_opt_promote_readonly_internal_globals(PirModule *mod) {
         }
     }
 
+    uint8_t ptr_b = target ? target->ptr_bytes : 8u;
     bool *cand = (bool *)calloc(ng, sizeof(bool));
     if (!cand) abort();
     uint32_t ncand = 0u;
     for (uint32_t gi = 0u; gi < ng; ++gi) {
         const PirGlobal *g = &mod->globals.data[gi];
         if (g->linkage == PIR_LINK_INTERNAL && g->seg == PIR_GSEG_DATA &&
-            !g->is_zeroinit && !g->is_weak_extern && g->addrspace == 0u &&
-            g->section == NULL && g->item_count > 0u) {
-            bool has_reloc = false;
-            for (uint32_t k = 0u; k < g->item_count; ++k) {
-                if (g->items[k].kind == PIR_GITEM_RELOC ||
-                    g->items[k].kind == PIR_GITEM_REL32) {
-                    has_reloc = true;
-                    break;
+            !g->is_weak_extern && g->addrspace == 0u && g->section == NULL) {
+            if (g->is_zeroinit) {
+                uint64_t gsz = pir_global_byte_size(g, ptr_b);
+                if (gsz > 0u && gsz <= 262144u) {
+                    cand[gi] = true;
+                    ncand++;
                 }
-            }
-            if (!has_reloc) {
-                cand[gi] = true;
-                ncand++;
+            } else if (g->item_count > 0u) {
+                bool has_reloc = false;
+                for (uint32_t k = 0u; k < g->item_count; ++k) {
+                    if (g->items[k].kind == PIR_GITEM_RELOC ||
+                        g->items[k].kind == PIR_GITEM_REL32) {
+                        has_reloc = true;
+                        break;
+                    }
+                }
+                if (!has_reloc) {
+                    cand[gi] = true;
+                    ncand++;
+                }
             }
         }
     }
@@ -6389,6 +6399,242 @@ bool pir_opt_promote_const_alloca_dyn(PirModule *mod, PirFunction *fn,
     return changed;
 }
 
+typedef struct {
+    const PirTargetSpec *target;
+    PirInstId           *init_call;
+    PirBlockId          *init_blk;
+    uint32_t            *init_pos;
+    PirOperand          *init_sym;
+    uint32_t            *init_gid;
+    uint32_t            *init_need_align;
+} OptRoAllocaCtx;
+
+static bool opt_ro_alloca_filter(const PirModule *mod, const PirFunction *fn,
+                                 PirBlockId bid, uint32_t inst_pos, PirInstId iid,
+                                 const PirInst *ins, const PirInstId *root_alloca,
+                                 const uint32_t *use_count, bool *non_esc, void *user) {
+    OptRoAllocaCtx *rctx = (OptRoAllocaCtx *)user;
+    uint32_t nvals = fn->values.len;
+    PirOperand dst_op, src_op, len_op;
+    if ((ins->op == PIR_OP_MEMCPY || ins->op == PIR_OP_MEMMOVE) &&
+        (ins->flags & PIR_FLAG_VOLATILE) == 0u && ins->operand_count == 3u) {
+        dst_op = ins->operands[0];
+        src_op = ins->operands[1];
+        len_op = ins->operands[2];
+    } else {
+        PirStdlibMemKind mk = pir_call_stdlib_mem_kind(mod, ins);
+        bool ret_unused = (ins->results[0] == PIR_INVALID_ID ||
+                           (ins->results[0] < nvals && use_count[ins->results[0]] == 0u));
+        if ((mk != PIR_STDLIB_MEM_MEMCPY && mk != PIR_STDLIB_MEM_MEMMOVE) || !ret_unused ||
+            ins->unwind_lpad_id != 0u || ins->operand_count != 4u) {
+            return false;
+        }
+        dst_op = ins->operands[1];
+        src_op = ins->operands[2];
+        len_op = ins->operands[3];
+    }
+    if (dst_op.kind != PIR_OPER_VAL || dst_op.u.val >= nvals) return false;
+    PirInstId dst_a = root_alloca[dst_op.u.val];
+    if (dst_a == PIR_INVALID_ID || fn->insts.data[dst_a].results[0] != dst_op.u.val ||
+        fn->values.data[dst_op.u.val].type.addrspace != 0u) {
+        return false;
+    }
+    uint64_t cpy_len = 0u;
+    PirOperand len_imm;
+    bool has_len = pir_op_const_int_op(fn, len_op, &len_imm) &&
+                   !len_imm.u.imm_int.is_negative &&
+                   len_imm.u.imm_int.hi == 0u;
+    if (has_len) cpy_len = len_imm.u.imm_int.lo;
+    for (int depth = 0; depth < 4 && src_op.kind == PIR_OPER_VAL && src_op.u.val < nvals; ++depth) {
+        PirInstId sdid = fn->values.data[src_op.u.val].def_inst;
+        if (sdid == PIR_INVALID_ID) break;
+        const PirInst *sd = &fn->insts.data[sdid];
+        if ((sd->op == PIR_OP_ADDR || sd->op == PIR_OP_COPY) && sd->operand_count == 1u) {
+            src_op = sd->operands[0];
+            continue;
+        }
+        break;
+    }
+    if (src_op.kind != PIR_OPER_SYM || src_op.u.sym.is_func || src_op.u.sym.offset != 0) {
+        return false;
+    }
+    uint32_t gid = pir_mod_find_global(mod, &src_op);
+    if (gid == PIR_INVALID_ID) return false;
+    const PirGlobal *g = &mod->globals.data[gid];
+    uint8_t ptr_b = rctx->target ? rctx->target->ptr_bytes : 8u;
+    uint64_t gsz = pir_global_byte_size(g, ptr_b);
+    uint64_t asz = fn->insts.data[dst_a].imm_u64;
+    uint32_t aalign = fn->insts.data[dst_a].align ? fn->insts.data[dst_a].align : 1u;
+    uint32_t galign = g->align ? g->align : 1u;
+    bool can_bump_align = (galign < aalign &&
+                           g->linkage == PIR_LINK_INTERNAL &&
+                           g->seg == PIR_GSEG_RODATA &&
+                           g->section == NULL &&
+                           aalign <= 64u &&
+                           (aalign & (aalign - 1u)) == 0u);
+    if (g->seg != PIR_GSEG_RODATA || g->addrspace != 0u ||
+        g->linkage == PIR_LINK_EXTERN || g->linkage == PIR_LINK_WEAK || g->is_weak_extern ||
+        !has_len || asz == 0u || cpy_len != asz || gsz < asz ||
+        (galign < aalign && !can_bump_align)) {
+        return false;
+    }
+    if (!non_esc[dst_a] || rctx->init_call[dst_a] != PIR_INVALID_ID) {
+        non_esc[dst_a] = false;
+        return false;
+    }
+    rctx->init_call[dst_a]       = iid;
+    rctx->init_blk[dst_a]        = bid;
+    rctx->init_pos[dst_a]        = inst_pos;
+    rctx->init_sym[dst_a]        = src_op;
+    rctx->init_gid[dst_a]        = gid;
+    rctx->init_need_align[dst_a] = can_bump_align ? aalign : 0u;
+    return true;
+}
+
+/* Early read-only alloca promotion before mem2reg/SROA expands <= 256B memcpy into
+ * scalar/vector copies: redirects read-only local array copies straight to .rodata. */
+static bool pir_opt_promote_readonly_allocas(PirModule *mod, PirFunction *fn,
+                                             const PirTargetSpec *target) {
+    uint32_t nvals = fn->values.len;
+    uint32_t ninsts = fn->insts.len;
+    if (nvals == 0u || ninsts == 0u || fn->blocks.len == 0u) return false;
+
+    bool has_alloca = false;
+    bool has_mem = false;
+    for (uint32_t b = 0u; b < fn->blocks.len && !(has_alloca && has_mem); ++b) {
+        const PirBlock *blk = &fn->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+            if (ins->op == PIR_OP_ALLOCA_PTR) {
+                has_alloca = true;
+            } else if ((ins->op == PIR_OP_MEMCPY || ins->op == PIR_OP_MEMMOVE) &&
+                       (ins->flags & PIR_FLAG_VOLATILE) == 0u && ins->operand_count == 3u) {
+                has_mem = true;
+            } else if (ins->op == PIR_OP_CALL) {
+                PirStdlibMemKind mk = pir_call_stdlib_mem_kind(mod, ins);
+                if (mk == PIR_STDLIB_MEM_MEMCPY || mk == PIR_STDLIB_MEM_MEMMOVE) {
+                    has_mem = true;
+                }
+            }
+            if (has_alloca && has_mem) break;
+        }
+    }
+    if (!has_alloca || !has_mem) return false;
+
+    PirInstId  *init_call       = (PirInstId *)malloc(ninsts * sizeof(PirInstId));
+    PirBlockId *init_blk        = (PirBlockId *)malloc(ninsts * sizeof(PirBlockId));
+    uint32_t   *init_pos        = (uint32_t *)calloc(ninsts, sizeof(uint32_t));
+    PirOperand *init_sym        = (PirOperand *)calloc(ninsts, sizeof(PirOperand));
+    uint32_t   *init_gid        = (uint32_t *)calloc(ninsts, sizeof(uint32_t));
+    uint32_t   *init_need_align = (uint32_t *)calloc(ninsts, sizeof(uint32_t));
+    if (!init_call || !init_blk || !init_pos || !init_sym || !init_gid || !init_need_align) {
+        abort();
+    }
+    for (uint32_t i = 0u; i < ninsts; ++i) {
+        init_call[i] = PIR_INVALID_ID;
+        init_blk[i]  = PIR_INVALID_ID;
+        init_gid[i]  = PIR_INVALID_ID;
+    }
+
+    OptRoAllocaCtx rctx;
+    rctx.target          = target;
+    rctx.init_call       = init_call;
+    rctx.init_blk        = init_blk;
+    rctx.init_pos        = init_pos;
+    rctx.init_sym        = init_sym;
+    rctx.init_gid        = init_gid;
+    rctx.init_need_align = init_need_align;
+
+    PirInstId *root_alloca = NULL;
+    bool *non_esc = pir_fn_find_nonescaping_allocas(mod, fn, false, opt_ro_alloca_filter,
+                                                    &rctx, &root_alloca);
+
+    bool any_cand = false;
+    for (uint32_t i = 0u; i < ninsts; ++i) {
+        if (non_esc[i] && init_call[i] != PIR_INVALID_ID) { any_cand = true; break; }
+    }
+    bool promoted = false;
+    if (any_cand) {
+        PirCfg cfg;
+        PirDom dom;
+        pir_cfg_build(&cfg, fn);
+        pir_dom_build(&dom, &cfg);
+
+        for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+            const PirBlock *blk = &fn->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+                if (ins->op != PIR_OP_LOAD || ins->operand_count < 1u) continue;
+                PirOperand op = ins->operands[0];
+                if (op.kind != PIR_OPER_VAL || op.u.val >= nvals) continue;
+                PirInstId a = root_alloca[op.u.val];
+                if (a == PIR_INVALID_ID || !non_esc[a] || init_call[a] == PIR_INVALID_ID) continue;
+                if ((ins->flags & PIR_FLAG_VOLATILE) != 0u) {
+                    non_esc[a] = false;
+                    continue;
+                }
+                PirBlockId ib = init_blk[a];
+                if (ib == b) {
+                    if (j <= init_pos[a]) non_esc[a] = false;
+                } else if (!pir_dom_dominates(&dom, ib, b)) {
+                    non_esc[a] = false;
+                }
+            }
+        }
+
+        bool *del_inst = NULL;
+        for (uint32_t i = 0u; i < ninsts; ++i) {
+            if (!non_esc[i] || init_call[i] == PIR_INVALID_ID) continue;
+            if (!del_inst) {
+                del_inst = (bool *)calloc(ninsts, sizeof(bool));
+                if (!del_inst) abort();
+            }
+            if (init_need_align[i] > 0u && init_gid[i] < mod->globals.len) {
+                PirGlobal *mg = &mod->globals.data[init_gid[i]];
+                if (mg->align < init_need_align[i]) mg->align = init_need_align[i];
+            }
+            PirInst *ains = &fn->insts.data[i];
+            ains->op            = PIR_OP_ADDR;
+            ains->ty            = pir_type_scalar(PIR_SCALAR_PTR);
+            ains->flags         = PIR_FLAG_NONE;
+            ains->align         = 0u;
+            ains->imm_u64       = 0u;
+            ains->operands      = pir_alloc_ops(mod, 1u);
+            ains->operands[0]   = init_sym[i];
+            ains->operand_count = 1u;
+            del_inst[init_call[i]] = true;
+        }
+        if (del_inst) {
+            promoted = true;
+            for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+                PirBlock *blk = &fn->blocks.data[b];
+                uint32_t out = 0u;
+                for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                    if (!del_inst[blk->insts.data[j]]) {
+                        blk->insts.data[out++] = blk->insts.data[j];
+                    }
+                }
+                blk->insts.len = out;
+            }
+            free(del_inst);
+            pir_fn_sanitize_dbg_refs(fn);
+        }
+
+        pir_dom_destroy(&dom);
+        pir_cfg_destroy(&cfg);
+    }
+
+    free(non_esc);
+    free(root_alloca);
+    free(init_call);
+    free(init_blk);
+    free(init_pos);
+    free(init_sym);
+    free(init_gid);
+    free(init_need_align);
+    return promoted;
+}
+
 /* Run mem2reg/SROA BEFORE generic small memcpy/memmove/memcmp expansion so
  * padding-aware field-typed SROA handles non-escaping local allocas first without
  * blind word-chunk collisions, then re-run mem2reg only on functions changed by
@@ -7223,6 +7469,7 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
     }
     OPT_TRY(run_simplify_cfg(&pipe, aggressive));
     if (aggressive) OPT_TRY(run_simple(&pipe, pir_opt_norm_mem_ret, NULL));
+    if (aggressive) OPT_TRY(run_target(&pipe, pir_opt_promote_readonly_allocas, NULL));
     if (aggressive) OPT_TRY(run_mem2reg_and_small_mem(&pipe, o3, true));
     else            OPT_TRY(run_mem2reg(&pipe, o3));
     if (aggressive) OPT_TRY(run_target(&pipe, pir_opt_divrem_to_mulsub, NULL));
@@ -7250,8 +7497,9 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
         }
         OPT_TRY(run_simplify_cfg(&pipe, true));
         OPT_TRY(run_simple(&pipe, pir_opt_norm_mem_ret, NULL));
+        OPT_TRY(run_target(&pipe, pir_opt_promote_readonly_allocas, NULL));
         OPT_TRY(run_mem2reg_and_small_mem(&pipe, o3, false));
-        if (pir_opt_promote_readonly_internal_globals(mod)) pipe_bump_all(&pipe);
+        if (pir_opt_promote_readonly_internal_globals(mod, opt_target)) pipe_bump_all(&pipe);
         OPT_TRY(run_gvn_ex(&pipe, true, o3, !(did_inline || did_ipa)));
         /* Re-run mem2reg + GVN when SROA/inlining/IPA freed previously captured
          * local allocas (e.g. Ada/M2 nested static-link capture frames). */
@@ -7278,6 +7526,9 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
                 if (r_ipa) {
                     pipe_bump_all(&pipe);
                     OPT_TRY(verify_after_pass(mod, opt_target, diag, true));
+                    if (pir_opt_promote_readonly_internal_globals(mod, opt_target)) {
+                        pipe_bump_all(&pipe);
+                    }
                     OPT_TRY(run_simplify_cfg(&pipe, true));
                     OPT_TRY(run_gvn_ex(&pipe, true, true, true));
                     OPT_TRY(run_simplify_cfg(&pipe, true));
@@ -7291,7 +7542,11 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
                     pipe_bump_all(&pipe);
                     OPT_TRY(verify_after_pass(mod, opt_target, diag, true));
                     OPT_TRY(run_simplify_cfg(&pipe, true));
+                    OPT_TRY(run_target(&pipe, pir_opt_promote_readonly_allocas, NULL));
                     OPT_TRY(run_mem2reg_and_small_mem(&pipe, true, false));
+                    if (pir_opt_promote_readonly_internal_globals(mod, opt_target)) {
+                        pipe_bump_all(&pipe);
+                    }
                     OPT_TRY(run_gvn(&pipe, true, true));
                     OPT_TRY(run_nounwind_and_dead_setjmp(&pipe, true));
                 }

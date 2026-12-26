@@ -14,6 +14,8 @@
 #     ada_vstring     (Rational Software Corp Vstring dynamic string library, 17 units, 1990)
 #     ada_lparse_gset (Richard Conn Line_Parser 1988 + TI/Booch Ch.15 Set_Package 1985)
 #     ada_occ         (Aerospace Corp 1993 MIL-STD-1750A Object Code Compression)
+#     ada_fft         (USAF Raduenz/Suter/Christensen 1993 Glassman General-N FFT)
+#     ada_matrix      (NADC Roger Lee / Art Adamson 1984-91 MATRIX_PACKAGE)
 
 set -euo pipefail
 
@@ -333,6 +335,163 @@ if want_bench ada_occ; then
         compression_parameters.ads compression_parameters.adb \
         compression_primitives.ads compression_primitives.adb \
         compression_instance.ads compression_instance.adb
+fi
+
+# 10. USAF Raduenz/Suter/Christensen Glassman General-N FFT (ASE2 6728)
+if want_bench ada_fft; then
+    W="$TMP/src_fft"
+    mkdir -p "$W"
+    cat > "$W/complex_pkg.ads" <<'EOF'
+package Complex_Pkg is
+   type Complex is record
+      Re : Float;
+      Im : Float;
+   end record;
+   function Complex_Of (Re, Im : Float) return Complex;
+   function Real_Part (Z : Complex) return Float;
+   function Imag_Part (Z : Complex) return Float;
+   function Conjugate (Z : Complex) return Complex;
+   function "+" (L, R : Complex) return Complex;
+   function "*" (L, R : Complex) return Complex;
+   function "/" (L : Complex; R : Float) return Complex;
+end Complex_Pkg;
+EOF
+    cat > "$W/complex_pkg.adb" <<'EOF'
+package body Complex_Pkg is
+   function Complex_Of (Re, Im : Float) return Complex is
+   begin
+      return (Re => Re, Im => Im);
+   end Complex_Of;
+
+   function Real_Part (Z : Complex) return Float is
+   begin
+      return Z.Re;
+   end Real_Part;
+
+   function Imag_Part (Z : Complex) return Float is
+   begin
+      return Z.Im;
+   end Imag_Part;
+
+   function Conjugate (Z : Complex) return Complex is
+   begin
+      return (Re => Z.Re, Im => -Z.Im);
+   end Conjugate;
+
+   function "+" (L, R : Complex) return Complex is
+   begin
+      return (Re => L.Re + R.Re, Im => L.Im + R.Im);
+   end "+";
+
+   function "*" (L, R : Complex) return Complex is
+   begin
+      return (Re => L.Re * R.Re - L.Im * R.Im,
+              Im => L.Re * R.Im + L.Im * R.Re);
+   end "*";
+
+   function "/" (L : Complex; R : Float) return Complex is
+   begin
+      return (Re => L.Re / R, Im => L.Im / R);
+   end "/";
+end Complex_Pkg;
+EOF
+    cat > "$W/type_package.ads" <<'EOF'
+with Complex_Pkg;
+use Complex_Pkg;
+package Type_Package is
+   type Complex_Vector is array (Integer range <>) of Complex;
+end Type_Package;
+EOF
+    cat > "$W/math_lib.ads" <<'EOF'
+package Math_Lib is
+   function Sin (X : Float) return Float;
+   function Cos (X : Float) return Float;
+end Math_Lib;
+EOF
+    cat > "$W/math_lib.adb" <<'EOF'
+package body Math_Lib is
+   Pi      : constant Long_Float := 3.14159265358979323846;
+   Two_Pi  : constant Long_Float := 6.28318530717958647693;
+   Half_Pi : constant Long_Float := 1.57079632679489661923;
+
+   function Sin (X : Float) return Float is
+      V    : Long_Float := Long_Float(X);
+      Sign : Long_Float := 1.0;
+      X2, Term, Sum : Long_Float;
+   begin
+      while V > Pi loop V := V - Two_Pi; end loop;
+      while V < -Pi loop V := V + Two_Pi; end loop;
+      if V < 0.0 then
+         V := -V;
+         Sign := -1.0;
+      end if;
+      if V > Half_Pi then
+         V := Pi - V;
+      end if;
+      X2 := V * V;
+      Term := V;
+      Sum := V;
+      for K in 1 .. 6 loop
+         Term := -Term * X2 / Long_Float((2 * K) * (2 * K + 1));
+         Sum := Sum + Term;
+      end loop;
+      return Float(Sign * Sum);
+   end Sin;
+
+   function Cos (X : Float) return Float is
+      V    : Long_Float := Long_Float(X);
+      Sign : Long_Float := 1.0;
+      X2, Term, Sum : Long_Float;
+   begin
+      while V > Pi loop V := V - Two_Pi; end loop;
+      while V < -Pi loop V := V + Two_Pi; end loop;
+      if V < 0.0 then
+         V := -V;
+      end if;
+      if V > Half_Pi then
+         V := Pi - V;
+         Sign := -1.0;
+      end if;
+      X2 := V * V;
+      Term := 1.0;
+      Sum := 1.0;
+      for K in 1 .. 6 loop
+         Term := -Term * X2 / Long_Float((2 * K - 1) * (2 * K));
+         Sum := Sum + Term;
+      end loop;
+      return Float(Sign * Sum);
+   end Cos;
+end Math_Lib;
+EOF
+    LC_ALL=C tr -d '\r' < "$UP/ada_fft/fft_spec.a" > "$W/fft_pack.ads"
+    # Spell universal_integer 'Length conversion via Integer for ada-pir
+    LC_ALL=C tr -d '\r' < "$UP/ada_fft/fft_body.a" | \
+        sed "s/float(FFT_Data'length)/float(Integer(FFT_Data'length))/" \
+        > "$W/fft_pack.adb"
+    cp "$SCRIPT_DIR/bench_fft.adb" "$W/bench_fft.adb"
+    run_ada_bench ada_fft "$W" bench_fft.adb \
+        complex_pkg.ads complex_pkg.adb \
+        type_package.ads \
+        math_lib.ads math_lib.adb \
+        fft_pack.ads fft_pack.adb
+fi
+
+# 11. NADC Roger Lee / Art Adamson MATRIX_PACKAGE (SIMTEL20)
+if want_bench ada_matrix; then
+    W="$TMP/src_matrix"
+    mkdir -p "$W"
+    # Normalize two Ada 83 portability idioms without altering algorithm logic:
+    #   1. Explicit Integer range on mixed Integer/universal_integer loop bound (GNAT -gnat83)
+    #   2. Explicit Integer(...) around universal_integer 'Length before Float(...) (ada-pir)
+    LC_ALL=C tr -d '\r' < "$UP/ada_matrix/matrix.ada" | \
+        sed -e "s/for I in P+1..-1 loop/for I in Integer range P+1..-1 loop/" \
+            -e "s/float(A'length(1))/float(Integer(A'length(1)))/" | awk '
+        /^package body MATRIX_PACKAGE/ { body=1 }
+        { if (!body) print > "'"$W"'/matrix_package.ads"; else print > "'"$W"'/matrix_package.adb" }
+    '
+    cp "$SCRIPT_DIR/bench_matrix.adb" "$W/bench_matrix.adb"
+    run_ada_bench ada_matrix "$W" bench_matrix.adb \
+        matrix_package.ads matrix_package.adb
 fi
 
 BASE_ADA="${GNATMAKE:+gnat}"

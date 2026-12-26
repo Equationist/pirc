@@ -10,7 +10,9 @@
 #     f77_shallow (NCAR Shallow-Water 2D PDE), f77_odepack (LLNL DLSODE stiff ODE),
 #     f77_fishpack (NCAR HWSCRT elliptic PDE), f77_lapack (LAPACK Cholesky+LU),
 #     f77_eispack (EISPACK SVD+HQR2), f77_lbfgs (Nocedal L-BFGS),
-#     f77_slatec (SLATEC FNLIB special functions)
+#     f77_slatec (SLATEC FNLIB special functions),
+#     f77_fishpack3d (NCAR HW3CRT/POIS3D 3D elliptic PDE),
+#     f77_linpack_qr (LINPACK Cholesky DPOFA/DPOSL + Householder QR DQRDC/DQRSL)
 #
 # Env knobs:
 #   ARCH=aarch64|x86_64   Target architecture (default: host arch)
@@ -370,6 +372,37 @@ if want_bench f77_slatec; then
         "$SL/dgamma.f" "$SL/d9lgmc.f" "$SL/dgamlm.f" "$SL/dlgams.f" "$SL/dlngam.f" \
         "$SL/derf.f" "$SL/derfc.f" "$SL/dai.f" "$SL/d9aimp.f" "$SL/daie.f" \
         "$SCRIPT_DIR/bench_slatec.f"
+fi
+
+# 16. Netlib FISHPACK 3D (NCAR HW3CRT/POIS3D/POS3D1 direct 3D elliptic PDE solver)
+if want_bench f77_fishpack3d; then
+    FP3="$UP/netlib_fishpack3d"
+    FP="$UP/netlib_fishpack"
+    FF="$UP/netlib_fftpack"
+    FSC="$UP/netlib_fftpack_sc"
+    run_one_f77 f77_fishpack3d \
+        "$FP3/hw3crt.f" "$FP3/pois3d.f" "$FP3/pos3d1.f" \
+        "$FP/pimach.f" \
+        "$FF/rffti.f" "$FF/rffti1.f" "$FF/rfftf.f" "$FF/rfftf1.f" \
+        "$FF/rfftb.f" "$FF/rfftb1.f" \
+        "$FF/radf2.f" "$FF/radf3.f" "$FF/radf4.f" "$FF/radf5.f" "$FF/radfg.f" \
+        "$FF/radb2.f" "$FF/radb3.f" "$FF/radb4.f" "$FF/radb5.f" "$FF/radbg.f" \
+        "$FSC/sint.f" "$FSC/sinti.f" "$FSC/cost.f" "$FSC/costi.f" \
+        "$FSC/sinqf.f" "$FSC/sinqb.f" "$FSC/sinqi.f" \
+        "$FSC/cosqf.f" "$FSC/cosqb.f" "$FSC/cosqi.f" \
+        "$SCRIPT_DIR/fishpack3d_aux_f77.f" \
+        "$SCRIPT_DIR/bench_fishpack3d.f"
+fi
+
+# 17. Netlib LINPACK Cholesky (DPOFA/DPOSL) + Householder QR (DQRDC/DQRSL)
+if want_bench f77_linpack_qr; then
+    B="$UP/netlib_blas"
+    LQ="$UP/netlib_linpack_qr"
+    run_one_f77 f77_linpack_qr \
+        "$B/daxpy.f" "$B/ddot.f" "$B/dscal.f" "$B/dswap.f" \
+        "$SCRIPT_DIR/linpack_qr_aux_f77.f" \
+        "$LQ/dpofa.f" "$LQ/dposl.f" "$LQ/dqrdc.f" "$LQ/dqrsl.f" \
+        "$SCRIPT_DIR/bench_linpack_qr.f"
 fi
 
 BASE_F="${FLANG:+flang}"

@@ -6,12 +6,12 @@
 #   Compares cc-pir/pirc against Clang and GNU GCC on real-world C libraries:
 #     zlib, lz4, monocypher, lua, cblas, yyjson, xxhash, kissfft, libxml2,
 #     bzip2, zstd, pcre2, libbf, stb, sqlite3, brotli, libpng, bearssl,
-#     cmark, libyaml, duktape, qhull, opus
+#     cmark, libyaml, duktape, qhull, opus, zfp, btree, picosat, plutovg, dr_mp3
 #
 # Env knobs:
 #   ARCH=aarch64|x86_64   Target architecture (default: host arch)
 #   OPT=-O2|-O3           Optimization level (default: -O3)
-#   CAPS=...              Optional PIRC --caps profile (e.g., x86-64-v3)
+#   CAPS=...              Optional PIRC --caps profile (e.g., baseline, x86-64-v3)
 #   LTO=0|1               Enable -flto for cc-pir, clang, and gcc (default: 0)
 #   BENCHES=all|...       Space-separated subset (default: all)
 #   OUT_TSV=path          Output TSV file (default: tests/bench_suite/results/mainframe_c_<arch>.tsv)
@@ -218,25 +218,30 @@ compile_and_link() {
     mkdir -p "$odir"
     local lto_flag=()
     if [ "$LTO" = "1" ]; then lto_flag=(-flto); fi
+    local pirc_caps_flag=()
+    if [ -n "$CAPS" ] && [ "$CAPS" != "baseline" ]; then pirc_caps_flag=(--caps="$CAPS"); fi
+    local march_flag=()
+    if [ "$ARCH" = "x86_64" ]; then
+        case "$CAPS" in
+            baseline) march_flag=(-march=x86-64) ;;
+            x86-64-v3|x86-64-v4|native) march_flag=(-march="$CAPS") ;;
+        esac
+    fi
     for s in "${srcs[@]}"; do
         idx=$((idx + 1))
         local obj="$odir/f_${idx}.o"
         case "$cname" in
             pirc)
                 "$CC_PIR" ${CC_PIR_ARCH_FLAGS[@]+"${CC_PIR_ARCH_FLAGS[@]}"} \
-                    --pirc="$PIRC" "$OPT" ${CAPS:+--caps="$CAPS"} ${lto_flag[@]+"${lto_flag[@]}"} \
+                    --pirc="$PIRC" "$OPT" ${pirc_caps_flag[@]+"${pirc_caps_flag[@]}"} ${lto_flag[@]+"${lto_flag[@]}"} \
                     ${cflags[@]+"${cflags[@]}"} -c "$s" -o "$obj" 2>"$TMPB/cerr.txt" || return 1
                 ;;
             clang)
-                local extra=()
-                if [ "$ARCH" = "x86_64" ]; then case "$CAPS" in x86-64-v3|x86-64-v4|native) extra=(-march="$CAPS");; esac; fi
-                "$CLANG" ${CLANG_ARCH_FLAGS[@]+"${CLANG_ARCH_FLAGS[@]}"} ${extra[@]+"${extra[@]}"} \
+                "$CLANG" ${CLANG_ARCH_FLAGS[@]+"${CLANG_ARCH_FLAGS[@]}"} ${march_flag[@]+"${march_flag[@]}"} \
                     "$OPT" ${lto_flag[@]+"${lto_flag[@]}"} ${cflags[@]+"${cflags[@]}"} -c "$s" -o "$obj" 2>"$TMPB/cerr.txt" || return 1
                 ;;
             gcc)
-                local extra=()
-                if [ "$ARCH" = "x86_64" ]; then case "$CAPS" in x86-64-v3|x86-64-v4|native) extra=(-march="$CAPS");; esac; fi
-                "$GCC" ${GCC_ARCH_FLAGS[@]+"${GCC_ARCH_FLAGS[@]}"} ${extra[@]+"${extra[@]}"} \
+                "$GCC" ${GCC_ARCH_FLAGS[@]+"${GCC_ARCH_FLAGS[@]}"} ${march_flag[@]+"${march_flag[@]}"} \
                     "$OPT" ${lto_flag[@]+"${lto_flag[@]}"} ${cflags[@]+"${cflags[@]}"} -c "$s" -o "$obj" 2>"$TMPB/cerr.txt" || return 1
                 ;;
         esac
@@ -244,21 +249,19 @@ compile_and_link() {
     done
 
     # Link with native system C compiler driver (or cc-pir driver when LTO=1 merges PIR objects)
-    local link_extra=()
-    if [ "$ARCH" = "x86_64" ]; then case "$CAPS" in x86-64-v3|x86-64-v4|native) link_extra=(-march="$CAPS");; esac; fi
     local linker="${CLANG:-cc}"
     if [ "$cname" = "gcc" ] && [ -n "$GCC" ]; then linker="$GCC"; fi
     if [ "$cname" = "pirc" ]; then
         if [ "$LTO" = "1" ]; then
             "$CC_PIR" ${CC_PIR_ARCH_FLAGS[@]+"${CC_PIR_ARCH_FLAGS[@]}"} \
-                --pirc="$PIRC" "$OPT" ${CAPS:+--caps="$CAPS"} -flto "${objs[@]}" -lm -o "$out_bin" 2>"$TMPB/cerr.txt" || return 1
+                --pirc="$PIRC" "$OPT" ${pirc_caps_flag[@]+"${pirc_caps_flag[@]}"} -flto "${objs[@]}" -lm -o "$out_bin" 2>"$TMPB/cerr.txt" || return 1
         else
             "$linker" ${CLANG_ARCH_FLAGS[@]+"${CLANG_ARCH_FLAGS[@]}"} "${objs[@]}" -lm -o "$out_bin" 2>"$TMPB/cerr.txt" || return 1
         fi
     elif [ "$cname" = "clang" ]; then
-        "$CLANG" ${CLANG_ARCH_FLAGS[@]+"${CLANG_ARCH_FLAGS[@]}"} ${link_extra[@]+"${link_extra[@]}"} ${lto_flag[@]+"${lto_flag[@]}"} "${objs[@]}" -lm -o "$out_bin" 2>"$TMPB/cerr.txt" || return 1
+        "$CLANG" ${CLANG_ARCH_FLAGS[@]+"${CLANG_ARCH_FLAGS[@]}"} ${march_flag[@]+"${march_flag[@]}"} ${lto_flag[@]+"${lto_flag[@]}"} "${objs[@]}" -lm -o "$out_bin" 2>"$TMPB/cerr.txt" || return 1
     else
-        "$GCC" ${GCC_ARCH_FLAGS[@]+"${GCC_ARCH_FLAGS[@]}"} ${link_extra[@]+"${link_extra[@]}"} ${lto_flag[@]+"${lto_flag[@]}"} "${objs[@]}" -lm -o "$out_bin" 2>"$TMPB/cerr.txt" || return 1
+        "$GCC" ${GCC_ARCH_FLAGS[@]+"${GCC_ARCH_FLAGS[@]}"} ${march_flag[@]+"${march_flag[@]}"} ${lto_flag[@]+"${lto_flag[@]}"} "${objs[@]}" -lm -o "$out_bin" 2>"$TMPB/cerr.txt" || return 1
     fi
 }
 
@@ -699,6 +702,67 @@ if want_bench opus; then
         -DOPUS_BUILD -DFIXED_POINT=1 -DUSE_ALLOCA -DVAR_ARRAYS -DHAVE_LRINT -DHAVE_LRINTF \
         -DOPUS_HAVE_RTCD=0 -- \
         "${OPUS_SRCS[@]}"
+fi
+
+# 24. ZFP (3D floating-point array compression & decompression: orthogonal block transforms & bit-plane coding)
+if want_bench zfp; then
+    ZFP="$UP/zfp"
+    ZFP_SRCS=(
+        "$ZFP/src/bitstream.c" "$ZFP/src/zfp.c"
+        "$ZFP/src/decode1i.c" "$ZFP/src/decode1l.c" "$ZFP/src/decode1f.c" "$ZFP/src/decode1d.c"
+        "$ZFP/src/encode1i.c" "$ZFP/src/encode1l.c" "$ZFP/src/encode1f.c" "$ZFP/src/encode1d.c"
+        "$ZFP/src/decode2i.c" "$ZFP/src/decode2l.c" "$ZFP/src/decode2f.c" "$ZFP/src/decode2d.c"
+        "$ZFP/src/encode2i.c" "$ZFP/src/encode2l.c" "$ZFP/src/encode2f.c" "$ZFP/src/encode2d.c"
+        "$ZFP/src/decode3i.c" "$ZFP/src/decode3l.c" "$ZFP/src/decode3f.c" "$ZFP/src/decode3d.c"
+        "$ZFP/src/encode3i.c" "$ZFP/src/encode3l.c" "$ZFP/src/encode3f.c" "$ZFP/src/encode3d.c"
+        "$ZFP/src/decode4i.c" "$ZFP/src/decode4l.c" "$ZFP/src/decode4f.c" "$ZFP/src/decode4d.c"
+        "$ZFP/src/encode4i.c" "$ZFP/src/encode4l.c" "$ZFP/src/encode4f.c" "$ZFP/src/encode4d.c"
+        "$SCRIPT_DIR/bench_zfp.c"
+    )
+    run_one_bench zfp \
+        -I"$ZFP/include" -I"$ZFP/src" -- \
+        "${ZFP_SRCS[@]}"
+fi
+
+# 25. B-tree (tidwall/btree.c generic B-tree with comparator function-pointer callbacks)
+if want_bench btree; then
+    BT="$UP/btree"
+    run_one_bench btree \
+        -I"$BT" -- \
+        "$BT/btree.c" "$SCRIPT_DIR/bench_btree.c"
+fi
+
+# 26. PicoSAT (CDCL SAT solver: random 3-SAT, pigeonhole UNSAT, graph K-coloring)
+if want_bench picosat; then
+    PS="$UP/picosat"
+    run_one_bench picosat \
+        -I"$PS" -DNDEBUG -- \
+        "$PS/picosat.c" "$SCRIPT_DIR/bench_picosat.c"
+fi
+
+# 27. PlutoVG (pure C99 2D vector graphics rasterizer: Bezier paths, arcs, gradients, Porter-Duff)
+if want_bench plutovg; then
+    PVG="$UP/plutovg"
+    PLUTOVG_SRCS=(
+        "$PVG/source/plutovg-blend.c" "$PVG/source/plutovg-canvas.c"
+        "$PVG/source/plutovg-font.c" "$PVG/source/plutovg-matrix.c"
+        "$PVG/source/plutovg-paint.c" "$PVG/source/plutovg-path.c"
+        "$PVG/source/plutovg-rasterize.c" "$PVG/source/plutovg-surface.c"
+        "$PVG/source/plutovg-ft-math.c" "$PVG/source/plutovg-ft-raster.c"
+        "$PVG/source/plutovg-ft-stroker.c"
+        "$SCRIPT_DIR/bench_plutovg.c"
+    )
+    run_one_bench plutovg \
+        -I"$PVG/include" -I"$PVG/source" -DPLUTOVG_BUILD -DPLUTOVG_BUILD_STATIC -DSTBI_NO_SIMD -- \
+        "${PLUTOVG_SRCS[@]}"
+fi
+
+# 28. dr_mp3 (pure portable C MPEG-1 Layer III MP3 decoder: Huffman, IMDCT, polyphase filterbank)
+if want_bench dr_mp3; then
+    MP3="$UP/dr_mp3"
+    run_one_bench dr_mp3 \
+        -I"$MP3" -- \
+        "$SCRIPT_DIR/bench_dr_mp3.c"
 fi
 
 "$STATS_REPORT" mainframe "$OUT_TSV" clang

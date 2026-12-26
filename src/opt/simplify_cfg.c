@@ -4631,6 +4631,449 @@ static bool sink_loop_exit_edge_insts(PirModule *mod, PirFunction *fn, const Pir
     return changed;
 }
 
+typedef enum {
+    SWLUT_PAT_NONE = 0,
+    SWLUT_PAT_RET,
+    SWLUT_PAT_MERGE
+} SwLutPatKind;
+
+/* Evaluate whether a switch branch target produces a pure compile-time scalar integer
+ * constant via either:
+ *   - Pattern A (SWLUT_PAT_RET):   trivial constant-return block (`[const/copy;] ret imm`)
+ *   - Pattern B (SWLUT_PAT_MERGE): direct edge `merge(imm)` OR trivial block `[const/copy;] jmp merge(imm)`
+ * passing a single constant integer argument of width 8/16/32/64. */
+static bool swlut_eval_branch_target(const PirFunction *fn, PirBlockId sw_bid,
+                                     const PirBranchTarget *bt,
+                                     SwLutPatKind *pat_out, PirBlockId *merge_out,
+                                     PirType *res_ty_out, uint64_t *val_out) {
+    if (!bt || bt->target >= fn->blocks.len || bt->target == sw_bid || bt->target == 0u) {
+        return false;
+    }
+    const PirBlock *tb = &fn->blocks.data[bt->target];
+
+    /* Pattern B (direct): switch edge directly targets `merge(const_int)`. */
+    if (bt->arg_count == 1u) {
+        if (tb->params.len != 1u) return false;
+        PirValueId pv = tb->params.data[0];
+        if (pv >= fn->values.len) return false;
+        PirType pty = fn->values.data[pv].type;
+        uint32_t bits = pir_scalar_int_bits(pty);
+        if (bits != 8u && bits != 16u && bits != 32u && bits != 64u) return false;
+        uint64_t cv = 0u;
+        if (!pir_op_const_int(fn, bt->args[0], &cv)) return false;
+        *pat_out    = SWLUT_PAT_MERGE;
+        *merge_out  = bt->target;
+        *res_ty_out = pty;
+        *val_out    = cv & pir_mask_bits(bits);
+        return true;
+    }
+    if (bt->arg_count != 0u || tb->params.len != 0u || tb->insts.len == 0u) {
+        return false;
+    }
+
+    uint32_t non_term_non_dbg = 0u;
+    PirValueId def_v = PIR_INVALID_ID;
+    for (uint32_t j = 0u; j + 1u < tb->insts.len; ++j) {
+        const PirInst *ins = &fn->insts.data[tb->insts.data[j]];
+        if (pir_inst_is_dbg(ins)) continue;
+        if (ins->op != PIR_OP_CONST && ins->op != PIR_OP_COPY) return false;
+        if (ins->results[0] == PIR_INVALID_ID || ins->results[1] != PIR_INVALID_ID) return false;
+        non_term_non_dbg++;
+        if (non_term_non_dbg > 1u) return false;
+        def_v = ins->results[0];
+    }
+
+    const PirInst *tterm = &fn->insts.data[tb->insts.data[tb->insts.len - 1u]];
+    if (tterm->op == PIR_OP_RET) {
+        if (tterm->operand_count != 1u || pir_fn_ret_count(fn) != 1u) return false;
+        PirType rty = fn->ret_type;
+        uint32_t bits = pir_scalar_int_bits(rty);
+        if (bits != 8u && bits != 16u && bits != 32u && bits != 64u) return false;
+        uint64_t cv = 0u;
+        if (!pir_op_const_int(fn, tterm->operands[0], &cv)) return false;
+        *pat_out    = SWLUT_PAT_RET;
+        *merge_out  = PIR_INVALID_ID;
+        *res_ty_out = rty;
+        *val_out    = cv & pir_mask_bits(bits);
+        return true;
+    }
+    if (tterm->op == PIR_OP_JMP) {
+        PirBlockId mb = tterm->targets[0].target;
+        if (tterm->targets[0].arg_count != 1u || mb == 0u || mb >= fn->blocks.len ||
+            mb == bt->target) {
+            return false;
+        }
+        const PirBlock *mblk = &fn->blocks.data[mb];
+        if (mblk->params.len != 1u) return false;
+        PirValueId mp = mblk->params.data[0];
+        if (mp >= fn->values.len) return false;
+        PirType pty = fn->values.data[mp].type;
+        uint32_t bits = pir_scalar_int_bits(pty);
+        if (bits != 8u && bits != 16u && bits != 32u && bits != 64u) return false;
+        uint64_t cv = 0u;
+        if (!pir_op_const_int(fn, tterm->targets[0].args[0], &cv)) return false;
+        /* If tb materialized a const/copy, ensure no outside block references it directly. */
+        if (def_v != PIR_INVALID_ID) {
+            for (uint32_t ob = 0u; ob < fn->blocks.len; ++ob) {
+                if (ob == bt->target) continue;
+                if (pir_block_uses_val(fn, &fn->blocks.data[ob], def_v)) return false;
+            }
+        }
+        *pat_out    = SWLUT_PAT_MERGE;
+        *merge_out  = mb;
+        *res_ty_out = pty;
+        *val_out    = cv & pir_mask_bits(bits);
+        return true;
+    }
+    return false;
+}
+
+static const char *swlut_create_rodata_global(PirModule *mod, const PirFunction *fn,
+                                              const PirTargetSpec *target,
+                                              const uint64_t *tbl, uint32_t span,
+                                              uint32_t elem_bytes) {
+    uint32_t fn_idx = 0u;
+    for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
+        if (&mod->funcs.data[fi] == fn) {
+            fn_idx = fi;
+            break;
+        }
+    }
+    char name_buf[64];
+    uint32_t seq = mod->globals.len;
+    for (;;) {
+        snprintf(name_buf, sizeof(name_buf), "__pir_swlut_%u_%u",
+                 (unsigned)fn_idx, (unsigned)seq);
+        bool exists = false;
+        for (uint32_t gi = 0u; gi < mod->globals.len; ++gi) {
+            if (mod->globals.data[gi].name &&
+                strcmp(mod->globals.data[gi].name, name_buf) == 0) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists) break;
+        seq++;
+    }
+
+    uint64_t total_bytes = (uint64_t)span * (uint64_t)elem_bytes;
+    uint8_t *raw = PIR_ARENA_NEW_ARRAY(&mod->arena, uint8_t, (size_t)total_bytes);
+    bool is_be = (target != NULL && target->is_big_endian);
+    for (uint32_t i = 0u; i < span; ++i) {
+        uint64_t v = tbl[i];
+        uint8_t *dst = raw + (size_t)i * (size_t)elem_bytes;
+        for (uint32_t bi = 0u; bi < elem_bytes; ++bi) {
+            uint32_t sh = is_be ? ((elem_bytes - 1u - bi) * 8u) : (bi * 8u);
+            dst[bi] = (uint8_t)((v >> sh) & 0xFFu);
+        }
+    }
+
+    PirGlobal g;
+    memset(&g, 0, sizeof(g));
+    g.name       = pir_arena_strdup(&mod->arena, name_buf);
+    g.linkage    = PIR_LINK_INTERNAL;
+    g.seg        = PIR_GSEG_RODATA;
+    g.align      = elem_bytes;
+    g.has_type   = false;
+    g.flat_size  = total_bytes;
+    g.item_count = 1u;
+    g.items      = PIR_ARENA_NEW_ARRAY(&mod->arena, PirGlobalItem, 1u);
+    g.items[0].kind  = PIR_GITEM_BYTES;
+    g.items[0].bytes = raw;
+    g.items[0].len   = total_bytes;
+    g.dbg_id     = PIR_INVALID_ID;
+    PIR_VEC_PUSH(&mod->globals, g);
+    return g.name;
+}
+
+/* Convert dense constant-returning / constant-PHI switches (4..64 entries, >=50% density)
+ * into a single bounds-checked .rodata lookup table before inlining. Eliminates indirect
+ * jump-table branches and shrinks lookup helpers so the inliner can inline them. */
+static bool switch_to_lookup_table(PirModule *mod, PirFunction *fn,
+                                   const PirTargetSpec *target, const PirCfg *cfg) {
+    enum { SWLUT_MIN_SPAN = 4u, SWLUT_MAX_SPAN = 64u };
+    if (!mod || !fn || !target) return false;
+    if (target->ptr_bytes < 4u || target->arch == PIR_ARCH_AVR ||
+        pir_arch_is_mcu16(target->arch)) {
+        return false;
+    }
+
+    uint32_t nblks = fn->blocks.len;
+    for (uint32_t b = 0u; b < nblks; ++b) {
+        if (!cfg->reachable[b]) continue;
+        const PirBlock *blk = &fn->blocks.data[b];
+        if (blk->insts.len == 0u) continue;
+        PirInstId term_id = blk->insts.data[blk->insts.len - 1u];
+        const PirInst *term = &fn->insts.data[term_id];
+        if (term->op != PIR_OP_SWITCH || term->operand_count != 1u ||
+            term->operands[0].kind != PIR_OPER_VAL || term->switch_case_count < 4u) {
+            continue;
+        }
+
+        PirType sw_ty = term->ty;
+        uint32_t sw_bits = pir_scalar_int_bits(sw_ty);
+        if (sw_bits != 8u && sw_bits != 16u && sw_bits != 32u && sw_bits != 64u) continue;
+        if (sw_bits == 64u && target->caps.max_int_bits > 0u &&
+            target->caps.max_int_bits < 64u) {
+            continue;
+        }
+        uint64_t sw_mask = pir_mask_bits(sw_bits);
+
+        SwLutPatKind pat = SWLUT_PAT_NONE;
+        PirBlockId merge_bid = PIR_INVALID_ID;
+        PirType res_ty = pir_type_scalar(PIR_SCALAR_VOID);
+
+        uint64_t u_min = UINT64_MAX, u_max = 0u;
+        int64_t  s_min = INT64_MAX,  s_max = INT64_MIN;
+        uint32_t n_nondef_keys = 0u;
+        bool ok = true;
+
+        for (uint32_t c = 0u; c < term->switch_case_count; ++c) {
+            const PirSwitchCase *sc = &term->switch_cases[c];
+            if (pir_branch_target_equal(&sc->target, &term->targets[0])) continue;
+
+            SwLutPatKind cpat = SWLUT_PAT_NONE;
+            PirBlockId cmrg = PIR_INVALID_ID;
+            PirType cty = pir_type_scalar(PIR_SCALAR_VOID);
+            uint64_t cval = 0u;
+            if (!swlut_eval_branch_target(fn, (PirBlockId)b, &sc->target,
+                                          &cpat, &cmrg, &cty, &cval)) {
+                ok = false;
+                break;
+            }
+            if (pat == SWLUT_PAT_NONE) {
+                pat       = cpat;
+                merge_bid = cmrg;
+                res_ty    = cty;
+            } else if (cpat != pat || !pir_type_eq(cty, res_ty) ||
+                       (pat == SWLUT_PAT_MERGE && cmrg != merge_bid)) {
+                ok = false;
+                break;
+            }
+
+            uint64_t lo_u = pir_switch_case_u64(sc, sw_ty);
+            uint32_t rlen = 1u;
+            if (sc->is_range) {
+                uint64_t hi_u = (sc->hi_neg ? (UINT64_C(0) - sc->hi_lo) : sc->hi_lo) & sw_mask;
+                uint64_t rdiff = 0u;
+                if (sc->is_signed_range) {
+                    int64_t lo_s = pir_sext_bits(lo_u, sw_bits);
+                    int64_t hi_s = pir_sext_bits(hi_u, sw_bits);
+                    if (hi_s < lo_s) { ok = false; break; }
+                    rdiff = (uint64_t)hi_s - (uint64_t)lo_s;
+                } else {
+                    if (hi_u < lo_u) { ok = false; break; }
+                    rdiff = hi_u - lo_u;
+                }
+                if (rdiff >= SWLUT_MAX_SPAN) { ok = false; break; }
+                rlen = (uint32_t)(rdiff + 1u);
+            }
+            for (uint32_t rk = 0u; rk < rlen; ++rk) {
+                uint64_t ku = (lo_u + (uint64_t)rk) & sw_mask;
+                int64_t  ks = pir_sext_bits(ku, sw_bits);
+                if (n_nondef_keys == 0u || ku < u_min) u_min = ku;
+                if (n_nondef_keys == 0u || ku > u_max) u_max = ku;
+                if (n_nondef_keys == 0u || ks < s_min) s_min = ks;
+                if (n_nondef_keys == 0u || ks > s_max) s_max = ks;
+                n_nondef_keys++;
+            }
+        }
+        if (!ok || pat == SWLUT_PAT_NONE || n_nondef_keys < SWLUT_MIN_SPAN) continue;
+
+        uint32_t res_bits = pir_scalar_int_bits(res_ty);
+        if (res_bits == 64u && target->caps.max_int_bits > 0u &&
+            target->caps.max_int_bits < 64u) {
+            continue;
+        }
+        uint32_t elem_bytes = res_bits / 8u;
+
+        uint64_t u_diff = u_max - u_min;
+        uint64_t s_diff = (uint64_t)s_max - (uint64_t)s_min;
+        bool use_signed = (s_diff < u_diff);
+        uint64_t diff   = use_signed ? s_diff : u_diff;
+        if (diff + 1u < SWLUT_MIN_SPAN || diff >= SWLUT_MAX_SPAN) continue;
+
+        uint32_t span = (uint32_t)(diff + 1u);
+        uint64_t min_key_u = (use_signed ? (uint64_t)s_min : u_min) & sw_mask;
+
+        /* Check whether default also produces a matching constant integer. */
+        SwLutPatKind dpat = SWLUT_PAT_NONE;
+        PirBlockId dmrg = PIR_INVALID_ID;
+        PirType dty = pir_type_scalar(PIR_SCALAR_VOID);
+        uint64_t def_val = 0u;
+        bool def_is_const = swlut_eval_branch_target(fn, (PirBlockId)b, &term->targets[0],
+                                                     &dpat, &dmrg, &dty, &def_val) &&
+                            dpat == pat && pir_type_eq(dty, res_ty) &&
+                            (pat != SWLUT_PAT_MERGE || dmrg == merge_bid);
+
+        uint64_t tbl[SWLUT_MAX_SPAN];
+        bool     filled[SWLUT_MAX_SPAN];
+        for (uint32_t i = 0u; i < span; ++i) {
+            tbl[i]    = def_is_const ? def_val : 0u;
+            filled[i] = false;
+        }
+
+        uint32_t filled_cnt = 0u;
+        for (uint32_t c = 0u; c < term->switch_case_count; ++c) {
+            const PirSwitchCase *sc = &term->switch_cases[c];
+            if (pir_branch_target_equal(&sc->target, &term->targets[0])) continue;
+            SwLutPatKind cpat = SWLUT_PAT_NONE;
+            PirBlockId cmrg = PIR_INVALID_ID;
+            PirType cty = pir_type_scalar(PIR_SCALAR_VOID);
+            uint64_t cval = 0u;
+            (void)swlut_eval_branch_target(fn, (PirBlockId)b, &sc->target,
+                                           &cpat, &cmrg, &cty, &cval);
+            uint64_t lo_u = pir_switch_case_u64(sc, sw_ty);
+            uint32_t rlen = 1u;
+            if (sc->is_range) {
+                uint64_t hi_u = (sc->hi_neg ? (UINT64_C(0) - sc->hi_lo) : sc->hi_lo) & sw_mask;
+                if (sc->is_signed_range) {
+                    rlen = (uint32_t)((uint64_t)pir_sext_bits(hi_u, sw_bits) -
+                                      (uint64_t)pir_sext_bits(lo_u, sw_bits) + 1u);
+                } else {
+                    rlen = (uint32_t)(hi_u - lo_u + 1u);
+                }
+            }
+            for (uint32_t rk = 0u; rk < rlen; ++rk) {
+                uint64_t ku  = (lo_u + (uint64_t)rk) & sw_mask;
+                uint64_t off = (ku - min_key_u) & sw_mask;
+                if (off >= (uint64_t)span) { ok = false; break; }
+                if (!filled[off]) {
+                    filled[off] = true;
+                    tbl[off]    = cval;
+                    filled_cnt++;
+                }
+            }
+            if (!ok) break;
+        }
+        if (!ok) continue;
+        /* Holes can only be filled with def_val when default is a matching constant. */
+        if (!def_is_const && filled_cnt != span) continue;
+        if (filled_cnt * 2u < span) continue;
+
+        bool all_same = true;
+        for (uint32_t i = 1u; i < span; ++i) {
+            if (tbl[i] != tbl[0]) { all_same = false; break; }
+        }
+
+        /* Snapshot switch metadata before mutating fn->blocks / fn->insts / fn->values. */
+        PirOperand sw_val = term->operands[0];
+        sw_val.type = sw_ty;
+        PirBranchTarget def_bt = clone_branch_target(mod, term->targets[0]);
+        uint32_t ln = term->src_line;
+        uint32_t lc = term->loc_idx;
+
+        /* Remove switch terminator from block b. */
+        fn->blocks.data[b].insts.len--;
+
+        PirOperand idx_op = sw_val;
+        if (min_key_u != 0u) {
+            PirValueId idx_v = pir_emit_bin(mod, fn, (PirBlockId)b, PIR_OP_SUB, sw_ty, sw_ty,
+                                            PIR_FLAG_NONE, sw_val,
+                                            pir_op_imm_i(min_key_u, false, sw_ty),
+                                            "sw_idx", ln, lc);
+            idx_op = pir_op_val(idx_v, sw_ty);
+        }
+
+        PirType i8_ty = pir_type_scalar(PIR_SCALAR_I8);
+        PirValueId in_rng = pir_emit_bin(mod, fn, (PirBlockId)b, PIR_OP_CMP_LT_U, sw_ty, i8_ty,
+                                         PIR_FLAG_NONE, idx_op,
+                                         pir_op_imm_i((uint64_t)span, false, sw_ty),
+                                         "sw_rng", ln, lc);
+
+        PirBlockId lut_blk = pir_fn_new_block(mod, fn, "sw_lut", ln);
+
+        PirInst br = pir_make_inst(PIR_OP_BR, pir_type_scalar(PIR_SCALAR_VOID), ln, lc);
+        br.operand_count        = 1u;
+        br.operands             = pir_alloc_ops(mod, 1u);
+        br.operands[0]          = pir_op_val(in_rng, i8_ty);
+        br.targets[0].target    = lut_blk;
+        br.targets[0].arg_count = 0u;
+        br.targets[0].args      = NULL;
+        br.targets[1]           = def_bt;
+        pir_fn_append_inst(fn, &fn->blocks.data[b].insts, br);
+
+        PirOperand res_op;
+        if (all_same) {
+            res_op = pir_op_imm_i(tbl[0], false, res_ty);
+        } else {
+            const char *tbl_sym = swlut_create_rodata_global(mod, fn, target, tbl, span, elem_bytes);
+            PirType tptr   = pir_type_scalar(PIR_SCALAR_PTR);
+            PirType idx_ty = pir_ptr_idx_type(target->ptr_bytes);
+            uint32_t idx_bits = (uint32_t)target->ptr_bytes * 8u;
+            uint32_t elem_sh = (elem_bytes == 1u) ? 0u
+                             : (elem_bytes == 2u) ? 1u
+                             : (elem_bytes == 4u) ? 2u : 3u;
+
+            PirOperand idx_ptr = idx_op;
+            if (idx_bits > sw_bits) {
+                PirValueId zv = pir_emit_un(mod, fn, lut_blk, PIR_OP_ZEXT, idx_ty, idx_ty,
+                                            idx_op, "sw_z", ln, lc);
+                idx_ptr = pir_op_val(zv, idx_ty);
+            } else if (idx_bits < sw_bits) {
+                PirValueId tv = pir_emit_un(mod, fn, lut_blk, PIR_OP_TRUNC, idx_ty, idx_ty,
+                                            idx_op, "sw_t", ln, lc);
+                idx_ptr = pir_op_val(tv, idx_ty);
+            }
+
+            PirOperand off_op = idx_ptr;
+            if (elem_sh > 0u) {
+                PirValueId ov = pir_emit_bin(mod, fn, lut_blk, PIR_OP_SHL, idx_ty, idx_ty,
+                                             PIR_FLAG_NONE, idx_ptr,
+                                             pir_op_imm_i((uint64_t)elem_sh, false, idx_ty),
+                                             "sw_off", ln, lc);
+                off_op = pir_op_val(ov, idx_ty);
+            }
+
+            PirOperand sym_op;
+            memset(&sym_op, 0, sizeof(sym_op));
+            sym_op.kind       = PIR_OPER_SYM;
+            sym_op.type       = tptr;
+            sym_op.u.sym.name = tbl_sym;
+            sym_op.u.sym.id   = PIR_INVALID_ID;
+            PirValueId base_v = pir_emit_un(mod, fn, lut_blk, PIR_OP_ADDR, tptr, tptr,
+                                            sym_op, "sw_tbl", ln, lc);
+
+            PirValueId ep = pir_fn_new_val(mod, fn, "sw_ep", tptr, lut_blk, PIR_INVALID_ID, 0u);
+            PirInst pa = pir_make_inst(PIR_OP_PTR_ADD, idx_ty, ln, lc);
+            pa.flags         = PIR_FLAG_INBOUNDS;
+            pa.operand_count = 2u;
+            pa.operands      = pir_alloc_ops(mod, 2u);
+            pa.operands[0]   = pir_op_val(base_v, tptr);
+            pa.operands[1]   = off_op;
+            pa.results[0]    = ep;
+            pir_fn_append_inst(fn, &fn->blocks.data[lut_blk].insts, pa);
+
+            PirValueId lv = pir_fn_new_val(mod, fn, "sw_lv", res_ty, lut_blk, PIR_INVALID_ID, 0u);
+            PirInst ld = pir_make_inst(PIR_OP_LOAD, res_ty, ln, lc);
+            ld.align         = elem_bytes;
+            ld.operand_count = 1u;
+            ld.operands      = pir_alloc_ops(mod, 1u);
+            ld.operands[0]   = pir_op_val(ep, tptr);
+            ld.results[0]    = lv;
+            pir_fn_append_inst(fn, &fn->blocks.data[lut_blk].insts, ld);
+            res_op = pir_op_val(lv, res_ty);
+        }
+
+        if (pat == SWLUT_PAT_RET) {
+            PirInst ret_ins = pir_make_inst(PIR_OP_RET, res_ty, ln, lc);
+            ret_ins.operand_count = 1u;
+            ret_ins.operands      = pir_alloc_ops(mod, 1u);
+            ret_ins.operands[0]   = res_op;
+            pir_fn_append_inst(fn, &fn->blocks.data[lut_blk].insts, ret_ins);
+        } else {
+            PirInst jmp_ins = pir_make_inst(PIR_OP_JMP, pir_type_scalar(PIR_SCALAR_VOID), ln, lc);
+            jmp_ins.targets[0].target    = merge_bid;
+            jmp_ins.targets[0].arg_count = 1u;
+            jmp_ins.targets[0].args      = pir_alloc_ops(mod, 1u);
+            jmp_ins.targets[0].args[0]   = res_op;
+            pir_fn_append_inst(fn, &fn->blocks.data[lut_blk].insts, jmp_ins);
+        }
+        return true;
+    }
+    return false;
+}
+
 bool pir_opt_simplify_cfg_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *target, bool aggressive) {
     if (fn->blocks.len == 0u) return false;
     bool any_changed = simplify_hints_and_noreturn(mod, fn);
@@ -4682,6 +5125,11 @@ bool pir_opt_simplify_cfg_ex(PirModule *mod, PirFunction *fn, const PirTargetSpe
             continue;
         }
         if (aggressive && fold_eq_chains_to_bitmask(mod, fn, target, &cfg)) {
+            any_changed = true;
+            pir_cfg_destroy(&cfg);
+            continue;
+        }
+        if (aggressive && switch_to_lookup_table(mod, fn, target, &cfg)) {
             any_changed = true;
             pir_cfg_destroy(&cfg);
             continue;
@@ -5658,8 +6106,8 @@ static bool try_unroll_one_loop(PirModule *mod, PirFunction *fn, const PirTarget
 
         uint32_t eff_max_trips = max_trips;
         uint32_t eff_max_insts = max_insts;
+        bool has_alloca = unroll_block_accesses_alloca(fn, blk, ptr_bytes);
         if (!narrow_16 && trips <= 18u) {
-            bool has_alloca = unroll_block_accesses_alloca(fn, blk, ptr_bytes);
             if (allow_multiblock) {
                 if (has_alloca && !tight_regs) {
                     uint32_t ab = wide_regs ? (24u * body_lim) : (20u * body_lim);
@@ -5677,6 +6125,67 @@ static bool try_unroll_one_loop(PirModule *mod, PirFunction *fn, const PirTarget
             }
         }
         if (trips > eff_max_trips || trips * body_non_dbg > eff_max_insts) continue;
+
+        /* Register-pressure cap: full-unrolling a >=12-trip non-alloca inner loop inside
+         * an enclosing outer loop that loads from an IV-indexed memory array creates `trips`
+         * distinct loop-invariant loads hoisted across the enclosing loop (e.g. 20 loads of
+         * A[Outer][0..19] in matmult-int), overflowing GPR/FPR files and thrashing the stack.
+         * Decline full unrolling when `trips` exceeds the register budget so the loop stays
+         * rolled or gets cleanly 2x/4x partially unrolled with zero spills. */
+        if (!has_alloca && trips >= 12u) {
+            bool has_gpr_iv_load = false;
+            bool has_fpr_iv_load = false;
+            for (uint32_t j = 0u; j < body_len; ++j) {
+                const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+                if (ins->op != PIR_OP_LOAD || ins->operand_count < 1u) continue;
+                if (ins->operands[0].kind == PIR_OPER_VAL &&
+                    ins->operands[0].u.val < fn->values.len &&
+                    fn->values.data[ins->operands[0].u.val].def_block == b) {
+                    if (ins->ty.kind == PIR_TYPE_SCALAR) {
+                        if (ins->ty.u.scalar == PIR_SCALAR_F32 ||
+                            ins->ty.u.scalar == PIR_SCALAR_F64 ||
+                            ins->ty.u.scalar == PIR_SCALAR_F16) {
+                            has_fpr_iv_load = true;
+                        } else {
+                            has_gpr_iv_load = true;
+                        }
+                    }
+                }
+            }
+            if (has_gpr_iv_load || has_fpr_iv_load) {
+                uint32_t gpr_cap = 12u;
+                uint32_t fpr_cap = 12u;
+                if (target) {
+                    if (target->caps.alloc_gpr > 16u) gpr_cap = 20u;
+                    else if (target->caps.alloc_gpr > 0u && target->caps.alloc_gpr < 12u) {
+                        gpr_cap = target->caps.alloc_gpr;
+                    }
+                    if (target->caps.alloc_fpr > 16u) fpr_cap = 20u;
+                    else if (target->caps.alloc_fpr > 0u && target->caps.alloc_fpr < 12u) {
+                        fpr_cap = target->caps.alloc_fpr;
+                    }
+                }
+                bool over_reg_cap = (has_gpr_iv_load && trips > gpr_cap) ||
+                                    (has_fpr_iv_load && trips > fpr_cap);
+                if (over_reg_cap) {
+                    PirDom udom;
+                    PirLoopInfo uli;
+                    pir_dom_build(&udom, cfg);
+                    pir_loops_build(&uli, cfg, &udom);
+                    bool in_outer_loop = false;
+                    for (uint32_t oi = 0u; oi < uli.loops.len; ++oi) {
+                        const PirLoop *olp = &uli.loops.data[oi];
+                        if (olp->header != b && b < olp->num_blocks && olp->in_loop[b]) {
+                            in_outer_loop = true;
+                            break;
+                        }
+                    }
+                    pir_loops_destroy(&uli);
+                    pir_dom_destroy(&udom);
+                    if (in_outer_loop) continue;
+                }
+            }
+        }
 
         /* Reject loops with stack-frame mutators or returns_twice calls.
          * Also cap call-containing loops to <= 4 trips so unrolling around out-of-line
@@ -7288,21 +7797,24 @@ static bool scfg_label_starts_with(const char *lbl, const char *pfx) {
     return strncmp(lbl, pfx, n) == 0;
 }
 
-static bool scfg_edge_is_vec_epilogue(const PirFunction *fn, PirBlockId src, PirBlockId dst) {
+static bool scfg_block_has_ptrtoint(const PirFunction *fn, PirBlockId bid) {
+    if (bid >= fn->blocks.len) return false;
+    const PirBlock *blk = &fn->blocks.data[bid];
+    for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+        if (fn->insts.data[blk->insts.data[j]].op == PIR_OP_PTRTOINT) return true;
+    }
+    return false;
+}
+
+static bool scfg_edge_is_vec_tail(const PirFunction *fn, PirBlockId src, PirBlockId dst) {
     if (src >= fn->blocks.len) return false;
     const PirBlock *sblk = &fn->blocks.data[src];
     const char *lbl = sblk->label;
     if (!lbl || sblk->insts.len == 0u) return false;
     const PirInst *sterm = &fn->insts.data[sblk->insts.data[sblk->insts.len - 1u]];
-    if (scfg_label_starts_with(lbl, "vguard_") ||
-        scfg_label_starts_with(lbl, "valias_") ||
-        scfg_label_starts_with(lbl, "rv_guard_") ||
-        scfg_label_starts_with(lbl, "on_guard_")) {
-        /* Vectorizer guard false-edge falls back to the scalar loop. */
-        return sterm->op == PIR_OP_BR && sterm->targets[1].target == dst;
-    }
     if (scfg_label_starts_with(lbl, "vtail_") ||
         scfg_label_starts_with(lbl, "rv_exit_") ||
+        scfg_label_starts_with(lbl, "sad_exit_") ||
         scfg_label_starts_with(lbl, "on_tail_")) {
         /* Vectorizer tail-check true-edge (or unconditional jmp) enters the scalar epilogue;
          * the false-edge is the no-tail exit to post-loop code. */
@@ -7320,8 +7832,40 @@ static bool scfg_edge_is_vec_epilogue(const PirFunction *fn, PirBlockId src, Pir
     return false;
 }
 
-static bool scfg_is_vec_epilogue_loop(const PirFunction *fn, const PirCfg *cfg,
-                                      PirBlockId b, PirBlockId pre_bid) {
+static bool scfg_edge_is_valias_fallback(const PirFunction *fn, PirBlockId src, PirBlockId dst) {
+    if (src >= fn->blocks.len) return false;
+    const PirBlock *sblk = &fn->blocks.data[src];
+    const char *lbl = sblk->label;
+    if (!lbl || sblk->insts.len == 0u) return false;
+    const PirInst *sterm = &fn->insts.data[sblk->insts.data[sblk->insts.len - 1u]];
+    if (sterm->op != PIR_OP_BR || sterm->targets[1].target != dst) return false;
+    if (scfg_label_starts_with(lbl, "valias_")) return true;
+    /* SimplifyCFG can merge a folded-true vguard_ with its valias_ successor, preserving
+     * the vguard_ label while keeping the runtime ptrtoint overlap check. */
+    if ((scfg_label_starts_with(lbl, "vguard_") || scfg_label_starts_with(lbl, "rv_guard_")) &&
+        scfg_block_has_ptrtoint(fn, src)) {
+        return true;
+    }
+    return false;
+}
+
+static bool scfg_edge_is_vec_guard_only(const PirFunction *fn, PirBlockId src, PirBlockId dst) {
+    if (src >= fn->blocks.len) return false;
+    const PirBlock *sblk = &fn->blocks.data[src];
+    const char *lbl = sblk->label;
+    if (!lbl || sblk->insts.len == 0u) return false;
+    const PirInst *sterm = &fn->insts.data[sblk->insts.data[sblk->insts.len - 1u]];
+    if (sterm->op != PIR_OP_BR || sterm->targets[1].target != dst) return false;
+    if (scfg_label_starts_with(lbl, "vguard_") ||
+        scfg_label_starts_with(lbl, "rv_guard_") ||
+        scfg_label_starts_with(lbl, "on_guard_")) {
+        return !scfg_edge_is_valias_fallback(fn, src, dst);
+    }
+    return false;
+}
+
+static bool scfg_is_vec_tail_loop(const PirFunction *fn, const PirCfg *cfg,
+                                  PirBlockId b, PirBlockId pre_bid) {
     const char *blbl = fn->blocks.data[b].label;
     if (scfg_label_starts_with(blbl, "vtail_") ||
         scfg_label_starts_with(blbl, "rv_exit_") ||
@@ -7330,14 +7874,44 @@ static bool scfg_is_vec_epilogue_loop(const PirFunction *fn, const PirCfg *cfg,
         scfg_label_starts_with(blbl, "vec_ep")) {
         return true;
     }
-    if (scfg_edge_is_vec_epilogue(fn, pre_bid, b)) return true;
+    if (scfg_edge_is_vec_tail(fn, pre_bid, b)) return true;
     for (uint32_t i = 0u; i < cfg->preds[pre_bid].len; ++i) {
         PirBlockId p = cfg->preds[pre_bid].data[i];
         if (p == b) continue;
-        if (scfg_edge_is_vec_epilogue(fn, p, pre_bid)) return true;
+        if (scfg_edge_is_vec_tail(fn, p, pre_bid)) return true;
         if (p < cfg->num_blocks && cfg->preds[p].len == 1u) {
             PirBlockId gp = cfg->preds[p].data[0];
-            if (gp != b && scfg_edge_is_vec_epilogue(fn, gp, p)) return true;
+            if (gp != b && scfg_edge_is_vec_tail(fn, gp, p)) return true;
+        }
+    }
+    return false;
+}
+
+static bool scfg_is_valias_fallback_loop(const PirFunction *fn, const PirCfg *cfg,
+                                         PirBlockId b, PirBlockId pre_bid) {
+    if (scfg_edge_is_valias_fallback(fn, pre_bid, b)) return true;
+    for (uint32_t i = 0u; i < cfg->preds[pre_bid].len; ++i) {
+        PirBlockId p = cfg->preds[pre_bid].data[i];
+        if (p == b) continue;
+        if (scfg_edge_is_valias_fallback(fn, p, pre_bid)) return true;
+        if (p < cfg->num_blocks && cfg->preds[p].len == 1u) {
+            PirBlockId gp = cfg->preds[p].data[0];
+            if (gp != b && scfg_edge_is_valias_fallback(fn, gp, p)) return true;
+        }
+    }
+    return false;
+}
+
+static bool scfg_is_vec_guard_fallback_loop(const PirFunction *fn, const PirCfg *cfg,
+                                            PirBlockId b, PirBlockId pre_bid) {
+    if (scfg_edge_is_vec_guard_only(fn, pre_bid, b)) return true;
+    for (uint32_t i = 0u; i < cfg->preds[pre_bid].len; ++i) {
+        PirBlockId p = cfg->preds[pre_bid].data[i];
+        if (p == b) continue;
+        if (scfg_edge_is_vec_guard_only(fn, p, pre_bid)) return true;
+        if (p < cfg->num_blocks && cfg->preds[p].len == 1u) {
+            PirBlockId gp = cfg->preds[p].data[0];
+            if (gp != b && scfg_edge_is_vec_guard_only(fn, gp, p)) return true;
         }
     }
     return false;
@@ -7368,8 +7942,8 @@ static bool pu_val_has_serial_mul_dep(const PirFunction *fn, PirBlockId b,
 }
 
 static bool try_partial_unroll_block(PirModule *mod, PirFunction *fn, const PirCfg *cfg,
-                                     const PirLoopInfo *li, const PirTargetSpec *target,
-                                     PirBlockId b) {
+                                     const PirDom *dom, const PirLoopInfo *li,
+                                     const PirTargetSpec *target, PirBlockId b) {
     enum { MAX_PU_PARAMS = 16u, MAX_PU_BODY = 96u };
     if (b == 0u || b >= fn->blocks.len || !cfg->reachable[b]) return false;
     const PirBlock *blk = &fn->blocks.data[b];
@@ -7408,8 +7982,12 @@ static bool try_partial_unroll_block(PirModule *mod, PirFunction *fn, const PirC
     if (pre_ti == UINT32_MAX || pterm->targets[pre_ti].arg_count != blk->params.len) {
         return false;
     }
-    /* Skip scalar cleanup/epilogue loops generated for vectorized loops (execute < VF iters). */
-    if (scfg_is_vec_epilogue_loop(fn, cfg, b, pre_bid)) {
+    /* Skip short post-vector remainder tails (< VF iters), while still allowing 2x
+     * partial unrolling on full-trip `valias` alias-check fallbacks (e.g. floyd-warshall). */
+    bool is_valias_fb    = scfg_is_valias_fallback_loop(fn, cfg, b, pre_bid);
+    bool is_vec_tail     = scfg_is_vec_tail_loop(fn, cfg, b, pre_bid);
+    bool is_vec_guard_fb = scfg_is_vec_guard_fallback_loop(fn, cfg, b, pre_bid);
+    if (is_vec_tail && !is_valias_fb) {
         return false;
     }
 
@@ -7420,8 +7998,9 @@ static bool try_partial_unroll_block(PirModule *mod, PirFunction *fn, const PirC
 
     bool tight_regs = pir_target_is_tight_regs(target);
     uint32_t ufactor = (!tight_regs && body_non_dbg <= 28u && blk->params.len <= 6u) ? 4u : 2u;
+    if (is_valias_fb && ufactor > 2u) ufactor = 2u;
 
-    /* Reject loops with calls, vectors, volatiles, atomics, stack mutators, or live-out defs. */
+    /* Reject loops with calls, vectors, volatiles, atomics, or stack mutators. */
     for (uint32_t j = 0u; j < body_len; ++j) {
         const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
         if (ins->ty.kind == PIR_TYPE_VECTOR) return false;
@@ -7444,7 +8023,94 @@ static bool try_partial_unroll_block(PirModule *mod, PirFunction *fn, const PirC
             }
         }
     }
-    if (block_vals_used_outside(fn, b)) return false;
+
+    /* Allow live-out loop-carried back-edge values (e.g. scalar FP accumulators in atax)
+     * by routing them through LCSSA block parameters on `exit_bid` (or a dedicated exit
+     * merge block when `exit_bid` has multiple predecessors). Reject any other live-out def. */
+    PirValueId lo_vals[MAX_PU_PARAMS];
+    uint32_t   lo_pk[MAX_PU_PARAMS];
+    uint32_t   n_lo = 0u;
+    {
+        uint32_t scan_nvals = fn->values.len;
+        bool lo_ok = true;
+        for (uint32_t ob = 0u; ob < fn->blocks.len && lo_ok; ++ob) {
+            if (ob == b) continue;
+            const PirBlock *oblk = &fn->blocks.data[ob];
+            for (uint32_t j = 0u; j < oblk->insts.len && lo_ok; ++j) {
+                const PirInst *ins = &fn->insts.data[oblk->insts.data[j]];
+                if (pir_inst_is_dbg(ins)) continue;
+                for (uint32_t k = 0u; k < ins->operand_count && lo_ok; ++k) {
+                    if (ins->operands[k].kind != PIR_OPER_VAL) continue;
+                    PirValueId uv = ins->operands[k].u.val;
+                    if (uv >= scan_nvals || fn->values.data[uv].def_block != b) continue;
+                    if (!cfg->reachable[ob] || !dom ||
+                        !pir_dom_dominates(dom, b, exit_bid) ||
+                        !pir_dom_dominates(dom, exit_bid, ob)) {
+                        lo_ok = false;
+                        break;
+                    }
+                    bool seen = false;
+                    for (uint32_t q = 0u; q < n_lo; ++q) {
+                        if (lo_vals[q] == uv) { seen = true; break; }
+                    }
+                    if (!seen) {
+                        uint32_t match_pk = UINT32_MAX;
+                        for (uint32_t pk = 0u; pk < blk->params.len; ++pk) {
+                            PirOperand bop = term->targets[back_ti].args[pk];
+                            if (bop.kind == PIR_OPER_VAL && bop.u.val == uv) {
+                                match_pk = pk;
+                                break;
+                            }
+                        }
+                        if (match_pk == UINT32_MAX || n_lo >= MAX_PU_PARAMS) {
+                            lo_ok = false;
+                            break;
+                        }
+                        lo_vals[n_lo] = uv;
+                        lo_pk[n_lo]   = match_pk;
+                        n_lo++;
+                    }
+                }
+                uint32_t nt = pir_inst_target_count(ins);
+                for (uint32_t ti = 0u; ti < nt && lo_ok; ++ti) {
+                    const PirBranchTarget *bt = pir_inst_target_const(ins, ti);
+                    for (uint32_t ai = 0u; ai < bt->arg_count && lo_ok; ++ai) {
+                        if (bt->args[ai].kind != PIR_OPER_VAL) continue;
+                        PirValueId uv = bt->args[ai].u.val;
+                        if (uv >= scan_nvals || fn->values.data[uv].def_block != b) continue;
+                        if (!cfg->reachable[ob] || !dom ||
+                            !pir_dom_dominates(dom, b, exit_bid) ||
+                            !pir_dom_dominates(dom, exit_bid, ob)) {
+                            lo_ok = false;
+                            break;
+                        }
+                        bool seen = false;
+                        for (uint32_t q = 0u; q < n_lo; ++q) {
+                            if (lo_vals[q] == uv) { seen = true; break; }
+                        }
+                        if (!seen) {
+                            uint32_t match_pk = UINT32_MAX;
+                            for (uint32_t pk = 0u; pk < blk->params.len; ++pk) {
+                                PirOperand bop = term->targets[back_ti].args[pk];
+                                if (bop.kind == PIR_OPER_VAL && bop.u.val == uv) {
+                                    match_pk = pk;
+                                    break;
+                                }
+                            }
+                            if (match_pk == UINT32_MAX || n_lo >= MAX_PU_PARAMS) {
+                                lo_ok = false;
+                                break;
+                            }
+                            lo_vals[n_lo] = uv;
+                            lo_pk[n_lo]   = match_pk;
+                            n_lo++;
+                        }
+                    }
+                }
+            }
+        }
+        if (!lo_ok) return false;
+    }
 
     /* Match ordered integer loop-exit comparison on a canonical IV update `iv_next`. */
     PirValueId cond_v = term->operands[0].u.val;
@@ -7593,9 +8259,10 @@ static bool try_partial_unroll_block(PirModule *mod, PirFunction *fn, const PirC
         }
     }
 
-    /* Skip triangular nested loops whose bound or start varies with an enclosing loop's
-     * induction variable (e.g. LU decomposition k < i / j = i+1..n), unless the limit is a
-     * large constant. Do not reject memory-loaded inner counts (e.g. `rlen = p[4]`). */
+    /* Detect triangular nested loops whose bound or start varies with an enclosing loop's
+     * induction variable (e.g. LU/Cholesky/Nussinov k < i / j = i+1..n). Instead of hard-
+     * skipping them, allow conservative 2x partial unrolling when the body is clean & small. */
+    bool is_triangular = false;
     if (li) {
         uint64_t lim_chk = 0u;
         bool large_const_lim = (pir_op_const_int(fn, limit_op, &lim_chk) &&
@@ -7608,7 +8275,8 @@ static bool try_partial_unroll_block(PirModule *mod, PirFunction *fn, const PirC
                 if (b >= olp->num_blocks || !olp->in_loop[b]) continue;
                 if (pu_op_depends_on_loop_hdr_param(fn, olp, limit_op, 0u) ||
                     pu_op_depends_on_loop_hdr_param(fn, olp, iv0_chk, 0u)) {
-                    return false;
+                    is_triangular = true;
+                    break;
                 }
             }
         }
@@ -7628,6 +8296,14 @@ static bool try_partial_unroll_block(PirModule *mod, PirFunction *fn, const PirC
         }
     }
 
+    if (is_triangular) {
+        if (body_non_dbg > 24u || has_serial_mul_rec ||
+            (target != NULL && target->ptr_bytes < 4u)) {
+            return false;
+        }
+        ufactor = 2u;
+    }
+
     /* Skip constant-trip loops whose trip count is too small to benefit from unrolling.
      * Also detect constant trip counts that are an exact multiple of `ufactor` so we can
      * omit the unreachable guard and scalar remainder loop. */
@@ -7637,6 +8313,15 @@ static bool try_partial_unroll_block(PirModule *mod, PirFunction *fn, const PirC
     bool has_const_trips = (step_is_const &&
                             pir_op_const_int(fn, pterm->targets[pre_ti].args[iv_pk], &init_c) &&
                             pir_op_const_int(fn, limit_op, &lim_c));
+    /* If reached only from a vguard_ false-edge (without explicit valias_/ptrtoint):
+     *   - runtime trip count: vguard_ false means trips < VF -> skip;
+     *   - constant trip count >= 16: vguard_ could only survive if valias_ merged into it
+     *     and GVN folded away ptrtoint (e.g. floyd-warshall) -> allow 2x unroll! */
+    if (is_vec_guard_fb && !is_valias_fb) {
+        if (!has_const_trips) return false;
+        is_valias_fb = true;
+        if (ufactor > 2u) ufactor = 2u;
+    }
     if (has_serial_mul_rec) {
         if (!has_const_trips && body_non_dbg <= 16u) return false;
         if (ufactor > 2u) ufactor = 2u;
@@ -7692,10 +8377,11 @@ static bool try_partial_unroll_block(PirModule *mod, PirFunction *fn, const PirC
 
     /* Verify every exit argument is either loop-invariant or matches a back-edge arg. */
     uint32_t exit_argc = term->targets[exit_ti].arg_count;
-    uint32_t *exit_src = exit_argc > 0u ? (uint32_t *)malloc(exit_argc * sizeof(uint32_t)) : NULL;
-    PirOperand *exit_args_snap = exit_argc > 0u
-        ? (PirOperand *)malloc(exit_argc * sizeof(PirOperand)) : NULL;
-    if (exit_argc > 0u && (!exit_src || !exit_args_snap)) abort();
+    uint32_t exit_cap = exit_argc + n_lo + MAX_PU_PARAMS;
+    uint32_t *exit_src = exit_cap > 0u ? (uint32_t *)malloc(exit_cap * sizeof(uint32_t)) : NULL;
+    PirOperand *exit_args_snap = exit_cap > 0u
+        ? (PirOperand *)malloc(exit_cap * sizeof(PirOperand)) : NULL;
+    if (exit_cap > 0u && (!exit_src || !exit_args_snap)) abort();
     for (uint32_t ei = 0u; ei < exit_argc; ++ei) {
         PirOperand ea = term->targets[exit_ti].args[ei];
         exit_args_snap[ei] = ea;
@@ -7716,6 +8402,114 @@ static bool try_partial_unroll_block(PirModule *mod, PirFunction *fn, const PirC
             }
             exit_src[ei] = found;
         }
+    }
+
+    /* Materialize LCSSA block params for any live-out back-edge values used outside b. */
+    if (n_lo > 0u) {
+        uint32_t orig_nblks_lo = fn->blocks.len;
+        if (cfg->preds[exit_bid].len == 1u && cfg->preds[exit_bid].data[0] == b) {
+            PirValueId lcssa_p[MAX_PU_PARAMS];
+            for (uint32_t q = 0u; q < n_lo; ++q) {
+                PirType vty = fn->values.data[lo_vals[q]].type;
+                uint32_t pidx = fn->blocks.data[exit_bid].params.len;
+                lcssa_p[q] = pir_fn_new_val(mod, fn, "pu_lo", vty, exit_bid, PIR_INVALID_ID, pidx);
+                PIR_VEC_PUSH(&fn->blocks.data[exit_bid].params, lcssa_p[q]);
+                exit_src[exit_argc + q]       = lo_pk[q];
+                exit_args_snap[exit_argc + q] = pir_op_val(lo_vals[q], vty);
+            }
+            PirInst *tmut = &fn->insts.data[term_id];
+            PirOperand *na = pir_alloc_ops(mod, exit_argc + n_lo);
+            if (exit_argc > 0u && tmut->targets[exit_ti].args) {
+                memcpy(na, tmut->targets[exit_ti].args, (size_t)exit_argc * sizeof(PirOperand));
+            }
+            for (uint32_t q = 0u; q < n_lo; ++q) {
+                na[exit_argc + q] = exit_args_snap[exit_argc + q];
+            }
+            tmut->targets[exit_ti].args      = na;
+            tmut->targets[exit_ti].arg_count = exit_argc + n_lo;
+            exit_argc += n_lo;
+            for (uint32_t ob = 0u; ob < orig_nblks_lo; ++ob) {
+                if (ob == b) continue;
+                for (uint32_t q = 0u; q < n_lo; ++q) {
+                    pir_block_replace_val(fn, ob, lo_vals[q], lcssa_p[q]);
+                }
+            }
+        } else {
+            /* exit_bid has other preds (e.g. post-loop header): split b -> pu_lcssa -> exit_bid. */
+            uint32_t   lp_pk[MAX_PU_PARAMS];
+            PirOperand lp_in[MAX_PU_PARAMS];
+            uint32_t   n_lp = 0u;
+            for (uint32_t q = 0u; q < n_lo; ++q) {
+                PirType vty = fn->values.data[lo_vals[q]].type;
+                lp_pk[n_lp] = lo_pk[q];
+                lp_in[n_lp] = pir_op_val(lo_vals[q], vty);
+                n_lp++;
+            }
+            for (uint32_t ei = 0u; ei < exit_argc; ++ei) {
+                if (exit_src[ei] == UINT32_MAX) continue;
+                bool dup_pk = false;
+                for (uint32_t q = 0u; q < n_lp; ++q) {
+                    if (lp_pk[q] == exit_src[ei]) { dup_pk = true; break; }
+                }
+                if (!dup_pk) {
+                    lp_pk[n_lp] = exit_src[ei];
+                    lp_in[n_lp] = exit_args_snap[ei];
+                    n_lp++;
+                }
+            }
+            uint32_t tline = fn->insts.data[term_id].src_line;
+            uint32_t tloc  = fn->insts.data[term_id].loc_idx;
+            PirBlockId lcssa_bid = pir_fn_new_block(mod, fn, "pu_lcssa", tline);
+            PirValueId lcssa_p[MAX_PU_PARAMS];
+            for (uint32_t q = 0u; q < n_lp; ++q) {
+                PirType vty = fn->values.data[fn->blocks.data[b].params.data[lp_pk[q]]].type;
+                lcssa_p[q] = pir_fn_new_val(mod, fn, "pu_lo", vty, lcssa_bid, PIR_INVALID_ID, q);
+                PIR_VEC_PUSH(&fn->blocks.data[lcssa_bid].params, lcssa_p[q]);
+            }
+            PirInst lj = pir_make_inst(PIR_OP_JMP, pir_type_scalar(PIR_SCALAR_VOID), tline, tloc);
+            lj.targets[0].target    = exit_bid;
+            lj.targets[0].arg_count = exit_argc;
+            if (exit_argc > 0u) {
+                lj.targets[0].args = pir_alloc_ops(mod, exit_argc);
+                for (uint32_t ei = 0u; ei < exit_argc; ++ei) {
+                    if (exit_src[ei] == UINT32_MAX) {
+                        lj.targets[0].args[ei] = exit_args_snap[ei];
+                    } else {
+                        for (uint32_t q = 0u; q < n_lp; ++q) {
+                            if (lp_pk[q] == exit_src[ei]) {
+                                lj.targets[0].args[ei] =
+                                    pir_op_val(lcssa_p[q], fn->values.data[lcssa_p[q]].type);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            pir_fn_append_inst(fn, &fn->blocks.data[lcssa_bid].insts, lj);
+
+            for (uint32_t ob = 0u; ob < orig_nblks_lo; ++ob) {
+                if (ob == b) continue;
+                for (uint32_t q = 0u; q < n_lo; ++q) {
+                    pir_block_replace_val(fn, ob, lo_vals[q], lcssa_p[q]);
+                }
+            }
+            PirInst *tmut = &fn->insts.data[term_id];
+            tmut->targets[exit_ti].target    = lcssa_bid;
+            tmut->targets[exit_ti].arg_count = n_lp;
+            tmut->targets[exit_ti].args      = pir_alloc_ops(mod, n_lp);
+            for (uint32_t q = 0u; q < n_lp; ++q) {
+                tmut->targets[exit_ti].args[q] = lp_in[q];
+                exit_src[q]       = lp_pk[q];
+                exit_args_snap[q] = lp_in[q];
+            }
+            exit_bid  = lcssa_bid;
+            exit_argc = n_lp;
+        }
+        /* Re-fetch pointers after potential block/inst/value reallocations. */
+        blk   = &fn->blocks.data[b];
+        term  = &fn->insts.data[term_id];
+        pblk  = &fn->blocks.data[pre_bid];
+        pterm = &fn->insts.data[pblk->insts.data[pblk->insts.len - 1u]];
     }
 
     /* Snapshot loop metadata before mutating fn->blocks / fn->insts / fn->values. */
@@ -8297,7 +9091,7 @@ bool pir_opt_loop_unroll_partial(PirModule *mod, PirFunction *fn, const PirTarge
         bool changed = false;
         for (uint32_t b = 1u; b < orig_nblks; ++b) {
             if (done[b]) continue;
-            if (try_partial_unroll_block(mod, fn, &cfg, &li, target, b)) {
+            if (try_partial_unroll_block(mod, fn, &cfg, &dom, &li, target, b)) {
                 done[b] = true;
                 changed = true;
                 any = true;

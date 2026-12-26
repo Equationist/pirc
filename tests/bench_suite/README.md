@@ -16,7 +16,7 @@ A representative, multi-language, multi-target benchmark suite designed to guide
 ## Suite Matrix
 
 ### 1. Mainframe / Server / Desktop (`x86_64` & `AArch64`)
-* **C (`mainframe_c/`)** — `cc-pir + pirc` vs. **Clang** and **GNU GCC** (23 widely deployed permissive-licensed real-world libraries):
+* **C (`mainframe_c/`)** — `cc-pir + pirc` vs. **Clang** and **GNU GCC** (28 widely deployed permissive-licensed real-world libraries; supports `CAPS=baseline` generic SSE2, `CAPS=x86-64-v3`, `CAPS=x86-64-v4`, and `CAPS=native` on `x86_64`):
   * `zlib` (1.3.1, zlib — DEFLATE/inflate on mixed 512 KiB corpus + Adler32/CRC32)
   * `lz4` (1.10.0, BSD-2-Clause — high-speed block compress + decompress)
   * `bzip2` (1.0.8, bzip2 — Burrows-Wheeler block sorting, MTF, canonical Huffman)
@@ -40,7 +40,12 @@ A representative, multi-language, multi-target benchmark suite designed to guide
   * `libxml2` (2.12.9, MIT — XML DOM parse, tree traversal, attribute lookup, XPath)
   * `qhull` (8.0.2, Qhull permissive — reentrant 3D convex hull & 3D Delaunay triangulation computational geometry)
   * `opus` (1.5.2, BSD-3-Clause — IETF RFC 6716 pure-C fixed-point audio codec: CELT MDCT/range-coder music + SILK VoIP speech LPC)
-* **Fortran 77 (`mainframe_f77/`)** — `f77-pir + pirc` vs. **Flang** and **gfortran** (15 Netlib / HPC scientific libraries & codes):
+  * `zfp` (1.0.1, BSD-3-Clause — LLNL 3D floating-point array compression: 3D orthogonal block transforms, strided passes & bit-plane coding on `double`/`float` grids)
+  * `btree` (0.6.4, MIT — `tidwall/btree.c` generic B-tree with `compare` function-pointer callbacks, constant element-size specialization, insert/get/delete/scan)
+  * `picosat` (965, MIT — Armin Biere's pure-C CDCL SAT solver on phase-transition 3-SAT, pigeonhole UNSAT & graph coloring instances)
+  * `plutovg` (1.0.0, MIT — pure-C99 2D vector graphics rasterizer: cubic/quadratic Bézier tessellation, linear/radial gradients & Porter-Duff RGBA compositing)
+  * `dr_mp3` (`dr_libs`, MIT-0 — pure-C MPEG-1 Layer III decoder (`DR_MP3_NO_SIMD`): Huffman decoding, 36-pt IMDCT, joint stereo & polyphase QMF synthesis)
+* **Fortran 77 (`mainframe_f77/`)** — `f77-pir + pirc` vs. **Flang** and **gfortran** (17 Netlib / HPC scientific libraries & codes):
   * `f77_blas` (Netlib Reference BLAS L1/L2/L3, paired 1-to-1 with `cblas`)
   * `f77_linpack` (Netlib LINPACK `DGEFA`/`DGESL` + EISPACK `TQL2`)
   * `f77_lapack` (Netlib LAPACK BSD-3-Clause blocked Level-3 BLAS Cholesky `DPOTRF`/`DPOTRS` + LU `DGETRF`/`DGETRS`)
@@ -56,9 +61,11 @@ A representative, multi-language, multi-target benchmark suite designed to guide
   * `f77_fishpack` (Netlib NCAR Swarztrauber & Sweet `HWSCRT`/`GENBUN` direct 2D elliptic Helmholtz/Poisson PDE solver via cyclic reduction)
   * `f77_shallow` (NCAR Shallow-Water 2D atmospheric PDE finite-difference stencil with Asselin time filter)
   * `f77_slatec` (Netlib SLATEC `FNLIB` Wayne Fullerton double-precision special functions: Bessel J0/J1/Y0/Y1, Gamma, Erf/Erfc, Airy Ai)
+  * `f77_fishpack3d` (Netlib NCAR FISHPACK `HW3CRT`/`POIS3D`/`POS3D1` direct 3D elliptic Helmholtz/Poisson PDE solver via FFT/cosine transforms + Thomas tridiagonal sweeps)
+  * `f77_linpack_qr` (Netlib LINPACK `DPOFA`/`DPOSL` Cholesky & `DQRDC`/`DQRSL` column-pivoted Householder QR triangular factorizations)
 
 ### 2. Secondary Languages (vs. GCC)
-* **Ada 83 (`secondary_ada83/`)** — `ada-pir + pirc` vs. **GNAT (`-gnat83`)** (9 upstream permissive-licensed Ada 83 libraries from the Public Ada Library / ASE2):
+* **Ada 83 (`secondary_ada83/`)** — `ada-pir + pirc` vs. **GNAT (`-gnat83`)** (11 upstream permissive-licensed Ada 83 libraries from the Public Ada Library / ASE2):
   * `ada_dlist` (Richard Conn 1988 SIMTEL20 `Double_List_With_Sort`, Public Domain — generic doubly-linked list & in-place list Quicksort)
   * `ada_stab` (Stanford Anna Compiler `Symbol_Table_Manager`, Geoffrey O. Mendal 1987, 3,083 LOC, Public Domain — generic scoped compiler symbol table)
   * `ada_kalle` (Kalle Utilities Library, Wasiliy W. Molostoff 1995, unrestricted free software — generic balanced AVL tree `B_Tree_Avl`, generic `Deque_Types`, and packed `Boolean_Set`)
@@ -68,11 +75,14 @@ A representative, multi-language, multi-target benchmark suite designed to guide
   * `ada_vstring` (Rational Software Corp `Vstring`, 1988–90, 17 units, MIT/X11-equivalent permissive — heap dynamic strings, assign/append/prepend, breakset scan, compare & hash)
   * `ada_lparse_gset` (Richard Conn `Line_Parser` 1988 + TI/Booch Ch. 15 `Set_Package` 1985, Public Domain — lexical token parser + generic set algebra)
   * `ada_occ` (The Aerospace Corporation 1992–93 MIL-STD-1750A Object Code Compression, Public Domain — space-borne ROM lossless pattern-token compressor/decompressor with nested generic `Compression_Primitives` → `Memory_Hash_Table`)
-* **Modula-2 PIM4 (`secondary_m2/`)** — `m2-pir + pirc` vs. **GNU Modula-2 (`gm2 -fpim4`)** (6 upstream permissive-licensed Modula-2 libraries):
+  * `ada_fft` (PAL/ASE2 `ada_fft`, Public Domain — Glassman general-N radix complex FFT on power-of-2 and mixed-radix sizes)
+  * `ada_matrix` (PAL/ASE2 `matrix`, Roger Lee / Art Adamson 1984–91, Public Domain — dense matrix algebra, transpose, multiply & Gauss-Jordan inversion with complete pivoting)
+* **Modula-2 PIM4 (`secondary_m2/`)** — `m2-pir + pirc` vs. **GNU Modula-2 (`gm2 -fpim4`)** (7 upstream permissive-licensed Modula-2 libraries):
   * `m2_cocktail_sets` (GMD Karlsruhe Cocktail `Sets`, Apache-2.0 — compiler arbitrary-size bitset algebra)
   * `m2_cocktail_rel` (GMD Karlsruhe Cocktail `Relation` + `Sets`, Apache-2.0 — directed-graph Warshall transitive closure & topological cycle detection)
   * `m2_cocktail_sort` (GMD Karlsruhe Cocktail `Sort`, Apache-2.0 — generic Quicksort with procedure-variable callbacks)
   * `m2_cocktail_lists` (GMD Karlsruhe Cocktail `Lists`, Apache-2.0 — generic pointer linked lists)
+  * `m2_cocktail_idents` (GMD Karlsruhe Cocktail `Idents` + `StringM` + `DynArray` + `General`, Apache-2.0 — compiler identifier hash table & dynamic string arena)
   * `m2_ack_mathlib` (Vrije Universiteit ACK `Mathlib`, Ceriel Jacobs 1988, BSD-3-Clause — 15-KB pure Modula-2 polynomial transcendental math library)
   * `m2_ack_strings_conv` (Vrije Universiteit ACK `Strings` + `Conversions`, BSD-3-Clause — string manipulation & decimal/hex/octal radix formatting)
 * **Algol 68RS (`secondary_a68/`)** — `a68-pir + pirc` (`-O0` vs `-O2` vs `-O3`) on 6 upstream permissive-licensed UK Defence Research Agency (DRA) Malvern Algol 68RS `ctrans` compiler & `liba68prel` prelude libraries (Crown Copyright 1984–1994, `LICENCE-DRA` permissive; strictly excludes GPL `examples/` and `qad/`):
@@ -84,7 +94,7 @@ A representative, multi-language, multi-target benchmark suite designed to guide
   * `a68_dra_msg_options` (DRA `liba68prel` `messageproc.a68` + `options.a68` + `osmessages.a68` + `iomessages.a68` + `strops.a68`, 759 LOC — structured diagnostic message formatter & bitset options algebra)
 
 ### 3. Embedded C — 9 Targets with Exact Cycle Counts (`embedded_c/`)
-Benchmarks 18 real freestanding MCU/embedded workloads (12 embedded domain kernels + 6 upstream permissive-licensed zero-heap C libraries) comparing `cc-pir + pirc` against **Clang** (all 9 targets) and **`arm-none-eabi-gcc`** (Cortex-M4F, Cortex-M4 soft-FP, & Cortex-M0):
+Benchmarks 20 real freestanding MCU/embedded workloads (12 embedded domain kernels + 8 upstream permissive-licensed zero-heap C libraries) comparing `cc-pir + pirc` against **Clang** (all 9 targets) and **`arm-none-eabi-gcc`** (Cortex-M4F, Cortex-M4 soft-FP, & Cortex-M0):
 * `01_dsp_fir_iir` (CMSIS-DSP Q15 FIR + f32 Biquad IIR cascade)
 * `02_dsp_fft_imu` (Radix-2 f32 FFT + Madgwick IMU sensor fusion + FOC PID)
 * `03_crypto_chacha_sha` (RFC 8439 ChaCha20 + SHA-256 + AES-128)
@@ -103,6 +113,8 @@ Benchmarks 18 real freestanding MCU/embedded workloads (12 embedded domain kerne
 * `16_nanopb_proto` (`nanopb/nanopb` 0.4.9, zlib — zero-malloc embedded Protocol Buffers wire encoder & decoder)
 * `17_libfixmath` (`PetteriAimonen/libfixmath`, MIT — Q16.16 fixed-point trigonometry, sqrt, exp/log & linear interpolation)
 * `18_tiny_aes` (`kokke/tiny-AES-c` 1.0.0, Unlicense — freestanding AES-128 CBC & CTR block cipher)
+* `19_tjpgdec` (ChaN `TJpgDec` R0.03, permissive BSD-1-clause — zero-heap MCU baseline JPEG decoder: 8×8 integer IDCT, Huffman decoding & RGB565 output)
+* `20_qoi_codec` (`phoboslab/qoi`, MIT — zero-heap QOI lossless pixel encoder & decoder with 64-entry pixel hash table and run/diff/luma switches)
 
 | Target | Triple | Cycle Simulator | Architecture Model |
 |---|---|---|---|

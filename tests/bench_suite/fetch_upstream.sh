@@ -110,6 +110,13 @@ if [ "$MODE" = "all" ] || [ "$MODE" = "c" ]; then
     fetch_txz "duktape"    "https://duktape.org/duktape-2.7.0.tar.xz"
     fetch_tgz "qhull"      "https://github.com/qhull/qhull/archive/refs/tags/v8.0.2.tar.gz"
     fetch_tgz "opus"       "https://github.com/xiph/opus/releases/download/v1.5.2/opus-1.5.2.tar.gz"
+    fetch_tgz "zfp"        "https://github.com/LLNL/zfp/archive/refs/tags/1.0.1.tar.gz"
+    fetch_tgz "btree"      "https://github.com/tidwall/btree.c/archive/refs/tags/v0.6.4.tar.gz"
+    fetch_tgz "picosat"    "https://fmv.jku.at/picosat/picosat-965.tar.gz"
+    fetch_tgz "plutovg"    "https://github.com/sammycage/plutovg/archive/refs/tags/v1.0.0.tar.gz"
+    fetch_netlib_files "dr_mp3" \
+        "https://raw.githubusercontent.com/mackron/dr_libs/dfbebc36e7a17a0f9511798c1bd77d96f0e74413" \
+        LICENSE dr_mp3.h
 fi
 
 if [ "$MODE" = "all" ] || [ "$MODE" = "f77" ]; then
@@ -152,10 +159,18 @@ if [ "$MODE" = "all" ] || [ "$MODE" = "f77" ]; then
     fetch_netlib_files "netlib_odepack" "https://netlib.org/odepack" \
         opkdmain.f opkda1.f opkda2.f
 
-    # Netlib FISHPACK (NCAR Swarztrauber & Sweet direct elliptic 2D PDE cyclic reduction)
+    # Netlib FISHPACK (NCAR Swarztrauber & Sweet direct elliptic 2D & 3D PDE solvers)
     fetch_netlib_files "netlib_fishpack" "https://netlib.org/fishpack" \
         hwscrt.f genbun.f poisd2.f poisn2.f poisp2.f cosgen.f merge.f tri3.f trix.f \
         pimach.f epmach.f store.f
+    fetch_netlib_files "netlib_fishpack3d" "https://netlib.org/fishpack" \
+        hw3crt.f pois3d.f pos3d1.f
+    fetch_netlib_files "netlib_fftpack_sc" "https://netlib.org/fftpack" \
+        sint.f sinti.f cost.f costi.f sinqf.f sinqb.f sinqi.f cosqf.f cosqb.f cosqi.f
+
+    # Netlib LINPACK Cholesky & QR (F77 double precision)
+    fetch_netlib_files "netlib_linpack_qr" "https://netlib.org/linpack" \
+        dpofa.f dposl.f dqrdc.f dqrsl.f
 
     # Netlib LAPACK blocked Cholesky & LU + Level-3 BLAS helpers
     fetch_netlib_files "netlib_blas_l3" "https://netlib.org/blas" \
@@ -206,6 +221,8 @@ if [ "$MODE" = "all" ] || [ "$MODE" = "ada" ]; then
     fetch_zip "ada_lparse"   "http://archive.adaic.com/ase/ase02_02/comps/lparse/lparse.zip"
     fetch_zip "ada_gset"     "http://archive.adaic.com/ase/ase02_02/comps/gset/gset.zip"
     fetch_zip "ada_occ"      "http://archive.adaic.com/ase/ase02_02/comps/occ/occ.zip"
+    fetch_zip "ada_fft"      "http://archive.adaic.com/ase/ase02_02/comps/fft/ada_fft.zip"
+    fetch_zip "ada_matrix"   "http://archive.adaic.com/ase/ase02_02/comps/matrix/matrix.zip"
 fi
 
 if [ "$MODE" = "all" ] || [ "$MODE" = "m2" ]; then
@@ -213,6 +230,9 @@ if [ "$MODE" = "all" ] || [ "$MODE" = "m2" ]; then
     fetch_netlib_files "m2_cocktail" \
         "https://raw.githubusercontent.com/cocolab8/cocktail-src/master/reuse/src" \
         Sort.md Sort.mi Lists.md Lists.mi Sets.md Sets.mi Relation.md Relation.mi
+    fetch_netlib_files "m2_cocktail_extra" \
+        "https://raw.githubusercontent.com/cocolab8/cocktail-src/master/reuse/src" \
+        General.md General.mi DynArray.md DynArray.mi StringM.md StringM.mi Idents.md Idents.mi
 
     # Vrije Universiteit Amsterdam Compiler Kit (ACK) Modula-2 Library (BSD-3-Clause)
     fetch_netlib_files "m2_ack" \
@@ -272,6 +292,14 @@ if [ "$MODE" = "all" ] || [ "$MODE" = "emb_c" ]; then
     fetch_netlib_files "emb_tiny_aes" \
         "https://raw.githubusercontent.com/kokke/tiny-AES-c/v1.0.0" \
         unlicense.txt aes.h aes.c
+
+    # 7. ChaN TJpgDec (R0.03, permissive BSD-1-clause - zero-heap MCU JPEG IDCT + Huffman decoder)
+    fetch_zip "emb_tjpgdec" "https://elm-chan.org/fsw/tjpgd/arc/tjpgd3.zip"
+
+    # 8. QOI (phoboslab/qoi, MIT - single-header lossless pixel codec)
+    fetch_netlib_files "emb_qoi" \
+        "https://raw.githubusercontent.com/phoboslab/qoi/ffb2d2cb74a1de60819b21b939f7209aa53e91c1" \
+        LICENSE qoi.h
 fi
 
 echo "[fetch] All requested upstream sources ready in $UP"

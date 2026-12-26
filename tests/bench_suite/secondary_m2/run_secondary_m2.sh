@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 #
 # Secondary Modula-2 (PIM4) Benchmark Suite Runner:
-#   Compares m2-pir/pirc against GNU Modula-2 (gm2 -fpim4) on 6 real-world
+#   Compares m2-pir/pirc against GNU Modula-2 (gm2 -fpim4) on 7 real-world
 #   permissive-licensed upstream Modula-2 libraries (GMD Cocktail Apache-2.0
 #   and Vrije Universiteit ACK BSD-3-Clause):
 #     m2_cocktail_sets    (Cocktail Sets arbitrary-size bitset algebra)
@@ -12,6 +12,7 @@
 #     m2_cocktail_lists   (Cocktail Lists generic pointer linked lists)
 #     m2_ack_mathlib      (ACK Mathlib 15-KB pure Modula-2 polynomial math)
 #     m2_ack_strings_conv (ACK Strings + Conversions string & radix formatting)
+#     m2_cocktail_idents  (Cocktail Idents + StringM + DynArray + General)
 
 set -euo pipefail
 
@@ -255,6 +256,185 @@ open(sys.argv[2], "w").write(r)
 PY
 }
 
+# Stage Cocktail extra modules (General, DynArray, StringM, Idents) in $TMP/cocktail_extra
+stage_cocktail_extra() {
+    local d="$TMP/cocktail_extra"
+    [ -d "$d" ] && return 0
+    stage_cocktail
+    mkdir -p "$d"
+    cp "$TMP/cocktail/CockIO.def"  "$d/CockIO.def"
+    cp "$TMP/cocktail/CockIO.mod"  "$d/CockIO.mod"
+    cp "$TMP/cocktail/rMemory.def" "$d/rMemory.def"
+    cp "$TMP/cocktail/rMemory.mod" "$d/rMemory.mod"
+
+    cat > "$d/CockStrings.def" <<'EOF'
+DEFINITION MODULE CockStrings;
+FROM CockIO IMPORT tFile;
+CONST cMaxStrLength = 255;
+TYPE
+  tStringIndex = [0 .. cMaxStrLength];
+  tString = RECORD
+    Chars  : ARRAY [1 .. cMaxStrLength] OF CHAR;
+    Length : tStringIndex;
+  END;
+PROCEDURE WriteS (f: tFile; VAR s: tString);
+END CockStrings.
+EOF
+    cat > "$d/CockStrings.mod" <<'EOF'
+IMPLEMENTATION MODULE CockStrings;
+FROM CockIO IMPORT tFile, WriteC;
+PROCEDURE WriteS (f: tFile; VAR s: tString);
+VAR i: tStringIndex;
+BEGIN
+  FOR i := 1 TO s.Length DO WriteC (f, s.Chars [i]); END;
+END WriteS;
+END CockStrings.
+EOF
+    cat > "$d/WStrings.def" <<'EOF'
+DEFINITION MODULE WStrings;
+FROM CockIO IMPORT tFile;
+CONST cMaxStrLength = 63;
+TYPE
+  WCHAR = CARDINAL;
+  tStringIndex = [0 .. cMaxStrLength];
+  tString = RECORD
+    Chars  : ARRAY [1 .. cMaxStrLength] OF WCHAR;
+    Length : tStringIndex;
+  END;
+  tWString = tString;
+PROCEDURE WriteS (f: tFile; VAR s: tWString);
+END WStrings.
+EOF
+    cat > "$d/WStrings.mod" <<'EOF'
+IMPLEMENTATION MODULE WStrings;
+FROM CockIO IMPORT tFile;
+PROCEDURE WriteS (f: tFile; VAR s: tWString);
+BEGIN END WriteS;
+END WStrings.
+EOF
+
+    # Adapt upstream Cocktail General, DynArray, StringM, Idents for strict
+    # single-pass PIM4 (m2-pir & gm2 -fpim4): map Mocka LONGCARD -> LONGINT,
+    # drop OS argv/BITSET extensions, rename Strings/IO to CockStrings/CockIO,
+    # order helpers before callers, and keep pointer-array bounds portable.
+    sed 's/LONGCARD/LONGINT/g' "$UP/m2_cocktail_extra/General.md" > "$d/General.def"
+    python3 - "$UP/m2_cocktail_extra/General.mi" "$d/General.mod" <<'PY'
+import sys
+s = open(sys.argv[1]).read()
+s = s.replace("LONGCARD", "LONGINT")
+s = s.replace("FROM Argument\tIMPORT ArgTable, GetArgs;\n", "")
+s = s.replace("FROM rSystem\tIMPORT PutArgs;\n", "")
+s = s.replace("VAR\n   argc\t\t: SHORTCARD;\n   argv\t\t: ArgTable;\n", "")
+s = s.replace("   AlignMask := {0 .. TSIZE (LONGINT) * 8 - 1} - BITSET (MaxAlign - 1);\n", "   AlignMask := {};\n")
+s = s.replace("   GetArgs (argc, argv);\n   PutArgs (argc, argv);\n", "")
+open(sys.argv[2], "w").write(s)
+PY
+
+    cp "$UP/m2_cocktail_extra/DynArray.md" "$d/DynArray.def"
+    python3 - "$UP/m2_cocktail_extra/DynArray.mi" "$d/DynArray.mod" <<'PY'
+import sys
+s = open(sys.argv[1]).read()
+s = s.replace("FROM IO\t\tIMPORT", "FROM CockIO\tIMPORT")
+s = s.replace("FROM General\tIMPORT Log2, Exp2, MaxAlign, AlignMask, Max;",
+              "FROM General\tIMPORT Log2, Exp2, MaxAlign, Max;")
+s = s.replace("VAR\n   MinSizeSmallBlock",
+              "TYPE tLongArrPtr = POINTER TO ARRAY [0 .. 4094] OF LONGINT;\n\nVAR\n   MinSizeSmallBlock")
+# Move AlignedSize before MakeArray for single-pass PIM4
+p_make = s.find("PROCEDURE MakeArray")
+p_aln  = s.find("PROCEDURE AlignedSize")
+p_beg  = s.find("\nBEGIN\n   MinSizeSmallBlock")
+if 0 < p_make < p_aln < p_beg:
+    aln = s[p_aln:p_beg]
+    s = s[:p_make] + aln + "\n" + s[p_make:p_aln] + s[p_beg:]
+# Portable shrink alignment and word-copy loop without Mocka BITSET/ADDRESS casts
+s = s.replace(
+    "      Source, Target\t: POINTER TO LONGINT;\n",
+    "      Source, Target\t: tLongArrPtr;\n"
+)
+s = s.replace(
+    "ByteCount := LONGINT (BITSET (NewElmtCount * ElmtSize + MaxAlign - 1) * AlignMask);",
+    "ByteCount := ((NewElmtCount * ElmtSize + MaxAlign - 1) DIV MaxAlign) * MaxAlign;"
+)
+s = s.replace(
+    "Free (OldElmtCount * ElmtSize - ByteCount, ArrayPtr + CARDINAL (ByteCount));",
+    "(* shrink skipped for malloc/free *)"
+)
+s = s.replace(
+    "\t    Source := ArrayPtr;\n"
+    "\t    Target := NewPtr;\n"
+    "\t    FOR i := 1 TO OldElmtCount * ElmtSize DIV TSIZE (LONGINT) DO\n"
+    "\t       Target ^ := Source ^;\n"
+    "\t       Source := ADDRESS (ADDRESS (Source) + TSIZE (LONGINT));\n"
+    "\t       Target := ADDRESS (ADDRESS (Target) + TSIZE (LONGINT));\n"
+    "\t    END;",
+    "\t    Source := tLongArrPtr (ArrayPtr);\n"
+    "\t    Target := tLongArrPtr (NewPtr);\n"
+    "\t    FOR i := 0 TO OldElmtCount * ElmtSize DIV VAL (LONGINT, TSIZE (LONGINT)) - 1 DO\n"
+    "\t       Target^[i] := Source^[i];\n"
+    "\t    END;"
+)
+s = s.replace("MOD TSIZE (LONGINT)", "MOD VAL (LONGINT, TSIZE (LONGINT))")
+s = s.replace("Max (TSIZE (ADDRESS), MaxAlign)", "Max (VAL (INTEGER, TSIZE (ADDRESS)), VAL (INTEGER, MaxAlign))")
+open(sys.argv[2], "w").write(s)
+PY
+
+    sed -e 's/FROM IO/FROM CockIO/g' -e 's/FROM Strings/FROM CockStrings/g' \
+        "$UP/m2_cocktail_extra/StringM.md" > "$d/StringM.def"
+    python3 - "$UP/m2_cocktail_extra/StringM.mi" "$d/StringM.mod" <<'PY'
+import sys
+s = open(sys.argv[1]).read()
+s = s.replace("FROM IO", "FROM CockIO")
+s = s.replace("FROM Strings", "FROM CockStrings")
+s = s.replace("10000000", "32766")
+s = s.replace("InitialMemorySize\t= 1024 * 20;", "InitialMemorySize\t= 3072;")
+s = s.replace("ADDRESS (MemoryPtr)", "VAL (ADDRESS, MemoryPtr)")
+s = s.replace("NeededSpace := s.Length + 2;", "NeededSpace := VAL (LONGINT, s.Length) + 2;")
+s = s.replace("NeededSpace := s.Length * TSIZE (WStrings.WCHAR) + 2;",
+              "NeededSpace := VAL (LONGINT, s.Length) * VAL (LONGINT, TSIZE (WStrings.WCHAR)) + 2;")
+s = s.replace("tStringRef (Length (r))", "VAL (tStringRef, Length (r))")
+s = s.replace("sLength := Length (StringPtr) + 2;", "sLength := VAL (LONGINT, Length (StringPtr)) + 2;")
+s = s.replace("WriteI (StdOutput, StringPtr, 5);", "WriteI (StdOutput, VAL (INTEGER, StringPtr), 5);")
+# Reorder Length before GetString, and BeginStringMemory before InitStringMemory
+p_get = s.find("PROCEDURE GetString")
+p_len = s.find("PROCEDURE Length")
+p_ise = s.find("PROCEDURE IsEqual")
+if 0 < p_get < p_len < p_ise:
+    s = s[:p_get] + s[p_len:p_ise] + s[p_get:p_len] + s[p_ise:]
+p_ini = s.find("PROCEDURE InitStringMemory")
+p_beg = s.find("PROCEDURE BeginStringMemory")
+p_cls = s.find("PROCEDURE CloseStringMemory")
+if 0 < p_ini < p_beg < p_cls:
+    s = s[:p_ini] + s[p_beg:p_cls] + s[p_ini:p_beg] + s[p_cls:]
+open(sys.argv[2], "w").write(s)
+PY
+
+    sed -e 's/FROM IO/FROM CockIO/g' -e 's/FROM Strings/FROM CockStrings/g' \
+        -e 's/SHORTCARD/CARDINAL/g' "$UP/m2_cocktail_extra/Idents.md" > "$d/Idents.def"
+    python3 - "$UP/m2_cocktail_extra/Idents.mi" "$d/Idents.mod" <<'PY'
+import sys
+s = open(sys.argv[1]).read()
+s = s.replace("FROM IO", "FROM CockIO")
+s = s.replace("FROM Strings", "FROM CockStrings")
+s = s.replace("IMPORT Strings, WStrings, StringM;", "IMPORT CockStrings, WStrings, StringM;")
+s = s.replace("      Strings.WriteS", "      CockStrings.WriteS")
+s = s.replace("1000000", "1535")
+s = s.replace("lIdentCount := IdentCount;", "lIdentCount := VAL (LONGINT, IdentCount);")
+s = s.replace("RETURN StringM.Length (IdentTablePtr^[i].String);",
+              "RETURN VAL (INTEGER, StringM.Length (IdentTablePtr^[i].String));")
+s = s.replace(
+    "PROCEDURE BeginIdents;\n   BEGIN\n      IdentTablePtr\t:= ADR (NoIdentArray);\n      IdentTableSize\t:= 0;\n      IdentCount\t:= 1;\n      HashTable [0]\t:= NoIdent;\n   END BeginIdents;",
+    "PROCEDURE BeginIdents;\n   VAR i: HashIndex;\n   BEGIN\n      IdentTablePtr\t:= ADR (NoIdentArray);\n      IdentTableSize\t:= 0;\n      IdentCount\t:= 1;\n      HashTable [0]\t:= NoIdent;\n      FOR i := 1 TO HashTableSize DO HashTable [i] := cNoIdent; END;\n   END BeginIdents;"
+)
+# Reorder BeginIdents before InitIdents
+p_ini = s.find("PROCEDURE InitIdents")
+p_beg = s.find("PROCEDURE BeginIdents")
+p_cls = s.find("PROCEDURE CloseIdents")
+if 0 < p_ini < p_beg < p_cls:
+    s = s[:p_ini] + s[p_beg:p_cls] + s[p_ini:p_beg] + s[p_cls:]
+open(sys.argv[2], "w").write(s)
+PY
+}
+
 # Stage ACK Modula-2 modules in $TMP/ack
 stage_ack() {
     local d="$TMP/ack"
@@ -438,6 +618,13 @@ if want_bench m2_ack_strings_conv; then
     stage_ack
     run_m2_bench m2_ack_strings_conv "$TMP/ack" "$SCRIPT_DIR/bench_ack_strings_conv.mod" \
         Strings Conversions
+fi
+
+# 7. Cocktail Idents + StringM + DynArray + General
+if want_bench m2_cocktail_idents; then
+    stage_cocktail_extra
+    run_m2_bench m2_cocktail_idents "$TMP/cocktail_extra" "$SCRIPT_DIR/bench_cocktail_idents.mod" \
+        CockIO rMemory CockStrings WStrings General DynArray StringM Idents
 fi
 
 BASE_M2="${GM2:+gm2}"
