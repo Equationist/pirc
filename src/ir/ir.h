@@ -661,6 +661,7 @@ typedef struct {
     PirValueId    *extra_results; /* Results 2..result_count-1 (arena-allocated, NULL when <= 2) */
     uint32_t       result_count;  /* Explicit count when >= 3 (0 => derive from results[0..1]) */
     uint32_t       align;         /* Byte alignment (0 if unspecified) */
+    uint8_t        tbaa;          /* Optional TBAA class tag (0 = aliases-all, 1..6 = scalar/ptr classes) */
     uint64_t       imm_u64;   /* Static field index, alloca byte size, or lane index */
     PirType        aux_type;  /* Aggregate type for alloca/field_ptr/elem_ptr/va_arg_buf */
     PirSigId       sig_id;    /* Signature for call_indirect / invoke indirect */

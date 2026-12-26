@@ -1581,13 +1581,44 @@ static const char *pir_cas_fail_order_str(uint8_t ord) {
   return "seq_cst";
 }
 
-static bool is_known_aligned_atomic_ptr(Node *ptr, int64_t sz);
+static bool is_known_aligned_atomic_lval_ex(Node *n, int64_t sz, bool allow_struct_ptr);
 
-static bool is_known_aligned_atomic_lval(Node *n, int64_t sz) {
+static bool is_known_aligned_atomic_ptr_ex(Node *ptr, int64_t sz, bool allow_struct_ptr) {
+  if (!ptr || sz <= 1 || sz > 8)
+    return false;
+  while (ptr && ptr->kind == ND_CAST && is_ptr(ptr->ty) && ptr->m.lhs && ptr->m.lhs->ty) {
+    if (!is_ptr(ptr->m.lhs->ty) && !is_array(ptr->m.lhs->ty))
+      return false;
+    ptr = ptr->m.lhs;
+  }
+  if (!ptr || !ptr->ty)
+    return false;
+  if (ptr->kind == ND_ADDR)
+    return is_known_aligned_atomic_lval_ex(ptr->m.lhs, sz, allow_struct_ptr);
+  if (is_array(ptr->ty))
+    return is_known_aligned_atomic_lval_ex(ptr, sz, allow_struct_ptr);
+  if (ptr->kind == ND_ADD || ptr->kind == ND_SUB) {
+    Node *l = ptr->m.lhs, *r = ptr->m.rhs;
+    Node *ptr_op = (l && l->ty && (is_ptr(l->ty) || is_array(l->ty))) ? l
+                 : (ptr->kind == ND_ADD && r && r->ty && (is_ptr(r->ty) || is_array(r->ty))) ? r : NULL;
+    if (!ptr_op || !ptr_op->ty->base || ptr_op->ty->base->size <= 0 ||
+        (ptr_op->ty->base->size % sz) != 0)
+      return false;
+    return is_known_aligned_atomic_ptr_ex(ptr_op, sz, allow_struct_ptr);
+  }
+  if (allow_struct_ptr && is_ptr(ptr->ty) && ptr->ty->base &&
+      (ptr->ty->base->kind == TY_STRUCT || ptr->ty->base->kind == TY_UNION) &&
+      ptr->ty->base->align >= sz) {
+    return true;
+  }
+  return false;
+}
+
+static bool is_known_aligned_atomic_lval_ex(Node *n, int64_t sz, bool allow_struct_ptr) {
   if (!n || sz <= 1 || sz > 8)
     return false;
   if (n->kind == ND_DEREF)
-    return is_known_aligned_atomic_ptr(n->m.lhs, sz);
+    return is_known_aligned_atomic_ptr_ex(n->m.lhs, sz, allow_struct_ptr);
   if (n->kind == ND_VAR && n->m.var) {
     Obj *v = n->m.var;
     if (v->kind == OBJ_INDIR)
@@ -1597,15 +1628,21 @@ static bool is_known_aligned_atomic_lval(Node *n, int64_t sz) {
       al = (int32_t)sz;
     return al >= sz;
   }
+  if (n->kind == ND_MEMBER && n->m.member && n->m.lhs) {
+    Member *m = n->m.member;
+    if (m->is_packed || m->offset < 0 || (m->offset % sz) != 0)
+      return false;
+    return is_known_aligned_atomic_lval_ex(n->m.lhs, sz, true);
+  }
   return false;
 }
 
+static bool is_known_aligned_atomic_lval(Node *n, int64_t sz) {
+  return is_known_aligned_atomic_lval_ex(n, sz, false);
+}
+
 static bool is_known_aligned_atomic_ptr(Node *ptr, int64_t sz) {
-  while (ptr && ptr->kind == ND_CAST && is_ptr(ptr->ty) && ptr->m.lhs)
-    ptr = ptr->m.lhs;
-  if (ptr && ptr->kind == ND_ADDR)
-    return is_known_aligned_atomic_lval(ptr->m.lhs, sz);
-  return false;
+  return is_known_aligned_atomic_ptr_ex(ptr, sz, false);
 }
 
 static void emit_atomic_scalar_raw(AtomicOp op, int dst_tid, const char *pt,
@@ -1676,8 +1713,95 @@ static int emit_atomic_scalar_op(AtomicOp op, PirVal addr, int val_tid, const ch
   return r;
 }
 
+static bool node_has_union_access(Node *n) {
+  for (int depth = 0; n && depth < 16; ++depth) {
+    if (n->ty && n->ty->kind == TY_UNION)
+      return true;
+    if (n->kind == ND_MEMBER) {
+      if (n->m.lhs && n->m.lhs->ty && n->m.lhs->ty->kind == TY_UNION)
+        return true;
+      n = n->m.lhs;
+      continue;
+    }
+    if (n->kind == ND_DEREF || n->kind == ND_ADDR || n->kind == ND_CAST) {
+      n = n->m.lhs;
+      continue;
+    }
+    if (n->kind == ND_COMMA || n->kind == ND_CHAIN) {
+      n = n->m.rhs;
+      continue;
+    }
+    if (n->kind == ND_COND)
+      return node_has_union_access(n->ctrl.then) || node_has_union_access(n->ctrl.els);
+    if (n->kind == ND_ADD || n->kind == ND_SUB) {
+      Node *l = n->m.lhs, *r = n->m.rhs;
+      if (l && l->ty && (is_ptr(l->ty) || is_array(l->ty))) {
+        n = l;
+        continue;
+      }
+      if (n->kind == ND_ADD && r && r->ty && (is_ptr(r->ty) || is_array(r->ty))) {
+        n = r;
+        continue;
+      }
+    }
+    break;
+  }
+  return false;
+}
+
+static uint8_t pir_tbaa_tag_for_type(Type *ty, bool is_union_or_char_ctx) {
+  if (!ty || is_union_or_char_ctx || opt_pir_opt_level < 2)
+    return 0u;
+  if ((ty->qual & (Q_VOLATILE | Q_ATOMIC)) != 0)
+    return 0u;
+  switch (ty->kind) {
+  case TY_SHORT:
+  case TY_INT:
+  case TY_LONG:
+  case TY_LONGLONG:
+    if (ty->size == 2) return 1u;
+    if (ty->size == 4) return 2u;
+    if (ty->size == 8) return 3u;
+    return 0u;
+  case TY_FLOAT:
+    return (ty->size == 4) ? 4u : 0u;
+  case TY_DOUBLE:
+    return (ty->size == 8) ? 5u : 0u;
+  case TY_PTR:
+  case TY_NULLPTR:
+    return 6u;
+  case TY_VOID:
+  case TY_BOOL:
+  case TY_PCHAR:
+  case TY_CHAR:
+  case TY_INT128:
+  case TY_LDOUBLE:
+  case TY_CFLOAT:
+  case TY_CDOUBLE:
+  case TY_CLDOUBLE:
+  case TY_ENUM_INCMP:
+  case TY_FUNC:
+  case TY_FUNC_INCMP:
+  case TY_ARRAY:
+  case TY_ARRAY_INCMP:
+  case TY_VLA:
+  case TY_STRUCT:
+  case TY_UNION:
+  case TY_BITINT:
+  case TY_AUTO:
+    return 0u;
+  }
+  return 0u;
+}
+
+static uint8_t pir_tbaa_tag_for_lval(Node *node) {
+  if (!node || !node->ty)
+    return 0u;
+  return pir_tbaa_tag_for_type(node->ty, node_has_union_access(node));
+}
+
 static PirVal emit_load_scalar_ex(PirVal addr, Type *ty, int32_t align_hint,
-                                  uint8_t order, bool known_aligned) {
+                                  uint8_t order, bool known_aligned, uint8_t tbaa) {
   ensure_open_block();
   const char *pt = pir_scalar_ty_name(ty);
   int r;
@@ -1687,15 +1811,19 @@ static PirVal emit_load_scalar_ex(PirVal addr, Type *ty, int32_t align_hint,
   } else {
     int32_t p2 = align_floor_pow2(align_hint > 0 ? align_hint : pir_scalar_align(ty));
     r = new_tid();
-    sb_printf(&fc->body_sb, "    %%t%d = load.%s %%t%d, align %d%s\n",
-              r, pt, addr.id, p2, (ty->qual & Q_VOLATILE) ? " [volatile]" : "");
+    if (tbaa != 0u && !(ty->qual & Q_VOLATILE))
+      sb_printf(&fc->body_sb, "    %%t%d = load.%s %%t%d, align %d, tbaa %u\n",
+                r, pt, addr.id, p2, (unsigned)tbaa);
+    else
+      sb_printf(&fc->body_sb, "    %%t%d = load.%s %%t%d, align %d%s\n",
+                r, pt, addr.id, p2, (ty->qual & Q_VOLATILE) ? " [volatile]" : "");
   }
   PirVal res = {r, pt};
   return emit_bitint_norm(res, ty);
 }
 
 static void emit_store_scalar_ex(PirVal val, PirVal addr, Type *ty, int32_t align_hint,
-                                 uint8_t order, bool known_aligned) {
+                                 uint8_t order, bool known_aligned, uint8_t tbaa) {
   ensure_open_block();
   const char *pt = pir_scalar_ty_name(ty);
   if (ty->qual & Q_ATOMIC) {
@@ -1703,13 +1831,17 @@ static void emit_store_scalar_ex(PirVal val, PirVal addr, Type *ty, int32_t alig
     emit_atomic_scalar_op(AT_STORE, addr, val.id, pt, sz, order, known_aligned);
   } else {
     int32_t p2 = align_floor_pow2(align_hint > 0 ? align_hint : pir_scalar_align(ty));
-    sb_printf(&fc->body_sb, "    store.%s %%t%d, %%t%d, align %d%s\n",
-              pt, val.id, addr.id, p2, (ty->qual & Q_VOLATILE) ? " [volatile]" : "");
+    if (tbaa != 0u && !(ty->qual & Q_VOLATILE))
+      sb_printf(&fc->body_sb, "    store.%s %%t%d, %%t%d, align %d, tbaa %u\n",
+                pt, val.id, addr.id, p2, (unsigned)tbaa);
+    else
+      sb_printf(&fc->body_sb, "    store.%s %%t%d, %%t%d, align %d%s\n",
+                pt, val.id, addr.id, p2, (ty->qual & Q_VOLATILE) ? " [volatile]" : "");
   }
 }
 
 static void emit_store_scalar(PirVal val, PirVal addr, Type *ty, int32_t align_hint) {
-  emit_store_scalar_ex(val, addr, ty, align_hint, 5, false);
+  emit_store_scalar_ex(val, addr, ty, align_hint, 5, false, 0u);
 }
 
 static PirVal emit_ptr_add_imm(PirVal base, int64_t off) {
@@ -1766,15 +1898,21 @@ static void emit_store_bytes(PirVal addr, int val64, int32_t count, const char *
 
 static PirVal emit_bitfield_result(int val64, Member *mem) {
   int ret64 = val64;
-  if (mem->bit_width < 64) {
-    int sh = 64 - mem->bit_width;
-    int s1 = new_tid();
-    int s2 = new_tid();
-    sb_printf(&fc->body_sb, "    %%t%d = shl.i64 %%t%d, %d\n", s1, val64, sh);
+  if (mem->bit_width > 0 && mem->bit_width < 64) {
     bool is_u = mem->ty->is_unsigned || mem->ty->kind == TY_BOOL;
-    sb_printf(&fc->body_sb, "    %%t%d = %s.i64 %%t%d, %d\n",
-              s2, is_u ? "shr" : "sar", s1, sh);
-    ret64 = s2;
+    if (is_u) {
+      uint64_t mask = (UINT64_C(1) << mem->bit_width) - UINT64_C(1);
+      int m = new_tid();
+      sb_printf(&fc->body_sb, "    %%t%d = and.i64 %%t%d, %" PRIu64 "\n", m, val64, mask);
+      ret64 = m;
+    } else {
+      int sh = 64 - mem->bit_width;
+      int s1 = new_tid();
+      int s2 = new_tid();
+      sb_printf(&fc->body_sb, "    %%t%d = shl.i64 %%t%d, %d\n", s1, val64, sh);
+      sb_printf(&fc->body_sb, "    %%t%d = sar.i64 %%t%d, %d\n", s2, s1, sh);
+      ret64 = s2;
+    }
   }
   const char *dst_t = pir_scalar_ty_name(mem->ty);
   if (!strcmp(dst_t, "i64")) {
@@ -2370,7 +2508,8 @@ static PirVal emit_load_node(Node *node, PirVal addr) {
   int32_t al = effective_lval_align(node);
   int64_t sz = node->ty->size > 0 ? node->ty->size : 1;
   return emit_load_scalar_ex(addr, node->ty, al, node->mem_order,
-                             is_known_aligned_atomic_lval(node, sz));
+                             is_known_aligned_atomic_lval(node, sz),
+                             pir_tbaa_tag_for_lval(node));
 }
 
 static PirVal emit_store_node(Node *lhs, PirVal val, PirVal addr, Node *rhs_node) {
@@ -2423,7 +2562,8 @@ static PirVal emit_store_node(Node *lhs, PirVal val, PirVal addr, Node *rhs_node
   int32_t al = effective_lval_align(lhs);
   int64_t sz = lhs->ty->size > 0 ? lhs->ty->size : 1;
   emit_store_scalar_ex(val, addr, lhs->ty, al, lhs->mem_order,
-                       is_known_aligned_atomic_lval(lhs, sz));
+                       is_known_aligned_atomic_lval(lhs, sz),
+                       pir_tbaa_tag_for_lval(lhs));
   return val;
 }
 
@@ -3029,8 +3169,13 @@ static PirVal emit_load_local_slot(LocalInfo *li, Type *ty) {
   if (ty->qual & Q_ATOMIC) {
     emit_atomic_scalar_raw(AT_LOAD, r, pt, -1, lbuf, 5);
   } else {
-    sb_printf(&fc->body_sb, "    %%t%d = load.%s %s, align %d%s\n",
-              r, pt, lbuf, p2, (ty->qual & Q_VOLATILE) ? " [volatile]" : "");
+    uint8_t tbaa = pir_tbaa_tag_for_type(ty, false);
+    if (tbaa != 0u && !(ty->qual & Q_VOLATILE))
+      sb_printf(&fc->body_sb, "    %%t%d = load.%s %s, align %d, tbaa %u\n",
+                r, pt, lbuf, p2, (unsigned)tbaa);
+    else
+      sb_printf(&fc->body_sb, "    %%t%d = load.%s %s, align %d%s\n",
+                r, pt, lbuf, p2, (ty->qual & Q_VOLATILE) ? " [volatile]" : "");
   }
   PirVal res = {r, pt};
   return emit_bitint_norm(res, ty);
@@ -3046,8 +3191,13 @@ static void emit_store_local_slot(PirVal val, LocalInfo *li, Type *ty) {
   if (ty->qual & Q_ATOMIC) {
     emit_atomic_scalar_raw(AT_STORE, -1, pt, val.id, lbuf, 5);
   } else {
-    sb_printf(&fc->body_sb, "    store.%s %%t%d, %s, align %d%s\n",
-              pt, val.id, lbuf, p2, (ty->qual & Q_VOLATILE) ? " [volatile]" : "");
+    uint8_t tbaa = pir_tbaa_tag_for_type(ty, false);
+    if (tbaa != 0u && !(ty->qual & Q_VOLATILE))
+      sb_printf(&fc->body_sb, "    store.%s %%t%d, %s, align %d, tbaa %u\n",
+                pt, val.id, lbuf, p2, (unsigned)tbaa);
+    else
+      sb_printf(&fc->body_sb, "    store.%s %%t%d, %s, align %d%s\n",
+                pt, val.id, lbuf, p2, (ty->qual & Q_VOLATILE) ? " [volatile]" : "");
   }
 }
 

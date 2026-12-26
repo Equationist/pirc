@@ -986,7 +986,7 @@ static int32_t slp_build_node(SlpCtx *ctx, const PirOperand *ops, uint32_t vf,
 static bool slp_compute_schedule_and_cost(SlpCtx *ctx, const int32_t *root_ids, uint32_t nroots,
                                           uint32_t root_pos,
                                           uint32_t seed_scalar_cost, uint32_t seed_vec_cost,
-                                          bool *lane_ext_out) {
+                                          bool is_int_red, bool *lane_ext_out) {
     /* Compute bottom-up emit_pos for every node (fixpoint handles shared DAG nodes). */
     for (uint32_t i = 0u; i < ctx->nnodes; ++i) {
         SlpNode *n = &ctx->nodes[i];
@@ -1050,6 +1050,7 @@ static bool slp_compute_schedule_and_cost(SlpCtx *ctx, const int32_t *root_ids, 
     uint32_t vc_cost = seed_vec_cost;
     uint32_t vec_work_nodes = 0u;
     bool     has_int_gather = false;
+    uint32_t int_gather_val_lanes = 0u;
     uint32_t n_int_ext      = 0u;
     bool     has_v2f32      = false;
 
@@ -1063,14 +1064,23 @@ static bool slp_compute_schedule_and_cost(SlpCtx *ctx, const int32_t *root_ids, 
             vc_cost += (pir_type_is_int(n->scalar_ty) && n->lanes[0].kind == PIR_OPER_VAL) ? 2u : 1u;
         } else if (n->kind == SLP_NODE_GATHER) {
             if (pir_type_is_int(n->scalar_ty)) {
-                /* Lane 0 splat (1) + (vf - 1) serial cross-domain GP->SIMD lane inserts
-                 * (2 per runtime GP scalar, 1 per immediate). */
-                uint32_t gcost = 1u;
-                for (uint32_t k = 1u; k < n->vf; ++k) {
-                    gcost += (n->lanes[k].kind == PIR_OPER_VAL) ? 2u : 1u;
+                /* Each gathered runtime GP scalar lane needs a scalar producer + cross-domain
+                 * GP->SIMD dup/insert (~2 cycles/lane on ARM64 & x86-64); immediates cost 1. */
+                uint32_t gcost = 0u;
+                uint32_t gvals = 0u;
+                for (uint32_t k = 0u; k < n->vf; ++k) {
+                    if (n->lanes[k].kind == PIR_OPER_VAL) {
+                        gcost += 2u;
+                        gvals++;
+                    } else {
+                        gcost += 1u;
+                    }
                 }
                 vc_cost += gcost;
-                has_int_gather = true;
+                if (gvals > 0u) {
+                    has_int_gather = true;
+                    int_gather_val_lanes += gvals;
+                }
             } else if (is_v2f32) {
                 /* 64-bit v2f32 packing from 2 non-contiguous scalar floats rarely beats
                  * 2-wide superscalar FP execution; price gather accurately at 4. */
@@ -1084,11 +1094,29 @@ static bool slp_compute_schedule_and_cost(SlpCtx *ctx, const int32_t *root_ids, 
             vec_work_nodes++;
         } else if (n->kind == SLP_NODE_OP) {
             if (n->op == PIR_OP_SEXT || n->op == PIR_OP_ZEXT || n->op == PIR_OP_TRUNC) {
-                uint32_t sb = pir_scalar_bits(ctx->nodes[n->children[0]].scalar_ty.u.scalar, 8u);
+                const SlpNode *cn = &ctx->nodes[n->children[0]];
+                uint32_t sb = pir_scalar_bits(cn->scalar_ty.u.scalar, 8u);
                 uint32_t db = pir_scalar_bits(n->scalar_ty.u.scalar, 8u);
                 uint32_t ratio = (db > sb) ? (db / sb) : (sb / db);
                 uint32_t steps = (ratio >= 8u) ? 3u : (ratio >= 4u) ? 2u : 1u;
-                sc_cost += n->vf;
+                /* On ARM64/x86-64, scalar sext/zext of gathered scalar loads folds into
+                 * ldrsh/ldrh/movsx/movzx for free; avoid crediting phantom scalar ext savings. */
+                bool fused_scalar_load_ext = false;
+                if ((n->op == PIR_OP_SEXT || n->op == PIR_OP_ZEXT) &&
+                    cn->kind == SLP_NODE_GATHER) {
+                    uint32_t n_ld = 0u;
+                    for (uint32_t k = 0u; k < cn->vf; ++k) {
+                        if (cn->lanes[k].kind == PIR_OPER_VAL && cn->lanes[k].u.val < ctx->nvals) {
+                            int32_t ldp = ctx->val_def_pos[cn->lanes[k].u.val];
+                            if (ldp >= 0 &&
+                                ctx->fn->insts.data[blk->insts.data[ldp]].op == PIR_OP_LOAD) {
+                                n_ld++;
+                            }
+                        }
+                    }
+                    if (n_ld * 2u >= cn->vf) fused_scalar_load_ext = true;
+                }
+                if (!fused_scalar_load_ext) sc_cost += n->vf;
                 vc_cost += steps;
                 vec_work_nodes++;
             } else if (n->op == PIR_OP_SITOFP || n->op == PIR_OP_UITOFP) {
@@ -1195,9 +1223,10 @@ static bool slp_compute_schedule_and_cost(SlpCtx *ctx, const int32_t *root_ids, 
         }
     }
 
-    /* Penalize scalar->SIMD->scalar integer round-trips (both gather and extract in one tree). */
-    if (has_int_gather && n_int_ext > 0u) {
-        vc_cost += 2u;
+    /* Penalize scalar->SIMD->scalar integer round-trips (gather + extract or horizontal reduce):
+     * cross-domain gather serialization + horizontal addv/umov overhead (~3 cycles + 1/lane). */
+    if (has_int_gather && (n_int_ext > 0u || is_int_red)) {
+        vc_cost += 3u + int_gather_val_lanes;
     }
 
     uint32_t min_gain = has_v2f32 ? 2u : 1u;
@@ -1761,7 +1790,7 @@ static bool slp_try_store_seeds_width(SlpCtx *ctx, uint32_t vec_bits) {
 
         bool lane_ext[SLP_MAX_NODES * SLP_MAX_VF];
         memset(lane_ext, 0, sizeof(lane_ext));
-        if (!slp_compute_schedule_and_cost(ctx, &root_id, 1u, max_p, vf, 1u, lane_ext)) {
+        if (!slp_compute_schedule_and_cost(ctx, &root_id, 1u, max_p, vf, 1u, false, lane_ext)) {
             continue;
         }
         return slp_commit_block(ctx, &root_id, 1u, max_p, lane_ext, true,
@@ -1966,7 +1995,8 @@ static bool slp_try_reduction_seeds(SlpCtx *ctx) {
             uint32_t red_sc = (nleaves - 1u) * step_w;
             uint32_t red_vc = (ngroups - 1u) * step_w + vf * ext_w + (vf - 1u) * step_w;
             if (!slp_compute_schedule_and_cost(ctx, root_ids, ngroups, (uint32_t)p,
-                                               red_sc, red_vc, lane_ext)) {
+                                               red_sc, red_vc, pir_type_is_int(ins->ty),
+                                               lane_ext)) {
                 continue;
             }
             uint32_t rflags = (rk == SLP_RED_FADD)

@@ -120,10 +120,45 @@ static void alias_dyn_offset_bounds(const PirFunction *fn, PirOperand dyn_op,
         return;
     }
 
+    /* Scalar integer / float comparisons always produce an i8 boolean in [0, 1]. */
+    if ((ins->op == PIR_OP_CMP_EQ   || ins->op == PIR_OP_CMP_NE   ||
+         ins->op == PIR_OP_CMP_LT_S || ins->op == PIR_OP_CMP_LT_U ||
+         ins->op == PIR_OP_CMP_LE_S || ins->op == PIR_OP_CMP_LE_U ||
+         ins->op == PIR_OP_CMP_GT_S || ins->op == PIR_OP_CMP_GT_U ||
+         ins->op == PIR_OP_CMP_GE_S || ins->op == PIR_OP_CMP_GE_U ||
+         ins->op == PIR_OP_FCMP_OEQ || ins->op == PIR_OP_FCMP_ONE ||
+         ins->op == PIR_OP_FCMP_OLT || ins->op == PIR_OP_FCMP_OLE ||
+         ins->op == PIR_OP_FCMP_OGT || ins->op == PIR_OP_FCMP_OGE ||
+         ins->op == PIR_OP_FCMP_UEQ || ins->op == PIR_OP_FCMP_UNE ||
+         ins->op == PIR_OP_FCMP_ULT || ins->op == PIR_OP_FCMP_ULE ||
+         ins->op == PIR_OP_FCMP_UGT || ins->op == PIR_OP_FCMP_UGE) &&
+        fn->values.data[dyn_op.u.val].type.kind == PIR_TYPE_SCALAR &&
+        fn->values.data[dyn_op.u.val].type.u.scalar == PIR_SCALAR_I8) {
+        *dmin     = 0;
+        *dmax     = 1;
+        *has_dmin = true;
+        *has_dmax = true;
+        return;
+    }
+
     uint32_t bits = pir_scalar_int_bits(ins->ty);
     if (bits == 0u || bits > 64u) return;
     int64_t smin = pir_smin_bits(bits);
     int64_t smax = pir_smax_bits(bits);
+
+    if (ins->op == PIR_OP_TRUNC && ins->operand_count == 1u) {
+        int64_t xmin = 0, xmax = 0;
+        bool has_xmin = false, has_xmax = false;
+        alias_dyn_offset_bounds(fn, ins->operands[0], ptr_bytes,
+                                &xmin, &xmax, &has_xmin, &has_xmax, depth + 1);
+        if (has_xmin && has_xmax && xmin <= xmax && xmin >= smin && xmax <= smax) {
+            *dmin     = xmin;
+            *dmax     = xmax;
+            *has_dmin = true;
+            *has_dmax = true;
+        }
+        return;
+    }
 
     if (ins->op == PIR_OP_ZEXT && ins->operand_count == 1u) {
         uint32_t sbits = pir_scalar_int_bits(ins->operands[0].type);
@@ -204,7 +239,10 @@ static void alias_dyn_offset_bounds(const PirFunction *fn, PirOperand dyn_op,
             if ((ins->flags & (PIR_FLAG_TRAP | PIR_FLAG_UNSAFE)) == 0u) {
                 sh = (int64_t)((uint64_t)sh & (uint64_t)(bits - 1u));
             }
-            if (sh >= 1 && (uint64_t)sh < (uint64_t)bits) {
+            if (sh == 0) {
+                alias_dyn_offset_bounds(fn, ins->operands[0], ptr_bytes,
+                                        dmin, dmax, has_dmin, has_dmax, depth + 1);
+            } else if (sh >= 1 && (uint64_t)sh < (uint64_t)bits) {
                 uint64_t umax = pir_mask_bits(bits) >> (uint32_t)sh;
                 if (umax <= (uint64_t)smax) {
                     int64_t xmin = 0, xmax = 0;
@@ -219,6 +257,28 @@ static void alias_dyn_offset_bounds(const PirFunction *fn, PirOperand dyn_op,
                         *dmin = 0;
                         *dmax = (int64_t)umax;
                     }
+                    *has_dmin = true;
+                    *has_dmax = true;
+                }
+            }
+        }
+        return;
+    }
+
+    if ((ins->op == PIR_OP_REM_U || ins->op == PIR_OP_DIV_U) && ins->operand_count == 2u) {
+        int64_t raw_c = 0;
+        if (pir_op_const_i64(fn, ins->operands[1], &raw_c)) {
+            uint64_t uc = (uint64_t)raw_c & pir_mask_bits(bits);
+            if (ins->op == PIR_OP_REM_U && uc > 0u && (uc - 1u) <= (uint64_t)smax) {
+                *dmin     = 0;
+                *dmax     = (int64_t)(uc - 1u);
+                *has_dmin = true;
+                *has_dmax = true;
+            } else if (ins->op == PIR_OP_DIV_U && uc >= 2u) {
+                uint64_t umax = pir_mask_bits(bits) / uc;
+                if (umax <= (uint64_t)smax) {
+                    *dmin     = 0;
+                    *dmax     = (int64_t)umax;
                     *has_dmin = true;
                     *has_dmax = true;
                 }
@@ -311,6 +371,24 @@ static void alias_dyn_offset_bounds(const PirFunction *fn, PirOperand dyn_op,
                 *has_dmin = true;
                 *has_dmax = true;
             }
+        } else if (depth < 6) {
+            int64_t amin = 0, amax = 0, bmin = 0, bmax = 0;
+            bool hamin = false, hamax = false, hbmin = false, hbmax = false;
+            alias_dyn_offset_bounds(fn, ins->operands[0], ptr_bytes,
+                                    &amin, &amax, &hamin, &hamax, depth + 1);
+            alias_dyn_offset_bounds(fn, ins->operands[1], ptr_bytes,
+                                    &bmin, &bmax, &hbmin, &hbmax, depth + 1);
+            int64_t nmin = 0, nmax = 0;
+            if (hamin && hamax && hbmin && hbmax &&
+                amin <= amax && bmin <= bmax &&
+                pir_safe_add_i64(amin, bmin, &nmin) &&
+                pir_safe_add_i64(amax, bmax, &nmax) &&
+                nmin >= smin && nmax <= smax) {
+                *dmin     = nmin;
+                *dmax     = nmax;
+                *has_dmin = true;
+                *has_dmax = true;
+            }
         }
         return;
     }
@@ -333,6 +411,102 @@ static void alias_dyn_offset_bounds(const PirFunction *fn, PirOperand dyn_op,
                     *dmax     = nmax;
                     *has_dmin = true;
                     *has_dmax = true;
+                }
+            }
+        } else if (pir_op_const_i64(fn, ins->operands[0], &raw_c)) {
+            int64_t lhs_c = pir_sext_bits((uint64_t)raw_c, bits);
+            int64_t xmin = 0, xmax = 0;
+            bool has_xmin = false, has_xmax = false;
+            alias_dyn_offset_bounds(fn, ins->operands[1], ptr_bytes,
+                                    &xmin, &xmax, &has_xmin, &has_xmax, depth + 1);
+            int64_t nmin = 0, nmax = 0;
+            if (has_xmin && has_xmax && xmin <= xmax &&
+                xmin != INT64_MIN && xmax != INT64_MIN &&
+                pir_safe_add_i64(lhs_c, -xmax, &nmin) &&
+                pir_safe_add_i64(lhs_c, -xmin, &nmax) &&
+                nmin >= smin && nmax <= smax) {
+                *dmin     = nmin;
+                *dmax     = nmax;
+                *has_dmin = true;
+                *has_dmax = true;
+            }
+        }
+        return;
+    }
+
+    if (ins->op == PIR_OP_SELECT && ins->operand_count == 3u && depth < 6) {
+        int64_t amin = 0, amax = 0, bmin = 0, bmax = 0;
+        bool hamin = false, hamax = false, hbmin = false, hbmax = false;
+        alias_dyn_offset_bounds(fn, ins->operands[1], ptr_bytes,
+                                &amin, &amax, &hamin, &hamax, depth + 1);
+        alias_dyn_offset_bounds(fn, ins->operands[2], ptr_bytes,
+                                &bmin, &bmax, &hbmin, &hbmax, depth + 1);
+        if (hamin && hamax && hbmin && hbmax && amin <= amax && bmin <= bmax) {
+            int64_t nmin = (amin < bmin) ? amin : bmin;
+            int64_t nmax = (amax > bmax) ? amax : bmax;
+            if (nmin >= smin && nmax <= smax) {
+                *dmin     = nmin;
+                *dmax     = nmax;
+                *has_dmin = true;
+                *has_dmax = true;
+            }
+        }
+        return;
+    }
+
+    if (ins->op == PIR_OP_OR && ins->operand_count == 2u && depth < 6) {
+        int64_t amin = 0, amax = 0, bmin = 0, bmax = 0;
+        bool hamin = false, hamax = false, hbmin = false, hbmax = false;
+        alias_dyn_offset_bounds(fn, ins->operands[0], ptr_bytes,
+                                &amin, &amax, &hamin, &hamax, depth + 1);
+        alias_dyn_offset_bounds(fn, ins->operands[1], ptr_bytes,
+                                &bmin, &bmax, &hbmin, &hbmax, depth + 1);
+        int64_t nmax = 0;
+        if (hamin && hamax && hbmin && hbmax &&
+            amin >= 0 && amin <= amax && bmin >= 0 && bmin <= bmax &&
+            pir_safe_add_i64(amax, bmax, &nmax) && nmax <= smax) {
+            *dmin     = (amin > bmin) ? amin : bmin;
+            *dmax     = nmax;
+            *has_dmin = true;
+            *has_dmax = true;
+        }
+        return;
+    }
+
+    if (ins->op == PIR_OP_XOR && ins->operand_count == 2u) {
+        int64_t raw_c = 0;
+        PirOperand var_op;
+        bool found_c = false;
+        if (pir_op_const_i64(fn, ins->operands[1], &raw_c)) {
+            var_op  = ins->operands[0];
+            found_c = true;
+        } else if (pir_op_const_i64(fn, ins->operands[0], &raw_c)) {
+            var_op  = ins->operands[1];
+            found_c = true;
+        }
+        if (found_c) {
+            uint64_t uc = (uint64_t)raw_c & pir_mask_bits(bits);
+            if (uc <= (uint64_t)smax) {
+                int64_t cval = (int64_t)uc;
+                int64_t xmin = 0, xmax = 0;
+                bool has_xmin = false, has_xmax = false;
+                alias_dyn_offset_bounds(fn, var_op, ptr_bytes,
+                                        &xmin, &xmax, &has_xmin, &has_xmax, depth + 1);
+                if (has_xmin && has_xmax && xmin >= 0 && xmin <= xmax) {
+                    if (xmax <= 1 && cval == 1) {
+                        *dmin     = 0;
+                        *dmax     = 1;
+                        *has_dmin = true;
+                        *has_dmax = true;
+                    } else {
+                        int64_t nmax = 0;
+                        if (pir_safe_add_i64(xmax, cval, &nmax) && nmax <= smax) {
+                            *dmin     = 0;
+                            *dmax     = nmax;
+                            *has_dmin = true;
+                            *has_dmax = true;
+                        }
+                    }
                 }
             }
         }
@@ -1177,12 +1351,102 @@ static bool alias_callee_param_nocapture(const PirModule *mod, const PirFunction
     return ok;
 }
 
+/* Memoized upward SSA derivation lookup for alias_alloca_is_non_captured:
+ *   0      = unvisited
+ *   1      = not derived from alloca_val
+ *   2..33  = derived from alloca_val at depth (state - 2), i.e. 0..31
+ *   34     = derived from alloca_val at depth >= 32 (exceeds decompose cap -> reject)
+ *   35     = active on current walk (cycle -> not derived from alloca_val) */
+static uint8_t alias_alloca_taint_state(const PirFunction *fn, PirValueId v, uint8_t *state) {
+    uint32_t nvals = fn->values.len;
+    if (v >= nvals) return 1u;
+    if (state[v] != 0u) return state[v];
+    if (fn->values.data[v].type.kind != PIR_TYPE_SCALAR ||
+        fn->values.data[v].type.u.scalar != PIR_SCALAR_PTR) {
+        state[v] = 1u;
+        return 1u;
+    }
+
+    PirValueId fast_path[64];
+    uint32_t   fast_len    = 0u;
+    uint32_t   total_steps = 0u;
+    PirValueId cur         = v;
+    uint8_t    root_st     = 1u;
+
+    for (;;) {
+        if (state[cur] != 0u) {
+            root_st = (state[cur] == 35u) ? 1u : state[cur];
+            break;
+        }
+        state[cur] = 35u;
+        if (fast_len < 64u) fast_path[fast_len++] = cur;
+        total_steps++;
+
+        PirInstId did = fn->values.data[cur].def_inst;
+        if (did == PIR_INVALID_ID || did >= fn->insts.len) {
+            root_st = 1u;
+            break;
+        }
+        const PirInst *d = &fn->insts.data[did];
+        if ((((d->op == PIR_OP_COPY || d->op == PIR_OP_PTR_ADD) &&
+              d->operand_count >= 1u) ||
+             pir_inst_is_ptr_bitcast(d)) &&
+            d->operands[0].kind == PIR_OPER_VAL &&
+            d->operands[0].u.val < nvals) {
+            cur = d->operands[0].u.val;
+            continue;
+        }
+        root_st = 1u;
+        break;
+    }
+
+    if (total_steps <= 64u) {
+        uint8_t st = root_st;
+        for (uint32_t k = fast_len; k > 0u; --k) {
+            PirValueId u = fast_path[k - 1u];
+            if (st == 1u || st >= 34u) {
+                state[u] = st;
+            } else {
+                st = (st < 33u) ? (uint8_t)(st + 1u) : 34u;
+                state[u] = st;
+            }
+        }
+    } else {
+        PirValueId u = v;
+        for (uint32_t i = 0u; i < total_steps; ++i) {
+            if (root_st == 1u || root_st >= 34u) {
+                state[u] = root_st;
+            } else {
+                uint32_t dist = (uint32_t)(root_st - 2u) + (total_steps - i);
+                state[u] = (dist < 32u) ? (uint8_t)(2u + dist) : 34u;
+            }
+            if (i + 1u < total_steps) {
+                const PirInst *d = &fn->insts.data[fn->values.data[u].def_inst];
+                u = d->operands[0].u.val;
+            }
+        }
+    }
+
+    return state[v];
+}
+
+static bool alias_alloca_op_tainted(const PirFunction *fn, PirOperand op, uint8_t *state) {
+    if (op.kind != PIR_OPER_VAL || op.u.val >= fn->values.len) return false;
+    PirValueId v = op.u.val;
+    if (fn->values.data[v].type.kind != PIR_TYPE_SCALAR ||
+        fn->values.data[v].type.u.scalar != PIR_SCALAR_PTR) {
+        return false;
+    }
+    return alias_alloca_taint_state(fn, v, state) >= 2u;
+}
+
 /* Return true if local alloca `alloca_iid` in `fn` is provably never captured (its address
  * is never stored into memory, returned, converted to int, merged into an untraceable PHI,
- * or passed to a potentially capturing call). Bounded to functions with <= 1024 insts. */
+ * or passed to a potentially capturing call). Single-pass O(N) memoized SSA scan bounded
+ * cleanly to functions with <= 16384 insts. */
 static bool alias_alloca_is_non_captured(const PirModule *mod, const PirFunction *fn,
                                          PirInstId alloca_iid) {
-    if (!mod || !fn || alloca_iid >= fn->insts.len || fn->insts.len > 1024u ||
+    if (!mod || !fn || alloca_iid >= fn->insts.len || fn->insts.len > 16384u ||
         fn->values.len == 0u) {
         return false;
     }
@@ -1192,40 +1456,11 @@ static bool alias_alloca_is_non_captured(const PirModule *mod, const PirFunction
         return false;
     }
     uint32_t nvals = fn->values.len;
-    uint8_t stack_taint[256];
-    uint8_t *taint = (nvals <= 256u) ? stack_taint : (uint8_t *)calloc(nvals, sizeof(uint8_t));
-    if (!taint) abort();
-    if (nvals <= 256u) memset(stack_taint, 0, nvals);
-    taint[ains->results[0]] = 1u;
-
-    /* Propagate direct SSA derivations (COPY, ptr_bitcast, PTR_ADD op0) with depth cap < 32. */
-    bool chg = true;
-    uint32_t rounds = 0u;
-    while (chg && rounds < 31u) {
-        chg = false;
-        rounds++;
-        for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
-            const PirBlock *blk = &fn->blocks.data[b];
-            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-                const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
-                if (ins->results[0] != PIR_INVALID_ID && ins->results[0] < nvals &&
-                    !taint[ins->results[0]] &&
-                    (((ins->op == PIR_OP_COPY || ins->op == PIR_OP_PTR_ADD) &&
-                      ins->operand_count >= 1u) ||
-                     pir_inst_is_ptr_bitcast(ins))) {
-                    if (ins->operands[0].kind == PIR_OPER_VAL &&
-                        ins->operands[0].u.val < nvals && taint[ins->operands[0].u.val]) {
-                        taint[ins->results[0]] = 1u;
-                        chg = true;
-                    }
-                }
-            }
-        }
-    }
-    if (chg) {
-        if (taint != stack_taint) free(taint);
-        return false;
-    }
+    uint8_t stack_state[1024];
+    uint8_t *state = (nvals <= 1024u) ? stack_state : (uint8_t *)calloc(nvals, sizeof(uint8_t));
+    if (!state) abort();
+    if (nvals <= 1024u) memset(stack_state, 0, nvals);
+    state[ains->results[0]] = 2u;
 
     bool ok = true;
     for (uint32_t b = 0u; b < fn->blocks.len && ok; ++b) {
@@ -1236,8 +1471,7 @@ static bool alias_alloca_is_non_captured(const PirModule *mod, const PirFunction
             for (uint32_t ti = 0u; ti < nt && ok; ++ti) {
                 const PirBranchTarget *bt = pir_inst_target_const(ins, ti);
                 for (uint32_t ai = 0u; ai < bt->arg_count; ++ai) {
-                    if (bt->args[ai].kind == PIR_OPER_VAL &&
-                        bt->args[ai].u.val < nvals && taint[bt->args[ai].u.val]) {
+                    if (alias_alloca_op_tainted(fn, bt->args[ai], state)) {
                         ok = false;
                         break;
                     }
@@ -1247,18 +1481,25 @@ static bool alias_alloca_is_non_captured(const PirModule *mod, const PirFunction
             if (pir_inst_is_dbg(ins) || ins->op == PIR_OP_LOAD) continue;
             if ((ins->op == PIR_OP_COPY && ins->operand_count >= 1u) ||
                 pir_inst_is_ptr_bitcast(ins)) {
+                if (ins->results[0] != PIR_INVALID_ID && ins->results[0] < nvals &&
+                    alias_alloca_taint_state(fn, ins->results[0], state) >= 34u) {
+                    ok = false;
+                }
                 continue;
             }
             if (ins->op == PIR_OP_PTR_ADD && ins->operand_count == 2u) {
-                if (ins->operands[1].kind == PIR_OPER_VAL &&
-                    ins->operands[1].u.val < nvals && taint[ins->operands[1].u.val]) {
+                if (alias_alloca_op_tainted(fn, ins->operands[1], state)) {
+                    ok = false;
+                    continue;
+                }
+                if (ins->results[0] != PIR_INVALID_ID && ins->results[0] < nvals &&
+                    alias_alloca_taint_state(fn, ins->results[0], state) >= 34u) {
                     ok = false;
                 }
                 continue;
             }
             if (ins->op == PIR_OP_STORE && ins->operand_count >= 2u) {
-                if (ins->operands[0].kind == PIR_OPER_VAL &&
-                    ins->operands[0].u.val < nvals && taint[ins->operands[0].u.val]) {
+                if (alias_alloca_op_tainted(fn, ins->operands[0], state)) {
                     ok = false;
                 }
                 continue;
@@ -1272,48 +1513,40 @@ static bool alias_alloca_is_non_captured(const PirModule *mod, const PirFunction
                 }
             }
             if (ins->op == PIR_OP_CALL) {
-                if (ins->operand_count >= 1u && ins->operands[0].kind == PIR_OPER_VAL &&
-                    ins->operands[0].u.val < nvals && taint[ins->operands[0].u.val]) {
+                if (ins->operand_count >= 1u &&
+                    alias_alloca_op_tainted(fn, ins->operands[0], state)) {
                     ok = false;
                     continue;
                 }
-                bool any_t = false;
-                for (uint32_t k = 1u; k < ins->operand_count; ++k) {
-                    if (ins->operands[k].kind == PIR_OPER_VAL &&
-                        ins->operands[k].u.val < nvals && taint[ins->operands[k].u.val]) {
-                        any_t = true;
-                        break;
-                    }
-                }
-                if (!any_t) continue;
-                bool ret_unused = (ins->results[0] == PIR_INVALID_ID);
-                if (!ret_unused) {
-                    ret_unused = true;
-                    PirValueId rv = ins->results[0];
-                    for (uint32_t ub = 0u; ub < fn->blocks.len && ret_unused; ++ub) {
-                        const PirBlock *ublk = &fn->blocks.data[ub];
-                        for (uint32_t uj = 0u; uj < ublk->insts.len; ++uj) {
-                            const PirInst *ui = &fn->insts.data[ublk->insts.data[uj]];
-                            if (!pir_inst_is_dbg(ui) && pir_inst_uses_val(ui, rv)) {
-                                ret_unused = false;
-                                break;
+                bool ret_checked = (ins->results[0] == PIR_INVALID_ID);
+                bool ret_unused  = ret_checked;
+                for (uint32_t k = 1u; k < ins->operand_count && ok; ++k) {
+                    if (!alias_alloca_op_tainted(fn, ins->operands[k], state)) continue;
+                    if (alias_call_arg_nocapture(mod, fn, ins, k, ret_unused, 0u)) continue;
+                    if (!ret_checked) {
+                        ret_checked = true;
+                        ret_unused  = true;
+                        PirValueId rv = ins->results[0];
+                        for (uint32_t ub = 0u; ub < fn->blocks.len && ret_unused; ++ub) {
+                            const PirBlock *ublk = &fn->blocks.data[ub];
+                            for (uint32_t uj = 0u; uj < ublk->insts.len; ++uj) {
+                                const PirInst *ui = &fn->insts.data[ublk->insts.data[uj]];
+                                if (!pir_inst_is_dbg(ui) && pir_inst_uses_val(ui, rv)) {
+                                    ret_unused = false;
+                                    break;
+                                }
                             }
                         }
-                    }
-                }
-                for (uint32_t k = 1u; k < ins->operand_count && ok; ++k) {
-                    if (ins->operands[k].kind == PIR_OPER_VAL &&
-                        ins->operands[k].u.val < nvals && taint[ins->operands[k].u.val]) {
-                        if (!alias_call_arg_nocapture(mod, fn, ins, k, ret_unused, 0u)) {
-                            ok = false;
+                        if (ret_unused && alias_call_arg_nocapture(mod, fn, ins, k, true, 0u)) {
+                            continue;
                         }
                     }
+                    ok = false;
                 }
                 continue;
             }
             for (uint32_t k = 0u; k < ins->operand_count; ++k) {
-                if (ins->operands[k].kind == PIR_OPER_VAL &&
-                    ins->operands[k].u.val < nvals && taint[ins->operands[k].u.val]) {
+                if (alias_alloca_op_tainted(fn, ins->operands[k], state)) {
                     ok = false;
                     break;
                 }
@@ -1321,7 +1554,7 @@ static bool alias_alloca_is_non_captured(const PirModule *mod, const PirFunction
         }
     }
 
-    if (taint != stack_taint) free(taint);
+    if (state != stack_state) free(state);
     return ok;
 }
 

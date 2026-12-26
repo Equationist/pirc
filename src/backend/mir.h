@@ -841,6 +841,7 @@ typedef enum {
     MI_A64_UXTH,        /* uxth wd, wn */
     MI_A64_CMP_RR,      /* cmp rn, rm */
     MI_A64_CMP_RI,      /* cmp rn, #imm12 */
+    MI_A64_CCMP,        /* ccmp rn, rm/#uimm5, #nzcv, cond (ops[0]=rn, ops[1]=rm|imm5, aux_width=nzcv, cc=cond) */
     MI_A64_CMP_SXTW,    /* cmp xn, wm, sxtw */
     MI_A64_CMP_ASR63,   /* cmp xn, xm, asr #63 */
     MI_A64_CSET,        /* cset dst, cond */

@@ -233,7 +233,12 @@ static bool isel_sym_is_soft_cold(const char *name) {
            strcmp(name, "perror") == 0;
 }
 
+static const PirModule   *g_isel_cur_mod = NULL;
+static const PirFunction *g_isel_cur_fn  = NULL;
+
 void pir_isel_reorder_cfg_hot_cold(const PirModule *mod, const PirFunction *fn, PirCfg *cfg) {
+    g_isel_cur_mod = mod;
+    g_isel_cur_fn  = mod ? fn : NULL;
     if (!fn || !cfg || cfg->rpo_len <= 2u || fn->blocks.len <= 2u) return;
     uint32_t nb = fn->blocks.len;
     uint32_t rlen = cfg->rpo_len;
@@ -1812,26 +1817,84 @@ bool pir_frame_lower_sparc(MFunc *mf, bool is_64) {
     return true;
 }
 
+static bool a64_is_bitmask_imm(uint64_t val, uint8_t width) {
+    uint32_t bits = (width <= 4u) ? 32u : 64u;
+    uint64_t full = (bits == 64u) ? UINT64_MAX : ((UINT64_C(1) << bits) - 1u);
+    uint64_t v = val & full;
+    if (v == 0u || v == full) return false;
+    if (bits == 32u) v |= (v << 32u);
+    for (uint32_t sz = 2u; sz <= bits; sz <<= 1u) {
+        uint64_t emask = (sz == 64u) ? UINT64_MAX : ((UINT64_C(1) << sz) - 1u);
+        uint64_t elem  = v & emask;
+        uint64_t rep   = elem;
+        for (uint32_t s = sz; s < 64u; s += sz) rep |= (elem << s);
+        if (rep != v) continue;
+        if (elem == 0u || elem == emask) return false;
+        uint64_t lowest = elem & (0u - elem);
+        uint64_t sum = elem + lowest;
+        if ((sum & (sum - 1u)) == 0u) return true;
+        uint64_t inv  = (~elem) & emask;
+        uint64_t il   = inv & (0u - inv);
+        uint64_t isum = inv + il;
+        return (isum & (isum - 1u)) == 0u;
+    }
+    return false;
+}
+
 void pir_a64_emit_mov_imm(MInstVec *out, MOperand dst_def, MOperand dst_defuse,
                           uint64_t val, uint8_t width, uint32_t loc) {
+    bool dst_is_sp = (dst_def.kind == MOP_PREG && dst_def.u.preg == A64_SP);
     if (width <= 4u) {
         val &= 0xFFFFFFFFu;
         uint16_t lo = (uint16_t)(val & 0xFFFFu);
         uint16_t hi = (uint16_t)((val >> 16u) & 0xFFFFu);
+        if (hi == 0u) {
+            MInst m = minst_make_2(MI_A64_MOVZ, 4u, loc, dst_def, mop_imm(lo));
+            m.aux_width = 0u;
+            PIR_VEC_PUSH(out, m);
+            return;
+        }
+        if (lo == 0u) {
+            MInst m = minst_make_2(MI_A64_MOVZ, 4u, loc, dst_def, mop_imm(hi));
+            m.aux_width = 16u;
+            PIR_VEC_PUSH(out, m);
+            return;
+        }
         if (hi == 0xFFFFu) {
             MInst m = minst_make_2(MI_A64_MOVN, 4u, loc, dst_def, mop_imm((uint16_t)(~lo)));
             m.aux_width = 0u;
             PIR_VEC_PUSH(out, m);
             return;
         }
+        if (lo == 0xFFFFu) {
+            MInst m = minst_make_2(MI_A64_MOVN, 4u, loc, dst_def, mop_imm((uint16_t)(~hi)));
+            m.aux_width = 16u;
+            PIR_VEC_PUSH(out, m);
+            return;
+        }
+        if (!dst_is_sp && a64_is_bitmask_imm(val, 4u)) {
+            PIR_VEC_PUSH(out, minst_make_3(MI_A64_ORR_RI, 4u, loc,
+                dst_def, mop_preg_use(A64_XZR), mop_imm((int64_t)val)));
+            return;
+        }
         MInst m = minst_make_2(MI_A64_MOVZ, 4u, loc, dst_def, mop_imm(lo));
         m.aux_width = 0u;
         PIR_VEC_PUSH(out, m);
-        if (hi != 0u) {
-            MInst k = minst_make_2(MI_A64_MOVK, 4u, loc, dst_defuse, mop_imm(hi));
-            k.aux_width = 16u;
-            PIR_VEC_PUSH(out, k);
-        }
+        MInst k = minst_make_2(MI_A64_MOVK, 4u, loc, dst_defuse, mop_imm(hi));
+        k.aux_width = 16u;
+        PIR_VEC_PUSH(out, k);
+        return;
+    }
+    if (val == 0u) {
+        MInst m = minst_make_2(MI_A64_MOVZ, 8u, loc, dst_def, mop_imm(0));
+        m.aux_width = 0u;
+        PIR_VEC_PUSH(out, m);
+        return;
+    }
+    if (val == UINT64_MAX) {
+        MInst m = minst_make_2(MI_A64_MOVN, 8u, loc, dst_def, mop_imm(0));
+        m.aux_width = 0u;
+        PIR_VEC_PUSH(out, m);
         return;
     }
     uint16_t chunks[4] = {
@@ -1845,11 +1908,16 @@ void pir_a64_emit_mov_imm(MInstVec *out, MOperand dst_def, MOperand dst_defuse,
         if (chunks[i] == 0u) zcnt++;
         if (chunks[i] == 0xFFFFu) fcnt++;
     }
+    if (zcnt < 3u && fcnt < 3u && !dst_is_sp && a64_is_bitmask_imm(val, 8u)) {
+        PIR_VEC_PUSH(out, minst_make_3(MI_A64_ORR_RI, 8u, loc,
+            dst_def, mop_preg_use(A64_XZR), mop_imm((int64_t)val)));
+        return;
+    }
     bool use_movn = (fcnt > zcnt);
     uint16_t skip = use_movn ? 0xFFFFu : 0u;
     bool first = true;
     for (uint32_t i = 0u; i < 4u; ++i) {
-        if (chunks[i] == skip && !(first && i == 3u)) continue;
+        if (chunks[i] == skip) continue;
         if (first) {
             MInst m = minst_make_2(use_movn ? MI_A64_MOVN : MI_A64_MOVZ, 8u, loc,
                                    dst_def, mop_imm(use_movn ? (uint16_t)(~chunks[i]) : chunks[i]));
@@ -4820,8 +4888,10 @@ bool pir_isel_emit_vec_inst(const PirVecIselHooks *h, const PirInst *inst,
  * Shared PIR Pattern Matchers (ARM64 & x86-64 ISel)
  * ========================================================================= */
 
-static bool is_already_zext_subword_d(const PirFunction *fn, const uint8_t *load_sign_ext,
-                                      const PirOperand *op, PirType ty, int depth) {
+static bool is_already_zext_subword_d(const PirFunction *fn, const PirModule *mod,
+                                      const uint8_t *load_sign_ext,
+                                      const PirOperand *op, PirType ty, int depth,
+                                      PirValueId *vis, uint32_t nvis) {
     if (ty.kind != PIR_TYPE_SCALAR) return false;
     PirScalarType sc = ty.u.scalar;
     if (sc != PIR_SCALAR_I8 && sc != PIR_SCALAR_I16) return false;
@@ -4832,9 +4902,68 @@ static bool is_already_zext_subword_d(const PirFunction *fn, const uint8_t *load
     if (op->kind != PIR_OPER_VAL) return false;
     PirValueId v = op->u.val;
     if (v >= fn->values.len) return false;
-    PirInstId did = fn->values.data[v].def_inst;
-    if (did == PIR_INVALID_ID) return false;
+    const PirValueDef *vd = &fn->values.data[v];
+    PirInstId did = vd->def_inst;
+    if (did == PIR_INVALID_ID) {
+        PirBlockId def_blk = vd->def_block;
+        if (def_blk == 0u) {
+            for (uint32_t pi = 0u; pi < fn->param_count; ++pi) {
+                if (fn->params[pi].val_id == v) {
+                    if ((fn->params[pi].attrs & PIR_PATTR_ZEROEXT) != 0u &&
+                        fn->params[pi].type.kind == PIR_TYPE_SCALAR) {
+                        PirScalarType psc = fn->params[pi].type.u.scalar;
+                        if (psc == PIR_SCALAR_I8 ||
+                            (sc == PIR_SCALAR_I16 && psc == PIR_SCALAR_I16)) {
+                            return true;
+                        }
+                    }
+                    break;
+                }
+            }
+            return false;
+        }
+        if (depth <= 0 || def_blk >= fn->blocks.len) return false;
+        for (uint32_t vi = 0u; vi < nvis; ++vi) {
+            if (vis[vi] == v) return true;
+        }
+        if (nvis >= 8u) return false;
+        vis[nvis] = v;
+        uint32_t p_idx = vd->param_index;
+        bool saw_pred = false;
+        bool saw_non_cycle = false;
+        for (uint32_t bi = 0u; bi < fn->blocks.len; ++bi) {
+            const PirBlock *pb = &fn->blocks.data[bi];
+            if (pb->insts.len == 0u) continue;
+            const PirInst *term = &fn->insts.data[pb->insts.data[pb->insts.len - 1u]];
+            uint32_t tc = pir_inst_target_count(term);
+            for (uint32_t ti = 0u; ti < tc; ++ti) {
+                const PirBranchTarget *bt = pir_inst_target_const(term, ti);
+                if (bt->target != def_blk) continue;
+                saw_pred = true;
+                if (p_idx >= bt->arg_count) return false;
+                const PirOperand *arg = &bt->args[p_idx];
+                if (arg->kind == PIR_OPER_VAL && arg->u.val == v) continue;
+                if (arg->kind == PIR_OPER_VAL) {
+                    bool in_vis = false;
+                    for (uint32_t vi = 0u; vi < nvis; ++vi) {
+                        if (vis[vi] == arg->u.val) { in_vis = true; break; }
+                    }
+                    if (in_vis) continue;
+                }
+                saw_non_cycle = true;
+                if (!is_already_zext_subword_d(fn, mod, load_sign_ext, arg, ty,
+                                               depth - 1, vis, nvis + 1u)) {
+                    return false;
+                }
+            }
+        }
+        return saw_pred && saw_non_cycle;
+    }
     const PirInst *d = &fn->insts.data[did];
+    if (depth > 0 && d->op == PIR_OP_COPY && d->operand_count == 1u) {
+        return is_already_zext_subword_d(fn, mod, load_sign_ext, &d->operands[0], ty,
+                                         depth - 1, vis, nvis);
+    }
     if ((d->op == PIR_OP_LOAD || d->op == PIR_OP_ATOMIC_LOAD) && pir_type_eq(d->ty, ty) &&
         (!load_sign_ext || load_sign_ext[did] == 0u)) {
         return true;
@@ -4858,8 +4987,49 @@ static bool is_already_zext_subword_d(const PirFunction *fn, const uint8_t *load
         return true;
     }
     if (depth > 0 && d->op == PIR_OP_SELECT && d->operand_count == 3u && pir_type_eq(d->ty, ty)) {
-        return is_already_zext_subword_d(fn, load_sign_ext, &d->operands[1], ty, depth - 1) &&
-               is_already_zext_subword_d(fn, load_sign_ext, &d->operands[2], ty, depth - 1);
+        return is_already_zext_subword_d(fn, mod, load_sign_ext, &d->operands[1], ty,
+                                         depth - 1, vis, nvis) &&
+               is_already_zext_subword_d(fn, mod, load_sign_ext, &d->operands[2], ty,
+                                         depth - 1, vis, nvis);
+    }
+    if ((d->op == PIR_OP_CALL || d->op == PIR_OP_CALL_INDIRECT) && mod != NULL &&
+        pir_type_eq(d->ty, ty) && pir_inst_result_count(d) == 1u && d->results[0] == v) {
+        PirCallSigInfo csig;
+        pir_isel_collect_call_sig(mod, d, &csig);
+        if ((csig.callee_fn && (csig.callee_fn->attrs & PIR_FATTR_RET_ZEROEXT) != 0u) ||
+            (csig.callee_sig && (csig.callee_sig->attrs & PIR_FATTR_RET_ZEROEXT) != 0u)) {
+            return true;
+        }
+        if (d->op == PIR_OP_CALL && csig.callee_fn && csig.callee_fn->is_defined &&
+            csig.callee_fn->linkage == PIR_LINK_INTERNAL && !csig.callee_fn->naked_asm &&
+            (csig.callee_fn->attrs & PIR_FATTR_RET_SIGNEXT) == 0u &&
+            pir_fn_ret_count(csig.callee_fn) == 1u &&
+            pir_type_eq(csig.callee_fn->ret_type, ty) &&
+            csig.callee_fn->blocks.len <= 64u) {
+            const PirFunction *cf = csig.callee_fn;
+            bool saw_ret = false;
+            bool all_zext = true;
+            for (uint32_t cb = 0u; cb < cf->blocks.len && all_zext; ++cb) {
+                const PirBlock *cblk = &cf->blocks.data[cb];
+                if (cblk->insts.len == 0u) continue;
+                const PirInst *cterm = &cf->insts.data[cblk->insts.data[cblk->insts.len - 1u]];
+                if (cterm->op == PIR_OP_TAILCALL || cterm->op == PIR_OP_TAILCALL_INDIRECT) {
+                    all_zext = false;
+                    break;
+                }
+                if (cterm->op == PIR_OP_RET) {
+                    saw_ret = true;
+                    PirValueId cvis[8];
+                    if (cterm->operand_count != 1u ||
+                        !is_already_zext_subword_d(cf, NULL, NULL, &cterm->operands[0], ty,
+                                                   2, cvis, 0u)) {
+                        all_zext = false;
+                        break;
+                    }
+                }
+            }
+            if (saw_ret && all_zext) return true;
+        }
     }
     if (d->op == PIR_OP_TRUNC && d->operand_count == 1u &&
         d->operands[0].kind == PIR_OPER_VAL &&
@@ -4921,7 +5091,9 @@ static bool is_already_zext_subword_d(const PirFunction *fn, const uint8_t *load
 
 bool pir_isel_is_already_zext_subword(const PirFunction *fn, const uint8_t *load_sign_ext,
                                       const PirOperand *op, PirType ty) {
-    return is_already_zext_subword_d(fn, load_sign_ext, op, ty, 2);
+    const PirModule *mod = (g_isel_cur_fn == fn) ? g_isel_cur_mod : NULL;
+    PirValueId vis[8];
+    return is_already_zext_subword_d(fn, mod, load_sign_ext, op, ty, 4, vis, 0u);
 }
 
 static bool isel_is_const_int_zero(const PirFunction *fn, const PirOperand *op) {

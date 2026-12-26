@@ -69,4 +69,29 @@ static inline PirAliasResult pir_alias_query_cached(const PirModule *mod,
     return pir_alias_query_info(mod, a, sz1, b, sz2, ptr_bytes);
 }
 
+/* Lightweight sound TBAA class tags on PIR_OP_LOAD / PIR_OP_STORE (0 = aliases-all). */
+enum {
+    PIR_TBAA_ANY = 0u, /* char, void*, union, bitfield, untagged PIR, -fno-strict-aliasing */
+    PIR_TBAA_I16 = 1u, /* 16-bit integer (short / unsigned short) */
+    PIR_TBAA_I32 = 2u, /* 32-bit integer (int / unsigned int / enum) */
+    PIR_TBAA_I64 = 3u, /* 64-bit integer (long / long long) */
+    PIR_TBAA_F32 = 4u, /* 32-bit IEEE float */
+    PIR_TBAA_F64 = 5u, /* 64-bit IEEE double */
+    PIR_TBAA_PTR = 6u  /* C pointer (T *) */
+};
+
+/* Conservative strict-aliasing check: allows char/union (0) and same-width int/float
+ * bit-punning (i32<->f32, i64<->f64) to remain MayAlias for real-world C safety while
+ * cleanly disambiguating pointers vs integers and distinct integer/float widths. */
+static inline bool pir_tbaa_noalias(uint8_t a, uint8_t b) {
+    if (a == PIR_TBAA_ANY || b == PIR_TBAA_ANY || a == b) return false;
+    if ((a == PIR_TBAA_I32 && b == PIR_TBAA_F32) || (a == PIR_TBAA_F32 && b == PIR_TBAA_I32)) {
+        return false;
+    }
+    if ((a == PIR_TBAA_I64 && b == PIR_TBAA_F64) || (a == PIR_TBAA_F64 && b == PIR_TBAA_I64)) {
+        return false;
+    }
+    return true;
+}
+
 #endif /* PIR_ANALYSIS_ALIAS_H */

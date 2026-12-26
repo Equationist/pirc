@@ -5918,6 +5918,26 @@ static PirValueId lv_emit_horiz_reduce(PirModule *mod, PirFunction *fn, PirBlock
                                      sh_name, rd_name, ex_name, sline);
 }
 
+static bool lv_match_ext_narrow(const PirFunction *fn, PirBlockId body_bid,
+                                PirOperand op, PirType acc_ty, PirType wide_ty,
+                                PirOpcode *out_ext_op, PirInstId *out_ext_id,
+                                PirOperand *out_narrow) {
+    if (op.kind != PIR_OPER_VAL || op.u.val >= fn->values.len) return false;
+    if (fn->values.data[op.u.val].def_block != body_bid) return false;
+    PirInstId eid = fn->values.data[op.u.val].def_inst;
+    if (eid == PIR_INVALID_ID) return false;
+    const PirInst *eins = &fn->insts.data[eid];
+    if ((eins->op != PIR_OP_SEXT && eins->op != PIR_OP_ZEXT) ||
+        eins->operand_count != 1u || !pir_type_eq(eins->ty, wide_ty)) {
+        return false;
+    }
+    if (!pir_type_eq(lv_op_type(fn, eins->operands[0]), acc_ty)) return false;
+    *out_ext_op = eins->op;
+    *out_ext_id = eid;
+    *out_narrow = eins->operands[0];
+    return true;
+}
+
 static bool lv_match_single_red_acc(const PirFunction *fn, const PirTargetSpec *target,
                                     PirBlockId body_bid, LvRedAcc *ra) {
     PirValueId acc = ra->acc_param;
@@ -5938,6 +5958,7 @@ static bool lv_match_single_red_acc(const PirFunction *fn, const PirTargetSpec *
     ra->red_trunc_id = PIR_INVALID_ID;
     ra->rhs_ext_id   = PIR_INVALID_ID;
     uint32_t orig_red_flags = PIR_FLAG_NONE;
+    const uint32_t trap_mask = PIR_FLAG_TRAP | PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U;
 
     if (acc_is_float && an_ins->op == PIR_OP_FMA &&
         (an_ins->flags & PIR_FLAG_FAST) != 0u &&
@@ -5956,56 +5977,182 @@ static bool lv_match_single_red_acc(const PirFunction *fn, const PirTargetSpec *
         } else {
             return false;
         }
+    } else if (!acc_is_float && (an_ins->flags & trap_mask) == 0u && an_ins->operand_count == 2u &&
+               (an_ins->op == PIR_OP_MIN_S || an_ins->op == PIR_OP_MAX_S ||
+                an_ins->op == PIR_OP_MIN_U || an_ins->op == PIR_OP_MAX_U)) {
+        if (an_ins->operands[0].kind == PIR_OPER_VAL && an_ins->operands[0].u.val == acc) {
+            ra->rhs = an_ins->operands[1];
+        } else if (an_ins->operands[1].kind == PIR_OPER_VAL && an_ins->operands[1].u.val == acc) {
+            ra->rhs = an_ins->operands[0];
+        } else {
+            return false;
+        }
+        ra->kind = (an_ins->op == PIR_OP_MIN_S) ? RED_KIND_SMIN
+                 : (an_ins->op == PIR_OP_MAX_S) ? RED_KIND_SMAX
+                 : (an_ins->op == PIR_OP_MIN_U) ? RED_KIND_UMIN
+                                                : RED_KIND_UMAX;
+        return true;
     } else if (!acc_is_float && (acc_bytes == 1u || acc_bytes == 2u) &&
                an_ins->op == PIR_OP_TRUNC && an_ins->operand_count == 1u &&
                an_ins->operands[0].kind == PIR_OPER_VAL) {
-        /* C-promoted narrow reduction: trunc.i16(add.i32(sext/zext(acc), sext/zext(rhs_i16))) */
+        /* C-promoted narrow reduction:
+         *  - trunc.i16(add/and/or/xor.i32(sext/zext(acc), sext/zext(rhs)))
+         *  - trunc.i16(min/max.i32(sext/zext(acc), sext/zext(rhs)))
+         *  - trunc.i16(select.i32(cmp(ext(acc), ext(rhs)), ext(acc), ext(rhs))) */
         PirValueId wv = an_ins->operands[0].u.val;
         if (wv >= fn->values.len || fn->values.data[wv].def_block != body_bid ||
             fn->values.data[wv].def_inst == PIR_INVALID_ID) return false;
         ra->red_trunc_id = an_id;
         ra->red_inst_id  = fn->values.data[wv].def_inst;
         const PirInst *wins = &fn->insts.data[ra->red_inst_id];
-        if (!red_is_assoc_op(wins->op, wins->flags, false) || wins->operand_count != 2u) return false;
-        int acc_side = -1;
-        for (int s = 0; s < 2; ++s) {
-            if (wins->operands[s].kind == PIR_OPER_VAL && wins->operands[s].u.val < fn->values.len &&
-                fn->values.data[wins->operands[s].u.val].def_block == body_bid &&
-                fn->values.data[wins->operands[s].u.val].def_inst != PIR_INVALID_ID) {
-                PirInstId eid = fn->values.data[wins->operands[s].u.val].def_inst;
-                const PirInst *eins = &fn->insts.data[eid];
-                if ((eins->op == PIR_OP_SEXT || eins->op == PIR_OP_ZEXT) && eins->operand_count == 1u &&
-                    eins->operands[0].kind == PIR_OPER_VAL && eins->operands[0].u.val == acc) {
-                    acc_side = s;
-                    ra->acc_ext_id = eid;
-                    break;
+        if (red_is_assoc_op(wins->op, wins->flags, false) && wins->operand_count == 2u) {
+            int acc_side = -1;
+            for (int s = 0; s < 2; ++s) {
+                if (wins->operands[s].kind == PIR_OPER_VAL && wins->operands[s].u.val < fn->values.len &&
+                    fn->values.data[wins->operands[s].u.val].def_block == body_bid &&
+                    fn->values.data[wins->operands[s].u.val].def_inst != PIR_INVALID_ID) {
+                    PirInstId eid = fn->values.data[wins->operands[s].u.val].def_inst;
+                    const PirInst *eins = &fn->insts.data[eid];
+                    if ((eins->op == PIR_OP_SEXT || eins->op == PIR_OP_ZEXT) && eins->operand_count == 1u &&
+                        eins->operands[0].kind == PIR_OPER_VAL && eins->operands[0].u.val == acc) {
+                        acc_side = s;
+                        ra->acc_ext_id = eid;
+                        break;
+                    }
                 }
             }
-        }
-        if (acc_side < 0) return false;
-        PirOperand other = wins->operands[1 - acc_side];
-        if (other.kind != PIR_OPER_VAL || other.u.val >= fn->values.len ||
-            fn->values.data[other.u.val].def_block != body_bid ||
-            fn->values.data[other.u.val].def_inst == PIR_INVALID_ID) return false;
-        ra->rhs_ext_id = fn->values.data[other.u.val].def_inst;
-        const PirInst *reins = &fn->insts.data[ra->rhs_ext_id];
-        if ((reins->op != PIR_OP_SEXT && reins->op != PIR_OP_ZEXT) || reins->operand_count != 1u ||
-            !pir_type_eq(lv_op_type(fn, reins->operands[0]), acc_ty)) {
+            if (acc_side < 0) return false;
+            PirOperand other = wins->operands[1 - acc_side];
+            if (other.kind != PIR_OPER_VAL || other.u.val >= fn->values.len ||
+                fn->values.data[other.u.val].def_block != body_bid ||
+                fn->values.data[other.u.val].def_inst == PIR_INVALID_ID) return false;
+            ra->rhs_ext_id = fn->values.data[other.u.val].def_inst;
+            const PirInst *reins = &fn->insts.data[ra->rhs_ext_id];
+            if ((reins->op != PIR_OP_SEXT && reins->op != PIR_OP_ZEXT) || reins->operand_count != 1u ||
+                !pir_type_eq(lv_op_type(fn, reins->operands[0]), acc_ty)) {
+                return false;
+            }
+            ra->red_op = wins->op;
+            orig_red_flags = wins->flags;
+            ra->rhs = reins->operands[0];
+        } else if ((wins->flags & trap_mask) == 0u && wins->operand_count == 2u &&
+                   pir_type_is_int(wins->ty) &&
+                   pir_scalar_int_bits(wins->ty) > acc_bytes * 8u &&
+                   (wins->op == PIR_OP_MIN_S || wins->op == PIR_OP_MAX_S ||
+                    wins->op == PIR_OP_MIN_U || wins->op == PIR_OP_MAX_U)) {
+            PirOpcode ea_op = PIR_OP_UNREACHABLE, eb_op = PIR_OP_UNREACHABLE;
+            PirInstId ea_id = PIR_INVALID_ID, eb_id = PIR_INVALID_ID;
+            PirOperand na, nb;
+            if (!lv_match_ext_narrow(fn, body_bid, wins->operands[0], acc_ty, wins->ty,
+                                     &ea_op, &ea_id, &na) ||
+                !lv_match_ext_narrow(fn, body_bid, wins->operands[1], acc_ty, wins->ty,
+                                     &eb_op, &eb_id, &nb) ||
+                ea_op != eb_op) {
+                return false;
+            }
+            bool op_is_s = (wins->op == PIR_OP_MIN_S || wins->op == PIR_OP_MAX_S);
+            bool want_max = (wins->op == PIR_OP_MAX_S || wins->op == PIR_OP_MAX_U);
+            bool res_signed = false;
+            if (ea_op == PIR_OP_SEXT && op_is_s) {
+                res_signed = true;
+            } else if (ea_op == PIR_OP_ZEXT) {
+                /* zext from i8/i16 to strictly wider int is non-negative, so both signed and
+                 * unsigned min/max on the widened values equal unsigned min/max on acc_ty. */
+                res_signed = false;
+            } else {
+                return false;
+            }
+            if (na.kind == PIR_OPER_VAL && na.u.val == acc) {
+                ra->acc_ext_id = ea_id;
+                ra->rhs_ext_id = eb_id;
+                ra->rhs        = nb;
+            } else if (nb.kind == PIR_OPER_VAL && nb.u.val == acc) {
+                ra->acc_ext_id = eb_id;
+                ra->rhs_ext_id = ea_id;
+                ra->rhs        = na;
+            } else {
+                return false;
+            }
+            ra->kind = res_signed ? (want_max ? RED_KIND_SMAX : RED_KIND_SMIN)
+                                  : (want_max ? RED_KIND_UMAX : RED_KIND_UMIN);
+            return true;
+        } else if (wins->op == PIR_OP_SELECT && wins->operand_count == 3u &&
+                   (wins->flags & trap_mask) == 0u &&
+                   pir_type_is_int(wins->ty) &&
+                   pir_scalar_int_bits(wins->ty) > acc_bytes * 8u &&
+                   wins->operands[0].kind == PIR_OPER_VAL &&
+                   wins->operands[0].u.val < fn->values.len &&
+                   fn->values.data[wins->operands[0].u.val].def_block == body_bid &&
+                   fn->values.data[wins->operands[0].u.val].def_inst != PIR_INVALID_ID) {
+            PirInstId cid = fn->values.data[wins->operands[0].u.val].def_inst;
+            const PirInst *cins = &fn->insts.data[cid];
+            if (cins->operand_count != 2u || !pir_type_eq(cins->ty, wins->ty)) return false;
+            bool is_s = (cins->op == PIR_OP_CMP_LT_S || cins->op == PIR_OP_CMP_LE_S ||
+                         cins->op == PIR_OP_CMP_GT_S || cins->op == PIR_OP_CMP_GE_S);
+            bool is_u = (cins->op == PIR_OP_CMP_LT_U || cins->op == PIR_OP_CMP_LE_U ||
+                         cins->op == PIR_OP_CMP_GT_U || cins->op == PIR_OP_CMP_GE_U);
+            if (!is_s && !is_u) return false;
+            bool is_gt = (cins->op == PIR_OP_CMP_GT_S || cins->op == PIR_OP_CMP_GE_S ||
+                          cins->op == PIR_OP_CMP_GT_U || cins->op == PIR_OP_CMP_GE_U);
+            PirOperand oa = cins->operands[0], ob = cins->operands[1];
+            PirOperand ot = wins->operands[1], of_op = wins->operands[2];
+            bool sel_a_on_true = false;
+            if (pir_operand_eq_exact(ot, oa) && pir_operand_eq_exact(of_op, ob)) {
+                sel_a_on_true = true;
+            } else if (pir_operand_eq_exact(ot, ob) && pir_operand_eq_exact(of_op, oa)) {
+                sel_a_on_true = false;
+            } else {
+                return false;
+            }
+            PirOpcode ea_op = PIR_OP_UNREACHABLE, eb_op = PIR_OP_UNREACHABLE;
+            PirInstId ea_id = PIR_INVALID_ID, eb_id = PIR_INVALID_ID;
+            PirOperand na, nb;
+            if (!lv_match_ext_narrow(fn, body_bid, oa, acc_ty, wins->ty, &ea_op, &ea_id, &na) ||
+                !lv_match_ext_narrow(fn, body_bid, ob, acc_ty, wins->ty, &eb_op, &eb_id, &nb) ||
+                ea_op != eb_op) {
+                return false;
+            }
+            bool res_signed = false;
+            if (ea_op == PIR_OP_SEXT && is_s) {
+                res_signed = true;
+            } else if (ea_op == PIR_OP_ZEXT) {
+                /* C promotes u8/u16 to signed i32 via zext + cmp_*_s; strictly order-preserving
+                 * for unsigned acc_ty when wide_bits > narrow_bits. */
+                res_signed = false;
+            } else {
+                return false;
+            }
+            if (na.kind == PIR_OPER_VAL && na.u.val == acc) {
+                ra->acc_ext_id = ea_id;
+                ra->rhs_ext_id = eb_id;
+                ra->rhs        = nb;
+            } else if (nb.kind == PIR_OPER_VAL && nb.u.val == acc) {
+                ra->acc_ext_id = eb_id;
+                ra->rhs_ext_id = ea_id;
+                ra->rhs        = na;
+            } else {
+                return false;
+            }
+            bool want_max = (is_gt == sel_a_on_true);
+            ra->kind       = res_signed ? (want_max ? RED_KIND_SMAX : RED_KIND_SMIN)
+                                        : (want_max ? RED_KIND_UMAX : RED_KIND_UMIN);
+            ra->red_cmp_id = cid;
+            return true;
+        } else {
             return false;
         }
-        ra->red_op = wins->op;
-        orig_red_flags = wins->flags;
-        ra->rhs = reins->operands[0];
     } else if (!acc_is_float && an_ins->op == PIR_OP_SELECT && an_ins->operand_count == 3u &&
-               (an_ins->flags & (PIR_FLAG_TRAP | PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) == 0u &&
+               (an_ins->flags & trap_mask) == 0u &&
                an_ins->operands[0].kind == PIR_OPER_VAL &&
                an_ins->operands[0].u.val < fn->values.len &&
                fn->values.data[an_ins->operands[0].u.val].def_block == body_bid &&
                fn->values.data[an_ins->operands[0].u.val].def_inst != PIR_INVALID_ID) {
-        /* Integer min/max reduction: select(cmp_{lt,le,gt,ge}_{s,u}(A, B), T, F) */
+        /* Integer min/max reduction:
+         *  - select(cmp_{lt,le,gt,ge}_{s,u}(A, B), T, F) on acc_ty
+         *  - select.i16(cmp.i32(ext(A), ext(B)), A, B) from if-converted promoted compare */
         PirInstId cid = fn->values.data[an_ins->operands[0].u.val].def_inst;
         const PirInst *cins = &fn->insts.data[cid];
-        if (cins->operand_count != 2u || !pir_type_eq(cins->ty, acc_ty)) return false;
+        if (cins->operand_count != 2u) return false;
         bool is_s = (cins->op == PIR_OP_CMP_LT_S || cins->op == PIR_OP_CMP_LE_S ||
                      cins->op == PIR_OP_CMP_GT_S || cins->op == PIR_OP_CMP_GE_S);
         bool is_u = (cins->op == PIR_OP_CMP_LT_U || cins->op == PIR_OP_CMP_LE_U ||
@@ -6015,26 +6162,73 @@ static bool lv_match_single_red_acc(const PirFunction *fn, const PirTargetSpec *
                       cins->op == PIR_OP_CMP_GT_U || cins->op == PIR_OP_CMP_GE_U);
         PirOperand oa = cins->operands[0], ob = cins->operands[1];
         PirOperand ot = an_ins->operands[1], of_op = an_ins->operands[2];
-        bool sel_a_on_true = false;
-        if (pir_operand_eq_exact(ot, oa) && pir_operand_eq_exact(of_op, ob)) {
-            sel_a_on_true = true;
-        } else if (pir_operand_eq_exact(ot, ob) && pir_operand_eq_exact(of_op, oa)) {
-            sel_a_on_true = false;
-        } else {
-            return false;
+        if (pir_type_eq(cins->ty, acc_ty)) {
+            bool sel_a_on_true = false;
+            if (pir_operand_eq_exact(ot, oa) && pir_operand_eq_exact(of_op, ob)) {
+                sel_a_on_true = true;
+            } else if (pir_operand_eq_exact(ot, ob) && pir_operand_eq_exact(of_op, oa)) {
+                sel_a_on_true = false;
+            } else {
+                return false;
+            }
+            if (oa.kind == PIR_OPER_VAL && oa.u.val == acc) {
+                ra->rhs = ob;
+            } else if (ob.kind == PIR_OPER_VAL && ob.u.val == acc) {
+                ra->rhs = oa;
+            } else {
+                return false;
+            }
+            bool want_max = (is_gt == sel_a_on_true);
+            ra->kind       = is_s ? (want_max ? RED_KIND_SMAX : RED_KIND_SMIN)
+                                  : (want_max ? RED_KIND_UMAX : RED_KIND_UMIN);
+            ra->red_cmp_id = cid;
+            return true;
         }
-        if (oa.kind == PIR_OPER_VAL && oa.u.val == acc) {
-            ra->rhs = ob;
-        } else if (ob.kind == PIR_OPER_VAL && ob.u.val == acc) {
-            ra->rhs = oa;
-        } else {
-            return false;
+        if ((acc_bytes == 1u || acc_bytes == 2u) &&
+            pir_type_is_int(cins->ty) &&
+            pir_scalar_int_bits(cins->ty) > acc_bytes * 8u) {
+            PirOpcode ea_op = PIR_OP_UNREACHABLE, eb_op = PIR_OP_UNREACHABLE;
+            PirInstId ea_id = PIR_INVALID_ID, eb_id = PIR_INVALID_ID;
+            PirOperand na, nb;
+            if (!lv_match_ext_narrow(fn, body_bid, oa, acc_ty, cins->ty, &ea_op, &ea_id, &na) ||
+                !lv_match_ext_narrow(fn, body_bid, ob, acc_ty, cins->ty, &eb_op, &eb_id, &nb) ||
+                ea_op != eb_op) {
+                return false;
+            }
+            bool res_signed = false;
+            if (ea_op == PIR_OP_SEXT && is_s) {
+                res_signed = true;
+            } else if (ea_op == PIR_OP_ZEXT) {
+                res_signed = false;
+            } else {
+                return false;
+            }
+            bool sel_a_on_true = false;
+            if (pir_operand_eq_exact(ot, na) && pir_operand_eq_exact(of_op, nb)) {
+                sel_a_on_true = true;
+            } else if (pir_operand_eq_exact(ot, nb) && pir_operand_eq_exact(of_op, na)) {
+                sel_a_on_true = false;
+            } else {
+                return false;
+            }
+            if (na.kind == PIR_OPER_VAL && na.u.val == acc) {
+                ra->acc_ext_id = ea_id;
+                ra->rhs_ext_id = eb_id;
+                ra->rhs        = nb;
+            } else if (nb.kind == PIR_OPER_VAL && nb.u.val == acc) {
+                ra->acc_ext_id = eb_id;
+                ra->rhs_ext_id = ea_id;
+                ra->rhs        = na;
+            } else {
+                return false;
+            }
+            bool want_max = (is_gt == sel_a_on_true);
+            ra->kind       = res_signed ? (want_max ? RED_KIND_SMAX : RED_KIND_SMIN)
+                                        : (want_max ? RED_KIND_UMAX : RED_KIND_UMIN);
+            ra->red_cmp_id = cid;
+            return true;
         }
-        bool want_max = (is_gt == sel_a_on_true);
-        ra->kind       = is_s ? (want_max ? RED_KIND_SMAX : RED_KIND_SMIN)
-                              : (want_max ? RED_KIND_UMAX : RED_KIND_UMIN);
-        ra->red_cmp_id = cid;
-        return true;
+        return false;
     } else {
         return false;
     }

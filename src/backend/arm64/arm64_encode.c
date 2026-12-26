@@ -216,13 +216,23 @@ static void a64_ldst_fields(bool is_load, bool is_fp, uint8_t width, bool is_sig
 }
 
 static bool enc_ldr_str_imm(A64EncCtx *ctx, bool is_load, MPReg reg, MPReg base,
-                            int64_t off, uint8_t width, bool is_signed) {
+                            int64_t off, uint8_t width, bool is_signed, MAddrMode mode) {
     bool is_fp  = a64_is_fp_preg(reg);
     uint32_t rt = is_fp ? fp_num(reg) : gp_num(reg);
     uint32_t rn = gp_num(base);
     uint32_t size = 0u, opc = 0u;
     a64_ldst_fields(is_load, is_fp, width, is_signed, &size, &opc);
     uint32_t vbit = is_fp ? 1u : 0u;
+
+    if (mode == MADDR_POST_INDEX || mode == MADDR_PRE_INDEX) {
+        if (off < -256 || off > 255) return false;
+        if (!is_fp && rt == rn && rn != 31u) return false; /* CONSTRAINED UNPREDICTABLE */
+        uint32_t imm9 = (uint32_t)off & 0x1FFu;
+        uint32_t idx_bits = (mode == MADDR_POST_INDEX) ? 0x00000400u : 0x00000C00u;
+        emit32(ctx, (size << 30u) | 0x38000000u | idx_bits | (vbit << 26u) | (opc << 22u)
+                  | (imm9 << 12u) | (rn << 5u) | rt);
+        return true;
+    }
 
     bool use_unscaled = !(off >= 0 && width > 0u && (off % width) == 0 && (off / width) <= 4095);
     if (!use_unscaled) {
@@ -457,12 +467,12 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 enc_addsub_imm(ctx, 1u, true, true, 31u, 16u, 4096);
                 emit32(ctx, 0x54000000u | (5u << 5u) | a64_cc(MCOND_LS));
                 enc_addsub_imm(ctx, 1u, true, false, 31u, 31u, 4096);
-                enc_ldr_str_imm(ctx, true, A64_GP(17u), A64_SP, 0, 8u, false);
+                enc_ldr_str_imm(ctx, true, A64_GP(17u), A64_SP, 0, 8u, false, MADDR_OFFSET);
                 enc_addsub_imm(ctx, 1u, true, false, 16u, 16u, 4096);
                 emit32(ctx, 0x14000000u | ((uint32_t)(-5) & 0x03FFFFFFu));
                 /* 2: sub sp, sp, x16 (UXTX); ldr x17, [sp] */
                 enc_addsub_ext(ctx, 1u, true, false, 31u, 31u, 16u, 3u, 0u);
-                enc_ldr_str_imm(ctx, true, A64_GP(17u), A64_SP, 0, 8u, false);
+                enc_ldr_str_imm(ctx, true, A64_GP(17u), A64_SP, 0, 8u, false, MADDR_OFFSET);
                 return true;
             }
             uint32_t r0 = gp_num(ins->ops[0].u.preg);
@@ -478,11 +488,11 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 enc_addsub_reg(ctx, 1u, true, true, 31u, 16u, r0, 0u, 0u); /* cmp x16, r0 */
                 emit32(ctx, 0x54000000u | (4u << 5u) | a64_cc(MCOND_LS)); /* b.ls 2f (+4) */
                 enc_mov_rr(ctx, 1u, 31u, 16u, true, false);       /* mov sp, x16 */
-                enc_ldr_str_imm(ctx, true, A64_GP(17u), A64_SP, 0, 8u, false); /* ldr x17, [sp] */
+                enc_ldr_str_imm(ctx, true, A64_GP(17u), A64_SP, 0, 8u, false, MADDR_OFFSET); /* ldr x17, [sp] */
                 emit32(ctx, 0x14000000u | ((uint32_t)(-5) & 0x03FFFFFFu)); /* b 1b (-5) */
                 /* 2: */
                 enc_mov_rr(ctx, 1u, 31u, r0, true, false);        /* mov sp, r0 */
-                enc_ldr_str_imm(ctx, true, A64_GP(17u), A64_SP, 0, 8u, false); /* ldr x17, [sp] */
+                enc_ldr_str_imm(ctx, true, A64_GP(17u), A64_SP, 0, 8u, false, MADDR_OFFSET); /* ldr x17, [sp] */
                 /* 3: */
                 enc_mov_rr(ctx, 1u, 31u, r0, true, false);        /* mov sp, r0 */
             } else {
@@ -707,6 +717,27 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                            ins->ops[1].u.imm);
             return true;
 
+        case MI_A64_CCMP: {
+            MPReg rn_p = ins->ops[0].u.preg;
+            if (rn_p == A64_SP) return false;
+            uint32_t rn   = gp_num(rn_p);
+            uint32_t cond = a64_cc(ins->ops[2].u.cond);
+            uint32_t nzcv = (uint32_t)ins->aux_width & 15u;
+            if (ins->ops[1].kind == MOP_IMM) {
+                int64_t imm = ins->ops[1].u.imm;
+                if (imm < 0 || imm > 31) return false;
+                emit32(ctx, (sf << 31u) | 0x7A400800u | (((uint32_t)imm & 31u) << 16u)
+                          | (cond << 12u) | (rn << 5u) | nzcv);
+            } else {
+                MPReg rm_p = ins->ops[1].u.preg;
+                if (rm_p == A64_SP) return false;
+                uint32_t rm = gp_num(rm_p);
+                emit32(ctx, (sf << 31u) | 0x7A400000u | (rm << 16u)
+                          | (cond << 12u) | (rn << 5u) | nzcv);
+            }
+            return true;
+        }
+
         case MI_A64_CMP_SXTW:
             enc_addsub_ext(ctx, 1u, true, true, 31u,
                            gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg), 6u, 0u);
@@ -758,11 +789,11 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_A64_LDR:
             return enc_ldr_str_imm(ctx, true, ins->ops[0].u.preg, ins->ops[1].u.preg,
-                                   ins->ops[2].u.imm, ins->width, ins->is_signed);
+                                   ins->ops[2].u.imm, ins->width, ins->is_signed, ins->addr_mode);
 
         case MI_A64_STR:
             return enc_ldr_str_imm(ctx, false, ins->ops[0].u.preg, ins->ops[1].u.preg,
-                                   ins->ops[2].u.imm, ins->width, false);
+                                   ins->ops[2].u.imm, ins->width, false, ins->addr_mode);
 
         case MI_A64_LDR_REG:
         case MI_A64_STR_REG:
@@ -824,7 +855,7 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 emit32(ctx, 0x90000000u | 16u); /* adrp x16, _tls_index */
                 uint64_t p1 = a64_pos(ctx);
                 emit32(ctx, 0xB9400000u | (16u << 5u) | 16u); /* ldr w16, [x16, :lo12:_tls_index] */
-                enc_ldr_str_imm(ctx, true, A64_GP(17u), A64_GP(18u), 88, 8u, false); /* ldr x17, [x18, #88] */
+                enc_ldr_str_imm(ctx, true, A64_GP(17u), A64_GP(18u), 88, 8u, false, MADDR_OFFSET); /* ldr x17, [x18, #88] */
                 enc_ldr_str_reg(ctx, true, A64_GP(16u), A64_GP(17u), A64_GP(16u), 8u, false, 3u, 0u); /* ldr x16, [x17, x16, lsl #3] */
                 uint64_t p2 = a64_pos(ctx);
                 emit32(ctx, 0x91400000u | (16u << 5u) | 16u); /* add x16, x16, :secrel_hi12:sym (lsl #12) */
@@ -1513,9 +1544,28 @@ static bool a64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
     ctx->blk_redir = blk_redir;
     pir_obj_fixup_clear(&ctx->fixups);
 
-    /* Identify loop-header blocks (targeted by a backward branch) for 16B alignment. */
-    bool *is_loop_hdr = (bool *)calloc((size_t)nblks + 1u, sizeof(bool));
-    if (!is_loop_hdr) abort();
+    /* Identify tight inner loop-header blocks (<= 64 insts, no calls) for 16B alignment. */
+    bool     *is_loop_hdr  = (bool *)calloc((size_t)nblks + 1u, sizeof(bool));
+    uint32_t *blk_inst_pfx = (uint32_t *)calloc((size_t)nblks + 1u, sizeof(uint32_t));
+    uint32_t *blk_call_pfx = (uint32_t *)calloc((size_t)nblks + 1u, sizeof(uint32_t));
+    if (!is_loop_hdr || !blk_inst_pfx || !blk_call_pfx) abort();
+    for (uint32_t b = 0u; b < nblks; ++b) {
+        uint32_t ic = 0u, cc = 0u;
+        if (!blk_skip[b]) {
+            const MBlock *blk = &mf->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                const MInst *ins = &blk->insts.data[j];
+                if (ins->op == MI_NOP) continue;
+                ic++;
+                if (ins->is_call || ins->op == MI_A64_BL || ins->op == MI_A64_BLR ||
+                    ins->op == MI_A64_TLS_ADDR) {
+                    cc++;
+                }
+            }
+        }
+        blk_inst_pfx[b + 1u] = blk_inst_pfx[b] + ic;
+        blk_call_pfx[b + 1u] = blk_call_pfx[b] + cc;
+    }
     for (uint32_t b = 0u; b < nblks; ++b) {
         if (blk_skip[b]) continue;
         const MBlock *blk = &mf->blocks.data[b];
@@ -1527,10 +1577,18 @@ static bool a64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
                 uint32_t tgt_idx = (ins->op == MI_A64_B) ? 0u
                                  : (ins->op == MI_A64_TBZ || ins->op == MI_A64_TBNZ) ? 2u : 1u;
                 uint32_t dst = a64_redir(ctx, ins->ops[tgt_idx].u.block_id);
-                if (dst > 0u && dst <= b && dst < nblks) is_loop_hdr[dst] = true;
+                if (dst > 0u && dst <= b && dst < nblks) {
+                    uint32_t loop_insts = blk_inst_pfx[b + 1u] - blk_inst_pfx[dst];
+                    uint32_t loop_calls = blk_call_pfx[b + 1u] - blk_call_pfx[dst];
+                    if (loop_insts <= 64u && loop_calls == 0u) {
+                        is_loop_hdr[dst] = true;
+                    }
+                }
             }
         }
     }
+    free(blk_inst_pfx);
+    free(blk_call_pfx);
 
     /* Pre-create local jump table symbols on ELF/COFF only. On Mach-O, jump tables
      * stay inside fn_sym's atom (no separate l_pir_jt_* symbol under MH_SUBSECTIONS_VIA_SYMBOLS). */

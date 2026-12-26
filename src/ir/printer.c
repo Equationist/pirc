@@ -908,6 +908,7 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
             fputc(' ', out);
             print_operand(mod, fn, &inst->operands[0], out);
             fprintf(out, ", align %u", inst->align);
+            if (inst->tbaa != 0u) fprintf(out, ", tbaa %u", (unsigned)inst->tbaa);
             print_flags(inst->flags, out);
             break;
         case PIR_OP_STORE:
@@ -916,6 +917,7 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
             fputs(", ", out);
             print_operand(mod, fn, &inst->operands[1], out);
             fprintf(out, ", align %u", inst->align);
+            if (inst->tbaa != 0u) fprintf(out, ", tbaa %u", (unsigned)inst->tbaa);
             print_flags(inst->flags, out);
             break;
         case PIR_OP_MEMCPY:

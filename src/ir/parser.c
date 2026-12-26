@@ -1344,6 +1344,21 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
             PIR_VEC_PUSH(ops, ptr);
             if (!expect_tok(p, TOK_COMMA, "','")) return false;
             if (!parse_align_clause(p, &inst.align)) return false;
+            if (p->cur.kind == TOK_COMMA) {
+                advance_tok(p);
+                if (!is_ident(p, "tbaa")) {
+                    pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected 'tbaa'");
+                    return false;
+                }
+                advance_tok(p);
+                if (p->cur.kind != TOK_INT || p->cur.int_neg || p->cur.int_hi != 0u ||
+                    p->cur.int_lo > 255u) {
+                    pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected TBAA tag 0..255");
+                    return false;
+                }
+                inst.tbaa = (uint8_t)p->cur.int_lo;
+                advance_tok(p);
+            }
             if (!parse_flags_brackets(p, &inst.flags)) return false;
             break;
         }
@@ -1358,6 +1373,21 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
             PIR_VEC_PUSH(ops, ptr);
             if (!expect_tok(p, TOK_COMMA, "','")) return false;
             if (!parse_align_clause(p, &inst.align)) return false;
+            if (p->cur.kind == TOK_COMMA) {
+                advance_tok(p);
+                if (!is_ident(p, "tbaa")) {
+                    pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected 'tbaa'");
+                    return false;
+                }
+                advance_tok(p);
+                if (p->cur.kind != TOK_INT || p->cur.int_neg || p->cur.int_hi != 0u ||
+                    p->cur.int_lo > 255u) {
+                    pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected TBAA tag 0..255");
+                    return false;
+                }
+                inst.tbaa = (uint8_t)p->cur.int_lo;
+                advance_tok(p);
+            }
             if (!parse_flags_brackets(p, &inst.flags)) return false;
             break;
         }

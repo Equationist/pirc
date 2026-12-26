@@ -20,6 +20,7 @@ typedef struct {
     PirOperand val;
     PirType    ty;
     uint32_t   size;
+    uint8_t    tbaa;
     bool       observed;
 } ActiveStore;
 
@@ -29,6 +30,7 @@ typedef struct {
     PirValueId val;
     PirType    ty;
     uint32_t   size;
+    uint8_t    tbaa;
 } ActiveLoad;
 
 typedef PIR_VEC(ActiveStore) ActiveStoreVec;
@@ -327,11 +329,51 @@ static PirAliasResult dse_alias_query_ex(const PirModule *mod, const PirFunction
     return ar;
 }
 
+static bool dse_ptrs_proven_overlap(const PirModule *mod,
+                                    PirOperand p1, const PirPtrInfo *a,
+                                    PirOperand p2, const PirPtrInfo *b) {
+    if (p1.kind == PIR_OPER_VAL && p2.kind == PIR_OPER_VAL && p1.u.val == p2.u.val) {
+        return true;
+    }
+    if (a->has_offset && b->has_offset &&
+        pir_alias_compare_bases(mod, a, b) == PIR_BASE_SAME) {
+        return true;
+    }
+    return false;
+}
+
+static PirAliasResult dse_alias_query_cached_tbaa(const PirModule *mod,
+                                                  PirOperand p1, const PirPtrInfo *a,
+                                                  uint32_t sz1, uint8_t tbaa1,
+                                                  PirOperand p2, const PirPtrInfo *b,
+                                                  uint32_t sz2, uint8_t tbaa2,
+                                                  uint8_t ptr_bytes) {
+    PirAliasResult ar = pir_alias_query_cached(mod, p1, a, sz1, p2, b, sz2, ptr_bytes);
+    if (ar == PIR_ALIAS_MAY && pir_tbaa_noalias(tbaa1, tbaa2) &&
+        !dse_ptrs_proven_overlap(mod, p1, a, p2, b)) {
+        return PIR_ALIAS_NO;
+    }
+    return ar;
+}
+
 static PirAliasResult dse_alias_query(const DseCtx *ctx,
                                       PirOperand p1, const PirPtrInfo *a, uint32_t sz1,
                                       PirOperand p2, const PirPtrInfo *b, uint32_t sz2) {
     return dse_alias_query_ex(ctx->mod, ctx->fn, ctx->non_cap, ctx->non_cap_cap,
                               p1, a, sz1, p2, b, sz2, ctx->target->ptr_bytes);
+}
+
+static PirAliasResult dse_alias_query_tbaa(const DseCtx *ctx,
+                                           PirOperand p1, const PirPtrInfo *a,
+                                           uint32_t sz1, uint8_t tbaa1,
+                                           PirOperand p2, const PirPtrInfo *b,
+                                           uint32_t sz2, uint8_t tbaa2) {
+    PirAliasResult ar = dse_alias_query(ctx, p1, a, sz1, p2, b, sz2);
+    if (ar == PIR_ALIAS_MAY && pir_tbaa_noalias(tbaa1, tbaa2) &&
+        !dse_ptrs_proven_overlap(ctx->mod, p1, a, p2, b)) {
+        return PIR_ALIAS_NO;
+    }
+    return ar;
 }
 
 static bool dse_inst_may_write(const PirModule *mod, const PirFunction *fn, const PirInst *ins) {
@@ -763,13 +805,14 @@ static void dse_process_block(DseCtx *ctx, PirBlockId b, const ActiveLoadVec *pa
                     }
                 }
                 uint32_t ssz = pir_type_bits(ins->ty, ctx->target->ptr_bytes) / 8u;
+                uint8_t st_tbaa = ((ins->flags & PIR_FLAG_VOLATILE) == 0u) ? ins->tbaa : PIR_TBAA_ANY;
                 PirPtrInfo st_info = pir_alias_decompose(fn, ins->operands[1], ctx->target->ptr_bytes);
                 uint32_t dst = 0u;
                 for (uint32_t k = 0u; k < active.len; ++k) {
-                    PirAliasResult ar = dse_alias_query(
+                    PirAliasResult ar = dse_alias_query_tbaa(
                         ctx,
-                        active.data[k].ptr, &active.data[k].ptr_info, active.data[k].size,
-                        ins->operands[1], &st_info, ssz);
+                        active.data[k].ptr, &active.data[k].ptr_info, active.data[k].size, active.data[k].tbaa,
+                        ins->operands[1], &st_info, ssz, st_tbaa);
                     if (ar == PIR_ALIAS_MUST) {
                         if (!active.data[k].observed && active.data[k].size == ssz) {
                             dead[active.data[k].blk_inst_idx] = true;
@@ -784,10 +827,10 @@ static void dse_process_block(DseCtx *ctx, PirBlockId b, const ActiveLoadVec *pa
 
                 uint32_t ldst = 0u;
                 for (uint32_t k = 0u; k < loads.len; ++k) {
-                    PirAliasResult ar = dse_alias_query(
+                    PirAliasResult ar = dse_alias_query_tbaa(
                         ctx,
-                        loads.data[k].ptr, &loads.data[k].ptr_info, loads.data[k].size,
-                        ins->operands[1], &st_info, ssz);
+                        loads.data[k].ptr, &loads.data[k].ptr_info, loads.data[k].size, loads.data[k].tbaa,
+                        ins->operands[1], &st_info, ssz, st_tbaa);
                     if (ar == PIR_ALIAS_NO) {
                         loads.data[ldst++] = loads.data[k];
                     }
@@ -801,6 +844,7 @@ static void dse_process_block(DseCtx *ctx, PirBlockId b, const ActiveLoadVec *pa
                 as.val          = ins->operands[0];
                 as.ty           = ins->ty;
                 as.size         = ssz;
+                as.tbaa         = st_tbaa;
                 as.observed     = may_trap;
                 PIR_VEC_PUSH(&active, as);
             } else if (ins->op == PIR_OP_LOAD) {
@@ -816,15 +860,16 @@ static void dse_process_block(DseCtx *ctx, PirBlockId b, const ActiveLoadVec *pa
                     }
                 }
                 uint32_t lsz = pir_type_bits(ins->ty, ctx->target->ptr_bytes) / 8u;
+                uint8_t ld_tbaa = ((ins->flags & PIR_FLAG_VOLATILE) == 0u) ? ins->tbaa : PIR_TBAA_ANY;
                 PirPtrInfo ld_info = pir_alias_decompose(fn, ins->operands[0], ctx->target->ptr_bytes);
                 bool forwarded = false;
                 if (!may_trap) {
                     for (uint32_t k = active.len; k > 0u; --k) {
                         ActiveStore *as = &active.data[k - 1u];
-                        PirAliasResult ar = dse_alias_query(
+                        PirAliasResult ar = dse_alias_query_tbaa(
                             ctx,
-                            as->ptr, &as->ptr_info, as->size,
-                            ins->operands[0], &ld_info, lsz);
+                            as->ptr, &as->ptr_info, as->size, as->tbaa,
+                            ins->operands[0], &ld_info, lsz, ld_tbaa);
                         if (ar == PIR_ALIAS_MUST && pir_type_eq(as->ty, ins->ty)) {
                             if (as->val.kind == PIR_OPER_VAL) {
                                 ctx->alias[ins->results[0]] = pir_val_alias_resolve(ctx->alias, ctx->nvals, as->val.u.val);
@@ -863,6 +908,7 @@ static void dse_process_block(DseCtx *ctx, PirBlockId b, const ActiveLoadVec *pa
                     al.val      = ins->results[0];
                     al.ty       = ins->ty;
                     al.size     = lsz;
+                    al.tbaa     = ld_tbaa;
                     PIR_VEC_PUSH(&loads, al);
                 }
             } else {
@@ -952,6 +998,7 @@ typedef struct {
     bool       has_base_off;
     uint16_t   addrspace;
     uint32_t   align;
+    uint8_t    tbaa;
     bool       is_const;
     uint8_t    const_byte;
     bool       is_slice;
@@ -1240,20 +1287,22 @@ static bool dse_can_merge_window(const PirModule *mod, const PirFunction *fn,
         if (ins->op == PIR_OP_LOAD && ins->operand_count >= 1u) {
             uint32_t lsz = pir_type_bits(ins->ty, ptr_b) / 8u;
             if (lsz == 0u) lsz = 1u;
+            uint8_t ins_tbaa = ((ins->flags & PIR_FLAG_VOLATILE) == 0u) ? ins->tbaa : PIR_TBAA_ANY;
             PirPtrInfo linfo = pir_alias_decompose(fn, ins->operands[0], ptr_b);
             for (uint8_t k = 0u; k < width; ++k) {
-                if (pir_alias_query_cached(mod, slots[k]->ptr, &slots[k]->ptr_info, 1u,
-                                           ins->operands[0], &linfo, lsz, ptr_b) != PIR_ALIAS_NO) {
+                if (dse_alias_query_cached_tbaa(mod, slots[k]->ptr, &slots[k]->ptr_info, 1u, slots[k]->tbaa,
+                                                ins->operands[0], &linfo, lsz, ins_tbaa, ptr_b) != PIR_ALIAS_NO) {
                     return false;
                 }
             }
         } else if (ins->op == PIR_OP_STORE && ins->operand_count >= 2u) {
             uint32_t ssz = pir_type_bits(ins->ty, ptr_b) / 8u;
             if (ssz == 0u) ssz = 1u;
+            uint8_t ins_tbaa = ((ins->flags & PIR_FLAG_VOLATILE) == 0u) ? ins->tbaa : PIR_TBAA_ANY;
             PirPtrInfo sinfo = pir_alias_decompose(fn, ins->operands[1], ptr_b);
             for (uint8_t k = 0u; k < width; ++k) {
-                if (pir_alias_query_cached(mod, slots[k]->ptr, &slots[k]->ptr_info, 1u,
-                                           ins->operands[1], &sinfo, ssz, ptr_b) != PIR_ALIAS_NO) {
+                if (dse_alias_query_cached_tbaa(mod, slots[k]->ptr, &slots[k]->ptr_info, 1u, slots[k]->tbaa,
+                                                ins->operands[1], &sinfo, ssz, ins_tbaa, ptr_b) != PIR_ALIAS_NO) {
                     return false;
                 }
             }
@@ -1400,6 +1449,7 @@ static bool dse_merge_adjacent_byte_stores(PirModule *mod, PirFunction *fn,
                                                          &c->base_op, &c->base_off);
             c->addrspace    = pty.addrspace;
             c->align        = ins->align;
+            c->tbaa         = ins->tbaa;
             c->src_line     = ins->src_line;
             c->loc_idx      = ins->loc_idx;
 
@@ -1532,6 +1582,7 @@ static bool dse_merge_adjacent_byte_stores(PirModule *mod, PirFunction *fn,
                     }
                     PirInst st = pir_make_inst(PIR_OP_STORE, mty, p->src_line, p->loc_idx);
                     st.align         = p->store_align;
+                    st.tbaa          = PIR_TBAA_ANY; /* Widened merged store must stay aliases-all. */
                     st.operand_count = 2u;
                     st.operands      = pir_alloc_ops(mod, 2u);
                     st.operands[0]   = val_op;
@@ -1567,6 +1618,7 @@ typedef struct {
     PirOperand ptr;
     PirPtrInfo ptr_info;
     uint32_t   size;
+    uint8_t    tbaa;
 } DseTrailingRead;
 
 static bool dse_store_covers_range(const DseCtx *ctx,
@@ -1598,7 +1650,7 @@ static bool dse_store_covers_range(const DseCtx *ctx,
 
 static bool dse_succ_overwrites_store(const DseCtx *ctx, PirBlockId succ,
                                       PirOperand st_ptr, const PirPtrInfo *st_pi,
-                                      uint32_t st_sz, uint16_t st_as) {
+                                      uint32_t st_sz, uint16_t st_as, uint8_t st_tbaa) {
     const PirFunction *fn = ctx->fn;
     const PirBlock *sblk  = &fn->blocks.data[succ];
     uint8_t ptr_b         = ctx->target->ptr_bytes;
@@ -1632,9 +1684,10 @@ static bool dse_succ_overwrites_store(const DseCtx *ctx, PirBlockId succ,
             }
             uint32_t lsz = pir_type_bits(sins->ty, ptr_b) / 8u;
             if (lsz == 0u) return false;
+            uint8_t ld_tbaa = ((sins->flags & PIR_FLAG_VOLATILE) == 0u) ? sins->tbaa : PIR_TBAA_ANY;
             PirPtrInfo lpi = pir_alias_decompose(fn, sins->operands[0], ptr_b);
-            if (dse_alias_query(ctx, st_ptr, st_pi, st_sz,
-                                sins->operands[0], &lpi, lsz) != PIR_ALIAS_NO) {
+            if (dse_alias_query_tbaa(ctx, st_ptr, st_pi, st_sz, st_tbaa,
+                                     sins->operands[0], &lpi, lsz, ld_tbaa) != PIR_ALIAS_NO) {
                 return false;
             }
         } else if ((seff & (PIR_EFF_MEM_BARRIER | PIR_EFF_MAY_TRAP | PIR_EFF_MAY_READ_MEM)) != 0u) {
@@ -1712,6 +1765,7 @@ static bool dse_eliminate_cross_block_stores(DseCtx *ctx) {
                 reads_after[nreads].ptr      = ins->operands[0];
                 reads_after[nreads].ptr_info = pir_alias_decompose(fn, ins->operands[0], ptr_b);
                 reads_after[nreads].size     = lsz;
+                reads_after[nreads].tbaa     = ((ins->flags & PIR_FLAG_VOLATILE) == 0u) ? ins->tbaa : PIR_TBAA_ANY;
                 nreads++;
             } else if (ins->op == PIR_OP_STORE) {
                 if ((eff & (PIR_EFF_MEM_BARRIER | PIR_EFF_MAY_TRAP)) != 0u ||
@@ -1720,15 +1774,16 @@ static bool dse_eliminate_cross_block_stores(DseCtx *ctx) {
                 }
                 uint32_t ssz = pir_type_bits(ins->ty, ptr_b) / 8u;
                 if (ssz == 0u) break;
+                uint8_t st_tbaa = ins->tbaa;
                 PirType pty = pir_lower_resolve_ptr_type(ctx->mod, fn, ins->operands[1]);
                 if (pty.kind != PIR_TYPE_SCALAR || pty.u.scalar != PIR_SCALAR_PTR) continue;
                 PirPtrInfo spi = pir_alias_decompose(fn, ins->operands[1], ptr_b);
 
                 bool observed = false;
                 for (uint32_t rk = 0u; rk < nreads; ++rk) {
-                    if (dse_alias_query(ctx, ins->operands[1], &spi, ssz,
-                                        reads_after[rk].ptr, &reads_after[rk].ptr_info,
-                                        reads_after[rk].size) != PIR_ALIAS_NO) {
+                    if (dse_alias_query_tbaa(ctx, ins->operands[1], &spi, ssz, st_tbaa,
+                                             reads_after[rk].ptr, &reads_after[rk].ptr_info,
+                                             reads_after[rk].size, reads_after[rk].tbaa) != PIR_ALIAS_NO) {
                         observed = true;
                         break;
                     }
@@ -1738,7 +1793,7 @@ static bool dse_eliminate_cross_block_stores(DseCtx *ctx) {
                 bool covered_all = true;
                 for (uint32_t si = 0u; si < nsucc; ++si) {
                     if (!dse_succ_overwrites_store(ctx, succs[si], ins->operands[1], &spi,
-                                                   ssz, pty.addrspace)) {
+                                                   ssz, pty.addrspace, st_tbaa)) {
                         covered_all = false;
                         break;
                     }
@@ -1781,6 +1836,7 @@ typedef struct {
     bool       has_base_off;
     uint16_t   addrspace;
     uint32_t   align;
+    uint8_t    tbaa;
     uint8_t    width;    /* 1, 2, or 4 */
     uint8_t    bytes[4]; /* Exact memory bytes in target byte order */
     uint32_t   src_line;
@@ -1887,22 +1943,24 @@ static bool dse_can_merge_const_window(const PirModule *mod, const PirFunction *
         if (ins->op == PIR_OP_LOAD && ins->operand_count >= 1u) {
             uint32_t lsz = pir_type_bits(ins->ty, ptr_b) / 8u;
             if (lsz == 0u) lsz = 1u;
+            uint8_t ins_tbaa = ((ins->flags & PIR_FLAG_VOLATILE) == 0u) ? ins->tbaa : PIR_TBAA_ANY;
             PirPtrInfo linfo = pir_alias_decompose(fn, ins->operands[0], ptr_b);
             for (uint32_t k = 0u; k < nmem; ++k) {
-                if (pir_alias_query_cached(mod, members[k]->ptr, &members[k]->ptr_info,
-                                           members[k]->width,
-                                           ins->operands[0], &linfo, lsz, ptr_b) != PIR_ALIAS_NO) {
+                if (dse_alias_query_cached_tbaa(mod, members[k]->ptr, &members[k]->ptr_info,
+                                                members[k]->width, members[k]->tbaa,
+                                                ins->operands[0], &linfo, lsz, ins_tbaa, ptr_b) != PIR_ALIAS_NO) {
                     return false;
                 }
             }
         } else if (ins->op == PIR_OP_STORE && ins->operand_count >= 2u) {
             uint32_t ssz = pir_type_bits(ins->ty, ptr_b) / 8u;
             if (ssz == 0u) ssz = 1u;
+            uint8_t ins_tbaa = ((ins->flags & PIR_FLAG_VOLATILE) == 0u) ? ins->tbaa : PIR_TBAA_ANY;
             PirPtrInfo sinfo = pir_alias_decompose(fn, ins->operands[1], ptr_b);
             for (uint32_t k = 0u; k < nmem; ++k) {
-                if (pir_alias_query_cached(mod, members[k]->ptr, &members[k]->ptr_info,
-                                           members[k]->width,
-                                           ins->operands[1], &sinfo, ssz, ptr_b) != PIR_ALIAS_NO) {
+                if (dse_alias_query_cached_tbaa(mod, members[k]->ptr, &members[k]->ptr_info,
+                                                members[k]->width, members[k]->tbaa,
+                                                ins->operands[1], &sinfo, ssz, ins_tbaa, ptr_b) != PIR_ALIAS_NO) {
                     return false;
                 }
             }
@@ -2005,6 +2063,7 @@ static bool dse_merge_adjacent_const_stores(PirModule *mod, PirFunction *fn,
                                                          &c->base_op, &c->base_off);
             c->addrspace    = pty.addrspace;
             c->align        = ins->align;
+            c->tbaa         = ins->tbaa;
             c->width        = width;
             memcpy(c->bytes, sbytes, 4u);
             c->src_line     = ins->src_line;
@@ -2165,6 +2224,7 @@ static bool dse_merge_adjacent_const_stores(PirModule *mod, PirFunction *fn,
                                                    : pir_type_scalar(PIR_SCALAR_I16);
                     PirInst st = pir_make_inst(PIR_OP_STORE, mty, p->src_line, p->loc_idx);
                     st.align         = p->store_align;
+                    st.tbaa          = PIR_TBAA_ANY; /* Widened coalesced store must stay aliases-all. */
                     st.operand_count = 2u;
                     st.operands      = pir_alloc_ops(mod, 2u);
                     st.operands[0]   = pir_op_imm_i(p->const_packed, false, mty);

@@ -182,13 +182,15 @@ static void fmt_v(char *buf, size_t cap, MPReg p) {
 }
 
 static void emit_ldr_str(FILE *out, bool is_load, MPReg reg, MPReg base, int64_t off,
-                         uint8_t width, bool is_signed) {
+                         uint8_t width, bool is_signed, MAddrMode mode) {
     char rbuf[16], bbuf[16];
     if (a64_is_fp_preg(reg)) fmt_fp(rbuf, sizeof(rbuf), reg, width);
     else fmt_gp_zr(rbuf, sizeof(rbuf), reg, width <= 4u ? 4u : 8u);
     fmt_gp(bbuf, sizeof(bbuf), base, 8u);
 
-    bool use_unscaled = !(off >= 0 && width > 0u && (off % width) == 0 && (off / width) <= 4095);
+    bool indexed = (mode == MADDR_POST_INDEX || mode == MADDR_PRE_INDEX);
+    bool use_unscaled = !indexed &&
+                        !(off >= 0 && width > 0u && (off % width) == 0 && (off / width) <= 4095);
     const char *mnem = NULL;
     if (is_load) {
         if (a64_is_fp_preg(reg)) {
@@ -212,7 +214,11 @@ static void emit_ldr_str(FILE *out, bool is_load, MPReg reg, MPReg base, int64_t
         }
     }
 
-    if (off == 0) {
+    if (mode == MADDR_POST_INDEX) {
+        fprintf(out, "\t%s %s, [%s], #%" PRId64 "\n", mnem, rbuf, bbuf, off);
+    } else if (mode == MADDR_PRE_INDEX) {
+        fprintf(out, "\t%s %s, [%s, #%" PRId64 "]!\n", mnem, rbuf, bbuf, off);
+    } else if (off == 0) {
         fprintf(out, "\t%s %s, [%s]\n", mnem, rbuf, bbuf);
     } else {
         fprintf(out, "\t%s %s, [%s, #%" PRId64 "]\n", mnem, rbuf, bbuf, off);
@@ -492,6 +498,20 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             return;
         }
 
+        case MI_A64_CCMP:
+            fmt_gp_zr(r0, sizeof(r0), ins->ops[0].u.preg, ins->width);
+            if (ins->ops[1].kind == MOP_IMM) {
+                fprintf(out, "\tccmp %s, #%" PRId64 ", #%u, %s\n",
+                        r0, ins->ops[1].u.imm, (unsigned)(ins->aux_width & 15u),
+                        cond_str(ins->ops[2].u.cond));
+            } else {
+                fmt_gp_zr(r1, sizeof(r1), ins->ops[1].u.preg, ins->width);
+                fprintf(out, "\tccmp %s, %s, #%u, %s\n",
+                        r0, r1, (unsigned)(ins->aux_width & 15u),
+                        cond_str(ins->ops[2].u.cond));
+            }
+            return;
+
         case MI_A64_CMP_SXTW:
             fmt_gp(r0, sizeof(r0), ins->ops[0].u.preg, 8u);
             fmt_gp(r1, sizeof(r1), ins->ops[1].u.preg, 4u);
@@ -535,12 +555,12 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_A64_LDR:
             emit_ldr_str(out, true, ins->ops[0].u.preg, ins->ops[1].u.preg,
-                         ins->ops[2].u.imm, ins->width, ins->is_signed);
+                         ins->ops[2].u.imm, ins->width, ins->is_signed, ins->addr_mode);
             return;
 
         case MI_A64_STR:
             emit_ldr_str(out, false, ins->ops[0].u.preg, ins->ops[1].u.preg,
-                         ins->ops[2].u.imm, ins->width, false);
+                         ins->ops[2].u.imm, ins->width, false, ins->addr_mode);
             return;
 
         case MI_A64_LDR_REG:
@@ -1194,9 +1214,28 @@ static bool a64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
     pir_asm_build_blk_redir(mf, MI_A64_B, &blk_redir, &blk_skip);
     ctx->blk_redir = blk_redir;
 
-    /* Identify loop-header blocks (targeted by a backward branch) for 16B alignment. */
-    bool *is_loop_hdr = (bool *)calloc((size_t)nblks + 1u, sizeof(bool));
-    if (!is_loop_hdr) abort();
+    /* Identify tight inner loop-header blocks (<= 64 insts, no calls) for 16B alignment. */
+    bool     *is_loop_hdr  = (bool *)calloc((size_t)nblks + 1u, sizeof(bool));
+    uint32_t *blk_inst_pfx = (uint32_t *)calloc((size_t)nblks + 1u, sizeof(uint32_t));
+    uint32_t *blk_call_pfx = (uint32_t *)calloc((size_t)nblks + 1u, sizeof(uint32_t));
+    if (!is_loop_hdr || !blk_inst_pfx || !blk_call_pfx) abort();
+    for (uint32_t b = 0u; b < nblks; ++b) {
+        uint32_t ic = 0u, cc = 0u;
+        if (!blk_skip[b]) {
+            const MBlock *blk = &mf->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                const MInst *ins = &blk->insts.data[j];
+                if (ins->op == MI_NOP) continue;
+                ic++;
+                if (ins->is_call || ins->op == MI_A64_BL || ins->op == MI_A64_BLR ||
+                    ins->op == MI_A64_TLS_ADDR) {
+                    cc++;
+                }
+            }
+        }
+        blk_inst_pfx[b + 1u] = blk_inst_pfx[b] + ic;
+        blk_call_pfx[b + 1u] = blk_call_pfx[b] + cc;
+    }
     for (uint32_t b = 0u; b < nblks; ++b) {
         if (blk_skip[b]) continue;
         const MBlock *blk = &mf->blocks.data[b];
@@ -1208,10 +1247,18 @@ static bool a64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
                 uint32_t tgt_idx = (ins->op == MI_A64_B) ? 0u
                                  : (ins->op == MI_A64_TBZ || ins->op == MI_A64_TBNZ) ? 2u : 1u;
                 uint32_t dst = redir_blk(ctx, ins->ops[tgt_idx].u.block_id);
-                if (dst > 0u && dst <= b && dst < nblks) is_loop_hdr[dst] = true;
+                if (dst > 0u && dst <= b && dst < nblks) {
+                    uint32_t loop_insts = blk_inst_pfx[b + 1u] - blk_inst_pfx[dst];
+                    uint32_t loop_calls = blk_call_pfx[b + 1u] - blk_call_pfx[dst];
+                    if (loop_insts <= 64u && loop_calls == 0u) {
+                        is_loop_hdr[dst] = true;
+                    }
+                }
             }
         }
     }
+    free(blk_inst_pfx);
+    free(blk_call_pfx);
 
     /* Relax 19-bit conditional branches (b.cond/cbz/cbnz, +-1 MiB) when function exceeds ~512 KiB,
      * and 14-bit test-bit branches (tbz/tbnz, +-32 KiB) when function exceeds ~28 KiB. */

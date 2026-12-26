@@ -77,7 +77,8 @@ static uint8_t pir_type_mem_bytes(PirType ty) {
  * ISel Context
  * ========================================================================= */
 
-#define A64_PAGE_CACHE_CAP 16u
+#define A64_PAGE_CACHE_CAP   16u
+#define A64_HOISTED_PAGE_CAP  4u
 
 typedef struct {
     MVReg   base;
@@ -104,6 +105,8 @@ typedef struct {
     PirInstId            last_flags_cmp_id; /* Fused cmp/fcmp currently live in NZCV */
     PirValueId           live_carry_val;    /* Carry/borrow PirValueId live in NZCV.C */
     bool                 live_carry_is_sub; /* false=ADD_CARRY(C=carry), true=SUB_BORROW(C=!borrow) */
+    A64PageCacheEntry    hoisted_pages[A64_HOISTED_PAGE_CAP];
+    uint32_t             hoisted_page_len;
     A64PageCacheEntry    page_cache[A64_PAGE_CACHE_CAP];
     uint32_t             page_cache_len;
     uint32_t             page_cache_next;
@@ -136,7 +139,18 @@ static MVReg new_vreg_for_type(ISelCtx *c, PirType ty) {
     return mfunc_new_vreg(c->mf, pir_type_rclass(ty), pir_type_vreg_bytes(ty));
 }
 
+static MVReg a64_find_hoisted_page(const ISelCtx *c, MVReg base, int64_t hi) {
+    for (uint32_t i = 0u; i < c->hoisted_page_len; ++i) {
+        if (c->hoisted_pages[i].base == base && c->hoisted_pages[i].hi == hi) {
+            return c->hoisted_pages[i].page_vreg;
+        }
+    }
+    return MVREG_NONE;
+}
+
 static MVReg a64_get_page_base(ISelCtx *c, MVReg base, int64_t hi, uint32_t loc) {
+    MVReg hpv = a64_find_hoisted_page(c, base, hi);
+    if (hpv != MVREG_NONE) return hpv;
     for (uint32_t i = 0u; i < c->page_cache_len; ++i) {
         if (c->page_cache[i].base == base && c->page_cache[i].hi == hi) {
             return c->page_cache[i].page_vreg;
@@ -541,6 +555,276 @@ static void emit_scalar_int_cmp_flags(ISelCtx *c, const PirInst *inst, uint32_t 
                 ? rhs_raw
                 : normalize_int(c, rhs_raw, inst->ty, is_signed, loc);
     emit(c, minst_make_2(MI_A64_CMP_RR, w, loc, mop_vreg_use(lhs), mop_vreg_use(rhs)));
+}
+
+/* Return 4-bit ARM64 NZCV flags (N=8, Z=4, C=2, V=1) making `cc` evaluate to `want_true`. */
+static uint8_t a64_nzcv_for_cond(MCond cc, bool want_true) {
+    unsigned v = 0u;
+    switch (cc) {
+        case MCOND_EQ: v = want_true ? 4u : 0u; break;
+        case MCOND_NE: v = want_true ? 0u : 4u; break;
+        case MCOND_CS: v = want_true ? 2u : 0u; break;
+        case MCOND_CC: v = want_true ? 0u : 2u; break;
+        case MCOND_MI: v = want_true ? 8u : 0u; break;
+        case MCOND_PL: v = want_true ? 0u : 8u; break;
+        case MCOND_VS:
+        case MCOND_P:  v = want_true ? 1u : 0u; break;
+        case MCOND_VC:
+        case MCOND_NP: v = want_true ? 0u : 1u; break;
+        case MCOND_HI: v = want_true ? 2u : 0u; break;
+        case MCOND_LS: v = want_true ? 0u : 2u; break;
+        case MCOND_GE: v = want_true ? 0u : 8u; break;
+        case MCOND_LT: v = want_true ? 8u : 0u; break;
+        case MCOND_GT: v = want_true ? 0u : 4u; break;
+        case MCOND_LE: v = want_true ? 4u : 0u; break;
+    }
+    return (uint8_t)v;
+}
+
+static bool a64_cmp_rhs_fits_ccmp_uimm5(const PirFunction *fn, const PirInst *ci, int64_t *out_u5) {
+    bool is_signed = int_cmp_is_signed(ci->op);
+    uint64_t raw = 0u;
+    if (!eval_const_int_op(fn, &ci->operands[1], &raw)) return false;
+    if (ci->ty.kind != PIR_TYPE_SCALAR) return false;
+    switch (ci->ty.u.scalar) {
+        case PIR_SCALAR_I8: {
+            int64_t v = is_signed ? (int64_t)(int8_t)raw : (int64_t)(uint8_t)raw;
+            if (v >= 0 && v <= 31) { *out_u5 = v; return true; }
+            return false;
+        }
+        case PIR_SCALAR_I16: {
+            int64_t v = is_signed ? (int64_t)(int16_t)raw : (int64_t)(uint16_t)raw;
+            if (v >= 0 && v <= 31) { *out_u5 = v; return true; }
+            return false;
+        }
+        case PIR_SCALAR_I32: {
+            uint32_t u = (uint32_t)raw;
+            if (u <= 31u) { *out_u5 = (int64_t)u; return true; }
+            return false;
+        }
+        case PIR_SCALAR_I64:
+        case PIR_SCALAR_PTR:
+            if (raw <= 31u) { *out_u5 = (int64_t)raw; return true; }
+            return false;
+        case PIR_SCALAR_F32: case PIR_SCALAR_F64: case PIR_SCALAR_VOID:
+        case PIR_SCALAR_I128: case PIR_SCALAR_IPTR: case PIR_SCALAR_F16:
+        case PIR_SCALAR_VALIST:
+            return false;
+    }
+    return false;
+}
+
+typedef struct {
+    bool       is_ascii_alpha;
+    bool       is_or;
+    PirInstId  ci1_id;
+    PirInstId  ci2_id;
+    PirOperand alpha_c;
+    PirType    alpha_ty;
+    PirInstId  fused_ids[6];
+    uint32_t   nfused;
+} A64BoolCcmpMatch;
+
+static bool a64_match_ascii_alpha_half(const PirFunction *fn, const uint32_t *val_uses,
+                                       const bool *inst_fused, const bool *is_fusion_root,
+                                       bool check_fused, PirBlockId bid, const PirInst *ci,
+                                       PirInstId *out_sub_id, PirOperand *out_c, bool *out_is_lower) {
+    if (ci->ty.kind != PIR_TYPE_SCALAR || ci->operand_count != 2u) return false;
+    PirScalarType st = ci->ty.u.scalar;
+    if (st != PIR_SCALAR_I8 && st != PIR_SCALAR_I16 &&
+        st != PIR_SCALAR_I32 && st != PIR_SCALAR_I64) return false;
+    uint64_t bound = 0u;
+    if (!eval_const_int_op(fn, &ci->operands[1], &bound)) return false;
+    uint32_t bits = pir_scalar_bits(st, 8u);
+    uint64_t mask = (bits >= 64u) ? UINT64_MAX : ((UINT64_C(1) << bits) - 1u);
+    bound &= mask;
+    bool ok_bound = (ci->op == PIR_OP_CMP_LE_U && bound == 25u) ||
+                    (ci->op == PIR_OP_CMP_LT_U && bound == 26u);
+    if (!ok_bound || ci->operands[0].kind != PIR_OPER_VAL) return false;
+    PirValueId sv = ci->operands[0].u.val;
+    if (sv >= fn->values.len || val_uses[sv] != 1u) return false;
+    const PirValueDef *svd = &fn->values.data[sv];
+    if (svd->def_inst == PIR_INVALID_ID || svd->def_block != bid) return false;
+    if (check_fused ? !inst_fused[svd->def_inst]
+                    : (inst_fused[svd->def_inst] ||
+                       (is_fusion_root && is_fusion_root[svd->def_inst]))) {
+        return false;
+    }
+    const PirInst *subi = &fn->insts.data[svd->def_inst];
+    if ((subi->op != PIR_OP_SUB && subi->op != PIR_OP_ADD) ||
+        subi->operand_count != 2u || !pir_type_eq(subi->ty, ci->ty) ||
+        (subi->flags & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) != 0u) {
+        return false;
+    }
+    uint64_t k = 0u;
+    if (subi->operands[0].kind != PIR_OPER_VAL ||
+        !eval_const_int_op(fn, &subi->operands[1], &k)) {
+        return false;
+    }
+    uint64_t delta = (subi->op == PIR_OP_SUB) ? (k & mask) : ((0u - k) & mask);
+    if (delta == 97u) {
+        *out_is_lower = true;
+    } else if (delta == 65u) {
+        *out_is_lower = false;
+    } else {
+        return false;
+    }
+    *out_sub_id = svd->def_inst;
+    *out_c      = subi->operands[0];
+    return true;
+}
+
+/* Match same-block AND/OR of two scalar integer comparisons for `ccmp` or ASCII case-fold. */
+static bool a64_try_match_bool_ccmp(const PirFunction *fn, const uint32_t *val_uses,
+                                    const bool *inst_fused, const bool *is_fusion_root,
+                                    bool check_fused, PirBlockId bid, const PirInst *comb,
+                                    A64BoolCcmpMatch *out) {
+    memset(out, 0, sizeof(*out));
+    out->ci1_id = PIR_INVALID_ID;
+    out->ci2_id = PIR_INVALID_ID;
+    if ((comb->op != PIR_OP_AND && comb->op != PIR_OP_OR) ||
+        comb->ty.kind != PIR_TYPE_SCALAR || comb->operand_count != 2u ||
+        pir_scalar_is_float(comb->ty.u.scalar)) {
+        return false;
+    }
+    PirInstId cids[2] = { PIR_INVALID_ID, PIR_INVALID_ID };
+    PirInstId zids[2] = { PIR_INVALID_ID, PIR_INVALID_ID };
+    for (int side = 0; side < 2; ++side) {
+        if (comb->operands[side].kind != PIR_OPER_VAL) return false;
+        PirValueId v = comb->operands[side].u.val;
+        if (v >= fn->values.len || val_uses[v] != 1u) return false;
+        const PirValueDef *vd = &fn->values.data[v];
+        if (vd->def_inst == PIR_INVALID_ID || vd->def_block != bid) return false;
+        PirInstId did = vd->def_inst;
+        if (check_fused ? !inst_fused[did]
+                        : (inst_fused[did] || (is_fusion_root && is_fusion_root[did]))) {
+            return false;
+        }
+        const PirInst *di = &fn->insts.data[did];
+        if ((di->op == PIR_OP_ZEXT || di->op == PIR_OP_TRUNC) &&
+            di->operand_count == 1u && di->operands[0].kind == PIR_OPER_VAL) {
+            PirValueId iv = di->operands[0].u.val;
+            if (iv >= fn->values.len || val_uses[iv] != 1u) return false;
+            const PirValueDef *ivd = &fn->values.data[iv];
+            if (ivd->def_inst == PIR_INVALID_ID || ivd->def_block != bid) return false;
+            PirInstId idid = ivd->def_inst;
+            if (check_fused ? !inst_fused[idid]
+                            : (inst_fused[idid] || (is_fusion_root && is_fusion_root[idid]))) {
+                return false;
+            }
+            const PirInst *ci = &fn->insts.data[idid];
+            if (ci->op < PIR_OP_CMP_EQ || ci->op > PIR_OP_CMP_GE_U ||
+                ci->ty.kind != PIR_TYPE_SCALAR) {
+                return false;
+            }
+            zids[side] = did;
+            cids[side] = idid;
+        } else if (di->op >= PIR_OP_CMP_EQ && di->op <= PIR_OP_CMP_GE_U &&
+                   di->ty.kind == PIR_TYPE_SCALAR) {
+            cids[side] = did;
+        } else {
+            return false;
+        }
+    }
+    if (cids[0] == cids[1]) return false;
+
+    const PirInst *ci1 = &fn->insts.data[cids[0]];
+    const PirInst *ci2 = &fn->insts.data[cids[1]];
+    out->is_or = (comb->op == PIR_OP_OR);
+    uint32_t nf = 0u;
+    out->fused_ids[nf++] = cids[0];
+    out->fused_ids[nf++] = cids[1];
+    if (zids[0] != PIR_INVALID_ID) out->fused_ids[nf++] = zids[0];
+    if (zids[1] != PIR_INVALID_ID) out->fused_ids[nf++] = zids[1];
+
+    /* Special case: ASCII case-fold `(c - 'a' <=u 25) || (c - 'A' <=u 25)`. */
+    if (out->is_or && pir_type_eq(ci1->ty, ci2->ty)) {
+        PirInstId sub1 = PIR_INVALID_ID, sub2 = PIR_INVALID_ID;
+        PirOperand c1_op, c2_op;
+        bool lo1 = false, lo2 = false;
+        if (a64_match_ascii_alpha_half(fn, val_uses, inst_fused, is_fusion_root, check_fused,
+                                       bid, ci1, &sub1, &c1_op, &lo1) &&
+            a64_match_ascii_alpha_half(fn, val_uses, inst_fused, is_fusion_root, check_fused,
+                                       bid, ci2, &sub2, &c2_op, &lo2) &&
+            lo1 != lo2 && sub1 != sub2 &&
+            c1_op.kind == PIR_OPER_VAL && c2_op.kind == PIR_OPER_VAL &&
+            c1_op.u.val == c2_op.u.val) {
+            out->is_ascii_alpha  = true;
+            out->alpha_c         = c1_op;
+            out->alpha_ty        = ci1->ty;
+            out->fused_ids[nf++] = sub1;
+            out->fused_ids[nf++] = sub2;
+            out->nfused          = nf;
+            return true;
+        }
+    }
+
+    /* Prefer putting a uimm5 (0..31) compare second so `ccmp` uses the immediate form. */
+    int64_t dummy_u5 = 0;
+    bool c1_u5 = a64_cmp_rhs_fits_ccmp_uimm5(fn, ci1, &dummy_u5);
+    bool c2_u5 = a64_cmp_rhs_fits_ccmp_uimm5(fn, ci2, &dummy_u5);
+    if (c1_u5 && !c2_u5) {
+        out->ci1_id = cids[1];
+        out->ci2_id = cids[0];
+    } else {
+        out->ci1_id = cids[0];
+        out->ci2_id = cids[1];
+    }
+    out->nfused = nf;
+    return true;
+}
+
+static MCond emit_bool_ccmp_flags(ISelCtx *c, const A64BoolCcmpMatch *m, uint32_t loc) {
+    if (m->is_ascii_alpha) {
+        uint8_t w = pir_type_vreg_bytes(m->alpha_ty);
+        MVReg rc = mat_op(c, &m->alpha_c, loc);
+        if (m->alpha_ty.kind == PIR_TYPE_SCALAR &&
+            (m->alpha_ty.u.scalar == PIR_SCALAR_I8 || m->alpha_ty.u.scalar == PIR_SCALAR_I16) &&
+            !is_already_zext_subword(c->fn, &m->alpha_c, m->alpha_ty)) {
+            rc = normalize_int(c, rc, m->alpha_ty, false, loc);
+        }
+        uint64_t mask = (w <= 4u) ? (uint64_t)0xFFFFFFDFu : ~UINT64_C(0x20);
+        MVReg t1 = new_gp(c, w);
+        emit(c, minst_make_3(MI_A64_AND_RI, w, loc,
+            mop_vreg_def(t1), mop_vreg_use(rc), mop_imm((int64_t)mask)));
+        MVReg t2 = new_gp(c, w);
+        emit(c, minst_make_3(MI_A64_SUB_RI, w, loc,
+            mop_vreg_def(t2), mop_vreg_use(t1), mop_imm(65)));
+        emit(c, minst_make_2(MI_A64_CMP_RI, w, loc, mop_vreg_use(t2), mop_imm(25)));
+        return MCOND_LS;
+    }
+
+    const PirInst *ci1 = &c->fn->insts.data[m->ci1_id];
+    const PirInst *ci2 = &c->fn->insts.data[m->ci2_id];
+
+    /* Materialize ci2 operands BEFORE ci1 so NZCV from ci1 is guaranteed live at ccmp. */
+    bool s2 = int_cmp_is_signed(ci2->op);
+    uint8_t w2 = pir_type_vreg_bytes(ci2->ty);
+    MVReg lhs2_raw = mat_op(c, &ci2->operands[0], loc);
+    MVReg lhs2 = (!s2 && is_already_zext_subword(c->fn, &ci2->operands[0], ci2->ty))
+                 ? lhs2_raw : normalize_int(c, lhs2_raw, ci2->ty, s2, loc);
+    int64_t u5 = 0;
+    bool has_u5 = a64_cmp_rhs_fits_ccmp_uimm5(c->fn, ci2, &u5);
+    MVReg rhs2 = MVREG_NONE;
+    if (!has_u5) {
+        MVReg rhs2_raw = mat_op(c, &ci2->operands[1], loc);
+        rhs2 = (!s2 && is_already_zext_subword(c->fn, &ci2->operands[1], ci2->ty))
+               ? rhs2_raw : normalize_int(c, rhs2_raw, ci2->ty, s2, loc);
+    }
+
+    emit_scalar_int_cmp_flags(c, ci1, loc);
+
+    MCond cc1 = pir_isel_icmp_to_mcond(ci1->op);
+    MCond cc2 = pir_isel_icmp_to_mcond(ci2->op);
+    MCond ccmp_cc = m->is_or ? pir_asm_invert_cond(cc1) : cc1;
+    uint8_t nzcv  = a64_nzcv_for_cond(cc2, m->is_or);
+    MInst cc_ins = minst_make_3(MI_A64_CCMP, w2, loc,
+        mop_vreg_use(lhs2),
+        has_u5 ? mop_imm(u5) : mop_vreg_use(rhs2),
+        mop_cond(ccmp_cc));
+    cc_ins.aux_width = nzcv;
+    emit(c, cc_ins);
+    return cc2;
 }
 
 /* =========================================================================
@@ -2017,6 +2301,140 @@ static void try_elide_low32_ext_op(const PirFunction *fn, const uint32_t *val_us
     }
 }
 
+static bool a64_i32_scale_no_ovf(const PirFunction *fn, const PirInst *sh_ins,
+                                 const PirOperand *idx_op, uint8_t sh_amt, bool is_signed) {
+    if (sh_amt == 0u) return true;
+    if (sh_amt > 4u) return false;
+    if (is_signed) {
+        if ((sh_ins->flags & PIR_FLAG_UNSAFE_S) != 0u) return true;
+    } else {
+        if ((sh_ins->flags & PIR_FLAG_UNSAFE_U) != 0u) return true;
+    }
+    if (idx_op->kind != PIR_OPER_VAL || idx_op->u.val >= fn->values.len) return false;
+    PirInstId did = fn->values.data[idx_op->u.val].def_inst;
+    if (did == PIR_INVALID_ID) return false;
+    const PirInst *di = &fn->insts.data[did];
+    if (di->op == PIR_OP_ZEXT && di->operand_count == 1u &&
+        di->operands[0].type.kind == PIR_TYPE_SCALAR &&
+        (di->operands[0].type.u.scalar == PIR_SCALAR_I8 ||
+         di->operands[0].type.u.scalar == PIR_SCALAR_I16)) {
+        return true;
+    }
+    if (is_signed && di->op == PIR_OP_SEXT && di->operand_count == 1u &&
+        di->operands[0].type.kind == PIR_TYPE_SCALAR &&
+        (di->operands[0].type.u.scalar == PIR_SCALAR_I8 ||
+         di->operands[0].type.u.scalar == PIR_SCALAR_I16)) {
+        return true;
+    }
+    if (di->op == PIR_OP_AND && di->operand_count == 2u) {
+        uint64_t lim = is_signed ? (UINT64_C(0x7FFFFFFF) >> sh_amt)
+                                 : (UINT64_C(0xFFFFFFFF) >> sh_amt);
+        uint64_t m = 0u;
+        if ((eval_const_int_op(fn, &di->operands[1], &m) && (m & 0xFFFFFFFFu) <= lim) ||
+            (eval_const_int_op(fn, &di->operands[0], &m) && (m & 0xFFFFFFFFu) <= lim)) {
+            return true;
+        }
+    }
+    if (di->op == PIR_OP_SHR && di->operand_count == 2u) {
+        uint64_t k = 0u;
+        if (eval_const_int_op(fn, &di->operands[1], &k) &&
+            (k & 31u) >= (uint64_t)sh_amt + (is_signed ? 1u : 0u)) {
+            return true;
+        }
+    }
+    if (is_signed && di->op == PIR_OP_SAR && di->operand_count == 2u) {
+        uint64_t k = 0u;
+        if (eval_const_int_op(fn, &di->operands[1], &k) && (k & 31u) >= (uint64_t)sh_amt) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool try_match_shift_amt_elide(const PirFunction *fn, const uint32_t *val_uses,
+                                      const bool *inst_fused, const bool *is_fusion_root,
+                                      bool check_fused, PirBlockId bid, const PirInst *ins,
+                                      PirOperand *out_src, bool *out_negate,
+                                      PirInstId fused_ids[4], uint32_t *out_nfused) {
+    *out_nfused = 0u;
+    *out_negate = false;
+    if ((ins->op != PIR_OP_SHL && ins->op != PIR_OP_SHR && ins->op != PIR_OP_SAR) ||
+        ins->ty.kind != PIR_TYPE_SCALAR || (ins->flags & PIR_FLAG_TRAP) != 0u ||
+        ins->operand_count != 2u || ins->operands[1].kind != PIR_OPER_VAL) {
+        return false;
+    }
+    uint32_t bits = pir_scalar_bits(ins->ty.u.scalar, 8u);
+    if (bits != 32u && bits != 64u) return false;
+    uint64_t sh_mask = (uint64_t)(bits - 1u);
+
+    PirOperand cur = ins->operands[1];
+    uint32_t nf = 0u;
+    bool neg = false;
+
+    for (uint32_t hop = 0u; hop < 4u && nf < 4u; ++hop) {
+        if (cur.kind != PIR_OPER_VAL) break;
+        PirValueId v = cur.u.val;
+        if (v >= fn->values.len || val_uses[v] != 1u) break;
+        const PirValueDef *vd = &fn->values.data[v];
+        if (vd->def_inst == PIR_INVALID_ID || vd->def_block != bid) break;
+        PirInstId did = vd->def_inst;
+        if (check_fused ? !inst_fused[did]
+                        : (inst_fused[did] || (is_fusion_root && is_fusion_root[did]))) {
+            break;
+        }
+        const PirInst *di = &fn->insts.data[did];
+        if (di->ty.kind != PIR_TYPE_SCALAR || pir_scalar_is_float(di->ty.u.scalar)) break;
+
+        if (di->op == PIR_OP_AND && di->operand_count == 2u) {
+            uint64_t kv = 0u;
+            PirOperand inner;
+            bool matched = false;
+            if (di->operands[0].kind == PIR_OPER_VAL &&
+                eval_const_int_op(fn, &di->operands[1], &kv) &&
+                (kv & sh_mask) == sh_mask) {
+                inner = di->operands[0];
+                matched = true;
+            } else if (di->operands[1].kind == PIR_OPER_VAL &&
+                       eval_const_int_op(fn, &di->operands[0], &kv) &&
+                       (kv & sh_mask) == sh_mask) {
+                inner = di->operands[1];
+                matched = true;
+            }
+            if (matched) {
+                fused_ids[nf++] = did;
+                cur = inner;
+                continue;
+            }
+        } else if ((di->op == PIR_OP_ZEXT || di->op == PIR_OP_SEXT || di->op == PIR_OP_TRUNC) &&
+                   di->operand_count == 1u && di->operands[0].kind == PIR_OPER_VAL &&
+                   di->operands[0].type.kind == PIR_TYPE_SCALAR &&
+                   !pir_scalar_is_float(di->operands[0].type.u.scalar) &&
+                   pir_scalar_bits(di->operands[0].type.u.scalar, 8u) >= 8u) {
+            fused_ids[nf++] = did;
+            cur = di->operands[0];
+            continue;
+        } else if (di->op == PIR_OP_SUB && di->operand_count == 2u &&
+                   (di->flags & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) == 0u &&
+                   di->operands[1].kind == PIR_OPER_VAL) {
+            uint64_t kv = 0u;
+            if (eval_const_int_op(fn, &di->operands[0], &kv) &&
+                (kv & sh_mask) == 0u) {
+                fused_ids[nf++] = did;
+                neg = !neg;
+                cur = di->operands[1];
+                continue;
+            }
+        }
+        break;
+    }
+
+    if (nf == 0u || cur.kind != PIR_OPER_VAL) return false;
+    *out_src    = cur;
+    *out_negate = neg;
+    *out_nfused = nf;
+    return true;
+}
+
 static bool try_match_shifted_addsub(const PirFunction *fn, const uint32_t *val_uses,
                                      const bool *inst_fused, const bool *is_fusion_root,
                                      const bool *val_only_low32, bool check_fused,
@@ -2091,6 +2509,47 @@ static bool try_match_shifted_addsub(const PirFunction *fn, const uint32_t *val_
                         ext_lane = (exi->op == PIR_OP_ZEXT) ? 1u : 2u;
                         fused_ids[nf++] = vd->def_inst;
                         cur = exi->operands[0];
+                        /* Also fuse inner shl.i32/mul.i32 [unsafe_s/u] when no outer shift was matched. */
+                        if (sh == 0u && nf < 3u && cur.kind == PIR_OPER_VAL &&
+                            cur.u.val < fn->values.len && val_uses[cur.u.val] == 1u) {
+                            const PirValueDef *svd = &fn->values.data[cur.u.val];
+                            if (svd->def_inst != PIR_INVALID_ID && svd->def_block == bid &&
+                                (check_fused ? inst_fused[svd->def_inst]
+                                             : (!inst_fused[svd->def_inst] &&
+                                                (!is_fusion_root || !is_fusion_root[svd->def_inst])))) {
+                                const PirInst *sh32 = &fn->insts.data[svd->def_inst];
+                                uint64_t amt = 0u;
+                                PirOperand inner_op;
+                                bool has_sh32 = false;
+                                if (sh32->op == PIR_OP_SHL && sh32->operand_count == 2u &&
+                                    (sh32->flags & PIR_FLAG_TRAP) == 0u &&
+                                    sh32->operands[0].kind == PIR_OPER_VAL &&
+                                    eval_const_int_op(fn, &sh32->operands[1], &amt) &&
+                                    amt >= 1u && amt <= 4u) {
+                                    inner_op = sh32->operands[0];
+                                    has_sh32 = true;
+                                } else if (sh32->op == PIR_OP_MUL && sh32->operand_count == 2u &&
+                                           (sh32->flags & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) == 0u) {
+                                    for (int ms = 0; ms < 2 && !has_sh32; ++ms) {
+                                        uint64_t kv = 0u;
+                                        if (sh32->operands[ms].kind == PIR_OPER_VAL &&
+                                            eval_const_int_op(fn, &sh32->operands[1 - ms], &kv) &&
+                                            (kv == 2u || kv == 4u || kv == 8u || kv == 16u)) {
+                                            amt = (kv == 2u) ? 1u : (kv == 4u) ? 2u : (kv == 8u) ? 3u : 4u;
+                                            inner_op = sh32->operands[ms];
+                                            has_sh32 = true;
+                                        }
+                                    }
+                                }
+                                if (has_sh32 &&
+                                    a64_i32_scale_no_ovf(fn, sh32, &inner_op, (uint8_t)amt,
+                                                         exi->op == PIR_OP_SEXT)) {
+                                    sh = (uint8_t)amt;
+                                    fused_ids[nf++] = svd->def_inst;
+                                    cur = inner_op;
+                                }
+                            }
+                        }
                     } else if (st == PIR_SCALAR_I8 && exi->op == PIR_OP_ZEXT) {
                         ext_lane = 3u;
                         fused_ids[nf++] = vd->def_inst;
@@ -3143,15 +3602,13 @@ static void emit_call_inst(ISelCtx *c, const PirInst *inst, uint32_t loc) {
         }
     }
 
-    /* 3. Emit BL or BLR (plus x8 sret copy if needed). For BLR, copy fn_ptr_v into x9. */
-    if (is_ind) {
-        emit(c, minst_make_2(MI_COPY, 8u, loc, mop_preg_def(A64_GP(9u)), mop_vreg_use(fn_ptr_v)));
-    }
+    /* 3. Emit BL or BLR (plus x8 sret copy if needed). Use fn_ptr_v directly in BLR so
+     *    regalloc allocates any non-clobbered GP register (x0..x28) without forced mov x9. */
     if (cabi_ret.kind == PIR_CABI_RET_SRET_X8 && hidden_out_v != MVREG_NONE) {
         emit(c, minst_make_2(MI_COPY, 8u, loc, mop_preg_def(A64_GP(8u)), mop_vreg_use(hidden_out_v)));
     }
     if (is_ind) {
-        MInst blr = minst_make_1(MI_A64_BLR, 8u, loc, mop_preg_use(A64_GP(9u)));
+        MInst blr = minst_make_1(MI_A64_BLR, 8u, loc, mop_vreg_use(fn_ptr_v));
         blr.is_call  = true;
         blr.aux_id   = inst->unwind_lpad_id;
         emit(c, blr);
@@ -3322,13 +3779,28 @@ static bool try_match_mem_addr(ISelCtx *c, const PirOperand *ptr_op, uint8_t wid
                 *out_base = mat_op(c, ptr_op, loc);
                 return false;
             }
-            /* ptr_add.i32 -> [base, wIdx, sxtw] */
+            /* ptr_add.i32 -> [base, wIdx, sxtw (#scale)] */
             if (pa->operands[0].kind == PIR_OPER_VAL && pa->operands[1].kind == PIR_OPER_VAL &&
                 pa->ty.kind == PIR_TYPE_SCALAR && pa->ty.u.scalar == PIR_SCALAR_I32) {
+                PirValueId idx32 = pa->operands[1].u.val;
+                uint8_t sh32_amt = 0u;
+                const PirValueDef *ivd = &c->fn->values.data[idx32];
+                if (ivd->def_inst != PIR_INVALID_ID && c->inst_fused[ivd->def_inst]) {
+                    const PirInst *sh_ins = &c->fn->insts.data[ivd->def_inst];
+                    PirValueId inner_v = PIR_INVALID_ID;
+                    uint8_t inner_sh = 0u;
+                    if (a64_match_scale_const(c->fn, sh_ins, width, &inner_v, &inner_sh)) {
+                        PirOperand iop = pir_op_val(inner_v, c->fn->values.data[inner_v].type);
+                        if (a64_i32_scale_no_ovf(c->fn, sh_ins, &iop, inner_sh, true)) {
+                            idx32    = inner_v;
+                            sh32_amt = inner_sh;
+                        }
+                    }
+                }
                 *out_base     = c->val_vreg[pa->operands[0].u.val];
                 *out_has_idx  = true;
-                *out_idx      = c->val_vreg[pa->operands[1].u.val];
-                *out_shift    = 0u;
+                *out_idx      = c->val_vreg[idx32];
+                *out_shift    = sh32_amt;
                 *out_ext_mode = 1u; /* sxtw */
                 return true;
             }
@@ -3347,7 +3819,8 @@ static bool try_match_mem_addr(ISelCtx *c, const PirOperand *ptr_op, uint8_t wid
                         idx_v  = inner_v;
                     }
                 }
-                /* Check if idx_v is a fused sext.i64(i32) or zext.i64(i32/zext-subword). */
+                /* Check if idx_v is a fused sext.i64(i32) or zext.i64(i32/zext-subword),
+                 * optionally wrapping a fused 32-bit shl/mul scale! */
                 const PirValueDef *svd = &c->fn->values.data[idx_v];
                 if (svd->def_inst != PIR_INVALID_ID && c->inst_fused[svd->def_inst]) {
                     const PirInst *exi = &c->fn->insts.data[svd->def_inst];
@@ -3356,6 +3829,21 @@ static bool try_match_mem_addr(ISelCtx *c, const PirOperand *ptr_op, uint8_t wid
                         PirValueId raw32 = exi->operands[0].u.val;
                         PirType raw_ty = c->fn->values.data[raw32].type;
                         if (raw_ty.kind == PIR_TYPE_SCALAR && raw_ty.u.scalar == PIR_SCALAR_I32) {
+                            if (sh_amt == 0u) {
+                                const PirValueDef *rvd = &c->fn->values.data[raw32];
+                                if (rvd->def_inst != PIR_INVALID_ID && c->inst_fused[rvd->def_inst]) {
+                                    const PirInst *sh_ins = &c->fn->insts.data[rvd->def_inst];
+                                    PirValueId inner_v = PIR_INVALID_ID;
+                                    uint8_t inner_sh = 0u;
+                                    if (a64_match_scale_const(c->fn, sh_ins, width, &inner_v, &inner_sh)) {
+                                        PirOperand iop = pir_op_val(inner_v, c->fn->values.data[inner_v].type);
+                                        if (a64_i32_scale_no_ovf(c->fn, sh_ins, &iop, inner_sh, true)) {
+                                            raw32  = inner_v;
+                                            sh_amt = inner_sh;
+                                        }
+                                    }
+                                }
+                            }
                             *out_base     = c->val_vreg[pa->operands[0].u.val];
                             *out_has_idx  = true;
                             *out_idx      = c->val_vreg[raw32];
@@ -3371,6 +3859,21 @@ static bool try_match_mem_addr(ISelCtx *c, const PirOperand *ptr_op, uint8_t wid
                             (raw_ty.u.scalar == PIR_SCALAR_I32 ||
                              ((raw_ty.u.scalar == PIR_SCALAR_I8 || raw_ty.u.scalar == PIR_SCALAR_I16) &&
                               is_already_zext_subword(c->fn, &exi->operands[0], raw_ty)))) {
+                            if (sh_amt == 0u && raw_ty.u.scalar == PIR_SCALAR_I32) {
+                                const PirValueDef *rvd = &c->fn->values.data[raw_v];
+                                if (rvd->def_inst != PIR_INVALID_ID && c->inst_fused[rvd->def_inst]) {
+                                    const PirInst *sh_ins = &c->fn->insts.data[rvd->def_inst];
+                                    PirValueId inner_v = PIR_INVALID_ID;
+                                    uint8_t inner_sh = 0u;
+                                    if (a64_match_scale_const(c->fn, sh_ins, width, &inner_v, &inner_sh)) {
+                                        PirOperand iop = pir_op_val(inner_v, c->fn->values.data[inner_v].type);
+                                        if (a64_i32_scale_no_ovf(c->fn, sh_ins, &iop, inner_sh, false)) {
+                                            raw_v  = inner_v;
+                                            sh_amt = inner_sh;
+                                        }
+                                    }
+                                }
+                            }
                             *out_base     = c->val_vreg[pa->operands[0].u.val];
                             *out_has_idx  = true;
                             *out_idx      = c->val_vreg[raw_v];
@@ -4006,6 +4509,16 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                 return true;
             }
             uint8_t w = pir_type_vreg_bytes(inst->ty);
+            if (inst->op == PIR_OP_AND || inst->op == PIR_OP_OR) {
+                A64BoolCcmpMatch cm;
+                if (a64_try_match_bool_ccmp(c->fn, c->val_uses, c->inst_fused, NULL, true,
+                                            cur_pir_blk, inst, &cm)) {
+                    MCond final_cc = emit_bool_ccmp_flags(c, &cm, loc);
+                    emit(c, minst_make_2(MI_A64_CSET, w, loc,
+                        mop_vreg_def(dst0), mop_cond(final_cc)));
+                    return true;
+                }
+            }
             if (inst->op == PIR_OP_AND) {
                 PirInstId sh_id = PIR_INVALID_ID;
                 PirOperand usrc;
@@ -4203,7 +4716,58 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                 }
                 return true;
             }
-            MVReg b = mat_op(c, &inst->operands[1], loc);
+            MVReg b = MVREG_NONE;
+            PirOperand sh_src;
+            bool sh_neg = false;
+            PirInstId sh_fids[4];
+            uint32_t sh_nf = 0u;
+            if ((bits == 32u || bits == 64u) &&
+                try_match_shift_amt_elide(c->fn, c->val_uses, c->inst_fused, NULL, true,
+                                          cur_pir_blk, inst, &sh_src, &sh_neg, sh_fids, &sh_nf)) {
+                MVReg raw_b = mat_op(c, &sh_src, loc);
+                if (sh_neg) {
+                    uint8_t nw = (sh_src.kind == PIR_OPER_VAL &&
+                                  sh_src.u.val < c->fn->values.len &&
+                                  c->mf->vregs.data[c->val_vreg[sh_src.u.val]].byte_size <= 4u)
+                               ? 4u : w;
+                    MVReg neg_b = new_gp(c, nw);
+                    MInst neg = minst_make_3(MI_A64_SUB_RR, nw, loc,
+                        mop_vreg_def(neg_b), mop_preg_use(A64_XZR), mop_vreg_use(raw_b));
+                    neg.aux_id = 1u;
+                    emit(c, neg);
+                    b = neg_b;
+                } else {
+                    b = raw_b;
+                }
+            } else {
+                /* Even for multi-use or cross-block `and(x, mask)` with redundant shift mask,
+                 * bypass the mask directly without fusing it (shortens data-dep chain). */
+                PirOperand amt_op = inst->operands[1];
+                if ((bits == 32u || bits == 64u) && amt_op.kind == PIR_OPER_VAL &&
+                    amt_op.u.val < c->fn->values.len) {
+                    uint64_t sh_mask = (uint64_t)(bits - 1u);
+                    PirInstId adid = c->fn->values.data[amt_op.u.val].def_inst;
+                    if (adid != PIR_INVALID_ID && !c->inst_fused[adid]) {
+                        const PirInst *adi = &c->fn->insts.data[adid];
+                        if (adi->op == PIR_OP_AND && adi->operand_count == 2u &&
+                            adi->ty.kind == PIR_TYPE_SCALAR && !pir_scalar_is_float(adi->ty.u.scalar)) {
+                            uint64_t kv = 0u;
+                            if (adi->operands[0].kind == PIR_OPER_VAL &&
+                                eval_const_int_op(c->fn, &adi->operands[1], &kv) &&
+                                (kv & sh_mask) == sh_mask &&
+                                !a64_val_def_is_fused(c->fn, c->inst_fused, &adi->operands[0])) {
+                                amt_op = adi->operands[0];
+                            } else if (adi->operands[1].kind == PIR_OPER_VAL &&
+                                       eval_const_int_op(c->fn, &adi->operands[0], &kv) &&
+                                       (kv & sh_mask) == sh_mask &&
+                                       !a64_val_def_is_fused(c->fn, c->inst_fused, &adi->operands[1])) {
+                                amt_op = adi->operands[1];
+                            }
+                        }
+                    }
+                }
+                b = mat_op(c, &amt_op, loc);
+            }
             if (bits < 32u) {
                 MVReg msk = new_gp(c, 4u);
                 emit_imm_gp(c, msk, bits - 1u, 4u, loc);
@@ -4649,6 +5213,20 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                         }
                         fused_cmp = true;
                         next_flags_id = vd->def_inst;
+                    } else if (ci->op == PIR_OP_AND || ci->op == PIR_OP_OR) {
+                        A64BoolCcmpMatch cm;
+                        if (a64_try_match_bool_ccmp(c->fn, c->val_uses, c->inst_fused, NULL, true,
+                                                    cur_pir_blk, ci, &cm)) {
+                            if (!flags_live) {
+                                sel_cond = emit_bool_ccmp_flags(c, &cm, loc);
+                            } else {
+                                sel_cond = cm.is_ascii_alpha
+                                         ? MCOND_LS
+                                         : pir_isel_icmp_to_mcond(c->fn->insts.data[cm.ci2_id].op);
+                            }
+                            fused_cmp = true;
+                            next_flags_id = vd->def_inst;
+                        }
                     }
                 }
             }
@@ -5278,6 +5856,14 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                     return true;
                 }
                 if (off > 0 && a64_is_addsub_uimm((uint64_t)off)) {
+                    if (off >= 4096 && (off & 0xFFF) == 0) {
+                        MVReg hpv = a64_find_hoisted_page(c, base, off);
+                        if (hpv != MVREG_NONE) {
+                            emit(c, minst_make_2(MI_COPY, 8u, loc,
+                                mop_vreg_def(dst0), mop_vreg_use(hpv)));
+                            return true;
+                        }
+                    }
                     emit(c, minst_make_3(MI_A64_ADD_RI, 8u, loc,
                         mop_vreg_def(dst0), mop_vreg_use(base), mop_imm(off)));
                     if (off >= 4096 && (off & 0xFFF) == 0) {
@@ -5767,6 +6353,15 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                             }
                             emit(c, minst_make_2(MI_A64_BCOND, 4u, loc,
                                 mop_cond(fc_cond), mop_block(true_mblk)));
+                            fused = true;
+                        }
+                    } else if (!live_flags && (ci->op == PIR_OP_AND || ci->op == PIR_OP_OR)) {
+                        A64BoolCcmpMatch cm;
+                        if (a64_try_match_bool_ccmp(c->fn, c->val_uses, c->inst_fused, NULL, true,
+                                                    cur_pir_blk, ci, &cm)) {
+                            MCond final_cc = emit_bool_ccmp_flags(c, &cm, loc);
+                            emit(c, minst_make_2(MI_A64_BCOND, 4u, loc,
+                                mop_cond(final_cc), mop_block(true_mblk)));
                             fused = true;
                         }
                     }
@@ -6263,6 +6858,16 @@ static void analyze_fusion(ISelCtx *c, const PirCfg *cfg) {
                                     c->inst_fused[tst_and_id] = true;
                                 }
                             }
+                        } else if (prev->op == PIR_OP_AND || prev->op == PIR_OP_OR) {
+                            A64BoolCcmpMatch cm;
+                            if (a64_try_match_bool_ccmp(fn, c->val_uses, c->inst_fused, is_fusion_root,
+                                                        false, bid, prev, &cm)) {
+                                c->inst_fused[vd->def_inst] = true;
+                                for (uint32_t fi = 0u; fi < cm.nfused; ++fi) {
+                                    c->inst_fused[cm.fused_ids[fi]] = true;
+                                }
+                                is_fusion_root[iid] = true;
+                            }
                         }
                     }
                 }
@@ -6279,20 +6884,33 @@ static void analyze_fusion(ISelCtx *c, const PirCfg *cfg) {
                 }
             }
 
-            /* Fuse single-use same-block constant splat into immediate NEON vector shift. */
+            /* Fuse single-use same-block constant splat into immediate NEON vector shift,
+             * or elide redundant shift-mask / fold sub(bits, amt) -> neg(amt) on scalar shifts. */
             if ((ins->op == PIR_OP_SHL || ins->op == PIR_OP_SHR || ins->op == PIR_OP_SAR) &&
-                ins->ty.kind == PIR_TYPE_VECTOR && (ins->flags & PIR_FLAG_TRAP) == 0u &&
+                (ins->flags & PIR_FLAG_TRAP) == 0u &&
                 ins->operand_count == 2u && ins->operands[1].kind == PIR_OPER_VAL &&
                 !c->inst_fused[iid] && !is_fusion_root[iid]) {
-                PirValueId sv = ins->operands[1].u.val;
-                if (sv < fn->values.len && c->val_uses[sv] == 1u) {
-                    const PirValueDef *svd = &fn->values.data[sv];
-                    uint64_t splat_cv = 0u;
-                    if (svd->def_inst != PIR_INVALID_ID && svd->def_block == bid &&
-                        !c->inst_fused[svd->def_inst] && !is_fusion_root[svd->def_inst] &&
-                        fn->insts.data[svd->def_inst].op == PIR_OP_SPLAT &&
-                        a64_eval_vec_splat_u64(fn, &ins->operands[1], &splat_cv)) {
-                        c->inst_fused[svd->def_inst] = true;
+                if (ins->ty.kind == PIR_TYPE_VECTOR) {
+                    PirValueId sv = ins->operands[1].u.val;
+                    if (sv < fn->values.len && c->val_uses[sv] == 1u) {
+                        const PirValueDef *svd = &fn->values.data[sv];
+                        uint64_t splat_cv = 0u;
+                        if (svd->def_inst != PIR_INVALID_ID && svd->def_block == bid &&
+                            !c->inst_fused[svd->def_inst] && !is_fusion_root[svd->def_inst] &&
+                            fn->insts.data[svd->def_inst].op == PIR_OP_SPLAT &&
+                            a64_eval_vec_splat_u64(fn, &ins->operands[1], &splat_cv)) {
+                            c->inst_fused[svd->def_inst] = true;
+                            is_fusion_root[iid] = true;
+                        }
+                    }
+                } else if (ins->ty.kind == PIR_TYPE_SCALAR) {
+                    PirOperand sh_src;
+                    bool sh_neg = false;
+                    PirInstId sh_fids[4];
+                    uint32_t sh_nf = 0u;
+                    if (try_match_shift_amt_elide(fn, c->val_uses, c->inst_fused, is_fusion_root,
+                                                  false, bid, ins, &sh_src, &sh_neg, sh_fids, &sh_nf)) {
+                        for (uint32_t fi = 0u; fi < sh_nf; ++fi) c->inst_fused[sh_fids[fi]] = true;
                         is_fusion_root[iid] = true;
                     }
                 }
@@ -6331,6 +6949,17 @@ static void analyze_fusion(ISelCtx *c, const PirCfg *cfg) {
                              fcmp_single_cond(prev->op, &dummy))) {
                             c->inst_fused[vd->def_inst] = true;
                             is_fusion_root[iid] = true;
+                        } else if ((prev->op == PIR_OP_AND || prev->op == PIR_OP_OR) &&
+                                   c->val_uses[cv] == 1u) {
+                            A64BoolCcmpMatch cm;
+                            if (a64_try_match_bool_ccmp(fn, c->val_uses, c->inst_fused, is_fusion_root,
+                                                        false, bid, prev, &cm)) {
+                                c->inst_fused[vd->def_inst] = true;
+                                for (uint32_t fi = 0u; fi < cm.nfused; ++fi) {
+                                    c->inst_fused[cm.fused_ids[fi]] = true;
+                                }
+                                is_fusion_root[iid] = true;
+                            }
                         }
                     }
                 }
@@ -6690,13 +7319,14 @@ static void analyze_fusion(ISelCtx *c, const PirCfg *cfg) {
                 c->inst_fused[iid] = true;
             }
         }
-        /* Pass B: fuse shl/mul(idx, mb) when all its uses (1..4) are fused ptr_add.i64 of matching width. */
+        /* Pass B: fuse shl/mul(idx, mb) when all its uses (1..4) are fused ptr_add.i64
+         * or (when no-ovf) fused ptr_add.i32 of matching width. */
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             PirInstId iid = blk->insts.data[j];
             const PirInst *pa = &fn->insts.data[iid];
             if (!c->inst_fused[iid] || pa->op != PIR_OP_PTR_ADD || pa->results[0] == PIR_INVALID_ID ||
                 pa->operands[1].kind != PIR_OPER_VAL || pa->ty.kind != PIR_TYPE_SCALAR ||
-                pa->ty.u.scalar != PIR_SCALAR_I64) continue;
+                (pa->ty.u.scalar != PIR_SCALAR_I64 && pa->ty.u.scalar != PIR_SCALAR_I32)) continue;
             uint8_t mb = pa_mb[pa->results[0]];
             if (mb == 0u || mb == 0xFFu) continue;
             PirValueId iv = pa->operands[1].u.val;
@@ -6708,6 +7338,10 @@ static void analyze_fusion(ISelCtx *c, const PirCfg *cfg) {
             PirValueId dummy_v = PIR_INVALID_ID;
             uint8_t dummy_sh = 0u;
             if (a64_match_scale_const(fn, sh, mb, &dummy_v, &dummy_sh)) {
+                if (pa->ty.u.scalar == PIR_SCALAR_I32) {
+                    PirOperand iop = pir_op_val(dummy_v, fn->values.data[dummy_v].type);
+                    if (!a64_i32_scale_no_ovf(fn, sh, &iop, dummy_sh, true)) continue;
+                }
                 shl_uses[iv]++;
             }
         }
@@ -6727,8 +7361,10 @@ static void analyze_fusion(ISelCtx *c, const PirCfg *cfg) {
             if (!c->inst_fused[iid]) continue;
             const PirInst *ins = &fn->insts.data[iid];
             PirValueId cand = PIR_INVALID_ID;
+            uint8_t direct_mb = 0u;
             if ((ins->op == PIR_OP_SHL || ins->op == PIR_OP_MUL) && ins->results[0] != PIR_INVALID_ID &&
-                shl_uses[ins->results[0]] > 0u) {
+                shl_uses[ins->results[0]] > 0u &&
+                ins->ty.kind == PIR_TYPE_SCALAR && ins->ty.u.scalar == PIR_SCALAR_I64) {
                 if (ins->op == PIR_OP_SHL && ins->operands[0].kind == PIR_OPER_VAL) {
                     cand = ins->operands[0].u.val;
                 } else if (ins->op == PIR_OP_MUL) {
@@ -6752,6 +7388,7 @@ static void analyze_fusion(ISelCtx *c, const PirCfg *cfg) {
                 const PirValueDef *ivd = &fn->values.data[iv];
                 if (ivd->def_inst == PIR_INVALID_ID || !c->inst_fused[ivd->def_inst]) {
                     cand = iv;
+                    direct_mb = pa_mb[ins->results[0]];
                 }
             }
             if (cand != PIR_INVALID_ID && c->val_uses[cand] > 0u && c->val_uses[cand] <= 4u) {
@@ -6759,11 +7396,12 @@ static void analyze_fusion(ISelCtx *c, const PirCfg *cfg) {
                 if (svd->def_inst != PIR_INVALID_ID && svd->def_block == bid &&
                     !c->inst_fused[svd->def_inst] && !is_fusion_root[svd->def_inst]) {
                     const PirInst *sx = &fn->insts.data[svd->def_inst];
+                    bool matched_sx = false;
                     if (sx->op == PIR_OP_SEXT && sx->operand_count == 1u &&
                         sx->operands[0].kind == PIR_OPER_VAL) {
                         PirType raw_ty = fn->values.data[sx->operands[0].u.val].type;
                         if (raw_ty.kind == PIR_TYPE_SCALAR && raw_ty.u.scalar == PIR_SCALAR_I32) {
-                            sx_uses[cand]++;
+                            matched_sx = true;
                         }
                     } else if (sx->op == PIR_OP_ZEXT && sx->operand_count == 1u &&
                                sx->operands[0].kind == PIR_OPER_VAL) {
@@ -6772,7 +7410,16 @@ static void analyze_fusion(ISelCtx *c, const PirCfg *cfg) {
                             (raw_ty.u.scalar == PIR_SCALAR_I32 ||
                              ((raw_ty.u.scalar == PIR_SCALAR_I8 || raw_ty.u.scalar == PIR_SCALAR_I16) &&
                               is_already_zext_subword(fn, &sx->operands[0], raw_ty)))) {
-                            sx_uses[cand]++;
+                            matched_sx = true;
+                        }
+                    }
+                    if (matched_sx) {
+                        sx_uses[cand]++;
+                        if (direct_mb != 0u && direct_mb != 0xFFu) {
+                            if (pa_mb[cand] == 0u) pa_mb[cand] = direct_mb;
+                            else if (pa_mb[cand] != direct_mb) pa_mb[cand] = 0xFFu;
+                        } else {
+                            pa_mb[cand] = 0xFFu;
                         }
                     }
                 }
@@ -6784,6 +7431,42 @@ static void analyze_fusion(ISelCtx *c, const PirCfg *cfg) {
             if ((sx->op == PIR_OP_SEXT || sx->op == PIR_OP_ZEXT) && sx->results[0] != PIR_INVALID_ID &&
                 !c->inst_fused[iid] && !is_fusion_root[iid] &&
                 sx_uses[sx->results[0]] > 0u && sx_uses[sx->results[0]] == c->val_uses[sx->results[0]]) {
+                c->inst_fused[iid] = true;
+            }
+        }
+        /* Pass C2: fuse 32-bit shl/mul [unsafe_s/u] inside Pass-C fused sext.i64 / zext.i64
+         * feeding Pass-A fused ptr_add.i64 directly (e.g. [xBase, wIdx, sxtw #1]). */
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            PirInstId iid = blk->insts.data[j];
+            if (!c->inst_fused[iid]) continue;
+            const PirInst *sx = &fn->insts.data[iid];
+            if ((sx->op != PIR_OP_SEXT && sx->op != PIR_OP_ZEXT) ||
+                sx->results[0] == PIR_INVALID_ID || sx_uses[sx->results[0]] == 0u ||
+                sx->operand_count != 1u || sx->operands[0].kind != PIR_OPER_VAL) continue;
+            uint8_t mb = pa_mb[sx->results[0]];
+            if (mb == 0u || mb == 0xFFu) continue;
+            PirValueId iv = sx->operands[0].u.val;
+            if (c->val_uses[iv] == 0u || c->val_uses[iv] > 4u) continue;
+            const PirValueDef *ivd = &fn->values.data[iv];
+            if (ivd->def_inst == PIR_INVALID_ID || ivd->def_block != bid ||
+                c->inst_fused[ivd->def_inst] || is_fusion_root[ivd->def_inst]) continue;
+            const PirInst *sh32 = &fn->insts.data[ivd->def_inst];
+            if (sh32->ty.kind != PIR_TYPE_SCALAR || sh32->ty.u.scalar != PIR_SCALAR_I32) continue;
+            PirValueId inner_v = PIR_INVALID_ID;
+            uint8_t inner_sh = 0u;
+            if (a64_match_scale_const(fn, sh32, mb, &inner_v, &inner_sh)) {
+                PirOperand iop = pir_op_val(inner_v, fn->values.data[inner_v].type);
+                if (a64_i32_scale_no_ovf(fn, sh32, &iop, inner_sh, sx->op == PIR_OP_SEXT)) {
+                    shl_uses[iv]++;
+                }
+            }
+        }
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            PirInstId iid = blk->insts.data[j];
+            const PirInst *sh = &fn->insts.data[iid];
+            if ((sh->op == PIR_OP_SHL || sh->op == PIR_OP_MUL) && sh->results[0] != PIR_INVALID_ID &&
+                !c->inst_fused[iid] && !is_fusion_root[iid] &&
+                shl_uses[sh->results[0]] > 0u && shl_uses[sh->results[0]] == c->val_uses[sh->results[0]]) {
                 c->inst_fused[iid] = true;
             }
         }
@@ -6834,6 +7517,14 @@ static void analyze_fusion(ISelCtx *c, const PirCfg *cfg) {
                 }
             } else if ((ins->op == PIR_OP_AND || ins->op == PIR_OP_OR || ins->op == PIR_OP_XOR) &&
                        !c->inst_fused[iid] && !is_fusion_root[iid]) {
+                A64BoolCcmpMatch cm;
+                if ((ins->op == PIR_OP_AND || ins->op == PIR_OP_OR) &&
+                    a64_try_match_bool_ccmp(fn, c->val_uses, c->inst_fused, is_fusion_root,
+                                            false, bid, ins, &cm)) {
+                    for (uint32_t fi = 0u; fi < cm.nfused; ++fi) c->inst_fused[cm.fused_ids[fi]] = true;
+                    is_fusion_root[iid] = true;
+                    continue;
+                }
                 PirOperand la, lb;
                 uint8_t laux = 0u, llane2 = 0u, lsh = 0u;
                 PirInstId lfids[2];
@@ -7076,6 +7767,350 @@ static void a64_compact_block_nops(MBlock *blk) {
         }
     }
     blk->insts.len = w;
+}
+
+static void a64_rebuild_cfg_edges(MFunc *mf) {
+    uint32_t nb = mf->blocks.len;
+    for (uint32_t b = 0u; b < nb; ++b) {
+        mf->blocks.data[b].succs.len = 0u;
+        mf->blocks.data[b].preds.len = 0u;
+    }
+    for (uint32_t b = 0u; b < nb; ++b) {
+        const MBlock *blk = &mf->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const MInst *ins = &blk->insts.data[j];
+            for (uint8_t k = 0u; k < ins->op_count; ++k) {
+                if (ins->ops[k].kind == MOP_BLOCK && ins->ops[k].u.block_id < nb) {
+                    mfunc_add_edge(mf, b, ins->ops[k].u.block_id);
+                } else if (ins->ops[k].kind == MOP_JTABLE &&
+                           ins->ops[k].u.jtable_id < mf->jtables.len) {
+                    const MJTable *jt = &mf->jtables.data[ins->ops[k].u.jtable_id];
+                    if (jt->default_blk < nb) mfunc_add_edge(mf, b, jt->default_blk);
+                    for (uint32_t ti = 0u; ti < jt->num_entries; ++ti) {
+                        if (jt->targets[ti] < nb) mfunc_add_edge(mf, b, jt->targets[ti]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void a64_collect_pred_info(const MFunc *mf, bool *is_jt,
+                                  uint32_t *pred_cnt, uint32_t *sole_pred) {
+    uint32_t nb = mf->blocks.len;
+    memset(is_jt, 0, (size_t)nb * sizeof(bool));
+    memset(pred_cnt, 0, (size_t)nb * sizeof(uint32_t));
+    for (uint32_t b = 0u; b < nb; ++b) sole_pred[b] = MBLOCK_NONE;
+
+    for (uint32_t j = 0u; j < mf->jtables.len; ++j) {
+        const MJTable *jt = &mf->jtables.data[j];
+        if (jt->default_blk < nb) is_jt[jt->default_blk] = true;
+        for (uint32_t k = 0u; k < jt->num_entries; ++k) {
+            if (jt->targets[k] < nb) is_jt[jt->targets[k]] = true;
+        }
+    }
+    for (uint32_t b = 0u; b < nb; ++b) {
+        const MBlock *blk = &mf->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const MInst *ins = &blk->insts.data[j];
+            if (ins->op == MI_NOP) continue;
+            uint32_t tgt = MBLOCK_NONE;
+            if (ins->op == MI_A64_B && ins->op_count >= 1u && ins->ops[0].kind == MOP_BLOCK) {
+                tgt = ins->ops[0].u.block_id;
+            } else if ((ins->op == MI_A64_BCOND || ins->op == MI_A64_CBZ || ins->op == MI_A64_CBNZ) &&
+                       ins->op_count >= 2u && ins->ops[1].kind == MOP_BLOCK) {
+                tgt = ins->ops[1].u.block_id;
+            } else if ((ins->op == MI_A64_TBZ || ins->op == MI_A64_TBNZ) &&
+                       ins->op_count >= 3u && ins->ops[2].kind == MOP_BLOCK) {
+                tgt = ins->ops[2].u.block_id;
+            }
+            if (tgt < nb) {
+                pred_cnt[tgt]++;
+                sole_pred[tgt] = (pred_cnt[tgt] == 1u) ? b : MBLOCK_NONE;
+            }
+        }
+    }
+}
+
+static bool a64_is_pure_ccmp_prefix_inst(const MInst *ins) {
+    if (ins->is_call || ins->is_volatile) return false;
+    switch ((unsigned)ins->op) {
+        case MI_COPY:
+        case MI_A64_MOVZ: case MI_A64_MOVN: case MI_A64_MOV_RR:
+        case MI_A64_ADD_RI: case MI_A64_SUB_RI:
+        case MI_A64_ADD_RR: case MI_A64_SUB_RR:
+        case MI_A64_AND_RI: case MI_A64_ORR_RI: case MI_A64_EOR_RI:
+        case MI_A64_AND_RR: case MI_A64_ORR_RR: case MI_A64_EOR_RR:
+        case MI_A64_LSL_RI: case MI_A64_LSR_RI: case MI_A64_ASR_RI: case MI_A64_ROR_RI:
+        case MI_A64_UXTB: case MI_A64_UXTH: case MI_A64_SXTB: case MI_A64_SXTH: case MI_A64_SXTW:
+        case MI_A64_UBFX:
+            break;
+        default:
+            return false;
+    }
+    if (ins->op_count < 1u || ins->ops[0].kind != MOP_VREG ||
+        !ins->ops[0].is_def || ins->ops[0].is_use) {
+        return false;
+    }
+    for (uint8_t k = 1u; k < ins->op_count; ++k) {
+        if (ins->ops[k].kind == MOP_PREG && ins->ops[k].u.preg != A64_XZR) return false;
+        if (ins->ops[k].is_def) return false;
+    }
+    return true;
+}
+
+typedef struct {
+    bool     is_cbz;
+    bool     is_cmp;
+    uint32_t cmp_idx;
+    uint32_t cond_idx;
+    uint32_t uncond_idx;
+    MCond    cc;
+    uint32_t t_blk;
+    uint32_t f_blk;
+} A64BranchTail;
+
+static bool a64_parse_branch_tail(const MBlock *blk, bool require_int_cmp2,
+                                  A64BranchTail *out) {
+    memset(out, 0, sizeof(*out));
+    out->cmp_idx = UINT32_MAX;
+    uint32_t len = blk->insts.len;
+    if (len < 2u) return false;
+
+    uint32_t ui = len;
+    while (ui > 0u && blk->insts.data[ui - 1u].op == MI_NOP) ui--;
+    if (ui < 2u) return false;
+    ui--;
+    const MInst *ub = &blk->insts.data[ui];
+    if (ub->op != MI_A64_B || ub->op_count != 1u || ub->ops[0].kind != MOP_BLOCK) return false;
+
+    uint32_t ci = ui;
+    while (ci > 0u && blk->insts.data[ci - 1u].op == MI_NOP) ci--;
+    if (ci == 0u) return false;
+    ci--;
+    const MInst *cb = &blk->insts.data[ci];
+    out->uncond_idx = ui;
+    out->cond_idx   = ci;
+    out->f_blk      = ub->ops[0].u.block_id;
+
+    if ((cb->op == MI_A64_CBZ || cb->op == MI_A64_CBNZ) &&
+        (cb->width == 4u || cb->width == 8u) && cb->op_count == 2u &&
+        cb->ops[0].kind == MOP_VREG && cb->ops[1].kind == MOP_BLOCK) {
+        out->is_cbz = true;
+        out->cc     = (cb->op == MI_A64_CBZ) ? MCOND_EQ : MCOND_NE;
+        out->t_blk  = cb->ops[1].u.block_id;
+        return out->t_blk != out->f_blk;
+    }
+
+    if (cb->op != MI_A64_BCOND || cb->op_count != 2u ||
+        cb->ops[0].kind != MOP_COND || cb->ops[1].kind != MOP_BLOCK) {
+        return false;
+    }
+    out->cc    = cb->ops[0].u.cond;
+    out->t_blk = cb->ops[1].u.block_id;
+    if (out->t_blk == out->f_blk) return false;
+
+    /* Find the immediately preceding flag-setting instruction in this block. */
+    uint32_t fi = ci;
+    while (fi > 0u) {
+        fi--;
+        const MInst *mi = &blk->insts.data[fi];
+        if (mi->op == MI_NOP) continue;
+        if (require_int_cmp2) {
+            if ((mi->op == MI_A64_CMP_RR || mi->op == MI_A64_CMP_RI) &&
+                mi->aux_id == 0u && (mi->width == 4u || mi->width == 8u) &&
+                mi->op_count == 2u && mi->ops[0].kind == MOP_VREG) {
+                if (mi->op == MI_A64_CMP_RI) {
+                    if (mi->ops[1].kind != MOP_IMM ||
+                        mi->ops[1].u.imm < 0 || mi->ops[1].u.imm > 65535) {
+                        return false;
+                    }
+                } else {
+                    if (mi->ops[1].kind != MOP_VREG) return false;
+                }
+                out->is_cmp  = true;
+                out->cmp_idx = fi;
+                return true;
+            }
+            return false;
+        }
+        if (mi->op == MI_A64_CMP_RR || mi->op == MI_A64_CMP_RI || mi->op == MI_A64_CCMP ||
+            mi->op == MI_A64_CMP_SXTW || mi->op == MI_A64_CMP_ASR63 ||
+            mi->op == MI_A64_ADDS_RR || mi->op == MI_A64_ADDS_RI ||
+            mi->op == MI_A64_SUBS_RR || mi->op == MI_A64_SUBS_RI ||
+            mi->op == MI_A64_FCMP) {
+            out->is_cmp  = true;
+            out->cmp_idx = fi;
+            return true;
+        }
+        if (!a64_minst_preserves_flags(mi)) return false;
+    }
+    return false;
+}
+
+static bool a64_match_mir_ascii_alpha_half(const MBlock *blk, uint32_t cmp_idx,
+                                           MCond cc_in_range, const uint32_t *vreg_uses,
+                                           uint32_t nv, uint32_t *out_sub_idx,
+                                           MVReg *out_c, uint8_t *out_w, bool *out_is_lower) {
+    const MInst *ci = &blk->insts.data[cmp_idx];
+    if (ci->op != MI_A64_CMP_RI || ci->aux_id != 0u ||
+        (ci->width != 4u && ci->width != 8u) || ci->op_count != 2u ||
+        ci->ops[0].kind != MOP_VREG || ci->ops[1].kind != MOP_IMM) {
+        return false;
+    }
+    int64_t bound = ci->ops[1].u.imm;
+    if (!((bound == 25 && cc_in_range == MCOND_LS) ||
+          (bound == 26 && cc_in_range == MCOND_CC))) {
+        return false;
+    }
+    MVReg tmp = ci->ops[0].u.vreg;
+    if (tmp >= nv || vreg_uses[tmp] != 1u) return false;
+    uint32_t si = cmp_idx;
+    while (si > 0u && blk->insts.data[si - 1u].op == MI_NOP) si--;
+    if (si == 0u) return false;
+    si--;
+    const MInst *subi = &blk->insts.data[si];
+    if ((subi->op != MI_A64_SUB_RI && subi->op != MI_A64_ADD_RI) ||
+        subi->width != ci->width || subi->op_count != 3u ||
+        subi->ops[0].kind != MOP_VREG || subi->ops[0].u.vreg != tmp ||
+        subi->ops[1].kind != MOP_VREG || subi->ops[2].kind != MOP_IMM) {
+        return false;
+    }
+    int64_t delta = (subi->op == MI_A64_SUB_RI) ? subi->ops[2].u.imm : -subi->ops[2].u.imm;
+    if (delta == 97)      *out_is_lower = true;
+    else if (delta == 65) *out_is_lower = false;
+    else                  return false;
+    *out_sub_idx = si;
+    *out_c       = subi->ops[1].u.vreg;
+    *out_w       = ci->width;
+    return true;
+}
+
+static void a64_block_insert_before(MBlock *blk, uint32_t idx, MInst ins) {
+    mblock_push(blk, ins);
+    for (uint32_t j = blk->insts.len - 1u; j > idx; --j) {
+        blk->insts.data[j] = blk->insts.data[j - 1u];
+    }
+    blk->insts.data[idx] = ins;
+}
+
+static bool a64_block_range_uses_vreg(const MFunc *mf, const MBlock *blk,
+                                      uint32_t start, uint32_t end, MVReg v) {
+    for (uint32_t j = start; j < end && j < blk->insts.len; ++j) {
+        const MInst *ins = &blk->insts.data[j];
+        if (ins->op == MI_NOP) continue;
+        if (ins->op == MI_PCOPY && ins->aux_id < mf->pcopies.len) {
+            const MPCopyBundle *pc = &mf->pcopies.data[ins->aux_id];
+            for (uint32_t k = 0u; k < pc->count; ++k) {
+                if (!pc->entries[k].src_is_imm && pc->entries[k].src == v) return true;
+            }
+            continue;
+        }
+        for (uint8_t k = 0u; k < ins->op_count; ++k) {
+            if (ins->ops[k].kind == MOP_VREG && ins->ops[k].is_use &&
+                ins->ops[k].u.vreg == v) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool a64_block_range_defs_vreg(const MFunc *mf, const MBlock *blk,
+                                      uint32_t start, uint32_t end, MVReg v) {
+    for (uint32_t j = start; j < end && j < blk->insts.len; ++j) {
+        const MInst *ins = &blk->insts.data[j];
+        if (ins->op == MI_NOP) continue;
+        if (ins->op == MI_PCOPY && ins->aux_id < mf->pcopies.len) {
+            const MPCopyBundle *pc = &mf->pcopies.data[ins->aux_id];
+            for (uint32_t k = 0u; k < pc->count; ++k) {
+                if (pc->entries[k].dst == v) return true;
+            }
+            continue;
+        }
+        for (uint8_t k = 0u; k < ins->op_count; ++k) {
+            if (ins->ops[k].kind == MOP_VREG && ins->ops[k].is_def &&
+                ins->ops[k].u.vreg == v) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool a64_is_post_idx_mem_cand(const MFunc *mf, const MInst *mem,
+                                     const uint32_t *vreg_uses, uint32_t nv,
+                                     MVReg *out_base) {
+    if ((mem->op != MI_A64_LDR && mem->op != MI_A64_STR) ||
+        mem->aux_id != 0u || mem->is_volatile || mem->addr_mode != MADDR_OFFSET ||
+        mem->op_count != 3u ||
+        (mem->width != 1u && mem->width != 2u && mem->width != 4u &&
+         mem->width != 8u && mem->width != 16u) ||
+        mem->ops[1].kind != MOP_VREG ||
+        mem->ops[2].kind != MOP_IMM || mem->ops[2].u.imm != 0) {
+        return false;
+    }
+    MVReg base = mem->ops[1].u.vreg;
+    if (base >= nv || vreg_uses[base] != 2u) return false;
+    if (mf->vregs.data[base].rclass != MREG_CLASS_GP ||
+        mf->vregs.data[base].byte_size != 8u ||
+        mf->vregs.data[base].fixed_preg != MREG_NONE) {
+        return false;
+    }
+    if (mem->op == MI_A64_LDR) {
+        if (mem->ops[0].kind != MOP_VREG || mem->ops[0].u.vreg == base) return false;
+    } else {
+        if (mem->ops[0].kind == MOP_VREG && mem->ops[0].u.vreg == base) return false;
+        if (mem->ops[0].kind == MOP_PREG && mem->ops[0].u.preg != A64_XZR) return false;
+    }
+    *out_base = base;
+    return true;
+}
+
+static bool a64_is_post_idx_add_cand(const MFunc *mf, const MInst *add,
+                                     const uint32_t *vreg_uses, const uint32_t *def_cnt,
+                                     uint32_t nv, MVReg *out_new_base, MVReg *out_base,
+                                     int64_t *out_step) {
+    if ((add->op != MI_A64_ADD_RI && add->op != MI_A64_SUB_RI) ||
+        add->width != 8u || add->op_count != 3u ||
+        add->ops[0].kind != MOP_VREG || add->ops[1].kind != MOP_VREG ||
+        add->ops[2].kind != MOP_IMM) {
+        return false;
+    }
+    MVReg nb_v = add->ops[0].u.vreg;
+    MVReg b_v  = add->ops[1].u.vreg;
+    int64_t step = (add->op == MI_A64_ADD_RI) ? add->ops[2].u.imm : -add->ops[2].u.imm;
+    if (step == 0 || step < -256 || step > 255) return false;
+    if (nb_v >= nv || b_v >= nv || nb_v == b_v) return false;
+    if (vreg_uses[b_v] != 2u || def_cnt[nb_v] != 1u || vreg_uses[nb_v] == 0u) return false;
+    if (mf->vregs.data[b_v].rclass != MREG_CLASS_GP ||
+        mf->vregs.data[b_v].byte_size != 8u ||
+        mf->vregs.data[b_v].fixed_preg != MREG_NONE ||
+        mf->vregs.data[nb_v].rclass != MREG_CLASS_GP ||
+        mf->vregs.data[nb_v].byte_size != 8u ||
+        mf->vregs.data[nb_v].fixed_preg != MREG_NONE) {
+        return false;
+    }
+    *out_new_base = nb_v;
+    *out_base     = b_v;
+    *out_step     = step;
+    return true;
+}
+
+static void a64_rewrite_to_post_index(MFunc *mf, MBlock *mem_blk, uint32_t mem_idx,
+                                      MVReg base, MVReg new_base, int64_t step) {
+    MInst mem = mem_blk->insts.data[mem_idx];
+    mem.addr_mode = MADDR_POST_INDEX;
+    mem.ops[1]    = mop_vreg_defuse(new_base);
+    mem.ops[2]    = mop_imm(step);
+    if (mem.op == MI_A64_LDR && mem.ops[0].kind == MOP_VREG &&
+        mem.ops[0].u.vreg < mf->vregs.len &&
+        mf->vregs.data[mem.ops[0].u.vreg].rclass == MREG_CLASS_GP) {
+        mem.ops[0].is_early_clobber = true;
+    }
+    mem_blk->insts.data[mem_idx] = mem;
+    a64_block_insert_before(mem_blk, mem_idx,
+        minst_make_2(MI_COPY, 8u, mem.loc_idx, mop_vreg_def(new_base), mop_vreg_use(base)));
 }
 
 static void a64_pre_ra_peephole(MFunc *mf) {
@@ -7460,10 +8495,421 @@ static void a64_pre_ra_peephole(MFunc *mf) {
         free(copy_src);
     }
 
-    /* 4. Compact NOPs and coalesce `cset tmp, cc; [copy ...;] copy w0/x0, tmp; ret [w0/x0]`. */
+    /* 4. Compact NOPs, merge short-circuit compare chains into CCMP / ASCII case-fold,
+     *    fold pointer-stepping loads/stores into post-index addressing, and coalesce
+     *    `cset tmp, cc; [copy ...;] copy w0/x0, tmp; ret [w0/x0]`. */
     for (uint32_t b = 0u; b < nb; ++b) {
         a64_compact_block_nops(&mf->blocks.data[b]);
     }
+    a64_count_vreg_uses(mf, vreg_uses);
+
+    /* 4a. Short-circuit block-to-CCMP & ASCII case-fold merging. */
+    {
+        bool     *is_jt     = (bool *)calloc((size_t)nb, sizeof(bool));
+        uint32_t *pred_cnt  = (uint32_t *)calloc((size_t)nb, sizeof(uint32_t));
+        uint32_t *sole_pred = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+        if (!is_jt || !pred_cnt || !sole_pred) abort();
+        a64_collect_pred_info(mf, is_jt, pred_cnt, sole_pred);
+
+        bool any_ccmp_merged = false;
+        for (uint32_t b1 = 0u; b1 < nb; ++b1) {
+            if (b1 > 0u && pred_cnt[b1] == 0u) continue;
+            for (uint32_t chain = 0u; chain < 8u; ++chain) {
+                MBlock *blk1 = &mf->blocks.data[b1];
+                A64BranchTail t1;
+                if (!a64_parse_branch_tail(blk1, false, &t1)) break;
+
+                bool merged_this = false;
+                for (int dir = 0; dir < 2 && !merged_this; ++dir) {
+                    /* dir=0: fall into F1 when !cc1 (shared = T1, cc_exit = cc1)
+                     * dir=1: fall into T1 when  cc1 (shared = F1, cc_exit = !cc1) */
+                    uint32_t b2     = (dir == 0) ? t1.f_blk : t1.t_blk;
+                    uint32_t shared = (dir == 0) ? t1.t_blk : t1.f_blk;
+                    MCond cc_exit   = (dir == 0) ? t1.cc    : pir_asm_invert_cond(t1.cc);
+
+                    if (b2 == 0u || b2 >= nb || b2 == b1 || is_jt[b2] ||
+                        pred_cnt[b2] != 1u || sole_pred[b2] != b1) {
+                        continue;
+                    }
+                    MBlock *blk2 = &mf->blocks.data[b2];
+                    A64BranchTail t2;
+                    if (!a64_parse_branch_tail(blk2, true, &t2)) continue;
+
+                    uint32_t other = MBLOCK_NONE;
+                    MCond cc2_to_shared = MCOND_EQ;
+                    if (t2.t_blk == shared) {
+                        cc2_to_shared = t2.cc;
+                        other         = t2.f_blk;
+                    } else if (t2.f_blk == shared) {
+                        cc2_to_shared = pir_asm_invert_cond(t2.cc);
+                        other         = t2.t_blk;
+                    } else {
+                        continue;
+                    }
+                    if (other == b2 || other >= nb) continue;
+
+                    /* Validate prefix instructions in blk2 before cmp2 / cbz2 (<= 2 pure ALU ops
+                     * whose defined vregs are ONLY used inside blk2). */
+                    uint32_t pfx_end = t2.is_cbz ? t2.cond_idx : t2.cmp_idx;
+                    uint32_t pfx_cnt = 0u;
+                    bool pfx_ok = true;
+                    for (uint32_t j = 0u; j < pfx_end; ++j) {
+                        const MInst *pi = &blk2->insts.data[j];
+                        if (pi->op == MI_NOP) continue;
+                        if (pfx_cnt >= 2u || !a64_is_pure_ccmp_prefix_inst(pi)) {
+                            pfx_ok = false;
+                            break;
+                        }
+                        MVReg dv = pi->ops[0].u.vreg;
+                        if (dv >= nv) { pfx_ok = false; break; }
+                        uint32_t local_uses = 0u;
+                        for (uint32_t m = j + 1u; m < blk2->insts.len; ++m) {
+                            const MInst *mi = &blk2->insts.data[m];
+                            for (uint8_t oi = 0u; oi < mi->op_count; ++oi) {
+                                if (mi->ops[oi].kind == MOP_VREG && mi->ops[oi].is_use &&
+                                    mi->ops[oi].u.vreg == dv) {
+                                    local_uses++;
+                                }
+                            }
+                        }
+                        if (local_uses == 0u || local_uses != vreg_uses[dv]) {
+                            pfx_ok = false;
+                            break;
+                        }
+                        pfx_cnt++;
+                    }
+                    if (!pfx_ok) continue;
+
+                    /* Check ASCII case-fold: `(c - 'a' <=u 25) || (c - 'A' <=u 25)` across b1+b2. */
+                    bool did_ascii_fold = false;
+                    if (t1.is_cmp && t2.is_cmp && pfx_cnt == 1u &&
+                        t1.cmp_idx + 1u == t1.cond_idx) {
+                        uint32_t sub1_idx = 0u, sub2_idx = 0u;
+                        MVReg c1_v = MVREG_NONE, c2_v = MVREG_NONE;
+                        uint8_t w1 = 0u, w2 = 0u;
+                        bool lo1 = false, lo2 = false;
+                        if (a64_match_mir_ascii_alpha_half(blk1, t1.cmp_idx, cc_exit, vreg_uses, nv,
+                                                           &sub1_idx, &c1_v, &w1, &lo1) &&
+                            a64_match_mir_ascii_alpha_half(blk2, t2.cmp_idx, cc2_to_shared, vreg_uses, nv,
+                                                           &sub2_idx, &c2_v, &w2, &lo2) &&
+                            c1_v == c2_v && w1 == w2 && lo1 != lo2) {
+                            uint32_t loc1 = blk1->insts.data[t1.cmp_idx].loc_idx;
+                            uint64_t mask = (w1 <= 4u) ? (uint64_t)0xFFFFFFDFu : ~UINT64_C(0x20);
+                            MVReg tm = mfunc_new_vreg(mf, MREG_CLASS_GP, w1);
+                            MVReg ts = mfunc_new_vreg(mf, MREG_CLASS_GP, w1);
+                            blk1->insts.len = sub1_idx;
+                            mblock_push(blk1, minst_make_3(MI_A64_AND_RI, w1, loc1,
+                                mop_vreg_def(tm), mop_vreg_use(c1_v), mop_imm((int64_t)mask)));
+                            mblock_push(blk1, minst_make_3(MI_A64_SUB_RI, w1, loc1,
+                                mop_vreg_def(ts), mop_vreg_use(tm), mop_imm(65)));
+                            mblock_push(blk1, minst_make_2(MI_A64_CMP_RI, w1, loc1,
+                                mop_vreg_use(ts), mop_imm(25)));
+                            mblock_push(blk1, minst_make_2(MI_A64_BCOND, 4u, loc1,
+                                mop_cond(MCOND_LS), mop_block(shared)));
+                            mblock_push(blk1, minst_make_1(MI_A64_B, 4u, loc1, mop_block(other)));
+                            did_ascii_fold = true;
+                        }
+                    }
+
+                    if (!did_ascii_fold) {
+                        uint32_t loc2 = blk2->insts.data[t2.cond_idx].loc_idx;
+                        MInst b2_cmp_or_cbz = blk2->insts.data[t2.is_cbz ? t2.cond_idx : t2.cmp_idx];
+                        MInst pfx_copy[2];
+                        uint32_t npfx = 0u;
+                        for (uint32_t j = 0u; j < pfx_end; ++j) {
+                            if (blk2->insts.data[j].op != MI_NOP) {
+                                pfx_copy[npfx++] = blk2->insts.data[j];
+                            }
+                        }
+
+                        /* If b1 ended with cbz/cbnz, materialize `cmp r1, #0` in its place. */
+                        MInst b1_cbz_copy = blk1->insts.data[t1.cond_idx];
+                        blk1->insts.len = t1.cond_idx;
+                        if (t1.is_cbz) {
+                            mblock_push(blk1, minst_make_2(MI_A64_CMP_RI, b1_cbz_copy.width,
+                                b1_cbz_copy.loc_idx, b1_cbz_copy.ops[0], mop_imm(0)));
+                        }
+                        for (uint32_t pi = 0u; pi < npfx; ++pi) {
+                            mblock_push(blk1, pfx_copy[pi]);
+                        }
+
+                        MOperand cc_op0 = b2_cmp_or_cbz.ops[0];
+                        MOperand cc_op1;
+                        uint8_t cc_w = b2_cmp_or_cbz.width;
+                        if (t2.is_cbz) {
+                            cc_op1 = mop_imm(0);
+                        } else if (b2_cmp_or_cbz.op == MI_A64_CMP_RI) {
+                            int64_t imm2 = b2_cmp_or_cbz.ops[1].u.imm;
+                            if (imm2 >= 0 && imm2 <= 31) {
+                                cc_op1 = mop_imm(imm2);
+                            } else {
+                                MVReg itmp = mfunc_new_vreg(mf, MREG_CLASS_GP, cc_w);
+                                mblock_push(blk1, minst_make_2(MI_A64_MOVZ, cc_w, loc2,
+                                    mop_vreg_def(itmp), mop_imm(imm2)));
+                                cc_op1 = mop_vreg_use(itmp);
+                            }
+                        } else {
+                            cc_op1 = b2_cmp_or_cbz.ops[1];
+                        }
+
+                        MInst ccmp = minst_make_3(MI_A64_CCMP, cc_w, loc2,
+                            cc_op0, cc_op1, mop_cond(pir_asm_invert_cond(cc_exit)));
+                        ccmp.aux_width = a64_nzcv_for_cond(cc2_to_shared, true);
+                        mblock_push(blk1, ccmp);
+                        mblock_push(blk1, minst_make_2(MI_A64_BCOND, 4u, loc2,
+                            mop_cond(cc2_to_shared), mop_block(shared)));
+                        mblock_push(blk1, minst_make_1(MI_A64_B, 4u, loc2, mop_block(other)));
+                    }
+
+                    /* Turn consumed blk2 into a dead trampoline so blk_redir skips it cleanly. */
+                    blk2->insts.len = 0u;
+                    mblock_push(blk2, minst_make_1(MI_A64_B, 4u, 0u, mop_block(other)));
+                    pred_cnt[b2]  = 0u;
+                    sole_pred[b2] = MBLOCK_NONE;
+                    if (pred_cnt[shared] > 0u) pred_cnt[shared]--;
+                    if (pred_cnt[shared] == 1u) sole_pred[shared] = b1;
+                    else if (sole_pred[shared] == b2) sole_pred[shared] = MBLOCK_NONE;
+                    if (sole_pred[other] == b2) sole_pred[other] = b1;
+
+                    any_ccmp_merged = true;
+                    merged_this     = true;
+                }
+                if (!merged_this) break;
+            }
+        }
+        free(is_jt);
+        free(pred_cnt);
+        free(sole_pred);
+        if (any_ccmp_merged) {
+            a64_rebuild_cfg_edges(mf);
+        }
+    }
+
+    /* 4b. Loop post-index addressing: fold `ldr/str [base, #0]` + `add/sub new_base, base, #step`
+     *     (same-block either order, or cross-block unique sole-pred chain) -> `ldr/str [base], #step`. */
+    {
+        uint32_t nv2 = mf->vregs.len;
+        uint32_t *pi_uses  = (uint32_t *)calloc((size_t)nv2, sizeof(uint32_t));
+        uint32_t *def_cnt  = (uint32_t *)calloc((size_t)nv2, sizeof(uint32_t));
+        uint32_t *ld_blk   = (uint32_t *)malloc((size_t)nv2 * sizeof(uint32_t));
+        uint32_t *ld_idx   = (uint32_t *)malloc((size_t)nv2 * sizeof(uint32_t));
+        bool     *is_jt    = (bool *)calloc((size_t)nb, sizeof(bool));
+        uint32_t *pred_cnt = (uint32_t *)calloc((size_t)nb, sizeof(uint32_t));
+        uint32_t *sole_pred = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+        if (!pi_uses || !def_cnt || !ld_blk || !ld_idx || !is_jt || !pred_cnt || !sole_pred) abort();
+        for (uint32_t v = 0u; v < nv2; ++v) { ld_blk[v] = MBLOCK_NONE; ld_idx[v] = 0u; }
+
+        a64_count_vreg_uses(mf, pi_uses);
+        a64_collect_pred_info(mf, is_jt, pred_cnt, sole_pred);
+
+        for (uint32_t b = 0u; b < nb; ++b) {
+            const MBlock *blk = &mf->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                const MInst *ins = &blk->insts.data[j];
+                if (ins->op == MI_NOP) continue;
+                if (ins->op == MI_PCOPY && ins->aux_id < mf->pcopies.len) {
+                    const MPCopyBundle *pc = &mf->pcopies.data[ins->aux_id];
+                    for (uint32_t k = 0u; k < pc->count; ++k) {
+                        if (pc->entries[k].dst < nv2) def_cnt[pc->entries[k].dst] += 2u;
+                    }
+                    continue;
+                }
+                for (uint8_t k = 0u; k < ins->op_count; ++k) {
+                    if (ins->ops[k].kind == MOP_VREG && ins->ops[k].is_def &&
+                        ins->ops[k].u.vreg < nv2) {
+                        def_cnt[ins->ops[k].u.vreg]++;
+                    }
+                }
+            }
+        }
+
+        /* Pass 1: same-block folding (both ldr/str->add and add->ldr/str) + record cross-block candidates. */
+        for (uint32_t b = 0u; b < nb; ++b) {
+            if (b > 0u && pred_cnt[b] == 0u) continue;
+            MBlock *blk = &mf->blocks.data[b];
+            for (uint32_t i = 0u; i < blk->insts.len; ++i) {
+                MInst *mi = &blk->insts.data[i];
+                if (mi->op == MI_NOP) continue;
+
+                MVReg base = MVREG_NONE;
+                if (a64_is_post_idx_mem_cand(mf, mi, pi_uses, nv2, &base)) {
+                    bool folded = false;
+                    for (uint32_t k = i + 1u; k < blk->insts.len; ++k) {
+                        MInst *ak = &blk->insts.data[k];
+                        if (ak->op == MI_NOP) continue;
+                        MVReg nb_v = MVREG_NONE, ab_v = MVREG_NONE;
+                        int64_t step = 0;
+                        if (a64_is_post_idx_add_cand(mf, ak, pi_uses, def_cnt, nv2,
+                                                     &nb_v, &ab_v, &step) && ab_v == base) {
+                            if (mi->op == MI_A64_LDR && mi->ops[0].u.vreg == nb_v) break;
+                            ak->op       = MI_NOP;
+                            ak->op_count = 0u;
+                            a64_rewrite_to_post_index(mf, blk, i, base, nb_v, step);
+                            pi_uses[base] = 1u;
+                            i++; /* Skip newly inserted MI_COPY */
+                            folded = true;
+                            break;
+                        }
+                        if (ak->is_call || ak->is_volatile || ak->op == MI_PCOPY ||
+                            ak->op == MI_A64_B || ak->op == MI_A64_BCOND ||
+                            ak->op == MI_A64_CBZ || ak->op == MI_A64_CBNZ ||
+                            ak->op == MI_A64_TBZ || ak->op == MI_A64_TBNZ ||
+                            ak->op == MI_A64_RET || ak->op == MI_A64_UDF ||
+                            ak->op == MI_A64_SWITCH_TBL ||
+                            a64_block_range_defs_vreg(mf, blk, k, k + 1u, base)) {
+                            break;
+                        }
+                    }
+                    if (!folded && ld_blk[base] == MBLOCK_NONE) {
+                        ld_blk[base] = b;
+                        ld_idx[base] = i;
+                    }
+                    continue;
+                }
+
+                MVReg nb_v = MVREG_NONE, ab_v = MVREG_NONE;
+                int64_t step = 0;
+                if (a64_is_post_idx_add_cand(mf, mi, pi_uses, def_cnt, nv2,
+                                             &nb_v, &ab_v, &step)) {
+                    for (uint32_t k = i + 1u; k < blk->insts.len; ++k) {
+                        MInst *mk = &blk->insts.data[k];
+                        if (mk->op == MI_NOP) continue;
+                        MVReg mbase = MVREG_NONE;
+                        if (a64_is_post_idx_mem_cand(mf, mk, pi_uses, nv2, &mbase) &&
+                            mbase == ab_v) {
+                            if (mk->op == MI_A64_LDR && mk->ops[0].u.vreg == nb_v) break;
+                            if (mk->op == MI_A64_STR && mk->ops[0].kind == MOP_VREG &&
+                                mk->ops[0].u.vreg == nb_v) break;
+                            mi->op       = MI_NOP;
+                            mi->op_count = 0u;
+                            a64_rewrite_to_post_index(mf, blk, k, ab_v, nb_v, step);
+                            pi_uses[ab_v] = 1u;
+                            break;
+                        }
+                        if (mk->is_call || mk->is_volatile || mk->op == MI_PCOPY ||
+                            mk->op == MI_A64_B || mk->op == MI_A64_BCOND ||
+                            mk->op == MI_A64_CBZ || mk->op == MI_A64_CBNZ ||
+                            mk->op == MI_A64_TBZ || mk->op == MI_A64_TBNZ ||
+                            mk->op == MI_A64_RET || mk->op == MI_A64_UDF ||
+                            mk->op == MI_A64_SWITCH_TBL ||
+                            a64_block_range_defs_vreg(mf, blk, k, k + 1u, ab_v) ||
+                            a64_block_range_defs_vreg(mf, blk, k, k + 1u, nb_v)) {
+                            break;
+                        }
+                        bool uses_nb = false;
+                        for (uint8_t oi = 0u; oi < mk->op_count; ++oi) {
+                            if (mk->ops[oi].kind == MOP_VREG && mk->ops[oi].is_use &&
+                                mk->ops[oi].u.vreg == nb_v) {
+                                uses_nb = true;
+                                break;
+                            }
+                        }
+                        if (uses_nb) break;
+                    }
+                }
+            }
+        }
+
+        /* Pass 2: cross-block folding when B2's `add new_base, base, #step` is reached
+         * from B1's `ldr/str [base, #0]` via a unique sole-pred chain (1..3 hops). */
+        for (uint32_t b2 = 1u; b2 < nb; ++b2) {
+            if (pred_cnt[b2] != 1u || is_jt[b2]) continue;
+            MBlock *blk2 = &mf->blocks.data[b2];
+            for (uint32_t k = 0u; k < blk2->insts.len; ++k) {
+                MInst *ak = &blk2->insts.data[k];
+                if (ak->op == MI_NOP) continue;
+                MVReg nb_v = MVREG_NONE, ab_v = MVREG_NONE;
+                int64_t step = 0;
+                if (!a64_is_post_idx_add_cand(mf, ak, pi_uses, def_cnt, nv2,
+                                              &nb_v, &ab_v, &step)) {
+                    continue;
+                }
+                uint32_t b1 = ld_blk[ab_v];
+                if (b1 == MBLOCK_NONE || b1 == b2) continue;
+
+                /* Verify unique sole-pred chain b2 <- ... <- b1 (max 3 hops). */
+                uint32_t path[4];
+                uint32_t plen = 0u;
+                uint32_t cur  = b2;
+                bool reached_b1 = false;
+                for (uint32_t hop = 0u; hop < 3u; ++hop) {
+                    if (cur >= nb || pred_cnt[cur] != 1u || is_jt[cur]) break;
+                    uint32_t p = sole_pred[cur];
+                    if (p == MBLOCK_NONE || p >= nb || p == b2) break;
+                    if (p == b1) {
+                        reached_b1 = true;
+                        break;
+                    }
+                    bool dup = false;
+                    for (uint32_t pi = 0u; pi < plen; ++pi) {
+                        if (path[pi] == p) { dup = true; break; }
+                    }
+                    if (dup) break;
+                    path[plen++] = p;
+                    cur = p;
+                }
+                if (!reached_b1) continue;
+
+                MBlock *blk1 = &mf->blocks.data[b1];
+                uint32_t mi_idx = ld_idx[ab_v];
+                if (mi_idx >= blk1->insts.len) continue;
+                const MInst *mem = &blk1->insts.data[mi_idx];
+                MVReg chk_base = MVREG_NONE;
+                if (!a64_is_post_idx_mem_cand(mf, mem, pi_uses, nv2, &chk_base) ||
+                    chk_base != ab_v) {
+                    continue;
+                }
+                if (mem->op == MI_A64_LDR && mem->ops[0].u.vreg == nb_v) continue;
+
+                /* Ensure `ab_v` is never redefined and `nb_v` is never used between mem (b1) and add (b2). */
+                if (a64_block_range_defs_vreg(mf, blk1, mi_idx + 1u, blk1->insts.len, ab_v) ||
+                    a64_block_range_defs_vreg(mf, blk2, 0u, k, ab_v) ||
+                    a64_block_range_uses_vreg(mf, blk1, mi_idx + 1u, blk1->insts.len, nb_v) ||
+                    a64_block_range_uses_vreg(mf, blk2, 0u, k, nb_v)) {
+                    continue;
+                }
+                bool mid_bad = false;
+                for (uint32_t pi = 0u; pi < plen; ++pi) {
+                    const MBlock *mb = &mf->blocks.data[path[pi]];
+                    if (a64_block_range_defs_vreg(mf, mb, 0u, mb->insts.len, ab_v) ||
+                        a64_block_range_uses_vreg(mf, mb, 0u, mb->insts.len, nb_v)) {
+                        mid_bad = true;
+                        break;
+                    }
+                }
+                if (mid_bad) continue;
+
+                ak->op       = MI_NOP;
+                ak->op_count = 0u;
+                a64_rewrite_to_post_index(mf, blk1, mi_idx, ab_v, nb_v, step);
+                pi_uses[ab_v] = 1u;
+                ld_blk[ab_v]  = MBLOCK_NONE;
+                /* Adjust other recorded indices in blk1 shifted by +1 from insert_before. */
+                for (uint32_t v = 0u; v < nv2; ++v) {
+                    if (ld_blk[v] == b1 && ld_idx[v] > mi_idx) {
+                        ld_idx[v]++;
+                    }
+                }
+            }
+        }
+
+        for (uint32_t b = 0u; b < nb; ++b) {
+            a64_compact_block_nops(&mf->blocks.data[b]);
+        }
+        free(pi_uses);
+        free(def_cnt);
+        free(ld_blk);
+        free(ld_idx);
+        free(is_jt);
+        free(pred_cnt);
+        free(sole_pred);
+    }
+
+    /* Recompute vreg_uses for Step 4c (mf->vregs.len may have grown during 4a). */
+    nv = mf->vregs.len;
+    free(vreg_uses);
+    vreg_uses = (uint32_t *)calloc((size_t)nv, sizeof(uint32_t));
+    if (!vreg_uses) abort();
     a64_count_vreg_uses(mf, vreg_uses);
 
     for (uint32_t b = 0u; b < nb; ++b) {
@@ -7572,32 +9018,112 @@ static void a64_pre_ra_peephole(MFunc *mf) {
                     if (jt->targets[k] < nb) jt->targets[k] = merge_to[jt->targets[k]];
                 }
             }
-            /* Rebuild preds/succs symmetrically from updated branch/jtable targets. */
-            for (uint32_t b = 0u; b < nb; ++b) {
-                mf->blocks.data[b].succs.len = 0u;
-                mf->blocks.data[b].preds.len = 0u;
-            }
-            for (uint32_t b = 0u; b < nb; ++b) {
-                const MBlock *blk = &mf->blocks.data[b];
-                for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-                    const MInst *ins = &blk->insts.data[j];
-                    for (uint8_t k = 0u; k < ins->op_count; ++k) {
-                        if (ins->ops[k].kind == MOP_BLOCK && ins->ops[k].u.block_id < nb) {
-                            mfunc_add_edge(mf, b, ins->ops[k].u.block_id);
-                        } else if (ins->ops[k].kind == MOP_JTABLE &&
-                                   ins->ops[k].u.jtable_id < mf->jtables.len) {
-                            const MJTable *jt = &mf->jtables.data[ins->ops[k].u.jtable_id];
-                            if (jt->default_blk < nb) mfunc_add_edge(mf, b, jt->default_blk);
-                            for (uint32_t ti = 0u; ti < jt->num_entries; ++ti) {
-                                if (jt->targets[ti] < nb) mfunc_add_edge(mf, b, jt->targets[ti]);
-                            }
-                        }
-                    }
-                }
-            }
+            a64_rebuild_cfg_edges(mf);
         }
         free(exit_key);
         free(merge_to);
+    }
+}
+
+/* Pre-scan function for pointer parameters accessed with the same large 4KB page offset
+ * (>= 4096) across >= 4 distinct reachable blocks; hoist up to A64_HOISTED_PAGE_CAP
+ * `add xPage, xParam, #hi12, lsl #12` bases once into entry block MBlock 0. */
+static void a64_hoist_param_pages(ISelCtx *c, const PirCfg *cfg) {
+    const PirFunction *fn = c->fn;
+    if (cfg->rpo_len < 4u || fn->param_count == 0u) return;
+
+    enum { CAND_CAP = 64u };
+    struct {
+        PirValueId base_val;
+        int64_t    hi;
+        uint32_t   blk_count;
+        PirBlockId last_blk;
+    } cands[CAND_CAP];
+    uint32_t ncands = 0u;
+
+    for (uint32_t ri = 0u; ri < cfg->rpo_len; ++ri) {
+        PirBlockId bid = cfg->rpo[ri];
+        const PirBlock *blk = &fn->blocks.data[bid];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+            if (ins->op != PIR_OP_PTR_ADD || ins->operand_count != 2u ||
+                ins->operands[0].kind != PIR_OPER_VAL ||
+                ins->operands[1].kind != PIR_OPER_IMM_INT) {
+                continue;
+            }
+            if (ins->results[0] != PIR_INVALID_ID &&
+                c->val_slot_id[ins->results[0]] != UINT32_MAX) {
+                continue;
+            }
+            int64_t acc_off = eval_ptr_add_imm(ins);
+            PirValueId cur_b = ins->operands[0].u.val;
+            for (uint32_t h = 0u; h < 3u && cur_b < fn->values.len; ++h) {
+                const PirValueDef *cvd = &fn->values.data[cur_b];
+                if (cvd->def_inst == PIR_INVALID_ID) break;
+                const PirInst *cpa = &fn->insts.data[cvd->def_inst];
+                if (cpa->op != PIR_OP_PTR_ADD || cpa->operand_count != 2u ||
+                    cpa->operands[0].kind != PIR_OPER_VAL ||
+                    cpa->operands[1].kind != PIR_OPER_IMM_INT) break;
+                acc_off += eval_ptr_add_imm(cpa);
+                cur_b = cpa->operands[0].u.val;
+            }
+            if (acc_off < 4096 || acc_off > 0xFFFFFF) continue;
+            if (cur_b >= fn->values.len || c->val_slot_id[cur_b] != UINT32_MAX) continue;
+            /* Only hoist bases that are function parameters (defined in block 0, live everywhere). */
+            bool is_param = false;
+            for (uint32_t pi = 0u; pi < fn->param_count; ++pi) {
+                if (fn->params[pi].val_id == cur_b) {
+                    is_param = (fn->params[pi].type.kind == PIR_TYPE_SCALAR &&
+                                fn->params[pi].type.u.scalar == PIR_SCALAR_PTR);
+                    break;
+                }
+            }
+            if (!is_param) continue;
+
+            int64_t hi = acc_off & ~(int64_t)0xFFF;
+            if (hi <= 0 || !a64_is_addsub_uimm((uint64_t)hi)) continue;
+
+            uint32_t found = CAND_CAP;
+            for (uint32_t ci = 0u; ci < ncands; ++ci) {
+                if (cands[ci].base_val == cur_b && cands[ci].hi == hi) {
+                    found = ci;
+                    break;
+                }
+            }
+            if (found < ncands) {
+                if (cands[found].last_blk != bid) {
+                    cands[found].blk_count++;
+                    cands[found].last_blk = bid;
+                }
+            } else if (ncands < CAND_CAP) {
+                cands[ncands].base_val  = cur_b;
+                cands[ncands].hi        = hi;
+                cands[ncands].blk_count = 1u;
+                cands[ncands].last_blk  = bid;
+                ncands++;
+            }
+        }
+    }
+
+    for (uint32_t slot = 0u; slot < A64_HOISTED_PAGE_CAP; ++slot) {
+        uint32_t best = CAND_CAP;
+        uint32_t best_cnt = 3u; /* Require >= 4 distinct blocks */
+        for (uint32_t ci = 0u; ci < ncands; ++ci) {
+            if (cands[ci].blk_count > best_cnt) {
+                best_cnt = cands[ci].blk_count;
+                best     = ci;
+            }
+        }
+        if (best >= ncands) break;
+        MVReg base_v = c->val_vreg[cands[best].base_val];
+        MVReg pv     = new_gp(c, 8u);
+        emit(c, minst_make_3(MI_A64_ADD_RI, 8u, 0u,
+            mop_vreg_def(pv), mop_vreg_use(base_v), mop_imm(cands[best].hi)));
+        c->hoisted_pages[c->hoisted_page_len].base      = base_v;
+        c->hoisted_pages[c->hoisted_page_len].hi        = cands[best].hi;
+        c->hoisted_pages[c->hoisted_page_len].page_vreg = pv;
+        c->hoisted_page_len++;
+        cands[best].blk_count = 0u;
     }
 }
 
@@ -7810,6 +9336,9 @@ bool pir_arm64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
             free(plocs);
         }
     }
+
+    /* Hoist hot large-struct 4KB page bases for pointer parameters into entry block 0. */
+    a64_hoist_param_pages(&ctx, &cfg);
 
     /* Select instructions for every reachable block in RPO order. */
     bool ok = true;

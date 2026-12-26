@@ -38,8 +38,8 @@
 #define INLINE_MAX_BLOCKS_CONST_SPEC_HI 160u
 #define INLINE_MAX_INSTS_SINGLE_O3_INL 4800u
 #define INLINE_MAX_BLOCKS_SINGLE_O3_INL 512u
-#define INLINE_MAX_CALLER_INSTS       6000u
-#define INLINE_MAX_ADDED_PER_CALLER   1800u
+#define INLINE_MAX_CALLER_INSTS       7500u
+#define INLINE_MAX_ADDED_PER_CALLER   2400u
 #define INLINE_MAX_CALLER_TINY_HARD   24000u
 #define INLINE_TINY_MAX_INSTS         16u
 #define INLINE_TINY_MAX_BLOCKS        2u
@@ -421,7 +421,9 @@ typedef struct {
     bool     has_param_branch;
     bool     has_param_switch;
     bool     has_param_null_check;
+    bool     has_param_mem_size;
     bool     folded_switch;
+    bool     folded_small_mem;
     uint32_t backedge_count;
     uint32_t pruned_inst_pct;
     uint32_t call_count;
@@ -458,12 +460,14 @@ static bool inline_fn_is_noreturn_name(const char *name) {
            strcmp(name, "exit") == 0 ||
            strcmp(name, "_exit") == 0 ||
            strcmp(name, "_Exit") == 0 ||
+           strcmp(name, "quick_exit") == 0 ||
            strcmp(name, "__assert_fail") == 0 ||
            strcmp(name, "__assert_rtn") == 0 ||
            strcmp(name, "__stack_chk_fail") == 0 ||
            strcmp(name, "longjmp") == 0 ||
            strcmp(name, "_longjmp") == 0 ||
-           strcmp(name, "siglongjmp") == 0;
+           strcmp(name, "siglongjmp") == 0 ||
+           strcmp(name, "longjmperror") == 0;
 }
 
 static bool inline_fn_is_cold_error_name(const char *name) {
@@ -939,7 +943,8 @@ static bool prune_callee_info_for_const_args(const PirModule *mod, const PirFunc
                                              const PirInst *call_ins, const PirFunction *callee,
                                              const CalleeInlineInfo *ci, const PirTargetSpec *target,
                                              const bool *is_noreturn, CalleeInlineInfo *out) {
-    if (!ci->has_param_branch || callee->blocks.len == 0u || callee->blocks.len > 512u) {
+    if ((!ci->has_param_branch && !ci->has_param_mem_size) ||
+        callee->blocks.len == 0u || callee->blocks.len > 512u) {
         return false;
     }
     uint32_t nparams = callee->param_count;
@@ -1040,7 +1045,7 @@ static bool prune_callee_info_for_const_args(const PirModule *mod, const PirFunc
         }
     }
 
-    if (!pruned_any_edge) {
+    if (!pruned_any_edge && !ci->has_param_mem_size) {
         free(wl); free(vis); free(must_cold);
         return false;
     }
@@ -1052,6 +1057,7 @@ static bool prune_callee_info_for_const_args(const PirModule *mod, const PirFunc
     bool     p_has_call       = false;
     bool     p_has_alloc_call = false;
     bool     p_has_tailcall   = false;
+    bool     p_folded_mem     = false;
     for (uint32_t i = 0u; i < qt; ++i) {
         PirBlockId cb = wl[i];
         bool is_cold = must_cold[cb];
@@ -1096,6 +1102,9 @@ static bool prune_callee_info_for_const_args(const PirModule *mod, const PirFunc
                                                   param_const, nparams, &mem_nb, 0) &&
                             mem_nb <= max_bytes) {
                             small_mem = true;
+                            if (!pir_op_const_int(callee, ins->operands[3], NULL)) {
+                                p_folded_mem = true;
+                            }
                         }
                     }
                 }
@@ -1108,7 +1117,10 @@ static bool prune_callee_info_for_const_args(const PirModule *mod, const PirFunc
     }
 
     free(wl); free(vis); free(must_cold);
-    if (!folded_switch && p_hot_insts >= ci->inst_cost && p_calls >= ci->call_count) return false;
+    if (!folded_switch && !p_folded_mem &&
+        p_hot_insts >= ci->inst_cost && p_calls >= ci->call_count) {
+        return false;
+    }
 
     *out = *ci;
     out->has_cfg         = false; /* shallow view; caller still owns ci->cfg */
@@ -1123,6 +1135,7 @@ static bool prune_callee_info_for_const_args(const PirModule *mod, const PirFunc
     out->backedge_count  = backedge_cnt;
     out->has_backedge    = (backedge_cnt > 0u);
     out->folded_switch   = folded_switch;
+    out->folded_small_mem = p_folded_mem;
     out->pruned_inst_pct = (ci->inst_cost > 0u && p_hot_insts < ci->inst_cost)
                            ? (((ci->inst_cost - p_hot_insts) * 100u) / ci->inst_cost)
                            : 0u;
@@ -1208,6 +1221,7 @@ static void analyze_callee_inline_info(const PirModule *mod, const PirFunction *
     bool     has_param_branch     = false;
     bool     has_param_switch     = false;
     bool     has_param_null_check = false;
+    bool     has_param_mem_size   = false;
     uint32_t param_br_count       = 0u;
     for (uint32_t ri = 0u; ri < ccfg->rpo_len; ++ri) {
         PirBlockId cb = ccfg->rpo[ri];
@@ -1302,6 +1316,12 @@ static void analyze_callee_inline_info(const PirModule *mod, const PirFunction *
                 bool small_mem = (!cold_call &&
                                   inline_call_is_small_const_mem(mod, callee, ins, target));
                 if (!cold_call && !small_mem) {
+                    PirStdlibMemKind mk = pir_call_stdlib_mem_kind(mod, ins);
+                    if ((mk == PIR_STDLIB_MEM_MEMCPY || mk == PIR_STDLIB_MEM_MEMMOVE ||
+                         mk == PIR_STDLIB_MEM_MEMSET) &&
+                        callee_op_traces_to_param(callee, ins->operands[3], false, 0)) {
+                        has_param_mem_size = true;
+                    }
                     has_call = true;
                     call_count++;
                 }
@@ -1342,6 +1362,7 @@ static void analyze_callee_inline_info(const PirModule *mod, const PirFunction *
     out->has_param_branch     = has_param_branch;
     out->has_param_switch     = has_param_switch;
     out->has_param_null_check = has_param_null_check;
+    out->has_param_mem_size   = has_param_mem_size;
     out->call_count           = call_count;
     out->backedge_count       = cfg_count_backedges(ccfg);
     out->has_backedge         = (out->backedge_count > 0u);
@@ -1670,11 +1691,12 @@ static bool check_callee_inline_limits(const PirFunction *callee,
     uint32_t eff_insts = info->inst_cost;
     if (!is_small_mcu && (arg_info.null_ptr_args > 0u || arg_info.alloca_ptr_args > 0u ||
                           arg_info.dead_out_alloca_args > 0u || info->folded_switch ||
-                          info->pruned_inst_pct >= 25u)) {
+                          info->folded_small_mem || info->pruned_inst_pct >= 25u)) {
         uint32_t null_b   = arg_info.null_ptr_args > 3u ? 3u : arg_info.null_ptr_args;
         uint32_t alloca_b = arg_info.alloca_ptr_args > 3u ? 3u : arg_info.alloca_ptr_args;
         uint32_t dead_b   = arg_info.dead_out_alloca_args > 3u ? 3u : arg_info.dead_out_alloca_args;
-        bool proven_pruning = (info->folded_switch || info->pruned_inst_pct >= 25u ||
+        bool proven_pruning = (info->folded_switch || info->folded_small_mem ||
+                               info->pruned_inst_pct >= 25u ||
                                (arg_info.null_ptr_args >= 2u && info->has_param_null_check));
         uint32_t null_w   = (info->has_param_null_check && info->pruned_inst_pct == 0u) ? 22u : 15u;
         uint32_t disc_pct = null_b * null_w + alloca_b * 10u + dead_b * 20u;
@@ -1684,6 +1706,9 @@ static bool check_callee_inline_limits(const PirFunction *callee,
             disc_pct += 25u;
         } else if (info->pruned_inst_pct >= 25u) {
             disc_pct += 15u;
+        }
+        if (info->folded_small_mem) {
+            disc_pct += 20u;
         }
         uint32_t max_disc = proven_pruning ? 80u : 60u;
         if (disc_pct > max_disc) disc_pct = max_disc;
@@ -1771,24 +1796,37 @@ static bool check_callee_inline_limits(const PirFunction *callee,
     /* 1. Single-caller non-address-taken internal functions: zero net module code growth
      * once dead internal functions are pruned. */
     if (single_internal_dead) {
+        /* On 64-bit wide-register targets, absorbing a single-caller non-cold static helper
+         * has zero net module code growth; allow parser/dispatcher drivers up to 4000 combined
+         * insts while still respecting the loop-with-calls guard above. */
+        bool parser_zero_growth =
+            (o3_wide && !is_tight_regs && !is_small_mcu &&
+             target != NULL && target->ptr_bytes >= 8u &&
+             !in_guard_arm && !info->has_alloc_call &&
+             info->alloca_bytes <= 256u &&
+             caller_insts + eff_insts <= 4000u &&
+             caller_blocks + eff_blocks <= 512u &&
+             !(caller_loops >= 2u && caller_insts > 400u && info->call_count >= 6u));
         /* Do not blindly absorb large call-heavy non-inline helpers into an already large
          * caller: doing so doubles frame size and register spills without removing call
          * overhead (since the callee itself makes >= 6 hot subcalls). */
-        if (!has_inline_attr && caller_insts > 256u &&
-            info->call_count >= 6u && info->inst_cost > 120u) {
+        if (!has_inline_attr && !parser_zero_growth &&
+            caller_insts > 256u && info->call_count >= 6u && info->inst_cost > 120u) {
             return false;
         }
         uint32_t max_insts, max_blocks;
         bool reg_ok = (!target || target->caps.alloc_gpr >= 16u);
+        bool large_loop_kernel_in_loop =
+            (in_loop && (info->has_backedge || eff_blocks > 128u) &&
+             (eff_insts > 512u || eff_blocks > 64u));
         bool small_caller_zero_growth =
             (o3_wide && target != NULL && target->ptr_bytes >= 8u &&
              target->caps.alloc_gpr >= 12u &&
              !in_guard_arm && !info->has_alloc_call &&
-             caller_blocks <= 16u &&
-             ((in_loop && caller_insts <= 200u) || caller_insts <= 96u));
-        bool large_loop_kernel_in_loop =
-            (in_loop && (info->has_backedge || eff_blocks > 128u) &&
-             (eff_insts > 512u || eff_blocks > 64u));
+             ((caller_blocks <= 16u &&
+               ((in_loop && caller_insts <= 200u) || caller_insts <= 96u)) ||
+              (parser_zero_growth &&
+               (!large_loop_kernel_in_loop || (caller_loops <= 1u && caller_insts <= 600u)))));
         if (is_small_mcu) {
             max_insts  = has_spec_arg ? INLINE_MAX_INSTS_SINGLE_CONST : INLINE_MAX_INSTS_SINGLE_CALL;
             max_blocks = has_spec_arg ? INLINE_MAX_BLOCKS_SINGLE_CONST : INLINE_MAX_BLOCKS_SINGLE_CALL;
@@ -1841,17 +1879,22 @@ static bool check_callee_inline_limits(const PirFunction *callee,
     /* 2. Explicit `inline` / `always_inline` internal helpers: honor programmer hint
      * cleanly at -O2/-O3 while bounding duplication when called at many sites. */
     if (has_inline_attr && callee->linkage == PIR_LINK_INTERNAL && !is_addr_taken && !is_small_mcu) {
-        if (o3_wide && const_arg_cnt >= 2u &&
-            ((total_calls_to_callee <= 32u &&
-              eff_blocks <= INLINE_MAX_BLOCKS_CONST_SPEC &&
-              eff_insts <= INLINE_MAX_INSTS_CONST_SPEC &&
-              info->rpo_len <= INLINE_MAX_BLOCKS_CONST_SPEC * 4u) ||
-             (total_calls_to_callee <= 48u &&
-              (info->folded_switch || info->pruned_inst_pct >= 20u || const_arg_cnt >= 3u) &&
-              eff_blocks <= INLINE_MAX_BLOCKS_CONST_SPEC_HI &&
-              eff_insts <= INLINE_MAX_INSTS_CONST_SPEC_HI &&
-              info->rpo_len <= INLINE_MAX_BLOCKS_CONST_SPEC_HI * 4u))) {
-            return true;
+        if (o3_wide && const_arg_cnt >= 2u) {
+            bool dup_ok = !(eff_insts > 800u && total_calls_to_callee > 8u) &&
+                          !(eff_insts > 500u &&
+                            (uint64_t)total_calls_to_callee * (uint64_t)eff_insts > 8000u);
+            if (dup_ok &&
+                ((total_calls_to_callee <= 32u &&
+                  eff_blocks <= INLINE_MAX_BLOCKS_CONST_SPEC &&
+                  eff_insts <= INLINE_MAX_INSTS_CONST_SPEC &&
+                  info->rpo_len <= INLINE_MAX_BLOCKS_CONST_SPEC * 4u) ||
+                 (total_calls_to_callee <= 48u &&
+                  (info->folded_switch || info->pruned_inst_pct >= 20u || const_arg_cnt >= 3u) &&
+                  eff_blocks <= INLINE_MAX_BLOCKS_CONST_SPEC_HI &&
+                  eff_insts <= INLINE_MAX_INSTS_CONST_SPEC_HI &&
+                  info->rpo_len <= INLINE_MAX_BLOCKS_CONST_SPEC_HI * 4u))) {
+                return true;
+            }
         }
         if (o3_wide && total_calls_to_callee <= 6u && (in_loop || const_arg_cnt >= 2u)) {
             if (eff_blocks > 480u || eff_insts > 3600u) return false;
@@ -1947,7 +1990,7 @@ static bool check_callee_inline_limits(const PirFunction *callee,
         max_blocks = INLINE_MAX_BLOCKS_SINGLE_CALL;
         max_insts  = INLINE_MAX_INSTS_SINGLE_CALL;
     } else if (in_loop) {
-        if (allow_o3_internal) {
+        if (allow_o3_internal || (o3_wide && info->folded_small_mem)) {
             max_blocks = 24u;
             max_insts  = 128u;
         } else {
@@ -1982,7 +2025,9 @@ static bool check_callee_inline_limits(const PirFunction *callee,
         } else if (in_loop) {
             /* Inside a loop, allow small helpers and constant-dispatched VM opcode helpers
              * while rejecting heavy multi-call orchestrators. */
-            if (o3_wide && has_const_arg && callee->linkage == PIR_LINK_INTERNAL &&
+            if (o3_wide && info->folded_small_mem && info->call_count <= 4u) {
+                max_nonleaf = 112u;
+            } else if (o3_wide && has_const_arg && callee->linkage == PIR_LINK_INTERNAL &&
                 !is_addr_taken && total_calls_to_callee <= 24u && info->call_count <= 12u) {
                 max_nonleaf = 112u;
             } else if (info->call_count <= 3u) {
@@ -3290,7 +3335,11 @@ bool pir_opt_inline_ex(PirModule *mod, const PirTargetSpec *target, bool o3) {
                             analyze_callee_inline_info(mod, caller, NULL, target, memcpy_cid,
                                                        is_noreturn, &cinfo[fi]);
                         }
-                        if (cinfo[fi].structurally_ok &&
+                        bool tmpl_dup_ok = !(cinfo[fi].inst_cost > 800u && call_counts[fi] > 8u) &&
+                                           !(cinfo[fi].inst_cost > 500u &&
+                                             (uint64_t)call_counts[fi] *
+                                                 (uint64_t)cinfo[fi].inst_cost > 8000u);
+                        if (cinfo[fi].structurally_ok && tmpl_dup_ok &&
                             cinfo[fi].hot_blocks <= tmpl_max_blocks &&
                             cinfo[fi].inst_cost <= tmpl_max_insts &&
                             (!high_fanout_inl ||
@@ -3373,7 +3422,7 @@ bool pir_opt_inline_ex(PirModule *mod, const PirTargetSpec *target, bool o3) {
                 }
                 CalleeInlineInfo pruned_ci;
                 const CalleeInlineInfo *eval_ci = ci;
-                if (arg_info.const_args > 0u && ci->has_param_branch &&
+                if (arg_info.const_args > 0u && (ci->has_param_branch || ci->has_param_mem_size) &&
                     prune_callee_info_for_const_args(mod, caller, ins, callee, ci, target,
                                                      is_noreturn, &pruned_ci)) {
                     eval_ci = &pruned_ci;
@@ -3407,13 +3456,15 @@ bool pir_opt_inline_ex(PirModule *mod, const PirTargetSpec *target, bool o3) {
                          callee_insts <= 40u && eval_ci->hot_blocks <= 6u);
                     bool const_spec_sw_helper =
                         (o3_wide_target && !in_cold &&
-                         callee->linkage == PIR_LINK_INTERNAL && !is_addr_taken[cid] &&
+                         ((callee->linkage == PIR_LINK_INTERNAL && !is_addr_taken[cid]) ||
+                          eval_ci->folded_small_mem) &&
                          has_const_arg && !eval_ci->has_alloc_call &&
                          callee_alloca_bytes <= 64u &&
                          eval_ci->hot_blocks <= 24u &&
                          eval_ci->call_count <= 12u &&
                          (callee_insts <= 112u ||
-                          ((eval_ci->folded_switch || eval_ci->pruned_inst_pct >= 25u) &&
+                          ((eval_ci->folded_switch || eval_ci->folded_small_mem ||
+                            eval_ci->pruned_inst_pct >= 25u) &&
                            callee_insts <= 160u)));
                     if (!small_sw_helper && !const_spec_sw_helper && callee_insts > 24u) {
                         site_in_loop = false;
@@ -3460,12 +3511,23 @@ bool pir_opt_inline_ex(PirModule *mod, const PirTargetSpec *target, bool o3) {
                         ok = false;
                     }
                 }
+                bool callee_has_inl = ((callee->attrs &
+                                        (PIR_FATTR_INLINE | PIR_FATTR_ALWAYS_INLINE)) != 0u);
+                bool caller_has_inl = ((caller->attrs &
+                                        (PIR_FATTR_INLINE | PIR_FATTR_ALWAYS_INLINE)) != 0u);
+                bool is_non_inl_spec_barrier = (!caller_has_inl && callee_has_inl &&
+                                                (callee_insts > 160u ||
+                                                 (callee->attrs & PIR_FATTR_ALWAYS_INLINE) != 0u ||
+                                                 const_arg_cnt >= 2u));
                 /* Defer bottom-up inlining of non-small helpers into const-spec template
                  * dispatchers so their callers inline & specialize them cleanly first;
                  * round 2 will then inline inner helpers into the specialized callers.
                  * Always permit tiny leaf helpers (<=16 insts, <=4 blocks) so callers near
-                 * the template cap do not deadlock on 2-16 inst accessors/checks. */
-                if (ok && caller_is_const_spec_tmpl) {
+                 * the template cap do not deadlock on 2-16 inst accessors/checks, and never
+                 * defer a large explicit `inline` template into a non-inline static wrapper
+                 * (which is a specialization barrier meant to absorb the template once). */
+                if (ok && caller_is_const_spec_tmpl &&
+                    !(is_non_inl_spec_barrier && callee_insts > 256u && call_counts[fi] > 1u)) {
                     bool tiny_leaf_ok = (!callee_has_call &&
                                          callee_insts <= 16u &&
                                          ci->rpo_len <= 4u &&
@@ -3493,35 +3555,40 @@ bool pir_opt_inline_ex(PirModule *mod, const PirTargetSpec *target, bool o3) {
                 }
                 /* Avoid pulling a looping helper (e.g. cold normalize/shift) into a small
                  * reused/inline helper that would otherwise be inlined into its own callers.
-                 * Check actual caller eligibility accurately so exported/large dispatchers
-                 * (e.g. state-machine poll loops) never defer their single-caller handlers. */
+                 * Check actual caller eligibility accurately so exported/non-leaf dispatchers
+                 * (e.g. LZ4_decompress_safe) never deadlock on their own template callees,
+                 * and non-inline static specialization barriers (e.g. ZSTD_compressBlock_opt0)
+                 * absorb large explicit `inline` templates once rather than duplicating them
+                 * across all their callers. */
                 bool single_const_spec = (single_internal_dead && has_const_arg);
-                bool caller_has_inl    = ((caller->attrs &
-                                           (PIR_FATTR_INLINE | PIR_FATTR_ALWAYS_INLINE)) != 0u);
                 bool caller_self_inlinable = false;
                 if (!is_self_rec[fi] && call_counts[fi] > 0u &&
                     (caller->attrs & PIR_FATTR_NOINLINE) == 0u) {
                     if (caller_has_inl) {
+                        uint32_t max_inl_c = (caller->linkage == PIR_LINK_INTERNAL)
+                                             ? INLINE_MAX_INSTS_SINGLE_CALL : 160u;
                         caller_self_inlinable = (caller->blocks.len <= INLINE_MAX_BLOCKS_SINGLE_CALL &&
-                                                 caller_live_insts <= INLINE_MAX_INSTS_SINGLE_CALL);
+                                                 caller_live_insts <= max_inl_c);
                     } else if (caller->linkage == PIR_LINK_INTERNAL && call_counts[fi] == 1u &&
                                !is_addr_taken[fi]) {
                         caller_self_inlinable = (caller->blocks.len <= INLINE_MAX_BLOCKS_SINGLE_CALL &&
                                                  caller_live_insts <= INLINE_MAX_INSTS_SINGLE_CALL);
-                    } else {
-                        /* Multi-caller or exported non-inline caller: only genuinely small
-                         * helpers are actually inlined into their callers. */
+                    } else if (caller->linkage == PIR_LINK_INTERNAL && !is_addr_taken[fi]) {
+                        /* Multi-caller non-inline internal caller: exported non-leaf
+                         * callers are rejected by check_callee_inline_limits, so never
+                         * mark them self-inlinable. */
                         caller_self_inlinable = (caller->blocks.len <= INLINE_MAX_BLOCKS_GENERAL &&
                                                  caller_live_insts <= INLINE_MAX_INSTS_GENERAL);
                     }
                 }
                 bool callee_is_small_inline_leaf =
-                    ((callee->attrs & (PIR_FATTR_INLINE | PIR_FATTR_ALWAYS_INLINE)) != 0u &&
+                    (callee_has_inl &&
                      !callee_has_call &&
                      callee_insts <= 48u &&
                      eval_ci->hot_blocks <= 8u &&
                      ci->rpo_len <= 12u);
                 if (ok && callee_insts > 24u && !callee_is_small_inline_leaf &&
+                    !is_non_inl_spec_barrier &&
                     !(is_always_inline && (caller->attrs & PIR_FATTR_ALWAYS_INLINE) == 0u &&
                       caller_live_insts > 64u) &&
                     caller_self_inlinable && eval_ci->has_backedge &&
@@ -3557,8 +3624,13 @@ bool pir_opt_inline_ex(PirModule *mod, const PirTargetSpec *target, bool o3) {
                     (in_loop && callee_insts <= 160u &&
                      (ci->rpo_len <= 24u ||
                       (site_in_loop &&
-                       (eval_ci->folded_switch || eval_ci->pruned_inst_pct >= 25u) &&
+                       (eval_ci->folded_switch || eval_ci->folded_small_mem ||
+                        eval_ci->pruned_inst_pct >= 25u) &&
                        eval_ci->hot_blocks <= 24u && ci->rpo_len <= 96u)));
+                bool is_small_const_int =
+                    (o3_wide_target && callee_insts <= 160u &&
+                     callee->linkage == PIR_LINK_INTERNAL && !is_addr_taken[cid] &&
+                     (has_const_arg || eval_ci->folded_small_mem));
                 uint32_t max_caller_blocks = is_in_loop_hot_small ? 2048u : 1024u;
 
                 bool budget_ok = is_tiny_leaf
@@ -3581,6 +3653,9 @@ bool pir_opt_inline_ex(PirModule *mod, const PirTargetSpec *target, bool o3) {
                                      : (is_o3_explicit_inl || is_o3_wrapper_leaf_inl)
                                      ? (caller_live_insts + callee_insts <= 8000u &&
                                         added_insts + callee_insts <= 3600u)
+                                     : is_small_const_int
+                                     ? (caller_live_insts + callee_insts <= INLINE_MAX_CALLER_INSTS &&
+                                        added_insts + callee_insts <= INLINE_MAX_ADDED_PER_CALLER)
                                      : (caller_live_insts + callee_insts <= 5000u &&
                                         added_insts + callee_insts <= 1200u)));
                 if (ok && budget_ok) {
@@ -5901,6 +5976,7 @@ typedef struct {
     uint16_t mask;
     uint64_t vals[CP_MAX_PARAMS];
     uint32_t total_count;
+    uint32_t non_cold_count;
     uint32_t in_loop_count;
     uint32_t first_order;
     uint32_t fn_insts;
@@ -5990,6 +6066,80 @@ static bool cp_call_arg_matches_const(const PirModule *mod, const PirFunction *c
     return (raw & pir_mask_bits(pbits)) == expected_val;
 }
 
+static bool cp_ascii_ieq_n(const char *s, const char *lit, size_t n) {
+    for (size_t i = 0u; i < n; ++i) {
+        unsigned char a = (unsigned char)s[i];
+        unsigned char b = (unsigned char)lit[i];
+        if (a == '\0') return false;
+        if (a >= 'A' && a <= 'Z') a = (unsigned char)(a - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+
+static bool cp_name_is_cold_error(const char *name) {
+    if (!name) return false;
+    if (inline_fn_is_cold_error_name(name)) return true;
+    if (pir_sym_is_raw(name)) name++;
+    size_t len = strlen(name);
+    for (size_t i = 0u; i < len; ++i) {
+        if ((i + 5u <= len && cp_ascii_ieq_n(name + i, "error", 5u)) ||
+            (i + 5u <= len && cp_ascii_ieq_n(name + i, "fatal", 5u)) ||
+            (i + 5u <= len && cp_ascii_ieq_n(name + i, "panic", 5u)) ||
+            (i + 7u <= len && cp_ascii_ieq_n(name + i, "warning", 7u)) ||
+            (i + 6u <= len && cp_ascii_ieq_n(name + i, "assert", 6u)) ||
+            (i + 7u <= len && cp_ascii_ieq_n(name + i, "fprintf", 7u))) {
+            return true;
+        }
+        if (i + 3u <= len && cp_ascii_ieq_n(name + i, "err", 3u)) {
+            bool prev_bound = (i == 0u || name[i - 1u] == '_' ||
+                               (name[i] == 'E' && name[i - 1u] >= 'a' && name[i - 1u] <= 'z'));
+            bool next_bound = (i + 3u == len || name[i + 3u] == '_' ||
+                               (name[i + 3u] >= 'A' && name[i + 3u] <= 'Z'));
+            if (prev_bound && next_bound) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool cp_fn_is_cold_error(const PirModule *mod, const PirFunction *fn,
+                                uint32_t fi, const bool *is_noreturn) {
+    if ((fn->attrs & PIR_FATTR_NORETURN) != 0u || (is_noreturn != NULL && is_noreturn[fi])) {
+        return true;
+    }
+    if (inline_fn_is_cold_error_name(fn->name)) {
+        return true;
+    }
+    bool is_fp_or_vec_ret =
+        (fn->ret_type.kind == PIR_TYPE_VECTOR) ||
+        (fn->ret_type.kind == PIR_TYPE_SCALAR && pir_scalar_is_float(fn->ret_type.u.scalar));
+    if (!is_fp_or_vec_ret && cp_name_is_cold_error(fn->name)) {
+        return true;
+    }
+    /* Skip functions whose entry block directly invokes a cold error/noreturn routine. */
+    if (fn->blocks.len > 0u) {
+        const PirBlock *eb = &fn->blocks.data[0];
+        for (uint32_t j = 0u; j < eb->insts.len; ++j) {
+            const PirInst *ins = &fn->insts.data[eb->insts.data[j]];
+            if ((ins->op == PIR_OP_CALL || ins->op == PIR_OP_TAILCALL) &&
+                ins->operand_count >= 1u && ins->operands[0].kind == PIR_OPER_SYM) {
+                uint32_t tcid = pir_mod_find_func(mod, &ins->operands[0]);
+                if (tcid < mod->funcs.len) {
+                    const PirFunction *tf = &mod->funcs.data[tcid];
+                    if ((tf->attrs & PIR_FATTR_NORETURN) != 0u ||
+                        (is_noreturn != NULL && is_noreturn[tcid]) ||
+                        inline_fn_is_cold_error_name(tf->name)) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
 static bool ipa_constprop_clone(PirModule *mod, const PirTargetSpec *target) {
     if (!mod || mod->funcs.len == 0u) return false;
     if (target && target->caps.max_int_bits > 0u && target->caps.max_int_bits <= 16u) {
@@ -6013,6 +6163,7 @@ static bool ipa_constprop_clone(PirModule *mod, const PirTargetSpec *target) {
 
     bool *is_addr_taken = build_addr_taken_map(mod);
     bool *is_live       = compute_live_funcs(mod, is_addr_taken);
+    bool *is_noreturn   = compute_noreturn_funcs(mod);
     CpFnInfo *cand_info = (CpFnInfo *)calloc(orig_nfuncs, sizeof(CpFnInfo));
     if (!cand_info) abort();
 
@@ -6028,6 +6179,7 @@ static bool ipa_constprop_clone(PirModule *mod, const PirTargetSpec *target) {
             continue;
         }
         if (fn->name && strstr(fn->name, "__pir_cp_") != NULL) continue;
+        if (cp_fn_is_cold_error(mod, fn, fi, is_noreturn)) continue;
         if (!fn_can_clone_for_spec(mod, fi, CP_MAX_FN_INSTS_SW)) continue;
 
         /* Count any pre-existing clones derived from this function across rounds. */
@@ -6074,6 +6226,7 @@ static bool ipa_constprop_clone(PirModule *mod, const PirTargetSpec *target) {
 
     if (!any_cand) {
         free(cand_info);
+        free(is_noreturn);
         free(is_live);
         free(is_addr_taken);
         return false;
@@ -6082,6 +6235,8 @@ static bool ipa_constprop_clone(PirModule *mod, const PirTargetSpec *target) {
     /* 2. Collect distinct constant-argument signatures in deterministic (caller, block, inst) order. */
     uint32_t next_order = 0u;
     uint32_t total_sig_entries = 0u;
+    uint8_t *blk_flags = NULL;
+    uint32_t blk_flags_cap = 0u;
     for (uint32_t caller_fi = 0u; caller_fi < orig_nfuncs; ++caller_fi) {
         const PirFunction *caller = &mod->funcs.data[caller_fi];
         if (!caller->is_defined || !is_live[caller_fi] || caller->blocks.len == 0u) continue;
@@ -6103,32 +6258,18 @@ static bool ipa_constprop_clone(PirModule *mod, const PirTargetSpec *target) {
         }
         if (!caller_has_cand_call) continue;
 
-        bool *caller_in_loop = NULL;
+        bool has_bflags = false;
         if (caller->blocks.len > 1u && caller->blocks.len <= 2048u) {
-            uint32_t nb = caller->blocks.len;
-            caller_in_loop = (bool *)calloc(nb, sizeof(bool));
-            if (!caller_in_loop) abort();
-            PirCfg cfg;
-            pir_cfg_build(&cfg, caller);
-            PirDom dom;
-            pir_dom_build(&dom, &cfg);
-            PirLoopInfo loops;
-            pir_loops_build(&loops, &cfg, &dom);
-            for (uint32_t li = 0u; li < loops.loops.len; ++li) {
-                const PirLoop *lp = &loops.loops.data[li];
-                for (uint32_t lk = 0u; lk < lp->blocks.len; ++lk) {
-                    PirBlockId lb = lp->blocks.data[lk];
-                    if (lb < nb) caller_in_loop[lb] = true;
-                }
-            }
-            pir_loops_destroy(&loops);
-            pir_dom_destroy(&dom);
-            pir_cfg_destroy(&cfg);
+            has_bflags = analyze_caller_blocks(mod, caller, is_noreturn,
+                                               &blk_flags, &blk_flags_cap, NULL);
         }
+        bool caller_is_cold_fn = cp_fn_is_cold_error(mod, caller, caller_fi, is_noreturn);
 
         for (uint32_t bi = 0u; bi < caller->blocks.len; ++bi) {
             const PirBlock *blk = &caller->blocks.data[bi];
-            bool site_in_loop = (caller_in_loop != NULL && caller_in_loop[bi]);
+            uint8_t bf = (has_bflags && bi < blk_flags_cap) ? blk_flags[bi] : 0u;
+            bool site_in_cold = caller_is_cold_fn || ((bf & INLINE_BLK_COLD) != 0u);
+            bool site_in_loop = (!site_in_cold && ((bf & INLINE_BLK_IN_LOOP) != 0u));
             for (uint32_t j = 0u; j < blk->insts.len; ++j) {
                 const PirInst *ins = &caller->insts.data[blk->insts.data[j]];
                 if ((ins->op != PIR_OP_CALL && ins->op != PIR_OP_TAILCALL &&
@@ -6195,6 +6336,7 @@ static bool ipa_constprop_clone(PirModule *mod, const PirTargetSpec *target) {
                 }
                 if (found != UINT32_MAX) {
                     cfi->sigs[found].total_count++;
+                    if (!site_in_cold) cfi->sigs[found].non_cold_count++;
                     if (site_in_loop) cfi->sigs[found].in_loop_count++;
                 } else if (cfi->sig_count < CP_MAX_SIGS_PER_FN) {
                     if (!cfi->sigs) {
@@ -6202,23 +6344,24 @@ static bool ipa_constprop_clone(PirModule *mod, const PirTargetSpec *target) {
                         if (!cfi->sigs) abort();
                     }
                     CpSigEntry *se = &cfi->sigs[cfi->sig_count++];
-                    se->callee_fi     = cid;
-                    se->mask          = smask;
+                    se->callee_fi      = cid;
+                    se->mask           = smask;
                     memcpy(se->vals, svals, sizeof(svals));
-                    se->total_count   = 1u;
-                    se->in_loop_count = site_in_loop ? 1u : 0u;
-                    se->first_order   = next_order++;
-                    se->fn_insts      = callee->insts.len;
-                    se->folds_switch  = false;
-                    se->est_insts     = cp_estimate_folded_insts(callee, smask, svals,
-                                                                 &se->folds_switch);
-                    se->clone_fi      = PIR_INVALID_ID;
+                    se->total_count    = 1u;
+                    se->non_cold_count = site_in_cold ? 0u : 1u;
+                    se->in_loop_count  = site_in_loop ? 1u : 0u;
+                    se->first_order    = next_order++;
+                    se->fn_insts       = callee->insts.len;
+                    se->folds_switch   = false;
+                    se->est_insts      = cp_estimate_folded_insts(callee, smask, svals,
+                                                                  &se->folds_switch);
+                    se->clone_fi       = PIR_INVALID_ID;
                     total_sig_entries++;
                 }
             }
         }
-        free(caller_in_loop);
     }
+    free(blk_flags);
 
     /* 3. Flatten non-uniform signatures and rank globally in deterministic priority order. */
     CpSigEntry *all_sigs = NULL;
@@ -6234,6 +6377,7 @@ static bool ipa_constprop_clone(PirModule *mod, const PirTargetSpec *target) {
                                      callee->blocks.len > CP_MAX_FN_BLOCKS);
             for (uint32_t si = 0u; si < cfi->sig_count; ++si) {
                 const CpSigEntry *se = &cfi->sigs[si];
+                if (se->non_cold_count == 0u) continue;
                 if (oversized_non_sw && (!se->folds_switch || se->est_insts > 512u)) {
                     continue;
                 }
@@ -6248,6 +6392,7 @@ static bool ipa_constprop_clone(PirModule *mod, const PirTargetSpec *target) {
         free(all_sigs);
         for (uint32_t fi = 0u; fi < orig_nfuncs; ++fi) free(cand_info[fi].sigs);
         free(cand_info);
+        free(is_noreturn);
         free(is_live);
         free(is_addr_taken);
         return false;
@@ -6327,6 +6472,7 @@ static bool ipa_constprop_clone(PirModule *mod, const PirTargetSpec *target) {
 
     if (n_chosen == 0u) {
         free(chosen);
+        free(is_noreturn);
         free(is_live);
         free(is_addr_taken);
         return false;
@@ -6430,6 +6576,7 @@ static bool ipa_constprop_clone(PirModule *mod, const PirTargetSpec *target) {
 
     free(has_chosen_clone);
     free(chosen);
+    free(is_noreturn);
     free(is_live);
     free(is_addr_taken);
     return true;
