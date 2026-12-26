@@ -943,6 +943,12 @@ typedef enum {
     MI_A64_VSMLAL,      /* smlal (aux_id=0) / smlsl (aux_id=1) vd.wide, vn.narrow, vm.narrow (defuse vd) */
     MI_A64_VUMLAL,      /* umlal (aux_id=0) / umlsl (aux_id=1) vd.wide, vn.narrow, vm.narrow (defuse vd) */
     MI_A64_VUQSUB,      /* uqsub vd.arr, vn.arr, vm.arr */
+    MI_A64_VSMIN,       /* smin vd.arr, vn.arr, vm.arr */
+    MI_A64_VSMAX,       /* smax vd.arr, vn.arr, vm.arr */
+    MI_A64_VUMIN,       /* umin vd.arr, vn.arr, vm.arr */
+    MI_A64_VUMAX,       /* umax vd.arr, vn.arr, vm.arr */
+    MI_A64_VREV64,      /* rev64 vd.arr, vn.arr */
+    MI_A64_VEXT,        /* ext vd.16b, vn.16b, vm.16b, #imm (aux_width=imm) */
 
     /* ARM64 Control Flow */
     MI_A64_B,           /* b target_block */
@@ -1177,6 +1183,10 @@ typedef enum {
     MI_X64_MINPD,       /* [v]minpd dst, src (width=16/32/64; SSE2/AVX/AVX-512F) */
     MI_X64_MAXPD,       /* [v]maxpd dst, src (width=16/32/64; SSE2/AVX/AVX-512F) */
     MI_X64_PBLENDVB,    /* vpblendvb dst, fv, tv, mask (width=16/32; VEX AVX/AVX2) */
+    MI_X64_VEXTRACTI128,/* vextracti128 xmm, ymm, imm8 (aux_width=imm8) */
+    MI_X64_VINSERTI128, /* vinserti128 ymm, ymm, xmm, imm8 (aux_width=imm8) */
+    MI_X64_VPINSR,      /* vpinsr{b,w,d,q} xmm, xmm, gp, imm8 (aux_width=imm8, aux_lane2=1/2/4/8) */
+    MI_X64_VPBLENDD,    /* vpblendd dst, src1, src2, imm8 (width=16/32, aux_width=imm8) */
     MI_X64_PSLLW_I,     /* [v]psllw dst, imm8 (aux_width=imm8, width=16/32/64) */
     MI_X64_PSLLD_I,     /* [v]pslld dst, imm8 (aux_width=imm8, width=16/32/64) */
     MI_X64_PSLLQ_I,     /* [v]psllq dst, imm8 (aux_width=imm8, width=16/32/64) */

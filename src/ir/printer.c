@@ -221,7 +221,8 @@ const PirFlagName PIR_SEM_FLAG_NAMES[PIR_SEM_FLAG_COUNT] = {
     { "inbounds", PIR_FLAG_INBOUNDS },
     { "volatile", PIR_FLAG_VOLATILE },
     { "nounwind", PIR_FLAG_NOUNWIND },
-    { "nonzero",  PIR_FLAG_NONZERO  }
+    { "nonzero",  PIR_FLAG_NONZERO  },
+    { "contract", PIR_FLAG_CONTRACT }
 };
 
 const PirFlagName PIR_FUNC_ATTR_NAMES[PIR_FUNC_ATTR_COUNT] = {
@@ -243,6 +244,7 @@ const PirFlagName PIR_FUNC_ATTR_NAMES[PIR_FUNC_ATTR_COUNT] = {
 #define F_ARITH ((uint16_t)(PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U | PIR_FLAG_UNSAFE_S | PIR_FLAG_UNSAFE_U))
 #define F_SDIV  ((uint16_t)(PIR_FLAG_WRAP | PIR_FLAG_UNSAFE))
 #define F_SHFT  ((uint16_t)(PIR_FLAG_TRAP | PIR_FLAG_UNSAFE))
+#define F_FPCON ((uint16_t)(PIR_FLAG_FAST | PIR_FLAG_CONTRACT))
 
 const PirOpInfo PIR_OP_INFO[PIR_OP_COUNT] = {
     [PIR_OP_CONST]             = { "const",             PIR_RES0_TY,       0u,                 OP_TY           },
@@ -289,16 +291,16 @@ const PirOpInfo PIR_OP_INFO[PIR_OP_COUNT] = {
     [PIR_OP_POPCNT]            = { "popcnt",            PIR_RES0_TY,       0u,                 OP_TY           },
     [PIR_OP_BSWAP]             = { "bswap",             PIR_RES0_TY,       0u,                 OP_TY           },
     [PIR_OP_BITREV]            = { "bitrev",            PIR_RES0_TY,       0u,                 OP_TY           },
-    [PIR_OP_FADD]              = { "fadd",              PIR_RES0_TY,       PIR_FLAG_FAST,      OP_TY           },
-    [PIR_OP_FSUB]              = { "fsub",              PIR_RES0_TY,       PIR_FLAG_FAST,      OP_TY           },
-    [PIR_OP_FMUL]              = { "fmul",              PIR_RES0_TY,       PIR_FLAG_FAST,      OP_TY           },
+    [PIR_OP_FADD]              = { "fadd",              PIR_RES0_TY,       F_FPCON,            OP_TY           },
+    [PIR_OP_FSUB]              = { "fsub",              PIR_RES0_TY,       F_FPCON,            OP_TY           },
+    [PIR_OP_FMUL]              = { "fmul",              PIR_RES0_TY,       F_FPCON,            OP_TY           },
     [PIR_OP_FDIV]              = { "fdiv",              PIR_RES0_TY,       PIR_FLAG_FAST,      OP_TY           },
     [PIR_OP_FNEG]              = { "fneg",              PIR_RES0_TY,       0u,                 OP_TY           },
     [PIR_OP_FABS]              = { "fabs",              PIR_RES0_TY,       0u,                 OP_TY           },
     [PIR_OP_FMIN]              = { "fmin",              PIR_RES0_TY,       0u,                 OP_TY           },
     [PIR_OP_FMAX]              = { "fmax",              PIR_RES0_TY,       0u,                 OP_TY           },
     [PIR_OP_FSQRT]             = { "fsqrt",             PIR_RES0_TY,       PIR_FLAG_FAST,      OP_TY           },
-    [PIR_OP_FMA]               = { "fma",               PIR_RES0_TY,       PIR_FLAG_FAST,      OP_TY           },
+    [PIR_OP_FMA]               = { "fma",               PIR_RES0_TY,       F_FPCON,            OP_TY           },
     [PIR_OP_FLOOR]             = { "floor",             PIR_RES0_TY,       0u,                 OP_TY           },
     [PIR_OP_CEIL]              = { "ceil",              PIR_RES0_TY,       0u,                 OP_TY           },
     [PIR_OP_FTRUNC]            = { "ftrunc",            PIR_RES0_TY,       0u,                 OP_TY           },

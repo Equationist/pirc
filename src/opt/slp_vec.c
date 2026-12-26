@@ -323,8 +323,10 @@ static bool slp_is_commutative(PirOpcode op, uint32_t flags) {
 }
 
 static uint32_t slp_vec_flags(PirOpcode op, uint32_t flags) {
-    if (op == PIR_OP_FADD || op == PIR_OP_FSUB || op == PIR_OP_FMUL ||
-        op == PIR_OP_FDIV || op == PIR_OP_FMA) {
+    if (op == PIR_OP_FADD || op == PIR_OP_FSUB || op == PIR_OP_FMUL || op == PIR_OP_FMA) {
+        return flags & (PIR_FLAG_FAST | PIR_FLAG_CONTRACT);
+    }
+    if (op == PIR_OP_FDIV) {
         return flags & PIR_FLAG_FAST;
     }
     return PIR_FLAG_NONE;
@@ -656,10 +658,12 @@ static int32_t slp_build_node(SlpCtx *ctx, const PirOperand *ops, uint32_t vf,
                 iso = false;
                 break;
             }
-            if (slp_vec_flags(ik->op, ik->flags) != shared_flags) {
+            uint32_t ik_flags = slp_vec_flags(ik->op, ik->flags);
+            if ((ik_flags & PIR_FLAG_FAST) != (shared_flags & PIR_FLAG_FAST)) {
                 iso = false;
                 break;
             }
+            shared_flags &= ik_flags;
         }
         /* For shifts, require uniform RHS across all lanes (safe on SSE2 & NEON). */
         if (iso && (i0->op == PIR_OP_SHL || i0->op == PIR_OP_SHR || i0->op == PIR_OP_SAR)) {
@@ -850,11 +854,16 @@ static int32_t slp_build_node(SlpCtx *ctx, const PirOperand *ops, uint32_t vf,
             const PirInst *ik = &ctx->fn->insts.data[lane_iids[k]];
             if ((ik->op != add_op && ik->op != sub_op) ||
                 (ik->flags & trap_flags) != 0u ||
-                ik->operand_count != 2u || !pir_type_eq(ik->ty, scalar_ty) ||
-                slp_vec_flags(ik->op, ik->flags) != shared_flags) {
+                ik->operand_count != 2u || !pir_type_eq(ik->ty, scalar_ty)) {
                 alt_ok = false;
                 break;
             }
+            uint32_t ik_flags = slp_vec_flags(ik->op, ik->flags);
+            if ((ik_flags & PIR_FLAG_FAST) != (shared_flags & PIR_FLAG_FAST)) {
+                alt_ok = false;
+                break;
+            }
+            shared_flags &= ik_flags;
             if (ik->op == sub_op) { sub_mask[k] = 1u; n_sub++; }
             else                  { sub_mask[k] = 0u; n_add++; }
         }
@@ -1042,9 +1051,13 @@ static bool slp_compute_schedule_and_cost(SlpCtx *ctx, const int32_t *root_ids, 
     uint32_t vec_work_nodes = 0u;
     bool     has_int_gather = false;
     uint32_t n_int_ext      = 0u;
+    bool     has_v2f32      = false;
 
     for (uint32_t i = 0u; i < ctx->nnodes; ++i) {
         const SlpNode *n = &ctx->nodes[i];
+        bool is_v2f32 = (n->vf == 2u && n->scalar_ty.kind == PIR_TYPE_SCALAR &&
+                         n->scalar_ty.u.scalar == PIR_SCALAR_F32);
+        if (is_v2f32) has_v2f32 = true;
         if (n->kind == SLP_NODE_SPLAT) {
             /* Runtime integer splat crosses GP->SIMD domain; immediates/floats cost 1. */
             vc_cost += (pir_type_is_int(n->scalar_ty) && n->lanes[0].kind == PIR_OPER_VAL) ? 2u : 1u;
@@ -1058,6 +1071,10 @@ static bool slp_compute_schedule_and_cost(SlpCtx *ctx, const int32_t *root_ids, 
                 }
                 vc_cost += gcost;
                 has_int_gather = true;
+            } else if (is_v2f32) {
+                /* 64-bit v2f32 packing from 2 non-contiguous scalar floats rarely beats
+                 * 2-wide superscalar FP execution; price gather accurately at 4. */
+                vc_cost += 4u;
             } else {
                 vc_cost += n->vf + 1u;
             }
@@ -1100,7 +1117,7 @@ static bool slp_compute_schedule_and_cost(SlpCtx *ctx, const int32_t *root_ids, 
             }
         } else if (n->kind == SLP_NODE_ALTOP) {
             sc_cost += n->vf;
-            vc_cost += pir_type_is_float(n->scalar_ty) ? 2u : 3u;
+            vc_cost += is_v2f32 ? 4u : (pir_type_is_float(n->scalar_ty) ? 2u : 3u);
             vec_work_nodes++;
         } else if (n->kind == SLP_NODE_PARTIAL_FNEG) {
             uint32_t nneg = 0u;
@@ -1108,9 +1125,10 @@ static bool slp_compute_schedule_and_cost(SlpCtx *ctx, const int32_t *root_ids, 
                 if (n->lane_mask[k]) nneg++;
             }
             sc_cost += nneg;
-            vc_cost += 2u; /* fneg + shuffle */
+            vc_cost += is_v2f32 ? 3u : 2u; /* fneg + shuffle */
         } else if (n->kind == SLP_NODE_SHUF) {
-            vc_cost += 1u;
+            /* Cross-lane 2-element v2f32 shuffles add serial latency vs scalar FMA. */
+            vc_cost += is_v2f32 ? 2u : 1u;
         }
 
         if (n->kind == SLP_NODE_SPLAT || n->kind == SLP_NODE_GATHER) {
@@ -1171,7 +1189,7 @@ static bool slp_compute_schedule_and_cost(SlpCtx *ctx, const int32_t *root_ids, 
                     vc_cost += ext_cost;
                     n_int_ext++;
                 } else {
-                    vc_cost += 1u;
+                    vc_cost += is_v2f32 ? 2u : 1u;
                 }
             }
         }
@@ -1182,7 +1200,8 @@ static bool slp_compute_schedule_and_cost(SlpCtx *ctx, const int32_t *root_ids, 
         vc_cost += 2u;
     }
 
-    return vec_work_nodes >= 1u && vc_cost + 1u <= sc_cost;
+    uint32_t min_gain = has_v2f32 ? 2u : 1u;
+    return vec_work_nodes >= 1u && vc_cost + min_gain <= sc_cost;
 }
 
 static PirValueId slp_emit_vec_int_cast_chain(SlpCtx *ctx, PirInstIdVec *out, PirOpcode op,
@@ -1950,7 +1969,9 @@ static bool slp_try_reduction_seeds(SlpCtx *ctx) {
                                                red_sc, red_vc, lane_ext)) {
                 continue;
             }
-            uint32_t rflags = (rk == SLP_RED_FADD) ? PIR_FLAG_FAST : PIR_FLAG_NONE;
+            uint32_t rflags = (rk == SLP_RED_FADD)
+                            ? (ins->flags & (PIR_FLAG_FAST | PIR_FLAG_CONTRACT))
+                            : PIR_FLAG_NONE;
             PirOperand dummy_ptr;
             memset(&dummy_ptr, 0, sizeof(dummy_ptr));
             return slp_commit_block(ctx, root_ids, ngroups, (uint32_t)p, lane_ext, false,

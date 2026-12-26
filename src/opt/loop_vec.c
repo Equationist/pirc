@@ -3689,10 +3689,10 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                 }
             }
         }
-        /* Veto tiny 1-or-2 vector-iteration loops over local allocas that are also accessed
-         * scalarly outside this loop: full-unroll + SROA promotes the array to scalar regs
-         * and avoids scalar<->vector STLF stalls on the stack. */
-        if (has_const_trips && const_trips <= (uint64_t)vf * 2u && const_trips <= 16u &&
+        /* Veto small constant-trip loops (<= 32 trips) over local allocas that are also
+         * accessed scalarly outside this loop: full-unroll + SROA promotes the array to
+         * scalar regs and avoids scalar<->vector STLF stalls on the stack. */
+        if (has_const_trips && const_trips <= 32u &&
             lv_has_tiny_alloca_scalar_bridge(fn, cfg, loop, body_bid, target->ptr_bytes)) {
             goto cleanup;
         }
@@ -6039,9 +6039,10 @@ static bool lv_match_single_red_acc(const PirFunction *fn, const PirTargetSpec *
         return false;
     }
 
-    /* Reassociated integer ADD must wrap (never [unsafe_s]/[unsafe_u]); bitwise ops forbid [wrap]. */
+    /* Reassociated integer ADD must wrap (never [unsafe_s]/[unsafe_u]); bitwise ops forbid [wrap].
+     * Preserve [contract] alongside [fast] on FP reductions so vector FMA contraction fires. */
     ra->red_flags = (ra->red_op == PIR_OP_ADD)  ? PIR_FLAG_NONE
-                  : (ra->red_op == PIR_OP_FADD) ? (orig_red_flags & PIR_FLAG_FAST)
+                  : (ra->red_op == PIR_OP_FADD) ? (orig_red_flags & (PIR_FLAG_FAST | PIR_FLAG_CONTRACT))
                   : PIR_FLAG_NONE;
     return true;
 }
@@ -6764,7 +6765,7 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
             if (next_split_i8)  dag_has_split_i8  = true;
             if (next_split_i16) dag_has_split_i16 = true;
         }
-        if (has_const_trips && const_trips <= (uint64_t)vf * 2u && const_trips <= 16u &&
+        if (has_const_trips && const_trips <= 32u &&
             lv_has_tiny_alloca_scalar_bridge(fn, cfg, loop, body_bid,
                                              target ? target->ptr_bytes : 8u)) {
             goto red_fail;

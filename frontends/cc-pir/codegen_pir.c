@@ -3929,41 +3929,47 @@ static PirVal gen_expr(Node *node) {
         is_bitint_mem(node->m.rhs->ty))
       error_tok(node->tok, "wide _BitInt(>64) arithmetic/comparison is not yet supported in PIR backend");
 
-    /* ISO C99 FP_CONTRACT ON: contract single-expression a*b +/- c and c +/- a*b into hardware fma.
-     * Skip on Thumb/FPv4-SP where 3-cycle destructive vfma.f32 is slower than 2-cycle vmul+vadd. */
-    if (!node->no_fp_contract && pir_tinfo.has_hw_fma &&
-        strncmp(pir_tinfo.arch, "thumb", 5) != 0 &&
+    /* ISO C99 FP_CONTRACT ON: tag single-expression a*b +/- c and c +/- a*b with [contract]
+     * so middle-end pir_opt_fma_contract performs target-aware and latency-aware contraction. */
+    if (!node->no_fp_contract &&
         (node->kind == ND_ADD || node->kind == ND_SUB) &&
         is_flonum(node->ty) && !is_complex(node->ty) &&
         (node->ty->kind == TY_FLOAT || node->ty->kind == TY_DOUBLE)) {
-      bool lhs_mul = (node->m.lhs->kind == ND_MUL && node->m.lhs->ty->kind == node->ty->kind);
-      bool rhs_mul = (!lhs_mul && node->m.rhs->kind == ND_MUL && node->m.rhs->ty->kind == node->ty->kind);
+      bool lhs_mul = (node->m.lhs->kind == ND_MUL && !node->m.lhs->no_fp_contract &&
+                      node->m.lhs->ty->kind == node->ty->kind);
+      bool rhs_mul = (node->m.rhs->kind == ND_MUL && !node->m.rhs->no_fp_contract &&
+                      node->m.rhs->ty->kind == node->ty->kind);
       if (lhs_mul || rhs_mul) {
-        PirVal a, b, cv;
+        const char *fl = opt_fast_math ? " [fast, contract]" : " [contract]";
+        PirVal clv, crv;
         if (lhs_mul) {
-          a  = gen_expr(node->m.lhs->m.lhs);
-          b  = gen_expr(node->m.lhs->m.rhs);
-          cv = gen_expr(node->m.rhs);
+          PirVal la = gen_expr(node->m.lhs->m.lhs);
+          PirVal lb = gen_expr(node->m.lhs->m.rhs);
+          ensure_open_block();
+          int lm = new_tid();
+          sb_printf(&fc->body_sb, "    %%t%d = fmul.%s %%t%d, %%t%d%s\n",
+                    lm, la.ty, la.id, lb.id, fl);
+          clv = (PirVal){lm, la.ty};
         } else {
-          cv = gen_expr(node->m.lhs);
-          a  = gen_expr(node->m.rhs->m.lhs);
-          b  = gen_expr(node->m.rhs->m.rhs);
+          clv = gen_expr(node->m.lhs);
+        }
+        if (rhs_mul) {
+          PirVal ra = gen_expr(node->m.rhs->m.lhs);
+          PirVal rb = gen_expr(node->m.rhs->m.rhs);
+          ensure_open_block();
+          int rm = new_tid();
+          sb_printf(&fc->body_sb, "    %%t%d = fmul.%s %%t%d, %%t%d%s\n",
+                    rm, ra.ty, ra.id, rb.id, fl);
+          crv = (PirVal){rm, ra.ty};
+        } else {
+          crv = gen_expr(node->m.rhs);
         }
         ensure_open_block();
-        if (node->kind == ND_SUB) {
-          int neg = new_tid();
-          if (lhs_mul) {
-            sb_printf(&fc->body_sb, "    %%t%d = fneg.%s %%t%d\n", neg, cv.ty, cv.id);
-            cv.id = neg;
-          } else {
-            sb_printf(&fc->body_sb, "    %%t%d = fneg.%s %%t%d\n", neg, a.ty, a.id);
-            a.id = neg;
-          }
-        }
+        const char *op = (node->kind == ND_ADD) ? "fadd" : "fsub";
         int r = new_tid();
-        sb_printf(&fc->body_sb, "    %%t%d = fma.%s %%t%d, %%t%d, %%t%d%s\n",
-                  r, a.ty, a.id, b.id, cv.id, opt_fast_math ? " [fast]" : "");
-        PirVal v = {r, a.ty};
+        sb_printf(&fc->body_sb, "    %%t%d = %s.%s %%t%d, %%t%d%s\n",
+                  r, op, clv.ty, clv.id, crv.id, fl);
+        PirVal v = {r, clv.ty};
         return v;
       }
     }

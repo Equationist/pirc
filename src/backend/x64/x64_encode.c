@@ -301,9 +301,55 @@ static void enc_shift_ri(X64EncCtx *ctx, uint32_t ext, uint8_t width, uint32_t d
 }
 
 static void enc_xmm_load_store(X64EncCtx *ctx, bool is_load, uint32_t reg,
-                               const X64Mem *m, uint8_t width) {
+                               const X64Mem *m, uint8_t width, uint32_t dom) {
     uint32_t idx = m->has_idx  ? m->idx  : 0u;
     uint32_t bas = m->has_base ? m->base : 0u;
+    if (width >= 16u && (dom == 1u || dom == 2u)) {
+        /* FP-domain vector load/store: dom=1 -> [v]movups (NP 0F 10/11, W0),
+         * dom=2 -> [v]movupd (66 0F 10/11, W1 on EVEX). */
+        uint8_t pp = (dom == 2u) ? 1u : 0u;
+        bool evex_w = (dom == 2u);
+        uint8_t op = is_load ? 0x10u : 0x11u;
+        if (width == 64u || reg >= 16u) {
+            uint8_t ll = (width == 64u) ? 2u : (width == 32u) ? 1u : 0u;
+            emit_evex(ctx, 1u, pp, ll, evex_w, reg, 0u, idx, bas);
+            b1(ctx, op);
+            emit_modrm_mem_scaled(ctx, reg, m, (int32_t)width);
+            return;
+        }
+        if (width == 32u || pir_x64_use_vex(ctx->base.target)) {
+            emit_vex3(ctx, 1u, pp, width == 32u, false, reg, 0u, idx, bas);
+            b1(ctx, op);
+            emit_modrm_mem(ctx, reg, m);
+            return;
+        }
+        if (dom == 2u) b1(ctx, 0x66u);
+        emit_rex_mem(ctx, false, reg, m, false);
+        b1(ctx, 0x0Fu); b1(ctx, op);
+        emit_modrm_mem(ctx, reg, m);
+        return;
+    }
+    if (width == 16u && dom == 3u) {
+        /* Integer-domain 128-bit vector load/store: [v]movdqu / vmovdqu32 (F3 0F 6F/7F). */
+        uint8_t op = is_load ? 0x6Fu : 0x7Fu;
+        if (reg >= 16u) {
+            emit_evex(ctx, 1u, 2u, 0u, false, reg, 0u, idx, bas);
+            b1(ctx, op);
+            emit_modrm_mem_scaled(ctx, reg, m, 16);
+            return;
+        }
+        if (pir_x64_use_vex(ctx->base.target)) {
+            emit_vex3(ctx, 1u, 2u, false, false, reg, 0u, idx, bas);
+            b1(ctx, op);
+            emit_modrm_mem(ctx, reg, m);
+            return;
+        }
+        b1(ctx, 0xF3u);
+        emit_rex_mem(ctx, false, reg, m, false);
+        b1(ctx, 0x0Fu); b1(ctx, op);
+        emit_modrm_mem(ctx, reg, m);
+        return;
+    }
     if (width == 64u || (width == 32u && reg >= 16u)) {
         /* VMOVDQU32 {ymm,zmm}, m (EVEX.{256,512}.F3.0F.W0 6F/7F) */
         emit_evex(ctx, 1u, 2u, width == 64u ? 2u : 1u, false, reg, 0u, idx, bas);
@@ -1124,25 +1170,25 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_X64_MOVX_RM: {
             X64Mem m = mem_op(&ins->ops[1], ins->ops[2].u.imm);
-            enc_xmm_load_store(ctx, true, rnum(ins->ops[0].u.preg), &m, w);
+            enc_xmm_load_store(ctx, true, rnum(ins->ops[0].u.preg), &m, w, ins->aux_id);
             return true;
         }
 
         case MI_X64_MOVX_RM_IDX: {
             X64Mem m = mem_bidx(ins->ops[1].u.preg, ins->ops[2].u.preg, ins->aux_width, ins->ops[3].u.imm);
-            enc_xmm_load_store(ctx, true, rnum(ins->ops[0].u.preg), &m, w);
+            enc_xmm_load_store(ctx, true, rnum(ins->ops[0].u.preg), &m, w, ins->aux_id);
             return true;
         }
 
         case MI_X64_MOVX_MR: {
             X64Mem m = mem_op(&ins->ops[1], ins->ops[2].u.imm);
-            enc_xmm_load_store(ctx, false, rnum(ins->ops[0].u.preg), &m, w);
+            enc_xmm_load_store(ctx, false, rnum(ins->ops[0].u.preg), &m, w, ins->aux_id);
             return true;
         }
 
         case MI_X64_MOVX_MR_IDX: {
             X64Mem m = mem_bidx(ins->ops[1].u.preg, ins->ops[2].u.preg, ins->aux_width, ins->ops[3].u.imm);
-            enc_xmm_load_store(ctx, false, rnum(ins->ops[0].u.preg), &m, w);
+            enc_xmm_load_store(ctx, false, rnum(ins->ops[0].u.preg), &m, w, ins->aux_id);
             return true;
         }
 
@@ -1861,6 +1907,85 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             emit_evex(ctx, 2u, 2u, 2u, false, s, 0u, 0u, d);
             b1(ctx, PMOVT_OP[kind]);
             emit_modrm_reg(ctx, s, d);
+            return true;
+        }
+
+        case MI_X64_VEXTRACTI128: {
+            uint32_t d = rnum(ins->ops[0].u.preg);
+            uint32_t s = rnum(ins->ops[1].u.preg);
+            if (d >= 16u || s >= 16u) {
+                /* EVEX.256.66.0F3A.W0 39 /r ib (vextracti32x4 xmm, ymm, imm8; MR: reg=s, rm=d) */
+                emit_evex(ctx, 3u, 1u, 1u, false, s, 0u, 0u, d);
+            } else {
+                /* VEX.256.66.0F3A.W0 39 /r ib (vextracti128 xmm, ymm, imm8; MR: reg=s, rm=d) */
+                emit_vex3(ctx, 3u, 1u, true, false, s, 0u, 0u, d);
+            }
+            b1(ctx, 0x39u);
+            emit_modrm_reg(ctx, s, d);
+            b1(ctx, (uint8_t)(ins->aux_width & 1u));
+            return true;
+        }
+
+        case MI_X64_VINSERTI128: {
+            uint32_t d  = rnum(ins->ops[0].u.preg);
+            uint32_t s1 = rnum(ins->ops[1].u.preg);
+            uint32_t s2 = rnum(ins->ops[2].u.preg);
+            if (d >= 16u || s1 >= 16u || s2 >= 16u) {
+                /* EVEX.256.66.0F3A.W0 38 /r ib (vinserti32x4 ymm, ymm, xmm, imm8; RVM) */
+                emit_evex(ctx, 3u, 1u, 1u, false, d, s1, 0u, s2);
+            } else {
+                /* VEX.256.66.0F3A.W0 38 /r ib (vinserti128 ymm, ymm, xmm, imm8; RVM) */
+                emit_vex3(ctx, 3u, 1u, true, false, d, s1, 0u, s2);
+            }
+            b1(ctx, 0x38u);
+            emit_modrm_reg(ctx, d, s2);
+            b1(ctx, (uint8_t)(ins->aux_width & 1u));
+            return true;
+        }
+
+        case MI_X64_VPINSR: {
+            uint32_t d  = rnum(ins->ops[0].u.preg);
+            uint32_t s1 = rnum(ins->ops[1].u.preg);
+            uint32_t gp = rnum(ins->ops[2].u.preg);
+            uint8_t eb  = ins->aux_lane2;
+            uint8_t mm  = (eb == 2u) ? 1u : 3u; /* 0F for vpinsrw, 0F3A for b/d/q */
+            uint8_t op  = (eb == 1u) ? 0x20u : (eb == 2u) ? 0xC4u : 0x22u;
+            bool W      = (eb == 8u);
+            if (d >= 16u || s1 >= 16u) {
+                emit_evex(ctx, mm, 1u, 0u, W, d, s1, 0u, gp);
+            } else {
+                emit_vex3(ctx, mm, 1u, false, W, d, s1, 0u, gp);
+            }
+            b1(ctx, op);
+            emit_modrm_reg(ctx, d, gp);
+            b1(ctx, ins->aux_width);
+            return true;
+        }
+
+        case MI_X64_VPBLENDD: {
+            uint32_t d  = rnum(ins->ops[0].u.preg);
+            uint32_t s1 = rnum(ins->ops[1].u.preg);
+            uint32_t s2 = rnum(ins->ops[2].u.preg);
+            if (w == 64u || d >= 16u || s1 >= 16u || s2 >= 16u) {
+                /* VPBLENDD is VEX-only; lower high-reg/512b form to mov r11d + kmovw k1 + vpblendmd. */
+                uint8_t ll = (w == 64u) ? 2u : (w == 32u) ? 1u : 0u;
+                emit_rex(ctx, false, 0u, 0u, 11u, false);
+                b1(ctx, (uint8_t)(0xB8u | (11u & 7u)));
+                b4(ctx, (uint32_t)ins->aux_width);
+                /* VEX.L0.NP.0F.W0 92 /r (kmovw k1, r11d) */
+                emit_vex3(ctx, 1u, 0u, false, false, 1u, 0u, 0u, 11u);
+                b1(ctx, 0x92u);
+                emit_modrm_reg(ctx, 1u, 11u);
+                emit_evex_k(ctx, 2u, 1u, ll, false, d, s1, 0u, s2, 1u, false, false);
+                b1(ctx, 0x64u);
+                emit_modrm_reg(ctx, d, s2);
+                return true;
+            }
+            /* VEX.{128,256}.66.0F3A.W0 02 /r ib */
+            emit_vex3(ctx, 3u, 1u, w == 32u, false, d, s1, 0u, s2);
+            b1(ctx, 0x02u);
+            emit_modrm_reg(ctx, d, s2);
+            b1(ctx, ins->aux_width);
             return true;
         }
 

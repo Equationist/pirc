@@ -165,14 +165,14 @@ typedef struct {
 #define MDISP_SCALED(hi)      { MEM_DISP_SCALED, 0,            (hi) }
 #define MDISP_AVR             { MEM_DISP_AVR,    0,            0 }
 
-#define SWCFG_U64        { 256u,    0u,   4u,   3u, 0u, 0u, SWF_UNSIGNED | SWF_I64 }
-#define SWCFG_RV64       { 256u,    0u,   6u,   3u, 8u, 0u, SWF_I64 }
-#define SWCFG_PPC64      { 256u,    0u,   4u,   3u, 0u, 0u, SWF_I64 | SWF_NO_EARGS }
+#define SWCFG_U64        { 256u, 1024u,   4u,   3u, 0u, 0u, SWF_UNSIGNED | SWF_I64 }
+#define SWCFG_RV64       { 256u, 1024u,   6u,   3u, 8u, 0u, SWF_I64 }
+#define SWCFG_PPC64      { 256u, 1024u,   4u,   3u, 0u, 0u, SWF_I64 | SWF_NO_EARGS }
 #define SWCFG_LARGE_U32  { 256u, 1025u,   4u,   3u, 0u, 0u, SWF_UNSIGNED }
-#define SWCFG_STD32      { 256u,    0u,   4u,   3u, 0u, 0u, 0u }
-#define SWCFG_THUMB2     { 256u,    0u,   4u,  10u, 0u, 0u, 0u }
-#define SWCFG_RISC32     { 128u,    0u, 128u, 128u, 0u, 0u, 0u }
-#define SWCFG_MIPS64     { 128u,    0u, 128u, 128u, 0u, 0u, SWF_I64 }
+#define SWCFG_STD32      { 256u,  512u,   4u,   3u, 0u, 0u, 0u }
+#define SWCFG_THUMB2     { 256u,  512u,   4u,  10u, 0u, 0u, 0u }
+#define SWCFG_RISC32     { 128u,  512u, 128u, 128u, 0u, 0u, 0u }
+#define SWCFG_MIPS64     { 128u, 1024u, 128u, 128u, 0u, 0u, SWF_I64 }
 #define SWCFG_AVR        { 128u,    0u,   3u,   3u, 0u, 0u, 0u }
 #define SWCFG_MSP430     { 256u,    0u,   4u,   4u, 2u, 2u, 0u }
 #define SWCFG_MCU_U128   { 128u,    0u,   4u,   4u, 2u, 2u, SWF_UNSIGNED }
@@ -3219,7 +3219,28 @@ PirSwitchPlan pir_target_plan_switch(const PirTargetSpec *target, const PirInst 
     uint32_t add = (n >= 6u) ? (uint32_t)sc->add_large : (uint32_t)sc->add_small;
     PirSwitchPlan plan = eval_jtable_bounds(inst, allow_unsigned, n, sc->max_span, mul, add);
     if (!plan.use_jtable && sc->large_span > sc->max_span) {
+        /* Medium-large opcode tables (e.g. PCRE2/SQLite/Lua/Duktape dispatchers):
+         *  - Always allow tight density (span <= 2*n + 16) up to large_span.
+         *  - On 64-bit targets: allow up to 512 entries when n >= 24 with span <= 5*n
+         *    (20% density), and up to large_span when n >= 32 with span <= 4*n.
+         *  - On 32-bit targets: allow up to large_span (e.g. 512) when n >= 20 with
+         *    span <= 4*n (25% density) to accelerate parsers/VMs without ROM bloat. */
         plan = eval_jtable_bounds(inst, allow_unsigned, n, sc->large_span, 2u, 16u);
+        if (!plan.use_jtable) {
+            if (target->ptr_bytes >= 8u) {
+                if (n >= 24u) {
+                    uint32_t med_span = (sc->large_span < 512u) ? (uint32_t)sc->large_span : 512u;
+                    if (med_span > sc->max_span) {
+                        plan = eval_jtable_bounds(inst, allow_unsigned, n, med_span, 5u, 0u);
+                    }
+                }
+                if (!plan.use_jtable && n >= 32u) {
+                    plan = eval_jtable_bounds(inst, allow_unsigned, n, sc->large_span, 4u, 0u);
+                }
+            } else if (target->ptr_bytes >= 4u && n >= 20u) {
+                plan = eval_jtable_bounds(inst, allow_unsigned, n, sc->large_span, 4u, 0u);
+            }
+        }
     }
     return plan;
 }

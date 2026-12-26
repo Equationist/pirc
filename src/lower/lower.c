@@ -1894,6 +1894,39 @@ static bool match_sibling_tail_call_block(const PirFunction *fn, const PirBlock 
     return false;
 }
 
+/* Return true if `call` passes at least one compile-time constant argument
+ * (int/float immediate, symbol/addr, or const-defined value) where inlining
+ * can specialize or fold branches in an internal callee. */
+static bool tailcall_has_const_arg(const PirFunction *fn, const PirInst *call) {
+    for (uint32_t k = 1u; k < call->operand_count; ++k) {
+        PirOperand arg = call->operands[k];
+        for (uint32_t depth = 0u; depth < 6u; ++depth) {
+            if (arg.kind == PIR_OPER_IMM_INT || arg.kind == PIR_OPER_IMM_FLOAT ||
+                arg.kind == PIR_OPER_SYM) {
+                return true;
+            }
+            if (arg.kind != PIR_OPER_VAL || arg.u.val >= fn->values.len) {
+                break;
+            }
+            PirInstId did = fn->values.data[arg.u.val].def_inst;
+            if (did == PIR_INVALID_ID || did >= fn->insts.len) {
+                break;
+            }
+            const PirInst *d = &fn->insts.data[did];
+            if (d->op == PIR_OP_CONST || d->op == PIR_OP_ADDR) {
+                return true;
+            }
+            if ((d->op == PIR_OP_COPY || d->op == PIR_OP_BITCAST ||
+                 d->op == PIR_OP_INTTOPTR) && d->operand_count == 1u) {
+                arg = d->operands[0];
+                continue;
+            }
+            break;
+        }
+    }
+    return false;
+}
+
 /* Promote eligible tail-position `call` / `call_indirect` to native `tailcall` /
  * `tailcall_indirect` at -O2+ on targets with native tailcall support (ARM64, x86-64).
  * Preserves inliner profitability (never blocks inlining of inlineable callers/callees)
@@ -2102,7 +2135,8 @@ static void pir_promote_sibling_tailcalls(PirModule *mod, const PirTargetSpec *t
             (call_counts[fi] == 0u &&
              (fn->linkage == PIR_LINK_EXPORT || fn->linkage == PIR_LINK_HIDDEN ||
               is_addr_taken[fi])) ||
-            (fn->insts.len > 128u && (fn->attrs & PIR_FATTR_INLINE) == 0u &&
+            (fn->insts.len > 128u &&
+             (fn->attrs & (PIR_FATTR_INLINE | PIR_FATTR_ALWAYS_INLINE)) == 0u &&
              !(fn->linkage == PIR_LINK_INTERNAL && call_counts[fi] == 1u && !is_addr_taken[fi]));
         if (!caller_non_inlinable) continue;
 
@@ -2206,7 +2240,13 @@ static void pir_promote_sibling_tailcalls(PirModule *mod, const PirTargetSpec *t
                     continue;
                 }
 
-                /* Preserve inlining of inlineable callees into `fn`. */
+                /* Preserve inlining of inlineable callees (explicit inline / always_inline
+                 * or internal callees passed compile-time constant arguments) into `fn`.
+                 * Self-tailcalls and mutual-recursion cycles are always allowed. */
+                bool callee_has_inl_attr =
+                    ((cfn->attrs & (PIR_FATTR_INLINE | PIR_FATTR_ALWAYS_INLINE)) != 0u);
+                bool callee_const_spec =
+                    (cfn->linkage == PIR_LINK_INTERNAL && tailcall_has_const_arg(fn, call));
                 bool callee_non_inlinable =
                     (!cfn->is_defined) ||
                     ((cfn->attrs & PIR_FATTR_NOINLINE) != 0u) ||
@@ -2214,7 +2254,7 @@ static void pir_promote_sibling_tailcalls(PirModule *mod, const PirTargetSpec *t
                     in_scc_cycle[cid] ||
                     (cid == fi) ||
                     (call->sig_id != PIR_INVALID_ID) ||
-                    (cfn->insts.len > 128u && (cfn->attrs & PIR_FATTR_INLINE) == 0u &&
+                    (cfn->insts.len > 128u && !callee_has_inl_attr && !callee_const_spec &&
                      !(cfn->linkage == PIR_LINK_INTERNAL && call_counts[cid] == 1u &&
                        !is_addr_taken[cid]));
                 if (!callee_non_inlinable) continue;

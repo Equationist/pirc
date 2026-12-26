@@ -259,7 +259,8 @@ typedef enum {
     PIR_FLAG_INBOUNDS = 1u << 8, /* ptr_add inbounds provenance */
     PIR_FLAG_VOLATILE = 1u << 9, /* load/store/mem* volatile */
     PIR_FLAG_NOUNWIND = 1u << 10,/* call-site nounwind */
-    PIR_FLAG_NONZERO  = 1u << 11 /* clz/ctz nonzero input */
+    PIR_FLAG_NONZERO  = 1u << 11,/* clz/ctz nonzero input */
+    PIR_FLAG_CONTRACT = 1u << 12 /* float FMA contraction permitted */
 } PirSemFlags;
 
 typedef enum {
@@ -1322,7 +1323,7 @@ typedef struct {
 #define PIR_OP_COUNT        ((uint32_t)PIR_OP_UNREACHABLE + 1u)
 #define PIR_MEM_ORDER_COUNT ((uint32_t)PIR_ORDER_SEQ_CST + 1u)
 #define PIR_RMW_OP_COUNT    ((uint32_t)PIR_RMW_MAX_U + 1u)
-#define PIR_SEM_FLAG_COUNT  12u
+#define PIR_SEM_FLAG_COUNT  13u
 #define PIR_FUNC_ATTR_COUNT 10u
 
 extern const PirVecInfo  PIR_VEC_INFO[PIR_VEC_COUNT];

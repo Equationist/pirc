@@ -286,6 +286,7 @@ static inline bool pir_x86_can_skip_over_for_load(const MInst *mid, const MInst 
         case MI_X64_MINPS:  case MI_X64_MAXPS:
         case MI_X64_MINPD:  case MI_X64_MAXPD:
         case MI_X64_PBLENDVB:
+        case MI_X64_VEXTRACTI128: case MI_X64_VINSERTI128: case MI_X64_VPINSR:
         case MI_X64_PSLLW_I: case MI_X64_PSLLD_I: case MI_X64_PSLLQ_I:
         case MI_X64_PSRLW_I: case MI_X64_PSRLD_I: case MI_X64_PSRLQ_I:
         case MI_X64_PSRAW_I: case MI_X64_PSRAD_I:
@@ -298,6 +299,16 @@ static inline bool pir_x86_can_skip_over_for_load(const MInst *mid, const MInst 
         case MI_X64_FP_RM: case MI_X64_FP_RM_IDX:
         case MI_X64_VFMADD213_RM: case MI_X64_VFMADD213_RM_IDX:
             break;
+
+        case MI_X64_VPBLENDD: {
+            if (mid->width == 64u) return false;
+            for (uint8_t m = 0u; m < mid->op_count; ++m) {
+                if (mid->ops[m].kind == MOP_PREG && x64_reg_num(mid->ops[m].u.preg) >= 16u) {
+                    return false;
+                }
+            }
+            break;
+        }
 
         /* Non-overlapping stack-slot store when `ld` is also a stack-slot load off the same base. */
         case MI_X64_MOV_MR: case MI_X64_MOV_MI: case MI_X64_MOVX_MR: {

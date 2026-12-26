@@ -240,7 +240,7 @@ static bool enc_ldr_str_imm(A64EncCtx *ctx, bool is_load, MPReg reg, MPReg base,
 
 static void enc_ldr_str_reg(A64EncCtx *ctx, bool is_load, MPReg reg, MPReg base,
                             MPReg idx, uint8_t width, bool is_signed,
-                            uint8_t shift_amt, bool use_sxtw) {
+                            uint8_t shift_amt, uint8_t ext_mode) {
     bool is_fp  = a64_is_fp_preg(reg);
     uint32_t rt = is_fp ? fp_num(reg) : gp_num(reg);
     uint32_t rn = gp_num(base);
@@ -248,7 +248,9 @@ static void enc_ldr_str_reg(A64EncCtx *ctx, bool is_load, MPReg reg, MPReg base,
     uint32_t size = 0u, opc = 0u;
     a64_ldst_fields(is_load, is_fp, width, is_signed, &size, &opc);
     uint32_t vbit   = is_fp ? 1u : 0u;
-    uint32_t option = use_sxtw ? 6u : 3u; /* 110=SXTW, 011=LSL(UXTX) */
+    uint32_t option = (ext_mode == 1u) ? 6u /* 110=SXTW */
+                    : (ext_mode == 2u) ? 2u /* 010=UXTW */
+                                       : 3u;/* 011=LSL(UXTX) */
     uint32_t sbit   = (shift_amt > 0u) ? 1u : 0u;
     emit32(ctx, (size << 30u) | 0x38200800u | (vbit << 26u) | (opc << 22u)
               | (rm << 16u) | (option << 13u) | (sbit << 12u) | (rn << 5u) | rt);
@@ -366,7 +368,7 @@ static uint32_t neon_imm4_lane(MVecArr a, uint32_t lane) {
 /* ---- Declarative Opcode Encoding Tables ---- */
 
 static uint32_t a64_neon_base(MOpcode op) {
-    static const uint32_t TBL[MI_A64_VUQSUB - MI_A64_VADD + 1u] = {
+    static const uint32_t TBL[MI_A64_VEXT - MI_A64_VADD + 1u] = {
         /* 3-reg integer: (u << 29) | 0x0E200400 | (opc << 11) */
         [MI_A64_VADD - MI_A64_VADD]    = 0x0E208400u,
         [MI_A64_VSUB - MI_A64_VADD]    = 0x2E208400u,
@@ -401,6 +403,10 @@ static uint32_t a64_neon_base(MOpcode op) {
         [MI_A64_VFCVTZU - MI_A64_VADD] = 0x2EA1B800u,
         [MI_A64_VMLA - MI_A64_VADD]    = 0x0E209400u,
         [MI_A64_VUQSUB - MI_A64_VADD]  = 0x2E202C00u,
+        [MI_A64_VSMIN - MI_A64_VADD]   = 0x0E206C00u,
+        [MI_A64_VSMAX - MI_A64_VADD]   = 0x0E206400u,
+        [MI_A64_VUMIN - MI_A64_VADD]   = 0x2E206C00u,
+        [MI_A64_VUMAX - MI_A64_VADD]   = 0x2E206400u,
     };
     return TBL[(unsigned)op - MI_A64_VADD];
 }
@@ -671,6 +677,12 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_A64_CMP_RR: {
             MPReg n = ins->ops[0].u.preg;
             MPReg m = ins->ops[1].u.preg;
+            if (ins->aux_id == 1u) {
+                /* ANDS xzr/wzr, rn, rm (TST rn, rm) */
+                emit32(ctx, (sf << 31u) | (3u << 29u) | 0x0A000000u
+                          | (gp_num(m) << 16u) | (gp_num(n) << 5u) | 31u);
+                return true;
+            }
             if (n == A64_SP) {
                 enc_addsub_ext(ctx, sf, true, true, 31u, 31u, gp_num(m), sf ? 3u : 2u, 0u);
             } else {
@@ -680,6 +692,17 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_A64_CMP_RI:
+            if (ins->aux_id == 1u) {
+                uint32_t n = 0u, immr = 0u, imms = 0u;
+                if (!a64_encode_bitmask_imm((uint64_t)ins->ops[1].u.imm, sf ? 64u : 32u, &n, &immr, &imms)) {
+                    return false;
+                }
+                /* ANDS xzr/wzr, rn, #imm (TST rn, #imm) */
+                emit32(ctx, (sf << 31u) | (3u << 29u) | 0x12000000u
+                          | (n << 22u) | (immr << 16u) | (imms << 10u)
+                          | (gp_num(ins->ops[0].u.preg) << 5u) | 31u);
+                return true;
+            }
             enc_addsub_imm(ctx, sf, true, true, 31u, gp_num(ins->ops[0].u.preg),
                            ins->ops[1].u.imm);
             return true;
@@ -745,7 +768,7 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_A64_STR_REG:
             enc_ldr_str_reg(ctx, ins->op == MI_A64_LDR_REG,
                             ins->ops[0].u.preg, ins->ops[1].u.preg, ins->ops[2].u.preg,
-                            ins->width, ins->is_signed, ins->aux_width, ins->aux_lane2 == 1u);
+                            ins->width, ins->is_signed, ins->aux_width, ins->aux_lane2);
             return true;
 
         case MI_A64_LDP:
@@ -802,7 +825,7 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 uint64_t p1 = a64_pos(ctx);
                 emit32(ctx, 0xB9400000u | (16u << 5u) | 16u); /* ldr w16, [x16, :lo12:_tls_index] */
                 enc_ldr_str_imm(ctx, true, A64_GP(17u), A64_GP(18u), 88, 8u, false); /* ldr x17, [x18, #88] */
-                enc_ldr_str_reg(ctx, true, A64_GP(16u), A64_GP(17u), A64_GP(16u), 8u, false, 3u, false); /* ldr x16, [x17, x16, lsl #3] */
+                enc_ldr_str_reg(ctx, true, A64_GP(16u), A64_GP(17u), A64_GP(16u), 8u, false, 3u, 0u); /* ldr x16, [x17, x16, lsl #3] */
                 uint64_t p2 = a64_pos(ctx);
                 emit32(ctx, 0x91400000u | (16u << 5u) | 16u); /* add x16, x16, :secrel_hi12:sym (lsl #12) */
                 uint64_t p3 = a64_pos(ctx);
@@ -1061,14 +1084,38 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         /* ---- NEON SIMD ---- */
 
         case MI_A64_VADD: case MI_A64_VSUB: case MI_A64_VMUL: case MI_A64_VUQSUB:
+        case MI_A64_VSMIN: case MI_A64_VSMAX: case MI_A64_VUMIN: case MI_A64_VUMAX:
         case MI_A64_VCMEQ: case MI_A64_VCMGT: case MI_A64_VCMGE:
         case MI_A64_VCMHI: case MI_A64_VCMHS:
         case MI_A64_VSHL_S: case MI_A64_VSHL_U: {
             uint32_t q = 0u, sz = 0u;
             neon_arr_bits(ins->arr, &q, &sz);
+            if ((ins->op == MI_A64_VSMIN || ins->op == MI_A64_VSMAX ||
+                 ins->op == MI_A64_VUMIN || ins->op == MI_A64_VUMAX) && sz == 3u) {
+                return false;
+            }
             emit32(ctx, a64_neon_base(ins->op) | (q << 30u) | (sz << 22u)
                       | (fp_num(ins->ops[2].u.preg) << 16u)
                       | (fp_num(ins->ops[1].u.preg) << 5u) | fp_num(ins->ops[0].u.preg));
+            return true;
+        }
+
+        case MI_A64_VREV64: {
+            uint32_t q = 0u, sz = 0u;
+            neon_arr_bits(ins->arr, &q, &sz);
+            if (sz == 3u) return false;
+            emit32(ctx, 0x0E200800u | (q << 30u) | (sz << 22u)
+                      | (fp_num(ins->ops[1].u.preg) << 5u) | fp_num(ins->ops[0].u.preg));
+            return true;
+        }
+
+        case MI_A64_VEXT: {
+            uint32_t rd   = fp_num(ins->ops[0].u.preg);
+            uint32_t rn   = fp_num(ins->ops[1].u.preg);
+            uint32_t rm   = fp_num(ins->ops[2].u.preg);
+            uint32_t q    = (ins->width == 8u) ? 0u : 1u;
+            uint32_t imm4 = (uint32_t)ins->aux_width & (q ? 0xFu : 0x7u);
+            emit32(ctx, 0x2E000000u | (q << 30u) | (rm << 16u) | (imm4 << 11u) | (rn << 5u) | rd);
             return true;
         }
 
@@ -1233,10 +1280,16 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             emit32(ctx, 0x0E205800u | (fp_num(ins->ops[1].u.preg) << 5u) | fp_num(ins->ops[0].u.preg));
             return true;
 
-        case MI_A64_VADDV:
-            /* ADDV Bd, Vn.8B: 0x0E31B800 */
-            emit32(ctx, 0x0E31B800u | (fp_num(ins->ops[1].u.preg) << 5u) | fp_num(ins->ops[0].u.preg));
+        case MI_A64_VADDV: {
+            /* ADDV <V><d>, <Vn>.<T>: 0x0E31B800 | (Q<<30) | (size<<22) | (Rn<<5) | Rd */
+            MVecArr a = (ins->arr == MARR_NONE) ? MARR_8B : ins->arr;
+            uint32_t q = 0u, sz = 0u;
+            neon_arr_bits(a, &q, &sz);
+            if (sz == 3u || (sz == 2u && q == 0u)) return false;
+            emit32(ctx, 0x0E31B800u | (q << 30u) | (sz << 22u)
+                      | (fp_num(ins->ops[1].u.preg) << 5u) | fp_num(ins->ops[0].u.preg));
             return true;
+        }
 
         case MI_VEC_CVT: {
             static const uint32_t VEC_CVT_BASE[] = {

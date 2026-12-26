@@ -64,7 +64,7 @@ static void a64_emit_sym(FILE *out, const PirTargetSpec *target, const char *nam
 }
 
 static const char *a64_op_mnem(MOpcode op) {
-    static const char *const TBL[MI_A64_VUQSUB - MI_A64_MOVZ + 1u] = {
+    static const char *const TBL[MI_A64_VEXT - MI_A64_MOVZ + 1u] = {
         [MI_A64_ADCS - MI_A64_MOVZ]    = "adcs",   [MI_A64_SBCS - MI_A64_MOVZ]    = "sbcs",
         [MI_A64_ADC - MI_A64_MOVZ]     = "adc",    [MI_A64_SBC - MI_A64_MOVZ]     = "sbc",
         [MI_A64_ADD_RR - MI_A64_MOVZ]  = "add",    [MI_A64_ADDS_RR - MI_A64_MOVZ] = "adds",
@@ -110,8 +110,11 @@ static const char *a64_op_mnem(MOpcode op) {
         [MI_A64_VSCVTF - MI_A64_MOVZ]  = "scvtf",  [MI_A64_VUCVTF - MI_A64_MOVZ]  = "ucvtf",
         [MI_A64_VFCVTZS - MI_A64_MOVZ] = "fcvtzs", [MI_A64_VFCVTZU - MI_A64_MOVZ] = "fcvtzu",
         [MI_A64_VUQSUB - MI_A64_MOVZ]  = "uqsub",
+        [MI_A64_VSMIN - MI_A64_MOVZ]   = "smin",   [MI_A64_VSMAX - MI_A64_MOVZ]   = "smax",
+        [MI_A64_VUMIN - MI_A64_MOVZ]   = "umin",   [MI_A64_VUMAX - MI_A64_MOVZ]   = "umax",
+        [MI_A64_VREV64 - MI_A64_MOVZ]  = "rev64",  [MI_A64_VEXT - MI_A64_MOVZ]    = "ext",
     };
-    return ((unsigned)op >= MI_A64_MOVZ && (unsigned)op <= MI_A64_VUQSUB)
+    return ((unsigned)op >= MI_A64_MOVZ && (unsigned)op <= MI_A64_VEXT)
            ? TBL[(unsigned)op - MI_A64_MOVZ] : "";
 }
 
@@ -464,10 +467,18 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_A64_CMP_RR:
             fmt_gp(r0, sizeof(r0), ins->ops[0].u.preg, ins->width);
             fmt_gp(r1, sizeof(r1), ins->ops[1].u.preg, ins->width);
-            fprintf(out, "\tcmp %s, %s\n", r0, r1);
+            fprintf(out, "\t%s %s, %s\n", ins->aux_id == 1u ? "tst" : "cmp", r0, r1);
             return;
 
         case MI_A64_CMP_RI: {
+            if (ins->aux_id == 1u) {
+                uint64_t imm = (ins->width <= 4u)
+                             ? ((uint64_t)ins->ops[1].u.imm & 0xFFFFFFFFULL)
+                             : (uint64_t)ins->ops[1].u.imm;
+                fmt_gp(r0, sizeof(r0), ins->ops[0].u.preg, ins->width);
+                fprintf(out, "\ttst %s, #0x%" PRIx64 "\n", r0, imm);
+                return;
+            }
             int64_t imm = ins->ops[1].u.imm;
             bool is_cmn = (imm < 0);
             uint64_t u = is_cmn ? (0u - (uint64_t)imm) : (uint64_t)imm;
@@ -539,19 +550,21 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             if (a64_is_fp_preg(d)) fmt_fp(r0, sizeof(r0), d, ins->width);
             else fmt_gp_zr(r0, sizeof(r0), d, ins->width <= 4u ? 4u : 8u);
             fmt_gp(r1, sizeof(r1), ins->ops[1].u.preg, 8u);
-            bool use_sxtw = (ins->aux_lane2 == 1u);
-            fmt_gp(r2, sizeof(r2), ins->ops[2].u.preg, use_sxtw ? 4u : 8u);
+            uint8_t ext_mode = ins->aux_lane2; /* 0=lsl x, 1=sxtw w, 2=uxtw w */
+            bool is_w_idx = (ext_mode == 1u || ext_mode == 2u);
+            fmt_gp(r2, sizeof(r2), ins->ops[2].u.preg, is_w_idx ? 4u : 8u);
             const char *m = is_ld
                 ? (a64_is_fp_preg(d) ? "ldr"
                    : (ins->is_signed
                       ? (ins->width == 1u ? "ldrsb" : ins->width == 2u ? "ldrsh" : "ldr")
                       : (ins->width == 1u ? "ldrb" : ins->width == 2u ? "ldrh" : "ldr")))
                 : (a64_is_fp_preg(d) ? "str" : (ins->width == 1u ? "strb" : ins->width == 2u ? "strh" : "str"));
-            if (use_sxtw) {
+            if (is_w_idx) {
+                const char *ext_s = (ext_mode == 1u) ? "sxtw" : "uxtw";
                 if (ins->aux_width == 0u) {
-                    fprintf(out, "\t%s %s, [%s, %s, sxtw]\n", m, r0, r1, r2);
+                    fprintf(out, "\t%s %s, [%s, %s, %s]\n", m, r0, r1, r2, ext_s);
                 } else {
-                    fprintf(out, "\t%s %s, [%s, %s, sxtw #%u]\n", m, r0, r1, r2, (unsigned)ins->aux_width);
+                    fprintf(out, "\t%s %s, [%s, %s, %s #%u]\n", m, r0, r1, r2, ext_s, (unsigned)ins->aux_width);
                 }
             } else if (ins->aux_width == 0u) {
                 fprintf(out, "\t%s %s, [%s, %s]\n", m, r0, r1, r2);
@@ -839,6 +852,7 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         /* NEON SIMD */
         case MI_A64_VADD:  case MI_A64_VSUB:  case MI_A64_VMUL:  case MI_A64_VMLA:  case MI_A64_VUQSUB:
+        case MI_A64_VSMIN: case MI_A64_VSMAX: case MI_A64_VUMIN: case MI_A64_VUMAX:
         case MI_A64_VAND:  case MI_A64_VORR:  case MI_A64_VEOR:  case MI_A64_VBIT:
         case MI_A64_VFADD: case MI_A64_VFSUB: case MI_A64_VFMUL: case MI_A64_VFMLA: case MI_A64_VFDIV:
         case MI_A64_VCMEQ: case MI_A64_VCMGT: case MI_A64_VCMGE: case MI_A64_VCMHI: case MI_A64_VCMHS:
@@ -884,11 +898,22 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_A64_VMVN: case MI_A64_VFNEG: case MI_A64_VFABS: case MI_A64_VNEG: case MI_A64_VABS:
-        case MI_A64_VSCVTF: case MI_A64_VUCVTF: case MI_A64_VFCVTZS: case MI_A64_VFCVTZU: {
+        case MI_A64_VSCVTF: case MI_A64_VUCVTF: case MI_A64_VFCVTZS: case MI_A64_VFCVTZU:
+        case MI_A64_VREV64: {
             const char *a = arr_str(ins->arr);
             fmt_v(r0, sizeof(r0), ins->ops[0].u.preg);
             fmt_v(r1, sizeof(r1), ins->ops[1].u.preg);
             fprintf(out, "\t%s %s.%s, %s.%s\n", a64_op_mnem(ins->op), r0, a, r1, a);
+            return;
+        }
+
+        case MI_A64_VEXT: {
+            const char *ba = (ins->width == 8u) ? "8b" : "16b";
+            fmt_v(r0, sizeof(r0), ins->ops[0].u.preg);
+            fmt_v(r1, sizeof(r1), ins->ops[1].u.preg);
+            fmt_v(r2, sizeof(r2), ins->ops[2].u.preg);
+            fprintf(out, "\text %s.%s, %s.%s, %s.%s, #%u\n",
+                    r0, ba, r1, ba, r2, ba, (unsigned)ins->aux_width);
             return;
         }
 
@@ -944,11 +969,15 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             fprintf(out, "\tcnt %s.8b, %s.8b\n", r0, r1);
             return;
 
-        case MI_A64_VADDV:
-            fmt_fp(r0, sizeof(r0), ins->ops[0].u.preg, 1u);
+        case MI_A64_VADDV: {
+            MVecArr a = (ins->arr == MARR_NONE) ? MARR_8B : ins->arr;
+            uint8_t ew = (a == MARR_4H || a == MARR_8H) ? 2u
+                       : (a == MARR_4S)                 ? 4u : 1u;
+            fmt_fp(r0, sizeof(r0), ins->ops[0].u.preg, ew);
             fmt_v(r1, sizeof(r1), ins->ops[1].u.preg);
-            fprintf(out, "\taddv %s, %s.8b\n", r0, r1);
+            fprintf(out, "\taddv %s, %s.%s\n", r0, r1, arr_str(a));
             return;
+        }
 
         case MI_VEC_CVT: {
             static const struct { const char *m, *da, *sa; } CVTS[] = {

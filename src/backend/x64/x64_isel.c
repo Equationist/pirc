@@ -2287,8 +2287,192 @@ static bool try_emit_x64_vec_trunc(X64ISelCtx *c, MVReg dst0, MVReg src,
     return false;
 }
 
+static uint32_t x64_movx_domain(PirType ty) {
+    if (ty.kind != PIR_TYPE_VECTOR || pir_vec_bits(ty.u.vec) < 128u) return 0u;
+    PirScalarType el = pir_vec_elem_scalar(ty.u.vec);
+    if (el == PIR_SCALAR_F32) return 1u;
+    if (el == PIR_SCALAR_F64) return 2u;
+    return 3u;
+}
+
 static uint8_t pack_perm4(const uint8_t p[4]) {
     return (uint8_t)(p[0] | (p[1] << 2u) | (p[2] << 4u) | (p[3] << 6u));
+}
+
+/* Match an in-place 32-bit/64-bit blend of two vectors (128-bit or 256-bit) -> single vpblendd. */
+static bool try_emit_x64_vpblendd(X64ISelCtx *c, MVReg dst0, MVReg va, MVReg vb_r,
+                                  const uint8_t *mask, uint32_t lanes,
+                                  uint8_t eb, uint8_t vb, uint32_t loc) {
+    if ((vb != 16u && vb != 32u) || c->target->caps.max_simd_bits < 256u) return false;
+    uint8_t imm = 0u;
+    if (eb == 8u) {
+        for (uint32_t q = 0u; q < lanes; ++q) {
+            if (mask[q] == q) {
+                /* select from va (bits 00) */
+            } else if (mask[q] == lanes + q) {
+                imm = (uint8_t)(imm | (3u << (2u * q)));
+            } else {
+                return false;
+            }
+        }
+    } else if (eb == 1u || eb == 2u || eb == 4u) {
+        uint32_t nd  = (uint32_t)vb / 4u;
+        uint32_t epd = 4u / (uint32_t)eb;
+        for (uint32_t d = 0u; d < nd; ++d) {
+            uint32_t base_l = d * epd;
+            bool from_a = true, from_b = true;
+            for (uint32_t s = 0u; s < epd; ++s) {
+                if (mask[base_l + s] != base_l + s)         from_a = false;
+                if (mask[base_l + s] != lanes + base_l + s) from_b = false;
+            }
+            if (from_b) {
+                imm = (uint8_t)(imm | (1u << d));
+            } else if (!from_a) {
+                return false;
+            }
+        }
+    } else {
+        return false;
+    }
+    MInst bl = minst_make_3(MI_X64_VPBLENDD, vb, loc,
+                            mop_vreg_def(dst0), mop_vreg_use(va), mop_vreg_use(vb_r));
+    bl.aux_width = imm;
+    emit(c, bl);
+    return true;
+}
+
+static void emit_x64_shufps(X64ISelCtx *c, uint8_t vb, MVReg dst, MVReg s0, MVReg s1,
+                            uint8_t imm, uint32_t loc) {
+    if (pir_x64_use_vex(c->target) || vb >= 32u) {
+        MInst sh = minst_make_3(MI_X64_SHUFPS, vb, loc,
+                                mop_vreg_def(dst), mop_vreg_use(s0), mop_vreg_use(s1));
+        sh.aux_width = imm;
+        emit(c, sh);
+        return;
+    }
+    emit_copy(c, dst, s0, vb, loc);
+    MInst sh = minst_make_2(MI_X64_SHUFPS, vb, loc,
+                            mop_vreg_defuse(dst), mop_vreg_use(s1));
+    sh.aux_width = imm;
+    emit(c, sh);
+}
+
+static void emit_x64_vec2(X64ISelCtx *c, MOpcode op, uint8_t vb, MVReg dst,
+                          MVReg s0, MVReg s1, uint32_t loc) {
+    if (pir_x64_use_vex(c->target) || vb >= 32u) {
+        emit(c, minst_make_3(op, vb, loc,
+                             mop_vreg_def(dst), mop_vreg_use(s0), mop_vreg_use(s1)));
+        return;
+    }
+    emit_copy(c, dst, s0, vb, loc);
+    emit(c, minst_make_2(op, vb, loc, mop_vreg_defuse(dst), mop_vreg_use(s1)));
+}
+
+/* General 128-bit 4x32-bit shuffle of (va, vb_r) with m[0..3] in 0..7 (1-2 insns, zero stack). */
+static void emit_x64_128_shuf4x32(X64ISelCtx *c, MVReg dst0, MVReg va, MVReg vb_r,
+                                  const uint8_t m[4], uint32_t loc) {
+    uint32_t na = 0u;
+    for (uint32_t l = 0u; l < 4u; ++l) {
+        if (m[l] < 4u) na++;
+    }
+    if (na == 4u || na == 0u) {
+        MVReg sv = (na == 4u) ? va : vb_r;
+        uint8_t off = (na == 4u) ? 0u : 4u;
+        bool ident = (m[0] == off && m[1] == off + 1u && m[2] == off + 2u && m[3] == off + 3u);
+        if (ident) {
+            emit_copy(c, dst0, sv, 16u, loc);
+            return;
+        }
+        uint8_t p4[4] = {
+            (uint8_t)((m[0] - off) & 3u), (uint8_t)((m[1] - off) & 3u),
+            (uint8_t)((m[2] - off) & 3u), (uint8_t)((m[3] - off) & 3u)
+        };
+        MInst sh = minst_make_2(MI_X64_PSHUFD, 16u, loc, mop_vreg_def(dst0), mop_vreg_use(sv));
+        sh.aux_width = pack_perm4(p4);
+        emit(c, sh);
+        return;
+    }
+    if (try_emit_x64_vpblendd(c, dst0, va, vb_r, m, 4u, 4u, 16u, loc)) {
+        return;
+    }
+    bool lo_a = (m[0] < 4u && m[1] < 4u && m[2] >= 4u && m[3] >= 4u);
+    bool lo_b = (m[0] >= 4u && m[1] >= 4u && m[2] < 4u && m[3] < 4u);
+    if (lo_a || lo_b) {
+        MVReg s0 = lo_a ? va : vb_r;
+        MVReg s1 = lo_a ? vb_r : va;
+        uint8_t imm = (uint8_t)((m[0] & 3u) | ((m[1] & 3u) << 2u) |
+                                ((m[2] & 3u) << 4u) | ((m[3] & 3u) << 6u));
+        emit_x64_shufps(c, 16u, dst0, s0, s1, imm, loc);
+        return;
+    }
+    if (m[0] == 0u && m[1] == 4u && m[2] == 1u && m[3] == 5u) {
+        emit_x64_vec2(c, MI_X64_UNPCKLPS, 16u, dst0, va, vb_r, loc);
+        return;
+    }
+    if (m[0] == 4u && m[1] == 0u && m[2] == 5u && m[3] == 1u) {
+        emit_x64_vec2(c, MI_X64_UNPCKLPS, 16u, dst0, vb_r, va, loc);
+        return;
+    }
+    if (m[0] == 2u && m[1] == 6u && m[2] == 3u && m[3] == 7u) {
+        emit_x64_vec2(c, MI_X64_UNPCKHPS, 16u, dst0, va, vb_r, loc);
+        return;
+    }
+    if (m[0] == 6u && m[1] == 2u && m[2] == 7u && m[3] == 3u) {
+        emit_x64_vec2(c, MI_X64_UNPCKHPS, 16u, dst0, vb_r, va, loc);
+        return;
+    }
+    if (na == 2u) {
+        uint8_t a_l[2] = { 0u, 0u }, b_l[2] = { 0u, 0u }, perm[4] = { 0u, 0u, 0u, 0u };
+        uint32_t ai = 0u, bi = 0u;
+        for (uint32_t l = 0u; l < 4u; ++l) {
+            if (m[l] < 4u) {
+                perm[l] = (uint8_t)ai;
+                a_l[ai++] = (uint8_t)(m[l] & 3u);
+            } else {
+                perm[l] = (uint8_t)(2u + bi);
+                b_l[bi++] = (uint8_t)(m[l] & 3u);
+            }
+        }
+        MVReg t = new_fp(c, 16u);
+        uint8_t simm = (uint8_t)(a_l[0] | (a_l[1] << 2u) | (b_l[0] << 4u) | (b_l[1] << 6u));
+        emit_x64_shufps(c, 16u, t, va, vb_r, simm, loc);
+        MInst ps = minst_make_2(MI_X64_PSHUFD, 16u, loc, mop_vreg_def(dst0), mop_vreg_use(t));
+        ps.aux_width = pack_perm4(perm);
+        emit(c, ps);
+        return;
+    }
+    /* na == 1u || na == 3u */
+    bool maj_a = (na == 3u);
+    MVReg s_maj = maj_a ? va : vb_r;
+    MVReg s_min = maj_a ? vb_r : va;
+    uint32_t k_min = 0u;
+    for (uint32_t l = 0u; l < 4u; ++l) {
+        if ((maj_a && m[l] >= 4u) || (!maj_a && m[l] < 4u)) {
+            k_min = l;
+            break;
+        }
+    }
+    uint32_t k_pair = k_min ^ 1u;
+    uint8_t l_min  = (uint8_t)(m[k_min] & 3u);
+    uint8_t l_pair = (uint8_t)(m[k_pair] & 3u);
+    MVReg t = new_fp(c, 16u);
+    uint8_t imm1 = (uint8_t)(l_pair | (l_pair << 2u) | (l_min << 4u) | (l_min << 6u));
+    emit_x64_shufps(c, 16u, t, s_maj, s_min, imm1, loc);
+    if (k_min < 2u) {
+        unsigned p0 = (k_min == 0u) ? 2u : 0u;
+        unsigned p1 = (k_min == 0u) ? 0u : 2u;
+        uint8_t imm2 = (uint8_t)(p0 | (p1 << 2u) |
+                                 (((unsigned)m[2] & 3u) << 4u) |
+                                 (((unsigned)m[3] & 3u) << 6u));
+        emit_x64_shufps(c, 16u, dst0, t, s_maj, imm2, loc);
+    } else {
+        unsigned p2 = (k_min == 2u) ? 2u : 0u;
+        unsigned p3 = (k_min == 2u) ? 0u : 2u;
+        uint8_t imm2 = (uint8_t)(((unsigned)m[0] & 3u) |
+                                 (((unsigned)m[1] & 3u) << 2u) |
+                                 (p2 << 4u) | (p3 << 6u));
+        emit_x64_shufps(c, 16u, dst0, s_maj, t, imm2, loc);
+    }
 }
 
 /* Match a shuffle mask that permutes `n_chunks` (<=4) contiguous `chunk_bytes`-sized
@@ -2329,103 +2513,343 @@ static bool try_emit_x64_wide_shuffle(X64ISelCtx *c, MVReg dst0, MVReg va, MVReg
         else                  all_b = false;
     }
     if (!all_a && !all_b) {
-        /* 2-source 256-bit (AVX2) register-only shuffles: uzp1/uzp2, zip1/zip2, and
-         * even/odd alternating lane blends (used by stride-2 loop_vec & 256-bit SLP). */
-        if (vb == 32u && (eb == 4u || eb == 8u)) {
-            uint32_t half = lanes >> 1u;
-            bool uzp1_ab = true, uzp1_ba = true, uzp2_ab = true, uzp2_ba = true;
-            bool zip1_ab = true, zip1_ba = true, zip2_ab = true, zip2_ba = true;
-            bool alt_ab  = true, alt_ba  = true;
-            for (uint32_t l = 0u; l < lanes; ++l) {
-                uint8_t m = mask[l];
-                uint32_t u1  = 2u * l;
-                uint32_t u1s = (u1 < lanes) ? (lanes + u1) : (u1 - lanes);
-                uint32_t u2  = 2u * l + 1u;
-                uint32_t u2s = (u2 < lanes) ? (lanes + u2) : (u2 - lanes);
-                uint32_t k   = l >> 1u;
-                uint32_t z1  = ((l & 1u) == 0u) ? k : (lanes + k);
-                uint32_t z1s = ((l & 1u) == 0u) ? (lanes + k) : k;
-                uint32_t z2  = ((l & 1u) == 0u) ? (half + k) : (lanes + half + k);
-                uint32_t z2s = ((l & 1u) == 0u) ? (lanes + half + k) : (half + k);
-                uint32_t a1  = ((l & 1u) == 0u) ? l : (lanes + l);
-                uint32_t a2  = ((l & 1u) == 0u) ? (lanes + l) : l;
-                if (m != u1)  uzp1_ab = false;
-                if (m != u1s) uzp1_ba = false;
-                if (m != u2)  uzp2_ab = false;
-                if (m != u2s) uzp2_ba = false;
-                if (m != z1)  zip1_ab = false;
-                if (m != z1s) zip1_ba = false;
-                if (m != z2)  zip2_ab = false;
-                if (m != z2s) zip2_ba = false;
-                if (m != a1)  alt_ab  = false;
-                if (m != a2)  alt_ba  = false;
-            }
-            if (uzp1_ab || uzp1_ba || uzp2_ab || uzp2_ba) {
-                bool is_odd = (uzp2_ab || uzp2_ba);
-                bool swap   = (uzp1_ba || uzp2_ba);
-                MVReg sa = swap ? vb_r : va;
-                MVReg sb = swap ? va   : vb_r;
-                MVReg t0 = new_fp(c, 32u);
-                emit_copy(c, t0, sa, 32u, loc);
-                if (eb == 4u) {
-                    MInst sh = minst_make_2(MI_X64_SHUFPS, 32u, loc,
-                                            mop_vreg_defuse(t0), mop_vreg_use(sb));
-                    sh.aux_width = is_odd ? 0xDDu : 0x88u;
-                    emit(c, sh);
-                } else {
-                    emit(c, minst_make_2(is_odd ? MI_X64_PUNPCKHQDQ : MI_X64_PUNPCKLQDQ, 32u, loc,
-                                         mop_vreg_defuse(t0), mop_vreg_use(sb)));
-                }
-                MInst pq = minst_make_2(MI_X64_VPERMQ, 32u, loc,
-                                        mop_vreg_def(dst0), mop_vreg_use(t0));
-                pq.aux_width = 0xD8u; /* [0, 2, 1, 3] */
-                emit(c, pq);
+        /* 2-source 256-bit (AVX2) register-only shuffles:
+         *  1. In-lane 32b/64b blend -> single vpblendd (all element widths)
+         *  2. 128-bit half selection/concat -> single vperm2i128 (all element widths)
+         *  3. uzp1/uzp2, zip1/zip2 (eb=2/4/8)
+         *  4. All 2-source v4i64/v4f64 (vpunpckl/hqdq or vpermq + vpblendd)
+         *  5. In-lane & 2-half-per-output 2-source v8i32/v8f32 (vunpck/vshufps/vpshufd+vpblendd/vextracti128+vinserti128)
+         *  6. In-lane v16i16/v32i8 punpck */
+        if (vb == 32u && c->target->caps.max_simd_bits >= 256u) {
+            /* 1. Single-instruction vpblendd for in-place 32b/64b blends (all eb). */
+            if (try_emit_x64_vpblendd(c, dst0, va, vb_r, mask, lanes, eb, 32u, loc)) {
                 return true;
             }
-            if (zip1_ab || zip1_ba || zip2_ab || zip2_ba) {
-                bool is_hi = (zip2_ab || zip2_ba);
-                bool swap  = (zip1_ba || zip2_ba);
-                MVReg sa = swap ? vb_r : va;
-                MVReg sb = swap ? va   : vb_r;
-                MVReg t0 = new_fp(c, 32u);
-                MVReg t1 = new_fp(c, 32u);
-                emit_copy(c, t0, sa, 32u, loc);
-                emit_copy(c, t1, sa, 32u, loc);
-                MOpcode lo_op = (eb == 4u) ? MI_X64_UNPCKLPS : MI_X64_PUNPCKLQDQ;
-                MOpcode hi_op = (eb == 4u) ? MI_X64_UNPCKHPS : MI_X64_PUNPCKHQDQ;
-                emit(c, minst_make_2(lo_op, 32u, loc, mop_vreg_defuse(t0), mop_vreg_use(sb)));
-                emit(c, minst_make_2(hi_op, 32u, loc, mop_vreg_defuse(t1), mop_vreg_use(sb)));
+            /* 2. Whole 128-bit half selection/concat -> single vperm2i128 (all eb). */
+            uint32_t hl = lanes >> 1u;
+            uint8_t sel[2] = { 0xFFu, 0xFFu };
+            for (uint32_t h = 0u; h < 2u; ++h) {
+                for (uint8_t cand = 0u; cand < 4u; ++cand) {
+                    uint32_t cbase = (cand < 2u) ? ((uint32_t)cand * hl)
+                                                 : (lanes + (uint32_t)(cand - 2u) * hl);
+                    bool ok_h = true;
+                    for (uint32_t l = 0u; l < hl; ++l) {
+                        if (mask[h * hl + l] != cbase + l) { ok_h = false; break; }
+                    }
+                    if (ok_h) { sel[h] = cand; break; }
+                }
+            }
+            if (sel[0] != 0xFFu && sel[1] != 0xFFu) {
                 MInst vp = minst_make_3(MI_X64_VPERM2I128, 32u, loc,
-                                        mop_vreg_def(dst0), mop_vreg_use(t0), mop_vreg_use(t1));
-                vp.aux_width = is_hi ? 0x31u : 0x20u;
+                                        mop_vreg_def(dst0), mop_vreg_use(va), mop_vreg_use(vb_r));
+                vp.aux_width = (uint8_t)(sel[0] | (sel[1] << 4u));
                 emit(c, vp);
                 return true;
             }
-            if (alt_ab || alt_ba) {
-                MVReg sa = alt_ba ? vb_r : va;
-                MVReg sb = alt_ba ? va   : vb_r;
-                if (eb == 8u) {
-                    /* [a0, b1 | a2, b3] via single vshufps ymm, sa, sb, 0xE4 */
+            /* 3. uzp1/uzp2 and zip1/zip2 (eb == 2, 4, 8). */
+            if (eb == 2u || eb == 4u || eb == 8u) {
+                bool uzp1_ab = (eb >= 4u), uzp1_ba = (eb >= 4u);
+                bool uzp2_ab = (eb >= 4u), uzp2_ba = (eb >= 4u);
+                bool zip1_ab = true, zip1_ba = true, zip2_ab = true, zip2_ba = true;
+                for (uint32_t l = 0u; l < lanes; ++l) {
+                    uint8_t m = mask[l];
+                    if (eb >= 4u) {
+                        uint32_t u1  = 2u * l;
+                        uint32_t u1s = (u1 < lanes) ? (lanes + u1) : (u1 - lanes);
+                        uint32_t u2  = 2u * l + 1u;
+                        uint32_t u2s = (u2 < lanes) ? (lanes + u2) : (u2 - lanes);
+                        if (m != u1)  uzp1_ab = false;
+                        if (m != u1s) uzp1_ba = false;
+                        if (m != u2)  uzp2_ab = false;
+                        if (m != u2s) uzp2_ba = false;
+                    }
+                    uint32_t k   = l >> 1u;
+                    uint32_t z1  = ((l & 1u) == 0u) ? k : (lanes + k);
+                    uint32_t z1s = ((l & 1u) == 0u) ? (lanes + k) : k;
+                    uint32_t z2  = ((l & 1u) == 0u) ? (hl + k) : (lanes + hl + k);
+                    uint32_t z2s = ((l & 1u) == 0u) ? (lanes + hl + k) : (hl + k);
+                    if (m != z1)  zip1_ab = false;
+                    if (m != z1s) zip1_ba = false;
+                    if (m != z2)  zip2_ab = false;
+                    if (m != z2s) zip2_ba = false;
+                }
+                if (uzp1_ab || uzp1_ba || uzp2_ab || uzp2_ba) {
+                    bool is_odd = (uzp2_ab || uzp2_ba);
+                    bool swap   = (uzp1_ba || uzp2_ba);
+                    MVReg sa = swap ? vb_r : va;
+                    MVReg sb = swap ? va   : vb_r;
                     MVReg t0 = new_fp(c, 32u);
-                    emit_copy(c, t0, sa, 32u, loc);
-                    MInst sh = minst_make_2(MI_X64_SHUFPS, 32u, loc,
-                                            mop_vreg_defuse(t0), mop_vreg_use(sb));
-                    sh.aux_width = 0xE4u;
-                    emit(c, sh);
-                    emit_copy(c, dst0, t0, 32u, loc);
-                    return true;
-                } else {
-                    /* [a0, b1, a2, b3 | a4, b5, a6, b7] via vshufps 0xD8 + vpshufd 0xD8 */
-                    MVReg t0 = new_fp(c, 32u);
-                    emit_copy(c, t0, sa, 32u, loc);
-                    MInst sh = minst_make_2(MI_X64_SHUFPS, 32u, loc,
-                                            mop_vreg_defuse(t0), mop_vreg_use(sb));
-                    sh.aux_width = 0xD8u;
-                    emit(c, sh);
-                    MInst pd = minst_make_2(MI_X64_PSHUFD, 32u, loc,
+                    if (eb == 4u) {
+                        emit_x64_shufps(c, 32u, t0, sa, sb, is_odd ? 0xDDu : 0x88u, loc);
+                    } else {
+                        emit_x64_vec2(c, is_odd ? MI_X64_PUNPCKHQDQ : MI_X64_PUNPCKLQDQ,
+                                      32u, t0, sa, sb, loc);
+                    }
+                    MInst pq = minst_make_2(MI_X64_VPERMQ, 32u, loc,
                                             mop_vreg_def(dst0), mop_vreg_use(t0));
-                    pd.aux_width = 0xD8u;
-                    emit(c, pd);
+                    pq.aux_width = 0xD8u; /* [0, 2, 1, 3] */
+                    emit(c, pq);
+                    return true;
+                }
+                if (zip1_ab || zip1_ba || zip2_ab || zip2_ba) {
+                    bool is_hi = (zip2_ab || zip2_ba);
+                    bool swap  = (zip1_ba || zip2_ba);
+                    MVReg sa = swap ? vb_r : va;
+                    MVReg sb = swap ? va   : vb_r;
+                    MVReg t0 = new_fp(c, 32u);
+                    MVReg t1 = new_fp(c, 32u);
+                    MOpcode lo_op = (eb == 2u) ? MI_X64_PUNPCKLWD
+                                  : (eb == 4u) ? MI_X64_UNPCKLPS : MI_X64_PUNPCKLQDQ;
+                    MOpcode hi_op = (eb == 2u) ? MI_X64_PUNPCKHWD
+                                  : (eb == 4u) ? MI_X64_UNPCKHPS : MI_X64_PUNPCKHQDQ;
+                    emit_x64_vec2(c, lo_op, 32u, t0, sa, sb, loc);
+                    emit_x64_vec2(c, hi_op, 32u, t1, sa, sb, loc);
+                    MInst vp = minst_make_3(MI_X64_VPERM2I128, 32u, loc,
+                                            mop_vreg_def(dst0), mop_vreg_use(t0), mop_vreg_use(t1));
+                    vp.aux_width = is_hi ? 0x31u : 0x20u;
+                    emit(c, vp);
+                    return true;
+                }
+            }
+            /* 4. ALL 2-source v4i64 / v4f64 (eb == 8u, lanes == 4u):
+             *    1 insn for in-lane punpckl/hqdq, else <= 3 insns via vpermq + vpblendd. */
+            if (eb == 8u && lanes == 4u) {
+                if (mask[0] == 0u && mask[1] == 4u && mask[2] == 2u && mask[3] == 6u) {
+                    emit_x64_vec2(c, MI_X64_PUNPCKLQDQ, 32u, dst0, va, vb_r, loc);
+                    return true;
+                }
+                if (mask[0] == 4u && mask[1] == 0u && mask[2] == 6u && mask[3] == 2u) {
+                    emit_x64_vec2(c, MI_X64_PUNPCKLQDQ, 32u, dst0, vb_r, va, loc);
+                    return true;
+                }
+                if (mask[0] == 1u && mask[1] == 5u && mask[2] == 3u && mask[3] == 7u) {
+                    emit_x64_vec2(c, MI_X64_PUNPCKHQDQ, 32u, dst0, va, vb_r, loc);
+                    return true;
+                }
+                if (mask[0] == 5u && mask[1] == 1u && mask[2] == 7u && mask[3] == 3u) {
+                    emit_x64_vec2(c, MI_X64_PUNPCKHQDQ, 32u, dst0, vb_r, va, loc);
+                    return true;
+                }
+                uint8_t pa_p[4] = { 0u, 1u, 2u, 3u };
+                uint8_t pb_p[4] = { 0u, 1u, 2u, 3u };
+                bool need_pa = false, need_pb = false;
+                uint8_t bmask = 0u;
+                for (uint32_t q = 0u; q < 4u; ++q) {
+                    uint8_t mq = mask[q];
+                    if (mq < 4u) {
+                        pa_p[q] = mq;
+                        if (mq != q) need_pa = true;
+                    } else {
+                        uint8_t bm = (uint8_t)(mq - 4u);
+                        pb_p[q] = bm;
+                        if (bm != q) need_pb = true;
+                        bmask = (uint8_t)(bmask | (3u << (2u * q)));
+                    }
+                }
+                MVReg sa = va, sb = vb_r;
+                if (need_pa) {
+                    sa = new_fp(c, 32u);
+                    MInst pq = minst_make_2(MI_X64_VPERMQ, 32u, loc, mop_vreg_def(sa), mop_vreg_use(va));
+                    pq.aux_width = pack_perm4(pa_p);
+                    emit(c, pq);
+                }
+                if (need_pb) {
+                    sb = new_fp(c, 32u);
+                    MInst pq = minst_make_2(MI_X64_VPERMQ, 32u, loc, mop_vreg_def(sb), mop_vreg_use(vb_r));
+                    pq.aux_width = pack_perm4(pb_p);
+                    emit(c, pq);
+                }
+                MInst bl = minst_make_3(MI_X64_VPBLENDD, 32u, loc,
+                                        mop_vreg_def(dst0), mop_vreg_use(sa), mop_vreg_use(sb));
+                bl.aux_width = bmask;
+                emit(c, bl);
+                return true;
+            }
+            /* 5. 2-source v8i32 / v8f32 (eb == 4u, lanes == 8u). */
+            if (eb == 4u && lanes == 8u) {
+                bool in_lane = true;
+                uint8_t lo4[4], hi4[4];
+                for (uint32_t l = 0u; l < 4u; ++l) {
+                    uint8_t ml = mask[l];
+                    uint8_t mh = mask[4u + l];
+                    if (ml < 4u)                      lo4[l] = ml;
+                    else if (ml >= 8u && ml < 12u)    lo4[l] = (uint8_t)(ml - 4u);
+                    else                              { in_lane = false; break; }
+                    if (mh >= 4u && mh < 8u)          hi4[l] = (uint8_t)(mh - 4u);
+                    else if (mh >= 12u && mh < 16u)   hi4[l] = (uint8_t)(mh - 8u);
+                    else                              { in_lane = false; break; }
+                }
+                if (in_lane) {
+                    bool same_halves = (lo4[0] == hi4[0] && lo4[1] == hi4[1] &&
+                                        lo4[2] == hi4[2] && lo4[3] == hi4[3]);
+                    if (same_halves) {
+                        if (lo4[0] == 0u && lo4[1] == 4u && lo4[2] == 1u && lo4[3] == 5u) {
+                            emit_x64_vec2(c, MI_X64_UNPCKLPS, 32u, dst0, va, vb_r, loc);
+                            return true;
+                        }
+                        if (lo4[0] == 4u && lo4[1] == 0u && lo4[2] == 5u && lo4[3] == 1u) {
+                            emit_x64_vec2(c, MI_X64_UNPCKLPS, 32u, dst0, vb_r, va, loc);
+                            return true;
+                        }
+                        if (lo4[0] == 2u && lo4[1] == 6u && lo4[2] == 3u && lo4[3] == 7u) {
+                            emit_x64_vec2(c, MI_X64_UNPCKHPS, 32u, dst0, va, vb_r, loc);
+                            return true;
+                        }
+                        if (lo4[0] == 6u && lo4[1] == 2u && lo4[2] == 7u && lo4[3] == 3u) {
+                            emit_x64_vec2(c, MI_X64_UNPCKHPS, 32u, dst0, vb_r, va, loc);
+                            return true;
+                        }
+                        bool lo_a = (lo4[0] < 4u && lo4[1] < 4u && lo4[2] >= 4u && lo4[3] >= 4u);
+                        bool lo_b = (lo4[0] >= 4u && lo4[1] >= 4u && lo4[2] < 4u && lo4[3] < 4u);
+                        if (lo_a || lo_b) {
+                            MVReg s0 = lo_a ? va : vb_r;
+                            MVReg s1 = lo_a ? vb_r : va;
+                            uint8_t imm = (uint8_t)((lo4[0] & 3u) | ((lo4[1] & 3u) << 2u) |
+                                                    ((lo4[2] & 3u) << 4u) | ((lo4[3] & 3u) << 6u));
+                            emit_x64_shufps(c, 32u, dst0, s0, s1, imm, loc);
+                            return true;
+                        }
+                    }
+                    /* Per-source uniform vpshufd + vpblendd (2-3 insns). */
+                    uint8_t pa_p[4] = { 0u, 1u, 2u, 3u };
+                    uint8_t pb_p[4] = { 0u, 1u, 2u, 3u };
+                    bool has_a[4] = { false, false, false, false };
+                    bool has_b[4] = { false, false, false, false };
+                    bool ok_unif = true, need_pa = false, need_pb = false;
+                    uint8_t bmask = 0u;
+                    for (uint32_t h = 0u; h < 2u && ok_unif; ++h) {
+                        const uint8_t *hm = (h == 0u) ? lo4 : hi4;
+                        for (uint32_t l = 0u; l < 4u; ++l) {
+                            if (hm[l] < 4u) {
+                                if (has_a[l] && pa_p[l] != hm[l]) { ok_unif = false; break; }
+                                has_a[l] = true;
+                                pa_p[l] = hm[l];
+                                if (hm[l] != l) need_pa = true;
+                            } else {
+                                uint8_t bm = (uint8_t)(hm[l] - 4u);
+                                if (has_b[l] && pb_p[l] != bm) { ok_unif = false; break; }
+                                has_b[l] = true;
+                                pb_p[l] = bm;
+                                if (bm != l) need_pb = true;
+                                bmask = (uint8_t)(bmask | (1u << (h * 4u + l)));
+                            }
+                        }
+                    }
+                    if (ok_unif) {
+                        MVReg sa = va, sb = vb_r;
+                        if (need_pa) {
+                            sa = new_fp(c, 32u);
+                            MInst pd = minst_make_2(MI_X64_PSHUFD, 32u, loc,
+                                                    mop_vreg_def(sa), mop_vreg_use(va));
+                            pd.aux_width = pack_perm4(pa_p);
+                            emit(c, pd);
+                        }
+                        if (need_pb) {
+                            sb = new_fp(c, 32u);
+                            MInst pd = minst_make_2(MI_X64_PSHUFD, 32u, loc,
+                                                    mop_vreg_def(sb), mop_vreg_use(vb_r));
+                            pd.aux_width = pack_perm4(pb_p);
+                            emit(c, pd);
+                        }
+                        MInst bl = minst_make_3(MI_X64_VPBLENDD, 32u, loc,
+                                                mop_vreg_def(dst0), mop_vreg_use(sa), mop_vreg_use(sb));
+                        bl.aux_width = bmask;
+                        emit(c, bl);
+                        return true;
+                    }
+                }
+                /* General 2-source v8i32/v8f32 where each output 128-bit half draws from <= 2
+                 * of the 4 source 128-bit halves {a_lo, a_hi, b_lo, b_hi} (zero stack spills!). */
+                uint8_t h_srcs[2][2] = { { 0xFFu, 0xFFu }, { 0xFFu, 0xFFu } };
+                uint32_t h_cnt[2] = { 0u, 0u };
+                uint8_t remap[2][4];
+                bool ok_2h = true;
+                for (uint32_t h = 0u; h < 2u && ok_2h; ++h) {
+                    for (uint32_t l = 0u; l < 4u; ++l) {
+                        uint8_t ml = mask[h * 4u + l];
+                        uint8_t sh_id = (uint8_t)(ml >> 2u); /* 0=a_lo, 1=a_hi, 2=b_lo, 3=b_hi */
+                        uint8_t sub_l = (uint8_t)(ml & 3u);
+                        uint32_t slot = 0u;
+                        while (slot < h_cnt[h] && h_srcs[h][slot] != sh_id) slot++;
+                        if (slot == h_cnt[h]) {
+                            if (h_cnt[h] >= 2u) { ok_2h = false; break; }
+                            h_srcs[h][h_cnt[h]++] = sh_id;
+                        }
+                        remap[h][l] = (uint8_t)(slot * 4u + sub_l);
+                    }
+                }
+                if (ok_2h) {
+                    MVReg halves[4] = { va, MVREG_NONE, vb_r, MVREG_NONE };
+                    for (uint32_t h = 0u; h < 2u; ++h) {
+                        for (uint32_t si = 0u; si < h_cnt[h]; ++si) {
+                            uint8_t sh_id = h_srcs[h][si];
+                            if ((sh_id == 1u || sh_id == 3u) && halves[sh_id] == MVREG_NONE) {
+                                MVReg ex_r = new_fp(c, 16u);
+                                MInst ex = minst_make_2(MI_X64_VEXTRACTI128, 32u, loc,
+                                                        mop_vreg_def(ex_r),
+                                                        mop_vreg_use(sh_id == 1u ? va : vb_r));
+                                ex.aux_width = 1u;
+                                emit(c, ex);
+                                halves[sh_id] = ex_r;
+                            }
+                        }
+                    }
+                    MVReg lo_r = new_fp(c, 16u), hi_r = new_fp(c, 16u);
+                    MVReg lo_s0 = halves[h_srcs[0][0]];
+                    MVReg lo_s1 = (h_cnt[0] > 1u) ? halves[h_srcs[0][1]] : lo_s0;
+                    MVReg hi_s0 = halves[h_srcs[1][0]];
+                    MVReg hi_s1 = (h_cnt[1] > 1u) ? halves[h_srcs[1][1]] : hi_s0;
+                    emit_x64_128_shuf4x32(c, lo_r, lo_s0, lo_s1, remap[0], loc);
+                    emit_x64_128_shuf4x32(c, hi_r, hi_s0, hi_s1, remap[1], loc);
+                    MInst ins128 = minst_make_3(MI_X64_VINSERTI128, 32u, loc,
+                                                mop_vreg_def(dst0), mop_vreg_use(lo_r),
+                                                mop_vreg_use(hi_r));
+                    ins128.aux_width = 1u;
+                    emit(c, ins128);
+                    return true;
+                }
+            }
+            /* 6. In-128b-lane punpck for v16i16 (eb=2) and v32i8 (eb=1). */
+            if (eb == 2u && lanes == 16u) {
+                bool l_ab = true, l_ba = true, h_ab = true, h_ba = true;
+                for (uint32_t h = 0u; h < 2u; ++h) {
+                    uint32_t hb = h * 8u;
+                    for (uint32_t l = 0u; l < 8u; ++l) {
+                        uint8_t ml = mask[hb + l];
+                        uint32_t k = l >> 1u;
+                        uint32_t e_la = ((l & 1u) == 0u) ? (hb + k) : (16u + hb + k);
+                        uint32_t e_lb = ((l & 1u) == 0u) ? (16u + hb + k) : (hb + k);
+                        uint32_t e_ha = ((l & 1u) == 0u) ? (hb + 4u + k) : (16u + hb + 4u + k);
+                        uint32_t e_hb = ((l & 1u) == 0u) ? (16u + hb + 4u + k) : (hb + 4u + k);
+                        if (ml != e_la) l_ab = false;
+                        if (ml != e_lb) l_ba = false;
+                        if (ml != e_ha) h_ab = false;
+                        if (ml != e_hb) h_ba = false;
+                    }
+                }
+                if (l_ab || l_ba || h_ab || h_ba) {
+                    MOpcode op = (l_ab || l_ba) ? MI_X64_PUNPCKLWD : MI_X64_PUNPCKHWD;
+                    bool swap = (l_ba || h_ba);
+                    emit_x64_vec2(c, op, 32u, dst0, swap ? vb_r : va, swap ? va : vb_r, loc);
+                    return true;
+                }
+            }
+            if (eb == 1u && lanes == 32u) {
+                bool l_ab = true, l_ba = true;
+                for (uint32_t h = 0u; h < 2u; ++h) {
+                    uint32_t hb = h * 16u;
+                    for (uint32_t l = 0u; l < 16u; ++l) {
+                        uint8_t ml = mask[hb + l];
+                        uint32_t k = l >> 1u;
+                        uint32_t e_la = ((l & 1u) == 0u) ? (hb + k) : (32u + hb + k);
+                        uint32_t e_lb = ((l & 1u) == 0u) ? (32u + hb + k) : (hb + k);
+                        if (ml != e_la) l_ab = false;
+                        if (ml != e_lb) l_ba = false;
+                    }
+                }
+                if (l_ab || l_ba) {
+                    emit_x64_vec2(c, MI_X64_PUNPCKLBW, 32u, dst0,
+                                  l_ba ? vb_r : va, l_ba ? va : vb_r, loc);
                     return true;
                 }
             }
@@ -2497,6 +2921,47 @@ static bool try_emit_x64_wide_shuffle(X64ISelCtx *c, MVReg dst0, MVReg va, MVReg
         }
         return true;
     }
+    /* 5. Arbitrary single-source 256-bit v8i32/v8f32 (zero stack spills):
+     *    2 insns (vperm2i128 + vpshufd) if halves are uniform, else vextracti128 + 2x128b + vinserti128. */
+    if (vb == 32u && eb == 4u && lanes == 8u && c->target->caps.max_simd_bits >= 256u) {
+        uint8_t m8[8];
+        for (uint32_t l = 0u; l < 8u; ++l) {
+            m8[l] = (uint8_t)((uint32_t)mask[l] - base_off);
+        }
+        uint8_t h0 = (uint8_t)(m8[0] >> 2u), h1 = (uint8_t)(m8[4] >> 2u);
+        bool lo_one = ((m8[1] >> 2u) == h0 && (m8[2] >> 2u) == h0 && (m8[3] >> 2u) == h0);
+        bool hi_one = ((m8[5] >> 2u) == h1 && (m8[6] >> 2u) == h1 && (m8[7] >> 2u) == h1);
+        if (lo_one && hi_one &&
+            (m8[0] & 3u) == (m8[4] & 3u) && (m8[1] & 3u) == (m8[5] & 3u) &&
+            (m8[2] & 3u) == (m8[6] & 3u) && (m8[3] & 3u) == (m8[7] & 3u)) {
+            MVReg t = new_fp(c, 32u);
+            MInst vp = minst_make_3(MI_X64_VPERM2I128, 32u, loc,
+                                    mop_vreg_def(t), mop_vreg_use(src_v), mop_vreg_use(src_v));
+            vp.aux_width = (uint8_t)(h0 | (h1 << 4u));
+            emit(c, vp);
+            uint8_t dp[4] = {
+                (uint8_t)(m8[0] & 3u), (uint8_t)(m8[1] & 3u),
+                (uint8_t)(m8[2] & 3u), (uint8_t)(m8[3] & 3u)
+            };
+            MInst pd = minst_make_2(MI_X64_PSHUFD, 32u, loc, mop_vreg_def(dst0), mop_vreg_use(t));
+            pd.aux_width = pack_perm4(dp);
+            emit(c, pd);
+            return true;
+        }
+        MVReg hi_v = new_fp(c, 16u);
+        MInst ex = minst_make_2(MI_X64_VEXTRACTI128, 32u, loc,
+                                mop_vreg_def(hi_v), mop_vreg_use(src_v));
+        ex.aux_width = 1u;
+        emit(c, ex);
+        MVReg lo_r = new_fp(c, 16u), hi_r = new_fp(c, 16u);
+        emit_x64_128_shuf4x32(c, lo_r, src_v, hi_v, &m8[0], loc);
+        emit_x64_128_shuf4x32(c, hi_r, src_v, hi_v, &m8[4], loc);
+        MInst ins128 = minst_make_3(MI_X64_VINSERTI128, 32u, loc,
+                                    mop_vreg_def(dst0), mop_vreg_use(lo_r), mop_vreg_use(hi_r));
+        ins128.aux_width = 1u;
+        emit(c, ins128);
+        return true;
+    }
     return false;
 }
 
@@ -2520,6 +2985,54 @@ static void emit_vec_lane_extract(X64ISelCtx *c, MVReg dst, MVReg vec, PirVecTyp
             MInst zx = minst_make_2(MI_X64_MOVZX, 4u, loc, mop_vreg_def(dst), mop_vreg_use(raw));
             zx.aux_width = eb;
             emit(c, zx);
+            return;
+        }
+    }
+    /* AVX2 256-bit register-only lane extract via vextracti128 + 128-bit lane extract. */
+    if (vb == 32u && c->target->caps.max_simd_bits >= 256u) {
+        uint32_t half_elems = 16u / (uint32_t)eb;
+        uint8_t hi = (lane >= half_elems) ? 1u : 0u;
+        uint32_t sub_lane = lane % half_elems;
+        if (eb == 4u || eb == 8u || sub_lane == 0u) {
+            MVReg half_v = vec;
+            if (hi == 1u) {
+                half_v = new_fp(c, 16u);
+                MInst ex = minst_make_2(MI_X64_VEXTRACTI128, 32u, loc,
+                                        mop_vreg_def(half_v), mop_vreg_use(vec));
+                ex.aux_width = 1u;
+                emit(c, ex);
+            }
+            if (sub_lane == 0u) {
+                if (pir_scalar_is_float(el)) {
+                    emit_copy(c, dst, half_v, eb, loc);
+                } else if (eb == 4u || eb == 8u) {
+                    emit(c, minst_make_2(MI_X64_MOV_X2G, eb, loc,
+                                         mop_vreg_def(dst), mop_vreg_use(half_v)));
+                } else {
+                    MVReg raw = new_gp(c, 4u);
+                    emit(c, minst_make_2(MI_X64_MOV_X2G, 4u, loc,
+                                         mop_vreg_def(raw), mop_vreg_use(half_v)));
+                    MInst zx = minst_make_2(MI_X64_MOVZX, 4u, loc,
+                                            mop_vreg_def(dst), mop_vreg_use(raw));
+                    zx.aux_width = eb;
+                    emit(c, zx);
+                }
+                return;
+            }
+            uint8_t imm = (eb == 8u) ? 0x4Eu : (uint8_t)sub_lane;
+            if (pir_scalar_is_float(el)) {
+                MInst sh = minst_make_2(MI_X64_PSHUFD, 16u, loc,
+                                        mop_vreg_def(dst), mop_vreg_use(half_v));
+                sh.aux_width = imm;
+                emit(c, sh);
+                return;
+            }
+            MVReg tmp = new_fp(c, 16u);
+            MInst sh = minst_make_2(MI_X64_PSHUFD, 16u, loc,
+                                    mop_vreg_def(tmp), mop_vreg_use(half_v));
+            sh.aux_width = imm;
+            emit(c, sh);
+            emit(c, minst_make_2(MI_X64_MOV_X2G, eb, loc, mop_vreg_def(dst), mop_vreg_use(tmp)));
             return;
         }
     }
@@ -2551,6 +3064,62 @@ static void emit_vec_lane_insert(X64ISelCtx *c, MVReg dst, MVReg base_vec, MVReg
     PirScalarType el = pir_vec_elem_scalar(vt);
     uint8_t eb = pir_type_mem_bytes(pir_type_scalar(el));
     uint8_t vb = (uint8_t)(pir_vec_bits(vt) / 8u);
+    /* AVX2 256-bit register-only lane insert: vextracti128 + vpinsr{b,w,d,q} + vinserti128
+     * (eliminates 32B stack bounce & STLF stalls for ALL element types!). */
+    if (vb == 32u && c->target->caps.max_simd_bits >= 256u &&
+        (eb == 1u || eb == 2u || eb == 4u || eb == 8u) && lane < (32u / (uint32_t)eb)) {
+        uint32_t half_elems = 16u / (uint32_t)eb;
+        uint8_t hi = (lane >= half_elems) ? 1u : 0u;
+        uint8_t sub_lane = (uint8_t)(lane % half_elems);
+        MVReg half_in = base_vec;
+        if (hi == 1u) {
+            half_in = new_fp(c, 16u);
+            MInst ex = minst_make_2(MI_X64_VEXTRACTI128, 32u, loc,
+                                    mop_vreg_def(half_in), mop_vreg_use(base_vec));
+            ex.aux_width = 1u;
+            emit(c, ex);
+        }
+        MVReg gp_val = scalar;
+        if (pir_scalar_is_float(el)) {
+            gp_val = new_gp(c, eb);
+            emit(c, minst_make_2(MI_X64_MOV_X2G, eb, loc,
+                                 mop_vreg_def(gp_val), mop_vreg_use(scalar)));
+        }
+        MVReg half_out = new_fp(c, 16u);
+        MInst pin = minst_make_3(MI_X64_VPINSR, 16u, loc,
+                                 mop_vreg_def(half_out), mop_vreg_use(half_in),
+                                 mop_vreg_use(gp_val));
+        pin.aux_width = sub_lane;
+        pin.aux_lane2 = eb;
+        emit(c, pin);
+        MInst ins128 = minst_make_3(MI_X64_VINSERTI128, 32u, loc,
+                                    mop_vreg_def(dst), mop_vreg_use(base_vec),
+                                    mop_vreg_use(half_out));
+        ins128.aux_width = hi;
+        emit(c, ins128);
+        return;
+    }
+    /* VEX/AVX 64/128-bit single-instruction vpinsr{b,w,d,q} (zero stack traffic for i8/i16/i32/i64/f32/f64). */
+    if ((vb == 8u || vb == 16u) && pir_x64_use_vex(c->target) &&
+        (eb == 1u || eb == 2u || eb == 4u || eb == 8u) && lane < ((uint32_t)vb / (uint32_t)eb)) {
+        if (eb == 8u && lane == 1u && pir_scalar_is_float(el)) {
+            emit_x64_vec2(c, MI_X64_PUNPCKLQDQ, 16u, dst, base_vec, scalar, loc);
+            return;
+        }
+        MVReg gp_val = scalar;
+        if (pir_scalar_is_float(el)) {
+            gp_val = new_gp(c, eb);
+            emit(c, minst_make_2(MI_X64_MOV_X2G, eb, loc,
+                                 mop_vreg_def(gp_val), mop_vreg_use(scalar)));
+        }
+        MInst pin = minst_make_3(MI_X64_VPINSR, 16u, loc,
+                                 mop_vreg_def(dst), mop_vreg_use(base_vec),
+                                 mop_vreg_use(gp_val));
+        pin.aux_width = (uint8_t)lane;
+        pin.aux_lane2 = eb;
+        emit(c, pin);
+        return;
+    }
     /* Pure SSE2 register-to-register insert for 32/64-bit lanes in 64/128-bit vectors
      * (eliminates stack bounce + store-forwarding stalls!). */
     if ((vb == 8u || vb == 16u) && ((eb == 4u && lane < 4u) || (eb == 8u && lane < 2u))) {
@@ -4196,6 +4765,8 @@ static bool x64_minst_preserves_cf(const MInst *ins) {
         case MI_X64_SARX: case MI_X64_RORX:
         case MI_X64_ROUNDSS: case MI_X64_ROUNDSD:
         case MI_X64_VPOPCNT:
+        case MI_X64_VEXTRACTI128: case MI_X64_VINSERTI128:
+        case MI_X64_VPINSR: case MI_X64_VPBLENDD:
             return true;
         case MI_X64_MOV_RI:
             return ins->aux_id == 0u && ins->ops[1].u.imm != 0;
@@ -6456,122 +7027,15 @@ static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                     emit(c, ps);
                     return true;
                 }
-                /* 2-source 4x32-bit deinterleave/interleave/blend -> shufps / unpcklps / unpckhps */
+                /* AVX2 128-bit in-place 32b/64b blend -> single vpblendd (all eb). */
+                if (!all_a && !all_b && vb == 16u &&
+                    try_emit_x64_vpblendd(c, dst0, va, vb_r, inst->shuffle_mask, lanes, eb, 16u, loc)) {
+                    return true;
+                }
+                /* 2-source 4x32-bit deinterleave/interleave/blend -> 1-2 insns (zero stack traffic). */
                 if (vb == 16u && lanes == 4u && eb == 4u) {
-                    const uint8_t *m = inst->shuffle_mask;
-                    bool lo_a = (m[0] < 4u && m[1] < 4u && m[2] >= 4u && m[3] >= 4u);
-                    bool lo_b = (m[0] >= 4u && m[1] >= 4u && m[2] < 4u && m[3] < 4u);
-                    if (lo_a || lo_b) {
-                        MVReg s0 = lo_a ? va : vb_r;
-                        MVReg s1 = lo_a ? vb_r : va;
-                        uint8_t imm = (uint8_t)((m[0] & 3u) | ((m[1] & 3u) << 2u) |
-                                                ((m[2] & 3u) << 4u) | ((m[3] & 3u) << 6u));
-                        emit_copy(c, dst0, s0, 16u, loc);
-                        MInst sh = minst_make_2(MI_X64_SHUFPS, 16u, loc,
-                                                mop_vreg_defuse(dst0), mop_vreg_use(s1));
-                        sh.aux_width = imm;
-                        emit(c, sh);
-                        return true;
-                    }
-                    if (m[0] == 0u && m[1] == 4u && m[2] == 1u && m[3] == 5u) {
-                        emit_copy(c, dst0, va, 16u, loc);
-                        emit(c, minst_make_2(MI_X64_UNPCKLPS, 16u, loc,
-                                             mop_vreg_defuse(dst0), mop_vreg_use(vb_r)));
-                        return true;
-                    }
-                    if (m[0] == 4u && m[1] == 0u && m[2] == 5u && m[3] == 1u) {
-                        emit_copy(c, dst0, vb_r, 16u, loc);
-                        emit(c, minst_make_2(MI_X64_UNPCKLPS, 16u, loc,
-                                             mop_vreg_defuse(dst0), mop_vreg_use(va)));
-                        return true;
-                    }
-                    if (m[0] == 2u && m[1] == 6u && m[2] == 3u && m[3] == 7u) {
-                        emit_copy(c, dst0, va, 16u, loc);
-                        emit(c, minst_make_2(MI_X64_UNPCKHPS, 16u, loc,
-                                             mop_vreg_defuse(dst0), mop_vreg_use(vb_r)));
-                        return true;
-                    }
-                    if (m[0] == 6u && m[1] == 2u && m[2] == 7u && m[3] == 3u) {
-                        emit_copy(c, dst0, vb_r, 16u, loc);
-                        emit(c, minst_make_2(MI_X64_UNPCKHPS, 16u, loc,
-                                             mop_vreg_defuse(dst0), mop_vreg_use(va)));
-                        return true;
-                    }
-                    /* General 2-source 4x32-bit shuffle in 2 SSE2 instructions (zero stack traffic) */
-                    uint32_t na = 0u;
-                    for (uint32_t l = 0u; l < 4u; ++l) {
-                        if (m[l] < 4u) na++;
-                    }
-                    if (na == 2u) {
-                        uint8_t a_l[2] = {0u, 0u}, b_l[2] = {0u, 0u}, perm[4] = {0u, 0u, 0u, 0u};
-                        uint32_t ai = 0u, bi = 0u;
-                        for (uint32_t l = 0u; l < 4u; ++l) {
-                            if (m[l] < 4u) {
-                                perm[l] = (uint8_t)ai;
-                                a_l[ai++] = (uint8_t)(m[l] & 3u);
-                            } else {
-                                perm[l] = (uint8_t)(2u + bi);
-                                b_l[bi++] = (uint8_t)(m[l] & 3u);
-                            }
-                        }
-                        MVReg t = new_fp(c, 16u);
-                        emit_copy(c, t, va, 16u, loc);
-                        MInst sh = minst_make_2(MI_X64_SHUFPS, 16u, loc,
-                                                mop_vreg_defuse(t), mop_vreg_use(vb_r));
-                        sh.aux_width = (uint8_t)(a_l[0] | (a_l[1] << 2u) |
-                                                 (b_l[0] << 4u) | (b_l[1] << 6u));
-                        emit(c, sh);
-                        MInst ps = minst_make_2(MI_X64_PSHUFD, 16u, loc,
-                                                mop_vreg_def(dst0), mop_vreg_use(t));
-                        ps.aux_width = (uint8_t)(perm[0] | (perm[1] << 2u) |
-                                                 (perm[2] << 4u) | (perm[3] << 6u));
-                        emit(c, ps);
-                        return true;
-                    }
-                    if (na == 1u || na == 3u) {
-                        bool maj_a = (na == 3u);
-                        MVReg s_maj = maj_a ? va : vb_r;
-                        MVReg s_min = maj_a ? vb_r : va;
-                        uint32_t k_min = 0u;
-                        for (uint32_t l = 0u; l < 4u; ++l) {
-                            if ((maj_a && m[l] >= 4u) || (!maj_a && m[l] < 4u)) {
-                                k_min = l;
-                                break;
-                            }
-                        }
-                        uint32_t k_pair = k_min ^ 1u;
-                        uint8_t l_min  = (uint8_t)(m[k_min] & 3u);
-                        uint8_t l_pair = (uint8_t)(m[k_pair] & 3u);
-                        MVReg t = new_fp(c, 16u);
-                        emit_copy(c, t, s_maj, 16u, loc);
-                        MInst sh1 = minst_make_2(MI_X64_SHUFPS, 16u, loc,
-                                                 mop_vreg_defuse(t), mop_vreg_use(s_min));
-                        sh1.aux_width = (uint8_t)(l_pair | (l_pair << 2u) |
-                                                  (l_min << 4u) | (l_min << 6u));
-                        emit(c, sh1);
-                        if (k_min < 2u) {
-                            unsigned p0 = (k_min == 0u) ? 2u : 0u;
-                            unsigned p1 = (k_min == 0u) ? 0u : 2u;
-                            emit_copy(c, dst0, t, 16u, loc);
-                            MInst sh2 = minst_make_2(MI_X64_SHUFPS, 16u, loc,
-                                                     mop_vreg_defuse(dst0), mop_vreg_use(s_maj));
-                            sh2.aux_width = (uint8_t)(p0 | (p1 << 2u) |
-                                                      (((unsigned)m[2] & 3u) << 4u) |
-                                                      (((unsigned)m[3] & 3u) << 6u));
-                            emit(c, sh2);
-                        } else {
-                            unsigned p2 = (k_min == 2u) ? 2u : 0u;
-                            unsigned p3 = (k_min == 2u) ? 0u : 2u;
-                            emit_copy(c, dst0, s_maj, 16u, loc);
-                            MInst sh2 = minst_make_2(MI_X64_SHUFPS, 16u, loc,
-                                                     mop_vreg_defuse(dst0), mop_vreg_use(t));
-                            sh2.aux_width = (uint8_t)(((unsigned)m[0] & 3u) |
-                                                      (((unsigned)m[1] & 3u) << 2u) |
-                                                      (p2 << 4u) | (p3 << 6u));
-                            emit(c, sh2);
-                        }
-                        return true;
-                    }
+                    emit_x64_128_shuf4x32(c, dst0, va, vb_r, inst->shuffle_mask, loc);
+                    return true;
                 }
                 /* Cyclic rotation or 2-source concat-extract (loop_vec reduction shuffles!) */
                 uint8_t m0 = inst->shuffle_mask[0];
@@ -6809,12 +7273,14 @@ static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                 ld.aux_width = addr.shift;
                 ld.is_signed = (sext_mode != 0u);
                 ld.aux_lane2 = (sext_mode == 2u) ? 8u : 0u;
+                if (is_fp) ld.aux_id = x64_movx_domain(inst->ty);
                 emit(c, ld);
             } else {
                 MInst ld = minst_make_3(is_fp ? MI_X64_MOVX_RM : MI_X64_MOV_RM, mb, loc,
                     mop_vreg_def(dst0), x64_addr_base_op(&addr), mop_imm(addr.disp));
                 ld.is_signed = (sext_mode != 0u);
                 ld.aux_lane2 = (sext_mode == 2u) ? 8u : 0u;
+                if (is_fp) ld.aux_id = x64_movx_domain(inst->ty);
                 emit(c, ld);
             }
             return true;
@@ -6878,10 +7344,13 @@ static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                 MInst st = minst_make_4(is_fp ? MI_X64_MOVX_MR_IDX : MI_X64_MOV_MR_IDX, mb, loc,
                     mop_vreg_use(val), mop_vreg_use(addr.base), mop_vreg_use(addr.idx), mop_imm(addr.disp));
                 st.aux_width = addr.shift;
+                if (is_fp) st.aux_id = x64_movx_domain(inst->ty);
                 emit(c, st);
             } else {
-                emit(c, minst_make_3(is_fp ? MI_X64_MOVX_MR : MI_X64_MOV_MR, mb, loc,
-                    mop_vreg_use(val), x64_addr_base_op(&addr), mop_imm(addr.disp)));
+                MInst st = minst_make_3(is_fp ? MI_X64_MOVX_MR : MI_X64_MOV_MR, mb, loc,
+                    mop_vreg_use(val), x64_addr_base_op(&addr), mop_imm(addr.disp));
+                if (is_fp) st.aux_id = x64_movx_domain(inst->ty);
+                emit(c, st);
             }
             return true;
         }

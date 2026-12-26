@@ -5467,13 +5467,15 @@ static void mir_classify_disp_inst(const MFunc *mf, const MInst *ins,
         }
     } else if (arch == PIR_ARCH_X86_64 || arch == PIR_ARCH_I386) {
         uint8_t base_idx = 255u;
-        if (ins->op == MI_X64_MOV_RM || ins->op == MI_X64_MOV_RM_IDX) {
+        if (ins->op == MI_X64_MOV_RM || ins->op == MI_X64_MOV_RM_IDX ||
+            ins->op == MI_X64_MOVX_RM || ins->op == MI_X64_MOVX_RM_IDX) {
             *is_load = true;
             base_idx = 1u;
         } else if (ins->op == MI_X64_MOV_MR || ins->op == MI_X64_MOV_MR_IDX ||
-                   ins->op == MI_X64_MOV_MI || ins->op == MI_X64_MOV_MI_IDX) {
+                   ins->op == MI_X64_MOV_MI || ins->op == MI_X64_MOV_MI_IDX ||
+                   ins->op == MI_X64_MOVX_MR || ins->op == MI_X64_MOVX_MR_IDX) {
             *is_store = true;
-            base_idx = 0u;
+            base_idx = 1u;
         }
         if (base_idx < ins->op_count && ins->ops[base_idx].kind == MOP_PREG) {
             MPReg r = ins->ops[base_idx].u.preg;
@@ -5504,6 +5506,493 @@ static void mir_classify_disp_inst(const MFunc *mf, const MInst *ins,
             if (r == PPC_SP || r == PPC_FP_REG) *is_slot = true;
         }
     }
+}
+
+typedef struct {
+    MPReg   base;
+    int64_t disp;
+    uint8_t width;
+    bool    is_fp;
+    bool    src_is_imm;
+    MPReg   src_preg;
+    int64_t src_imm;
+} MirStlfEntry;
+
+static bool mir_stlf_match_store(PirArch arch, uint8_t ptr_bytes, const MInst *ins,
+                                 MirStlfEntry *out) {
+    if (!ins || ins->is_volatile || ins->is_call || ins->addr_mode != MADDR_OFFSET ||
+        ins->op_count != 3u) {
+        return false;
+    }
+    if (ins->ops[1].kind != MOP_PREG || ins->ops[2].kind != MOP_IMM) return false;
+
+    memset(out, 0, sizeof(*out));
+    out->base  = ins->ops[1].u.preg;
+    out->disp  = ins->ops[2].u.imm;
+    out->width = ins->width;
+
+    if (arch == PIR_ARCH_ARM64) {
+        if (ins->op != MI_A64_STR || ins->ops[0].kind != MOP_PREG) return false;
+        MPReg src = ins->ops[0].u.preg;
+        bool is_fp = a64_is_fp_preg(src);
+        if (!is_fp && src >= 31u) return false; /* Never track XZR/SP as a GPR value */
+        if (is_fp && !(ins->width == 4u || ins->width == 8u || ins->width == 16u)) return false;
+        if (!is_fp && !(ins->width == 1u || ins->width == 2u ||
+                        ins->width == 4u || ins->width == 8u)) {
+            return false;
+        }
+        out->is_fp    = is_fp;
+        out->src_preg = src;
+        return true;
+    }
+    if (arch == PIR_ARCH_X86_64 || arch == PIR_ARCH_I386) {
+        if (ins->op == MI_X64_MOV_MR && ins->ops[0].kind == MOP_PREG) {
+            if (arch == PIR_ARCH_I386 && ins->width != 4u) return false;
+            if (!(ins->width == 1u || ins->width == 2u ||
+                  ins->width == 4u || ins->width == 8u)) {
+                return false;
+            }
+            out->is_fp    = false;
+            out->src_preg = ins->ops[0].u.preg;
+            return true;
+        }
+        if (ins->op == MI_X64_MOV_MI && ins->ops[0].kind == MOP_IMM) {
+            if (arch == PIR_ARCH_I386 && ins->width != 4u) return false;
+            if (!(ins->width == 1u || ins->width == 2u ||
+                  ins->width == 4u || ins->width == 8u)) {
+                return false;
+            }
+            out->is_fp      = false;
+            out->src_is_imm = true;
+            out->src_imm    = ins->ops[0].u.imm;
+            return true;
+        }
+        if (ins->op == MI_X64_MOVX_MR && ins->ops[0].kind == MOP_PREG && ins->width == 16u) {
+            out->is_fp    = true;
+            out->src_preg = ins->ops[0].u.preg;
+            return true;
+        }
+        return false;
+    }
+    if (arch == PIR_ARCH_RV64 || arch == PIR_ARCH_RV32 || arch == PIR_ARCH_MIPS64) {
+        if (ins->op == MI_RV32_ST && ins->ops[0].kind == MOP_PREG && ins->width == ptr_bytes) {
+            out->is_fp    = false;
+            out->src_preg = ins->ops[0].u.preg;
+            return true;
+        }
+        if (ins->op == MI_RV32_FST && ins->ops[0].kind == MOP_PREG &&
+            (ins->width == 4u || ins->width == 8u)) {
+            out->is_fp    = true;
+            out->src_preg = ins->ops[0].u.preg;
+            return true;
+        }
+        return false;
+    }
+    if (arch == PIR_ARCH_PPC64) {
+        if (out->base == PPC_R0) return false;
+        if (ins->op == MI_PPC_ST && ins->ops[0].kind == MOP_PREG && ins->width == 8u) {
+            out->is_fp    = false;
+            out->src_preg = ins->ops[0].u.preg;
+            return true;
+        }
+        if (ins->op == MI_PPC_FST && ins->ops[0].kind == MOP_PREG && ins->width == 8u) {
+            out->is_fp    = true;
+            out->src_preg = ins->ops[0].u.preg;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+static bool mir_stlf_is_mem_write_or_barrier(const MInst *ins) {
+    if (!ins || ins->op == MI_NOP) return false;
+    if (ins->is_call || ins->is_volatile || ins->addr_mode != MADDR_OFFSET) return true;
+    MOpcode op = ins->op;
+    return op == MI_PCOPY || op == MI_STORE_SLOT || op == MI_STORE_OUTARG ||
+           op == MI_COPY_OUTARG_MEM || op == MI_VA_START ||
+           op == MI_CALL_ADJ_DOWN || op == MI_CALL_ADJ_UP ||
+           op == MI_VEC_ST || op == MI_VEC_ABI_COPY ||
+           op == MI_A64_STR || op == MI_A64_STR_REG || op == MI_A64_STP ||
+           op == MI_A64_STLR || op == MI_A64_DMB ||
+           op == MI_A64_ATOMIC_RMW || op == MI_A64_ATOMIC_CAS ||
+           op == MI_A64_BL || op == MI_A64_BLR ||
+           op == MI_A64_TLS_ADDR || op == MI_A64_MOV_SP ||
+           op == MI_X64_MOV_MR || op == MI_X64_MOV_MR_IDX ||
+           op == MI_X64_MOVBE_MR || op == MI_X64_MOVBE_MR_IDX ||
+           op == MI_X64_MOV_MI || op == MI_X64_MOV_MI_IDX ||
+           op == MI_X64_PUSH || op == MI_X64_POP || op == MI_X64_MOV_RSP ||
+           op == MI_X64_ALU_MI || op == MI_X64_MFENCE ||
+           op == MI_X64_ATOMIC_RMW || op == MI_X64_ATOMIC_CAS ||
+           op == MI_X64_MOVX_MR || op == MI_X64_MOVX_MR_IDX ||
+           op == MI_X64_CALL || op == MI_X64_CALL_IND || op == MI_X64_TLS_ADDR ||
+           op == MI_RV32_ST || op == MI_RV32_FST || op == MI_RV32_FENCE ||
+           op == MI_RV32_ATOMIC_RMW || op == MI_RV32_ATOMIC_CAS ||
+           op == MI_RV32_CALL || op == MI_RV32_CALL_IND ||
+           op == MI_RV32_TLS_ADDR || op == MI_RV32_MOV_SP ||
+           op == MI_PPC_ST || op == MI_PPC_STWU || op == MI_PPC_FST ||
+           op == MI_PPC_SYNC || op == MI_PPC_ATOMIC_RMW || op == MI_PPC_ATOMIC_CAS ||
+           op == MI_PPC_CALL || op == MI_PPC_CALL_IND ||
+           op == MI_PPC_TLS_ADDR || op == MI_PPC_MOV_SP;
+}
+
+static void mir_stlf_evict_reg(MirStlfEntry *entries, uint32_t *n_ent, MPReg reg) {
+    uint32_t w = 0u;
+    for (uint32_t i = 0u; i < *n_ent; ++i) {
+        if (entries[i].base == reg || (!entries[i].src_is_imm && entries[i].src_preg == reg)) {
+            continue;
+        }
+        if (w != i) entries[w] = entries[i];
+        w++;
+    }
+    *n_ent = w;
+}
+
+static bool mir_stlf_ranges_overlap(int64_t a_disp, uint8_t a_w, int64_t b_disp, uint8_t b_w) {
+    int64_t a_end = a_disp + (int64_t)a_w;
+    int64_t b_end = b_disp + (int64_t)b_w;
+    return a_disp < b_end && b_disp < a_end;
+}
+
+static bool mir_stlf_try_forward_load(PirArch arch, uint8_t ptr_bytes, MInst *ins,
+                                      const MirStlfEntry *entries, uint32_t n_ent,
+                                      bool *out_became_nop) {
+    *out_became_nop = false;
+    if (n_ent == 0u || !ins || ins->is_volatile || ins->is_call ||
+        ins->addr_mode != MADDR_OFFSET || ins->op_count != 3u) {
+        return false;
+    }
+    if (ins->ops[0].kind != MOP_PREG || ins->ops[1].kind != MOP_PREG ||
+        ins->ops[2].kind != MOP_IMM) {
+        return false;
+    }
+
+    bool is_load = false;
+    bool is_fp   = false;
+    MPReg dst    = ins->ops[0].u.preg;
+    MPReg base   = ins->ops[1].u.preg;
+    int64_t disp = ins->ops[2].u.imm;
+    uint8_t w    = ins->width;
+
+    if (arch == PIR_ARCH_ARM64) {
+        if (ins->op == MI_A64_LDR) {
+            is_load = true;
+            is_fp   = a64_is_fp_preg(dst);
+            if (!is_fp && dst >= 31u) return false;
+        }
+    } else if (arch == PIR_ARCH_X86_64 || arch == PIR_ARCH_I386) {
+        if (ins->op == MI_X64_MOV_RM) {
+            is_load = true;
+            is_fp   = false;
+        } else if (ins->op == MI_X64_MOVX_RM && w == 16u) {
+            is_load = true;
+            is_fp   = true;
+        }
+    } else if (arch == PIR_ARCH_RV64 || arch == PIR_ARCH_RV32 || arch == PIR_ARCH_MIPS64) {
+        if (ins->op == MI_RV32_LD && w == ptr_bytes) {
+            is_load = true;
+            is_fp   = false;
+        } else if (ins->op == MI_RV32_FLD && (w == 4u || w == 8u)) {
+            is_load = true;
+            is_fp   = true;
+        }
+    } else if (arch == PIR_ARCH_PPC64) {
+        if (base == PPC_R0) return false;
+        if (ins->op == MI_PPC_LD && w == 8u) {
+            is_load = true;
+            is_fp   = false;
+        } else if (ins->op == MI_PPC_FLD && w == 8u) {
+            is_load = true;
+            is_fp   = true;
+        }
+    }
+    if (!is_load) return false;
+
+    const MirStlfEntry *hit = NULL;
+    for (uint32_t i = n_ent; i-- > 0u; ) {
+        if (entries[i].base == base && entries[i].disp == disp &&
+            entries[i].width == w && entries[i].is_fp == is_fp) {
+            hit = &entries[i];
+            break;
+        }
+    }
+    if (!hit) return false;
+
+    uint32_t loc = ins->loc_idx;
+    if (arch == PIR_ARCH_ARM64) {
+        MPReg src = hit->src_preg;
+        if (is_fp) {
+            if (dst == src) {
+                *ins = minst_make(MI_NOP, 0u, loc);
+                *out_became_nop = true;
+                return true;
+            }
+            *ins = minst_make_2(MI_A64_FMOV_RR, w, loc, mop_preg_def(dst), mop_preg_use(src));
+            return true;
+        }
+        if (w == 8u) {
+            if (dst == src) {
+                *ins = minst_make(MI_NOP, 0u, loc);
+                *out_became_nop = true;
+                return true;
+            }
+            *ins = minst_make_2(MI_A64_MOV_RR, 8u, loc, mop_preg_def(dst), mop_preg_use(src));
+            return true;
+        }
+        if (w == 4u) {
+            if (ins->is_signed) {
+                *ins = minst_make_2(MI_A64_SXTW, 8u, loc, mop_preg_def(dst), mop_preg_use(src));
+            } else {
+                *ins = minst_make_2(MI_A64_MOV_RR, 4u, loc, mop_preg_def(dst), mop_preg_use(src));
+            }
+            return true;
+        }
+        if (!ins->is_signed && (w == 1u || w == 2u)) {
+            *ins = minst_make_2((w == 1u) ? MI_A64_UXTB : MI_A64_UXTH, 4u, loc,
+                                mop_preg_def(dst), mop_preg_use(src));
+            return true;
+        }
+        return false;
+    }
+
+    if (arch == PIR_ARCH_X86_64) {
+        if (is_fp) {
+            MPReg src = hit->src_preg;
+            if (dst == src) {
+                *ins = minst_make(MI_NOP, 0u, loc);
+                *out_became_nop = true;
+                return true;
+            }
+            *ins = minst_make_2(MI_X64_MOVX_RR, 16u, loc, mop_preg_def(dst), mop_preg_use(src));
+            return true;
+        }
+        if (!hit->src_is_imm) {
+            MPReg src = hit->src_preg;
+            if (w == 8u) {
+                if (dst == src) {
+                    *ins = minst_make(MI_NOP, 0u, loc);
+                    *out_became_nop = true;
+                    return true;
+                }
+                *ins = minst_make_2(MI_X64_MOV_RR, 8u, loc, mop_preg_def(dst), mop_preg_use(src));
+                return true;
+            }
+            if (w == 4u) {
+                if (ins->is_signed && ins->aux_lane2 == 8u) {
+                    MInst rep = minst_make_2(MI_X64_MOVSX, 8u, loc,
+                                             mop_preg_def(dst), mop_preg_use(src));
+                    rep.aux_width = 4u;
+                    *ins = rep;
+                } else {
+                    *ins = minst_make_2(MI_X64_MOV_RR, 4u, loc,
+                                        mop_preg_def(dst), mop_preg_use(src));
+                }
+                return true;
+            }
+            if (w == 1u || w == 2u) {
+                if (!ins->is_signed) {
+                    MInst rep = minst_make_2(MI_X64_MOVZX, 4u, loc,
+                                             mop_preg_def(dst), mop_preg_use(src));
+                    rep.aux_width = w;
+                    *ins = rep;
+                } else {
+                    uint8_t dw = (ins->aux_lane2 == 8u) ? 8u : 4u;
+                    MInst rep = minst_make_2(MI_X64_MOVSX, dw, loc,
+                                             mop_preg_def(dst), mop_preg_use(src));
+                    rep.aux_width = w;
+                    *ins = rep;
+                }
+                return true;
+            }
+            return false;
+        }
+        /* Immediate store -> register load: use aux_id=0 so EFLAGS is never clobbered. */
+        int64_t val = 0;
+        uint8_t rw = 4u;
+        if (w == 8u) {
+            val = (int64_t)(int32_t)hit->src_imm;
+            rw  = 8u;
+        } else if (w == 4u) {
+            if (ins->is_signed && ins->aux_lane2 == 8u) {
+                val = (int64_t)(int32_t)hit->src_imm;
+                rw  = 8u;
+            } else {
+                val = (int64_t)(uint32_t)hit->src_imm;
+                rw  = 4u;
+            }
+        } else if (w == 2u) {
+            if (ins->is_signed) {
+                val = (int64_t)(int16_t)hit->src_imm;
+                rw  = (ins->aux_lane2 == 8u) ? 8u : 4u;
+            } else {
+                val = (int64_t)(uint16_t)hit->src_imm;
+                rw  = 4u;
+            }
+        } else if (w == 1u) {
+            if (ins->is_signed) {
+                val = (int64_t)(int8_t)hit->src_imm;
+                rw  = (ins->aux_lane2 == 8u) ? 8u : 4u;
+            } else {
+                val = (int64_t)(uint8_t)hit->src_imm;
+                rw  = 4u;
+            }
+        } else {
+            return false;
+        }
+        *ins = minst_make_2(MI_X64_MOV_RI, rw, loc, mop_preg_def(dst), mop_imm(val));
+        return true;
+    }
+
+    if (arch == PIR_ARCH_I386) {
+        if (is_fp) {
+            MPReg src = hit->src_preg;
+            if (dst == src) {
+                *ins = minst_make(MI_NOP, 0u, loc);
+                *out_became_nop = true;
+                return true;
+            }
+            *ins = minst_make_2(MI_X64_MOVX_RR, 16u, loc, mop_preg_def(dst), mop_preg_use(src));
+            return true;
+        }
+        if (w != 4u) return false;
+        if (!hit->src_is_imm) {
+            MPReg src = hit->src_preg;
+            if (dst == src) {
+                *ins = minst_make(MI_NOP, 0u, loc);
+                *out_became_nop = true;
+                return true;
+            }
+            *ins = minst_make_2(MI_X64_MOV_RR, 4u, loc, mop_preg_def(dst), mop_preg_use(src));
+            return true;
+        }
+        *ins = minst_make_2(MI_X64_MOV_RI, 4u, loc, mop_preg_def(dst),
+                            mop_imm((int64_t)(uint32_t)hit->src_imm));
+        return true;
+    }
+
+    if (arch == PIR_ARCH_RV64 || arch == PIR_ARCH_RV32 || arch == PIR_ARCH_MIPS64) {
+        MPReg src = hit->src_preg;
+        if (dst == src) {
+            *ins = minst_make(MI_NOP, 0u, loc);
+            *out_became_nop = true;
+            return true;
+        }
+        *ins = minst_make_2(is_fp ? MI_RV32_FMV_RR : MI_RV32_MV, w, loc,
+                            mop_preg_def(dst), mop_preg_use(src));
+        return true;
+    }
+
+    if (arch == PIR_ARCH_PPC64) {
+        MPReg src = hit->src_preg;
+        if (dst == src) {
+            *ins = minst_make(MI_NOP, 0u, loc);
+            *out_became_nop = true;
+            return true;
+        }
+        *ins = minst_make_2(is_fp ? MI_PPC_FMR : MI_PPC_MR, 8u, loc,
+                            mop_preg_def(dst), mop_preg_use(src));
+        return true;
+    }
+
+    return false;
+}
+
+/* Lean O(block_len) post-taildup same-block store-to-load forwarding peephole.
+ * Runs only on a newly merged tail-duplicated block to eliminate STLF stalls exposed
+ * across the old predecessor -> duplicated dispatch boundary. */
+static void mir_post_taildup_stlf_block(MFunc *mf, uint32_t blk_id, uint32_t tail_start) {
+    if (!mf || !mf->target || blk_id >= mf->blocks.len) return;
+    PirArch arch = mf->target->arch;
+    uint8_t ptr_bytes = mf->target->ptr_bytes;
+    MBlock *blk = &mf->blocks.data[blk_id];
+    if (tail_start >= blk->insts.len) return;
+
+    MirStlfEntry entries[8];
+    uint32_t n_ent = 0u;
+    bool any_nop = false;
+
+    for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+        MInst *ins = &blk->insts.data[j];
+        if (ins->op == MI_NOP) continue;
+
+        MirStlfEntry st;
+        if (mir_stlf_match_store(arch, ptr_bytes, ins, &st)) {
+            /* Keep non-overlapping stores with the same base; conservatively evict any
+             * different-base store (may alias) or overlapping same-base store. */
+            uint32_t w = 0u;
+            for (uint32_t i = 0u; i < n_ent; ++i) {
+                if (entries[i].base == st.base &&
+                    !mir_stlf_ranges_overlap(entries[i].disp, entries[i].width,
+                                             st.disp, st.width)) {
+                    if (w != i) entries[w] = entries[i];
+                    w++;
+                }
+            }
+            n_ent = w;
+            if (n_ent == 8u) {
+                memmove(&entries[0], &entries[1], 7u * sizeof(MirStlfEntry));
+                n_ent = 7u;
+            }
+            entries[n_ent++] = st;
+            continue;
+        }
+
+        if (mir_stlf_is_mem_write_or_barrier(ins)) {
+            n_ent = 0u;
+            continue;
+        }
+
+        if (j >= tail_start && n_ent > 0u) {
+            bool became_nop = false;
+            if (mir_stlf_try_forward_load(arch, ptr_bytes, ins, entries, n_ent, &became_nop)) {
+                if (became_nop) {
+                    any_nop = true;
+                    continue;
+                }
+            }
+        }
+
+        /* Evict tracked stores whose base or value register is overwritten. */
+        if (n_ent > 0u) {
+            for (uint8_t oi = 0u; oi < ins->op_count; ++oi) {
+                if (ins->ops[oi].kind == MOP_PREG && ins->ops[oi].is_def) {
+                    mir_stlf_evict_reg(entries, &n_ent, ins->ops[oi].u.preg);
+                    if (n_ent == 0u) break;
+                }
+            }
+            if (n_ent > 0u &&
+                (ins->op == MI_X64_MUL_1 || ins->op == MI_X64_IMUL_1 ||
+                 ins->op == MI_X64_CQO || ins->op == MI_X64_IDIV || ins->op == MI_X64_DIV)) {
+                mir_stlf_evict_reg(entries, &n_ent, X64_RAX);
+                mir_stlf_evict_reg(entries, &n_ent, X64_RDX);
+            }
+        }
+    }
+
+    if (any_nop) {
+        uint32_t w = 0u;
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            if (blk->insts.data[j].op != MI_NOP) {
+                if (w != j) blk->insts.data[w] = blk->insts.data[j];
+                w++;
+            }
+        }
+        blk->insts.len = w;
+    }
+}
+
+static uint32_t mir_est_inst_weight(PirArch arch, const PirMirTailDupOps *ops, const MInst *ins) {
+    if (!ins || ins->op == MI_NOP) return 0u;
+    if (ins->op == ops->op_switch_tbl) return 6u;
+    if (arch == PIR_ARCH_ARM64) {
+        if (ins->op == MI_A64_ATOMIC_CAS) return 10u;
+        if (ins->op == MI_A64_ATOMIC_RMW || ins->op == MI_A64_TLS_ADDR) return 6u;
+        if (ins->op == MI_A64_SYM_ADDR || ins->op == MI_A64_TBZ || ins->op == MI_A64_TBNZ) {
+            return 2u;
+        }
+        if (ins->op == MI_A64_MOV_SP && (ins->aux_id == 2u || ins->aux_id == 3u)) return 14u;
+    }
+    return 1u;
 }
 
 void pir_mir_tail_dup_switches(MFunc *mf, const PirMirTailDupOps *ops) {
@@ -5588,6 +6077,10 @@ void pir_mir_tail_dup_switches(MFunc *mf, const PirMirTailDupOps *ops) {
     }
 
     uint32_t base_func_insts = 0u;
+    uint32_t est_base_insts  = 0u;
+    for (uint32_t j = 0u; j < mf->jtables.len; ++j) {
+        est_base_insts += mf->jtables.data[j].num_entries + 1u;
+    }
     for (uint32_t d = 0u; d < nb; ++d) {
         const MBlock *db = &mf->blocks.data[d];
         uint32_t cnt = 0u;
@@ -5599,6 +6092,7 @@ void pir_mir_tail_dup_switches(MFunc *mf, const PirMirTailDupOps *ops) {
             const MInst *ins = &db->insts.data[j];
             if (ins->op == MI_NOP) continue;
             base_func_insts++;
+            est_base_insts += mir_est_inst_weight(mf->target->arch, ops, ins);
             if (ins->op == ops->op_switch_tbl) {
                 for (uint8_t k = 0u; k < ins->op_count; ++k) {
                     if (ins->ops[k].kind == MOP_JTABLE && ins->ops[k].u.jtable_id < mf->jtables.len) {
@@ -5690,9 +6184,24 @@ void pir_mir_tail_dup_switches(MFunc *mf, const PirMirTailDupOps *ops) {
     free(raw_tgts);
     free(raw_cands);
 
-    uint32_t func_cloned = 0u;
+    uint32_t func_cloned    = 0u;
+    uint32_t func_added_est = 0u;
+    /* Cap total estimated machine-instruction growth on large functions to protect L1 I-cache
+     * and short-branch ranges (e.g. ARM64 14-bit TBZ relaxation triggers at 28 KiB = 7168 insts). */
+    uint32_t max_added_est = (mf->target->ptr_bytes >= 8u) ? 3200u : 1400u;
+    if (base_func_insts >= 5000u) {
+        max_added_est = (mf->target->ptr_bytes >= 8u) ? 768u : 384u;
+    } else if (base_func_insts >= 3500u) {
+        max_added_est = (mf->target->ptr_bytes >= 8u) ? 1280u : 640u;
+    }
+    if (mf->target->arch == PIR_ARCH_ARM64 && est_base_insts < 6800u) {
+        uint32_t tbz_headroom = 6800u - est_base_insts;
+        if (max_added_est > tbz_headroom) max_added_est = tbz_headroom;
+    }
 
-    for (uint32_t target_b = 1u; target_b < nb && func_cloned < max_func; ++target_b) {
+    for (uint32_t target_b = 1u;
+         target_b < nb && func_cloned < max_func && func_added_est < max_added_est;
+         ++target_b) {
         if (cand_off[target_b] == cand_off[target_b + 1u]) continue;
         uint32_t disp_b = UINT32_MAX;
         MirGuardStep guards[2];
@@ -5904,9 +6413,37 @@ void pir_mir_tail_dup_switches(MFunc *mf, const PirMirTailDupOps *ops) {
             if (sw_max_func  > 640u) sw_max_func  = 640u;
         }
 
+        uint32_t site_est_cost = 0u;
+        for (uint32_t gi = 0u; gi < n_guards; ++gi) {
+            const MBlock *gb = &mf->blocks.data[guards[gi].bid];
+            for (uint32_t gj = 0u; gj <= guards[gi].br_idx && gj < gb->insts.len; ++gj) {
+                site_est_cost += mir_est_inst_weight(mf->target->arch, ops, &gb->insts.data[gj]);
+            }
+        }
+        {
+            const MBlock *db = &mf->blocks.data[disp_b];
+            for (uint32_t dj = 0u; dj < db->insts.len; ++dj) {
+                site_est_cost += mir_est_inst_weight(mf->target->arch, ops, &db->insts.data[dj]);
+            }
+        }
+        if (site_est_cost > 1u) site_est_cost -= 1u; /* Replaces the trailing unconditional jmp */
+
+        bool is_clean_vm_disp = (is_large_vm && chain_slots == 0u && chain_stores == 0u &&
+                                 chain_loads <= 1u && chain_cost <= 8u);
+        uint32_t sw_max_added_est = max_added_est;
+        if (is_clean_vm_disp) {
+            uint32_t clean_cap = (mf->target->ptr_bytes >= 8u) ? 3200u : 1400u;
+            if (mf->target->arch == PIR_ARCH_ARM64 && est_base_insts < 6800u) {
+                uint32_t tbz_headroom = 6800u - est_base_insts;
+                if (clean_cap > tbz_headroom) clean_cap = tbz_headroom;
+            }
+            if (sw_max_added_est < clean_cap) sw_max_added_est = clean_cap;
+        }
+
         uint32_t dup_cnt = 0u;
         for (uint32_t ci = c_lo; ci < c_hi && dup_cnt < sw_max_sites &&
-                                 func_cloned + chain_cost <= sw_max_func; ++ci) {
+                                 func_cloned + chain_cost <= sw_max_func &&
+                                 func_added_est + site_est_cost <= sw_max_added_est; ++ci) {
             const TailDupCand *cd = &cands[ci];
             uint32_t p = cd->pred_blk;
             if (!in_cycle[p] || blk_duped[p] || p == target_b || p == disp_b ||
@@ -5919,9 +6456,11 @@ void pir_mir_tail_dup_switches(MFunc *mf, const PirMirTailDupOps *ops) {
             MBlock *pb = &mf->blocks.data[p];
             pb->insts.len = cd->cut_idx;
             mir_append_disp_chain(mf, ops, p, guards, n_guards, disp_b);
+            mir_post_taildup_stlf_block(mf, p, cd->cut_idx);
             blk_duped[p] = 1u;
             dup_cnt++;
-            func_cloned += chain_cost;
+            func_cloned    += chain_cost;
+            func_added_est += site_est_cost;
         }
     }
 

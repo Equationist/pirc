@@ -664,7 +664,7 @@ static void check_flags(Verifier *v, const PirInst *inst) {
     }
     if ((f & ~allowed) != 0u) {
         pir_diag_error(v->diag, inst->src_line, 0u, "invalid semantic flag for opcode");
-    } else if (popcount_u32(f) > 1u) {
+    } else if (popcount_u32(f) > 1u && f != (PIR_FLAG_FAST | PIR_FLAG_CONTRACT)) {
         pir_diag_error(v->diag, inst->src_line, 0u, "conflicting semantic flags on instruction");
     }
 }
