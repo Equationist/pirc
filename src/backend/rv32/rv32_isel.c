@@ -4597,6 +4597,873 @@ static const PirMirLsr32Ops RV32EC_LSR_OPS = {
 };
 
 /* =========================================================================
+ * Pre-RA GP/FP-Budgeted MIR LICM (Pure Materializations + Preheader CSE)
+ * ========================================================================= */
+
+typedef enum {
+    RV32_PDEF_SYM = 0,
+    RV32_PDEF_FRAME_ADDR,
+    RV32_PDEF_LI,
+    RV32_PDEF_FP_IMM,
+    RV32_PDEF_FP_F64
+} Rv32PureDefKind;
+
+typedef struct {
+    Rv32PureDefKind kind;
+    MVReg           dst;
+    MVReg           aux_dst;
+    uint8_t         width;
+    uint8_t         insn_len;
+    uint8_t         cost;
+    int64_t         imm_val;
+    uint32_t        slot_id;
+    const char     *sym_name;
+    int64_t         sym_off;
+    bool            sym_is_func;
+    bool            sym_use_got;
+} Rv32PureDef;
+
+static bool rv32_licm_is_call(const MInst *ins) {
+    return ins->is_call || ins->op == MI_RV32_CALL || ins->op == MI_RV32_CALL_IND;
+}
+
+static bool rv32_licm_doms(const uint32_t *idom, const uint32_t *rpo_num,
+                           uint32_t a, uint32_t b) {
+    if (a == b) return true;
+    uint32_t ra = rpo_num[a];
+    while (b != a && rpo_num[b] > ra) {
+        uint32_t p = idom[b];
+        if (p == b || p == UINT32_MAX) return false;
+        b = p;
+    }
+    return b == a;
+}
+
+static MVReg rv32_licm_resolve_repl(const MVReg *repl, uint32_t nv, MVReg v) {
+    while (v < nv && repl[v] != MVREG_NONE && repl[v] != v) {
+        v = repl[v];
+    }
+    return v;
+}
+
+static bool rv32_licm_pure_def_eq(const Rv32PureDef *a, const Rv32PureDef *b) {
+    if (a->kind != b->kind || a->width != b->width) return false;
+    if (a->kind == RV32_PDEF_SYM) {
+        if (a->sym_off != b->sym_off || a->sym_is_func != b->sym_is_func ||
+            a->sym_use_got != b->sym_use_got) {
+            return false;
+        }
+        if (a->sym_name && b->sym_name) return strcmp(a->sym_name, b->sym_name) == 0;
+        return false;
+    }
+    if (a->kind == RV32_PDEF_FRAME_ADDR) {
+        return a->slot_id == b->slot_id && a->imm_val == b->imm_val;
+    }
+    return a->imm_val == b->imm_val;
+}
+
+static bool rv32_licm_match_pure_def(const MFunc *mf, const MBlock *blk, uint32_t j,
+                                     const uint32_t *def_cnt, const uint32_t *vreg_uses,
+                                     bool allow_fp, Rv32PureDef *out) {
+    uint32_t nv = mf->vregs.len;
+    const MInst *ins = &blk->insts.data[j];
+    if (ins->op == MI_NOP || ins->is_call || ins->is_volatile) return false;
+    if (ins->op_count < 2u || ins->ops[0].kind != MOP_VREG ||
+        !ins->ops[0].is_def || ins->ops[0].is_use) {
+        return false;
+    }
+    MVReg d = ins->ops[0].u.vreg;
+    if (d >= nv || def_cnt[d] != 1u || mf->vregs.data[d].fixed_preg != MREG_NONE) {
+        return false;
+    }
+
+    if (ins->op == MI_RV32_SYM_ADDR && ins->ops[1].kind == MOP_SYM &&
+        ins->ops[1].u.sym.name != NULL && !ins->ops[1].u.sym.is_tls &&
+        mf->vregs.data[d].rclass == MREG_CLASS_GP) {
+        memset(out, 0, sizeof(*out));
+        out->kind        = RV32_PDEF_SYM;
+        out->dst         = d;
+        out->aux_dst     = MVREG_NONE;
+        out->width       = ins->width;
+        out->insn_len    = 1u;
+        out->cost        = 2u;
+        out->sym_name    = ins->ops[1].u.sym.name;
+        out->sym_off     = ins->ops[1].u.sym.offset;
+        out->sym_is_func = ins->ops[1].u.sym.is_func;
+        out->sym_use_got = ins->ops[1].u.sym.use_got;
+        return true;
+    }
+
+    if (ins->op == MI_FRAME_ADDR && !mf->has_alloca_dyn &&
+        ins->op_count >= 3u && ins->ops[1].kind == MOP_SLOT &&
+        ins->ops[2].kind == MOP_IMM && mf->vregs.data[d].rclass == MREG_CLASS_GP) {
+        memset(out, 0, sizeof(*out));
+        out->kind     = RV32_PDEF_FRAME_ADDR;
+        out->dst      = d;
+        out->aux_dst  = MVREG_NONE;
+        out->width    = ins->width;
+        out->insn_len = 1u;
+        out->cost     = (ins->ops[2].u.imm < -2048 || ins->ops[2].u.imm > 2047) ? 2u : 1u;
+        out->slot_id  = ins->ops[1].u.slot_id;
+        out->imm_val  = ins->ops[2].u.imm;
+        return true;
+    }
+
+    if (allow_fp && ins->op == MI_RV32_LOAD_IMM_F64 && ins->ops[1].kind == MOP_IMM &&
+        ins->ops[1].u.imm != 0 && mf->vregs.data[d].rclass == MREG_CLASS_FP) {
+        memset(out, 0, sizeof(*out));
+        out->kind     = RV32_PDEF_FP_F64;
+        out->dst      = d;
+        out->aux_dst  = MVREG_NONE;
+        out->width    = ins->width;
+        out->insn_len = 1u;
+        out->cost     = 3u;
+        out->imm_val  = ins->ops[1].u.imm;
+        return true;
+    }
+
+    if (ins->op == MI_RV32_LI && ins->ops[1].kind == MOP_IMM &&
+        mf->vregs.data[d].rclass == MREG_CLASS_GP) {
+        int64_t imm = (int64_t)(int32_t)(uint32_t)(uint64_t)ins->ops[1].u.imm;
+        /* Match paired LI + FMV_W_X (non-zero f32 immediate) as a single FP def. */
+        if (allow_fp && vreg_uses && vreg_uses[d] == 1u && j + 1u < blk->insts.len) {
+            const MInst *nx = &blk->insts.data[j + 1u];
+            if (nx->op == MI_RV32_FMV_W_X && !nx->is_call && !nx->is_volatile &&
+                nx->op_count >= 2u &&
+                nx->ops[0].kind == MOP_VREG && nx->ops[0].is_def && !nx->ops[0].is_use &&
+                nx->ops[1].kind == MOP_VREG && nx->ops[1].is_use && nx->ops[1].u.vreg == d) {
+                MVReg fd = nx->ops[0].u.vreg;
+                if (fd < nv && def_cnt[fd] == 1u &&
+                    mf->vregs.data[fd].rclass == MREG_CLASS_FP &&
+                    mf->vregs.data[fd].fixed_preg == MREG_NONE) {
+                    memset(out, 0, sizeof(*out));
+                    out->kind     = RV32_PDEF_FP_IMM;
+                    out->dst      = fd;
+                    out->aux_dst  = d;
+                    out->width    = nx->width;
+                    out->insn_len = 2u;
+                    out->cost     = (imm < -2048 || imm > 2047) ? 3u : 2u;
+                    out->imm_val  = imm;
+                    return true;
+                }
+            }
+        }
+        if (imm >= -2048 && imm <= 2047) return false;
+        memset(out, 0, sizeof(*out));
+        out->kind     = RV32_PDEF_LI;
+        out->dst      = d;
+        out->aux_dst  = MVREG_NONE;
+        out->width    = ins->width;
+        out->insn_len = 1u;
+        out->cost     = (((uint64_t)imm & UINT64_C(0xFFF)) == 0u) ? 1u : 2u;
+        out->imm_val  = imm;
+        return true;
+    }
+
+    return false;
+}
+
+static uint32_t rv32_licm_preheader_insert_pos(const MBlock *blk) {
+    uint32_t pos = blk->insts.len;
+    while (pos > 0u) {
+        const MInst *ins = &blk->insts.data[pos - 1u];
+        if (ins->op == MI_NOP || ins->op == MI_PCOPY ||
+            ins->op == MI_RV32_J || ins->op == MI_RV32_BCC ||
+            ins->op == MI_RV32_RET || ins->op == MI_RV32_UNIMP ||
+            ins->op == MI_RV32_SWITCH_TBL) {
+            pos--;
+            continue;
+        }
+        break;
+    }
+    return pos;
+}
+
+static void rv32_licm_insert_many_before(MBlock *blk, uint32_t idx,
+                                         const MInst *insns, uint32_t count) {
+    uint32_t old_len = blk->insts.len;
+    for (uint32_t i = 0u; i < count; ++i) {
+        mblock_push(blk, insns[i]);
+    }
+    for (uint32_t j = old_len; j > idx; --j) {
+        blk->insts.data[j + count - 1u] = blk->insts.data[j - 1u];
+    }
+    for (uint32_t i = 0u; i < count; ++i) {
+        blk->insts.data[idx + i] = insns[i];
+    }
+}
+
+static void rv32_licm_pure_defs(MFunc *mf) {
+    if (!mf->target ||
+        (mf->target->arch != PIR_ARCH_RV32 && mf->target->arch != PIR_ARCH_RV32EC)) {
+        return;
+    }
+    uint32_t nb = mf->blocks.len;
+    uint32_t nv = mf->vregs.len;
+    if (nb < 2u || nv == 0u || nb > 8192u) return;
+    if (mf->has_returns_twice_call ||
+        (mf->pir_fn && (mf->pir_fn->attrs & PIR_FATTR_RETURNS_TWICE) != 0u)) {
+        return;
+    }
+
+    /* 1. Compute RPO from entry block 0 and exact dominators (Cooper-Harvey-Kennedy). */
+    uint32_t *rpo     = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint32_t *rpo_num = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint32_t *idom    = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint32_t *dfs_u   = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint32_t *dfs_ei  = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint8_t  *vis     = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
+    if (!rpo || !rpo_num || !idom || !dfs_u || !dfs_ei || !vis) abort();
+    for (uint32_t b = 0u; b < nb; ++b) {
+        rpo_num[b] = UINT32_MAX;
+        idom[b]    = UINT32_MAX;
+    }
+
+    uint32_t po_len = 0u;
+    uint32_t dtop   = 0u;
+    vis[0]          = 1u;
+    dfs_u[dtop]     = 0u;
+    dfs_ei[dtop]    = 0u;
+    dtop++;
+    while (dtop > 0u) {
+        uint32_t u  = dfs_u[dtop - 1u];
+        uint32_t ei = dfs_ei[dtop - 1u];
+        const MBlock *ub = &mf->blocks.data[u];
+        if (ei < ub->succs.len) {
+            dfs_ei[dtop - 1u] = ei + 1u;
+            uint32_t s = ub->succs.data[ei];
+            if (s < nb && !vis[s]) {
+                vis[s]       = 1u;
+                dfs_u[dtop]  = s;
+                dfs_ei[dtop] = 0u;
+                dtop++;
+            }
+        } else {
+            dtop--;
+            rpo[po_len++] = u;
+        }
+    }
+    for (uint32_t i = 0u; i < po_len / 2u; ++i) {
+        uint32_t tmp = rpo[i];
+        rpo[i] = rpo[po_len - 1u - i];
+        rpo[po_len - 1u - i] = tmp;
+    }
+    uint32_t rpo_len = po_len;
+    for (uint32_t ri = 0u; ri < rpo_len; ++ri) {
+        rpo_num[rpo[ri]] = ri;
+    }
+    free(dfs_u);
+    free(dfs_ei);
+    free(vis);
+
+    if (rpo_len < 2u) {
+        free(rpo);
+        free(rpo_num);
+        free(idom);
+        return;
+    }
+
+    idom[0] = 0u;
+    bool dom_changed = true;
+    while (dom_changed) {
+        dom_changed = false;
+        for (uint32_t ri = 1u; ri < rpo_len; ++ri) {
+            uint32_t b = rpo[ri];
+            const MBlock *blk = &mf->blocks.data[b];
+            uint32_t new_idom = UINT32_MAX;
+            for (uint32_t pi = 0u; pi < blk->preds.len; ++pi) {
+                uint32_t p = blk->preds.data[pi];
+                if (p >= nb || idom[p] == UINT32_MAX) continue;
+                if (new_idom == UINT32_MAX) {
+                    new_idom = p;
+                } else {
+                    uint32_t f1 = p;
+                    uint32_t f2 = new_idom;
+                    while (f1 != f2) {
+                        while (rpo_num[f1] > rpo_num[f2]) f1 = idom[f1];
+                        while (rpo_num[f2] > rpo_num[f1]) f2 = idom[f2];
+                    }
+                    new_idom = f1;
+                }
+            }
+            if (new_idom != UINT32_MAX && idom[b] != new_idom) {
+                idom[b]     = new_idom;
+                dom_changed = true;
+            }
+        }
+    }
+
+    /* 2. Precompute per-block flags and per-vreg def/use counts. */
+    uint8_t  *blk_has_call = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
+    uint8_t  *blk_has_sw   = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
+    uint8_t  *blk_is_exit  = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
+    uint32_t *def_cnt      = (uint32_t *)calloc((size_t)nv, sizeof(uint32_t));
+    uint32_t *vreg_uses    = (uint32_t *)calloc((size_t)nv, sizeof(uint32_t));
+    MVReg    *repl         = (MVReg *)malloc((size_t)nv * sizeof(MVReg));
+    uint32_t *in_cur_loop  = (uint32_t *)calloc((size_t)nb, sizeof(uint32_t));
+    uint32_t *loop_blks    = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint32_t *bfs_q        = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint32_t *cf_vis       = (uint32_t *)calloc((size_t)nb, sizeof(uint32_t));
+    uint32_t *vreg_kstamp  = (uint32_t *)calloc((size_t)nv, sizeof(uint32_t));
+    uint32_t *vreg_kid     = (uint32_t *)calloc((size_t)nv, sizeof(uint32_t));
+    if (!blk_has_call || !blk_has_sw || !blk_is_exit || !def_cnt || !vreg_uses ||
+        !repl || !in_cur_loop || !loop_blks || !bfs_q || !cf_vis ||
+        !vreg_kstamp || !vreg_kid) abort();
+    for (uint32_t v = 0u; v < nv; ++v) repl[v] = MVREG_NONE;
+
+    for (uint32_t b = 0u; b < nb; ++b) {
+        const MBlock *blk = &mf->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const MInst *ins = &blk->insts.data[j];
+            if (ins->op == MI_NOP) continue;
+            if (rv32_licm_is_call(ins))        blk_has_call[b] = 1u;
+            if (ins->op == MI_RV32_SWITCH_TBL) blk_has_sw[b]   = 1u;
+            if (ins->op == MI_RV32_RET || ins->op == MI_RV32_UNIMP) blk_is_exit[b] = 1u;
+            if (ins->op == MI_PCOPY && ins->aux_id < mf->pcopies.len) {
+                const MPCopyBundle *pc = &mf->pcopies.data[ins->aux_id];
+                for (uint32_t k = 0u; k < pc->count; ++k) {
+                    if (pc->entries[k].dst < nv) def_cnt[pc->entries[k].dst]++;
+                    if (!pc->entries[k].src_is_imm && pc->entries[k].src < nv) {
+                        vreg_uses[pc->entries[k].src]++;
+                    }
+                }
+                continue;
+            }
+            for (uint8_t k = 0u; k < ins->op_count; ++k) {
+                if (ins->ops[k].kind != MOP_VREG || ins->ops[k].u.vreg >= nv) continue;
+                if (ins->ops[k].is_def) def_cnt[ins->ops[k].u.vreg]++;
+                if (ins->ops[k].is_use) vreg_uses[ins->ops[k].u.vreg]++;
+            }
+        }
+    }
+
+    uint32_t alloc_gpr = mf->target->caps.alloc_gpr;
+    uint32_t alloc_fpr = mf->target->caps.has_hw_fp ? (uint32_t)mf->target->caps.alloc_fpr : 0u;
+    bool tight_gpr     = (alloc_gpr <= 12u || mf->target->arch == PIR_ARCH_RV32EC);
+
+    enum { RV32_LICM_KEY_CAP = 64u, RV32_LICM_OCC_CAP = 128u };
+    typedef struct {
+        Rv32PureDef rep;
+        uint32_t    first_occ;
+        uint32_t    hot_uses;
+        bool        in_hdr;
+        bool        stays_in_loop;
+        bool        selected;
+    } Rv32LicmKey;
+    typedef struct {
+        uint32_t blk;
+        uint32_t idx;
+        uint8_t  insn_len;
+        MVReg    dst;
+        MVReg    aux_dst;
+        uint32_t key_idx;
+    } Rv32LicmOcc;
+
+    Rv32LicmKey keys[RV32_LICM_KEY_CAP];
+    Rv32LicmOcc occs[RV32_LICM_OCC_CAP];
+    uint32_t stamp   = 0u;
+    uint32_t kstamp  = 0u;
+    uint32_t cfstamp = 0u;
+    bool any_repl    = false;
+    bool any_mod     = false;
+
+    /* 3. Process natural loops innermost-first (reverse RPO order of headers H > 0). */
+    for (uint32_t ri = rpo_len; ri-- > 1u; ) {
+        uint32_t H = rpo[ri];
+        if (H == 0u || H >= nb) continue;
+        const MBlock *hblk = &mf->blocks.data[H];
+
+        bool has_backedge = false;
+        for (uint32_t pi = 0u; pi < hblk->preds.len; ++pi) {
+            uint32_t p = hblk->preds.data[pi];
+            if (p < nb && rpo_num[p] != UINT32_MAX && rv32_licm_doms(idom, rpo_num, H, p)) {
+                has_backedge = true;
+                break;
+            }
+        }
+        if (!has_backedge) continue;
+
+        stamp++;
+        uint32_t loop_len = 0u;
+        in_cur_loop[H] = stamp;
+        loop_blks[loop_len++] = H;
+
+        uint32_t qh = 0u, qt = 0u;
+        for (uint32_t pi = 0u; pi < hblk->preds.len; ++pi) {
+            uint32_t p = hblk->preds.data[pi];
+            if (p < nb && rpo_num[p] != UINT32_MAX && rv32_licm_doms(idom, rpo_num, H, p)) {
+                if (in_cur_loop[p] != stamp) {
+                    in_cur_loop[p] = stamp;
+                    loop_blks[loop_len++] = p;
+                    bfs_q[qt++] = p;
+                }
+            }
+        }
+        while (qh < qt) {
+            uint32_t cur = bfs_q[qh++];
+            const MBlock *cb = &mf->blocks.data[cur];
+            for (uint32_t pi = 0u; pi < cb->preds.len; ++pi) {
+                uint32_t q = cb->preds.data[pi];
+                if (q < nb && rpo_num[q] != UINT32_MAX && in_cur_loop[q] != stamp) {
+                    in_cur_loop[q] = stamp;
+                    loop_blks[loop_len++] = q;
+                    bfs_q[qt++] = q;
+                }
+            }
+        }
+
+        if (loop_len > 1024u || in_cur_loop[0] == stamp) continue;
+
+        /* Verify single-entry header H and unique strictly dominating external preheader. */
+        uint32_t prehdr = MBLOCK_NONE;
+        bool loop_ok = true;
+        for (uint32_t pi = 0u; pi < hblk->preds.len; ++pi) {
+            uint32_t p = hblk->preds.data[pi];
+            if (p >= nb || rpo_num[p] == UINT32_MAX) continue;
+            if (in_cur_loop[p] == stamp) {
+                if (!rv32_licm_doms(idom, rpo_num, H, p)) {
+                    loop_ok = false;
+                    break;
+                }
+            } else {
+                if (prehdr == MBLOCK_NONE) {
+                    prehdr = p;
+                } else if (prehdr != p) {
+                    loop_ok = false;
+                    break;
+                }
+            }
+        }
+        if (!loop_ok || prehdr == MBLOCK_NONE || blk_has_sw[prehdr] ||
+            !rv32_licm_doms(idom, rpo_num, prehdr, H)) {
+            continue;
+        }
+        for (uint32_t li = 1u; li < loop_len && loop_ok; ++li) {
+            uint32_t u = loop_blks[li];
+            const MBlock *ub = &mf->blocks.data[u];
+            for (uint32_t pi = 0u; pi < ub->preds.len; ++pi) {
+                uint32_t q = ub->preds.data[pi];
+                if (q < nb && rpo_num[q] != UINT32_MAX && in_cur_loop[q] != stamp) {
+                    loop_ok = false;
+                    break;
+                }
+            }
+        }
+        if (!loop_ok) continue;
+
+        /* Classify call structure in loop. */
+        bool has_any_call = false;
+        bool has_hot_call = false;
+        for (uint32_t li = 0u; li < loop_len; ++li) {
+            uint32_t u = loop_blks[li];
+            if (!blk_has_call[u]) continue;
+            has_any_call = true;
+            if (u == H || loop_len <= 2u) {
+                has_hot_call = true;
+                break;
+            }
+            for (uint32_t pi = 0u; pi < hblk->preds.len; ++pi) {
+                uint32_t p = hblk->preds.data[pi];
+                if (p < nb && in_cur_loop[p] == stamp && rv32_licm_doms(idom, rpo_num, u, p)) {
+                    has_hot_call = true;
+                    break;
+                }
+            }
+            if (has_hot_call) break;
+        }
+        if (has_any_call && !has_hot_call) {
+            cfstamp++;
+            uint32_t cqh = 0u, cqt = 0u;
+            bool found_cf_be = false;
+            cf_vis[H] = cfstamp;
+            bfs_q[cqt++] = H;
+            while (cqh < cqt && !found_cf_be) {
+                uint32_t cur = bfs_q[cqh++];
+                const MBlock *cb = &mf->blocks.data[cur];
+                for (uint32_t si = 0u; si < cb->succs.len; ++si) {
+                    uint32_t s = cb->succs.data[si];
+                    if (s == H) { found_cf_be = true; break; }
+                    if (s < nb && in_cur_loop[s] == stamp && !blk_has_call[s] &&
+                        cf_vis[s] != cfstamp) {
+                        cf_vis[s] = cfstamp;
+                        bfs_q[cqt++] = s;
+                    }
+                }
+            }
+            if (!found_cf_be) has_hot_call = true;
+        }
+
+        /* On RV32EC (16-reg profile, 7 allocatable GP regs), hoist in call-free loops only. */
+        if (tight_gpr && has_any_call) continue;
+        bool allow_fp = (alloc_fpr >= 16u) && !has_hot_call;
+
+        /* Collect loop-invariant pure materialization candidates. */
+        uint32_t nkeys = 0u;
+        uint32_t noccs = 0u;
+        kstamp++;
+        for (uint32_t li = 0u; li < loop_len && noccs < RV32_LICM_OCC_CAP; ++li) {
+            uint32_t u = loop_blks[li];
+            if (!has_hot_call && blk_has_call[u]) continue;
+            const MBlock *ub = &mf->blocks.data[u];
+
+            bool dom_be = (u == H);
+            if (!dom_be) {
+                for (uint32_t pi = 0u; pi < hblk->preds.len; ++pi) {
+                    uint32_t p = hblk->preds.data[pi];
+                    if (p < nb && in_cur_loop[p] == stamp &&
+                        rv32_licm_doms(idom, rpo_num, u, p)) {
+                        dom_be = true;
+                        break;
+                    }
+                }
+            }
+            bool stays_in = false;
+            if (!blk_has_call[u] && !blk_is_exit[u]) {
+                for (uint32_t si = 0u; si < ub->succs.len; ++si) {
+                    uint32_t s = ub->succs.data[si];
+                    if (s < nb && in_cur_loop[s] == stamp) {
+                        stays_in = true;
+                        break;
+                    }
+                }
+            }
+
+            for (uint32_t j = 0u; j < ub->insts.len && noccs < RV32_LICM_OCC_CAP; ++j) {
+                Rv32PureDef pd;
+                if (!rv32_licm_match_pure_def(mf, ub, j, def_cnt, vreg_uses, allow_fp, &pd)) {
+                    continue;
+                }
+                uint32_t ki = RV32_LICM_KEY_CAP;
+                for (uint32_t t = 0u; t < nkeys; ++t) {
+                    if (rv32_licm_pure_def_eq(&keys[t].rep, &pd)) {
+                        ki = t;
+                        break;
+                    }
+                }
+                if (ki == RV32_LICM_KEY_CAP) {
+                    if (nkeys >= RV32_LICM_KEY_CAP) {
+                        j += (uint32_t)pd.insn_len - 1u;
+                        continue;
+                    }
+                    ki = nkeys++;
+                    keys[ki].rep           = pd;
+                    keys[ki].first_occ     = noccs;
+                    keys[ki].hot_uses      = 0u;
+                    keys[ki].in_hdr        = dom_be;
+                    keys[ki].stays_in_loop = dom_be || stays_in;
+                    keys[ki].selected      = false;
+                } else {
+                    if (dom_be) keys[ki].in_hdr = true;
+                    if (dom_be || stays_in) keys[ki].stays_in_loop = true;
+                }
+                occs[noccs].blk      = u;
+                occs[noccs].idx      = j;
+                occs[noccs].insn_len = pd.insn_len;
+                occs[noccs].dst      = pd.dst;
+                occs[noccs].aux_dst  = pd.aux_dst;
+                occs[noccs].key_idx  = ki;
+                vreg_kstamp[pd.dst]  = kstamp;
+                vreg_kid[pd.dst]     = ki;
+                noccs++;
+                j += (uint32_t)pd.insn_len - 1u;
+            }
+        }
+        if (nkeys == 0u) continue;
+
+        /* Count hot loop uses for matched keys. */
+        for (uint32_t li = 0u; li < loop_len; ++li) {
+            uint32_t u = loop_blks[li];
+            if (!has_hot_call && blk_has_call[u]) continue;
+            const MBlock *ub = &mf->blocks.data[u];
+            for (uint32_t j = 0u; j < ub->insts.len; ++j) {
+                const MInst *ins = &ub->insts.data[j];
+                if (ins->op == MI_NOP) continue;
+                if (ins->op == MI_PCOPY && ins->aux_id < mf->pcopies.len) {
+                    const MPCopyBundle *pc = &mf->pcopies.data[ins->aux_id];
+                    for (uint32_t k = 0u; k < pc->count; ++k) {
+                        if (!pc->entries[k].src_is_imm && pc->entries[k].src < nv) {
+                            MVReg rv = rv32_licm_resolve_repl(repl, nv, pc->entries[k].src);
+                            if (rv < nv && vreg_kstamp[rv] == kstamp) {
+                                keys[vreg_kid[rv]].hot_uses++;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                for (uint8_t k = 0u; k < ins->op_count; ++k) {
+                    if (ins->ops[k].kind == MOP_VREG && ins->ops[k].is_use &&
+                        ins->ops[k].u.vreg < nv) {
+                        MVReg rv = rv32_licm_resolve_repl(repl, nv, ins->ops[k].u.vreg);
+                        if (rv < nv && vreg_kstamp[rv] == kstamp) {
+                            keys[vreg_kid[rv]].hot_uses++;
+                        }
+                    }
+                }
+            }
+        }
+
+        /* Estimate loop-live GP and FP register pressure accurately. */
+        uint32_t live_gp = 0u;
+        uint32_t live_fp = 0u;
+        {
+            MVReg seen_gp[24];
+            MVReg seen_fp[28];
+            uint32_t n_gp = 0u, n_fp = 0u;
+            const uint32_t max_gp = 24u, max_fp = 28u;
+            for (uint32_t pi = 0u; pi < hblk->preds.len; ++pi) {
+                uint32_t p = hblk->preds.data[pi];
+                if (p >= nb || in_cur_loop[p] != stamp) continue;
+                const MBlock *pb = &mf->blocks.data[p];
+                for (uint32_t j = 0u; j < pb->insts.len; ++j) {
+                    const MInst *ins = &pb->insts.data[j];
+                    if (ins->op != MI_PCOPY || ins->aux_id >= mf->pcopies.len) continue;
+                    const MPCopyBundle *pc = &mf->pcopies.data[ins->aux_id];
+                    for (uint32_t k = 0u; k < pc->count; ++k) {
+                        MVReg dv = pc->entries[k].dst;
+                        if (dv >= nv) continue;
+                        if (mf->vregs.data[dv].rclass == MREG_CLASS_GP && n_gp < max_gp) {
+                            bool dup = false;
+                            for (uint32_t s = 0u; s < n_gp; ++s) {
+                                if (seen_gp[s] == dv) { dup = true; break; }
+                            }
+                            if (!dup) seen_gp[n_gp++] = dv;
+                        } else if (mf->vregs.data[dv].rclass == MREG_CLASS_FP && n_fp < max_fp) {
+                            bool dup = false;
+                            for (uint32_t s = 0u; s < n_fp; ++s) {
+                                if (seen_fp[s] == dv) { dup = true; break; }
+                            }
+                            if (!dup) seen_fp[n_fp++] = dv;
+                        }
+                    }
+                }
+            }
+            for (uint32_t li = 0u; li < loop_len; ++li) {
+                uint32_t u = loop_blks[li];
+                if (!has_hot_call && blk_has_call[u]) continue;
+                const MBlock *ub = &mf->blocks.data[u];
+                for (uint32_t j = 0u; j < ub->insts.len; ++j) {
+                    const MInst *ins = &ub->insts.data[j];
+                    if (ins->op == MI_NOP || ins->op == MI_PCOPY) continue;
+                    for (uint8_t k = 0u; k < ins->op_count; ++k) {
+                        if (ins->ops[k].kind != MOP_VREG || !ins->ops[k].is_use) continue;
+                        MVReg rv = rv32_licm_resolve_repl(repl, nv, ins->ops[k].u.vreg);
+                        if (rv >= nv || mf->vregs.data[rv].fixed_preg != MREG_NONE) continue;
+                        if (vreg_kstamp[rv] == kstamp) continue;
+                        bool is_gp = (mf->vregs.data[rv].rclass == MREG_CLASS_GP);
+                        bool is_fp = (mf->vregs.data[rv].rclass == MREG_CLASS_FP);
+                        if ((!is_gp || n_gp >= max_gp) && (!is_fp || n_fp >= max_fp)) continue;
+                        bool def_local = false;
+                        for (uint32_t jj = 0u; jj < j; ++jj) {
+                            const MInst *di = &ub->insts.data[jj];
+                            if (di->op != MI_NOP && di->op != MI_PCOPY && di->op_count > 0u &&
+                                di->ops[0].kind == MOP_VREG && di->ops[0].is_def &&
+                                di->ops[0].u.vreg == rv) {
+                                def_local = true;
+                                break;
+                            }
+                        }
+                        if (def_local) continue;
+                        if (is_gp) {
+                            bool dup = false;
+                            for (uint32_t s = 0u; s < n_gp; ++s) {
+                                if (seen_gp[s] == rv) { dup = true; break; }
+                            }
+                            if (!dup) seen_gp[n_gp++] = rv;
+                        } else if (is_fp) {
+                            bool dup = false;
+                            for (uint32_t s = 0u; s < n_fp; ++s) {
+                                if (seen_fp[s] == rv) { dup = true; break; }
+                            }
+                            if (!dup) seen_fp[n_fp++] = rv;
+                        }
+                    }
+                }
+            }
+            live_gp = n_gp;
+            live_fp = n_fp;
+        }
+
+        uint32_t gp_budget = 0u, max_gp_hoist = 0u;
+        if (tight_gpr) {
+            gp_budget    = (alloc_gpr > 2u) ? (alloc_gpr - 2u) : 1u;
+            if (gp_budget > 8u) gp_budget = 8u;
+            max_gp_hoist = 2u;
+        } else if (has_hot_call) {
+            gp_budget    = 9u;
+            max_gp_hoist = 3u;
+        } else if (has_any_call) {
+            gp_budget    = 10u;
+            max_gp_hoist = 3u;
+        } else {
+            gp_budget    = 18u;
+            max_gp_hoist = 6u;
+        }
+        uint32_t avail_gp = (live_gp < gp_budget) ? (gp_budget - live_gp) : 0u;
+        uint32_t gp_cap   = (avail_gp < max_gp_hoist) ? avail_gp : max_gp_hoist;
+
+        uint32_t fp_budget    = !allow_fp ? 0u : (has_any_call ? 8u : 16u);
+        uint32_t max_fp_hoist = !allow_fp ? 0u : (has_any_call ? 2u : 6u);
+        uint32_t avail_fp     = (live_fp < fp_budget) ? (fp_budget - live_fp) : 0u;
+        uint32_t fp_cap       = (avail_fp < max_fp_hoist) ? avail_fp : max_fp_hoist;
+
+        uint32_t ins_pos   = rv32_licm_preheader_insert_pos(&mf->blocks.data[prehdr]);
+        uint32_t picked_gp = 0u;
+        uint32_t picked_fp = 0u;
+        uint32_t total_cap = gp_cap + fp_cap;
+
+        for (uint32_t pick = 0u; pick < total_cap; ++pick) {
+            uint32_t best_k  = RV32_LICM_KEY_CAP;
+            uint64_t best_sc = 0u;
+            for (uint32_t ki = 0u; ki < nkeys; ++ki) {
+                if (keys[ki].selected || keys[ki].hot_uses == 0u) continue;
+                bool is_fp_key = (keys[ki].rep.kind == RV32_PDEF_FP_IMM ||
+                                  keys[ki].rep.kind == RV32_PDEF_FP_F64);
+                if (is_fp_key) {
+                    if (picked_fp >= fp_cap) continue;
+                    if (!keys[ki].in_hdr &&
+                        (has_any_call || !keys[ki].stays_in_loop ||
+                         live_fp + picked_fp + 2u > fp_budget)) {
+                        continue;
+                    }
+                } else {
+                    if (picked_gp >= gp_cap) continue;
+                    if ((has_hot_call || tight_gpr) && !keys[ki].in_hdr) continue;
+                    if (tight_gpr && keys[ki].rep.cost < 2u && keys[ki].hot_uses < 2u) continue;
+                    if (!keys[ki].in_hdr) {
+                        if (has_any_call || !keys[ki].stays_in_loop ||
+                            live_gp + picked_gp + 2u > gp_budget) {
+                            continue;
+                        }
+                    }
+                }
+                uint64_t sc = (uint64_t)keys[ki].hot_uses * (uint64_t)keys[ki].rep.cost +
+                              (keys[ki].in_hdr ? 4u : 0u);
+                if (sc > best_sc) {
+                    best_sc = sc;
+                    best_k  = ki;
+                }
+            }
+            if (best_k >= nkeys) break;
+            keys[best_k].selected = true;
+            if (keys[best_k].rep.kind == RV32_PDEF_FP_IMM ||
+                keys[best_k].rep.kind == RV32_PDEF_FP_F64) {
+                picked_fp++;
+            } else {
+                picked_gp++;
+            }
+
+            /* Preheader CSE: reuse an identical def already live at ins_pos after any call. */
+            MVReg hoist_v = MVREG_NONE;
+            {
+                const MBlock *pb = &mf->blocks.data[prehdr];
+                for (uint32_t pj = 0u; pj < ins_pos && pj < pb->insts.len; ++pj) {
+                    if (rv32_licm_is_call(&pb->insts.data[pj])) {
+                        hoist_v = MVREG_NONE;
+                        continue;
+                    }
+                    Rv32PureDef ppd;
+                    if (rv32_licm_match_pure_def(mf, pb, pj, def_cnt, vreg_uses, allow_fp, &ppd)) {
+                        if (rv32_licm_pure_def_eq(&ppd, &keys[best_k].rep)) {
+                            hoist_v = ppd.dst;
+                        }
+                        pj += (uint32_t)ppd.insn_len - 1u;
+                    }
+                }
+            }
+
+            if (hoist_v == MVREG_NONE) {
+                const Rv32LicmOcc *o0 = &occs[keys[best_k].first_occ];
+                MInst copy_ins[2];
+                for (uint8_t di = 0u; di < o0->insn_len; ++di) {
+                    copy_ins[di] = mf->blocks.data[o0->blk].insts.data[o0->idx + (uint32_t)di];
+                }
+                rv32_licm_insert_many_before(&mf->blocks.data[prehdr], ins_pos,
+                                             copy_ins, (uint32_t)o0->insn_len);
+                ins_pos += (uint32_t)o0->insn_len;
+                hoist_v  = o0->dst;
+            }
+
+            for (uint32_t oi = 0u; oi < noccs; ++oi) {
+                if (occs[oi].key_idx != best_k) continue;
+                MBlock *ob = &mf->blocks.data[occs[oi].blk];
+                for (uint8_t di = 0u; di < occs[oi].insn_len; ++di) {
+                    ob->insts.data[occs[oi].idx + (uint32_t)di].op       = MI_NOP;
+                    ob->insts.data[occs[oi].idx + (uint32_t)di].op_count = 0u;
+                }
+                if (occs[oi].dst != hoist_v) {
+                    repl[occs[oi].dst]    = hoist_v;
+                    def_cnt[occs[oi].dst] = 0u;
+                    if (occs[oi].aux_dst != MVREG_NONE && occs[oi].aux_dst < nv) {
+                        def_cnt[occs[oi].aux_dst] = 0u;
+                    }
+                    any_repl = true;
+                }
+                any_mod = true;
+            }
+        }
+    }
+
+    if (any_repl) {
+        for (uint32_t b = 0u; b < nb; ++b) {
+            MBlock *blk = &mf->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                MInst *ins = &blk->insts.data[j];
+                if (ins->op == MI_NOP) continue;
+                if (ins->op == MI_PCOPY && ins->aux_id < mf->pcopies.len) {
+                    MPCopyBundle *pc = &mf->pcopies.data[ins->aux_id];
+                    for (uint32_t k = 0u; k < pc->count; ++k) {
+                        if (!pc->entries[k].src_is_imm && pc->entries[k].src < nv) {
+                            pc->entries[k].src = rv32_licm_resolve_repl(repl, nv, pc->entries[k].src);
+                        }
+                    }
+                    continue;
+                }
+                for (uint8_t k = 0u; k < ins->op_count; ++k) {
+                    if (ins->ops[k].kind == MOP_VREG && ins->ops[k].is_use &&
+                        ins->ops[k].u.vreg < nv) {
+                        ins->ops[k].u.vreg = rv32_licm_resolve_repl(repl, nv, ins->ops[k].u.vreg);
+                    }
+                }
+            }
+        }
+        for (uint32_t i = 0u; i < mf->dbg_vars.len; ++i) {
+            if (mf->dbg_vars.data[i].kind == MVAR_LOC_VREG && mf->dbg_vars.data[i].vreg < nv) {
+                mf->dbg_vars.data[i].vreg = rv32_licm_resolve_repl(repl, nv, mf->dbg_vars.data[i].vreg);
+            }
+        }
+    }
+    if (any_mod) {
+        for (uint32_t b = 0u; b < nb; ++b) {
+            MBlock *blk = &mf->blocks.data[b];
+            uint32_t w = 0u;
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                if (blk->insts.data[j].op != MI_NOP) {
+                    if (w != j) blk->insts.data[w] = blk->insts.data[j];
+                    w++;
+                }
+            }
+            blk->insts.len = w;
+        }
+    }
+
+    free(rpo);
+    free(rpo_num);
+    free(idom);
+    free(blk_has_call);
+    free(blk_has_sw);
+    free(blk_is_exit);
+    free(def_cnt);
+    free(vreg_uses);
+    free(repl);
+    free(in_cur_loop);
+    free(loop_blks);
+    free(bfs_q);
+    free(cf_vis);
+    free(vreg_kstamp);
+    free(vreg_kid);
+}
+
+/* =========================================================================
  * Public Entry Point
  * ========================================================================= */
 
@@ -4759,6 +5626,7 @@ bool pir_rv32_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn
             }
         }
         pir_mir_opt_lsr32(out_mf, is_rv32e ? &RV32EC_LSR_OPS : &RV32_LSR_OPS, vreg_u16, init_vregs);
+        rv32_licm_pure_defs(out_mf);
         free(vreg_u16);
     }
 

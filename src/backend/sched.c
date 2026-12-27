@@ -7,8 +7,8 @@
  * Descriptor-Driven Post-RA Intra-Block Latency List Scheduler for In-Order
  * and Multi-Issue RISC/Mainframe Cores.
  *
- * Targets: Thumb-1, Thumb-2, ARM32, RV32, RV32EC, RV64, LoongArch64, MIPS32,
- *          MIPS64, PPC32, PPC64, SPARC32, SPARC64, s390x, Xtensa.
+ * Targets: ARM64, Thumb-1, Thumb-2, ARM32, RV32, RV32EC, RV64, LoongArch64,
+ *          MIPS32, MIPS64, PPC32, PPC64, SPARC32, SPARC64, s390x, Xtensa.
  * Runs right after frame lowering (identically for ASM and direct-obj emission),
  * reordering maximal barrier-free regions to hide load-use, multiply, and
  * floating-point pipeline latencies, with optional caller/window-saved GP and
@@ -21,7 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define SCHED_MAX_REGION 96u
+#define SCHED_MAX_REGION 128u
 
 typedef struct {
     uint64_t def_mask;
@@ -306,8 +306,76 @@ static bool sched_analyze_t2(const MInst *ins, const PirTargetSpec *target, Sche
 }
 
 /* =========================================================================
- * 2. RISC-V (RV32 / RV32EC / RV64) & LoongArch64 Analyzer
+ * 2. RISC-V (RV32 / RV32EC / RV64 + RVV) & LoongArch64 Analyzer
  * ========================================================================= */
+
+static uint32_t sched_vec_arr_lanes(MVecArr a) {
+    switch (a) {
+        case MARR_NONE: return 0u;
+        case MARR_8B:   return 8u;
+        case MARR_4H:   return 4u;
+        case MARR_2S:   return 2u;
+        case MARR_16B:  return 16u;
+        case MARR_8H:   return 8u;
+        case MARR_4S:   return 4u;
+        case MARR_2D:   return 2u;
+        case MARR_32B:  return 32u;
+        case MARR_16H:  return 16u;
+        case MARR_8S:   return 8u;
+        case MARR_4D:   return 4u;
+        case MARR_64B:  return 64u;
+        case MARR_32H:  return 32u;
+        case MARR_16S:  return 16u;
+        case MARR_8D:   return 8u;
+    }
+    return 0u;
+}
+
+static uint8_t sched_vec_arr_bytes(MVecArr a) {
+    switch (a) {
+        case MARR_NONE:
+            return 0u;
+        case MARR_8B:  case MARR_4H:  case MARR_2S:
+            return 8u;
+        case MARR_16B: case MARR_8H:  case MARR_4S:  case MARR_2D:
+            return 16u;
+        case MARR_32B: case MARR_16H: case MARR_8S:  case MARR_4D:
+            return 32u;
+        case MARR_64B: case MARR_32H: case MARR_16S: case MARR_8D:
+            return 64u;
+    }
+    return 0u;
+}
+
+static bool sched_rv64_is_lmul2(const PirTargetSpec *target, MVecArr arr, uint8_t width) {
+    if (!target || target->arch != PIR_ARCH_RV64 || target->caps.max_simd_bits != 128u) {
+        return false;
+    }
+    if (width == 32u) return true;
+    return arr != MARR_NONE && sched_vec_arr_bytes(arr) == 32u;
+}
+
+/* Map RV64 GP/FP/RVV physical register to SchedNode bitmask.
+ * For RVV regs (r >= 32), RV32_FP(k) maps to hardware v((k + 1) & 31).
+ * When lmul2 is true, an LMUL=m2 pair (v_even, v_even + 1) occupies BOTH
+ * RV32_FP((v_even + 31) & 31) and RV32_FP(v_even), preventing any LMUL=m1
+ * op touching either register from reordering across the LMUL=m2 op. */
+static uint64_t sched_rv64_vreg_bit(MPReg r, bool lmul2) {
+    if (r < 32u) return (r == RV32_ZERO) ? 0u : (UINT64_C(1) << r);
+    if (r >= 64u) return 0u;
+    if (!lmul2) return UINT64_C(1) << r;
+    uint32_t v      = (rv32_reg_num(r) + 1u) & 31u;
+    uint32_t v_even = v & ~1u;
+    uint32_t p0     = (v_even + 31u) & 31u;
+    uint32_t p1     = v_even;
+    return (UINT64_C(1) << (32u + p0)) | (UINT64_C(1) << (32u + p1));
+}
+
+static uint64_t sched_rv64_reg_bit_cb(MPReg r, uint8_t op_idx, const MInst *ins, uint32_t flags) {
+    (void)ins;
+    bool lmul2 = (op_idx < 32u) && ((flags & (1u << op_idx)) != 0u);
+    return sched_rv64_vreg_bit(r, lmul2);
+}
 
 static bool sched_analyze_rv(const MInst *ins, const PirTargetSpec *target, SchedNode *nd) {
     PirArch arch = target->arch;
@@ -319,8 +387,27 @@ static bool sched_analyze_rv(const MInst *ins, const PirTargetSpec *target, Sche
     uint64_t scratch = (arch == PIR_ARCH_RV32EC)
                        ? ((UINT64_C(1) << 5u) | (UINT64_C(1) << 6u) | (UINT64_C(1) << 7u))
                        : ((UINT64_C(1) << 29u) | (UINT64_C(1) << 30u) | (UINT64_C(1) << 31u));
+    /* RVV hardware scratches: v30 = RV32_FP(29) [bit 61], v31 = RV32_FP(30) [bit 62],
+     * v0 = RV32_FP(31) [bit 63]. */
+    uint64_t v30_bit  = UINT64_C(1) << 61u;
+    uint64_t v31_bit  = UINT64_C(1) << 62u;
+    uint64_t v0_bit   = UINT64_C(1) << 63u;
+    uint64_t vscratch = v30_bit | v31_bit | v0_bit;
+
+    uint32_t m2_op_mask = 0u;
+    uint32_t force_use_op0 = 0u;
 
     switch ((unsigned)ins->op) {
+        case MI_COPY:
+            if (arch != PIR_ARCH_RV64 || ins->op_count != 2u ||
+                ins->ops[0].kind != MOP_PREG || ins->ops[1].kind != MOP_PREG) {
+                return false;
+            }
+            nd->lat = 1u;
+            if (ins->width >= 16u && sched_rv64_is_lmul2(target, ins->arr, ins->width)) {
+                m2_op_mask = 0x3u;
+            }
+            break;
         case MI_RV32_LD: case MI_RV32_FLD: case MI_RV32_ST: case MI_RV32_FST: {
             bool is_st = (ins->op == MI_RV32_ST || ins->op == MI_RV32_FST);
             uint8_t lat = is_st ? 1u : ((ins->op == MI_RV32_FLD || is_64) ? 3u : 2u);
@@ -343,7 +430,14 @@ static bool sched_analyze_rv(const MInst *ins, const PirTargetSpec *target, Sche
             nd->lat = 4u;
             nd->def_mask |= scratch;
             break;
-        case MI_RV32_FMV_RR: case MI_RV32_FMV_W_X: case MI_RV32_FMV_X_W:
+        case MI_RV32_FMV_RR:
+            nd->lat = 1u;
+            if (arch == PIR_ARCH_RV64 && ins->width >= 16u &&
+                sched_rv64_is_lmul2(target, ins->arr, ins->width)) {
+                m2_op_mask = 0x3u;
+            }
+            break;
+        case MI_RV32_FMV_W_X: case MI_RV32_FMV_X_W:
         case MI_RV32_FNEG: case MI_RV32_FABS:
             nd->lat = 1u;
             break;
@@ -402,12 +496,314 @@ static bool sched_analyze_rv(const MInst *ins, const PirTargetSpec *target, Sche
                 nd->def_mask |= scratch;
             }
             break;
+
+        /* ---- RV64 RVV 1.0 Vector Instructions ---- */
+        case MI_VEC_LD: case MI_VEC_ST: {
+            if (arch != PIR_ARCH_RV64) return false;
+            if (ins->op_count < 3u || ins->ops[0].kind != MOP_PREG ||
+                !rv32_is_fp_preg(ins->ops[0].u.preg) ||
+                ins->ops[1].kind != MOP_PREG || ins->ops[2].kind != MOP_IMM) {
+                return false;
+            }
+            bool is_st   = (ins->op == MI_VEC_ST);
+            bool is_m2   = sched_rv64_is_lmul2(target, ins->arr, ins->width);
+            int64_t disp = ins->ops[2].u.imm;
+            if (ins->op_count >= 4u) {
+                if (is_m2) return false;
+                if (ins->ops[3].kind != MOP_PREG && ins->ops[3].kind != MOP_IMM) return false;
+                if (is_st) nd->is_store = true;
+                else       nd->is_load  = true;
+                nd->lat = is_st ? 1u : 4u;
+                if (disp != 0 || ins->ops[3].kind == MOP_IMM) nd->def_mask |= scratch;
+                if (sched_vec_arr_lanes(ins->arr) > 31u)      nd->def_mask |= scratch;
+            } else {
+                uint8_t def_w = sched_vec_arr_bytes(ins->arr);
+                uint8_t mw    = ins->width ? ins->width : def_w;
+                if (is_st) nd->is_store = true;
+                else       nd->is_load  = true;
+                nd->lat = is_st ? 1u : 4u;
+                if (mw != 0u) {
+                    nd->has_mem_addr = true;
+                    nd->mem_base     = ins->ops[1].u.preg;
+                    nd->mem_off      = disp;
+                    nd->mem_w        = mw;
+                }
+                if (disp != 0) nd->def_mask |= scratch;
+                if (!is_m2 && (mw == 0u || mw > 31u || sched_vec_arr_lanes(ins->arr) > 31u)) {
+                    nd->def_mask |= scratch;
+                }
+                if (is_m2) m2_op_mask = 0x1u;
+            }
+            break;
+        }
+        case MI_VEC_ZERO: {
+            if (arch != PIR_ARCH_RV64 || ins->op_count < 1u || ins->ops[0].kind != MOP_PREG) {
+                return false;
+            }
+            bool is_m2 = sched_rv64_is_lmul2(target, ins->arr, ins->width);
+            nd->lat = 1u;
+            if (is_m2) m2_op_mask = 0x1u;
+            else if (ins->width > 31u) nd->def_mask |= scratch;
+            break;
+        }
+        case MI_VEC_SPLAT: {
+            if (arch != PIR_ARCH_RV64 || ins->op_count < 2u ||
+                ins->ops[0].kind != MOP_PREG || ins->ops[1].kind != MOP_PREG) {
+                return false;
+            }
+            bool is_m2 = sched_rv64_is_lmul2(target, ins->arr, ins->width);
+            nd->lat = 2u;
+            if (is_m2) m2_op_mask = 0x1u;
+            if (sched_vec_arr_lanes(ins->arr) > 31u) nd->def_mask |= scratch;
+            break;
+        }
+        case MI_VEC_ADD:  case MI_VEC_SUB:  case MI_VEC_MUL:
+        case MI_VEC_SHL:  case MI_VEC_SHR:  case MI_VEC_SAR:
+        case MI_VEC_AND:  case MI_VEC_OR:   case MI_VEC_XOR:
+        case MI_VEC_NEG:
+        case MI_VEC_FADD: case MI_VEC_FSUB: case MI_VEC_FMUL: case MI_VEC_FDIV:
+        case MI_VEC_FNEG: case MI_VEC_FABS: case MI_VEC_FSQRT: {
+            if (arch != PIR_ARCH_RV64 || ins->op_count < 2u || ins->ops[0].kind != MOP_PREG) {
+                return false;
+            }
+            bool is_m2 = sched_rv64_is_lmul2(target, ins->arr, ins->width);
+            if (ins->op == MI_VEC_FDIV || ins->op == MI_VEC_FSQRT)      nd->lat = 16u;
+            else if (ins->op == MI_VEC_FADD || ins->op == MI_VEC_FSUB ||
+                     ins->op == MI_VEC_FMUL || ins->op == MI_VEC_MUL)   nd->lat = 4u;
+            else                                                         nd->lat = 2u;
+            if (is_m2) {
+                m2_op_mask = 0x3u;
+                if (ins->op_count >= 3u && ins->ops[2].kind == MOP_PREG &&
+                    rv32_is_fp_preg(ins->ops[2].u.preg)) {
+                    m2_op_mask |= 0x4u;
+                }
+            }
+            if (sched_vec_arr_lanes(ins->arr) > 31u ||
+                (!is_m2 && (ins->op == MI_VEC_AND || ins->op == MI_VEC_OR || ins->op == MI_VEC_XOR) &&
+                 ins->width > 31u)) {
+                nd->def_mask |= scratch;
+            }
+            break;
+        }
+        case MI_VEC_FMA: {
+            if (arch != PIR_ARCH_RV64 || ins->op_count < 3u ||
+                ins->ops[0].kind != MOP_PREG || ins->ops[1].kind != MOP_PREG ||
+                ins->ops[2].kind != MOP_PREG) {
+                return false;
+            }
+            bool is_m2 = sched_rv64_is_lmul2(target, ins->arr, ins->width);
+            nd->lat = 4u;
+            force_use_op0 = 1u; /* vmacc/vfmacc always reads accumulator vd */
+            if (is_m2) {
+                m2_op_mask = 0x5u; /* ops[0], ops[2] */
+                if (ins->aux_id != 2u && rv32_is_fp_preg(ins->ops[1].u.preg)) {
+                    m2_op_mask |= 0x2u;
+                }
+            }
+            if (sched_vec_arr_lanes(ins->arr) > 31u) nd->def_mask |= scratch;
+            break;
+        }
+        case MI_VEC_WMACC: {
+            if (arch != PIR_ARCH_RV64 || ins->op_count < 3u ||
+                ins->ops[0].kind != MOP_PREG || ins->ops[1].kind != MOP_PREG ||
+                ins->ops[2].kind != MOP_PREG ||
+                !rv32_is_fp_preg(ins->ops[0].u.preg) ||
+                !rv32_is_fp_preg(ins->ops[2].u.preg)) {
+                return false;
+            }
+            bool is_m2  = sched_rv64_is_lmul2(target, ins->arr, ins->width);
+            bool is_wv  = (ins->aux_id == 3u);
+            bool is_vx  = (ins->aux_id == 4u || ins->aux_id == 5u);
+            nd->lat = (ins->aux_id == 2u || ins->aux_id == 3u) ? 3u : 4u;
+            if (ins->aux_id == 0u || ins->aux_id == 4u) {
+                force_use_op0 = 1u; /* vwmacc.{vv,vx} reads wide accumulator vd */
+            }
+            if (is_m2) {
+                m2_op_mask = 0x1u; /* ops[0] is wide LMUL=m2 */
+                if (is_wv) m2_op_mask |= 0x4u; /* vwadd.wv ops[2] is wide LMUL=m2 */
+            }
+            /* Account for overlap staging copies into v0/v30/v31 in rv64_asm/encode. */
+            uint32_t vd  = (rv32_reg_num(ins->ops[0].u.preg) + 1u) & 31u;
+            uint32_t vs2 = (rv32_reg_num(ins->ops[2].u.preg) + 1u) & 31u;
+            bool ov2 = !is_wv && (vd == vs2 || (is_m2 && ((vd + 1u) & 31u) == vs2));
+            bool ov1 = false;
+            if (!is_vx && rv32_is_fp_preg(ins->ops[1].u.preg)) {
+                uint32_t vs1 = (rv32_reg_num(ins->ops[1].u.preg) + 1u) & 31u;
+                ov1 = (vd == vs1 || (is_m2 && ((vd + 1u) & 31u) == vs1));
+            }
+            if (ov1 || ov2) nd->def_mask |= vscratch;
+            if (sched_vec_arr_lanes(ins->arr) > 31u) nd->def_mask |= scratch;
+            break;
+        }
+        case MI_VEC_CVT: {
+            if (arch != PIR_ARCH_RV64 || ins->op_count < 2u ||
+                ins->ops[0].kind != MOP_PREG || ins->ops[1].kind != MOP_PREG ||
+                !rv32_is_fp_preg(ins->ops[0].u.preg) ||
+                !rv32_is_fp_preg(ins->ops[1].u.preg)) {
+                return false;
+            }
+            uint32_t vl = sched_vec_arr_lanes(ins->arr);
+            uint32_t vd = (rv32_reg_num(ins->ops[0].u.preg) + 1u) & 31u;
+            uint32_t vs = (rv32_reg_num(ins->ops[1].u.preg) + 1u) & 31u;
+            PirVecCvtKind ck = (PirVecCvtKind)ins->aux_id;
+            nd->lat = 3u;
+            switch (ck) {
+                case PIR_VCVT_NONE:
+                    return false;
+                case PIR_VCVT_SEXT_B2H: case PIR_VCVT_SEXT_H2W: case PIR_VCVT_SEXT_W2D:
+                case PIR_VCVT_ZEXT_B2H: case PIR_VCVT_ZEXT_H2W: case PIR_VCVT_ZEXT_W2D: {
+                    bool is_m2 = sched_rv64_is_lmul2(target, ins->arr, ins->width);
+                    if (is_m2) m2_op_mask = 0x1u;
+                    if (vd == vs || (is_m2 && ((vd + 1u) & 31u) == vs)) {
+                        nd->def_mask |= v0_bit | v30_bit;
+                    }
+                    break;
+                }
+                case PIR_VCVT_TRUNC_H2B: case PIR_VCVT_TRUNC_W2H: case PIR_VCVT_TRUNC_D2W: {
+                    uint32_t eb = (ck == PIR_VCVT_TRUNC_H2B) ? 1u
+                                : (ck == PIR_VCVT_TRUNC_W2H) ? 2u : 4u;
+                    bool is_m2_src = (target->caps.max_simd_bits == 128u && vl * eb == 16u);
+                    if (is_m2_src) {
+                        m2_op_mask = 0x2u; /* ops[1] is wide LMUL=m2 source */
+                        if (vd == ((vs + 1u) & 31u)) nd->def_mask |= v0_bit | v30_bit;
+                    }
+                    break;
+                }
+                case PIR_VCVT_SITOFP_W2S: case PIR_VCVT_UITOFP_W2S:
+                case PIR_VCVT_SITOFP_D2D: case PIR_VCVT_UITOFP_D2D:
+                case PIR_VCVT_FPTOSI_S2W: case PIR_VCVT_FPTOUI_S2W:
+                case PIR_VCVT_FPTOSI_D2D: case PIR_VCVT_FPTOUI_D2D:
+                case PIR_VCVT_FPTRUNC_D2S:
+                    break;
+                case PIR_VCVT_FPEXT_S2D:
+                    if (vd == vs) nd->def_mask |= v0_bit | v30_bit;
+                    break;
+            }
+            if (vl > 31u) nd->def_mask |= scratch;
+            break;
+        }
+        case MI_VEC_SELECT: {
+            if (arch != PIR_ARCH_RV64 || ins->op_count < 3u || ins->ops[0].kind != MOP_PREG) {
+                return false;
+            }
+            bool is_m2 = sched_rv64_is_lmul2(target, ins->arr, ins->width);
+            if (ins->aux_id >= 1u && ins->aux_id <= 4u) {
+                nd->lat = 2u;
+                if (is_m2) {
+                    m2_op_mask = 0x3u;
+                    if (ins->ops[2].kind == MOP_PREG && rv32_is_fp_preg(ins->ops[2].u.preg)) {
+                        m2_op_mask |= 0x4u;
+                    }
+                }
+            } else if (ins->aux_id == 5u) {
+                if (ins->op_count < 6u) return false;
+                nd->lat = 3u;
+                nd->def_mask |= v0_bit;
+                nd->use_mask |= v0_bit;
+                if (is_m2) m2_op_mask = 0x37u; /* ops[0,1,2,4,5] */
+            } else {
+                if (ins->op_count < 4u) return false;
+                nd->lat = 3u;
+                nd->def_mask |= vscratch;
+                if (is_m2) m2_op_mask = 0xFu;
+                if (!is_m2 && ins->width > 31u) nd->def_mask |= scratch;
+            }
+            if (sched_vec_arr_lanes(ins->arr) > 31u) nd->def_mask |= scratch;
+            break;
+        }
+        case MI_VEC_CMP:
+            if (arch != PIR_ARCH_RV64 || ins->op_count < 4u) return false;
+            nd->lat = 3u;
+            nd->def_mask |= v0_bit;
+            nd->use_mask |= v0_bit;
+            if (sched_vec_arr_lanes(ins->arr) > 31u) nd->def_mask |= scratch;
+            break;
+        case MI_VEC_EXTRACT: {
+            if (arch != PIR_ARCH_RV64 || ins->op_count < 3u ||
+                ins->ops[0].kind != MOP_PREG || ins->ops[1].kind != MOP_PREG ||
+                ins->ops[2].kind != MOP_IMM) {
+                return false;
+            }
+            if (sched_rv64_is_lmul2(target, ins->arr, ins->width)) return false;
+            uint32_t lane = (uint32_t)ins->ops[2].u.imm;
+            if (ins->aux_id >= 2u && ins->aux_id <= 5u) {
+                nd->lat = 6u;
+                nd->def_mask |= v0_bit | v30_bit;
+            } else if (lane > 0u) {
+                nd->lat = 4u;
+                nd->def_mask |= v0_bit;
+                if (lane > 31u) nd->def_mask |= scratch;
+            } else {
+                nd->lat = 3u;
+            }
+            if (sched_vec_arr_lanes(ins->arr) > 31u) nd->def_mask |= scratch;
+            break;
+        }
+        case MI_VEC_INSERT:
+            if (arch != PIR_ARCH_RV64 || ins->op_count < 4u) return false;
+            nd->lat = 3u;
+            nd->def_mask |= v0_bit | scratch;
+            nd->use_mask |= v0_bit;
+            break;
+        case MI_VEC_SHUFFLE: {
+            if (arch != PIR_ARCH_RV64 || ins->aux_width == 0u ||
+                ins->op_count < 3u || ins->ops[0].kind != MOP_PREG ||
+                ins->ops[1].kind != MOP_PREG) {
+                return false;
+            }
+            if (ins->aux_id == 2u) {
+                nd->lat = 3u;
+                m2_op_mask = 0x1u; /* LMUL=m2 pair merge dst */
+                nd->def_mask |= v0_bit | v30_bit;
+            } else if (ins->aux_id == 3u) {
+                nd->lat = 2u;
+                m2_op_mask = 0x2u; /* LMUL=m2 pair src */
+                if (ins->aux_width != 1u) nd->def_mask |= v30_bit;
+            } else if (ins->aux_id == 1u) {
+                if (sched_rv64_is_lmul2(target, ins->arr, ins->width)) return false;
+                nd->lat = 2u;
+                force_use_op0 = 1u; /* vslideup preserves lower lanes of vd */
+                nd->def_mask |= v0_bit | v30_bit;
+                if (ins->aux_width > 31u || sched_vec_arr_lanes(ins->arr) > 31u) {
+                    nd->def_mask |= scratch;
+                }
+            } else if (ins->aux_id == 0u) {
+                if (sched_rv64_is_lmul2(target, ins->arr, ins->width)) return false;
+                nd->lat = 2u;
+                if (ins->aux_width > 31u || sched_vec_arr_lanes(ins->arr) > 31u) {
+                    nd->def_mask |= scratch;
+                }
+            } else {
+                return false;
+            }
+            break;
+        }
+        case MI_VEC_FROM_GP:
+            if (arch != PIR_ARCH_RV64 || ins->op_count < 2u) return false;
+            nd->lat = 2u;
+            break;
+        case MI_VEC_TO_GP:
+            if (arch != PIR_ARCH_RV64 || ins->op_count < 2u) return false;
+            nd->lat = 3u;
+            if (ins->op_count >= 3u && ins->ops[2].kind == MOP_IMM && ins->ops[2].u.imm != 0) {
+                nd->def_mask |= v0_bit;
+            }
+            break;
+
         default:
             return false;
     }
 
-    return sched_collect_preg_masks(ins, nd, 64u, RV32_ZERO,
-                                    UINT64_C(1) << RV32_SP, NULL, 0u);
+    if (!sched_collect_preg_masks(ins, nd, 64u, RV32_ZERO,
+                                  UINT64_C(1) << RV32_SP,
+                                  (m2_op_mask != 0u) ? sched_rv64_reg_bit_cb : NULL,
+                                  m2_op_mask)) {
+        return false;
+    }
+    if (force_use_op0 != 0u && ins->op_count >= 1u && ins->ops[0].kind == MOP_PREG) {
+        nd->use_mask |= sched_rv64_vreg_bit(ins->ops[0].u.preg, (m2_op_mask & 1u) != 0u);
+    }
+    return true;
 }
 
 /* =========================================================================
@@ -875,6 +1271,285 @@ static bool sched_analyze_xtensa(const MInst *ins, const PirTargetSpec *target, 
 }
 
 /* =========================================================================
+ * 7b. AArch64 (ARM64) Analyzer
+ * ========================================================================= */
+
+static bool sched_a64_op_is_xzr(const MInst *ins, uint8_t k) {
+    switch ((unsigned)ins->op) {
+        case MI_A64_LDR: case MI_A64_STR:
+        case MI_A64_LDR_REG: case MI_A64_STR_REG:
+            return k == 0u;
+        case MI_A64_LDP: case MI_A64_STP:
+            return k == 0u || k == 1u;
+        case MI_A64_ADCS: case MI_A64_SBCS:
+        case MI_A64_ADC:  case MI_A64_SBC:
+        case MI_A64_EXTR:
+        case MI_A64_CSEL: case MI_A64_CSINC:
+            return k <= 2u;
+        case MI_A64_CCMP:
+            return k <= 1u;
+        case MI_A64_MADD: case MI_A64_MSUB:
+            return k == 3u;
+        case MI_A64_AND_RI: case MI_A64_ORR_RI: case MI_A64_EOR_RI:
+            return k == 1u;
+        case MI_A64_SUB_RR: case MI_A64_SUBS_RR:
+            return ins->aux_id == 1u && k == 1u; /* neg/negs pseudo */
+        case MI_A64_ORR_RR:
+            return ins->aux_id == 2u && k == 1u; /* mvn pseudo */
+        default:
+            return false;
+    }
+}
+
+static bool sched_a64_op_is_sp(const MInst *ins, uint8_t k) {
+    switch ((unsigned)ins->op) {
+        case MI_A64_LDR: case MI_A64_STR:
+        case MI_A64_LDR_REG: case MI_A64_STR_REG:
+            return k == 1u;
+        case MI_A64_LDP: case MI_A64_STP:
+            return k == 2u;
+        case MI_A64_ADD_RI: case MI_A64_SUB_RI:
+            return k == 0u || k == 1u;
+        case MI_A64_ADDS_RI: case MI_A64_SUBS_RI:
+            return k == 0u || k == 1u;
+        case MI_A64_ADD_RR: case MI_A64_SUB_RR:
+            return k == 0u || k == 1u;
+        case MI_A64_AND_RI: case MI_A64_ORR_RI: case MI_A64_EOR_RI:
+            return k == 0u;
+        case MI_A64_CMP_RI:
+            return ins->aux_id == 0u && k == 0u;
+        default:
+            return false;
+    }
+}
+
+static bool sched_analyze_a64(const MInst *ins, const PirTargetSpec *target, SchedNode *nd) {
+    (void)target;
+    memset(nd, 0, sizeof(*nd));
+    if (ins->is_call || ins->is_volatile) return false;
+
+    bool force_use_op0 = false;
+    MPReg wb_base = MREG_NONE;
+
+    switch ((unsigned)ins->op) {
+        case MI_A64_LDR: case MI_A64_STR: {
+            if (ins->op_count < 3u || ins->ops[0].kind != MOP_PREG ||
+                ins->ops[1].kind != MOP_PREG || ins->ops[2].kind != MOP_IMM) {
+                return false;
+            }
+            bool is_st = (ins->op == MI_A64_STR);
+            MPReg base = ins->ops[1].u.preg;
+            if (is_st) nd->is_store = true;
+            else       nd->is_load  = true;
+            nd->lat = is_st ? 1u : 4u;
+            if (ins->addr_mode != MADDR_OFFSET) {
+                if (base == A64_SP) return false; /* SP writeback = barrier */
+                wb_base = base;
+            } else {
+                nd->has_mem_addr = true;
+                nd->mem_base     = base;
+                nd->mem_off      = ins->ops[2].u.imm;
+                nd->mem_w        = ins->width ? ins->width : 8u;
+            }
+            break;
+        }
+        case MI_A64_LDR_REG: case MI_A64_STR_REG: {
+            if (ins->op_count < 3u || ins->ops[0].kind != MOP_PREG ||
+                ins->ops[1].kind != MOP_PREG || ins->ops[2].kind != MOP_PREG) {
+                return false;
+            }
+            bool is_st = (ins->op == MI_A64_STR_REG);
+            if (is_st) nd->is_store = true;
+            else       nd->is_load  = true;
+            nd->lat = is_st ? 1u : 4u;
+            break;
+        }
+        case MI_A64_LDP: case MI_A64_STP: {
+            if (ins->op_count < 4u || ins->ops[0].kind != MOP_PREG ||
+                ins->ops[1].kind != MOP_PREG || ins->ops[2].kind != MOP_PREG ||
+                ins->ops[3].kind != MOP_IMM) {
+                return false;
+            }
+            bool is_st = (ins->op == MI_A64_STP);
+            MPReg base = ins->ops[2].u.preg;
+            if (is_st) nd->is_store = true;
+            else       nd->is_load  = true;
+            nd->lat = is_st ? 1u : 4u;
+            if (ins->addr_mode != MADDR_OFFSET) {
+                if (base == A64_SP) return false; /* SP writeback = barrier */
+                wb_base = base;
+            } else {
+                uint8_t ew = ins->width ? ins->width : 8u;
+                nd->has_mem_addr = true;
+                nd->mem_base     = base;
+                nd->mem_off      = ins->ops[3].u.imm;
+                nd->mem_w        = (uint8_t)(ew * 2u);
+            }
+            break;
+        }
+        case MI_A64_SYM_ADDR: {
+            if (ins->op_count < 2u || ins->ops[0].kind != MOP_PREG ||
+                ins->ops[1].kind != MOP_SYM || ins->ops[1].u.sym.is_tls) {
+                return false;
+            }
+            if (ins->ops[1].u.sym.name &&
+                strncmp(ins->ops[1].u.sym.name, "__pir_lsda_", 11) == 0) {
+                return false;
+            }
+            if (ins->ops[1].u.sym.use_got) {
+                nd->is_load = true;
+                nd->lat     = 4u;
+            } else {
+                nd->lat     = 2u;
+            }
+            break;
+        }
+        case MI_A64_MOVK:
+            nd->lat = 1u;
+            force_use_op0 = true;
+            break;
+        case MI_A64_MOVZ: case MI_A64_MOVN: case MI_A64_MOV_RR:
+        case MI_A64_ADD_RR: case MI_A64_ADD_RI:
+        case MI_A64_SUB_RR: case MI_A64_SUB_RI:
+        case MI_A64_AND_RR: case MI_A64_ORR_RR: case MI_A64_EOR_RR:
+        case MI_A64_AND_RI: case MI_A64_ORR_RI: case MI_A64_EOR_RI:
+        case MI_A64_LSL_RR: case MI_A64_LSR_RR: case MI_A64_ASR_RR: case MI_A64_ROR_RR:
+        case MI_A64_LSL_RI: case MI_A64_LSR_RI: case MI_A64_ASR_RI: case MI_A64_ROR_RI:
+        case MI_A64_EXTR:
+        case MI_A64_CLZ: case MI_A64_RBIT: case MI_A64_REV: case MI_A64_REV16:
+        case MI_A64_SXTB: case MI_A64_SXTH: case MI_A64_SXTW:
+        case MI_A64_UXTB: case MI_A64_UXTH: case MI_A64_UBFX:
+            nd->lat = 1u;
+            break;
+        case MI_A64_ADDS_RR: case MI_A64_ADDS_RI:
+        case MI_A64_SUBS_RR: case MI_A64_SUBS_RI:
+        case MI_A64_CMP_RR:  case MI_A64_CMP_RI:
+        case MI_A64_CMP_SXTW: case MI_A64_CMP_ASR63:
+            nd->lat = 1u;
+            nd->writes_flags = true;
+            break;
+        case MI_A64_ADCS: case MI_A64_SBCS: case MI_A64_CCMP:
+            nd->lat = 1u;
+            nd->reads_flags  = true;
+            nd->writes_flags = true;
+            break;
+        case MI_A64_ADC: case MI_A64_SBC:
+        case MI_A64_CSET: case MI_A64_CSEL: case MI_A64_CSINC: case MI_A64_CNEG:
+            nd->lat = 1u;
+            nd->reads_flags = true;
+            break;
+        case MI_A64_MUL: case MI_A64_MADD: case MI_A64_MSUB:
+        case MI_A64_SMULL: case MI_A64_UMULL: case MI_A64_SMULH: case MI_A64_UMULH:
+            nd->lat = 3u;
+            break;
+        case MI_A64_SDIV: case MI_A64_UDIV:
+            nd->lat = 10u;
+            break;
+        case MI_A64_FMOV_RR: case MI_A64_FMOV_IMM:
+        case MI_A64_FNEG: case MI_A64_FABS:
+            nd->lat = 2u;
+            break;
+        case MI_A64_FMOV_G2F: case MI_A64_FMOV_F2G:
+            nd->lat = 3u;
+            break;
+        case MI_A64_FADD: case MI_A64_FSUB: case MI_A64_FMUL:
+        case MI_A64_FMINNM: case MI_A64_FMAXNM:
+        case MI_A64_FRINTM: case MI_A64_FRINTP: case MI_A64_FRINTZ: case MI_A64_FRINTA:
+        case MI_A64_FCVT: case MI_A64_SCVTF: case MI_A64_UCVTF:
+        case MI_A64_FCVTZS: case MI_A64_FCVTZU:
+            nd->lat = 3u;
+            break;
+        case MI_A64_FMADD:
+            nd->lat = 4u;
+            break;
+        case MI_A64_FDIV: case MI_A64_FSQRT:
+            nd->lat = 10u;
+            break;
+        case MI_A64_FCMP:
+            nd->lat = 3u;
+            nd->writes_flags = true;
+            break;
+        case MI_A64_FCSEL:
+            nd->lat = 2u;
+            nd->reads_flags = true;
+            break;
+        case MI_A64_VADD: case MI_A64_VSUB:
+        case MI_A64_VAND: case MI_A64_VORR: case MI_A64_VEOR: case MI_A64_VMVN:
+        case MI_A64_VCMEQ: case MI_A64_VCMGT: case MI_A64_VCMGE:
+        case MI_A64_VCMHI: case MI_A64_VCMHS:
+        case MI_A64_VDUP_GP: case MI_A64_VDUP_LANE: case MI_A64_VFMOV_LANE:
+        case MI_A64_VSHL_S: case MI_A64_VSHL_U:
+        case MI_A64_VSHL_IMM: case MI_A64_VSHR_U_IMM: case MI_A64_VSHR_S_IMM:
+        case MI_A64_VNEG: case MI_A64_VABS: case MI_A64_VUQSUB:
+        case MI_A64_VSMIN: case MI_A64_VSMAX: case MI_A64_VUMIN: case MI_A64_VUMAX:
+        case MI_A64_VREV64: case MI_A64_VEXT: case MI_A64_VCNT:
+        case MI_VEC_SHUFFLE:
+            nd->lat = 2u;
+            break;
+        case MI_A64_VBIT: case MI_A64_VINS_GP: case MI_A64_VINS_LANE:
+            nd->lat = 2u;
+            force_use_op0 = true;
+            break;
+        case MI_A64_VMUL:
+        case MI_A64_VFADD: case MI_A64_VFSUB: case MI_A64_VFMUL:
+        case MI_A64_VFNEG: case MI_A64_VFABS:
+        case MI_A64_VFCMEQ: case MI_A64_VFCMGT: case MI_A64_VFCMGE:
+        case MI_A64_VUMOV: case MI_A64_VUABDL: case MI_A64_VADDV:
+        case MI_A64_VSCVTF: case MI_A64_VUCVTF: case MI_A64_VFCVTZS: case MI_A64_VFCVTZU:
+        case MI_A64_VSMULL: case MI_A64_VUMULL:
+        case MI_VEC_CVT:
+            nd->lat = 3u;
+            break;
+        case MI_A64_VFMLA: case MI_A64_VMLA: case MI_A64_VUABAL:
+        case MI_A64_VSMLAL: case MI_A64_VUMLAL:
+            nd->lat = 4u;
+            force_use_op0 = true;
+            break;
+        case MI_A64_VFDIV:
+            nd->lat = 10u;
+            break;
+        default:
+            /* MOV_SP, TLS_ADDR, LDAR/STLR/DMB/ATOMIC_*, branches, calls, SWITCH_TBL, RET, UDF */
+            return false;
+    }
+
+    for (uint8_t k = 0u; k < ins->op_count; ++k) {
+        if (ins->ops[k].kind != MOP_PREG) continue;
+        MPReg r = ins->ops[k].u.preg;
+        if (r >= 64u) return false;
+        if (r == A64_SP) {
+            if (sched_a64_op_is_xzr(ins, k)) continue;
+            if (sched_a64_op_is_sp(ins, k)) {
+                if (ins->ops[k].is_def) return false;
+                if (ins->ops[k].is_use) nd->use_mask |= (UINT64_C(1) << A64_SP);
+                continue;
+            }
+            return false;
+        }
+        uint64_t b = UINT64_C(1) << r;
+        if (ins->ops[k].is_def) nd->def_mask |= b;
+        if (ins->ops[k].is_use) nd->use_mask |= b;
+    }
+
+    if (wb_base != MREG_NONE) {
+        if (wb_base >= 31u) return false;
+        uint64_t wb_bit = UINT64_C(1) << wb_base;
+        nd->def_mask |= wb_bit;
+        nd->use_mask |= wb_bit;
+    }
+    if (force_use_op0) {
+        if (ins->op_count < 1u || ins->ops[0].kind != MOP_PREG ||
+            ins->ops[0].u.preg >= 64u || ins->ops[0].u.preg == A64_SP) {
+            return false;
+        }
+        uint64_t b0 = UINT64_C(1) << ins->ops[0].u.preg;
+        nd->def_mask |= b0;
+        nd->use_mask |= b0;
+    }
+    return true;
+}
+
+/* =========================================================================
  * 8. Declarative Target Scheduler Descriptor Table
  * ========================================================================= */
 
@@ -962,6 +1637,9 @@ static bool sched_analyze_xtensa(const MInst *ins, const PirTargetSpec *target, 
      SCHED_BIT(XT_ASM_TMP) | SCHED_BIT(XT_FP))
 
 static const SchedArchDesc SCHED_ARCH_TABLE[] = {
+    { PIR_ARCH_ARM64,       sched_analyze_a64,    false,
+      0u, 0u, 0u, 0u, 0u, 0u, 0u,
+      0u, 0u, 0u, 0u, 0u, 0u },
     { PIR_ARCH_THUMB2,      sched_analyze_t2,     true,
       T2_RENAME_CAND_MASK, T2_RENAME_CAND_MASK, T2_CALL_ARG_MASK, T2_RET_MASK, T2_CALL_CLOB_MASK,
       UINT64_C(0xFFFF), T2_NO_RENAME_MASK,
@@ -1263,6 +1941,7 @@ static uint64_t sched_active_fp_mask(const MFunc *mf, const SchedArchDesc *desc)
 
 static bool sched_inst_is_any_call(const MInst *ins) {
     return ins->is_call ||
+           ins->op == MI_A64_BL || ins->op == MI_A64_BLR ||
            ins->op == MI_T2_CALL || ins->op == MI_T2_CALL_IND ||
            ins->op == MI_RV32_CALL || ins->op == MI_RV32_CALL_IND;
 }
@@ -1278,6 +1957,13 @@ static void sched_inst_use_def(const MInst *ins, const PirTargetSpec *target,
         use = nd.use_mask & track_mask;
         def = nd.def_mask & track_mask;
     } else {
+        if (desc->arch == PIR_ARCH_THUMB2 || desc->arch == PIR_ARCH_ARM32) {
+            if (ins->op == MI_T2_PUSH && ins->op_count >= 1u && ins->ops[0].kind == MOP_IMM) {
+                use |= ((uint64_t)(uint32_t)ins->ops[0].u.imm) & desc->rename_gp_mask;
+            } else if (ins->op == MI_T2_POP && ins->op_count >= 1u && ins->ops[0].kind == MOP_IMM) {
+                def |= ((uint64_t)(uint32_t)ins->ops[0].u.imm) & desc->rename_gp_mask;
+            }
+        }
         if (fp_mask != 0u && desc->arch == PIR_ARCH_THUMB2) {
             if (ins->op == MI_T2_VPUSH && ins->op_count >= 2u &&
                 ins->ops[0].kind == MOP_IMM && ins->ops[1].kind == MOP_IMM) {
@@ -1835,6 +2521,203 @@ static void sched_rename_fp_anti_deps(MInst *insts, SchedNode *nodes, uint32_t n
     }
 }
 
+/* Return bitmask of Thumb-2 callee-saved low registers (r4..r6, plus r7 when not FP)
+ * provably saved by block 0's prologue MI_T2_PUSH before any control flow.
+ * Shrink-wrapped functions place MI_T2_PUSH in a later block, yielding 0 here (sound). */
+static uint64_t sched_t2_prologue_saved_low_mask(const MFunc *mf) {
+    if (!mf || mf->blocks.len == 0u) return 0u;
+    const MBlock *b0 = &mf->blocks.data[0];
+    uint64_t saved = 0u;
+    for (uint32_t k = 0u; k < b0->insts.len; ++k) {
+        const MInst *ins = &b0->insts.data[k];
+        if (ins->op == MI_NOP) continue;
+        if (ins->op == MI_T2_PUSH && ins->op_count >= 1u && ins->ops[0].kind == MOP_IMM) {
+            uint32_t m = (uint32_t)ins->ops[0].u.imm;
+            saved |= (uint64_t)(m & 0x00F0u); /* r4..r7 */
+            continue;
+        }
+        if (ins->op == MI_T2_VPUSH || ins->op == MI_T2_ADJ_SP) continue;
+        break;
+    }
+    if (mf->has_alloca_dyn || mf->is_variadic) {
+        saved &= ~(UINT64_C(1) << T2_FP_REG);
+    }
+    return saved;
+}
+
+/* Cortex-M4 (Thumb-2) LSU Anti-Dep Dead-Load-Register Renaming.
+ *
+ * When a simple GP load (MI_T2_LD in-range or MI_T2_LD_IDX) redefines a GP register rX
+ * that was already touched earlier in the same scheduling region, the WAR/WAW anti-dep
+ * on rX prevents Cortex-M4 back-to-back 1-cycle pipelined LDR pairing.
+ * Using exact intra-region backward liveness seeded by CFG-wide live_after_region,
+ * rename rX -> rFree over [def2 .. last_use2] whenever:
+ *   - rX's new web dies strictly inside the region (redefined before region end or dead after),
+ *   - every instruction in [def2 .. last_use2] references rX explicitly with no implicit conflict,
+ *   - rFree is a low register (r0..r7: caller-saved r0..r3 or prologue-saved r4..r7, guaranteeing
+ *     16-bit Thumb encoding compatibility / zero code-size growth),
+ *   - rFree is dead at entry to def2, dead after last_use2, and untouched throughout [def2..last_use2],
+ *   - rFree's previous touch before def2 is strictly older than rX's previous touch before def2. */
+static void sched_rename_t2_dead_loads(MInst *insts, SchedNode *nodes, uint32_t n,
+                                       uint64_t cand_low_mask, uint64_t live_after_region) {
+    if (n < 3u || cand_low_mask == 0u) return;
+
+    uint64_t live_before[SCHED_MAX_REGION + 1u];
+    live_before[n] = live_after_region & UINT64_C(0xFFFF);
+    for (uint32_t k = n; k-- > 0u; ) {
+        uint64_t d = nodes[k].def_mask & UINT64_C(0xFFFF);
+        uint64_t u = nodes[k].use_mask & UINT64_C(0xFFFF);
+        live_before[k] = (live_before[k + 1u] & ~d) | u;
+    }
+
+    for (uint32_t i = 1u; i < n; ++i) {
+        const MInst *ld = &insts[i];
+        bool is_simple_ld = false;
+        if (ld->op == MI_T2_LD && ld->op_count >= 3u &&
+            ld->ops[2].kind == MOP_IMM &&
+            ld->ops[2].u.imm >= -255 && ld->ops[2].u.imm <= 4095) {
+            is_simple_ld = true;
+        } else if (ld->op == MI_T2_LD_IDX && ld->op_count >= 3u) {
+            is_simple_ld = true;
+        }
+        if (!is_simple_ld || ld->ops[0].kind != MOP_PREG ||
+            !ld->ops[0].is_def || ld->ops[0].is_use) {
+            continue;
+        }
+
+        MPReg rx = ld->ops[0].u.preg;
+        if (rx >= 16u) continue;
+        uint64_t dm = UINT64_C(1) << rx;
+        if ((dm & T2_NO_RENAME_MASK) != 0u) continue;
+        if (nodes[i].def_mask != dm || (nodes[i].use_mask & dm) != 0u) continue;
+
+        /* Find the latest prior touch of rX in [0 .. i - 1]. If untouched, no anti-dep. */
+        int32_t prev_r_touch = -1;
+        for (uint32_t k = i; k-- > 0u; ) {
+            if (((nodes[k].def_mask | nodes[k].use_mask) & dm) != 0u) {
+                prev_r_touch = (int32_t)k;
+                break;
+            }
+        }
+        if (prev_r_touch < 0) continue;
+
+        /* Trace rX's live web starting at i; it must die strictly inside the region. */
+        bool     web_dies = false;
+        bool     has_use  = false;
+        uint32_t last_use = i;
+        for (uint32_t k = i + 1u; k < n; ++k) {
+            bool u = (nodes[k].use_mask & dm) != 0u;
+            bool d = (nodes[k].def_mask & dm) != 0u;
+            if (d && !u) {
+                web_dies = true;
+                break;
+            }
+            if (u) {
+                has_use  = true;
+                last_use = k;
+            } else if (d) {
+                last_use = k;
+            }
+        }
+        if (!web_dies && (live_after_region & dm) == 0u) {
+            web_dies = true;
+        }
+        if (!web_dies || !has_use) continue;
+
+        /* Verify every touching inst in [i .. last_use] references rX explicitly and safely. */
+        bool all_explicit = true;
+        uint64_t interval_touched = 0u;
+        for (uint32_t k = i; k <= last_use; ++k) {
+            interval_touched |= (nodes[k].def_mask | nodes[k].use_mask) & UINT64_C(0xFFFF);
+            bool need_def = (nodes[k].def_mask & dm) != 0u;
+            bool need_use = (nodes[k].use_mask & dm) != 0u;
+            if (!need_def && !need_use) continue;
+            bool got_def = false, got_use = false;
+            uint64_t expl_def_mask = 0u;
+            for (uint8_t m = 0u; m < insts[k].op_count; ++m) {
+                if (insts[k].ops[m].kind != MOP_PREG) continue;
+                MPReg op_r = insts[k].ops[m].u.preg;
+                if (insts[k].ops[m].is_def && op_r < 16u) {
+                    expl_def_mask |= (UINT64_C(1) << op_r);
+                }
+                if (op_r == rx) {
+                    if (insts[k].ops[m].is_def) got_def = true;
+                    if (insts[k].ops[m].is_use) got_use = true;
+                }
+            }
+            if ((need_def && !got_def) || (need_use && !got_use)) {
+                all_explicit = false;
+                break;
+            }
+            uint64_t k_gp_def = nodes[k].def_mask & UINT64_C(0xFFFF);
+            if ((k_gp_def & ~expl_def_mask) != 0u &&
+                (k_gp_def & dm) != 0u &&
+                (k_gp_def & (k_gp_def - 1u)) != 0u) {
+                all_explicit = false;
+                break;
+            }
+        }
+        if (!all_explicit) continue;
+
+        /* Pick a sound low candidate rFree in r0..r7 dead across [i .. last_use]
+         * with strictly older prior touch than rX (breaking the anti-dep blocking pairing). */
+        uint64_t free_mask = cand_low_mask & ~dm &
+                             ~live_before[i] & ~live_before[last_use + 1u] &
+                             ~interval_touched;
+        if (free_mask == 0u) continue;
+
+        MPReg   best_c     = MREG_NONE;
+        int32_t best_touch = prev_r_touch;
+        for (uint32_t r = 0u; r < 8u; ++r) {
+            uint64_t cbit = UINT64_C(1) << r;
+            if ((free_mask & cbit) == 0u) continue;
+            int32_t c_touch = -1;
+            for (uint32_t k = i; k-- > 0u; ) {
+                if (((nodes[k].def_mask | nodes[k].use_mask) & cbit) != 0u) {
+                    c_touch = (int32_t)k;
+                    break;
+                }
+            }
+            if (c_touch < best_touch) {
+                best_touch = c_touch;
+                best_c     = (MPReg)r;
+                if (best_touch < 0) break; /* untouched before i: optimal (r0..r3 preferred first) */
+            }
+        }
+        if (best_c == MREG_NONE) continue;
+
+        uint64_t nbit = UINT64_C(1) << best_c;
+        for (uint32_t k = i; k <= last_use; ++k) {
+            if (((nodes[k].def_mask | nodes[k].use_mask) & dm) == 0u) continue;
+            for (uint8_t m = 0u; m < insts[k].op_count; ++m) {
+                if (insts[k].ops[m].kind == MOP_PREG && insts[k].ops[m].u.preg == rx) {
+                    insts[k].ops[m].u.preg = best_c;
+                }
+            }
+            if ((nodes[k].def_mask & dm) != 0u) {
+                nodes[k].def_mask = (nodes[k].def_mask & ~dm) | nbit;
+            }
+            if ((nodes[k].use_mask & dm) != 0u) {
+                nodes[k].use_mask = (nodes[k].use_mask & ~dm) | nbit;
+            }
+            if ((nodes[k].addr_use_mask & dm) != 0u) {
+                nodes[k].addr_use_mask = (nodes[k].addr_use_mask & ~dm) | nbit;
+            }
+            if (nodes[k].has_mem_addr && nodes[k].mem_base == rx) {
+                nodes[k].mem_base = best_c;
+            }
+        }
+
+        /* Recompute exact intra-region backward liveness after rename. */
+        live_before[n] = live_after_region & UINT64_C(0xFFFF);
+        for (uint32_t k = n; k-- > 0u; ) {
+            uint64_t d = nodes[k].def_mask & UINT64_C(0xFFFF);
+            uint64_t u = nodes[k].use_mask & UINT64_C(0xFFFF);
+            live_before[k] = (live_before[k + 1u] & ~d) | u;
+        }
+    }
+}
+
 void pir_sched_run(MFunc *mf) {
     if (!mf || !mf->target) return;
     const SchedArchDesc *desc = sched_find_desc(mf->target->arch);
@@ -1842,6 +2725,12 @@ void pir_sched_run(MFunc *mf) {
 
     uint32_t nb = mf->blocks.len;
     if (nb == 0u) return;
+
+    uint32_t min_rlen = (desc->arch == PIR_ARCH_ARM64) ? 4u : 3u;
+    uint64_t t2_cand_low_mask = 0u;
+    if (desc->arch == PIR_ARCH_THUMB2) {
+        t2_cand_low_mask = T2_RENAME_CAND_MASK | sched_t2_prologue_saved_low_mask(mf);
+    }
 
     uint64_t fp_mask = sched_active_fp_mask(mf, desc);
     bool do_rename = (desc->rename_cand_mask != 0u || fp_mask != 0u);
@@ -1859,7 +2748,7 @@ void pir_sched_run(MFunc *mf) {
     for (uint32_t b = 0u; b < nb; ++b) {
         MBlock *blk = &mf->blocks.data[b];
         uint32_t ninst = blk->insts.len;
-        if (ninst < 3u) continue;
+        if (ninst < min_rlen) continue;
 
         if (live_in) {
             if (ninst + 1u > live_after_cap) {
@@ -1881,6 +2770,7 @@ void pir_sched_run(MFunc *mf) {
             }
         }
 
+        bool seen_t2_pop = false;
         uint32_t i = 0u;
         while (i < ninst) {
             SchedNode nodes[SCHED_MAX_REGION];
@@ -1890,11 +2780,16 @@ void pir_sched_run(MFunc *mf) {
                 if (!desc->analyze(ins, mf->target, &nodes[rlen])) break;
                 rlen++;
             }
-            if (rlen >= 3u) {
+            if (rlen >= min_rlen) {
                 if (live_in) {
                     if (desc->rename_cand_mask != 0u) {
                         sched_rename_anti_deps(&blk->insts.data[i], nodes, rlen,
                                                desc, mf->target, live_after_inst[i + rlen]);
+                    }
+                    if (desc->arch == PIR_ARCH_THUMB2) {
+                        uint64_t cmask = seen_t2_pop ? T2_RENAME_CAND_MASK : t2_cand_low_mask;
+                        sched_rename_t2_dead_loads(&blk->insts.data[i], nodes, rlen,
+                                                   cmask, live_after_inst[i + rlen]);
                     }
                     if (fp_mask != 0u) {
                         sched_rename_fp_anti_deps(&blk->insts.data[i], nodes, rlen,
@@ -1904,7 +2799,14 @@ void pir_sched_run(MFunc *mf) {
                 }
                 sched_region(&blk->insts.data[i], nodes, rlen, desc->cluster_mem);
             }
-            i += (rlen > 0u) ? rlen : 1u;
+            if (rlen == 0u) {
+                if (desc->arch == PIR_ARCH_THUMB2 && blk->insts.data[i].op == MI_T2_POP) {
+                    seen_t2_pop = true;
+                }
+                i++;
+            } else {
+                i += rlen;
+            }
         }
     }
 

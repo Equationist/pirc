@@ -2886,15 +2886,24 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
         uint32_t ninst = blk->insts.len;
         uint8_t  skip_buf[256];
         uint32_t live_after_buf[256];
+        MInst    work_buf[256];
         uint8_t  *skip       = skip_buf;
         uint32_t *live_after = live_after_buf;
+        MInst    *work       = work_buf;
         if (ninst > 256u) {
             skip       = (uint8_t *)calloc((size_t)ninst, sizeof(uint8_t));
             live_after = (uint32_t *)malloc((size_t)ninst * sizeof(uint32_t));
-            if (!skip || !live_after) abort();
+            work       = (MInst *)malloc((size_t)ninst * sizeof(MInst));
+            if (!skip || !live_after || !work) abort();
         } else if (ninst > 0u) {
             memset(skip_buf, 0, (size_t)ninst);
         }
+        if (ninst > 0u) {
+            memcpy(work, blk->insts.data, (size_t)ninst * sizeof(MInst));
+        }
+        MBlock wblk = *blk;
+        wblk.insts.data = work;
+        blk = &wblk;
 
         /* Compute exact live_after[j] for every instruction in this block. */
         uint64_t live = 0u;
@@ -3597,18 +3606,33 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
                     }
                 }
 
-                /* 6c. `MI_T2_LD hi, [base, disp]` + `MI_T2_MOV d_lo, hi` (hi dead after mov)
-                 *     ==> `emit_load(d_lo, base, disp)`! */
-                if (ins->op == MI_T2_LD && !is_lo(ins->ops[0].u.preg) &&
+                /* 6c. `LD/LI/SYM_ADDR hi, ...` + `MOV d_lo, hi`: load/materialize directly into d_lo
+                 *     (eliding `mov hi, rX` completely when hi is dead, or emitting a single `mov hi, d_lo`
+                 *      without a scratch/push when hi remains live)! */
+                if ((ins->op == MI_T2_LD || ins->op == MI_T2_LI || ins->op == MI_T2_SYM_ADDR) &&
+                    !is_lo(ins->ops[0].u.preg) &&
                     nxt->op == MI_T2_MOV && is_lo(nxt->ops[0].u.preg) &&
-                    nxt->ops[1].u.preg == ins->ops[0].u.preg &&
-                    (live_after[j + 1u] & reg_bit(ins->ops[0].u.preg)) == 0u) {
-                    ctx->cur_live_after = live_after[j + 1u];
-                    pir_asm_emit_dwarf_loc(out, mod, mf->pir_fn, &loc_st, ins->loc_idx);
-                    emit_load(ctx, nxt->ops[0].u.preg, ins->ops[1].u.preg, ins->ops[2].u.imm,
-                              ins->width, ins->is_signed);
-                    skip[j + 1u] = 1u;
-                    continue;
+                    (!ctx->has_fixed_fp || nxt->ops[0].u.preg != T2_FP_REG) &&
+                    nxt->ops[1].u.preg == ins->ops[0].u.preg) {
+                    MPReg hi = ins->ops[0].u.preg;
+                    MPReg lo_dst = nxt->ops[0].u.preg;
+                    bool hi_live = (live_after[j + 1u] & reg_bit(hi)) != 0u;
+                    if (!hi_live || t1_is_hi_gp(hi)) {
+                        MInst f_ins = t1_replace_reg(ins, hi, lo_dst, true, false);
+                        ctx->cur_live_after = hi_live ? (live_after[j + 1u] | reg_bit(lo_dst))
+                                                      : live_after[j + 1u];
+                        pir_asm_emit_dwarf_loc(out, mod, mf->pir_fn, &loc_st, ins->loc_idx);
+                        emit_inst(ctx, mf, &f_ins);
+                        inv_cache_reg(ctx, hi);
+                        if (hi_live) {
+                            fprintf(out, "\tmov %s, %s\n", gp_name(hi), gp_name(lo_dst));
+                            note_bytes(ctx, 2u);
+                            set_hi_alias(ctx, hi, lo_dst);
+                        }
+                        skip[j + 1u] = 1u;
+                        maybe_flush_ltorg(ctx, false);
+                        continue;
+                    }
                 }
 
                 /* 6d. `MI_T2_LD hi, [base, disp]` or `MI_T2_LI hi, imm` + consumer `nxt` using `hi`
@@ -3681,6 +3705,11 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
                         }
                         if (!collides) t = cand;
                     }
+                    if (t == MREG_NONE && ins->op == MI_T2_LD &&
+                        ins->ops[1].kind == MOP_PREG && is_clobberable_lo(ctx, ins->ops[1].u.preg) &&
+                        ((t1_inst_all_regs(nxt) | live_after[j + 1u]) & reg_bit(ins->ops[1].u.preg)) == 0u) {
+                        t = ins->ops[1].u.preg;
+                    }
                     if (t == MREG_NONE) {
                         uint32_t avoid = t1_inst_all_regs(ins) | t1_inst_all_regs(nxt);
                         MPReg cand = pick_scratch_lo_with_live(ctx, avoid, live_after[j + 1u], &np);
@@ -3748,7 +3777,8 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
                         bool nxt_other_lo = true;
                         for (uint8_t k = 0u; k < nxt->op_count; ++k) {
                             if (nxt->ops[k].kind == MOP_PREG && nxt->ops[k].u.preg != hi &&
-                                !is_lo(nxt->ops[k].u.preg)) {
+                                (!is_lo(nxt->ops[k].u.preg) ||
+                                 (ctx->has_fixed_fp && nxt->ops[k].u.preg == T2_FP_REG))) {
                                 nxt_other_lo = false;
                                 break;
                             }
@@ -3756,24 +3786,34 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
                         bool nxt_simple = (nxt->op == MI_T2_ADD || nxt->op == MI_T2_SUB ||
                                            nxt->op == MI_T2_MUL || nxt->op == MI_T2_AND ||
                                            nxt->op == MI_T2_OR  || nxt->op == MI_T2_XOR ||
+                                           nxt->op == MI_T2_SHL || nxt->op == MI_T2_LSR ||
+                                           nxt->op == MI_T2_ASR || nxt->op == MI_T2_NEG ||
                                            nxt->op == MI_T2_ST_IDX || nxt->op == MI_T2_LD_IDX ||
                                            nxt->op == MI_T2_SHLI || nxt->op == MI_T2_LSRI ||
-                                           nxt->op == MI_T2_ASRI || nxt->op == MI_T2_EXT);
+                                           nxt->op == MI_T2_ASRI || nxt->op == MI_T2_EXT ||
+                                           (nxt->op == MI_T2_ADDI && nxt->ops[1].kind == MOP_PREG &&
+                                            nxt->ops[1].u.preg == hi) ||
+                                           (nxt->op == MI_T2_LD && nxt->ops[1].kind == MOP_PREG &&
+                                            nxt->ops[1].u.preg == hi) ||
+                                           (nxt->op == MI_T2_ST && nxt->ops[1].kind == MOP_PREG &&
+                                            (nxt->ops[1].u.preg == hi || nxt->ops[0].u.preg == hi)));
                         if (nxt_simple && nxt_other_lo && lb == T2_SP && ld >= 0 && ld <= 1016 && (ld & 3) == 0) {
                             uint32_t avoid = t1_inst_all_regs(ins) | t1_inst_all_regs(nxt);
                             bool np2 = false;
                             MPReg pt = pick_scratch_lo_with_live(ctx, avoid, 0xFFFFu, &np2);
-                            MInst f_nxt = t1_replace_reg(nxt, hi, pt, false, true);
-                            pir_asm_emit_dwarf_loc(out, mod, mf->pir_fn, &loc_st, ins->loc_idx);
-                            emit_push_mask(ctx, reg_bit(pt));
-                            fprintf(out, "\tldr %s, [sp, #%" PRId64 "]\n", gp_name(pt), ld + 4);
-                            note_bytes(ctx, 2u);
-                            ctx->cur_live_after = 0xFFFFu;
-                            emit_inst(ctx, mf, &f_nxt);
-                            emit_pop_mask(ctx, reg_bit(pt));
-                            inv_flags(ctx);
-                            skip[j + 1u] = 1u;
-                            continue;
+                            if ((avoid & reg_bit(pt)) == 0u) {
+                                MInst f_nxt = t1_replace_reg(nxt, hi, pt, false, true);
+                                pir_asm_emit_dwarf_loc(out, mod, mf->pir_fn, &loc_st, ins->loc_idx);
+                                emit_push_mask(ctx, reg_bit(pt));
+                                fprintf(out, "\tldr %s, [sp, #%" PRId64 "]\n", gp_name(pt), ld + 4);
+                                note_bytes(ctx, 2u);
+                                ctx->cur_live_after = 0xFFFFu;
+                                emit_inst(ctx, mf, &f_nxt);
+                                emit_pop_mask(ctx, reg_bit(pt));
+                                inv_flags(ctx);
+                                skip[j + 1u] = 1u;
+                                continue;
+                            }
                         }
                     } else if ((ins->op == MI_T2_SYM_ADDR && !pir_arm_has_movw_movt(ctx->base.target)) ||
                                ins->op == MI_T2_LI) {
@@ -3781,7 +3821,8 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
                         bool nxt_other_lo = true;
                         for (uint8_t k = 0u; k < nxt->op_count; ++k) {
                             if (nxt->ops[k].kind == MOP_PREG && nxt->ops[k].u.preg != hi &&
-                                !is_lo(nxt->ops[k].u.preg)) {
+                                (!is_lo(nxt->ops[k].u.preg) ||
+                                 (ctx->has_fixed_fp && nxt->ops[k].u.preg == T2_FP_REG))) {
                                 nxt_other_lo = false;
                                 break;
                             }
@@ -3789,27 +3830,35 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
                         bool nxt_simple = (nxt->op == MI_T2_ADD || nxt->op == MI_T2_SUB ||
                                            nxt->op == MI_T2_MUL || nxt->op == MI_T2_AND ||
                                            nxt->op == MI_T2_OR  || nxt->op == MI_T2_XOR ||
+                                           nxt->op == MI_T2_SHL || nxt->op == MI_T2_LSR ||
+                                           nxt->op == MI_T2_ASR || nxt->op == MI_T2_NEG ||
                                            nxt->op == MI_T2_ST_IDX || nxt->op == MI_T2_LD_IDX ||
                                            nxt->op == MI_T2_SHLI || nxt->op == MI_T2_LSRI ||
                                            nxt->op == MI_T2_ASRI || nxt->op == MI_T2_EXT ||
-                                           ((nxt->op == MI_T2_LD || nxt->op == MI_T2_ST) &&
-                                            nxt->ops[1].kind == MOP_PREG && nxt->ops[1].u.preg == hi));
+                                           (nxt->op == MI_T2_ADDI && nxt->ops[1].kind == MOP_PREG &&
+                                            nxt->ops[1].u.preg == hi) ||
+                                           (nxt->op == MI_T2_LD && nxt->ops[1].kind == MOP_PREG &&
+                                            nxt->ops[1].u.preg == hi) ||
+                                           (nxt->op == MI_T2_ST && nxt->ops[1].kind == MOP_PREG &&
+                                            (nxt->ops[1].u.preg == hi || nxt->ops[0].u.preg == hi)));
                         if (nxt_simple && nxt_other_lo) {
                             uint32_t avoid = t1_inst_all_regs(ins) | t1_inst_all_regs(nxt);
                             bool np2 = false;
                             MPReg pt = pick_scratch_lo_with_live(ctx, avoid, 0xFFFFu, &np2);
-                            MInst f_ins = t1_replace_reg(ins, hi, pt, true, false);
-                            MInst f_nxt = t1_replace_reg(nxt, hi, pt, false, true);
-                            pir_asm_emit_dwarf_loc(out, mod, mf->pir_fn, &loc_st, ins->loc_idx);
-                            emit_push_mask(ctx, reg_bit(pt));
-                            ctx->cur_live_after = 0xFFFFu;
-                            emit_inst(ctx, mf, &f_ins);
-                            emit_inst(ctx, mf, &f_nxt);
-                            emit_pop_mask(ctx, reg_bit(pt));
-                            inv_flags(ctx);
-                            skip[j + 1u] = 1u;
-                            maybe_flush_ltorg(ctx, false);
-                            continue;
+                            if ((avoid & reg_bit(pt)) == 0u) {
+                                MInst f_ins = t1_replace_reg(ins, hi, pt, true, false);
+                                MInst f_nxt = t1_replace_reg(nxt, hi, pt, false, true);
+                                pir_asm_emit_dwarf_loc(out, mod, mf->pir_fn, &loc_st, ins->loc_idx);
+                                emit_push_mask(ctx, reg_bit(pt));
+                                ctx->cur_live_after = 0xFFFFu;
+                                emit_inst(ctx, mf, &f_ins);
+                                emit_inst(ctx, mf, &f_nxt);
+                                emit_pop_mask(ctx, reg_bit(pt));
+                                inv_flags(ctx);
+                                skip[j + 1u] = 1u;
+                                maybe_flush_ltorg(ctx, false);
+                                continue;
+                            }
                         }
                     }
                 }
@@ -3997,9 +4046,10 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
 
                 /* 6i. Multi-consumer & RMW high-reg live-range promotion [j .. end_k]:
                  *     When `j` defines high reg `hi` (r8..r12, including RMW defs on `hi`) and
-                 *     `hi` dies within the next <= 8 instructions in this block, promote `hi`
-                 *     directly to a free low reg `t` across [j .. end_k], eliding dead `mov hi, lo`
-                 *     (and coalescing into `end_k`'s low dest or `j`'s dead low input when possible)! */
+                 *     `hi` dies within the next <= 12 instructions in this block, promote `hi`
+                 *     directly to a free low reg `t` in-place across `work[j .. end_k]` and update
+                 *     `live_after[j .. end_k-1]`, so downstream instructions (including paired
+                 *     `[sp]`/`[pc]` reloads into r11/r12) cascade through Rules 1..7 cleanly! */
                 if (ins->op_count >= 1u && ins->ops[0].kind == MOP_PREG &&
                     t1_is_hi_gp(ins->ops[0].u.preg) &&
                     (live_after[j] & reg_bit(ins->ops[0].u.preg)) != 0u &&
@@ -4008,7 +4058,7 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
                     uint32_t end_k = 0u;
                     bool found_span = false;
                     bool span_has_rmw = false;
-                    uint32_t scan_lim = (j + 9u < ninst) ? (j + 9u) : ninst;
+                    uint32_t scan_lim = (j + 13u < ninst) ? (j + 13u) : ninst;
                     for (uint32_t k = j + 1u; k < scan_lim; ++k) {
                         if (skip[k] || blk->insts.data[k].op == MI_NOP) continue;
                         const MInst *ck = &blk->insts.data[k];
@@ -4042,7 +4092,8 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
 
                         /* Zero-copy case: `MOV hi, src_lo` with no RMW on `hi` and no def of `src_lo`
                          * before `end_k` -> simply use `src_lo` directly and skip `j`! */
-                        if (ins->op == MI_T2_MOV && !span_has_rmw && is_lo(ins->ops[1].u.preg)) {
+                        if (ins->op == MI_T2_MOV && !span_has_rmw && is_lo(ins->ops[1].u.preg) &&
+                            (!ctx->has_fixed_fp || ins->ops[1].u.preg != T2_FP_REG)) {
                             MPReg src_lo = ins->ops[1].u.preg;
                             bool src_clob = false;
                             for (uint32_t m = j + 1u; m < end_k; ++m) {
@@ -4110,79 +4161,25 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
                         }
 
                         if (t != MREG_NONE) {
-                            if (!skip_j_mov) {
-                                MInst f_j = t1_replace_reg(ins, hi, t, true, false);
-                                ctx->cur_live_after = (live_after[j] & ~reg_bit(hi)) | reg_bit(t);
-                                pir_asm_emit_dwarf_loc(out, mod, mf->pir_fn, &loc_st, ins->loc_idx);
-                                emit_inst(ctx, mf, &f_j);
-                                inv_cache_reg(ctx, hi);
-                                maybe_flush_ltorg(ctx, false);
-                            } else {
-                                inv_cache_reg(ctx, hi);
+                            for (uint32_t m = j; m < end_k; ++m) {
+                                live_after[m] = (live_after[m] & ~reg_bit(hi)) | reg_bit(t);
                             }
                             for (uint32_t m = j + 1u; m <= end_k; ++m) {
-                                if (skip[m]) continue;
-                                const MInst *cm = &blk->insts.data[m];
-                                skip[m] = 1u;
-                                if (cm->op == MI_NOP) continue;
-                                MInst f_m = t1_replace_reg(cm, hi, t, true, true);
-                                ctx->cur_live_after = (m < end_k)
-                                    ? ((live_after[m] & ~reg_bit(hi)) | reg_bit(t))
-                                    : live_after[end_k];
-                                if (m == end_k && (f_m.op == MI_T2_CMP_SET || f_m.op == MI_T2_CMPI_SET) &&
-                                    f_m.op_count == 4u && f_m.ops[0].kind == MOP_PREG &&
-                                    end_k + 1u < ninst && !skip[end_k + 1u]) {
-                                    const MInst *sel = &blk->insts.data[end_k + 1u];
-                                    MPReg cr = f_m.ops[0].u.preg;
-                                    if (sel->op == MI_T2_SELECT && sel->op_count == 4u &&
-                                        sel->ops[1].kind == MOP_PREG && sel->ops[1].u.preg == cr &&
-                                        sel->ops[2].kind == MOP_PREG && sel->ops[2].u.preg != cr &&
-                                        sel->ops[3].kind == MOP_PREG && sel->ops[3].u.preg != cr &&
-                                        (sel->ops[0].u.preg == cr || (live_after[end_k + 1u] & reg_bit(cr)) == 0u)) {
-                                        MInst cs = minst_make(MI_T2_CMP_SELECT, 4u, f_m.loc_idx);
-                                        cs.aux_id   = (uint32_t)f_m.ops[3].u.cond;
-                                        cs.aux_id2  = 0u;
-                                        cs.op_count = 5u;
-                                        cs.ops[0]   = sel->ops[0];
-                                        cs.ops[1]   = f_m.ops[1];
-                                        cs.ops[2]   = f_m.ops[2];
-                                        cs.ops[3]   = sel->ops[2];
-                                        cs.ops[4]   = sel->ops[3];
-                                        ctx->cur_live_after = live_after[end_k + 1u];
-                                        pir_asm_emit_dwarf_loc(out, mod, mf->pir_fn, &loc_st, f_m.loc_idx);
-                                        emit_inst(ctx, mf, &cs);
-                                        skip[end_k + 1u] = 1u;
-                                        maybe_flush_ltorg(ctx, false);
-                                        continue;
-                                    }
-                                }
-                                uint8_t btgt = 0u;
-                                if (m == end_k && arm_is_cond_br(f_m.op, &btgt)) {
-                                    uint32_t nxt_b = end_k + 1u;
-                                    while (nxt_b < ninst && skip[nxt_b]) nxt_b++;
-                                    if (nxt_b < ninst && blk->insts.data[nxt_b].op == MI_T2_B) {
-                                        uint32_t after_b = nxt_b + 1u;
-                                        while (after_b < ninst && skip[after_b]) after_b++;
-                                        if (after_b == ninst) {
-                                            uint32_t t_true  = redir_blk(ctx, f_m.ops[btgt].u.block_id);
-                                            uint32_t t_false = redir_blk(ctx, blk->insts.data[nxt_b].ops[0].u.block_id);
-                                            if (t_true == next_live || (t_false <= b && t_true > b)) {
-                                                pir_asm_emit_dwarf_loc(out, mod, mf->pir_fn, &loc_st, f_m.loc_idx);
-                                                MCond cc = MCOND_EQ;
-                                                emit_cond_cmp(ctx, &f_m, &cc);
-                                                emit_cond_branch_blk(ctx, mf, pir_asm_invert_cond(cc), t_false);
-                                                if (t_true != next_live) emit_branch_blk(ctx, mf, t_true);
-                                                skip[nxt_b] = 1u;
-                                                maybe_flush_ltorg(ctx, t_true != next_live);
-                                                continue;
-                                            }
-                                        }
-                                    }
-                                }
-                                pir_asm_emit_dwarf_loc(out, mod, mf->pir_fn, &loc_st, f_m.loc_idx);
-                                emit_inst(ctx, mf, &f_m);
-                                maybe_flush_ltorg(ctx, false);
+                                if (skip[m] || work[m].op == MI_NOP) continue;
+                                work[m] = t1_replace_reg(&work[m], hi, t, true, true);
                             }
+                            if (skip_j_mov) {
+                                work[j].op = MI_NOP;
+                                skip[j]    = 1u;
+                                inv_cache_reg(ctx, hi);
+                                continue;
+                            }
+                            work[j] = t1_replace_reg(&work[j], hi, t, true, false);
+                            ctx->cur_live_after = live_after[j];
+                            pir_asm_emit_dwarf_loc(out, mod, mf->pir_fn, &loc_st, work[j].loc_idx);
+                            emit_inst(ctx, mf, &work[j]);
+                            inv_cache_reg(ctx, hi);
+                            maybe_flush_ltorg(ctx, false);
                             continue;
                         }
                     }
@@ -4235,6 +4232,7 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
 
         if (skip != skip_buf) free(skip);
         if (live_after != live_after_buf) free(live_after);
+        if (work != work_buf) free(work);
     }
 
     if (ctx->lit_count > 0u) {
