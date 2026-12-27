@@ -69,29 +69,49 @@ static inline PirAliasResult pir_alias_query_cached(const PirModule *mod,
     return pir_alias_query_info(mod, a, sz1, b, sz2, ptr_bytes);
 }
 
-/* Lightweight sound TBAA class tags on PIR_OP_LOAD / PIR_OP_STORE (0 = aliases-all). */
+/* Lightweight sound TBAA class tags on PIR_OP_LOAD / PIR_OP_STORE (0 = aliases-all).
+ * Encoding in uint8_t:
+ *   bits 0..2: scalar class (0 = ANY, 1..6 = scalar/pointer class)
+ *   bits 3..7: struct-type bucket (0 = bare scalar/ptr, 1..31 = flat non-aliased struct type)
+ * Bare scalar/ptr tags keep values 1..6 for 100% backward compatibility. */
 enum {
-    PIR_TBAA_ANY = 0u, /* char, void*, union, bitfield, untagged PIR, -fno-strict-aliasing */
-    PIR_TBAA_I16 = 1u, /* 16-bit integer (short / unsigned short) */
-    PIR_TBAA_I32 = 2u, /* 32-bit integer (int / unsigned int / enum) */
-    PIR_TBAA_I64 = 3u, /* 64-bit integer (long / long long) */
-    PIR_TBAA_F32 = 4u, /* 32-bit IEEE float */
-    PIR_TBAA_F64 = 5u, /* 64-bit IEEE double */
-    PIR_TBAA_PTR = 6u  /* C pointer (T *) */
+    PIR_TBAA_ANY          = 0u, /* char, void*, union, bitfield, untagged PIR, -fno-strict-aliasing */
+    PIR_TBAA_I16          = 1u, /* 16-bit integer (short / unsigned short) */
+    PIR_TBAA_I32          = 2u, /* 32-bit integer (int / unsigned int / enum) */
+    PIR_TBAA_I64          = 3u, /* 64-bit integer (long / long long) */
+    PIR_TBAA_F32          = 4u, /* 32-bit IEEE float */
+    PIR_TBAA_F64          = 5u, /* 64-bit IEEE double */
+    PIR_TBAA_PTR          = 6u, /* C pointer (T *) */
+    PIR_TBAA_SCALAR_MASK  = 7u,
+    PIR_TBAA_STRUCT_SHIFT = 3u,
+    PIR_TBAA_STRUCT_MAX   = 31u
 };
 
 /* Conservative strict-aliasing check: allows char/union (0) and same-width int/float
  * bit-punning (i32<->f32, i64<->f64) to remain MayAlias for real-world C safety while
- * cleanly disambiguating pointers vs integers and distinct integer/float widths. */
+ * cleanly disambiguating pointers vs integers, distinct integer/float widths, and
+ * distinct safe struct buckets (while keeping bare scalar/ptr bucket 0 MayAlias with
+ * matching-scalar-class struct fields). */
 static inline bool pir_tbaa_noalias(uint8_t a, uint8_t b) {
     if (a == PIR_TBAA_ANY || b == PIR_TBAA_ANY || a == b) return false;
-    if ((a == PIR_TBAA_I32 && b == PIR_TBAA_F32) || (a == PIR_TBAA_F32 && b == PIR_TBAA_I32)) {
-        return false;
+    uint8_t ca = (uint8_t)(a & PIR_TBAA_SCALAR_MASK);
+    uint8_t cb = (uint8_t)(b & PIR_TBAA_SCALAR_MASK);
+    uint8_t sa = (uint8_t)(a >> PIR_TBAA_STRUCT_SHIFT);
+    uint8_t sb = (uint8_t)(b >> PIR_TBAA_STRUCT_SHIFT);
+    if (ca != 0u && cb != 0u && ca != cb) {
+        bool same_width_int_fp =
+            (ca == PIR_TBAA_I32 && cb == PIR_TBAA_F32) ||
+            (ca == PIR_TBAA_F32 && cb == PIR_TBAA_I32) ||
+            (ca == PIR_TBAA_I64 && cb == PIR_TBAA_F64) ||
+            (ca == PIR_TBAA_F64 && cb == PIR_TBAA_I64);
+        if (!same_width_int_fp) {
+            return true;
+        }
     }
-    if ((a == PIR_TBAA_I64 && b == PIR_TBAA_F64) || (a == PIR_TBAA_F64 && b == PIR_TBAA_I64)) {
-        return false;
+    if (sa != 0u && sb != 0u && sa != sb) {
+        return true;
     }
-    return true;
+    return false;
 }
 
 #endif /* PIR_ANALYSIS_ALIAS_H */

@@ -75,6 +75,7 @@ typedef struct {
     bool       is_rev;
     bool       is_s2_single;
     uint8_t    ptr_iv_plus1;  /* 0 = IV-indexed; 1..LV_MAX_PTR_IVS = pointer IV index + 1 */
+    uint8_t    tbaa;          /* PIR_TBAA_* tag (0 = aliases-all) */
 } MemAccessDesc;
 
 typedef struct {
@@ -1728,6 +1729,13 @@ static uint32_t lv_merge_alias_boxes(const PirFunction *fn,
     return cnt;
 }
 
+static inline bool lv_tbaa_disjoint_bases(const MemAccessDesc *a, const MemAccessDesc *b,
+                                          PirBaseRelation rel) {
+    return rel != PIR_BASE_SAME &&
+           !op_same_base(a->base, b->base) &&
+           pir_tbaa_noalias(a->tbaa, b->tbaa);
+}
+
 /* Classify whole-array aliasing between two loop base pointers across ALL iterations.
  * Unlike single-element pir_alias_query(base_a, elem_bytes, base_b, elem_bytes) — which
  * wrongly returns NO for `buf + 4` vs `buf` when checking only i=0 — this decomposes to
@@ -1742,7 +1750,7 @@ static LoopVecAlias classify_loop_pair(const PirModule *mod,
         PirPtrInfo pa = pir_alias_decompose(fn, a->base, ptr_bytes);
         PirPtrInfo pb = pir_alias_decompose(fn, b->base, ptr_bytes);
         PirBaseRelation rel = pir_alias_compare_bases(mod, &pa, &pb);
-        if (rel == PIR_BASE_DISJOINT) return LV_ALIAS_NONE;
+        if (rel == PIR_BASE_DISJOINT || lv_tbaa_disjoint_bases(a, b, rel)) return LV_ALIAS_NONE;
         if (rel == PIR_BASE_UNKNOWN &&
             ((a->byte_stride == 0 && b->byte_stride > 0) ||
              (a->byte_stride > 0 && b->byte_stride == 0))) {
@@ -1756,7 +1764,8 @@ static LoopVecAlias classify_loop_pair(const PirModule *mod,
         PirPtrInfo pa = pir_alias_decompose(fn, a->base, ptr_bytes);
         PirPtrInfo pb = pir_alias_decompose(fn, b->base, ptr_bytes);
         PirBaseRelation rel = pir_alias_compare_bases(mod, &pa, &pb);
-        return (rel == PIR_BASE_DISJOINT) ? LV_ALIAS_NONE : LV_ALIAS_MAY;
+        return (rel == PIR_BASE_DISJOINT || lv_tbaa_disjoint_bases(a, b, rel))
+               ? LV_ALIAS_NONE : LV_ALIAS_MAY;
     }
     if (a->elem_bytes != b->elem_bytes) {
         if (op_same_base(a->base, b->base)) {
@@ -1765,7 +1774,8 @@ static LoopVecAlias classify_loop_pair(const PirModule *mod,
         PirPtrInfo pa = pir_alias_decompose(fn, a->base, ptr_bytes);
         PirPtrInfo pb = pir_alias_decompose(fn, b->base, ptr_bytes);
         PirBaseRelation rel = pir_alias_compare_bases(mod, &pa, &pb);
-        return (rel == PIR_BASE_DISJOINT) ? LV_ALIAS_NONE : LV_ALIAS_MAY;
+        return (rel == PIR_BASE_DISJOINT || lv_tbaa_disjoint_bases(a, b, rel))
+               ? LV_ALIAS_NONE : LV_ALIAS_MAY;
     }
     uint32_t elem_bytes = a->elem_bytes;
     if (op_same_base(a->base, b->base)) {
@@ -1801,7 +1811,7 @@ static LoopVecAlias classify_loop_pair(const PirModule *mod,
         }
         return LV_ALIAS_MAY;
     }
-    if (rel == PIR_BASE_DISJOINT) {
+    if (rel == PIR_BASE_DISJOINT || lv_tbaa_disjoint_bases(a, b, rel)) {
         return LV_ALIAS_NONE;
     }
     return LV_ALIAS_MAY;
@@ -3292,6 +3302,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
     uint8_t *mask_eb_val  = (uint8_t *)calloc(fn->values.len + 1u, sizeof(uint8_t));
     PirOperand inv_load_ptrs[32];
     uint32_t   inv_load_sizes[32];
+    uint8_t    inv_load_tbaa[32];
     bool       inv_load_in_body[32];
     uint32_t   inv_load_cnt = 0u;
     typedef struct {
@@ -3353,6 +3364,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                 if (inv_load_cnt >= 32u) { legal = false; break; }
                 inv_load_ptrs[inv_load_cnt]    = pop;
                 inv_load_sizes[inv_load_cnt]   = eb;
+                inv_load_tbaa[inv_load_cnt]    = ins->tbaa;
                 inv_load_in_body[inv_load_cnt] = false;
                 inv_load_cnt++;
                 binfo[j].is_inv_hoist = true;
@@ -3373,6 +3385,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                     }
                     inv_load_ptrs[inv_load_cnt]    = pop;
                     inv_load_sizes[inv_load_cnt]   = eb;
+                    inv_load_tbaa[inv_load_cnt]    = ins->tbaa;
                     inv_load_in_body[inv_load_cnt] = true;
                     inv_load_cnt++;
                     binfo[j].is_inv_hoist = true;
@@ -3419,6 +3432,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                         store_descs[store_cnt].delta        = ptr_delta;
                         store_descs[store_cnt].is_rev       = ptr_rev;
                         store_descs[store_cnt].ptr_iv_plus1 = (uint8_t)(matched_pi + 1u);
+                        store_descs[store_cnt].tbaa         = ins->tbaa;
                         store_bidx[store_cnt]               = j;
                         store_cnt++;
                     } else {
@@ -3430,6 +3444,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                         load_descs[load_cnt].delta        = ptr_delta;
                         load_descs[load_cnt].is_rev       = ptr_rev;
                         load_descs[load_cnt].ptr_iv_plus1 = (uint8_t)(matched_pi + 1u);
+                        load_descs[load_cnt].tbaa         = ins->tbaa;
                         load_bidx[load_cnt]               = j;
                         load_cnt++;
                     }
@@ -3455,6 +3470,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                     load_descs[load_cnt].delta        = ptr_bdelta;
                     load_descs[load_cnt].byte_stride  = bstride;
                     load_descs[load_cnt].ptr_iv_plus1 = (uint8_t)(matched_pi + 1u);
+                    load_descs[load_cnt].tbaa         = ins->tbaa;
                     load_bidx[load_cnt]               = j;
                     load_cnt++;
                     strided_load_cnt++;
@@ -3493,6 +3509,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                     load_descs[load_cnt].elem_bytes  = eb;
                     load_descs[load_cnt].delta       = bdelta;
                     load_descs[load_cnt].byte_stride = bstride;
+                    load_descs[load_cnt].tbaa        = ins->tbaa;
                     load_bidx[load_cnt]              = j;
                     load_cnt++;
                     strided_load_cnt++;
@@ -3592,6 +3609,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                 store_descs[store_cnt].elem_bytes   = eb;
                 store_descs[store_cnt].delta        = delta;
                 store_descs[store_cnt].is_rev       = is_rev;
+                store_descs[store_cnt].tbaa         = ins->tbaa;
                 store_bidx[store_cnt]               = j;
                 store_cnt++;
             } else {
@@ -3606,6 +3624,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                 load_descs[load_cnt].elem_bytes   = eb;
                 load_descs[load_cnt].delta        = delta;
                 load_descs[load_cnt].is_rev       = is_rev;
+                load_descs[load_cnt].tbaa         = ins->tbaa;
                 load_bidx[load_cnt]               = j;
                 load_cnt++;
             }
@@ -3678,7 +3697,10 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
             binfo[j_hi].has_pair   = true;
             binfo[j_hi].pair_is_hi = true;
             binfo[j_hi].pair_other = j_lo;
+            uint8_t merged_st_tbaa = (store_descs[si].tbaa == store_descs[match_sj].tbaa)
+                                   ? store_descs[si].tbaa : (uint8_t)PIR_TBAA_ANY;
             store_descs[sp_cnt]       = i_is_lo ? store_descs[si] : store_descs[match_sj];
+            store_descs[sp_cnt].tbaa  = merged_st_tbaa;
             store_bidx[sp_cnt]        = (j_lo < j_hi) ? j_lo : j_hi; /* min body idx of store pair */
             sp_cnt++;
         }
@@ -3713,7 +3735,10 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                 binfo[j_hi].has_pair   = true;
                 binfo[j_hi].pair_is_hi = true;
                 binfo[j_hi].pair_other = j_lo;
+                uint8_t merged_ld_tbaa = (load_descs[li].tbaa == load_descs[match_lj].tbaa)
+                                       ? load_descs[li].tbaa : (uint8_t)PIR_TBAA_ANY;
                 load_descs[lp_cnt]     = i_is_lo ? load_descs[li] : load_descs[match_lj];
+                load_descs[lp_cnt].tbaa = merged_ld_tbaa;
                 load_bidx[lp_cnt]      = (j_lo > j_hi) ? j_lo : j_hi; /* max body idx of load pair */
                 lp_cnt++;
             } else if (load_descs[li].elem_bytes >= 2u) {
@@ -3748,6 +3773,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
         memset(&inv_d, 0, sizeof(inv_d));
         inv_d.base       = inv_load_ptrs[k];
         inv_d.elem_bytes = inv_load_sizes[k];
+        inv_d.tbaa       = inv_load_tbaa[k];
         for (uint32_t si = 0u; si < alias_store_cnt; ++si) {
             if (classify_loop_pair(mod, fn, &alias_stores[si], &inv_d,
                                    target->ptr_bytes) != LV_ALIAS_NONE) {
@@ -9224,9 +9250,15 @@ static bool try_vectorize_xcorr_loop(PirModule *mod, PirFunction *fn,
                         if (ei->op != PIR_OP_STORE || ei->operand_count < 2u) return false;
                         uint32_t ssz = pir_type_bits(ei->ty, target->ptr_bytes) / 8u;
                         if (ssz == 0u) ssz = 8u;
-                        if (pir_alias_query_mod(mod, fn, ei->operands[1], ssz,
-                                                ini->operands[0], 2u,
-                                                target->ptr_bytes) != PIR_ALIAS_NO) {
+                        PirPtrInfo pe_st = pir_alias_decompose(fn, ei->operands[1], target->ptr_bytes);
+                        PirPtrInfo pi_ld = pir_alias_decompose(fn, ini->operands[0], target->ptr_bytes);
+                        PirAliasResult ar = pir_alias_query_cached(mod, ei->operands[1], &pe_st, ssz,
+                                                                   ini->operands[0], &pi_ld, 2u,
+                                                                   target->ptr_bytes);
+                        if (ar != PIR_ALIAS_NO &&
+                            !(ar == PIR_ALIAS_MAY && (ei->flags & PIR_FLAG_VOLATILE) == 0u &&
+                              pir_alias_compare_bases(mod, &pe_st, &pi_ld) != PIR_BASE_SAME &&
+                              pir_tbaa_noalias(ei->tbaa, ini->tbaa))) {
                             return false;
                         }
                     }
@@ -9268,6 +9300,26 @@ static bool try_vectorize_xcorr_loop(PirModule *mod, PirFunction *fn,
     PirOperand sum_base;
     memset(&sum_base, 0, sizeof(sum_base));
     bool     has_sum_base = false;
+    uint8_t  sum_tbaa = (uint8_t)PIR_TBAA_ANY;
+    bool     has_sum_tbaa = false;
+    uint8_t  stream_tbaa[2] = { (uint8_t)PIR_TBAA_ANY, (uint8_t)PIR_TBAA_ANY };
+    bool     has_stream_tbaa[2] = { false, false };
+    for (uint32_t c = 0u; c < n_carries; ++c) {
+        const PirInst *bni_c = &fn->insts.data[fn->values.data[carries[c].back_val].def_inst];
+        uint8_t cpi = carries[c].ptr_id;
+        if (!has_stream_tbaa[cpi]) {
+            stream_tbaa[cpi] = bni_c->tbaa;
+            has_stream_tbaa[cpi] = true;
+        } else if (stream_tbaa[cpi] != bni_c->tbaa) {
+            stream_tbaa[cpi] = (uint8_t)PIR_TBAA_ANY;
+        }
+        if (carries[c].used_in_body) {
+            const PirInst *ini_c = &fn->insts.data[fn->values.data[carries[c].init_op.u.val].def_inst];
+            if (stream_tbaa[cpi] != ini_c->tbaa) {
+                stream_tbaa[cpi] = (uint8_t)PIR_TBAA_ANY;
+            }
+        }
+    }
     XcMemAcc mem_accs[XC_MAX_ACCS];
     uint32_t n_mem_accs = 0u;
     memset(mem_accs, 0, sizeof(mem_accs));
@@ -9302,6 +9354,12 @@ static bool try_vectorize_xcorr_loop(PirModule *mod, PirFunction *fn,
                 uint32_t la = pir_clamp_vec_align(ins->align, 2u);
                 if (pi == 0u && la < x_align) x_align = la;
                 if (pi == 1u && la < y_align) y_align = la;
+                if (!has_stream_tbaa[pi]) {
+                    stream_tbaa[pi] = ins->tbaa;
+                    has_stream_tbaa[pi] = true;
+                } else if (stream_tbaa[pi] != ins->tbaa) {
+                    stream_tbaa[pi] = (uint8_t)PIR_TBAA_ANY;
+                }
                 uint32_t s = n_vinfo++;
                 val_slot[ins->results[0]] = (int32_t)s;
                 vinfo[s].tag    = 1u;
@@ -9324,6 +9382,12 @@ static bool try_vectorize_xcorr_loop(PirModule *mod, PirFunction *fn,
                 } else if (!op_same_base(sum_base, root)) {
                     body_ok = false;
                     break;
+                }
+                if (!has_sum_tbaa) {
+                    sum_tbaa = ins->tbaa;
+                    has_sum_tbaa = true;
+                } else if (sum_tbaa != ins->tbaa) {
+                    sum_tbaa = (uint8_t)PIR_TBAA_ANY;
                 }
                 uint32_t mi = n_mem_accs;
                 for (uint32_t m = 0u; m < n_mem_accs; ++m) {
@@ -9379,6 +9443,12 @@ static bool try_vectorize_xcorr_loop(PirModule *mod, PirFunction *fn,
             }
             uint32_t sa = pir_clamp_vec_align(ins->align, 4u);
             if (sa < mem_accs[mi].align) mem_accs[mi].align = sa;
+            if (!has_sum_tbaa) {
+                sum_tbaa = ins->tbaa;
+                has_sum_tbaa = true;
+            } else if (sum_tbaa != ins->tbaa) {
+                sum_tbaa = (uint8_t)PIR_TBAA_ANY;
+            }
             mem_accs[mi].cur_val = sv;
             mem_accs[mi].stored  = true;
             continue;
@@ -9525,8 +9595,14 @@ static bool try_vectorize_xcorr_loop(PirModule *mod, PirFunction *fn,
         PirPtrInfo p_sum = pir_alias_decompose(fn, sum_base, target->ptr_bytes);
         PirPtrInfo p_x   = pir_alias_decompose(fn, ptrs[x_pi].init_op, target->ptr_bytes);
         PirPtrInfo p_y   = pir_alias_decompose(fn, ptrs[y_pi].init_op, target->ptr_bytes);
-        need_x_alias = (pir_alias_compare_bases(mod, &p_sum, &p_x) != PIR_BASE_DISJOINT);
-        need_y_alias = (pir_alias_compare_bases(mod, &p_sum, &p_y) != PIR_BASE_DISJOINT);
+        PirBaseRelation rel_x = pir_alias_compare_bases(mod, &p_sum, &p_x);
+        PirBaseRelation rel_y = pir_alias_compare_bases(mod, &p_sum, &p_y);
+        need_x_alias = (rel_x != PIR_BASE_DISJOINT) &&
+                       !(rel_x != PIR_BASE_SAME && !op_same_base(sum_base, ptrs[x_pi].init_op) &&
+                         pir_tbaa_noalias(sum_tbaa, stream_tbaa[x_pi]));
+        need_y_alias = (rel_y != PIR_BASE_DISJOINT) &&
+                       !(rel_y != PIR_BASE_SAME && !op_same_base(sum_base, ptrs[y_pi].init_op) &&
+                         pir_tbaa_noalias(sum_tbaa, stream_tbaa[y_pi]));
     }
 
     int32_t min_lag = lags[0], max_lag = lags[0];
@@ -10411,11 +10487,14 @@ static PirOperand on_imm_i64(int64_t v) {
 }
 
 static bool on_bases_disjoint(const PirModule *mod, const PirFunction *fn,
-                              PirOperand a, PirOperand b) {
+                              PirOperand a, uint8_t tbaa_a,
+                              PirOperand b, uint8_t tbaa_b) {
     if (on_same_root_base(fn, a, b)) return false;
     PirPtrInfo pa = pir_alias_decompose(fn, a, 8u);
     PirPtrInfo pb = pir_alias_decompose(fn, b, 8u);
-    return pir_alias_compare_bases(mod, &pa, &pb) == PIR_BASE_DISJOINT;
+    PirBaseRelation rel = pir_alias_compare_bases(mod, &pa, &pb);
+    if (rel == PIR_BASE_DISJOINT) return true;
+    return rel != PIR_BASE_SAME && pir_tbaa_noalias(tbaa_a, tbaa_b);
 }
 
 /* Materialize root_base + inner_offs (remapped via smap_v) + coeff_h*oh64 + const_off in `dst_bid`. */
@@ -10877,6 +10956,7 @@ static bool try_vectorize_outer_reduction_nest(PirModule *mod, PirFunction *fn,
 
     /* Collect load/store bases for alias analysis and classify opre + ibody. */
     PirOperand pre_in_loads[16];
+    uint8_t    pre_in_load_tbaa[16];
     uint32_t   n_pre_in_loads = 0u;
     bool has_i8_load     = false;
     bool has_unit_in_h   = false;
@@ -10919,6 +10999,7 @@ static bool try_vectorize_outer_reduction_nest(PirModule *mod, PirFunction *fn,
             acc_init_is_load = true;
             acc_init_align   = ins->align;
             if (n_pre_in_loads >= 16u) goto on_fail;
+            pre_in_load_tbaa[n_pre_in_loads] = ins->tbaa;
             pre_in_loads[n_pre_in_loads++] = acc_init_pd.root_base;
         } else if (ins->op == PIR_OP_ADDR || ins->op == PIR_OP_CONST || ins->op == PIR_OP_COPY ||
                    ins->op == PIR_OP_PTR_ADD || ins->op == PIR_OP_SEXT || ins->op == PIR_OP_ZEXT ||
@@ -10971,6 +11052,7 @@ static bool try_vectorize_outer_reduction_nest(PirModule *mod, PirFunction *fn,
                     goto on_fail2;
                 }
                 if (n_pre_in_loads >= 16u) goto on_fail2;
+                pre_in_load_tbaa[n_pre_in_loads] = ins->tbaa;
                 pre_in_loads[n_pre_in_loads++] = lpd.root_base;
                 ib_info[ji].kind = 1u;
             } else if (ins->op == PIR_OP_STORE || ins->op == PIR_OP_CALL ||
@@ -11007,6 +11089,7 @@ static bool try_vectorize_outer_reduction_nest(PirModule *mod, PirFunction *fn,
             if (lpd.coeff_h == (int64_t)eb) has_unit_in_h = true;
             else                            has_strided_in_h = true;
             if (n_pre_in_loads >= 16u) goto on_fail2;
+            pre_in_load_tbaa[n_pre_in_loads] = ins->tbaa;
             pre_in_loads[n_pre_in_loads++] = lpd.root_base;
             ib_info[ji].kind       = 2u;
             ib_info[ji].pd         = lpd;
@@ -11064,8 +11147,10 @@ static bool try_vectorize_outer_reduction_nest(PirModule *mod, PirFunction *fn,
     uint32_t epi_load_cnt  = 0u;
     OnPtrDesc epi_stores[4];
     uint32_t  epi_store_eb[4];
+    uint8_t   epi_store_tbaa[4];
     OnPtrDesc epi_loads[8];
     uint32_t  epi_load_eb[8];
+    uint8_t   epi_load_tbaa[8];
     bool      epi_mode_b_ok = true;
 
     for (uint32_t ji = 0u; ji + 1u < oepi->insts.len; ++ji) {
@@ -11107,8 +11192,9 @@ static bool try_vectorize_outer_reduction_nest(PirModule *mod, PirFunction *fn,
                 goto on_fail2;
             }
             if (epi_store_cnt >= 4u) goto on_fail2;
-            epi_stores[epi_store_cnt]   = spd;
-            epi_store_eb[epi_store_cnt] = eb;
+            epi_stores[epi_store_cnt]     = spd;
+            epi_store_eb[epi_store_cnt]   = eb;
+            epi_store_tbaa[epi_store_cnt] = ins->tbaa;
             epi_store_cnt++;
             oe_info[ji].kind       = 4u; /* store */
             oe_info[ji].pd         = spd;
@@ -11132,8 +11218,9 @@ static bool try_vectorize_outer_reduction_nest(PirModule *mod, PirFunction *fn,
                 continue;
             }
             if (epi_load_cnt >= 8u) { epi_vec_ok = false; continue; }
-            epi_loads[epi_load_cnt]   = lpd;
-            epi_load_eb[epi_load_cnt] = eb;
+            epi_loads[epi_load_cnt]     = lpd;
+            epi_load_eb[epi_load_cnt]   = eb;
+            epi_load_tbaa[epi_load_cnt] = ins->tbaa;
             epi_load_cnt++;
             oe_info[ji].kind       = 2u; /* unit-stride load */
             oe_info[ji].pd         = lpd;
@@ -11205,12 +11292,14 @@ static bool try_vectorize_outer_reduction_nest(PirModule *mod, PirFunction *fn,
      * and must not alias any other store/load in oepi unless exact same-index RMW. */
     for (uint32_t s = 0u; s < epi_store_cnt; ++s) {
         for (uint32_t l = 0u; l < n_pre_in_loads; ++l) {
-            if (!on_bases_disjoint(mod, fn, epi_stores[s].root_base, pre_in_loads[l])) {
+            if (!on_bases_disjoint(mod, fn, epi_stores[s].root_base, epi_store_tbaa[s],
+                                   pre_in_loads[l], pre_in_load_tbaa[l])) {
                 goto on_fail2;
             }
         }
         for (uint32_t s2 = s + 1u; s2 < epi_store_cnt; ++s2) {
-            if (!on_bases_disjoint(mod, fn, epi_stores[s].root_base, epi_stores[s2].root_base)) {
+            if (!on_bases_disjoint(mod, fn, epi_stores[s].root_base, epi_store_tbaa[s],
+                                   epi_stores[s2].root_base, epi_store_tbaa[s2])) {
                 goto on_fail2;
             }
         }
@@ -11219,7 +11308,9 @@ static bool try_vectorize_outer_reduction_nest(PirModule *mod, PirFunction *fn,
                              epi_stores[s].coeff_h == epi_loads[l].coeff_h &&
                              epi_stores[s].const_off == epi_loads[l].const_off &&
                              epi_store_eb[s] == epi_load_eb[l];
-            if (!exact_rmw && !on_bases_disjoint(mod, fn, epi_stores[s].root_base, epi_loads[l].root_base)) {
+            if (!exact_rmw &&
+                !on_bases_disjoint(mod, fn, epi_stores[s].root_base, epi_store_tbaa[s],
+                                   epi_loads[l].root_base, epi_load_tbaa[l])) {
                 goto on_fail2;
             }
         }

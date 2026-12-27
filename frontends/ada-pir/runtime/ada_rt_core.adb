@@ -5,6 +5,7 @@
 -- Compiled with ada-pir --no-checks; zero OS headers or libc dependencies.
 
 with Ada_Rt_Sys; use Ada_Rt_Sys;
+with Unchecked_Conversion;
 
 package body Ada_Rt_Core is
 
@@ -19,11 +20,26 @@ package body Ada_Rt_Core is
    ADA_TOTAL_DAYS_2099 : constant := 72_684;
    ADA_MAX_TIME_TICKS  : constant := 6_279_897_600_000_000_000;
 
-   -- 0xADA83A110C55AA11 in signed two's complement i64
-   ADA_HEAP_MAGIC      : constant := -5_933_429_230_716_900_847;
-   ADA_HEAP_HDR_SZ     : constant := 32;
+   -- 0xADA83A110C55AA11 / 12 / 13 in signed two's complement i64
+   ADA_HEAP_MAGIC_SLAB    : constant := -5_933_429_230_716_900_847;
+   ADA_HEAP_MAGIC_DIRECT  : constant := -5_933_429_230_716_900_846;
+   ADA_HEAP_MAGIC_ALIGNED : constant := -5_933_429_230_716_900_845;
+   ADA_HEAP_HDR_SZ        : constant := 32;
+   ADA_HEAP_SMALL_MAX     : constant := 256;
+   ADA_HEAP_NUM_CLASSES   : constant := 16;      -- 16, 32, ..., 256 byte payloads
+   ADA_HEAP_SLAB_MIN_SZ   : constant := 16_384;  -- 16 KB initial slab (embedded-friendly)
+   ADA_HEAP_SLAB_MAX_SZ   : constant := 262_144; -- 256 KB max slab chunk
 
    type U256_Arr is array (0 .. 3) of Long_Integer;
+
+   type I64_Ref is access Long_Integer;
+   function Addr_To_I64 is new Unchecked_Conversion (Long_Integer, I64_Ref);
+
+   type Small_Words_Arr is array (Integer range 0 .. 31) of Long_Integer;
+   type Small_Words_Ref is access Small_Words_Arr;
+   function Addr_To_Words is new Unchecked_Conversion (Long_Integer, Small_Words_Ref);
+
+   type Free_List_Arr is array (Integer range 0 .. ADA_HEAP_NUM_CLASSES - 1) of Long_Integer;
 
    -- AdaSSChunk layout (48 bytes = 16-byte aligned data[] at offset 48):
    --   +0:  prev (ptr/i64)
@@ -41,9 +57,14 @@ package body Ada_Rt_Core is
    SS_HDR_SZ   : constant := 48;
 
    -- Package state (zero-initialized in .bss; lazily initialized via 3-state CAS)
+   G_Heap_Lock     : Integer := 0;
    G_Heap_Used     : Long_Integer := 0;
    G_Heap_Limit    : Long_Integer := 0;
    G_Heap_Init     : Integer := 0;
+   G_Free_Heads    : Free_List_Arr;
+   G_Slab_Cur      : Long_Integer := 0;
+   G_Slab_Rem      : Long_Integer := 0;
+   G_Slab_Next_Sz  : Long_Integer := 0;
 
    G_Ss_Key        : Long_Integer := 0;
    G_Ss_Key_Init   : Integer := 0;
@@ -964,7 +985,9 @@ package body Ada_Rt_Core is
    -- Heap & Storage Pool Allocator
    -- =========================================================================
 
-   function Get_Heap_Limit return Long_Integer is
+   -- Cold one-time initialization of G_Heap_Limit (kept out of hot path so
+   -- stack env buffers are never allocated/zeroed on normal allocations).
+   function Init_Heap_Limit return Long_Integer is
       Env_Name : String (1 .. 18) := "ADA_HEAP_LIMIT_MB ";
       Env_Buf  : array (0 .. 63) of Character;
       Env_Len  : Long_Integer;
@@ -998,22 +1021,154 @@ package body Ada_Rt_Core is
          Once_Done (Long_Integer (G_Heap_Init'Address));
       end if;
       return Ada_Pir_Atomic_Load_I64 (Long_Integer (G_Heap_Limit'Address));
-   end Get_Heap_Limit;
+   end Init_Heap_Limit;
 
-   -- Header immediately preceding every returned pointer P:
-   --   [P - 24] = Raw base pointer to pass to Pir_Os_Free
-   --   [P - 16] = ADA_HEAP_MAGIC (atomically cleared on free)
-   --   [P - 8]  = Accounted byte size Sz
+   -- Header immediately preceding every returned 16-byte-aligned pointer P:
+   --   Small slab block (1 .. 256 B, Align <= 16):
+   --     [P - 16] = ADA_HEAP_MAGIC_SLAB (cleared to 0 under G_Heap_Lock on free)
+   --     [P - 8]  = Exact accounted byte size Sz (or next free pointer while on freelist)
+   --   Direct OS block (Sz > 256 B or slab fallback, Align <= 16, Raw mod 16 = 0):
+   --     [P - 16] = ADA_HEAP_MAGIC_DIRECT (atomically cleared on free); Raw = P - 16
+   --     [P - 8]  = Exact accounted byte size Sz
+   --   Over-aligned OS block (Align > 16 or unaligned Raw):
+   --     [P - 24] = Raw base pointer to pass to Pir_Os_Free
+   --     [P - 16] = ADA_HEAP_MAGIC_ALIGNED (atomically cleared on free)
+   --     [P - 8]  = Exact accounted byte size Sz
 
-   function Alloc_Aligned (Bytes : Long_Integer; Align : Long_Integer) return Long_Integer is
-      Sz    : Long_Integer;
-      Al    : Long_Integer := Align;
-      Lim   : Long_Integer;
-      Cur   : Long_Integer;
+   function Alloc_Direct_Slow (Sz : Long_Integer; Al : Long_Integer; Lim : Long_Integer) return Long_Integer is
       Raw   : Long_Integer;
       P     : Long_Integer;
       Rem_A : Long_Integer;
-      Dum   : Long_Integer;
+   begin
+      if Sz > Lim or else Al > Lim or else Sz > Long_Integer'Last - ADA_HEAP_HDR_SZ - Al then
+         Ada_Pir_Raise_Id (EXC_STORAGE_ERROR);
+      end if;
+      while Ada_Pir_Atomic_Cas_I32 (Long_Integer (G_Heap_Lock'Address), 0, 1) = 0 loop
+         Pir_Os_Thread_Yield;
+      end loop;
+      if G_Heap_Used > Lim or else Sz > Lim - G_Heap_Used then
+         Ada_Pir_Atomic_Store_I32 (Long_Integer (G_Heap_Lock'Address), 0);
+         Ada_Pir_Raise_Id (EXC_STORAGE_ERROR);
+      end if;
+      G_Heap_Used := G_Heap_Used + Sz;
+      Ada_Pir_Atomic_Store_I32 (Long_Integer (G_Heap_Lock'Address), 0);
+
+      -- Fast 16-byte-header direct path for Align <= 16 (avoids 32B extra pad & U64_Rem)
+      if Al <= 16 then
+         Raw := Pir_Os_Calloc (1, 16 + Sz);
+         if Raw = 0 then
+            while Ada_Pir_Atomic_Cas_I32 (Long_Integer (G_Heap_Lock'Address), 0, 1) = 0 loop
+               Pir_Os_Thread_Yield;
+            end loop;
+            G_Heap_Used := G_Heap_Used - Sz;
+            Ada_Pir_Atomic_Store_I32 (Long_Integer (G_Heap_Lock'Address), 0);
+            Ada_Pir_Raise_Id (EXC_STORAGE_ERROR);
+         end if;
+         if Ada_Pir_And64 (Raw, 15) = 0 then
+            P := Raw + 16;
+            Addr_To_I64 (P - 8).all := Sz;
+            Ada_Pir_Atomic_Store_I64 (P - 16, ADA_HEAP_MAGIC_DIRECT);
+            return P;
+         end if;
+         -- Rare bare-metal target with PIR_RT_HEAP_ALIGN < 16: fall through to aligned path
+         Pir_Os_Free (Raw);
+      end if;
+
+      Raw := Pir_Os_Calloc (1, ADA_HEAP_HDR_SZ + Al + Sz);
+      if Raw = 0 then
+         while Ada_Pir_Atomic_Cas_I32 (Long_Integer (G_Heap_Lock'Address), 0, 1) = 0 loop
+            Pir_Os_Thread_Yield;
+         end loop;
+         G_Heap_Used := G_Heap_Used - Sz;
+         Ada_Pir_Atomic_Store_I32 (Long_Integer (G_Heap_Lock'Address), 0);
+         Ada_Pir_Raise_Id (EXC_STORAGE_ERROR);
+      end if;
+      P := Ada_Pir_I64_Add_Wrap (Raw, ADA_HEAP_HDR_SZ + Al - 1);
+      if Ada_Pir_And64 (Al, Al - 1) = 0 then
+         P := Ada_Pir_I64_Sub_Wrap (P, Ada_Pir_And64 (P, Al - 1));
+      else
+         Rem_A := Ada_Pir_U64_Rem (P, Al);
+         P := Ada_Pir_I64_Sub_Wrap (P, Rem_A);
+      end if;
+      Addr_To_I64 (P - 24).all := Raw;
+      Addr_To_I64 (P - 8).all  := Sz;
+      Ada_Pir_Atomic_Store_I64 (P - 16, ADA_HEAP_MAGIC_ALIGNED);
+      return P;
+   end Alloc_Direct_Slow;
+
+   -- Entered with G_Heap_Lock HELD; unlocks before calling Pir_Os_Calloc.
+   function Alloc_Slab_Refill_Locked
+     (Sz : Long_Integer; Stride : Long_Integer; Lim : Long_Integer) return Long_Integer
+   is
+      Slab_Sz    : Long_Integer;
+      Raw        : Long_Integer;
+      Mis        : Long_Integer;
+      Pad        : Long_Integer;
+      New_Cur    : Long_Integer;
+      New_Rem    : Long_Integer;
+      Unused_Raw : Long_Integer := 0;
+      P          : Long_Integer;
+   begin
+      Slab_Sz := G_Slab_Next_Sz;
+      if Slab_Sz < ADA_HEAP_SLAB_MIN_SZ then
+         Slab_Sz := ADA_HEAP_SLAB_MIN_SZ;
+      end if;
+      if Slab_Sz < ADA_HEAP_SLAB_MAX_SZ then
+         G_Slab_Next_Sz := Slab_Sz * 2;
+      end if;
+      Ada_Pir_Atomic_Store_I32 (Long_Integer (G_Heap_Lock'Address), 0);
+
+      Raw := Pir_Os_Calloc (1, Slab_Sz);
+      if Raw = 0 then
+         -- Tight RAM target (e.g. small embedded MCU): fall back to single-object allocation
+         return Alloc_Direct_Slow (Sz, 16, Lim);
+      end if;
+
+      Mis := Ada_Pir_And64 (Raw, 15);
+      if Mis /= 0 then
+         Pad := 16 - Mis;
+      else
+         Pad := 0;
+      end if;
+      New_Cur := Raw + Pad;
+      New_Rem := Slab_Sz - Pad;
+
+      while Ada_Pir_Atomic_Cas_I32 (Long_Integer (G_Heap_Lock'Address), 0, 1) = 0 loop
+         Pir_Os_Thread_Yield;
+      end loop;
+      if G_Heap_Used > Lim or else Sz > Lim - G_Heap_Used then
+         Ada_Pir_Atomic_Store_I32 (Long_Integer (G_Heap_Lock'Address), 0);
+         Pir_Os_Free (Raw);
+         Ada_Pir_Raise_Id (EXC_STORAGE_ERROR);
+      end if;
+      if G_Slab_Rem < Stride then
+         G_Slab_Cur := New_Cur;
+         G_Slab_Rem := New_Rem;
+      else
+         Unused_Raw := Raw;
+      end if;
+      P := G_Slab_Cur + 16;
+      G_Slab_Cur := G_Slab_Cur + Stride;
+      G_Slab_Rem := G_Slab_Rem - Stride;
+      Addr_To_I64 (P - 8).all  := Sz;
+      Addr_To_I64 (P - 16).all := ADA_HEAP_MAGIC_SLAB;
+      G_Heap_Used := G_Heap_Used + Sz;
+      Ada_Pir_Atomic_Store_I32 (Long_Integer (G_Heap_Lock'Address), 0);
+
+      if Unused_Raw /= 0 then
+         Pir_Os_Free (Unused_Raw);
+      end if;
+      return P;
+   end Alloc_Slab_Refill_Locked;
+
+   function Alloc (Bytes : Long_Integer) return Long_Integer is
+      Sz     : Long_Integer;
+      Lim    : Long_Integer;
+      Cls    : Integer;
+      Stride : Long_Integer;
+      P      : Long_Integer;
+      Words  : Small_Words_Ref;
+      N_W    : Integer;
    begin
       if Bytes < 0 then
          Ada_Pir_Raise_Id (EXC_STORAGE_ERROR);
@@ -1023,61 +1178,134 @@ package body Ada_Rt_Core is
       else
          Sz := 1;
       end if;
-      if Al < 16 then
-         Al := 16;
+      Lim := G_Heap_Limit;
+      if G_Heap_Init /= 2 or else Lim = 0 then
+         Lim := Init_Heap_Limit;
       end if;
-      Lim := Get_Heap_Limit;
-      if Sz > Lim or else Al > Lim or else Sz > Long_Integer'Last - ADA_HEAP_HDR_SZ - Al then
-         Ada_Pir_Raise_Id (EXC_STORAGE_ERROR);
+      if Sz > ADA_HEAP_SMALL_MAX then
+         return Alloc_Direct_Slow (Sz, 16, Lim);
       end if;
-      loop
-         Cur := Ada_Pir_Atomic_Load_I64 (Long_Integer (G_Heap_Used'Address));
-         if Cur > Lim or else Sz > Lim - Cur then
-            Ada_Pir_Raise_Id (EXC_STORAGE_ERROR);
-         end if;
-         exit when Ada_Pir_Atomic_Cas_I64 (Long_Integer (G_Heap_Used'Address), Cur, Cur + Sz) /= 0;
-      end loop;
-      Raw := Pir_Os_Calloc (1, ADA_HEAP_HDR_SZ + Al + Sz);
-      if Raw = 0 then
-         Dum := Ada_Pir_Atomic_Sub_I64 (Long_Integer (G_Heap_Used'Address), Sz);
-         Ada_Pir_Raise_Id (EXC_STORAGE_ERROR);
-      end if;
-      P := Ada_Pir_I64_Add_Wrap (Raw, ADA_HEAP_HDR_SZ + Al - 1);
-      Rem_A := Ada_Pir_U64_Rem (P, Al);
-      P := Ada_Pir_I64_Sub_Wrap (P, Rem_A);
-      Ada_Pir_Store_I64 (P - 24, Raw);
-      Ada_Pir_Store_I64 (P - 8, Sz);
-      Ada_Pir_Atomic_Store_I64 (P - 16, ADA_HEAP_MAGIC);
-      return P;
-   end Alloc_Aligned;
 
-   function Alloc (Bytes : Long_Integer) return Long_Integer is
-   begin
-      return Alloc_Aligned (Bytes, 16);
+      Cls := Integer ((Sz - 1) / 16);
+      while Ada_Pir_Atomic_Cas_I32 (Long_Integer (G_Heap_Lock'Address), 0, 1) = 0 loop
+         Pir_Os_Thread_Yield;
+      end loop;
+      if G_Heap_Used > Lim or else Sz > Lim - G_Heap_Used then
+         Ada_Pir_Atomic_Store_I32 (Long_Integer (G_Heap_Lock'Address), 0);
+         Ada_Pir_Raise_Id (EXC_STORAGE_ERROR);
+      end if;
+
+      P := G_Free_Heads (Cls);
+      if P /= 0 then
+         G_Free_Heads (Cls) := Addr_To_I64 (P - 8).all;
+         Addr_To_I64 (P - 8).all  := Sz;
+         Addr_To_I64 (P - 16).all := ADA_HEAP_MAGIC_SLAB;
+         G_Heap_Used := G_Heap_Used + Sz;
+         Ada_Pir_Atomic_Store_I32 (Long_Integer (G_Heap_Lock'Address), 0);
+         Words := Addr_To_Words (P);
+         N_W   := (Cls + 1) * 2;
+         for W in 0 .. N_W - 1 loop
+            Words (W) := 0;
+         end loop;
+         return P;
+      end if;
+
+      Stride := Long_Integer (Cls + 2) * 16;
+      if G_Slab_Rem >= Stride then
+         P := G_Slab_Cur + 16;
+         G_Slab_Cur := G_Slab_Cur + Stride;
+         G_Slab_Rem := G_Slab_Rem - Stride;
+         Addr_To_I64 (P - 8).all  := Sz;
+         Addr_To_I64 (P - 16).all := ADA_HEAP_MAGIC_SLAB;
+         G_Heap_Used := G_Heap_Used + Sz;
+         Ada_Pir_Atomic_Store_I32 (Long_Integer (G_Heap_Lock'Address), 0);
+         return P;
+      end if;
+
+      return Alloc_Slab_Refill_Locked (Sz, Stride, Lim);
    end Alloc;
 
-   procedure Free_Impl (Used_P : Long_Integer; P : Long_Integer) is
+   function Alloc_Aligned (Bytes : Long_Integer; Align : Long_Integer) return Long_Integer is
+      Sz  : Long_Integer;
+      Al  : Long_Integer := Align;
+      Lim : Long_Integer;
+   begin
+      if Bytes < 0 then
+         Ada_Pir_Raise_Id (EXC_STORAGE_ERROR);
+      end if;
+      if Bytes > 0 then
+         Sz := Bytes;
+      else
+         Sz := 1;
+      end if;
+      if Al <= 16 then
+         if Sz <= ADA_HEAP_SMALL_MAX then
+            return Alloc (Sz);
+         end if;
+         Al := 16;
+      end if;
+      Lim := G_Heap_Limit;
+      if G_Heap_Init /= 2 or else Lim = 0 then
+         Lim := Init_Heap_Limit;
+      end if;
+      return Alloc_Direct_Slow (Sz, Al, Lim);
+   end Alloc_Aligned;
+
+   procedure Free_Slow (Used_P : Long_Integer; P : Long_Integer; Tag_Hint : Long_Integer) is
+      Tag : Long_Integer;
       Raw : Long_Integer;
       Sz  : Long_Integer;
       Dum : Long_Integer;
    begin
+      if Tag_Hint /= ADA_HEAP_MAGIC_DIRECT and then Tag_Hint /= ADA_HEAP_MAGIC_ALIGNED then
+         return;
+      end if;
+      Tag := Ada_Pir_Atomic_Xchg_I64 (P - 16, 0);
+      if Tag = ADA_HEAP_MAGIC_DIRECT then
+         Sz  := Addr_To_I64 (P - 8).all;
+         Raw := P - 16;
+      elsif Tag = ADA_HEAP_MAGIC_ALIGNED then
+         Sz  := Addr_To_I64 (P - 8).all;
+         Raw := Addr_To_I64 (P - 24).all;
+      else
+         return;
+      end if;
+      while Ada_Pir_Atomic_Cas_I32 (Long_Integer (G_Heap_Lock'Address), 0, 1) = 0 loop
+         Pir_Os_Thread_Yield;
+      end loop;
+      G_Heap_Used := G_Heap_Used - Sz;
+      Ada_Pir_Atomic_Store_I32 (Long_Integer (G_Heap_Lock'Address), 0);
+      if Used_P /= 0 then
+         Dum := Ada_Pir_Atomic_Sub_I64 (Used_P, Sz);
+      end if;
+      Pir_Os_Free (Raw);
+   end Free_Slow;
+
+   procedure Free (P : Long_Integer) is
+      Tag : Long_Integer;
+      Sz  : Long_Integer;
+      Cls : Integer;
+   begin
       if P = 0 then
          return;
       end if;
-      if Ada_Pir_Atomic_Xchg_I64 (P - 16, 0) = ADA_HEAP_MAGIC then
-         Sz  := Ada_Pir_Load_I64 (P - 8);
-         Raw := Ada_Pir_Load_I64 (P - 24);
-         if Used_P /= 0 then
-            Dum := Ada_Pir_Atomic_Sub_I64 (Used_P, Sz);
+      Tag := Addr_To_I64 (P - 16).all;
+      if Tag = ADA_HEAP_MAGIC_SLAB then
+         while Ada_Pir_Atomic_Cas_I32 (Long_Integer (G_Heap_Lock'Address), 0, 1) = 0 loop
+            Pir_Os_Thread_Yield;
+         end loop;
+         if Addr_To_I64 (P - 16).all = ADA_HEAP_MAGIC_SLAB then
+            Addr_To_I64 (P - 16).all := 0;
+            Sz  := Addr_To_I64 (P - 8).all;
+            Cls := Integer ((Sz - 1) / 16);
+            Addr_To_I64 (P - 8).all := G_Free_Heads (Cls);
+            G_Free_Heads (Cls) := P;
+            G_Heap_Used := G_Heap_Used - Sz;
          end if;
-         Dum := Ada_Pir_Atomic_Sub_I64 (Long_Integer (G_Heap_Used'Address), Sz);
-         Pir_Os_Free (Raw);
+         Ada_Pir_Atomic_Store_I32 (Long_Integer (G_Heap_Lock'Address), 0);
+         return;
       end if;
-   end Free_Impl;
-
-   procedure Free (P : Long_Integer) is
-   begin
-      Free_Impl (0, P);
+      Free_Slow (0, P, Tag);
    end Free;
 
    function Pool_Alloc_Aligned
@@ -1103,7 +1331,11 @@ package body Ada_Rt_Core is
       if Cur < 0 or else Cur > Limit - Req then
          Ada_Pir_Raise_Id (EXC_STORAGE_ERROR);
       end if;
-      P := Alloc_Aligned (Req, Align);
+      if Align <= 16 then
+         P := Alloc (Req);
+      else
+         P := Alloc_Aligned (Req, Align);
+      end if;
       loop
          Cur := Ada_Pir_Atomic_Load_I64 (Used_P);
          if Cur < 0 or else Cur > Limit - Req then
@@ -1121,8 +1353,34 @@ package body Ada_Rt_Core is
    end Pool_Alloc;
 
    procedure Pool_Free (Used_P : Long_Integer; P : Long_Integer) is
+      Tag : Long_Integer;
+      Sz  : Long_Integer := 0;
+      Cls : Integer;
+      Dum : Long_Integer;
    begin
-      Free_Impl (Used_P, P);
+      if P = 0 then
+         return;
+      end if;
+      Tag := Addr_To_I64 (P - 16).all;
+      if Tag = ADA_HEAP_MAGIC_SLAB then
+         while Ada_Pir_Atomic_Cas_I32 (Long_Integer (G_Heap_Lock'Address), 0, 1) = 0 loop
+            Pir_Os_Thread_Yield;
+         end loop;
+         if Addr_To_I64 (P - 16).all = ADA_HEAP_MAGIC_SLAB then
+            Addr_To_I64 (P - 16).all := 0;
+            Sz  := Addr_To_I64 (P - 8).all;
+            Cls := Integer ((Sz - 1) / 16);
+            Addr_To_I64 (P - 8).all := G_Free_Heads (Cls);
+            G_Free_Heads (Cls) := P;
+            G_Heap_Used := G_Heap_Used - Sz;
+         end if;
+         Ada_Pir_Atomic_Store_I32 (Long_Integer (G_Heap_Lock'Address), 0);
+         if Sz /= 0 and then Used_P /= 0 then
+            Dum := Ada_Pir_Atomic_Sub_I64 (Used_P, Sz);
+         end if;
+         return;
+      end if;
+      Free_Slow (Used_P, P, Tag);
    end Pool_Free;
 
    -- =========================================================================
@@ -1223,12 +1481,13 @@ package body Ada_Rt_Core is
       if C = 0 then
          Ada_Pir_Raise_Id (EXC_STORAGE_ERROR);
       end if;
-      Ada_Pir_Store_I64 (C + SS_OFF_PREV, 0);
-      Ada_Pir_Store_I64 (C + SS_OFF_NEXT, 0);
-      Ada_Pir_Store_I64 (C + SS_OFF_BASE, Base_Off);
-      Ada_Pir_Store_I64 (C + SS_OFF_CAP, Cap);
-      Ada_Pir_Store_I64 (C + SS_OFF_USED, 0);
-      Ada_Pir_Store_I64 (C + 40, 0);
+      Addr_To_I64 (C + SS_OFF_PREV).all := 0;
+      Addr_To_I64 (C + SS_OFF_NEXT).all := 0;
+      Addr_To_I64 (C + SS_OFF_BASE).all := Base_Off;
+      Addr_To_I64 (C + SS_OFF_CAP).all  := Cap;
+      Addr_To_I64 (C + SS_OFF_USED).all := 0;
+      -- Store low 4 bits of C in pad slot (+40): 0 means (C + SS_HDR_SZ) is 16-byte aligned.
+      Addr_To_I64 (C + 40).all          := Ada_Pir_And64 (C, 15);
       return C;
    end Ss_New_Chunk;
 
@@ -1238,16 +1497,15 @@ package body Ada_Rt_Core is
       if Cur = 0 then
          return 0;
       end if;
-      return Ada_Pir_I64_Add_Wrap (Ada_Pir_Load_I64 (Cur + SS_OFF_BASE),
-                                   Ada_Pir_Load_I64 (Cur + SS_OFF_USED));
+      return Addr_To_I64 (Cur + SS_OFF_BASE).all + Addr_To_I64 (Cur + SS_OFF_USED).all;
    end Ss_Mark;
 
    procedure Ss_Try_Alloc_In_Chunk
      (C : Long_Integer; Sz : Long_Integer; Al : Long_Integer;
       Out_P : out Long_Integer; Ok : out Boolean) is
       Base_Addr : constant Long_Integer := C + SS_HDR_SZ;
-      Cap       : constant Long_Integer := Ada_Pir_Load_I64 (C + SS_OFF_CAP);
-      Used      : constant Long_Integer := Ada_Pir_Load_I64 (C + SS_OFF_USED);
+      Cap       : constant Long_Integer := Addr_To_I64 (C + SS_OFF_CAP).all;
+      Used      : constant Long_Integer := Addr_To_I64 (C + SS_OFF_USED).all;
       Cur_Addr  : Long_Integer;
       Mis       : Long_Integer;
       Pad       : Long_Integer;
@@ -1258,7 +1516,7 @@ package body Ada_Rt_Core is
       if Used > Cap then
          return;
       end if;
-      Cur_Addr := Ada_Pir_I64_Add_Wrap (Base_Addr, Used);
+      Cur_Addr := Base_Addr + Used;
       Mis := Ada_Pir_And64 (Cur_Addr, Al - 1);
       if Mis = 0 then
          Pad := 0;
@@ -1272,8 +1530,8 @@ package body Ada_Rt_Core is
       if Sz > Cap - Aligned then
          return;
       end if;
-      Out_P := Ada_Pir_I64_Add_Wrap (Base_Addr, Aligned);
-      Ada_Pir_Store_I64 (C + SS_OFF_USED, Aligned + Sz);
+      Out_P := Base_Addr + Aligned;
+      Addr_To_I64 (C + SS_OFF_USED).all := Aligned + Sz;
       Ok := True;
    end Ss_Try_Alloc_In_Chunk;
 
@@ -1283,16 +1541,15 @@ package body Ada_Rt_Core is
       Cur      : Long_Integer;
       P        : Long_Integer := 0;
       Ok       : Boolean := False;
+      Used     : Long_Integer;
+      Aligned  : Long_Integer;
       Nx       : Long_Integer;
-      Tail     : Long_Integer;
-      Tail_Nx  : Long_Integer;
       Need     : Long_Integer;
       Cap      : Long_Integer;
       Doubled  : Long_Integer;
       Next_Cap : Long_Integer;
       Next_Base : Long_Integer;
       Nc       : Long_Integer;
-      K        : Long_Integer;
       Max_Grow : constant Long_Integer := 4 * 1024 * 1024;
    begin
       if Bytes < 0 then
@@ -1303,22 +1560,42 @@ package body Ada_Rt_Core is
       else
          Sz := 1;
       end if;
-      if Align > 1 then
-         Al := Align;
+
+      -- Hot fast path: Align <= 16 and current chunk exists with 16-byte-aligned base
+      if Align <= 16 then
+         if Align <= 8 then
+            Al := 8;
+         else
+            Al := 16;
+         end if;
+         Cur := Ada_Pir_Tls_Get (TLS_SS_CUR);
+         if Cur /= 0 and then Addr_To_I64 (Cur + 40).all = 0 then
+            Cap  := Addr_To_I64 (Cur + SS_OFF_CAP).all;
+            Used := Addr_To_I64 (Cur + SS_OFF_USED).all;
+            if Used <= Cap then
+               if Al = 8 then
+                  Aligned := ((Used + 7) / 8) * 8;
+               else
+                  Aligned := ((Used + 15) / 16) * 16;
+               end if;
+               if Aligned <= Cap and then Sz <= Cap - Aligned then
+                  Addr_To_I64 (Cur + SS_OFF_USED).all := Aligned + Sz;
+                  return Cur + SS_HDR_SZ + Aligned;
+               end if;
+            end if;
+         end if;
       else
-         Al := 1;
+         Al := Align;
+         if Ada_Pir_And64 (Al, Al - 1) /= 0 or else Al > 4096 then
+            Al := 16;
+         end if;
+         Cur := Ada_Pir_Tls_Get (TLS_SS_CUR);
       end if;
-      if Ada_Pir_And64 (Al, Al - 1) /= 0 or else Al > 4096 then
-         Al := 16;
-      end if;
-      if Al < 8 then
-         Al := 8;
-      end if;
+
       if Sz > Long_Integer'Last - Al then
          Ada_Pir_Raise_Id (EXC_STORAGE_ERROR);
       end if;
 
-      Cur := Ada_Pir_Tls_Get (TLS_SS_CUR);
       if Cur = 0 then
          Need := Sz + Al;
          if Need < 65536 then
@@ -1333,9 +1610,9 @@ package body Ada_Rt_Core is
          return P;
       end if;
 
-      Nx := Ada_Pir_Load_I64 (Cur + SS_OFF_NEXT);
+      Nx := Addr_To_I64 (Cur + SS_OFF_NEXT).all;
       if Nx /= 0 then
-         Ada_Pir_Store_I64 (Nx + SS_OFF_USED, 0);
+         Addr_To_I64 (Nx + SS_OFF_USED).all := 0;
          Ss_Try_Alloc_In_Chunk (Nx, Sz, Al, P, Ok);
          if Ok then
             Ss_Set_Cur (Nx);
@@ -1344,10 +1621,10 @@ package body Ada_Rt_Core is
       end if;
 
       Ss_Free_Forward (Nx);
-      Ada_Pir_Store_I64 (Cur + SS_OFF_NEXT, 0);
+      Addr_To_I64 (Cur + SS_OFF_NEXT).all := 0;
 
       Need := Sz + Al;
-      Cap  := Ada_Pir_Load_I64 (Cur + SS_OFF_CAP);
+      Cap  := Addr_To_I64 (Cur + SS_OFF_CAP).all;
       if Cap <= Long_Integer'Last / 2 then
          Doubled := Cap * 2;
       else
@@ -1361,10 +1638,10 @@ package body Ada_Rt_Core is
       if Next_Cap < Need then
          Next_Cap := Need;
       end if;
-      Next_Base := Ada_Pir_I64_Add_Wrap (Ada_Pir_Load_I64 (Cur + SS_OFF_BASE), Cap);
+      Next_Base := Addr_To_I64 (Cur + SS_OFF_BASE).all + Cap;
       Nc := Ss_New_Chunk (Next_Cap, Next_Base);
-      Ada_Pir_Store_I64 (Nc + SS_OFF_PREV, Cur);
-      Ada_Pir_Store_I64 (Cur + SS_OFF_NEXT, Nc);
+      Addr_To_I64 (Nc + SS_OFF_PREV).all := Cur;
+      Addr_To_I64 (Cur + SS_OFF_NEXT).all := Nc;
       Ss_Set_Cur (Nc);
       Ss_Try_Alloc_In_Chunk (Nc, Sz, Al, P, Ok);
       if not Ok then
@@ -1387,16 +1664,14 @@ package body Ada_Rt_Core is
          return;
       end if;
       -- Fast path: release within the current chunk (avoids chunk-chain walk and TLS/pthread_setspecific).
-      Base := Ada_Pir_Load_I64 (Cur + SS_OFF_BASE);
-      if Ada_Pir_U64_Le (Base, Mark) /= 0 then
-         Off := Ada_Pir_I64_Sub_Wrap (Mark, Base);
-         Cap := Ada_Pir_Load_I64 (Cur + SS_OFF_CAP);
-         if Ada_Pir_U64_Le (Off, Cap) /= 0 then
-            if Ada_Pir_Load_I64 (Cur + SS_OFF_USED) /= Off then
-               Ada_Pir_Store_I64 (Cur + SS_OFF_USED, Off);
-            end if;
-            return;
+      Base := Addr_To_I64 (Cur + SS_OFF_BASE).all;
+      Off  := Mark - Base;
+      Cap  := Addr_To_I64 (Cur + SS_OFF_CAP).all;
+      if Base >= 0 and then Off >= 0 and then Off <= Cap then
+         if Addr_To_I64 (Cur + SS_OFF_USED).all /= Off then
+            Addr_To_I64 (Cur + SS_OFF_USED).all := Off;
          end if;
+         return;
       end if;
       loop
          Pv   := Ada_Pir_Load_I64 (Cur + SS_OFF_PREV);

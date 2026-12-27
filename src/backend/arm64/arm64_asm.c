@@ -22,6 +22,7 @@ typedef struct {
     const uint32_t    *blk_redir; /* Empty jump-only trampoline redirection */
     bool               need_branch_relax; /* Relax 19-bit b.cond/cbz/cbnz when fn > 512 KiB */
     bool               need_tbz_relax;    /* Relax 14-bit tbz/tbnz when fn > 28 KiB */
+    bool               use_jt16;          /* Emit 16-bit scaled jump tables (ldrsh + .short) */
     bool               need_uw_tbl;
     bool               had_error;
     PIR_VEC(uint32_t)  uw_lpads;  /* Landing-pad IDs for --unwind=table LSDA */
@@ -1179,8 +1180,13 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                 fprintf(out, "\tadrp x17, %sJT%u_%u\n", lp, mf->fn_index, jtid);
                 fprintf(out, "\tadd x17, x17, :lo12:%sJT%u_%u\n", lp, mf->fn_index, jtid);
             }
-            fprintf(out, "\tldrsw x16, [x17, %s, %s #2]\n", idx_reg, is32 ? "uxtw" : "lsl");
-            fprintf(out, "\tadd x16, x17, x16\n");
+            if (ctx->use_jt16) {
+                fprintf(out, "\tldrsh x16, [x17, %s, %s #1]\n", idx_reg, is32 ? "uxtw" : "lsl");
+                fprintf(out, "\tadd x16, x17, x16, lsl #2\n");
+            } else {
+                fprintf(out, "\tldrsw x16, [x17, %s, %s #2]\n", idx_reg, is32 ? "uxtw" : "lsl");
+                fprintf(out, "\tadd x16, x17, x16\n");
+            }
             fprintf(out, "\tbr x16\n");
             return;
         }
@@ -1195,6 +1201,24 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         default:
             pir_asm_unexpected_op("arm64", ins->op);
+    }
+}
+
+static void a64_emit_jtables16(FILE *out, const PirTargetSpec *target, const MFunc *mf,
+                               const uint32_t *blk_redir) {
+    const char *lp = pir_asm_lbl_pfx(target);
+    for (uint32_t j = 0u; j < mf->jtables.len; ++j) {
+        const MJTable *jt = &mf->jtables.data[j];
+        /* 4-byte align each table so (LBB - LJT) is an exact multiple of 4. */
+        fputs("\t.p2align 2\n", out);
+        fprintf(out, "%sJT%u_%u:\n", lp, mf->fn_index, j);
+        for (uint32_t k = 0u; k < jt->num_entries; ++k) {
+            uint32_t raw_dst = jt->targets[k];
+            uint32_t dst = (blk_redir && raw_dst < mf->blocks.len) ? blk_redir[raw_dst] : raw_dst;
+            /* Use signed '/ 4' rather than '>> 2' (GNU as treats '>>' as logical shift). */
+            fprintf(out, "\t.short (%sBB%u_%u - %sJT%u_%u) / 4\n",
+                    lp, mf->fn_index, dst, lp, mf->fn_index, j);
+        }
     }
 }
 
@@ -1287,6 +1311,7 @@ static bool a64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
     }
     ctx->need_branch_relax = (est_insts * 4u > 524288u);
     ctx->need_tbz_relax    = (est_insts * 4u > 28672u) || ctx->need_branch_relax;
+    ctx->use_jt16          = (est_insts * 4u < 96000u) && !ctx->need_branch_relax;
 
     uint32_t *next_live_tbl = NULL;
     pir_asm_build_next_live(mf, blk_redir, &next_live_tbl);
@@ -1351,7 +1376,11 @@ static bool a64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
     }
 
     /* Emit PC-relative switch jump tables right after function in __TEXT (zero absolute relocs!). */
-    pir_asm_emit_jtables(out, target, mf, blk_redir);
+    if (ctx->use_jt16) {
+        a64_emit_jtables16(out, target, mf, blk_redir);
+    } else {
+        pir_asm_emit_jtables(out, target, mf, blk_redir);
+    }
 
     if (ctx->need_uw_tbl || ctx->uw_lpads.len > 0u) {
         pir_asm_emit_unwind_table(out, target, mf->fn_index, ctx->uw_lpads.data, ctx->uw_lpads.len);

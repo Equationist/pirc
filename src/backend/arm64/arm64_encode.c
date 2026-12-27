@@ -21,6 +21,7 @@ typedef enum {
     A64_FIX_BCOND19,     /* B.cond / CBZ / CBNZ target (signed imm19 << 2 in bits [23:5]) */
     A64_FIX_TBZ14,       /* TBZ / TBNZ target (signed imm14 << 2 in bits [18:5]) */
     A64_FIX_JT_ENTRY,    /* Jump table 32-bit delta: blk_off - jt_off */
+    A64_FIX_JT_ENTRY16,  /* Jump table 16-bit scaled delta: (blk_off - jt_off) / 4 */
     A64_FIX_JT_ADRP,     /* Mach-O: ADRP x17, fn_sym + (jt_base - fn_start) */
     A64_FIX_JT_ADD,      /* Mach-O: ADD  x17, x17, fn_sym + (jt_base - fn_start) */
     A64_FIX_JT_ADR,      /* Same-section PC-relative ADR x17, JT (within +-1 MiB) */
@@ -32,6 +33,7 @@ typedef struct {
     const uint32_t      *blk_redir;
     bool                 need_branch_relax;
     bool                 need_tbz_relax;
+    bool                 use_jt16;
     PirObjFixupVec       fixups;    /* Per-function local branch fixups */
     uint32_t            *jt_syms;   /* Per-function jump table symbols */
     uint32_t             jt_count;
@@ -1467,10 +1469,17 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 }
             }
 
-            /* ldrsw x16, [x17, idx_reg, {uxtw|lsl} #2]: option=2(UXTW)/3(LSL), S=1 */
-            emit32(ctx, (sw_sf ? 0xB8A07800u : 0xB8A05800u)
-                      | (idx_reg << 16u) | (17u << 5u) | 16u);
-            enc_addsub_reg(ctx, 1u, false, false, 16u, 17u, 16u, 0u, 0u); /* add x16, x17, x16 */
+            if (ctx->use_jt16) {
+                /* ldrsh x16, [x17, idx_reg, {uxtw|lsl} #1]: size=01, opc=10 (Xt), option=2(UXTW)/3(LSL), S=1 */
+                emit32(ctx, (sw_sf ? 0x78A07800u : 0x78A05800u)
+                          | (idx_reg << 16u) | (17u << 5u) | 16u);
+                enc_addsub_reg(ctx, 1u, false, false, 16u, 17u, 16u, 0u, 2u); /* add x16, x17, x16, lsl #2 */
+            } else {
+                /* ldrsw x16, [x17, idx_reg, {uxtw|lsl} #2]: option=2(UXTW)/3(LSL), S=1 */
+                emit32(ctx, (sw_sf ? 0xB8A07800u : 0xB8A05800u)
+                          | (idx_reg << 16u) | (17u << 5u) | 16u);
+                enc_addsub_reg(ctx, 1u, false, false, 16u, 17u, 16u, 0u, 0u); /* add x16, x17, x16 */
+            }
             emit32(ctx, 0xD61F0200u); /* br x16 */
             return true;
         }
@@ -1611,12 +1620,13 @@ static bool a64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
     uint64_t est_insts = a64_estimate_func_insts(mf, blk_skip, is_loop_hdr);
     ctx->need_branch_relax = (est_insts * 4u > 524288u);
     ctx->need_tbz_relax    = (est_insts * 4u > 28672u) || ctx->need_branch_relax;
+    ctx->use_jt16          = (est_insts * 4u < 96000u) && !ctx->need_branch_relax;
 
     uint64_t *blk_off = nblks ? (uint64_t *)calloc(nblks, sizeof(uint64_t)) : NULL;
     if (nblks && !blk_off) abort();
 
     bool ok = true;
-    for (int attempt = 0; attempt < 3; ++attempt) {
+    for (int attempt = 0; attempt < 4; ++attempt) {
         pir_obj_snap_restore(obj, &snap);
         pir_obj_fixup_clear(&ctx->fixups);
         ok = true;
@@ -1668,6 +1678,7 @@ static bool a64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
         /* Emit PC-relative switch jump tables right after function in text section */
         for (uint32_t j = 0u; j < ctx->jt_count && ok; ++j) {
             const MJTable *jt = &mf->jtables.data[j];
+            /* 4-byte align each table so (dst_off - jt_base) is an exact multiple of 4. */
             pir_obj_sec_align(obj, ctx->cur_sec, 4u);
             uint64_t jt_base = a64_pos(ctx);
             jt_offs[j] = jt_base;
@@ -1675,13 +1686,19 @@ static bool a64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
                 char jname[64];
                 snprintf(jname, sizeof(jname), "l_pir_jt_%u_%u", mf->fn_index, j);
                 pir_obj_define_sym(obj, jname, true, ctx->cur_sec, jt_base,
-                                   (uint64_t)jt->num_entries * 4u, PIR_SYM_LOCAL, PIR_SYM_OBJECT);
+                                   (uint64_t)jt->num_entries * (ctx->use_jt16 ? 2u : 4u),
+                                   PIR_SYM_LOCAL, PIR_SYM_OBJECT);
             }
             for (uint32_t k = 0u; k < jt->num_entries; ++k) {
                 uint32_t dst = a64_redir(ctx, jt->targets[k]);
                 uint64_t ep  = a64_pos(ctx);
-                emit32(ctx, 0u);
-                a64_add_fixup(ctx, A64_FIX_JT_ENTRY, ep, dst, jt_base);
+                if (ctx->use_jt16) {
+                    pir_obj_emit_u16_le(obj, ctx->cur_sec, (uint16_t)0u);
+                    a64_add_fixup(ctx, A64_FIX_JT_ENTRY16, ep, dst, jt_base);
+                } else {
+                    emit32(ctx, 0u);
+                    a64_add_fixup(ctx, A64_FIX_JT_ENTRY, ep, dst, jt_base);
+                }
             }
         }
 
@@ -1730,6 +1747,20 @@ static bool a64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
                         : PIR_REL_A64_ADD_LO12;
                     pir_obj_add_reloc(obj, ctx->cur_sec, fx->pos, fn_sym, rk, addend);
                 }
+            } else if (fx->kind == A64_FIX_JT_ENTRY16) {
+                uint64_t dst_off = blk_off[fx->target];
+                int64_t delta64 = (int64_t)dst_off - (int64_t)fx->aux;
+                if ((delta64 & 3) != 0 || delta64 < -131072 || delta64 > 131068) {
+                    if (ctx->use_jt16) {
+                        ctx->use_jt16 = false;
+                        retry = true;
+                        break;
+                    }
+                    ok = false;
+                    break;
+                }
+                int64_t scaled = delta64 / 4;
+                pir_obj_patch_u16_le(obj, ctx->cur_sec, fx->pos, (uint16_t)(int16_t)scaled);
             } else if (fx->kind == A64_FIX_JT_ENTRY) {
                 uint64_t dst_off = blk_off[fx->target];
                 int64_t delta64 = (int64_t)dst_off - (int64_t)fx->aux;
