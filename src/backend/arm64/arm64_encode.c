@@ -203,7 +203,7 @@ static void enc_addsub_ext(A64EncCtx *ctx, uint32_t sf, bool is_sub, bool set_fl
 }
 
 static void a64_ldst_fields(bool is_load, bool is_fp, uint8_t width, bool is_signed,
-                            uint32_t *out_size, uint32_t *out_opc) {
+                            bool is_s64, uint32_t *out_size, uint32_t *out_opc) {
     uint32_t size = (width == 1u) ? 0u : (width == 2u) ? 1u : (width == 4u) ? 2u
                   : (width == 8u) ? 3u : 0u; /* 16B FP uses size=0, opc=2/3 */
     uint32_t opc  = 0u;
@@ -211,19 +211,22 @@ static void a64_ldst_fields(bool is_load, bool is_fp, uint8_t width, bool is_sig
         if (width == 16u) { size = 0u; opc = is_load ? 3u : 2u; }
         else              { opc = is_load ? 1u : 0u; }
     } else if (is_load) {
-        opc = (is_signed && width < 4u) ? 3u : 1u; /* LDRSB/LDRSH -> 32-bit Wt */
+        if (is_signed && (width == 4u || is_s64)) opc = 2u; /* LDRSB/LDRSH/LDRSW -> 64-bit Xt */
+        else if (is_signed && width < 4u)         opc = 3u; /* LDRSB/LDRSH -> 32-bit Wt */
+        else                                      opc = 1u;
     }
     *out_size = size;
     *out_opc  = opc;
 }
 
-static bool enc_ldr_str_imm(A64EncCtx *ctx, bool is_load, MPReg reg, MPReg base,
-                            int64_t off, uint8_t width, bool is_signed, MAddrMode mode) {
+static bool enc_ldr_str_imm_ex(A64EncCtx *ctx, bool is_load, MPReg reg, MPReg base,
+                               int64_t off, uint8_t width, bool is_signed, bool is_s64,
+                               MAddrMode mode) {
     bool is_fp  = a64_is_fp_preg(reg);
     uint32_t rt = is_fp ? fp_num(reg) : gp_num(reg);
     uint32_t rn = gp_num(base);
     uint32_t size = 0u, opc = 0u;
-    a64_ldst_fields(is_load, is_fp, width, is_signed, &size, &opc);
+    a64_ldst_fields(is_load, is_fp, width, is_signed, is_s64, &size, &opc);
     uint32_t vbit = is_fp ? 1u : 0u;
 
     if (mode == MADDR_POST_INDEX || mode == MADDR_PRE_INDEX) {
@@ -250,15 +253,20 @@ static bool enc_ldr_str_imm(A64EncCtx *ctx, bool is_load, MPReg reg, MPReg base,
     return true;
 }
 
-static void enc_ldr_str_reg(A64EncCtx *ctx, bool is_load, MPReg reg, MPReg base,
-                            MPReg idx, uint8_t width, bool is_signed,
-                            uint8_t shift_amt, uint8_t ext_mode) {
+static bool enc_ldr_str_imm(A64EncCtx *ctx, bool is_load, MPReg reg, MPReg base,
+                            int64_t off, uint8_t width, bool is_signed, MAddrMode mode) {
+    return enc_ldr_str_imm_ex(ctx, is_load, reg, base, off, width, is_signed, false, mode);
+}
+
+static void enc_ldr_str_reg_ex(A64EncCtx *ctx, bool is_load, MPReg reg, MPReg base,
+                               MPReg idx, uint8_t width, bool is_signed, bool is_s64,
+                               uint8_t shift_amt, uint8_t ext_mode) {
     bool is_fp  = a64_is_fp_preg(reg);
     uint32_t rt = is_fp ? fp_num(reg) : gp_num(reg);
     uint32_t rn = gp_num(base);
     uint32_t rm = gp_num(idx);
     uint32_t size = 0u, opc = 0u;
-    a64_ldst_fields(is_load, is_fp, width, is_signed, &size, &opc);
+    a64_ldst_fields(is_load, is_fp, width, is_signed, is_s64, &size, &opc);
     uint32_t vbit   = is_fp ? 1u : 0u;
     uint32_t option = (ext_mode == 1u) ? 6u /* 110=SXTW */
                     : (ext_mode == 2u) ? 2u /* 010=UXTW */
@@ -266,6 +274,12 @@ static void enc_ldr_str_reg(A64EncCtx *ctx, bool is_load, MPReg reg, MPReg base,
     uint32_t sbit   = (shift_amt > 0u) ? 1u : 0u;
     emit32(ctx, (size << 30u) | 0x38200800u | (vbit << 26u) | (opc << 22u)
               | (rm << 16u) | (option << 13u) | (sbit << 12u) | (rn << 5u) | rt);
+}
+
+static void enc_ldr_str_reg(A64EncCtx *ctx, bool is_load, MPReg reg, MPReg base,
+                            MPReg idx, uint8_t width, bool is_signed,
+                            uint8_t shift_amt, uint8_t ext_mode) {
+    enc_ldr_str_reg_ex(ctx, is_load, reg, base, idx, width, is_signed, false, shift_amt, ext_mode);
 }
 
 static bool enc_ldp_stp(A64EncCtx *ctx, bool is_load, MPReg r0, MPReg r1, MPReg base,
@@ -790,8 +804,9 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_A64_LDR:
-            return enc_ldr_str_imm(ctx, true, ins->ops[0].u.preg, ins->ops[1].u.preg,
-                                   ins->ops[2].u.imm, ins->width, ins->is_signed, ins->addr_mode);
+            return enc_ldr_str_imm_ex(ctx, true, ins->ops[0].u.preg, ins->ops[1].u.preg,
+                                      ins->ops[2].u.imm, ins->width, ins->is_signed,
+                                      ins->aux_id2 == 8u, ins->addr_mode);
 
         case MI_A64_STR:
             return enc_ldr_str_imm(ctx, false, ins->ops[0].u.preg, ins->ops[1].u.preg,
@@ -799,9 +814,11 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_A64_LDR_REG:
         case MI_A64_STR_REG:
-            enc_ldr_str_reg(ctx, ins->op == MI_A64_LDR_REG,
-                            ins->ops[0].u.preg, ins->ops[1].u.preg, ins->ops[2].u.preg,
-                            ins->width, ins->is_signed, ins->aux_width, ins->aux_lane2);
+            enc_ldr_str_reg_ex(ctx, ins->op == MI_A64_LDR_REG,
+                               ins->ops[0].u.preg, ins->ops[1].u.preg, ins->ops[2].u.preg,
+                               ins->width, ins->is_signed,
+                               ins->op == MI_A64_LDR_REG && ins->aux_id2 == 8u,
+                               ins->aux_width, ins->aux_lane2);
             return true;
 
         case MI_A64_LDP:

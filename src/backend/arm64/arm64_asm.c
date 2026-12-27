@@ -183,10 +183,12 @@ static void fmt_v(char *buf, size_t cap, MPReg p) {
 }
 
 static void emit_ldr_str(FILE *out, bool is_load, MPReg reg, MPReg base, int64_t off,
-                         uint8_t width, bool is_signed, MAddrMode mode) {
+                         uint8_t width, bool is_signed, bool is_s64, MAddrMode mode) {
     char rbuf[16], bbuf[16];
     if (a64_is_fp_preg(reg)) fmt_fp(rbuf, sizeof(rbuf), reg, width);
-    else fmt_gp_zr(rbuf, sizeof(rbuf), reg, width <= 4u ? 4u : 8u);
+    else fmt_gp_zr(rbuf, sizeof(rbuf), reg,
+                   (is_load && is_signed && (width == 4u || is_s64)) ? 8u
+                   : (width <= 4u ? 4u : 8u));
     fmt_gp(bbuf, sizeof(bbuf), base, 8u);
 
     bool indexed = (mode == MADDR_POST_INDEX || mode == MADDR_PRE_INDEX);
@@ -200,6 +202,8 @@ static void emit_ldr_str(FILE *out, bool is_load, MPReg reg, MPReg base, int64_t
             mnem = is_signed ? (use_unscaled ? "ldursb" : "ldrsb") : (use_unscaled ? "ldurb" : "ldrb");
         } else if (width == 2u) {
             mnem = is_signed ? (use_unscaled ? "ldursh" : "ldrsh") : (use_unscaled ? "ldurh" : "ldrh");
+        } else if (width == 4u && is_signed) {
+            mnem = use_unscaled ? "ldursw" : "ldrsw";
         } else {
             mnem = use_unscaled ? "ldur" : "ldr";
         }
@@ -334,16 +338,35 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_A64_LSL_RR: case MI_A64_LSR_RR: case MI_A64_ASR_RR:
         case MI_A64_ROR_RR: {
             const char *m = a64_op_mnem(ins->op);
+            static const char *const SH_STR[7] = { "lsl", "lsl", "lsl", "lsl", "lsr", "asr", "ror" };
             if ((ins->op == MI_A64_SUB_RR || ins->op == MI_A64_SUBS_RR) && ins->aux_id == 1u) {
                 fmt_gp(r0, sizeof(r0), ins->ops[0].u.preg, ins->width);
                 fmt_gp(r2, sizeof(r2), ins->ops[2].u.preg, ins->width);
-                fprintf(out, "\t%s %s, %s\n",
-                        ins->op == MI_A64_SUBS_RR ? "negs" : "neg", r0, r2);
+                if (ins->aux_width != 0u) {
+                    const char *sh = (ins->aux_lane2 == 4u || ins->aux_lane2 == 5u)
+                                   ? SH_STR[ins->aux_lane2] : "lsl";
+                    fprintf(out, "\t%s %s, %s, %s #%u\n",
+                            ins->op == MI_A64_SUBS_RR ? "negs" : "neg", r0, r2, sh,
+                            (unsigned)ins->aux_width);
+                } else {
+                    fprintf(out, "\t%s %s, %s\n",
+                            ins->op == MI_A64_SUBS_RR ? "negs" : "neg", r0, r2);
+                }
+                return;
+            }
+            if (ins->op == MI_A64_ORR_RR && ins->aux_id == 2u && ins->ops[1].u.preg == A64_XZR) {
+                fmt_gp(r0, sizeof(r0), ins->ops[0].u.preg, ins->width);
+                fmt_gp(r2, sizeof(r2), ins->ops[2].u.preg, ins->width);
+                if (ins->aux_width != 0u) {
+                    const char *sh = (ins->aux_lane2 <= 6u) ? SH_STR[ins->aux_lane2] : "lsl";
+                    fprintf(out, "\tmvn %s, %s, %s #%u\n", r0, r2, sh, (unsigned)ins->aux_width);
+                } else {
+                    fprintf(out, "\tmvn %s, %s\n", r0, r2);
+                }
                 return;
             }
             fmt_gp(r0, sizeof(r0), ins->ops[0].u.preg, ins->width);
             fmt_gp(r1, sizeof(r1), ins->ops[1].u.preg, ins->width);
-            static const char *const SH_STR[7] = { "lsl", "lsl", "lsl", "lsl", "lsr", "asr", "ror" };
             if ((ins->op == MI_A64_ADD_RR || ins->op == MI_A64_SUB_RR) &&
                 (ins->aux_lane2 != 0u || ins->aux_width != 0u)) {
                 if (ins->aux_lane2 >= 1u && ins->aux_lane2 <= 3u) {
@@ -431,7 +454,7 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             fmt_gp(r0, sizeof(r0), ins->ops[0].u.preg, ins->width);
             fmt_gp(r1, sizeof(r1), ins->ops[1].u.preg, ins->width);
             fmt_gp(r2, sizeof(r2), ins->ops[2].u.preg, ins->width);
-            fmt_gp(r3, sizeof(r3), ins->ops[3].u.preg, ins->width);
+            fmt_gp_zr(r3, sizeof(r3), ins->ops[3].u.preg, ins->width);
             fprintf(out, "\t%s %s, %s, %s, %s\n",
                     ins->op == MI_A64_MADD ? "madd" : "msub", r0, r1, r2, r3);
             return;
@@ -556,20 +579,22 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_A64_LDR:
             emit_ldr_str(out, true, ins->ops[0].u.preg, ins->ops[1].u.preg,
-                         ins->ops[2].u.imm, ins->width, ins->is_signed, ins->addr_mode);
+                         ins->ops[2].u.imm, ins->width, ins->is_signed,
+                         ins->aux_id2 == 8u, ins->addr_mode);
             return;
 
         case MI_A64_STR:
             emit_ldr_str(out, false, ins->ops[0].u.preg, ins->ops[1].u.preg,
-                         ins->ops[2].u.imm, ins->width, false, ins->addr_mode);
+                         ins->ops[2].u.imm, ins->width, false, false, ins->addr_mode);
             return;
 
         case MI_A64_LDR_REG:
         case MI_A64_STR_REG: {
             bool is_ld = (ins->op == MI_A64_LDR_REG);
             MPReg d = ins->ops[0].u.preg;
+            bool is_s64 = is_ld && ins->is_signed && (ins->width == 4u || ins->aux_id2 == 8u);
             if (a64_is_fp_preg(d)) fmt_fp(r0, sizeof(r0), d, ins->width);
-            else fmt_gp_zr(r0, sizeof(r0), d, ins->width <= 4u ? 4u : 8u);
+            else fmt_gp_zr(r0, sizeof(r0), d, is_s64 ? 8u : (ins->width <= 4u ? 4u : 8u));
             fmt_gp(r1, sizeof(r1), ins->ops[1].u.preg, 8u);
             uint8_t ext_mode = ins->aux_lane2; /* 0=lsl x, 1=sxtw w, 2=uxtw w */
             bool is_w_idx = (ext_mode == 1u || ext_mode == 2u);
@@ -577,7 +602,9 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             const char *m = is_ld
                 ? (a64_is_fp_preg(d) ? "ldr"
                    : (ins->is_signed
-                      ? (ins->width == 1u ? "ldrsb" : ins->width == 2u ? "ldrsh" : "ldr")
+                      ? (ins->width == 1u ? "ldrsb"
+                         : ins->width == 2u ? "ldrsh"
+                         : ins->width == 4u ? "ldrsw" : "ldr")
                       : (ins->width == 1u ? "ldrb" : ins->width == 2u ? "ldrh" : "ldr")))
                 : (a64_is_fp_preg(d) ? "str" : (ins->width == 1u ? "strb" : ins->width == 2u ? "strh" : "str"));
             if (is_w_idx) {

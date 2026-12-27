@@ -101,13 +101,15 @@ static bool fits_ldr_str_imm(int64_t off, uint8_t width) {
     return false;
 }
 
-static void emit_mem_at_base_off(MInstVec *out, bool is_load, MPReg reg,
-                                 MPReg base, int64_t off, uint8_t width,
-                                 bool is_signed, MPReg addr_scratch, uint32_t loc) {
+static void emit_mem_at_base_off_ex(MInstVec *out, bool is_load, MPReg reg,
+                                    MPReg base, int64_t off, uint8_t width,
+                                    bool is_signed, uint32_t aux_id2,
+                                    MPReg addr_scratch, uint32_t loc) {
     if (fits_ldr_str_imm(off, width)) {
         MInst m = minst_make_3(is_load ? MI_A64_LDR : MI_A64_STR, width, loc,
             is_load ? mop_preg_def(reg) : mop_preg_use(reg), mop_preg_use(base), mop_imm(off));
         m.is_signed = is_signed;
+        m.aux_id2   = aux_id2;
         PIR_VEC_PUSH(out, m);
         return;
     }
@@ -115,7 +117,14 @@ static void emit_mem_at_base_off(MInstVec *out, bool is_load, MPReg reg,
     MInst m = minst_make_3(is_load ? MI_A64_LDR : MI_A64_STR, width, loc,
         is_load ? mop_preg_def(reg) : mop_preg_use(reg), mop_preg_use(addr_scratch), mop_imm(0));
     m.is_signed = is_signed;
+    m.aux_id2   = aux_id2;
     PIR_VEC_PUSH(out, m);
+}
+
+static void emit_mem_at_base_off(MInstVec *out, bool is_load, MPReg reg,
+                                 MPReg base, int64_t off, uint8_t width,
+                                 bool is_signed, MPReg addr_scratch, uint32_t loc) {
+    emit_mem_at_base_off_ex(out, is_load, reg, base, off, width, is_signed, 0u, addr_scratch, loc);
 }
 
 static void emit_sp_adjust(MInstVec *out, bool is_sub, uint64_t bytes,
@@ -479,6 +488,10 @@ static bool a64_sw_inst_allowed(const MInst *ins, bool allow_branch) {
 
 static bool a64_sw_op_needs_64(const MInst *ins, uint32_t k) {
     if (ins->width > 4u) return true;
+    if ((ins->op == MI_A64_LDR || ins->op == MI_A64_LDR_REG) && k == 0u &&
+        ins->is_signed && (ins->width == 4u || ins->aux_id2 == 8u)) {
+        return true;
+    }
     if ((ins->op == MI_A64_LDR || ins->op == MI_A64_STR) && k == 1u) return true;
     if ((ins->op == MI_A64_LDR_REG || ins->op == MI_A64_STR_REG) &&
         (k == 1u || (k == 2u && ins->aux_lane2 != 1u))) {
@@ -1931,7 +1944,8 @@ static bool a64_plan_cold_sink_sw(const MFunc *mf,
                 ok = false;
                 break;
             }
-            if (ins->is_call || ins->op == MI_A64_BL || ins->op == MI_A64_BLR ||
+            if ((ins->is_call && ins->op != MI_A64_TAIL_B) ||
+                ins->op == MI_A64_BL || ins->op == MI_A64_BLR ||
                 ins->op == MI_A64_TLS_ADDR || ins->op == MI_LOAD_INARG ||
                 ins->op == MI_STORE_OUTARG || ins->op == MI_FRAME_ADDR ||
                 ins->op == MI_LOAD_SLOT || ins->op == MI_STORE_SLOT ||
@@ -3021,7 +3035,8 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
             const MBlock *blk = &mf->blocks.data[b];
             for (uint32_t j = 0u; j < blk->insts.len && is_pure_leaf; ++j) {
                 const MInst *ins = &blk->insts.data[j];
-                if (ins->is_call || ins->op == MI_A64_BL || ins->op == MI_A64_BLR ||
+                if ((ins->is_call && ins->op != MI_A64_TAIL_B && ins->op != MI_A64_TAIL_BR) ||
+                    ins->op == MI_A64_BL || ins->op == MI_A64_BLR ||
                     ins->op == MI_A64_TLS_ADDR || ins->op == MI_STORE_OUTARG ||
                     ins->op == MI_VA_START || ins->op == MI_A64_MOV_SP ||
                     ins->op == MI_CALL_ADJ_DOWN || ins->op == MI_CALL_ADJ_UP) {
@@ -3395,12 +3410,12 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                     emit_mem_at_base_off(&out, true, base_r, A64_FP_REG, aligned_base_off,
                                          8u, false, base_r, loc);
                     if (fits_ldr_str_imm(off, ins.width)) {
-                        emit_mem_at_base_off(&out, true, dst, base_r, off, ins.width,
-                                             ins.is_signed, base_r, loc);
+                        emit_mem_at_base_off_ex(&out, true, dst, base_r, off, ins.width,
+                                                ins.is_signed, ins.aux_id2, base_r, loc);
                     } else {
                         emit_add_signed_off_inplace(&out, base_r, off, loc);
-                        emit_mem_at_base_off(&out, true, dst, base_r, 0, ins.width,
-                                             ins.is_signed, base_r, loc);
+                        emit_mem_at_base_off_ex(&out, true, dst, base_r, 0, ins.width,
+                                                ins.is_signed, ins.aux_id2, base_r, loc);
                     }
                 } else {
                     MPReg base = (leaf_no_fp || is_al_slot) ? A64_SP : A64_FP_REG;
@@ -3422,8 +3437,8 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                         }
                     }
                     MPReg scratch = a64_is_fp_preg(dst) ? A64_SCRATCH_GP1 : dst;
-                    emit_mem_at_base_off(&out, true, dst, base, off, ins.width,
-                                         ins.is_signed, scratch, loc);
+                    emit_mem_at_base_off_ex(&out, true, dst, base, off, ins.width,
+                                            ins.is_signed, ins.aux_id2, scratch, loc);
                 }
                 continue;
             }

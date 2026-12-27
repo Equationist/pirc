@@ -1718,7 +1718,7 @@ static int emit_atomic_scalar_op(AtomicOp op, PirVal addr, int val_tid, const ch
 }
 
 static bool node_has_union_access(Node *n) {
-  for (int depth = 0; n && depth < 16; ++depth) {
+  for (int depth = 0; n && depth < 64; ++depth) {
     if (n->ty && n->ty->kind == TY_UNION)
       return true;
     if (n->kind == ND_MEMBER) {
@@ -1733,6 +1733,10 @@ static bool node_has_union_access(Node *n) {
     }
     if (n->kind == ND_COMMA || n->kind == ND_CHAIN) {
       n = n->m.rhs;
+      continue;
+    }
+    if (n->kind == ND_STMT_EXPR && n->blk.result && n->blk.result->m.lhs) {
+      n = n->blk.result->m.lhs;
       continue;
     }
     if (n->kind == ND_COND)
@@ -1765,6 +1769,14 @@ static uintptr_t *tbaa_seen_types;
 static size_t tbaa_seen_cap;
 static size_t tbaa_seen_len;
 
+static uintptr_t *tbaa_deep_unsafe_types;
+static size_t tbaa_deep_unsafe_cap;
+static size_t tbaa_deep_unsafe_len;
+
+static Type **tbaa_pending_unsafe_types;
+static size_t tbaa_pending_unsafe_cap;
+static size_t tbaa_pending_unsafe_len;
+
 static uint32_t tbaa_emitted_buckets;
 static uint32_t tbaa_retroactive_unsafe_buckets;
 static Scope *tbaa_file_scope;
@@ -1785,14 +1797,19 @@ static uint64_t tbaa_fnv_u64(uint64_t h, uint64_t v) {
   return tbaa_fnv_bytes(h, b, 8);
 }
 
-static Type *tbaa_canon_struct(Type *st) {
-  for (int hops = 0; st && hops < 16; hops++) {
-    if (st->origin && st->origin != st && st->origin->kind == TY_STRUCT && st->origin->members)
-      st = st->origin;
+static Type *tbaa_canon_record(Type *rec) {
+  for (int hops = 0; rec && hops < 16; hops++) {
+    if (rec->origin && rec->origin != rec &&
+        rec->origin->kind == rec->kind && rec->origin->members)
+      rec = rec->origin;
     else
       break;
   }
-  return st;
+  return rec;
+}
+
+static Type *tbaa_canon_struct(Type *st) {
+  return tbaa_canon_record(st);
 }
 
 /* 100% deterministic struct fingerprint (never hashes pointer addresses). */
@@ -1888,24 +1905,18 @@ static void tbaa_mark_key_unsafe(uint64_t key) {
   }
 }
 
-static void tbaa_mark_struct_unsafe(Type *st) {
-  if (!st || st->kind != TY_STRUCT || !st->members || st->size <= 0)
-    return;
-  tbaa_mark_key_unsafe(tbaa_struct_key(st));
-}
-
-static bool tbaa_seen_type_add(Type *ty) {
-  uintptr_t p = (uintptr_t)ty;
+static bool tbaa_ptrset_add(uintptr_t **tbl, size_t *cap, size_t *len, const void *ptr) {
+  uintptr_t p = (uintptr_t)ptr;
   if (p == 0u)
     return false;
-  if (tbaa_seen_len * 2 >= tbaa_seen_cap) {
-    size_t ncap = tbaa_seen_cap ? tbaa_seen_cap * 2 : 256;
+  if ((*len) * 2 >= *cap) {
+    size_t ncap = *cap ? (*cap) * 2 : 256;
     uintptr_t *ntbl = calloc(ncap, sizeof(uintptr_t));
     if (!ntbl)
       error("out of memory");
     size_t nmask = ncap - 1;
-    for (size_t i = 0; i < tbaa_seen_cap; i++) {
-      uintptr_t v = tbaa_seen_types[i];
+    for (size_t i = 0; i < *cap; i++) {
+      uintptr_t v = (*tbl)[i];
       if (v == 0u)
         continue;
       size_t j = (size_t)((v >> 4u) ^ (v >> 13u)) & nmask;
@@ -1913,23 +1924,50 @@ static bool tbaa_seen_type_add(Type *ty) {
         j = (j + 1) & nmask;
       ntbl[j] = v;
     }
-    free(tbaa_seen_types);
-    tbaa_seen_types = ntbl;
-    tbaa_seen_cap = ncap;
+    free(*tbl);
+    *tbl = ntbl;
+    *cap = ncap;
   }
-  size_t mask = tbaa_seen_cap - 1;
+  size_t mask = (*cap) - 1;
   size_t idx = (size_t)((p >> 4u) ^ (p >> 13u)) & mask;
   for (;;) {
-    uintptr_t cur = tbaa_seen_types[idx];
+    uintptr_t cur = (*tbl)[idx];
     if (cur == p)
       return false;
     if (cur == 0u) {
-      tbaa_seen_types[idx] = p;
-      tbaa_seen_len++;
+      (*tbl)[idx] = p;
+      (*len)++;
       return true;
     }
     idx = (idx + 1) & mask;
   }
+}
+
+static bool tbaa_seen_type_add(Type *ty) {
+  return tbaa_ptrset_add(&tbaa_seen_types, &tbaa_seen_cap, &tbaa_seen_len, ty);
+}
+
+static bool tbaa_deep_unsafe_add(Type *ty) {
+  return tbaa_ptrset_add(&tbaa_deep_unsafe_types, &tbaa_deep_unsafe_cap,
+                         &tbaa_deep_unsafe_len, ty);
+}
+
+static void tbaa_pending_unsafe_push(Type *ty) {
+  if (!ty || ty->kind != TY_STRUCT)
+    return;
+  for (size_t i = 0; i < tbaa_pending_unsafe_len; i++) {
+    if (tbaa_pending_unsafe_types[i] == ty)
+      return;
+  }
+  if (tbaa_pending_unsafe_len == tbaa_pending_unsafe_cap) {
+    size_t ncap = tbaa_pending_unsafe_cap ? tbaa_pending_unsafe_cap * 2 : 16;
+    Type **ntbl = realloc(tbaa_pending_unsafe_types, ncap * sizeof(Type *));
+    if (!ntbl)
+      error("out of memory");
+    tbaa_pending_unsafe_types = ntbl;
+    tbaa_pending_unsafe_cap = ncap;
+  }
+  tbaa_pending_unsafe_types[tbaa_pending_unsafe_len++] = ty;
 }
 
 static Type *tbaa_unwrap_array(Type *ty) {
@@ -1942,29 +1980,85 @@ static Type *tbaa_unwrap_array(Type *ty) {
   return ty;
 }
 
-static Type *tbaa_unwrap_ptr_record(Type *ty) {
+/* Mark a record (union or unsafe struct) and every struct transitively
+ * embedded by value (directly or via arrays) inside it as unsafe.
+ * Does NOT cross pointers (TY_PTR): a pointer field `struct T *p` inside a
+ * union/cast-struct does not overlap the pointee `struct T`. */
+static void tbaa_mark_record_unsafe_deep(Type *rec, int depth) {
+  if (!rec || depth > 64)
+    return;
+  rec = tbaa_unwrap_array(rec);
+  if (!rec || (rec->kind != TY_STRUCT && rec->kind != TY_UNION))
+    return;
+  if (!rec->members) {
+    if (rec->kind == TY_STRUCT)
+      tbaa_pending_unsafe_push(rec);
+    return;
+  }
+  rec = tbaa_canon_record(rec);
+  if (!rec || !rec->members)
+    return;
+  if (!tbaa_deep_unsafe_add(rec))
+    return;
+  if (rec->kind == TY_STRUCT && rec->size > 0)
+    tbaa_mark_key_unsafe(tbaa_struct_key(rec));
+  for (Member *m = rec->members; m; m = m->next) {
+    Type *mt = tbaa_unwrap_array(m->ty);
+    if (mt && (mt->kind == TY_STRUCT || mt->kind == TY_UNION))
+      tbaa_mark_record_unsafe_deep(mt, depth + 1);
+  }
+}
+
+static void tbaa_mark_struct_unsafe(Type *st) {
+  if (!st || st->kind != TY_STRUCT)
+    return;
+  tbaa_mark_record_unsafe_deep(st, 0);
+}
+
+static void tbaa_drain_pending_unsafe(void) {
+  size_t w = 0;
+  for (size_t i = 0; i < tbaa_pending_unsafe_len; i++) {
+    Type *st = tbaa_pending_unsafe_types[i];
+    if (st && st->members)
+      tbaa_mark_record_unsafe_deep(st, 0);
+    else if (st)
+      tbaa_pending_unsafe_types[w++] = st;
+  }
+  tbaa_pending_unsafe_len = w;
+}
+
+static Type *tbaa_unwrap_ptr_record_depth(Type *ty, int *depth_out) {
+  if (depth_out)
+    *depth_out = 0;
   if (!ty)
     return NULL;
-  bool deref = false;
+  int depth = 0;
   for (int d = 0; ty && d < 16; d++) {
     if (ty->kind == TY_PTR || ty->kind == TY_ARRAY ||
         ty->kind == TY_ARRAY_INCMP || ty->kind == TY_VLA) {
-      deref = true;
+      depth++;
       ty = ty->base;
     } else {
       break;
     }
   }
-  if (deref && ty && (ty->kind == TY_STRUCT || ty->kind == TY_UNION))
+  if (depth > 0 && ty && (ty->kind == TY_STRUCT || ty->kind == TY_UNION)) {
+    if (depth_out)
+      *depth_out = depth;
     return ty;
+  }
   return NULL;
+}
+
+static Type *tbaa_unwrap_ptr_record(Type *ty) {
+  return tbaa_unwrap_ptr_record_depth(ty, NULL);
 }
 
 static bool tbaa_is_generic_ptr_or_int(Type *ty) {
   if (!ty)
     return false;
   if (is_integer(ty))
-    return true;
+    return ty->size >= pir_ptr_size();
   if (ty->kind == TY_PTR || ty->kind == TY_ARRAY || ty->kind == TY_ARRAY_INCMP) {
     Type *b = ty->base;
     if (!b)
@@ -1974,11 +2068,24 @@ static bool tbaa_is_generic_ptr_or_int(Type *ty) {
   return false;
 }
 
+/* Scan types to discover unions (whose value-embedded structs must be marked
+ * unsafe transitively). Under C99 strict aliasing (6.5p7), a struct `Outer`
+ * embedding a nested struct `Inner`, array, flexible array, or union `U` stays
+ * sound:
+ *   - Direct fields of `Outer` occupy offsets strictly disjoint from `Inner`/`U`.
+ *   - Member accesses inside `Inner` (`outer->in.x` or `outer->anon_x`) have
+ *     innermost base type `Inner`, so they share `Inner`'s bucket with `ip->x`.
+ *   - Member accesses through any union (`outer->u.x` or anonymous union) get
+ *     `tbaa = 0` via `node_has_union_access`, and every struct value-embedded
+ *     inside any union is transitively marked unsafe (bucket 0). */
 static void tbaa_scan_type(Type *ty, int depth) {
-  if (!ty || depth > 32)
+  if (!ty || depth > 64)
     return;
-  if ((ty->kind == TY_STRUCT || ty->kind == TY_UNION) && !ty->members)
-    return;
+  if (ty->kind == TY_STRUCT || ty->kind == TY_UNION) {
+    ty = tbaa_canon_record(ty);
+    if (!ty || !ty->members)
+      return;
+  }
   if (!tbaa_seen_type_add(ty))
     return;
 
@@ -1994,20 +2101,10 @@ static void tbaa_scan_type(Type *ty, int depth) {
     return;
   }
   if (ty->kind == TY_STRUCT || ty->kind == TY_UNION) {
-    if (ty->kind == TY_STRUCT && ty->is_flexible)
-      tbaa_mark_struct_unsafe(ty);
-    for (Member *m = ty->members; m; m = m->next) {
-      Type *mt = tbaa_unwrap_array(m->ty);
-      if (mt && (mt->kind == TY_STRUCT || mt->kind == TY_UNION)) {
-        if (ty->kind == TY_STRUCT)
-          tbaa_mark_struct_unsafe(ty);
-        if (mt->kind == TY_STRUCT)
-          tbaa_mark_struct_unsafe(mt);
-        tbaa_scan_type(mt, depth + 1);
-      } else {
-        tbaa_scan_type(m->ty, depth + 1);
-      }
-    }
+    if (ty->kind == TY_UNION)
+      tbaa_mark_record_unsafe_deep(ty, 0);
+    for (Member *m = ty->members; m; m = m->next)
+      tbaa_scan_type(m->ty, depth + 1);
   }
 }
 
@@ -2045,8 +2142,8 @@ static void tbaa_vctx_record(TbaaVarCastCtx *vctx, Obj *var, Type *st) {
   for (int i = 0; i < vctx->len; i++) {
     if (vctx->data[i].var == var) {
       if (vctx->data[i].first_key != key) {
-        tbaa_mark_key_unsafe(vctx->data[i].first_key);
-        tbaa_mark_key_unsafe(key);
+        tbaa_mark_struct_unsafe(vctx->data[i].first_st);
+        tbaa_mark_struct_unsafe(st);
       }
       return;
     }
@@ -2083,51 +2180,81 @@ static void tbaa_mark_distinct_records(Type *r1, Type *r2) {
       tbaa_mark_struct_unsafe(r1);
       tbaa_mark_struct_unsafe(r2);
     }
-  } else {
+  } else if (tbaa_canon_record(r1) != tbaa_canon_record(r2)) {
     tbaa_mark_struct_unsafe(r1);
     tbaa_mark_struct_unsafe(r2);
   }
 }
 
-static void tbaa_check_cast_src(Type *dst_rec, Node *expr, TbaaVarCastCtx *vctx,
-                                bool through_addr, int depth) {
+static void tbaa_check_cast_src(Type *dst_rec, int dst_ptr_depth, Node *expr,
+                                TbaaVarCastCtx *vctx, bool through_addr, int depth) {
   if (!dst_rec || !expr || depth > 16)
     return;
+  int src_ptr_depth = 0;
+  Type *src_rec = NULL;
   if (expr->ty) {
-    Type *src_rec = tbaa_unwrap_ptr_record(expr->ty);
+    src_rec = tbaa_unwrap_ptr_record_depth(expr->ty, &src_ptr_depth);
     if (src_rec)
       tbaa_mark_distinct_records(dst_rec, src_rec);
     if (through_addr && (expr->ty->kind == TY_STRUCT || expr->ty->kind == TY_UNION))
       tbaa_mark_distinct_records(dst_rec, expr->ty);
   }
   if (expr->kind == ND_CAST) {
-    tbaa_check_cast_src(dst_rec, expr->m.lhs, vctx, false, depth + 1);
+    tbaa_check_cast_src(dst_rec, dst_ptr_depth, expr->m.lhs, vctx, false, depth + 1);
     return;
   }
   if (expr->kind == ND_COMMA || expr->kind == ND_CHAIN) {
-    tbaa_check_cast_src(dst_rec, expr->m.rhs, vctx, through_addr, depth + 1);
+    tbaa_check_cast_src(dst_rec, dst_ptr_depth, expr->m.rhs, vctx, through_addr, depth + 1);
+    return;
+  }
+  if (expr->kind == ND_STMT_EXPR && expr->blk.result && expr->blk.result->m.lhs) {
+    tbaa_check_cast_src(dst_rec, dst_ptr_depth, expr->blk.result->m.lhs, vctx, through_addr,
+                        depth + 1);
     return;
   }
   if (expr->kind == ND_COND) {
-    tbaa_check_cast_src(dst_rec, expr->ctrl.then, vctx, through_addr, depth + 1);
-    tbaa_check_cast_src(dst_rec, expr->ctrl.els, vctx, through_addr, depth + 1);
+    tbaa_check_cast_src(dst_rec, dst_ptr_depth, expr->ctrl.then, vctx, through_addr, depth + 1);
+    tbaa_check_cast_src(dst_rec, dst_ptr_depth, expr->ctrl.els, vctx, through_addr, depth + 1);
     return;
   }
   if (expr->kind == ND_ADDR) {
-    tbaa_check_cast_src(dst_rec, expr->m.lhs, vctx, true, depth + 1);
+    /* Taking &outer->in (struct Inner *) or &list->head (struct Node **) for a
+     * destination of the exact same struct type and pointer depth is a normal
+     * subobject/member-pointer reference, not a cross-struct cast or container_of.
+     * Any casts inside `outer`/`list` are scanned independently by tbaa_scan_node. */
+    if (!through_addr && src_rec && dst_rec->kind == TY_STRUCT &&
+        src_rec->kind == TY_STRUCT && src_ptr_depth == dst_ptr_depth &&
+        dst_rec->members && src_rec->members && dst_rec->size > 0 && src_rec->size > 0 &&
+        tbaa_struct_key(dst_rec) == tbaa_struct_key(src_rec))
+      return;
+    tbaa_check_cast_src(dst_rec, dst_ptr_depth, expr->m.lhs, vctx, true, depth + 1);
     return;
   }
   if (expr->kind == ND_MEMBER && through_addr && expr->m.lhs) {
-    tbaa_check_cast_src(dst_rec, expr->m.lhs, vctx, true, depth + 1);
+    tbaa_check_cast_src(dst_rec, dst_ptr_depth, expr->m.lhs, vctx, true, depth + 1);
     return;
   }
   if (expr->kind == ND_ADD || expr->kind == ND_SUB) {
-    if (expr->m.lhs && expr->m.lhs->ty &&
-        (is_ptr(expr->m.lhs->ty) || is_array(expr->m.lhs->ty) || is_integer(expr->m.lhs->ty)))
-      tbaa_check_cast_src(dst_rec, expr->m.lhs, vctx, false, depth + 1);
-    if (expr->kind == ND_ADD && expr->m.rhs && expr->m.rhs->ty &&
-        (is_ptr(expr->m.rhs->ty) || is_array(expr->m.rhs->ty) || is_integer(expr->m.rhs->ty)))
-      tbaa_check_cast_src(dst_rec, expr->m.rhs, vctx, false, depth + 1);
+    bool l_ptr = expr->m.lhs && expr->m.lhs->ty &&
+                 (is_ptr(expr->m.lhs->ty) || is_array(expr->m.lhs->ty));
+    bool r_ptr = expr->kind == ND_ADD && expr->m.rhs && expr->m.rhs->ty &&
+                 (is_ptr(expr->m.rhs->ty) || is_array(expr->m.rhs->ty));
+    if (l_ptr || r_ptr) {
+      /* Pointer +/- integer offset: only trace the pointer base, never the index. */
+      if (l_ptr)
+        tbaa_check_cast_src(dst_rec, dst_ptr_depth, expr->m.lhs, vctx, false, depth + 1);
+      if (r_ptr)
+        tbaa_check_cast_src(dst_rec, dst_ptr_depth, expr->m.rhs, vctx, false, depth + 1);
+    } else {
+      /* Integer-only arithmetic (e.g., uintptr_t +/- offset): only trace ptr-sized ints. */
+      int psz = pir_ptr_size();
+      if (expr->m.lhs && expr->m.lhs->ty && is_integer(expr->m.lhs->ty) &&
+          expr->m.lhs->ty->size >= psz)
+        tbaa_check_cast_src(dst_rec, dst_ptr_depth, expr->m.lhs, vctx, false, depth + 1);
+      if (expr->kind == ND_ADD && expr->m.rhs && expr->m.rhs->ty &&
+          is_integer(expr->m.rhs->ty) && expr->m.rhs->ty->size >= psz)
+        tbaa_check_cast_src(dst_rec, dst_ptr_depth, expr->m.rhs, vctx, false, depth + 1);
+    }
     return;
   }
   if (expr->kind == ND_VAR && expr->m.var && !through_addr &&
@@ -2148,6 +2275,8 @@ static Type *tbaa_find_src_struct_in_expr(Node *expr, int depth) {
     return tbaa_find_src_struct_in_expr(expr->m.lhs, depth + 1);
   if (expr->kind == ND_COMMA || expr->kind == ND_CHAIN)
     return tbaa_find_src_struct_in_expr(expr->m.rhs, depth + 1);
+  if (expr->kind == ND_STMT_EXPR && expr->blk.result && expr->blk.result->m.lhs)
+    return tbaa_find_src_struct_in_expr(expr->blk.result->m.lhs, depth + 1);
   if (expr->kind == ND_ADDR && expr->m.lhs) {
     if (expr->m.lhs->ty && expr->m.lhs->ty->kind == TY_STRUCT)
       return expr->m.lhs->ty;
@@ -2156,6 +2285,20 @@ static Type *tbaa_find_src_struct_in_expr(Node *expr, int depth) {
       return expr->m.lhs->m.lhs->ty;
   }
   if (expr->kind == ND_ADD || expr->kind == ND_SUB) {
+    bool l_ptr = expr->m.lhs && expr->m.lhs->ty &&
+                 (is_ptr(expr->m.lhs->ty) || is_array(expr->m.lhs->ty));
+    bool r_ptr = expr->kind == ND_ADD && expr->m.rhs && expr->m.rhs->ty &&
+                 (is_ptr(expr->m.rhs->ty) || is_array(expr->m.rhs->ty));
+    if (l_ptr || r_ptr) {
+      if (l_ptr) {
+        Type *r = tbaa_find_src_struct_in_expr(expr->m.lhs, depth + 1);
+        if (r)
+          return r;
+      }
+      if (r_ptr)
+        return tbaa_find_src_struct_in_expr(expr->m.rhs, depth + 1);
+      return NULL;
+    }
     Type *r = tbaa_find_src_struct_in_expr(expr->m.lhs, depth + 1);
     if (r)
       return r;
@@ -2193,18 +2336,20 @@ static void tbaa_scan_node(Node *n, TbaaVarCastCtx *vctx, int depth) {
     return;
 
   case ND_CAST: {
-    Type *dst_rec = tbaa_unwrap_ptr_record(n->ty);
+    int dst_depth = 0;
+    Type *dst_rec = tbaa_unwrap_ptr_record_depth(n->ty, &dst_depth);
     if (dst_rec)
-      tbaa_check_cast_src(dst_rec, n->m.lhs, vctx, false, 0);
+      tbaa_check_cast_src(dst_rec, dst_depth, n->m.lhs, vctx, false, 0);
     tbaa_scan_node(n->m.lhs, vctx, depth + 1);
     return;
   }
 
   case ND_ASSIGN: {
     if (n->m.lhs && n->m.rhs) {
-      Type *dst_rec = tbaa_unwrap_ptr_record(n->m.lhs->ty);
+      int dst_depth = 0;
+      Type *dst_rec = tbaa_unwrap_ptr_record_depth(n->m.lhs->ty, &dst_depth);
       if (dst_rec) {
-        tbaa_check_cast_src(dst_rec, n->m.rhs, vctx, false, 0);
+        tbaa_check_cast_src(dst_rec, dst_depth, n->m.rhs, vctx, false, 0);
       } else if (n->m.lhs->kind == ND_VAR && n->m.lhs->m.var &&
                  tbaa_is_generic_ptr_or_int(n->m.lhs->m.var->ty)) {
         Type *src_st = tbaa_find_src_struct_in_expr(n->m.rhs, 0);
@@ -2338,7 +2483,13 @@ static void tbaa_scan_node(Node *n, TbaaVarCastCtx *vctx, int depth) {
       tbaa_scan_type(n->call.rtn_buf->ty, 0);
     for (Obj *a = n->call.args; a; a = a->param_next) {
       tbaa_scan_type(a->ty, 0);
-      tbaa_scan_node(a->arg_expr, vctx, depth + 1);
+      if (a->arg_expr) {
+        int dst_depth = 0;
+        Type *dst_rec = tbaa_unwrap_ptr_record_depth(a->ty, &dst_depth);
+        if (dst_rec)
+          tbaa_check_cast_src(dst_rec, dst_depth, a->arg_expr, vctx, false, 0);
+        tbaa_scan_node(a->arg_expr, vctx, depth + 1);
+      }
     }
     return;
 
@@ -2350,34 +2501,37 @@ static void tbaa_scan_node(Node *n, TbaaVarCastCtx *vctx, int depth) {
   }
 }
 
+static void tbaa_scan_scope_tags(Scope *sc) {
+  if (!sc || !sc->tags.buckets || sc->tags.capacity <= 0)
+    return;
+  for (int i = 0; i < sc->tags.capacity; i++) {
+    HashEntry *e = &sc->tags.buckets[i];
+    if (e->key && e->key != TOMBSTONE && e->val)
+      tbaa_scan_type((Type *)e->val, 0);
+  }
+}
+
 static void tbaa_scan_scope_locals(Scope *sc, int depth) {
   if (!sc || depth > 256)
     return;
+  tbaa_scan_scope_tags(sc);
   for (Obj *v = sc->locals; v; v = v->next)
     tbaa_scan_type(v->ty, 0);
   for (Scope *ch = sc->children; ch; ch = ch->sibling_next)
     tbaa_scan_scope_locals(ch, depth + 1);
 }
 
-static void tbaa_scan_file_scope_tags(Scope *file_sc) {
-  if (!file_sc || !file_sc->tags.buckets || file_sc->tags.capacity <= 0)
-    return;
-  for (int i = 0; i < file_sc->tags.capacity; i++) {
-    HashEntry *e = &file_sc->tags.buckets[i];
-    if (e->key && e->key != TOMBSTONE && e->val)
-      tbaa_scan_type((Type *)e->val, 0);
-  }
-}
-
 static void tbaa_prescan_func(Obj *fn) {
   if (!fn || !fn->ty || opt_pir_opt_level < 2)
     return;
+  if (tbaa_pending_unsafe_len > 0)
+    tbaa_drain_pending_unsafe();
   Scope *sc = fn->ty->scopes;
   while (sc && sc->parent)
     sc = sc->parent;
   if (sc) {
     tbaa_file_scope = sc;
-    tbaa_scan_file_scope_tags(sc);
+    tbaa_scan_scope_tags(sc);
   }
   tbaa_scan_type(fn->ty, 0);
   tbaa_scan_scope_locals(fn->ty->scopes, 0);
@@ -2393,11 +2547,13 @@ static void tbaa_prescan_func(Obj *fn) {
 static uint8_t pir_tbaa_struct_bucket_if_safe(Type *st) {
   if (!st || st->kind != TY_STRUCT || !st->members || st->size <= 0)
     return 0u;
-  if (st->is_flexible || (st->qual & (Q_VOLATILE | Q_ATOMIC)) != 0)
+  if ((st->qual & (Q_VOLATILE | Q_ATOMIC)) != 0)
     return 0u;
   Type *cst = tbaa_canon_struct(st);
-  if (!cst || !cst->members || cst->size <= 0 || cst->is_flexible)
+  if (!cst || cst->kind != TY_STRUCT || !cst->members || cst->size <= 0)
     return 0u;
+  if (tbaa_pending_unsafe_len > 0)
+    tbaa_drain_pending_unsafe();
   tbaa_scan_type(cst, 0);
   uint64_t key = tbaa_struct_key(cst);
   if (tbaa_unsafe_contains(key))
@@ -6299,8 +6455,10 @@ int codegen(Obj *prog, FILE *out) {
    *     so any late struct/union definitions or cross-struct global pointer relocations
    *     retroactively downgrade affected buckets in previously emitted functions. */
   if (opt_pir_opt_level >= 2) {
+    if (tbaa_pending_unsafe_len > 0)
+      tbaa_drain_pending_unsafe();
     if (tbaa_file_scope)
-      tbaa_scan_file_scope_tags(tbaa_file_scope);
+      tbaa_scan_scope_tags(tbaa_file_scope);
     for (Obj *var = prog; var; var = var->next) {
       tbaa_scan_type(var->ty, 0);
       if (var->compat_ty)
@@ -6318,6 +6476,8 @@ int codegen(Obj *prog, FILE *out) {
         }
       }
     }
+    if (tbaa_pending_unsafe_len > 0)
+      tbaa_drain_pending_unsafe();
   }
 
   /* 3. Build definitions FIRST (so an extern sharing an __asm__ name with a
@@ -6654,6 +6814,14 @@ int codegen(Obj *prog, FILE *out) {
   tbaa_seen_types = NULL;
   tbaa_seen_cap = 0;
   tbaa_seen_len = 0;
+  free(tbaa_deep_unsafe_types);
+  tbaa_deep_unsafe_types = NULL;
+  tbaa_deep_unsafe_cap = 0;
+  tbaa_deep_unsafe_len = 0;
+  free(tbaa_pending_unsafe_types);
+  tbaa_pending_unsafe_types = NULL;
+  tbaa_pending_unsafe_cap = 0;
+  tbaa_pending_unsafe_len = 0;
   tbaa_emitted_buckets = 0;
   tbaa_retroactive_unsafe_buckets = 0;
   tbaa_file_scope = NULL;
