@@ -27,9 +27,11 @@
 #include "lower/lower.h"
 #include "target/target.h"
 
-#define SLP_MAX_VF    32u
-#define SLP_MAX_NODES 96u
-#define SLP_MAX_DEPTH 16u
+#define SLP_MAX_VF          32u
+#define SLP_MAX_NODES       192u
+#define SLP_MAX_DEPTH       16u
+#define SLP_MAX_STORE_ROOTS 16u
+#define SLP_MAX_STORE_GRPS  64u
 
 typedef enum {
     SLP_RED_NONE = 0,
@@ -81,6 +83,7 @@ typedef struct {
     uint32_t    emit_pos;
     PirValueId  vec_val;
     bool        emitted;
+    bool        building;
 } SlpNode;
 
 typedef struct {
@@ -96,6 +99,7 @@ typedef struct {
     uint32_t             nnodes;
     bool                *pos_in_tree;
     bool                *pos_replaced;
+    bool                *lane_ext;     /* SLP_MAX_NODES * SLP_MAX_VF entries, owned by SlpFnBufs */
 } SlpCtx;
 
 static PirType slp_operand_type(const PirFunction *fn, PirOperand op) {
@@ -219,7 +223,7 @@ static bool slp_decompose_addr(const PirModule *mod, const PirFunction *fn,
     }
     int64_t off = 0;
     PirOperand cur = ptr;
-    for (uint32_t hop = 0u; hop < 6u; ++hop) {
+    for (uint32_t hop = 0u; hop < 10u; ++hop) {
         if (cur.kind == PIR_OPER_SYM) {
             if (pir_op_is_tls_sym(mod, &cur) || !cur.u.sym.name ||
                 pir_mod_global_addrspace(mod, &cur) != 0u) {
@@ -407,6 +411,7 @@ static int32_t slp_find_existing_node(const SlpCtx *ctx, const PirOperand *ops,
                                       uint32_t vf, PirType scalar_ty, bool is_mask) {
     for (uint32_t i = 0u; i < ctx->nnodes; ++i) {
         const SlpNode *n = &ctx->nodes[i];
+        if (n->building) continue;
         if (n->vf != vf || n->is_mask != is_mask) continue;
         if (!is_mask && !pir_type_eq(n->scalar_ty, scalar_ty)) continue;
         bool eq = true;
@@ -429,6 +434,7 @@ static int32_t slp_find_perm_node(SlpCtx *ctx, const PirOperand *ops, uint32_t v
     if (is_mask || ctx->nnodes >= SLP_MAX_NODES) return -1;
     for (uint32_t i = 0u; i < ctx->nnodes; ++i) {
         const SlpNode *src = &ctx->nodes[i];
+        if (src->building) continue;
         if (src->vf != vf || src->is_mask || !pir_type_eq(src->vec_ty, vty)) continue;
         if (src->kind != SLP_NODE_LOAD && src->kind != SLP_NODE_OP &&
             src->kind != SLP_NODE_ALTOP && src->kind != SLP_NODE_PARTIAL_FNEG) {
@@ -723,6 +729,7 @@ static int32_t slp_build_node(SlpCtx *ctx, const PirOperand *ops, uint32_t vf,
                 }
             }
 
+            ctx->nodes[nid].building = true;
             bool ok_children = true;
             for (uint32_t oi = 0u; oi < n->op_count; ++oi) {
                 bool child_mask = (n->op == PIR_OP_SELECT && oi == 0u);
@@ -731,6 +738,7 @@ static int32_t slp_build_node(SlpCtx *ctx, const PirOperand *ops, uint32_t vf,
                 if (cid < 0) { ok_children = false; break; }
                 ctx->nodes[nid].children[oi] = cid;
             }
+            ctx->nodes[nid].building = false;
             if (ok_children) return (int32_t)nid;
 
             slp_rollback_nodes(ctx, saved_nnodes);
@@ -827,8 +835,10 @@ static int32_t slp_build_node(SlpCtx *ctx, const PirOperand *ops, uint32_t vf,
                 child_ops[k] = ctx->fn->insts.data[lane_iids[k]].operands[0];
                 ctx->pos_in_tree[lane_pos[k]] = true;
             }
+            ctx->nodes[nid].building = true;
             int32_t cid = slp_build_node(ctx, child_ops, vf, src_eb, src_ty, src_vt,
                                          false, depth + 1u);
+            ctx->nodes[nid].building = false;
             if (cid >= 0) {
                 ctx->nodes[nid].children[0] = cid;
                 return (int32_t)nid;
@@ -892,8 +902,10 @@ static int32_t slp_build_node(SlpCtx *ctx, const PirOperand *ops, uint32_t vf,
                 child_ops[0][k] = ctx->fn->insts.data[lane_iids[k]].operands[0];
                 child_ops[1][k] = ctx->fn->insts.data[lane_iids[k]].operands[1];
             }
+            ctx->nodes[nid].building = true;
             int32_t c0 = slp_build_node(ctx, child_ops[0], vf, eb, scalar_ty, vt, false, depth + 1u);
             int32_t c1 = (c0 >= 0) ? slp_build_node(ctx, child_ops[1], vf, eb, scalar_ty, vt, false, depth + 1u) : -1;
+            ctx->nodes[nid].building = false;
             if (c0 >= 0 && c1 >= 0) {
                 ctx->nodes[nid].children[0] = c0;
                 ctx->nodes[nid].children[1] = c1;
@@ -955,7 +967,9 @@ static int32_t slp_build_node(SlpCtx *ctx, const PirOperand *ops, uint32_t vf,
                     ctx->pos_in_tree[neg_pos[k]] = true;
                 }
             }
+            ctx->nodes[nid].building = true;
             int32_t cid = slp_build_node(ctx, inner_ops, vf, eb, scalar_ty, vt, false, depth + 1u);
+            ctx->nodes[nid].building = false;
             if (cid >= 0 && ctx->nodes[cid].kind != SLP_NODE_GATHER &&
                 ctx->nodes[cid].kind != SLP_NODE_SPLAT) {
                 ctx->nodes[nid].children[0] = cid;
@@ -983,10 +997,35 @@ static int32_t slp_build_node(SlpCtx *ctx, const PirOperand *ops, uint32_t vf,
     return (int32_t)nid;
 }
 
+static bool slp_dag_dfs_cycle(const SlpCtx *ctx, uint32_t u, uint8_t *color) {
+    color[u] = 1u;
+    const SlpNode *n = &ctx->nodes[u];
+    for (uint32_t oi = 0u; oi < n->op_count; ++oi) {
+        int32_t cid = n->children[oi];
+        if (cid < 0) continue;
+        uint32_t v = (uint32_t)cid;
+        if (v >= ctx->nnodes) return true;
+        if (color[v] == 1u) return true;
+        if (color[v] == 0u && slp_dag_dfs_cycle(ctx, v, color)) return true;
+    }
+    color[u] = 2u;
+    return false;
+}
+
+static bool slp_dag_has_cycle(const SlpCtx *ctx) {
+    uint8_t color[SLP_MAX_NODES];
+    memset(color, 0, ctx->nnodes * sizeof(uint8_t));
+    for (uint32_t i = 0u; i < ctx->nnodes; ++i) {
+        if (color[i] == 0u && slp_dag_dfs_cycle(ctx, i, color)) return true;
+    }
+    return false;
+}
+
 static bool slp_compute_schedule_and_cost(SlpCtx *ctx, const int32_t *root_ids, uint32_t nroots,
                                           uint32_t root_pos,
                                           uint32_t seed_scalar_cost, uint32_t seed_vec_cost,
                                           bool is_int_red, bool *lane_ext_out) {
+    if (slp_dag_has_cycle(ctx)) return false;
     /* Compute bottom-up emit_pos for every node (fixpoint handles shared DAG nodes). */
     for (uint32_t i = 0u; i < ctx->nnodes; ++i) {
         SlpNode *n = &ctx->nodes[i];
@@ -1581,7 +1620,7 @@ static PirValueId slp_emit_red_step(SlpCtx *ctx, PirInstIdVec *out, SlpRedKind r
 
 static bool slp_commit_block(SlpCtx *ctx, const int32_t *root_ids, uint32_t nroots,
                              uint32_t root_pos, const bool *lane_ext, bool is_store_seed,
-                             PirOperand store_ptr0, uint32_t store_align,
+                             const PirOperand *store_ptrs, const uint32_t *store_aligns,
                              PirValueId red_dst_val, SlpRedKind red_kind, uint32_t red_flags) {
     PirValueId *val_remap = (PirValueId *)malloc(ctx->nvals * sizeof(PirValueId));
     bool       *val_elim  = (bool *)calloc(ctx->nvals > 0u ? ctx->nvals : 1u, sizeof(bool));
@@ -1626,14 +1665,17 @@ static bool slp_commit_block(SlpCtx *ctx, const int32_t *root_ids, uint32_t nroo
         if (p == root_pos) {
             const SlpNode *rn = &ctx->nodes[root_ids[0]];
             if (is_store_seed) {
-                PirValueId rvec = slp_emit_node_rec(ctx, root_ids[0], &out, lane_ext, val_remap, sline, sloc);
-                PirInst vst = pir_make_inst(PIR_OP_STORE, rn->vec_ty, sline, sloc);
-                vst.align         = store_align;
-                vst.operand_count = 2u;
-                vst.operands      = pir_alloc_ops(ctx->mod, 2u);
-                vst.operands[0]   = pir_op_val(rvec, rn->vec_ty);
-                vst.operands[1]   = store_ptr0;
-                pir_fn_append_inst(ctx->fn, &out, vst);
+                for (uint32_t r = 0u; r < nroots; ++r) {
+                    const SlpNode *srn = &ctx->nodes[root_ids[r]];
+                    PirValueId rvec = slp_emit_node_rec(ctx, root_ids[r], &out, lane_ext, val_remap, sline, sloc);
+                    PirInst vst = pir_make_inst(PIR_OP_STORE, srn->vec_ty, sline, sloc);
+                    vst.align         = store_aligns[r];
+                    vst.operand_count = 2u;
+                    vst.operands      = pir_alloc_ops(ctx->mod, 2u);
+                    vst.operands[0]   = pir_op_val(rvec, srn->vec_ty);
+                    vst.operands[1]   = store_ptrs[r];
+                    pir_fn_append_inst(ctx->fn, &out, vst);
+                }
             } else {
                 /* Combine all root vectors first, then horizontal extract + pairwise reduction. */
                 PirValueId vsum = slp_emit_node_rec(ctx, root_ids[0], &out, lane_ext, val_remap, sline, sloc);
@@ -1688,10 +1730,159 @@ static bool slp_commit_block(SlpCtx *ctx, const int32_t *root_ids, uint32_t nroo
     return true;
 }
 
+typedef struct {
+    PirType    ty;
+    uint32_t   vf;
+    uint32_t   eb;
+    PirVecType vt;
+    uint32_t   min_al;
+    uint32_t   min_p;
+    uint32_t   max_p;
+    uint32_t   spos[SLP_MAX_VF];
+    PirOperand svals[SLP_MAX_VF];
+    PirOperand sptrs[SLP_MAX_VF];
+} SlpStoreGrp;
+
+/* Collect up to 8 local SSA values feeding `op` within 2 instruction hops in `ctx->bid`. */
+static void slp_collect_seed_ancestors(const SlpCtx *ctx, PirOperand op, uint32_t depth,
+                                       PirValueId *out, uint32_t *nout) {
+    if (op.kind != PIR_OPER_VAL || op.u.val >= ctx->nvals || *nout >= 8u) return;
+    PirValueId v = op.u.val;
+    for (uint32_t i = 0u; i < *nout; ++i) {
+        if (out[i] == v) return;
+    }
+    out[(*nout)++] = v;
+    if (depth == 0u) return;
+    int32_t dp = ctx->val_def_pos[v];
+    if (dp < 0) return;
+    const PirInst *ins = &ctx->fn->insts.data[ctx->fn->blocks.data[ctx->bid].insts.data[dp]];
+    for (uint32_t oi = 0u; oi < ins->operand_count && oi < 3u; ++oi) {
+        slp_collect_seed_ancestors(ctx, ins->operands[oi], depth - 1u, out, nout);
+    }
+}
+
+static bool slp_store_grps_related(const SlpCtx *ctx, const SlpStoreGrp *a,
+                                   const SlpStoreGrp *b) {
+    if (a->vf != b->vf || a->eb != b->eb || !pir_type_eq(a->ty, b->ty)) return false;
+    /* Overlapping block spans capture interleaved column stores (e.g. 4-wide DCT/IDCT columns). */
+    if (a->min_p <= b->max_p && b->min_p <= a->max_p) return true;
+    /* Shared immediate/2-hop DAG ancestors capture sequential butterfly pairs (a+b, a-b). */
+    PirValueId anca[8], ancb[8];
+    uint32_t na = 0u, nb = 0u;
+    slp_collect_seed_ancestors(ctx, a->svals[0], 2u, anca, &na);
+    slp_collect_seed_ancestors(ctx, b->svals[0], 2u, ancb, &nb);
+    for (uint32_t i = 0u; i < na; ++i) {
+        for (uint32_t j = 0u; j < nb; ++j) {
+            if (anca[i] == ancb[j]) return true;
+        }
+    }
+    return false;
+}
+
+static bool slp_store_grps_disjoint(const SlpCtx *ctx, const SlpStoreGrp *a,
+                                    const SlpStoreGrp *b) {
+    for (uint32_t i = 0u; i < a->vf; ++i) {
+        for (uint32_t j = 0u; j < b->vf; ++j) {
+            if (pir_alias_query_mod(ctx->mod, ctx->fn, a->sptrs[i], a->eb,
+                                    b->sptrs[j], b->eb, ctx->target->ptr_bytes) != PIR_ALIAS_NO) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool slp_try_store_bundle(SlpCtx *ctx, const SlpStoreGrp *grps,
+                                 const uint32_t *bidx, uint32_t nroots) {
+    uint32_t vf = grps[bidx[0]].vf;
+    uint32_t eb = grps[bidx[0]].eb;
+    PirType  ty = grps[bidx[0]].ty;
+    PirVecType vt = grps[bidx[0]].vt;
+
+    uint32_t bundle_max_p = 0u;
+    uint32_t all_spos[SLP_MAX_STORE_ROOTS * SLP_MAX_VF];
+    uint32_t n_all_spos = 0u;
+    for (uint32_t r = 0u; r < nroots; ++r) {
+        const SlpStoreGrp *g = &grps[bidx[r]];
+        if (g->max_p > bundle_max_p) bundle_max_p = g->max_p;
+        for (uint32_t k = 0u; k < vf; ++k) {
+            all_spos[n_all_spos++] = g->spos[k];
+        }
+    }
+
+    /* Verify every store in the bundle can be safely sunk to bundle_max_p. */
+    for (uint32_t r = 0u; r < nroots; ++r) {
+        const SlpStoreGrp *g = &grps[bidx[r]];
+        for (uint32_t k = 0u; k < vf; ++k) {
+            if (!slp_mem_range_no_rw_alias(ctx, g->spos[k], bundle_max_p,
+                                           g->sptrs[k], eb, all_spos, n_all_spos)) {
+                return false;
+            }
+        }
+    }
+
+    /* Reset per-candidate tree state and build shared multi-root bottom-up SLP DAG. */
+    ctx->nnodes = 0u;
+    memset(ctx->pos_in_tree,  0, ctx->ninst * sizeof(bool));
+    memset(ctx->pos_replaced, 0, ctx->ninst * sizeof(bool));
+    for (uint32_t i = 0u; i < n_all_spos; ++i) ctx->pos_replaced[all_spos[i]] = true;
+
+    int32_t root_ids[SLP_MAX_STORE_ROOTS];
+    for (uint32_t r = 0u; r < nroots; ++r) {
+        int32_t rid = slp_build_node(ctx, grps[bidx[r]].svals, vf, eb, ty, vt, false, 0u);
+        if (rid < 0) return false;
+        if (nroots > 1u && ctx->nodes[rid].kind == SLP_NODE_GATHER) return false;
+        root_ids[r] = rid;
+    }
+
+    /* Ensure no VEC_LOAD lane that originally executed after any bundle store aliases it. */
+    for (uint32_t i = 0u; i < ctx->nnodes; ++i) {
+        if (ctx->nodes[i].kind != SLP_NODE_LOAD) continue;
+        uint32_t ld_eb = pir_type_bits(ctx->nodes[i].scalar_ty, ctx->target->ptr_bytes) / 8u;
+        if (ld_eb == 0u) ld_eb = 8u;
+        for (uint32_t r = 0u; r < nroots; ++r) {
+            const SlpStoreGrp *g = &grps[bidx[r]];
+            for (uint32_t s = 0u; s < vf; ++s) {
+                for (uint32_t k = 0u; k < vf; ++k) {
+                    if (g->spos[s] < ctx->nodes[i].pos[k]) {
+                        const PirInst *lik = &ctx->fn->insts.data[ctx->nodes[i].insts[k]];
+                        if (pir_alias_query_mod(ctx->mod, ctx->fn, g->sptrs[s], eb,
+                                                lik->operands[0], ld_eb,
+                                                ctx->target->ptr_bytes) != PIR_ALIAS_NO) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    memset(ctx->lane_ext, 0, (size_t)SLP_MAX_NODES * (size_t)SLP_MAX_VF * sizeof(bool));
+    if (!slp_compute_schedule_and_cost(ctx, root_ids, nroots, bundle_max_p,
+                                       nroots * vf, nroots, false, ctx->lane_ext)) {
+        return false;
+    }
+    PirOperand store_ptrs[SLP_MAX_STORE_ROOTS];
+    uint32_t   store_aligns[SLP_MAX_STORE_ROOTS];
+    for (uint32_t r = 0u; r < nroots; ++r) {
+        store_ptrs[r]   = grps[bidx[r]].sptrs[0];
+        store_aligns[r] = grps[bidx[r]].min_al;
+    }
+    return slp_commit_block(ctx, root_ids, nroots, bundle_max_p, ctx->lane_ext, true,
+                            store_ptrs, store_aligns, PIR_INVALID_ID, SLP_RED_ADD, PIR_FLAG_NONE);
+}
+
 static bool slp_try_store_seeds_width(SlpCtx *ctx, uint32_t vec_bits) {
     const PirBlock *blk = &ctx->fn->blocks.data[ctx->bid];
 
-    for (uint32_t p0 = 0u; p0 < ctx->ninst; ++p0) {
+    /* 1. Discover all disjoint contiguous vf-wide store groups in block order. */
+    SlpStoreGrp *grps = (SlpStoreGrp *)malloc(SLP_MAX_STORE_GRPS * sizeof(SlpStoreGrp));
+    bool *claimed     = (bool *)calloc(ctx->ninst > 0u ? ctx->ninst : 1u, sizeof(bool));
+    if (!grps || !claimed) abort();
+    uint32_t ngrps = 0u;
+
+    for (uint32_t p0 = 0u; p0 < ctx->ninst && ngrps < SLP_MAX_STORE_GRPS; ++p0) {
+        if (claimed[p0]) continue;
         const PirInst *s0 = &ctx->fn->insts.data[blk->insts.data[p0]];
         if (s0->op != PIR_OP_STORE || (s0->flags & PIR_FLAG_VOLATILE) != 0u ||
             s0->operand_count < 2u) {
@@ -1704,19 +1895,20 @@ static bool slp_try_store_seeds_width(SlpCtx *ctx, uint32_t vec_bits) {
         SlpAddr a0;
         if (!slp_decompose_addr(ctx->mod, ctx->fn, s0->operands[1], &a0)) continue;
 
-        /* Find vf-1 partner stores at contiguous offsets a0.offset + k*eb. */
-        uint32_t spos[SLP_MAX_VF];
-        PirOperand svals[SLP_MAX_VF];
-        PirOperand sptrs[SLP_MAX_VF];
-        spos[0]  = p0;
-        svals[0] = s0->operands[0];
-        sptrs[0] = s0->operands[1];
+        SlpStoreGrp *g = &grps[ngrps];
+        g->ty       = s0->ty;
+        g->vf       = vf;
+        g->eb       = eb;
+        g->vt       = vt;
+        g->spos[0]  = p0;
+        g->svals[0] = s0->operands[0];
+        g->sptrs[0] = s0->operands[1];
         uint64_t found_mask = UINT64_C(1);
         uint64_t full_mask  = (UINT64_C(1) << vf) - 1u;
         uint32_t min_al = pir_clamp_vec_align(s0->align, eb);
 
         for (uint32_t p = 0u; p < ctx->ninst && found_mask != full_mask; ++p) {
-            if (p == p0) continue;
+            if (p == p0 || claimed[p]) continue;
             const PirInst *sp = &ctx->fn->insts.data[blk->insts.data[p]];
             if (sp->op != PIR_OP_STORE || (sp->flags & PIR_FLAG_VOLATILE) != 0u ||
                 !pir_type_eq(sp->ty, s0->ty) || sp->operand_count < 2u) {
@@ -1734,69 +1926,78 @@ static bool slp_try_store_seeds_width(SlpCtx *ctx, uint32_t vec_bits) {
             if (lane64 >= (uint64_t)vf) continue;
             uint32_t lane = (uint32_t)lane64;
             if ((found_mask & (UINT64_C(1) << lane)) != 0u) continue;
-            spos[lane]  = p;
-            svals[lane] = sp->operands[0];
-            sptrs[lane] = sp->operands[1];
+            g->spos[lane]  = p;
+            g->svals[lane] = sp->operands[0];
+            g->sptrs[lane] = sp->operands[1];
             found_mask |= (UINT64_C(1) << lane);
             uint32_t al = pir_clamp_vec_align(sp->align, eb);
             if (al < min_al) min_al = al;
         }
         if (found_mask != full_mask) continue;
 
-        uint32_t max_p = spos[0];
+        uint32_t min_p = g->spos[0], max_p = g->spos[0];
         for (uint32_t k = 1u; k < vf; ++k) {
-            if (spos[k] > max_p) max_p = spos[k];
+            if (g->spos[k] < min_p) min_p = g->spos[k];
+            if (g->spos[k] > max_p) max_p = g->spos[k];
         }
-        /* Verify ptr0 dominates max_p (always true since p0 <= max_p) and alias safety. */
-        bool alias_ok = true;
-        for (uint32_t k = 0u; k < vf; ++k) {
-            if (!slp_mem_range_no_rw_alias(ctx, spos[k], max_p, sptrs[k], eb, spos, vf)) {
-                alias_ok = false;
-                break;
-            }
-        }
-        if (!alias_ok) continue;
+        g->min_al = min_al;
+        g->min_p  = min_p;
+        g->max_p  = max_p;
+        for (uint32_t k = 0u; k < vf; ++k) claimed[g->spos[k]] = true;
+        ngrps++;
+    }
+    free(claimed);
 
-        /* Reset per-candidate tree state and build bottom-up SLP tree. */
-        ctx->nnodes = 0u;
-        memset(ctx->pos_in_tree,  0, ctx->ninst * sizeof(bool));
-        memset(ctx->pos_replaced, 0, ctx->ninst * sizeof(bool));
-        for (uint32_t k = 0u; k < vf; ++k) ctx->pos_replaced[spos[k]] = true;
+    /* 2. For each anchor group, first try multi-root butterfly/column bundle (sharing all
+     *    internal DAG nodes with zero spurious extracts), then fall back to single-root. */
+    bool committed = false;
+    for (uint32_t g0 = 0u; g0 < ngrps && !committed; ++g0) {
+        uint32_t bidx[SLP_MAX_STORE_ROOTS];
+        bool in_bundle[SLP_MAX_STORE_GRPS];
+        memset(in_bundle, 0, sizeof(in_bundle));
+        uint32_t nb = 0u;
+        bidx[nb++] = g0;
+        in_bundle[g0] = true;
 
-        int32_t root_id = slp_build_node(ctx, svals, vf, eb, s0->ty, vt, false, 0u);
-        if (root_id < 0) continue;
-
-        /* Ensure no VEC_LOAD lane that originally executed after a seed store aliases it. */
-        bool ld_order_ok = true;
-        for (uint32_t i = 0u; i < ctx->nnodes && ld_order_ok; ++i) {
-            if (ctx->nodes[i].kind != SLP_NODE_LOAD) continue;
-            uint32_t ld_eb = pir_type_bits(ctx->nodes[i].scalar_ty, ctx->target->ptr_bytes) / 8u;
-            if (ld_eb == 0u) ld_eb = 8u;
-            for (uint32_t s = 0u; s < vf && ld_order_ok; ++s) {
-                for (uint32_t k = 0u; k < vf; ++k) {
-                    if (spos[s] < ctx->nodes[i].pos[k]) {
-                        const PirInst *lik = &ctx->fn->insts.data[ctx->nodes[i].insts[k]];
-                        if (pir_alias_query_mod(ctx->mod, ctx->fn, sptrs[s], eb,
-                                                lik->operands[0], ld_eb,
-                                                ctx->target->ptr_bytes) != PIR_ALIAS_NO) {
-                            ld_order_ok = false;
-                            break;
-                        }
+        bool grew = true;
+        while (grew && nb < SLP_MAX_STORE_ROOTS) {
+            grew = false;
+            for (uint32_t g = 0u; g < ngrps && nb < SLP_MAX_STORE_ROOTS; ++g) {
+                if (in_bundle[g]) continue;
+                bool rel = false;
+                for (uint32_t r = 0u; r < nb; ++r) {
+                    if (slp_store_grps_related(ctx, &grps[bidx[r]], &grps[g])) {
+                        rel = true;
+                        break;
                     }
                 }
+                if (!rel) continue;
+                bool disj = true;
+                for (uint32_t r = 0u; r < nb; ++r) {
+                    if (!slp_store_grps_disjoint(ctx, &grps[bidx[r]], &grps[g])) {
+                        disj = false;
+                        break;
+                    }
+                }
+                if (!disj) continue;
+                bidx[nb++] = g;
+                in_bundle[g] = true;
+                grew = true;
             }
         }
-        if (!ld_order_ok) continue;
 
-        bool lane_ext[SLP_MAX_NODES * SLP_MAX_VF];
-        memset(lane_ext, 0, sizeof(lane_ext));
-        if (!slp_compute_schedule_and_cost(ctx, &root_id, 1u, max_p, vf, 1u, false, lane_ext)) {
-            continue;
+        if (nb > 1u && slp_try_store_bundle(ctx, grps, bidx, nb)) {
+            committed = true;
+            break;
         }
-        return slp_commit_block(ctx, &root_id, 1u, max_p, lane_ext, true,
-                                sptrs[0], min_al, PIR_INVALID_ID, SLP_RED_ADD, PIR_FLAG_NONE);
+        if (slp_try_store_bundle(ctx, grps, &g0, 1u)) {
+            committed = true;
+            break;
+        }
     }
-    return false;
+
+    free(grps);
+    return committed;
 }
 
 static bool slp_try_store_seeds(SlpCtx *ctx) {
@@ -1988,24 +2189,21 @@ static bool slp_try_reduction_seeds(SlpCtx *ctx) {
             }
             if (!all_ok) continue;
 
-            bool lane_ext[SLP_MAX_NODES * SLP_MAX_VF];
-            memset(lane_ext, 0, sizeof(lane_ext));
+            memset(ctx->lane_ext, 0, (size_t)SLP_MAX_NODES * (size_t)SLP_MAX_VF * sizeof(bool));
             uint32_t step_w = is_mm ? 2u : 1u;
             uint32_t ext_w  = pir_type_is_int(ins->ty) ? 2u : 1u;
             uint32_t red_sc = (nleaves - 1u) * step_w;
             uint32_t red_vc = (ngroups - 1u) * step_w + vf * ext_w + (vf - 1u) * step_w;
             if (!slp_compute_schedule_and_cost(ctx, root_ids, ngroups, (uint32_t)p,
                                                red_sc, red_vc, pir_type_is_int(ins->ty),
-                                               lane_ext)) {
+                                               ctx->lane_ext)) {
                 continue;
             }
             uint32_t rflags = (rk == SLP_RED_FADD)
                             ? (ins->flags & (PIR_FLAG_FAST | PIR_FLAG_CONTRACT))
                             : PIR_FLAG_NONE;
-            PirOperand dummy_ptr;
-            memset(&dummy_ptr, 0, sizeof(dummy_ptr));
-            return slp_commit_block(ctx, root_ids, ngroups, (uint32_t)p, lane_ext, false,
-                                    dummy_ptr, 0u, ins->results[0], rk, rflags);
+            return slp_commit_block(ctx, root_ids, ngroups, (uint32_t)p, ctx->lane_ext, false,
+                                    NULL, NULL, ins->results[0], rk, rflags);
         }
         }
     }
@@ -2045,7 +2243,7 @@ static bool slp_block_has_candidates(const PirFunction *fn, const PirBlock *blk,
             }
         }
     }
-    if (real_ninst < 4u || real_ninst > 1024u) {
+    if (real_ninst < 4u || real_ninst > 1536u) {
         *has_store_out = false;
         *has_red_out   = false;
         return false;
@@ -2061,6 +2259,7 @@ typedef struct {
     uint32_t *use_cnt;
     bool      use_cnt_valid;
     SlpNode  *nodes;
+    bool     *lane_ext;
     bool     *pos_in_tree;
     bool     *pos_replaced;
     uint32_t  pos_cap;
@@ -2069,7 +2268,7 @@ typedef struct {
 static bool slp_optimize_block(PirModule *mod, PirFunction *fn, const PirTargetSpec *target,
                                PirBlockId bid, SlpFnBufs *bufs) {
     bool any = false;
-    for (uint32_t iter = 0u; iter < 16u; ++iter) {
+    for (uint32_t iter = 0u; iter < 24u; ++iter) {
         const PirBlock *blk = &fn->blocks.data[bid];
         bool has_store = false, has_red = false;
         if (!slp_block_has_candidates(fn, blk, &has_store, &has_red)) break;
@@ -2079,6 +2278,10 @@ static bool slp_optimize_block(PirModule *mod, PirFunction *fn, const PirTargetS
         if (!bufs->nodes) {
             bufs->nodes = (SlpNode *)malloc(SLP_MAX_NODES * sizeof(SlpNode));
             if (!bufs->nodes) abort();
+        }
+        if (!bufs->lane_ext) {
+            bufs->lane_ext = (bool *)malloc((size_t)SLP_MAX_NODES * (size_t)SLP_MAX_VF * sizeof(bool));
+            if (!bufs->lane_ext) abort();
         }
         if (nvals + 1u > bufs->val_def_cap) {
             uint32_t new_cap = nvals + 1u;
@@ -2113,6 +2316,7 @@ static bool slp_optimize_block(PirModule *mod, PirFunction *fn, const PirTargetS
         ctx.val_def_pos  = bufs->val_def_pos;
         ctx.use_cnt      = bufs->use_cnt;
         ctx.nodes        = bufs->nodes;
+        ctx.lane_ext     = bufs->lane_ext;
         ctx.pos_in_tree  = bufs->pos_in_tree;
         ctx.pos_replaced = bufs->pos_replaced;
 
@@ -2171,6 +2375,7 @@ bool pir_opt_slp_vec(PirModule *mod, PirFunction *fn, const PirTargetSpec *targe
     free(bufs.val_def_pos);
     free(bufs.use_cnt);
     free(bufs.nodes);
+    free(bufs.lane_ext);
     free(bufs.pos_in_tree);
     free(bufs.pos_replaced);
     return any;

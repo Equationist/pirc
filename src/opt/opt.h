@@ -47,6 +47,7 @@ bool pir_opt_licm(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 bool pir_opt_licm_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *target,
                      bool allow_load_sr);
 bool pir_opt_loop_unswitch(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
+bool pir_opt_loop_unswitch_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *target, bool o3);
 bool pir_opt_iv_sr_late(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 bool pir_opt_dse(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 void pir_opt_dce(PirModule *mod, PirFunction *fn);

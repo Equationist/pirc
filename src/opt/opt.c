@@ -3228,14 +3228,14 @@ static bool run_licm(OptPipe *p) {
     return run_licm_ex(p, false);
 }
 
-static bool run_loop_unswitch(OptPipe *p, bool *changed_out) {
+static bool run_loop_unswitch(OptPipe *p, bool o3, bool *changed_out) {
     pipe_ensure_fn_state(p);
     bool ch = false;
     for (uint32_t fi = 0u; fi < p->mod->funcs.len; ++fi) {
         if (!pipe_fn_eligible(p->mod, fi)) continue;
         OptFnState *st = &p->fn_st[fi];
         if (st->unsw_epoch == st->epoch) continue;
-        if (pir_opt_loop_unswitch(p->mod, &p->mod->funcs.data[fi], p->target)) {
+        if (pir_opt_loop_unswitch_ex(p->mod, &p->mod->funcs.data[fi], p->target, o3)) {
             st->epoch++;
             ch = true;
         } else {
@@ -7891,11 +7891,14 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
         OPT_TRY(run_licm(&pipe));
         {
             bool did_unswitch = false;
-            OPT_TRY(run_loop_unswitch(&pipe, &did_unswitch));
+            OPT_TRY(run_loop_unswitch(&pipe, o3, &did_unswitch));
             if (did_unswitch) {
                 OPT_TRY(run_simplify_cfg(&pipe, true));
                 OPT_TRY(run_gvn(&pipe, true, o3));
                 OPT_TRY(run_dce(&pipe));
+                if (o3) {
+                    OPT_TRY(run_licm(&pipe));
+                }
             }
         }
         /* Prune unreachable dead-switch calls, forward newly non-escaping capture-frame
@@ -7979,7 +7982,7 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
                     opt_target->caps.max_simd_bits >= 128u) {
                     OPT_TRY(run_licm(&pipe));
                     bool did_u0 = false;
-                    OPT_TRY(run_loop_unswitch(&pipe, &did_u0));
+                    OPT_TRY(run_loop_unswitch(&pipe, true, &did_u0));
                     if (did_u0) {
                         OPT_TRY(run_simplify_cfg(&pipe, true));
                         OPT_TRY(run_gvn(&pipe, true, true));
@@ -8003,7 +8006,7 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
             opt_target->caps.max_simd_bits >= 128u) {
             OPT_TRY(run_licm(&pipe));
             bool did_unsw2 = false;
-            OPT_TRY(run_loop_unswitch(&pipe, &did_unsw2));
+            OPT_TRY(run_loop_unswitch(&pipe, o3, &did_unsw2));
             if (did_unsw2) {
                 OPT_TRY(run_simplify_cfg(&pipe, true));
                 OPT_TRY(run_gvn(&pipe, true, o3));
