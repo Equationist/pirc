@@ -9154,9 +9154,9 @@ static void gvn_try_fold_bitrev(GvnCtx *ctx, PirInst *ins) {
     ctx->changed = true;
 }
 
-/* -O3: Recognize exact 4-step 64-bit SWAR popcnt -> PIR_OP_POPCNT (ARM64 NEON cnt). */
+/* Recognize exact 4-step 64-bit SWAR popcnt -> PIR_OP_POPCNT (ARM64 NEON cnt). */
 static void gvn_try_fold_o3_popcnt64(GvnCtx *ctx, PirInst *ins) {
-    if (!ctx->o3 || !ctx->target || !ctx->target->caps.has_hw_popcnt64) return;
+    if (!ctx->aggressive || !ctx->target || !ctx->target->caps.has_hw_popcnt64) return;
     PirOperand prod_op;
     if (!gvn_match_bin_const64(ctx, ins, PIR_OP_SHR, 56u, &prod_op)) return;
     PirOperand x3_op;
@@ -14917,7 +14917,7 @@ static void gvn_walk_dom_tree(GvnCtx *ctx, PirBlockId root_b) {
                     gvn_try_fold_ptr_null_cmp(ctx, ins)) {
                     break;
                 }
-                if (ctx->o3 && ins->op == PIR_OP_SHR) {
+                if (ctx->aggressive && ins->op == PIR_OP_SHR) {
                     gvn_try_fold_o3_popcnt64(ctx, ins);
                 }
                 if (ctx->aggressive && ins->op == PIR_OP_SHR) {

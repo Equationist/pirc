@@ -774,7 +774,7 @@ static void sroa_record_access(SroaCand *cand, int64_t off, PirType ty, uint32_t
 
 /* Derive SROA slice/size caps from the target's allocatable register file size so
  * wide-register targets (ARM64/RV64/PPC64/MIPS64/LA64/Wasm) promote large aggregates
- * at -O3 while 16-reg (x86_64/Thumb2/s390x) and <=8-reg (i386/m68k/MCUs) avoid spill storms. */
+ * at -O2/-O3 while 16-reg (x86_64/Thumb2/s390x) and <=8-reg (i386/m68k/MCUs) avoid spill storms. */
 static void sroa_target_limits(const PirTargetSpec *target, bool o3,
                                uint32_t *max_slices_out, uint64_t *max_bytes_out) {
     if (!target || target->caps.alloc_gpr == 0u) {
@@ -785,7 +785,7 @@ static void sroa_target_limits(const PirTargetSpec *target, bool o3,
     uint8_t gp = target->caps.alloc_gpr;
     uint8_t fp = target->caps.alloc_fpr;
     uint8_t wide = (fp > gp) ? fp : gp;
-    if (o3 && wide >= 20u) {
+    if (wide >= 20u) {
         *max_slices_out = SROA_MAX_SLICES;
         *max_bytes_out  = SROA_MAX_ALLOC_BYTES;
     } else if (gp >= 9u || fp >= 12u) {
@@ -3513,7 +3513,7 @@ static bool run_sroa_once(PirModule *mod, PirFunction *fn, uint8_t ptr_bytes,
 static bool run_sroa(PirModule *mod, PirFunction *fn, uint8_t ptr_bytes,
                      const PirTargetSpec *target, bool o3, bool has_rt) {
     bool changed = has_rt ? false : sroa_expand_small_mem_copies(mod, fn, ptr_bytes, target, o3);
-    int passes = o3 ? 3 : 2;
+    int passes = (o3 || target != NULL) ? 3 : 2;
     for (int p = 0; p < passes; ++p) {
         if (!run_sroa_once(mod, fn, ptr_bytes, target, o3, has_rt)) break;
         changed = true;

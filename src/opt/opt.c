@@ -7849,11 +7849,12 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
             pipe_bump_all(&pipe);
         }
         OPT_TRY(run_nounwind_and_dead_setjmp(&pipe, o3));
-        /* Bounded O3 post-inline IPA+inline fixpoint (up to 3 rounds, early-exit when idle):
-         * picks up callees shrunk by post-inline mem2reg/GVN, newly constant-bounded IPA
-         * callees across chained helper pipelines (e.g. A*B + 0.01*I), and devirtualized calls. */
-        if (o3 && (did_inline || did_ipa)) {
-            for (int o3_r = 0; o3_r < 3; ++o3_r) {
+        /* Bounded post-inline IPA+inline fixpoint (up to 3 rounds at -O3, 2 at -O2; early-exit
+         * when idle): picks up callees shrunk by post-inline mem2reg/GVN, newly constant-bounded
+         * IPA callees across chained helper pipelines (e.g. A*B + 0.01*I), and devirtualized calls. */
+        if (did_inline || did_ipa) {
+            int max_rounds = o3 ? 3 : 2;
+            for (int fix_r = 0; fix_r < max_rounds; ++fix_r) {
                 OPT_TRY(run_dce(&pipe));
                 OPT_TRY(run_simplify_cfg(&pipe, true));
                 bool r_ipa = pir_opt_ipa_params(mod, opt_target);
@@ -7864,25 +7865,25 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
                         pipe_bump_all(&pipe);
                     }
                     OPT_TRY(run_simplify_cfg(&pipe, true));
-                    OPT_TRY(run_gvn_ex(&pipe, true, true, true));
+                    OPT_TRY(run_gvn_ex(&pipe, true, o3, true));
                     OPT_TRY(run_simplify_cfg(&pipe, true));
-                    OPT_TRY(run_gvn_ex(&pipe, true, true, true));
+                    OPT_TRY(run_gvn_ex(&pipe, true, o3, true));
                     OPT_TRY(run_target(&pipe, pir_opt_promote_const_alloca_dyn, NULL));
                     OPT_TRY(run_dce(&pipe));
                     OPT_TRY(run_simplify_cfg(&pipe, true));
                 }
-                bool r_inl = pir_opt_inline_ex(mod, opt_target, true);
+                bool r_inl = pir_opt_inline_ex(mod, opt_target, o3);
                 if (r_inl) {
                     pipe_bump_all(&pipe);
                     OPT_TRY(verify_after_pass(mod, opt_target, diag, true));
                     OPT_TRY(run_simplify_cfg(&pipe, true));
                     OPT_TRY(run_target(&pipe, pir_opt_promote_readonly_allocas, NULL));
-                    OPT_TRY(run_mem2reg_and_small_mem(&pipe, true, false));
+                    OPT_TRY(run_mem2reg_and_small_mem(&pipe, o3, false));
                     if (pir_opt_promote_readonly_internal_globals(mod, opt_target)) {
                         pipe_bump_all(&pipe);
                     }
-                    OPT_TRY(run_gvn(&pipe, true, true));
-                    OPT_TRY(run_nounwind_and_dead_setjmp(&pipe, true));
+                    OPT_TRY(run_gvn(&pipe, true, o3));
+                    OPT_TRY(run_nounwind_and_dead_setjmp(&pipe, o3));
                 }
                 if (!r_ipa && !r_inl) break;
             }
@@ -7901,7 +7902,7 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
          * loads, and clean up dead loads before DSE so write-only capture frames (and
          * newly unescaped scalar allocas like elaboration flags) promote cleanly. */
         OPT_TRY(run_simplify_cfg(&pipe, true));
-        if (o3) OPT_TRY(run_gvn(&pipe, true, true));
+        OPT_TRY(run_gvn(&pipe, true, o3));
         OPT_TRY(run_dce(&pipe));
         {
             bool did_dse = false;
@@ -7998,22 +7999,22 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
                 OPT_TRY(run_simplify_cfg(&pipe, true));
             }
         }
-        if (o3 && any_unroll_ever && opt_target && opt_target->ptr_bytes == 8u &&
+        if (any_unroll_ever && opt_target && opt_target->ptr_bytes == 8u &&
             opt_target->caps.max_simd_bits >= 128u) {
             OPT_TRY(run_licm(&pipe));
             bool did_unsw2 = false;
             OPT_TRY(run_loop_unswitch(&pipe, &did_unsw2));
             if (did_unsw2) {
                 OPT_TRY(run_simplify_cfg(&pipe, true));
-                OPT_TRY(run_gvn(&pipe, true, true));
+                OPT_TRY(run_gvn(&pipe, true, o3));
                 OPT_TRY(run_dce(&pipe));
                 OPT_TRY(run_licm(&pipe));
             }
             bool any_vec2 = false;
-            OPT_TRY(run_loop_vec(&pipe, true, &any_vec2));
+            OPT_TRY(run_loop_vec(&pipe, o3, &any_vec2));
             if (any_vec2) {
                 OPT_TRY(run_simplify_cfg(&pipe, true));
-                OPT_TRY(run_gvn(&pipe, true, true));
+                OPT_TRY(run_gvn(&pipe, true, o3));
                 OPT_TRY(run_dce(&pipe));
             }
         }
@@ -8030,18 +8031,14 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
         }
         OPT_TRY(run_gvn_full(&pipe, true, o3, true, true));
         OPT_TRY(run_licm_ex(&pipe, true));
-        if (o3) {
-            OPT_TRY(run_gvn_full(&pipe, true, true, true, true));
-        }
+        OPT_TRY(run_gvn_full(&pipe, true, o3, true, true));
         OPT_TRY(run_nounwind_and_dead_setjmp(&pipe, o3));
         OPT_TRY(run_target(&pipe, pir_opt_reassoc_fast_accum_chains, NULL));
         OPT_TRY(run_dce(&pipe));
-        if (o3) {
-            OPT_TRY(run_simplify_cfg(&pipe, true));
-            OPT_TRY(run_gvn(&pipe, true, true));
-            OPT_TRY(run_dce(&pipe));
-            OPT_TRY(run_simplify_cfg(&pipe, true));
-        }
+        OPT_TRY(run_simplify_cfg(&pipe, true));
+        OPT_TRY(run_gvn(&pipe, true, o3));
+        OPT_TRY(run_dce(&pipe));
+        OPT_TRY(run_simplify_cfg(&pipe, true));
         if (opt_target && opt_target->ptr_bytes == 8u && opt_target->caps.max_simd_bits >= 128u) {
             bool any_slp = false;
             OPT_TRY(run_slp_vec(&pipe, &any_slp));

@@ -9989,7 +9989,7 @@ static PirValueId lv_emit_u8_sad_chunk(PirModule *mod, PirFunction *fn, PirBlock
                            pir_op_val(vn, v8i16_ty), pir_op_val(vd, v8i16_ty), "sad_abs", sline, 0u);
 }
 
-/* -O3: Vectorize 8-wide unsigned byte SAD reduction loops:
+/* Vectorize 8-wide unsigned byte SAD reduction loops:
  *   for (i = 0; i < N; ++i) sum += abs((int)a[i] - (int)b[i]);
  * with constant 8 <= N <= 256 (guaranteed zero u16 lane/horizontal overflow: 256*255 <= 65535). */
 static bool try_vectorize_u8_sad_loop(PirModule *mod, PirFunction *fn,
@@ -12741,7 +12741,7 @@ bool pir_opt_loop_vec_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *t
         if (!changed) {
             for (uint32_t i = 0u; i < li.loops.len; ++i) {
                 if (try_vectorize_loop(mod, fn, target, &cfg, &li.loops.data[i]) ||
-                    (o3 && try_vectorize_u8_sad_loop(mod, fn, target, &cfg, &li.loops.data[i])) ||
+                    try_vectorize_u8_sad_loop(mod, fn, target, &cfg, &li.loops.data[i]) ||
                     try_vectorize_reduction_loop(mod, fn, target, &cfg, &li.loops.data[i]) ||
                     try_vectorize_xcorr_loop(mod, fn, target, &cfg, &li.loops.data[i])) {
                     changed = true;
