@@ -1039,15 +1039,16 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             uint32_t vs2 = rv64_vnum(ins->ops[2].u.preg);
             uint32_t vl  = pir_isel_vec_arr_lanes(ins->arr);
             uint32_t sew = (uint32_t)pir_isel_vec_arr_elem_bytes(ins->arr) * 8u;
+            uint8_t lmul = rv64_is_lmul2_arr(mf, ins->arr, ins->width) ? RV64_LMUL_M2 : RV64_LMUL_M1;
             if (ins->aux_id == 2u) {
                 MPReg rs1 = ins->ops[1].u.preg;
-                emit_vsetvl(ctx, vl, sew, RV64_LMUL_M1, false, rs1);
+                emit_vsetvl(ctx, vl, sew, lmul, false, rs1);
                 fprintf(out, "\tvmacc.vx %s, %s, %s\n",
                         vec_name_raw(vd), gp_name(rs1), vec_name_raw(vs2));
                 return;
             }
             uint32_t vs1 = rv64_vnum(ins->ops[1].u.preg);
-            emit_vsetvl(ctx, vl, sew, RV64_LMUL_M1, false, MREG_NONE);
+            emit_vsetvl(ctx, vl, sew, lmul, false, MREG_NONE);
             fprintf(out, "\t%s %s, %s, %s\n",
                     (ins->aux_id == 1u) ? "vmacc.vv" : "vfmacc.vv",
                     vec_name_raw(vd), vec_name_raw(vs1), vec_name_raw(vs2));
@@ -1133,10 +1134,11 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             uint32_t lhs = rv64_vnum(ins->ops[1].u.preg);
             uint32_t vl  = pir_isel_vec_arr_lanes(ins->arr);
             uint32_t sew = (uint32_t)pir_isel_vec_arr_elem_bytes(ins->arr) * 8u;
+            uint8_t lmul = rv64_is_lmul2_arr(mf, ins->arr, ins->width) ? RV64_LMUL_M2 : RV64_LMUL_M1;
             if (rv64_vec_op_is_imm(ins)) {
                 bool is_uimm = false;
                 Rv64VecBinopDesc bd = rv64_vec_int_vi_desc(ins->op, ins->aux_id, &is_uimm);
-                emit_vsetvl(ctx, vl, sew, RV64_LMUL_M1, false, MREG_NONE);
+                emit_vsetvl(ctx, vl, sew, lmul, false, MREG_NONE);
                 if (is_uimm) {
                     fprintf(out, "\t%s %s, %s, %u\n", bd.mnem,
                             vec_name_raw(vd), vec_name_raw(lhs), (uint32_t)ins->ops[2].u.imm & 31u);
@@ -1149,14 +1151,14 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             if (rv64_vec_op_is_vx(ins)) {
                 MPReg rs1 = ins->ops[2].u.preg;
                 Rv64VecBinopDesc bd = rv64_vec_int_vx_desc(ins->op, ins->aux_id);
-                emit_vsetvl(ctx, vl, sew, RV64_LMUL_M1, false, rs1);
+                emit_vsetvl(ctx, vl, sew, lmul, false, rs1);
                 fprintf(out, "\t%s %s, %s, %s\n", bd.mnem,
                         vec_name_raw(vd), vec_name_raw(lhs), gp_name(rs1));
                 return;
             }
             uint32_t rhs = rv64_vnum(ins->ops[2].u.preg);
             Rv64VecBinopDesc bd = rv64_vec_binop_desc(ins->op);
-            emit_vsetvl(ctx, vl, sew, RV64_LMUL_M1, false, MREG_NONE);
+            emit_vsetvl(ctx, vl, sew, lmul, false, MREG_NONE);
             fprintf(out, "\t%s %s, %s, %s\n", bd.mnem,
                     vec_name_raw(vd), vec_name_raw(lhs), vec_name_raw(rhs));
             return;
@@ -1167,7 +1169,8 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             uint32_t vs  = rv64_vnum(ins->ops[1].u.preg);
             uint32_t vl  = pir_isel_vec_arr_lanes(ins->arr);
             uint32_t sew = (uint32_t)pir_isel_vec_arr_elem_bytes(ins->arr) * 8u;
-            emit_vsetvl(ctx, vl, sew, RV64_LMUL_M1, false, MREG_NONE);
+            uint8_t lmul = rv64_is_lmul2_arr(mf, ins->arr, ins->width) ? RV64_LMUL_M2 : RV64_LMUL_M1;
+            emit_vsetvl(ctx, vl, sew, lmul, false, MREG_NONE);
             fprintf(out, "\tvrsub.vi %s, %s, 0\n", vec_name_raw(vd), vec_name_raw(vs));
             return;
         }
@@ -1177,11 +1180,13 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         case MI_VEC_XOR: {
             uint32_t vd  = rv64_vnum(ins->ops[0].u.preg);
             uint32_t lhs = rv64_vnum(ins->ops[1].u.preg);
+            bool is_m2   = rv64_is_lmul2_arr(mf, ins->arr, ins->width);
+            uint8_t lmul = is_m2 ? RV64_LMUL_M2 : RV64_LMUL_M1;
             if (rv64_vec_op_is_imm(ins)) {
                 uint32_t vl  = pir_isel_vec_arr_lanes(ins->arr);
                 uint32_t sew = (uint32_t)pir_isel_vec_arr_elem_bytes(ins->arr) * 8u;
                 Rv64VecBinopDesc bd = rv64_vec_int_vi_desc(ins->op, ins->aux_id, NULL);
-                emit_vsetvl(ctx, vl, sew, RV64_LMUL_M1, false, MREG_NONE);
+                emit_vsetvl(ctx, vl, sew, lmul, false, MREG_NONE);
                 fprintf(out, "\t%s %s, %s, %" PRId64 "\n", bd.mnem,
                         vec_name_raw(vd), vec_name_raw(lhs), ins->ops[2].u.imm);
                 return;
@@ -1191,16 +1196,20 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 uint32_t vl  = pir_isel_vec_arr_lanes(ins->arr);
                 uint32_t sew = (uint32_t)pir_isel_vec_arr_elem_bytes(ins->arr) * 8u;
                 Rv64VecBinopDesc bd = rv64_vec_int_vx_desc(ins->op, ins->aux_id);
-                emit_vsetvl(ctx, vl, sew, RV64_LMUL_M1, false, rs1);
+                emit_vsetvl(ctx, vl, sew, lmul, false, rs1);
                 fprintf(out, "\t%s %s, %s, %s\n", bd.mnem,
                         vec_name_raw(vd), vec_name_raw(lhs), gp_name(rs1));
                 return;
             }
             uint32_t rhs = rv64_vnum(ins->ops[2].u.preg);
-            uint32_t nb  = (ins->width >= 16u) ? (uint32_t)ins->width : 16u;
             const char *mn = (ins->op == MI_VEC_AND) ? "vand.vv"
                            : (ins->op == MI_VEC_OR)  ? "vor.vv" : "vxor.vv";
-            emit_vsetvl(ctx, nb, 8u, RV64_LMUL_M1, false, MREG_NONE);
+            if (is_m2) {
+                emit_vsetvl(ctx, 8u, 32u, RV64_LMUL_M2, false, MREG_NONE);
+            } else {
+                uint32_t nb = (ins->width >= 16u) ? (uint32_t)ins->width : 16u;
+                emit_vsetvl(ctx, nb, 8u, RV64_LMUL_M1, false, MREG_NONE);
+            }
             fprintf(out, "\t%s %s, %s, %s\n", mn,
                     vec_name_raw(vd), vec_name_raw(lhs), vec_name_raw(rhs));
             return;
@@ -1241,13 +1250,15 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_VEC_SELECT: {
+            bool is_m2 = rv64_is_lmul2_arr(mf, ins->arr, ins->width);
             if (ins->aux_id >= 1u && ins->aux_id <= 4u) {
                 /* Native RVV integer vector min/max: vmin/vmax/vminu/vmaxu.{vv,vx} */
                 uint32_t dst = rv64_vnum(ins->ops[0].u.preg);
                 uint32_t vs2 = rv64_vnum(ins->ops[1].u.preg);
                 uint32_t vl  = pir_isel_vec_arr_lanes(ins->arr);
                 uint32_t eb  = pir_isel_vec_arr_elem_bytes(ins->arr);
-                uint8_t lmul = (eb * vl == 8u) ? RV64_LMUL_MF2 : RV64_LMUL_M1;
+                uint8_t lmul = is_m2 ? RV64_LMUL_M2
+                             : (eb * vl == 8u) ? RV64_LMUL_MF2 : RV64_LMUL_M1;
                 if (rv64_vec_op_is_vx(ins)) {
                     MPReg rs1 = ins->ops[2].u.preg;
                     const char *mn = (ins->aux_id == 1u) ? "vmin.vx"
@@ -1277,7 +1288,8 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 uint32_t fv  = rv64_vnum(ins->ops[5].u.preg);
                 uint32_t vl  = pir_isel_vec_arr_lanes(ins->arr);
                 uint32_t eb  = pir_isel_vec_arr_elem_bytes(ins->arr);
-                uint8_t lmul = (eb * vl == 8u) ? RV64_LMUL_MF2 : RV64_LMUL_M1;
+                uint8_t lmul = is_m2 ? RV64_LMUL_M2
+                             : (eb * vl == 8u) ? RV64_LMUL_MF2 : RV64_LMUL_M1;
                 Rv64VecCmpDesc cd = rv64_vec_icmp_desc(cc);
                 uint32_t a = cd.swap ? rhs : lhs;
                 uint32_t b = cd.swap ? lhs : rhs;
@@ -1293,7 +1305,10 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             uint32_t tv   = rv64_vnum(ins->ops[2].u.preg);
             uint32_t fv   = rv64_vnum(ins->ops[3].u.preg);
             if (tv == fv) {
-                if (dst != fv) fprintf(out, "\tvmv1r.v %s, %s\n", vec_name_raw(dst), vec_name_raw(fv));
+                if (dst != fv) {
+                    fprintf(out, "\t%s %s, %s\n", is_m2 ? "vmv2r.v" : "vmv1r.v",
+                            vec_name_raw(dst), vec_name_raw(fv));
+                }
                 return;
             }
             uint32_t nb = (ins->width >= 16u) ? (uint32_t)ins->width : 16u;
@@ -1401,13 +1416,15 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                     bool is_s = (ck == PIR_VCVT_SEXT_B2H || ck == PIR_VCVT_SEXT_H2W || ck == PIR_VCVT_SEXT_W2D);
                     uint32_t sew = (ck == PIR_VCVT_SEXT_B2H || ck == PIR_VCVT_ZEXT_B2H) ? 16u
                                  : (ck == PIR_VCVT_SEXT_H2W || ck == PIR_VCVT_ZEXT_H2W) ? 32u : 64u;
+                    bool is_m2 = rv64_is_lmul2_arr(mf, ins->arr, ins->width);
+                    uint8_t lmul = is_m2 ? RV64_LMUL_M2 : RV64_LMUL_M1;
                     uint32_t src_v = vs;
-                    if (vd == vs) {
-                        uint32_t tmp = (0u != vs) ? 0u : 30u;
+                    if (vd == vs || (is_m2 && vd + 1u == vs)) {
+                        uint32_t tmp = (0u != vd && (!is_m2 || 0u != vd + 1u) && 0u != vs) ? 0u : 30u;
                         fprintf(out, "\tvmv1r.v %s, %s\n", vec_name_raw(tmp), vec_name_raw(vs));
                         src_v = tmp;
                     }
-                    emit_vsetvl(ctx, vl, sew, RV64_LMUL_M1, false, MREG_NONE);
+                    emit_vsetvl(ctx, vl, sew, lmul, false, MREG_NONE);
                     const char *vf_suf = (ins->aux_width == 4u) ? "vf4"
                                        : (ins->aux_width == 8u) ? "vf8" : "vf2";
                     fprintf(out, "\t%s.%s %s, %s\n", is_s ? "vsext" : "vzext", vf_suf,
@@ -1419,8 +1436,20 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 case PIR_VCVT_TRUNC_D2W: {
                     uint32_t sew = (ck == PIR_VCVT_TRUNC_H2B) ? 8u
                                  : (ck == PIR_VCVT_TRUNC_W2H) ? 16u : 32u;
-                    emit_vsetvl(ctx, vl, sew, RV64_LMUL_MF2, false, MREG_NONE);
-                    fprintf(out, "\tvnsrl.wi %s, %s, 0\n", vec_name_raw(vd), vec_name_raw(vs));
+                    bool is_m2_src = (mf && mf->target &&
+                                      mf->target->caps.max_simd_bits == 128u &&
+                                      vl * (sew / 8u) == 16u);
+                    uint8_t lmul = is_m2_src ? RV64_LMUL_M1 : RV64_LMUL_MF2;
+                    emit_vsetvl(ctx, vl, sew, lmul, false, MREG_NONE);
+                    if (is_m2_src && vd == vs + 1u) {
+                        /* RVV 1.0 §5.2: narrowing EMUL_dest(m1) < EMUL_src(m2) forbids vd
+                         * overlapping the upper register (vs+1) of vs2 (vd == vs is legal). */
+                        uint32_t tmp = (vs != 30u) ? 30u : 0u;
+                        fprintf(out, "\tvnsrl.wi %s, %s, 0\n", vec_name_raw(tmp), vec_name_raw(vs));
+                        fprintf(out, "\tvmv1r.v %s, %s\n", vec_name_raw(vd), vec_name_raw(tmp));
+                    } else {
+                        fprintf(out, "\tvnsrl.wi %s, %s, 0\n", vec_name_raw(vd), vec_name_raw(vs));
+                    }
                     return;
                 }
                 case PIR_VCVT_SITOFP_W2S:
@@ -1511,6 +1540,159 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
     }
 }
 
+static void rv64_vstate_step_inst_ex(const MFunc *mf, const MInst *ins, Rv64VState *st) {
+    switch ((unsigned)ins->op) {
+        case MI_VEC_FMA:
+        case MI_VEC_ADD:  case MI_VEC_SUB:  case MI_VEC_MUL:  case MI_VEC_NEG:
+        case MI_VEC_SHL:  case MI_VEC_SHR:  case MI_VEC_SAR:
+        case MI_VEC_FADD: case MI_VEC_FSUB: case MI_VEC_FMUL: case MI_VEC_FDIV: {
+            uint32_t vl  = pir_isel_vec_arr_lanes(ins->arr);
+            uint32_t sew = (uint32_t)pir_isel_vec_arr_elem_bytes(ins->arr) * 8u;
+            uint8_t lmul = rv64_is_lmul2_arr(mf, ins->arr, ins->width) ? RV64_LMUL_M2 : RV64_LMUL_M1;
+            (void)rv64_vstate_need_emit(st, vl, sew, lmul, false);
+            return;
+        }
+        case MI_VEC_AND:
+        case MI_VEC_OR:
+        case MI_VEC_XOR: {
+            bool is_m2 = rv64_is_lmul2_arr(mf, ins->arr, ins->width);
+            if (rv64_vec_op_is_imm(ins) || rv64_vec_op_is_vx(ins)) {
+                uint32_t vl  = pir_isel_vec_arr_lanes(ins->arr);
+                uint32_t sew = (uint32_t)pir_isel_vec_arr_elem_bytes(ins->arr) * 8u;
+                (void)rv64_vstate_need_emit(st, vl, sew, is_m2 ? RV64_LMUL_M2 : RV64_LMUL_M1, false);
+            } else if (is_m2) {
+                (void)rv64_vstate_need_emit(st, 8u, 32u, RV64_LMUL_M2, false);
+            } else {
+                uint32_t nb = (ins->width >= 16u) ? (uint32_t)ins->width : 16u;
+                (void)rv64_vstate_need_emit(st, nb, 8u, RV64_LMUL_M1, false);
+            }
+            return;
+        }
+        case MI_VEC_SELECT:
+            if (ins->aux_id >= 1u && ins->aux_id <= 5u) {
+                uint32_t vl  = pir_isel_vec_arr_lanes(ins->arr);
+                uint32_t eb  = pir_isel_vec_arr_elem_bytes(ins->arr);
+                uint32_t sew = eb * 8u;
+                uint8_t lmul = rv64_is_lmul2_arr(mf, ins->arr, ins->width) ? RV64_LMUL_M2
+                             : (eb * vl == 8u) ? RV64_LMUL_MF2 : RV64_LMUL_M1;
+                (void)rv64_vstate_need_emit(st, vl, sew, lmul, false);
+            } else {
+                rv64_vstate_reset(st);
+            }
+            return;
+        case MI_VEC_CVT: {
+            PirVecCvtKind ck = (PirVecCvtKind)ins->aux_id;
+            uint32_t vl = pir_isel_vec_arr_lanes(ins->arr);
+            if (ck == PIR_VCVT_TRUNC_H2B || ck == PIR_VCVT_TRUNC_W2H || ck == PIR_VCVT_TRUNC_D2W) {
+                uint32_t sew = (ck == PIR_VCVT_TRUNC_H2B) ? 8u
+                             : (ck == PIR_VCVT_TRUNC_W2H) ? 16u : 32u;
+                bool is_m2_src = (mf && mf->target &&
+                                  mf->target->caps.max_simd_bits == 128u &&
+                                  vl * (sew / 8u) == 16u);
+                (void)rv64_vstate_need_emit(st, vl, sew, is_m2_src ? RV64_LMUL_M1 : RV64_LMUL_MF2, false);
+                return;
+            }
+            if (ck == PIR_VCVT_SEXT_B2H || ck == PIR_VCVT_SEXT_H2W || ck == PIR_VCVT_SEXT_W2D ||
+                ck == PIR_VCVT_ZEXT_B2H || ck == PIR_VCVT_ZEXT_H2W || ck == PIR_VCVT_ZEXT_W2D) {
+                uint32_t sew = (ck == PIR_VCVT_SEXT_B2H || ck == PIR_VCVT_ZEXT_B2H) ? 16u
+                             : (ck == PIR_VCVT_SEXT_H2W || ck == PIR_VCVT_ZEXT_H2W) ? 32u : 64u;
+                uint8_t lmul = rv64_is_lmul2_arr(mf, ins->arr, ins->width) ? RV64_LMUL_M2 : RV64_LMUL_M1;
+                (void)rv64_vstate_need_emit(st, vl, sew, lmul, false);
+                return;
+            }
+            rv64_vstate_step_inst(mf, ins, st);
+            return;
+        }
+        default:
+            rv64_vstate_step_inst(mf, ins, st);
+            return;
+    }
+}
+
+static Rv64VState *rv64_vstate_compute_entry_ex(const MFunc *mf, const uint32_t *blk_redir) {
+    uint32_t nb = mf->blocks.len;
+    if (nb == 0u) return NULL;
+    Rv64VState *in_st      = (Rv64VState *)calloc(nb, sizeof(Rv64VState));
+    Rv64VState *out_st     = (Rv64VState *)calloc(nb, sizeof(Rv64VState));
+    uint8_t    *in_init    = (uint8_t *)calloc(nb, sizeof(uint8_t));
+    uint8_t    *pinned_bot = (uint8_t *)calloc(nb, sizeof(uint8_t));
+    if (!in_st || !out_st || !in_init || !pinned_bot) abort();
+
+    pinned_bot[0] = 1u;
+    in_init[0]    = 1u;
+    for (uint32_t j = 0u; j < mf->jtables.len; ++j) {
+        const MJTable *jt = &mf->jtables.data[j];
+        if (jt->default_blk < nb) {
+            uint32_t db = blk_redir ? blk_redir[jt->default_blk] : jt->default_blk;
+            if (db < nb) { pinned_bot[db] = 1u; in_init[db] = 1u; }
+        }
+        for (uint32_t e = 0u; e < jt->num_entries; ++e) {
+            uint32_t tb = jt->targets[e];
+            if (tb < nb) {
+                if (blk_redir) tb = blk_redir[tb];
+                if (tb < nb) { pinned_bot[tb] = 1u; in_init[tb] = 1u; }
+            }
+        }
+    }
+
+    for (uint32_t iter = 0u; iter < nb * 2u + 4u; ++iter) {
+        bool changed = false;
+        for (uint32_t b = 0u; b < nb; ++b) {
+            if (!in_init[b]) continue;
+            Rv64VState st = in_st[b];
+            const MBlock *blk = &mf->blocks.data[b];
+            bool fallthrough = true;
+            uint32_t succs[4];
+            uint32_t nsucc = 0u;
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                const MInst *ins = &blk->insts.data[j];
+                rv64_vstate_step_inst_ex(mf, ins, &st);
+                if (ins->op == MI_RV32_J) {
+                    uint32_t tb = ins->ops[0].u.block_id;
+                    if (blk_redir && tb < nb) tb = blk_redir[tb];
+                    if (tb < nb && nsucc < 4u) succs[nsucc++] = tb;
+                    fallthrough = false;
+                } else if (ins->op == MI_RV32_BCC) {
+                    uint32_t tb = ins->ops[3].u.block_id;
+                    if (blk_redir && tb < nb) tb = blk_redir[tb];
+                    if (tb < nb && nsucc < 4u) succs[nsucc++] = tb;
+                } else if (ins->op == MI_RV32_RET || ins->op == MI_RV32_UNIMP ||
+                           ins->op == MI_RV32_SWITCH_TBL) {
+                    fallthrough = false;
+                }
+            }
+            if (fallthrough && b + 1u < nb && nsucc < 4u) {
+                uint32_t fb = blk_redir ? blk_redir[b + 1u] : (b + 1u);
+                if (fb < nb) succs[nsucc++] = fb;
+            }
+            out_st[b] = st;
+            for (uint32_t s = 0u; s < nsucc; ++s) {
+                uint32_t tb = succs[s];
+                if (pinned_bot[tb]) continue;
+                if (!in_init[tb]) {
+                    in_init[tb] = 1u;
+                    in_st[tb]   = st;
+                    changed     = true;
+                } else if (in_st[tb].valid) {
+                    if (!rv64_vstate_eq(&in_st[tb], &st)) {
+                        rv64_vstate_reset(&in_st[tb]);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if (!changed) break;
+    }
+
+    for (uint32_t b = 0u; b < nb; ++b) {
+        if (!in_init[b] || pinned_bot[b]) rv64_vstate_reset(&in_st[b]);
+    }
+    free(out_st);
+    free(in_init);
+    free(pinned_bot);
+    return in_st;
+}
+
 static bool rv64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
     Rv64AsmCtx *ctx = (Rv64AsmCtx *)em->ctx;
     ctx->mod = mod;
@@ -1545,7 +1727,7 @@ static bool rv64_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
     pir_asm_build_blk_redir(mf, MI_RV32_J, &blk_redir, &blk_skip);
     ctx->blk_redir = blk_redir;
 
-    Rv64VState *blk_in_vstate = has_vec ? rv64_vstate_compute_entry(mf, blk_redir) : NULL;
+    Rv64VState *blk_in_vstate = has_vec ? rv64_vstate_compute_entry_ex(mf, blk_redir) : NULL;
     ctx->blk_in_vstate = blk_in_vstate;
     ctx->vstate_blk    = UINT32_MAX;
     rv64_vstate_reset(&ctx->vstate);

@@ -1974,6 +1974,99 @@ static void compute_block_weights(const MFunc *mf, uint32_t *blk_weight) {
         }
     }
 
+    /* Scale down bypassable cold call side-arms inside natural loops that have a
+     * call-free hot iteration cycle (e.g. unlikely edge-case / memmove / error arms
+     * inside hot decompression or VM loops). Keeping call-arm weights 8x colder than
+     * their enclosing call-free cycle stops cold call-setup temps from evicting hot
+     * loop state and unlocks cold-call live-range splitting for hot loop variables. */
+    if (n_rec_loops >= 1u && mf->has_calls) {
+        uint8_t  *c_has_call = (uint8_t *)calloc(nb, sizeof(uint8_t));
+        uint32_t *inner_lp   = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+        if (!c_has_call || !inner_lp) abort();
+        for (uint32_t b = 0u; b < nb; ++b) {
+            inner_lp[b] = UINT32_MAX;
+            if (!reach[b] || wstep[b] == 0u) continue;
+            const MBlock *blk = &mf->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                if (blk->insts.data[j].is_call) {
+                    c_has_call[b] = 1u;
+                    break;
+                }
+            }
+        }
+        for (uint32_t li = 0u; li < n_rec_loops; ++li) {
+            const uint8_t *lbody = &rec_body[(size_t)li * nb];
+            for (uint32_t b = 0u; b < nb; ++b) {
+                if (!lbody[b]) continue;
+                if (inner_lp[b] == UINT32_MAX || rec_size[li] < rec_size[inner_lp[b]]) {
+                    inner_lp[b] = li;
+                }
+            }
+        }
+        for (uint32_t li = 0u; li < n_rec_loops; ++li) {
+            uint32_t h = rec_hdr[li];
+            if (h >= nb || c_has_call[h]) continue;
+            const uint8_t *lbody = &rec_body[(size_t)li * nb];
+            bool any_body_call = false;
+            for (uint32_t u = 0u; u < nb; ++u) {
+                if (lbody[u] && u != h && c_has_call[u]) {
+                    any_body_call = true;
+                    break;
+                }
+            }
+            if (!any_body_call) continue;
+
+            /* 1. Forward reachability from h inside lbody avoiding all call blocks. */
+            memset(byp_fwd, 0, nb);
+            sp = 0u;
+            byp_fwd[h] = 1u;
+            stack[sp++] = h;
+            while (sp > 0u) {
+                uint32_t cur = stack[--sp];
+                const MBlock *cblk = &mf->blocks.data[cur];
+                for (uint32_t si = 0u; si < cblk->succs.len; ++si) {
+                    uint32_t s = cblk->succs.data[si];
+                    if (s < nb && lbody[s] && !c_has_call[s] && !byp_fwd[s]) {
+                        byp_fwd[s] = 1u;
+                        stack[sp++] = s;
+                    }
+                }
+            }
+            /* 2. Backward reachability from call-free latches of h inside lbody. */
+            memset(byp_bwd, 0, nb);
+            sp = 0u;
+            const MBlock *hblk = &mf->blocks.data[h];
+            for (uint32_t pi = 0u; pi < hblk->preds.len; ++pi) {
+                uint32_t l = hblk->preds.data[pi];
+                if (l < nb && lbody[l] && !c_has_call[l] && byp_fwd[l] && !byp_bwd[l]) {
+                    byp_bwd[l] = 1u;
+                    stack[sp++] = l;
+                }
+            }
+            while (sp > 0u) {
+                uint32_t cur = stack[--sp];
+                if (cur == h) continue;
+                const MBlock *cblk = &mf->blocks.data[cur];
+                for (uint32_t pi = 0u; pi < cblk->preds.len; ++pi) {
+                    uint32_t p = cblk->preds.data[pi];
+                    if (p < nb && lbody[p] && !c_has_call[p] && byp_fwd[p] && !byp_bwd[p]) {
+                        byp_bwd[p] = 1u;
+                        stack[sp++] = p;
+                    }
+                }
+            }
+            if (byp_bwd[h]) {
+                for (uint32_t u = 0u; u < nb; ++u) {
+                    if (lbody[u] && u != h && !byp_bwd[u] && inner_lp[u] == li) {
+                        blk_weight[u] = (blk_weight[u] >= 8u) ? (blk_weight[u] >> 3u) : 1u;
+                    }
+                }
+            }
+        }
+        free(c_has_call);
+        free(inner_lp);
+    }
+
     /* Deprioritize small scalar epilogue / remainder loops sibling to a vector
      * SIMD loop at the same nesting level so 1..3-iteration scalar cleanup temps
      * never evict main vector-loop or outer-loop invariants. */
@@ -2093,17 +2186,21 @@ static void compute_intervals(const MFunc *mf, const ArchRegDesc *desc,
     if (!blk_start || !blk_end || !b_use || !b_def || !b_in || !b_out) abort();
 
     bool track_cold = (cold != NULL && cold->enabled && explicit_fixed_ivs != NULL);
-    bool pair_fp_explicit = track_cold && desc->fp_alias_mode == FP_ALIAS_EVEN_PAIR;
+    bool pair_fp_explicit  = track_cold && desc->fp_alias_mode == FP_ALIAS_EVEN_PAIR;
+    bool low16_fp_explicit = track_cold && desc->fp_alias_mode == FP_ALIAS_LOW16 &&
+                             desc->fp_pool != T2_FP_REGS_F32;
     uint64_t *cur_live      = NULL;
     uint8_t  *v_call_cnt    = NULL;
     uint8_t  *v_call_unsafe = NULL;
     uint32_t *v_max_call_bw = NULL;
+    uint64_t *v_call_bw_sum = NULL;
     if (track_cold) {
         cur_live      = (uint64_t *)calloc((size_t)words, sizeof(uint64_t));
         v_call_cnt    = (uint8_t *)calloc((size_t)nv + 1u, sizeof(uint8_t));
         v_call_unsafe = (uint8_t *)calloc((size_t)nv + 1u, sizeof(uint8_t));
         v_max_call_bw = (uint32_t *)calloc((size_t)nv + 1u, sizeof(uint32_t));
-        if (!cur_live || !v_call_cnt || !v_call_unsafe || !v_max_call_bw) abort();
+        v_call_bw_sum = (uint64_t *)calloc((size_t)nv + 1u, sizeof(uint64_t));
+        if (!cur_live || !v_call_cnt || !v_call_unsafe || !v_max_call_bw || !v_call_bw_sum) abort();
     }
 
     /* 1. Assign dense even instruction positions across blocks.
@@ -2288,6 +2385,11 @@ static void compute_intervals(const MFunc *mf, const ArchRegDesc *desc,
                             } else {
                                 if (v_call_cnt[lv] < 255u) v_call_cnt[lv]++;
                                 if (cbw > v_max_call_bw[lv]) v_max_call_bw[lv] = cbw;
+                                if (v_call_bw_sum[lv] <= UINT64_MAX - (uint64_t)cbw) {
+                                    v_call_bw_sum[lv] += (uint64_t)cbw;
+                                } else {
+                                    v_call_bw_sum[lv] = UINT64_MAX;
+                                }
                             }
                         }
                     }
@@ -2303,6 +2405,9 @@ static void compute_intervals(const MFunc *mf, const ArchRegDesc *desc,
                             iv_add_range_desc(&explicit_fixed_ivs[p], pos, end_p);
                             if (pair_fp_explicit && p >= 32u) {
                                 iv_add_range_desc(&explicit_fixed_ivs[p & ~1u], pos, end_p);
+                            }
+                            if (low16_fp_explicit && p >= 48u) {
+                                iv_add_range_desc(&explicit_fixed_ivs[p - 16u], pos, end_p);
                             }
                         }
                         preg_live &= ~(UINT64_C(1) << p);
@@ -2349,6 +2454,9 @@ static void compute_intervals(const MFunc *mf, const ArchRegDesc *desc,
                             if (pair_fp_explicit && p >= 32u) {
                                 iv_add_range_desc(&explicit_fixed_ivs[p & ~1u], def_pos, end_p);
                             }
+                            if (low16_fp_explicit && p >= 48u) {
+                                iv_add_range_desc(&explicit_fixed_ivs[p - 16u], def_pos, end_p);
+                            }
                         }
                         preg_live &= ~(UINT64_C(1) << p);
                     }
@@ -2372,6 +2480,9 @@ static void compute_intervals(const MFunc *mf, const ArchRegDesc *desc,
                             if (pair_fp_explicit && p >= 32u) {
                                 iv_add_range_desc(&explicit_fixed_ivs[p & ~1u], pos - 1u, pos);
                             }
+                            if (low16_fp_explicit && p >= 48u) {
+                                iv_add_range_desc(&explicit_fixed_ivs[p - 16u], pos - 1u, pos);
+                            }
                         }
                         if ((preg_live & (UINT64_C(1) << p)) == 0u) {
                             preg_live |= (UINT64_C(1) << p);
@@ -2392,6 +2503,9 @@ static void compute_intervals(const MFunc *mf, const ArchRegDesc *desc,
                 iv_add_range_desc(&explicit_fixed_ivs[p], bs, end_p);
                 if (pair_fp_explicit && p >= 32u) {
                     iv_add_range_desc(&explicit_fixed_ivs[p & ~1u], bs, end_p);
+                }
+                if (low16_fp_explicit && p >= 48u) {
+                    iv_add_range_desc(&explicit_fixed_ivs[p - 16u], bs, end_p);
                 }
             }
         }
@@ -2429,6 +2543,9 @@ static void compute_intervals(const MFunc *mf, const ArchRegDesc *desc,
                                 if (pair_fp_explicit && fp >= 32u) {
                                     arg_def_pos[fp & ~1u] = pos;
                                 }
+                                if (low16_fp_explicit && fp >= 48u) {
+                                    arg_def_pos[fp - 16u] = pos;
+                                }
                             }
                         }
                     }
@@ -2448,6 +2565,7 @@ static void compute_intervals(const MFunc *mf, const ArchRegDesc *desc,
                         if (p < 64u) {
                             arg_def_pos[p] = 0u;
                             if (pair_fp_explicit && p >= 32u) arg_def_pos[p & ~1u] = 0u;
+                            if (low16_fp_explicit && p >= 48u) arg_def_pos[p - 16u] = 0u;
                         }
                     }
                 }
@@ -2457,6 +2575,7 @@ static void compute_intervals(const MFunc *mf, const ArchRegDesc *desc,
                         if (p < 64u) {
                             arg_def_pos[p] = pos;
                             if (pair_fp_explicit && p >= 32u) arg_def_pos[p & ~1u] = pos;
+                            if (low16_fp_explicit && p >= 48u) arg_def_pos[p - 16u] = pos;
                         }
                     }
                 }
@@ -2475,22 +2594,30 @@ static void compute_intervals(const MFunc *mf, const ArchRegDesc *desc,
                     if (pair_fp_explicit && fp >= 32u) {
                         iv_add_range(&explicit_fixed_ivs[fp & ~1u], v_ivs[v].ranges[r].start, v_ivs[v].ranges[r].end);
                     }
+                    if (low16_fp_explicit && fp >= 48u) {
+                        iv_add_range(&explicit_fixed_ivs[fp - 16u], v_ivs[v].ranges[r].start, v_ivs[v].ranges[r].end);
+                    }
                 }
             }
         }
     }
 
     /* Finalize per-vreg cold-call splitting eligibility and preserve exact b_out sets:
-     * Only allow caller-saved live-range splitting when every crossed call is strictly
-     * cold (bw < 8 and >= 8x colder than max use), so hot loops never pay save/reload. */
+     * Allow caller-saved live-range splitting whenever every crossed call is >= 8x
+     * colder than max use (including bypassable cold call arms inside hot loops and
+     * outer-loop calls relative to inner loops) AND total weighted save/reload cost
+     * around crossed calls is strictly cheaper than spilling v at its uses/defs. */
     if (track_cold) {
         for (uint32_t v = 0u; v < nv; ++v) {
+            uint32_t max_cc = (v_max_call_bw[v] >= 8u) ? 4u : 16u;
             if (mf->vregs.data[v].fixed_preg == MREG_NONE &&
                 !remat_ok[v] &&
                 !v_call_unsafe[v] &&
-                v_call_cnt[v] >= 1u && v_call_cnt[v] <= 8u &&
-                v_max_call_bw[v] > 0u && v_max_call_bw[v] < 8u &&
-                (uint64_t)v_max_call_bw[v] * 8u <= (uint64_t)max_use_bw[v]) {
+                v_call_cnt[v] >= 1u && v_call_cnt[v] <= max_cc &&
+                v_max_call_bw[v] > 0u &&
+                (uint64_t)v_max_call_bw[v] * UINT64_C(8) <= (uint64_t)max_use_bw[v] &&
+                v_call_bw_sum[v] <= (UINT64_MAX >> 1u) &&
+                v_call_bw_sum[v] * UINT64_C(2) < (uint64_t)v_ivs[v].spill_weight) {
                 cold->can_cold_split[v] = 1u;
             }
         }
@@ -2501,6 +2628,7 @@ static void compute_intervals(const MFunc *mf, const ArchRegDesc *desc,
         free(v_call_cnt);
         free(v_call_unsafe);
         free(v_max_call_bw);
+        free(v_call_bw_sum);
     }
 
     free(blk_start);
@@ -4710,6 +4838,8 @@ static bool t2_ra_inst_may_clobber_scratch(const MInst *mi, bool small_gp_frame,
             return mi->op_count >= 2u && mi->ops[1].kind == MOP_SYM &&
                    (mi->ops[1].u.sym.is_tls ||
                     mi->ops[1].u.sym.offset < -32768 || mi->ops[1].u.sym.offset > 32767);
+        case MI_T2_ADJ_SP:
+            return true;
         default:
             return false;
     }
@@ -5774,6 +5904,82 @@ static bool is_ra_scratch_reg(const ArchRegDesc *desc, MPReg r) {
     return false;
 }
 
+static bool arch_copy_preserves_flags(PirArch arch) {
+    return arch == PIR_ARCH_ARM64 || arch == PIR_ARCH_X86_64 || arch == PIR_ARCH_I386 ||
+           arch == PIR_ARCH_RV64  || arch == PIR_ARCH_RV32   || arch == PIR_ARCH_RV32EC ||
+           arch == PIR_ARCH_THUMB2 || arch == PIR_ARCH_ARM32 ||
+           arch == PIR_ARCH_PPC64 || arch == PIR_ARCH_PPC32  ||
+           arch == PIR_ARCH_MIPS64 || arch == PIR_ARCH_MIPS32 ||
+           arch == PIR_ARCH_SPARC64 || arch == PIR_ARCH_LOONGARCH64 ||
+           arch == PIR_ARCH_S390X || arch == PIR_ARCH_XTENSA;
+}
+
+static bool arch_allows_cross_blk_gp_scratch_sc(PirArch arch) {
+    /* Only propagate GP scratch spill-cache entries across clean single-predecessor
+     * edges on architectures whose frame/peephole/encoder passes NEVER assume GP
+     * scratch registers are dead at block exit (excludes ARM64, x86-64/i386,
+     * Thumb-1, m68k, SPARC64, i8086, AVR, and emb16). */
+    return arch == PIR_ARCH_THUMB2 || arch == PIR_ARCH_ARM32 ||
+           arch == PIR_ARCH_RV64   || arch == PIR_ARCH_RV32  ||
+           arch == PIR_ARCH_RV32EC || arch == PIR_ARCH_LOONGARCH64;
+}
+
+static bool minst_has_implicit_reg_touch(const MInst *mi, PirArch arch, MPReg reg) {
+    if (arch != PIR_ARCH_X86_64 && arch != PIR_ARCH_I386) return false;
+    switch ((unsigned)mi->op) {
+        case MI_X64_MUL_1:
+        case MI_X64_IMUL_1:
+        case MI_X64_CQO:
+        case MI_X64_IDIV:
+        case MI_X64_DIV:
+            return reg == X64_RAX || reg == X64_RDX;
+        case MI_X64_SHL_CL:
+        case MI_X64_SHR_CL:
+        case MI_X64_SAR_CL:
+        case MI_X64_ROL_CL:
+        case MI_X64_ROR_CL:
+            return reg == X64_RCX;
+        case MI_X64_ATOMIC_RMW:
+        case MI_X64_ATOMIC_CAS:
+            return true;
+        default:
+            return false;
+    }
+}
+
+typedef struct {
+    bool     valid;
+    uint32_t slot_id;
+    MPReg    reg;
+    uint8_t  width;
+    uint32_t clob_idx;
+} EvictedSpillEntry;
+
+static void record_evicted_sc(EvictedSpillEntry ev[4], uint32_t *ev_next,
+                              const SpillCacheEntry *e, uint32_t clob_idx) {
+    uint32_t tgt = UINT32_MAX;
+    for (uint32_t q = 0u; q < 4u; ++q) {
+        if (ev[q].valid && ev[q].slot_id == e->slot_id) {
+            tgt = q;
+            break;
+        }
+    }
+    if (tgt == UINT32_MAX) {
+        for (uint32_t q = 0u; q < 4u; ++q) {
+            if (!ev[q].valid) { tgt = q; break; }
+        }
+    }
+    if (tgt == UINT32_MAX) {
+        tgt = *ev_next;
+        *ev_next = (*ev_next + 1u) & 3u;
+    }
+    ev[tgt].valid    = true;
+    ev[tgt].slot_id  = e->slot_id;
+    ev[tgt].reg      = e->reg;
+    ev[tgt].width    = e->width;
+    ev[tgt].clob_idx = clob_idx;
+}
+
 static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                            const LiveInterval *v_ivs,
                            const uint8_t *remat_ok, const MInst *remat_inst,
@@ -5879,6 +6085,9 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
         }
     }
 
+    bool allow_pred_gp_scratch_sc = enable_pred_sc && mf->target != NULL &&
+                                    arch_allows_cross_blk_gp_scratch_sc(mf->target->arch);
+
     for (uint32_t b = 0u; b < nb; ++b) {
         MBlock *blk = &mf->blocks.data[b];
         MInstVec out = {0};
@@ -5902,6 +6111,22 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
         }
         int32_t  gp_sc_slot[3]  = { -1, -1, -1 };
         uint8_t  gp_sc_width[3] = { 0u, 0u, 0u };
+        if (allow_pred_gp_scratch_sc && blk_sc_out && pred_cnt[b] == 1u &&
+            sole_pred[b] < b && blk_sc_out_ok[sole_pred[b]]) {
+            uint32_t sp_b = sole_pred[b];
+            uint32_t n_gp_sc = (uint32_t)desc->gp_scratch_count;
+            if (n_gp_sc > 3u) n_gp_sc = 3u;
+            for (uint32_t u = 0u; u < 8u; ++u) {
+                if (!blk_sc_out[sp_b][u].valid || blk_sc_out[sp_b][u].reg >= 32u) continue;
+                for (uint32_t s = 0u; s < n_gp_sc; ++s) {
+                    if (desc->gp_scratch[s] == blk_sc_out[sp_b][u].reg) {
+                        gp_sc_slot[s]  = (int32_t)blk_sc_out[sp_b][u].slot_id;
+                        gp_sc_width[s] = blk_sc_out[sp_b][u].width;
+                        break;
+                    }
+                }
+            }
+        }
         uint32_t gp_sc_synced   = 0u;
         uint32_t reload_insert_idx = UINT32_MAX;
         uint32_t reload_loc        = 0u;
@@ -6460,21 +6685,26 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
         if (mf->target && mf->target->arch != PIR_ARCH_UNKNOWN) {
             PirArch fw_arch = mf->target->arch;
             FpAliasMode fp_alias = desc->fp_alias_mode;
+            bool allow_evict_hoist = arch_copy_preserves_flags(fw_arch);
             enum { SC_CAP = 8 };
             uint32_t sc_cap = (uint32_t)SC_CAP;
             SpillCacheEntry sc[SC_CAP];
+            EvictedSpillEntry ev[4];
             struct { bool valid; uint32_t slot_id; uint32_t inst_idx; uint8_t width; } pst[4];
             uint32_t dead_cand[8];
             uint32_t n_dead_cand = 0u;
             memset(sc, 0, sizeof(sc));
+            memset(ev, 0, sizeof(ev));
             memset(pst, 0, sizeof(pst));
             uint32_t pst_next = 0u;
+            uint32_t ev_next  = 0u;
             if (blk_sc_out && pred_cnt[b] == 1u && sole_pred[b] < b &&
                 blk_sc_out_ok[sole_pred[b]]) {
                 uint32_t sp_b = sole_pred[b];
                 for (uint32_t u = 0u; u < sc_cap; ++u) {
                     if (blk_sc_out[sp_b][u].valid &&
-                        !is_ra_scratch_reg(desc, blk_sc_out[sp_b][u].reg)) {
+                        (!is_ra_scratch_reg(desc, blk_sc_out[sp_b][u].reg) ||
+                         (allow_pred_gp_scratch_sc && blk_sc_out[sp_b][u].reg < 32u))) {
                         sc[u]          = blk_sc_out[sp_b][u];
                         sc[u].stamp    = 0u;
                         sc[u].load_idx = UINT32_MAX;
@@ -6519,6 +6749,7 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                         sc[copy_e].stamp = i + 1u;
                         for (uint32_t u = 0u; u < sc_cap; ++u) {
                             if (sc[u].valid && spill_cache_regs_overlap(fp_alias, sc[u].reg, dst)) {
+                                if (allow_evict_hoist) record_evicted_sc(ev, &ev_next, &sc[u], i);
                                 sc[u].valid = false;
                             }
                         }
@@ -6542,6 +6773,132 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                         }
                         continue;
                     }
+                    /* Store/load-to-reload forwarding across a recent clobber of the cached
+                     * source reg R: e.g. `str w0, [sp]; mov w0, #1; ldr w15, [sp]` ->
+                     * `str w0, [sp]; mov w15, w0; mov w0, #1` when dst (w15) is untouched
+                     * across [clob_idx, i). */
+                    if (allow_evict_hoist) {
+                        uint32_t best_ev = UINT32_MAX;
+                        bool dst_is_gp_sc = (dst < 32u && is_ra_scratch_reg(desc, dst));
+                        for (uint32_t eq = 0u; eq < 4u; ++eq) {
+                            if (!ev[eq].valid || ev[eq].slot_id != sid ||
+                                ev[eq].width != mi->width || ev[eq].clob_idx >= i ||
+                                (i - ev[eq].clob_idx) > 6u) {
+                                continue;
+                            }
+                            MPReg esrc = ev[eq].reg;
+                            bool same_rc = ((dst >= 32u && dst < 64u) == (esrc >= 32u && esrc < 64u));
+                            if (!same_rc || spill_cache_regs_overlap(fp_alias, dst, esrc)) continue;
+                            if (best_ev != UINT32_MAX && ev[eq].clob_idx <= ev[best_ev].clob_idx) {
+                                continue;
+                            }
+                            bool ok_hoist = true;
+                            for (uint32_t m = ev[eq].clob_idx; m < i; ++m) {
+                                const MInst *mk = &out.data[m];
+                                if (mk->op == MI_NOP) continue;
+                                if (mk->is_call || mk->is_volatile || mopcode_is_ret(mk->op) ||
+                                    minst_invalidates_spill_cache(mk, fw_arch) ||
+                                    minst_has_implicit_reg_touch(mk, fw_arch, dst)) {
+                                    ok_hoist = false;
+                                    break;
+                                }
+                                if (dst_is_gp_sc) {
+                                    if (minst_clobbers_scratches(mf, desc, mk, mf->target, frame_est,
+                                                                 has_overaligned_slot, t2_small_gp_frame,
+                                                                 t2_small_fp_frame)) {
+                                        ok_hoist = false;
+                                        break;
+                                    }
+                                    if ((mk->op == MI_LOAD_SLOT || mk->op == MI_STORE_SLOT) &&
+                                        mk->op_count >= 2u && mk->ops[0].kind == MOP_PREG) {
+                                        bool mk_fp = (mk->ops[0].u.preg >= 32u && mk->ops[0].u.preg < 64u);
+                                        if (!slot_access_is_direct(mf, desc, frame_est,
+                                                                   has_overaligned_slot, mk_fp, mk->width)) {
+                                            ok_hoist = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                for (uint8_t oi = 0u; oi < mk->op_count; ++oi) {
+                                    MOperandKind okind = mk->ops[oi].kind;
+                                    if (okind == MOP_BLOCK || okind == MOP_JTABLE) {
+                                        ok_hoist = false;
+                                        break;
+                                    }
+                                    if (okind == MOP_SLOT && mk->op == MI_STORE_SLOT &&
+                                        mk->ops[oi].u.slot_id == sid) {
+                                        ok_hoist = false;
+                                        break;
+                                    }
+                                    if (okind == MOP_PREG &&
+                                        spill_cache_regs_overlap(fp_alias, mk->ops[oi].u.preg, dst)) {
+                                        ok_hoist = false;
+                                        break;
+                                    }
+                                }
+                                if (!ok_hoist) break;
+                            }
+                            if (ok_hoist) best_ev = eq;
+                        }
+                        if (best_ev != UINT32_MAX) {
+                            uint32_t cidx = ev[best_ev].clob_idx;
+                            MPReg    esrc = ev[best_ev].reg;
+                            uint8_t  hw   = mi->width;
+                            uint32_t hloc = mi->loc_idx;
+                            memmove(&out.data[cidx + 1u], &out.data[cidx],
+                                    (size_t)(i - cidx) * sizeof(MInst));
+                            out.data[cidx] = minst_make_2(MI_COPY, hw, hloc,
+                                mop_preg_def(dst), mop_preg_use(esrc));
+                            for (uint32_t p = 0u; p < 4u; ++p) {
+                                if (pst[p].valid && pst[p].inst_idx >= cidx && pst[p].inst_idx < i) {
+                                    pst[p].inst_idx++;
+                                }
+                            }
+                            for (uint32_t u = 0u; u < sc_cap; ++u) {
+                                if (sc[u].valid && sc[u].load_idx != UINT32_MAX &&
+                                    sc[u].load_idx >= cidx && sc[u].load_idx < i) {
+                                    sc[u].load_idx++;
+                                }
+                            }
+                            for (uint32_t dc = 0u; dc < n_dead_cand; ++dc) {
+                                if (dead_cand[dc] >= cidx && dead_cand[dc] < i) {
+                                    dead_cand[dc]++;
+                                }
+                            }
+                            ev[best_ev].valid = false;
+                            for (uint32_t eq = 0u; eq < 4u; ++eq) {
+                                if (!ev[eq].valid) continue;
+                                if (spill_cache_regs_overlap(fp_alias, ev[eq].reg, dst)) {
+                                    ev[eq].valid = false;
+                                } else if (ev[eq].clob_idx >= cidx && ev[eq].clob_idx < i) {
+                                    ev[eq].clob_idx++;
+                                }
+                            }
+                            if (track_cs) record_callee_saved_use(mf, desc, dst);
+                            for (uint32_t u = 0u; u < sc_cap; ++u) {
+                                if (sc[u].valid && spill_cache_regs_overlap(fp_alias, sc[u].reg, dst)) {
+                                    sc[u].valid = false;
+                                }
+                            }
+                            uint32_t htgt = UINT32_MAX;
+                            for (uint32_t u = 0u; u < sc_cap; ++u) {
+                                if (!sc[u].valid) { htgt = u; break; }
+                            }
+                            if (htgt == UINT32_MAX) {
+                                htgt = 0u;
+                                for (uint32_t u = 1u; u < sc_cap; ++u) {
+                                    if (sc[u].stamp < sc[htgt].stamp) htgt = u;
+                                }
+                            }
+                            sc[htgt].valid    = true;
+                            sc[htgt].slot_id  = sid;
+                            sc[htgt].reg      = dst;
+                            sc[htgt].width    = hw;
+                            sc[htgt].stamp    = i + 1u;
+                            sc[htgt].load_idx = UINT32_MAX;
+                            continue;
+                        }
+                    }
                     if (track_cs) record_callee_saved_use(mf, desc, dst);
                     for (uint32_t p = 0u; p < 4u; ++p) {
                         if (pst[p].valid && pst[p].slot_id == sid) pst[p].valid = false;
@@ -6555,6 +6912,7 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                              (!safe_ld &&
                               (sc[u].reg == GP_SCRATCH[0] || sc[u].reg == GP_SCRATCH[1] ||
                                sc[u].reg == GP_SCRATCH[2])))) {
+                            if (allow_evict_hoist) record_evicted_sc(ev, &ev_next, &sc[u], i);
                             sc[u].valid = false;
                         }
                     }
@@ -6632,6 +6990,9 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                     pst[ptgt].slot_id  = sid;
                     pst[ptgt].inst_idx = i;
                     pst[ptgt].width    = mi->width;
+                    for (uint32_t eq = 0u; eq < 4u; ++eq) {
+                        if (ev[eq].valid && ev[eq].slot_id == sid) ev[eq].valid = false;
+                    }
 
                     bool src_is_fp = (src >= 32u && src < 64u);
                     bool safe_st = slot_access_is_direct(mf, desc, frame_est,
@@ -6683,6 +7044,9 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                             for (uint32_t u = 0u; u < sc_cap; ++u) {
                                 if (sc[u].valid && sc[u].slot_id == rsid) sc[u].valid = false;
                             }
+                            for (uint32_t eq = 0u; eq < 4u; ++eq) {
+                                if (ev[eq].valid && ev[eq].slot_id == rsid) ev[eq].valid = false;
+                            }
                         }
                     } else if (mi->ops[k].kind == MOP_BLOCK || mi->ops[k].kind == MOP_JTABLE) {
                         has_cf_op = true;
@@ -6704,6 +7068,10 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                 }
                 if (mi->is_call || has_cf_op || inv_sc) {
                     for (uint32_t p = 0u; p < 4u; ++p) pst[p].valid = false;
+                    for (uint32_t eq = 0u; eq < 4u; ++eq) ev[eq].valid = false;
+                }
+                if (mopcode_is_ret(mi->op)) {
+                    for (uint32_t eq = 0u; eq < 4u; ++eq) ev[eq].valid = false;
                 }
                 if (inv_sc) {
                     for (uint32_t u = 0u; u < sc_cap; ++u) sc[u].valid = false;
@@ -6714,6 +7082,7 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                         if (sc[u].valid &&
                             (sc[u].reg == GP_SCRATCH[0] || sc[u].reg == GP_SCRATCH[1] ||
                              sc[u].reg == GP_SCRATCH[2])) {
+                            if (allow_evict_hoist) record_evicted_sc(ev, &ev_next, &sc[u], i);
                             sc[u].valid = false;
                         }
                     }
@@ -6737,6 +7106,7 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                     uint32_t src_sid = (src_e != UINT32_MAX) ? sc[src_e].slot_id : 0u;
                     for (uint32_t u = 0u; u < sc_cap; ++u) {
                         if (sc[u].valid && spill_cache_regs_overlap(fp_alias, sc[u].reg, cdst)) {
+                            if (allow_evict_hoist) record_evicted_sc(ev, &ev_next, &sc[u], i);
                             sc[u].valid = false;
                         }
                     }
@@ -6767,6 +7137,7 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                         MPReg dp = mi->ops[k].u.preg;
                         for (uint32_t u = 0u; u < sc_cap; ++u) {
                             if (sc[u].valid && spill_cache_regs_overlap(fp_alias, sc[u].reg, dp)) {
+                                if (allow_evict_hoist) record_evicted_sc(ev, &ev_next, &sc[u], i);
                                 sc[u].valid = false;
                             }
                         }
@@ -6831,7 +7202,9 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
             }
             if (blk_sc_out && clean_exit) {
                 for (uint32_t u = 0u; u < sc_cap; ++u) {
-                    if (sc[u].valid && !is_ra_scratch_reg(desc, sc[u].reg)) {
+                    if (sc[u].valid &&
+                        (!is_ra_scratch_reg(desc, sc[u].reg) ||
+                         (allow_pred_gp_scratch_sc && sc[u].reg < 32u))) {
                         blk_sc_out[b][u] = sc[u];
                     }
                 }

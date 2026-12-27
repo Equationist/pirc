@@ -5013,30 +5013,96 @@ static bool try_match_funnel_or(const PirFunction *fn, const uint32_t *val_uses,
     return true;
 }
 
-static bool x64_minst_preserves_cf(const MInst *ins) {
+static bool x64_minst_preserves_flags(const MInst *ins) {
     switch ((unsigned)ins->op) {
         case MI_NOP: case MI_COPY:
-        case MI_FRAME_ADDR: case MI_LOAD_SLOT: case MI_STORE_SLOT:
-        case MI_LOAD_INARG: case MI_STORE_OUTARG:
         case MI_X64_MOV_RR: case MI_X64_MOVSX: case MI_X64_MOVZX:
         case MI_X64_MOV_RM: case MI_X64_MOV_RM_IDX:
         case MI_X64_MOV_MR: case MI_X64_MOV_MR_IDX:
         case MI_X64_MOVBE_RM: case MI_X64_MOVBE_RM_IDX:
         case MI_X64_MOVBE_MR: case MI_X64_MOVBE_MR_IDX:
         case MI_X64_MOV_MI: case MI_X64_MOV_MI_IDX:
+        case MI_X64_LEA: case MI_X64_LEA_IDX: case MI_X64_SYM_ADDR:
         case MI_X64_SETCC: case MI_X64_CMOVCC:
+        case MI_X64_BSWAP: case MI_X64_NOT:
         case MI_X64_MULX: case MI_X64_SHLX: case MI_X64_SHRX:
         case MI_X64_SARX: case MI_X64_RORX:
+        case MI_X64_MOVX_RR: case MI_X64_MOVX_RI:
+        case MI_X64_MOVX_RM: case MI_X64_MOVX_RM_IDX:
+        case MI_X64_MOVX_MR: case MI_X64_MOVX_MR_IDX:
+        case MI_X64_MOV_G2X: case MI_X64_MOV_X2G:
+        case MI_X64_ANDPS: case MI_X64_XORPS:
+        case MI_X64_ADDSS: case MI_X64_ADDSD: case MI_X64_SUBSS: case MI_X64_SUBSD:
+        case MI_X64_MULSS: case MI_X64_MULSD: case MI_X64_DIVSS: case MI_X64_DIVSD:
+        case MI_X64_SQRTSS: case MI_X64_SQRTSD:
         case MI_X64_ROUNDSS: case MI_X64_ROUNDSD:
-        case MI_X64_VPOPCNT:
+        case MI_X64_CVTSS2SD: case MI_X64_CVTSD2SS:
+        case MI_X64_CVTSI2SS: case MI_X64_CVTSI2SD:
+        case MI_X64_CVTTSS2SI: case MI_X64_CVTTSD2SI:
+        case MI_X64_PADDB: case MI_X64_PADDW: case MI_X64_PADDD: case MI_X64_PADDQ:
+        case MI_X64_PSUBB: case MI_X64_PSUBW: case MI_X64_PSUBD: case MI_X64_PSUBQ:
+        case MI_X64_PSUBUSB: case MI_X64_PSUBUSW:
+        case MI_X64_PMULLW: case MI_X64_PMULHW: case MI_X64_PMULHUW: case MI_X64_PMADDWD:
+        case MI_X64_VPMULLD: case MI_X64_VPMULLQ:
+        case MI_X64_VPBROADCAST: case MI_X64_VPOPCNT:
+        case MI_X64_VFMADD213: case MI_X64_VFMADD213_RM: case MI_X64_VFMADD213_RM_IDX:
+        case MI_X64_VPSLLV: case MI_X64_VPSRLV: case MI_X64_VPSRAV:
+        case MI_X64_PAND: case MI_X64_POR: case MI_X64_PXOR: case MI_X64_PANDN:
+        case MI_X64_ADDPS: case MI_X64_ADDPD: case MI_X64_SUBPS: case MI_X64_SUBPD:
+        case MI_X64_MULPS: case MI_X64_MULPD: case MI_X64_DIVPS: case MI_X64_DIVPD:
+        case MI_X64_PCMPEQB: case MI_X64_PCMPEQW: case MI_X64_PCMPEQD: case MI_X64_PCMPEQQ:
+        case MI_X64_PCMPGTB: case MI_X64_PCMPGTW: case MI_X64_PCMPGTD: case MI_X64_PCMPGTQ:
+        case MI_X64_CMPPS: case MI_X64_CMPPD: case MI_X64_VPCMP_MASK:
+        case MI_X64_PSHUFD: case MI_X64_SHUFPS: case MI_X64_UNPCKLPS: case MI_X64_UNPCKHPS:
+        case MI_X64_VPSHUFLW: case MI_X64_VPSHUFHW:
+        case MI_X64_VPMOVX: case MI_X64_VPMOV_TRUNC:
+        case MI_X64_PACKSSWB: case MI_X64_PACKSSDW:
+        case MI_X64_VPERM2I128: case MI_X64_VPERMQ: case MI_X64_VSHUFI64X2:
+        case MI_X64_PUNPCKLBW: case MI_X64_PUNPCKLWD: case MI_X64_PUNPCKHWD:
+        case MI_X64_PUNPCKLDQ: case MI_X64_PUNPCKLQDQ: case MI_X64_PUNPCKHQDQ:
+        case MI_X64_CVTDQ2PS: case MI_X64_CVTTPS2DQ:
+        case MI_X64_PMAXUB: case MI_X64_PMINUB:
+        case MI_X64_PMAXUW: case MI_X64_PMINUW:
+        case MI_X64_PMAXUD: case MI_X64_PMINUD:
+        case MI_X64_PMINSB: case MI_X64_PMAXSB:
+        case MI_X64_PMINSW: case MI_X64_PMAXSW:
+        case MI_X64_PMINSD: case MI_X64_PMAXSD:
+        case MI_X64_MINPS:  case MI_X64_MAXPS:
+        case MI_X64_MINPD:  case MI_X64_MAXPD:
+        case MI_X64_PBLENDVB:
         case MI_X64_VEXTRACTI128: case MI_X64_VINSERTI128:
         case MI_X64_VPINSR: case MI_X64_VPBLENDD:
+        case MI_X64_PSLLW_I: case MI_X64_PSLLD_I: case MI_X64_PSLLQ_I:
+        case MI_X64_PSRLW_I: case MI_X64_PSRLD_I: case MI_X64_PSRLQ_I:
+        case MI_X64_PSRAW_I: case MI_X64_PSRAD_I:
             return true;
+        case MI_FRAME_ADDR: case MI_LOAD_SLOT: case MI_STORE_SLOT:
+            return ins->op_count < 3u ||
+                   (ins->ops[2].kind == MOP_IMM &&
+                    ins->ops[2].u.imm >= -1048576 && ins->ops[2].u.imm <= 1048576);
+        case MI_LOAD_INARG: case MI_STORE_OUTARG:
+            return ins->op_count < 2u ||
+                   (ins->ops[1].kind == MOP_IMM &&
+                    ins->ops[1].u.imm >= -1048576 && ins->ops[1].u.imm <= 1048576);
         case MI_X64_MOV_RI:
             return ins->aux_id == 0u && ins->ops[1].u.imm != 0;
+        case MI_X64_FP_RM: case MI_X64_FP_RM_IDX:
+            return ins->aux_id != (uint32_t)MI_X64_UCOMISS &&
+                   ins->aux_id != (uint32_t)MI_X64_UCOMISD;
         default:
             return false;
     }
+}
+
+static bool x64_mblk_range_preserves_flags(const MBlock *mb, uint32_t m0, uint32_t m1) {
+    for (uint32_t k = m0; k < m1; ++k) {
+        if (!x64_minst_preserves_flags(&mb->insts.data[k])) return false;
+    }
+    return true;
+}
+
+static bool x64_minst_preserves_cf(const MInst *ins) {
+    return x64_minst_preserves_flags(ins);
 }
 
 /* =========================================================================
@@ -5046,10 +5112,6 @@ static bool x64_minst_preserves_cf(const MInst *ins) {
 static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
     if (c->inst_fused[iid]) return true;
     const PirInst *inst = &c->fn->insts.data[iid];
-    if (inst->op != PIR_OP_SELECT && inst->op != PIR_OP_BR &&
-        inst->op != PIR_OP_DBG_VALUE && inst->op != PIR_OP_DBG_DECLARE) {
-        c->last_flags_cmp_id = PIR_INVALID_ID;
-    }
     uint32_t loc = inst->loc_idx;
     MVReg dst0 = (inst->results[0] != PIR_INVALID_ID) ? c->val_vreg[inst->results[0]] : MVREG_NONE;
     MVReg dst1 = (inst->results[1] != PIR_INVALID_ID) ? c->val_vreg[inst->results[1]] : MVREG_NONE;
@@ -6712,14 +6774,21 @@ static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
             }
             uint8_t w = pir_type_vreg_bytes(inst->ty);
             bool is_fp = (pir_type_rclass(inst->ty) == MREG_CLASS_FP);
+            bool has_vex = pir_x64_use_vex(c->target);
+            bool has_avx512_vl = (c->target->caps.max_simd_bits >= 512u &&
+                                  c->target->caps.has_avx512_vl);
             uint32_t before_mat = c->mf->blocks.data[c->cur_mblk].insts.len;
             MVReg tv = mat_op(c, &inst->operands[1], loc);
             MVReg fv = mat_op(c, &inst->operands[2], loc);
-            bool mat_clean = (c->mf->blocks.data[c->cur_mblk].insts.len == before_mat);
+            bool mat_clean = x64_mblk_range_preserves_flags(
+                &c->mf->blocks.data[c->cur_mblk], before_mat,
+                c->mf->blocks.data[c->cur_mblk].insts.len);
 
-            /* AVX-512VL branchless scalar f32/f64 select: vcmpss/vcmpsd k1 + vmovss/vmovsd {k1}. */
-            if (is_fp && (w == 4u || w == 8u) &&
-                c->target->caps.max_simd_bits >= 512u && c->target->caps.has_avx512_vl &&
+            /* AVX-512VL / AVX branchless scalar f32/f64 select from scalar fcmp:
+             *   - AVX-512VL: vcmpss/vcmpsd k1 + vmovss/vmovsd {k1}
+             *   - AVX / x86-64-v3: vcmpps/vcmppd mask (+ vpshufd if f32->f64)
+             *     + emit_vec_select(16B) (folds post-RA to vpblendvb dst, fv, tv, mask). */
+            if (is_fp && (w == 4u || w == 8u) && (has_avx512_vl || has_vex) &&
                 inst->operands[0].kind == PIR_OPER_VAL) {
                 PirValueId cv = inst->operands[0].u.val;
                 const PirValueDef *vd = &c->fn->values.data[cv];
@@ -6731,24 +6800,40 @@ static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                         (ci->ty.u.scalar == PIR_SCALAR_F32 || ci->ty.u.scalar == PIR_SCALAR_F64) &&
                         x64_avx512_fcmp_pred(ci->op, &fpred)) {
                         uint8_t cmp_w = pir_type_vreg_bytes(ci->ty);
-                        uint32_t cmp_kind = (cmp_w == 4u) ? 8u : 9u;
-                        uint32_t sel_kind = (w == 4u) ? 8u : 9u;
                         MVReg ra = mat_op(c, &ci->operands[0], loc);
                         MVReg rb = mat_op(c, &ci->operands[1], loc);
-                        c->last_flags_cmp_id = PIR_INVALID_ID;
-                        bool comm = should_commute_select(c, inst, cur_pir_blk);
-                        emit_copy(c, dst0, comm ? tv : fv, w, loc);
-                        MInst cm = minst_make_2(MI_X64_VPCMP_MASK, cmp_w, loc,
-                            mop_vreg_use(ra), mop_vreg_use(rb));
-                        cm.aux_id    = cmp_kind;
-                        cm.aux_width = comm ? (uint8_t)(fpred ^ 0x04u) : fpred;
-                        cm.aux_lane2 = 1u; /* compare to k1 only (vcmpss/vcmpsd) */
+                        if (has_avx512_vl) {
+                            uint32_t cmp_kind = (cmp_w == 4u) ? 8u : 9u;
+                            uint32_t sel_kind = (w == 4u) ? 8u : 9u;
+                            bool comm = should_commute_select(c, inst, cur_pir_blk);
+                            emit_copy(c, dst0, comm ? tv : fv, w, loc);
+                            MInst cm = minst_make_2(MI_X64_VPCMP_MASK, cmp_w, loc,
+                                mop_vreg_use(ra), mop_vreg_use(rb));
+                            cm.aux_id    = cmp_kind;
+                            cm.aux_width = comm ? (uint8_t)(fpred ^ 0x04u) : fpred;
+                            cm.aux_lane2 = 1u; /* compare to k1 only (vcmpss/vcmpsd) */
+                            emit(c, cm);
+                            MInst mg = minst_make_2(MI_X64_VPCMP_MASK, w, loc,
+                                mop_vreg_defuse(dst0), mop_vreg_use(comm ? fv : tv));
+                            mg.aux_id    = sel_kind;
+                            mg.aux_lane2 = 2u; /* masked merge dst{k1}, dst, tv (vmovss/vmovsd) */
+                            emit(c, mg);
+                            return true;
+                        }
+                        MVReg mask = new_fp(c, 16u);
+                        MInst cm = minst_make_3((cmp_w == 4u) ? MI_X64_CMPPS : MI_X64_CMPPD,
+                            16u, loc, mop_vreg_def(mask), mop_vreg_use(ra), mop_vreg_use(rb));
+                        cm.aux_width = fpred;
                         emit(c, cm);
-                        MInst mg = minst_make_2(MI_X64_VPCMP_MASK, w, loc,
-                            mop_vreg_defuse(dst0), mop_vreg_use(comm ? fv : tv));
-                        mg.aux_id    = sel_kind;
-                        mg.aux_lane2 = 2u; /* masked merge dst{k1}, dst, tv (vmovss/vmovsd) */
-                        emit(c, mg);
+                        if (cmp_w == 4u && w == 8u) {
+                            MVReg mask64 = new_fp(c, 16u);
+                            MInst sh = minst_make_2(MI_X64_PSHUFD, 16u, loc,
+                                mop_vreg_def(mask64), mop_vreg_use(mask));
+                            sh.aux_width = 0u;
+                            emit(c, sh);
+                            mask = mask64;
+                        }
+                        emit_vec_select(c, dst0, mask, tv, fv, 16u, loc);
                         return true;
                     }
                 }
@@ -6762,7 +6847,7 @@ static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                 const PirValueDef *vd = &c->fn->values.data[cv];
                 if (vd->def_inst != PIR_INVALID_ID && vd->def_block == cur_pir_blk) {
                     const PirInst *ci = &c->fn->insts.data[vd->def_inst];
-                    bool flags_live = mat_clean && !is_fp && (c->last_flags_cmp_id == vd->def_inst);
+                    bool flags_live = mat_clean && (c->last_flags_cmp_id == vd->def_inst);
                     if (flags_live) {
                         sel_cond      = c->last_flags_cond;
                         fused_cmp     = true;
@@ -6791,8 +6876,22 @@ static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
             }
 
             if (is_fp) {
-                /* x86-64 has no scalar FP cmov: branchless bit-mask or tiny branch select! */
                 c->last_flags_cmp_id = PIR_INVALID_ID;
+                if ((w == 4u || w == 8u) && has_vex) {
+                    /* AVX / AVX-512VL branchless integer/general-cond scalar FP select:
+                     * setcc tmp; neg tmp (0 / -1); vmovd/vmovq mask, tmp;
+                     * emit_vec_select(16B) -> post-RA vpblendvb / vpternlogd. */
+                    MVReg m_gp = new_gp(c, w);
+                    MVReg mask = new_fp(c, 16u);
+                    emit(c, minst_make_2(MI_X64_SETCC, 4u, loc,
+                        mop_vreg_def(m_gp), mop_cond(sel_cond)));
+                    emit(c, minst_make_1(MI_X64_NEG, w, loc, mop_vreg_defuse(m_gp)));
+                    emit(c, minst_make_2(MI_X64_MOV_G2X, w, loc,
+                        mop_vreg_def(mask), mop_vreg_use(m_gp)));
+                    emit_vec_select(c, dst0, mask, tv, fv, 16u, loc);
+                    return true;
+                }
+                /* Baseline SSE2 fallback: tiny branch select diamond. */
                 uint32_t t_blk = mfunc_new_block(c->mf, "fsel_t");
                 uint32_t f_blk = mfunc_new_block(c->mf, "fsel_f");
                 uint32_t d_blk = mfunc_new_block(c->mf, "fsel_d");
@@ -8761,6 +8860,7 @@ static void analyze_fusion(X64ISelCtx *c, const PirCfg *cfg) {
     if (!is_fusion_root || !cmp_no_memop || !inst_pos || !cmp_emit_pos ||
         !blk_uses || !fp_sel_uses || !shl_uses) abort();
     bool has_avx512_vl = (c->target->caps.max_simd_bits >= 512u && c->target->caps.has_avx512_vl);
+    bool has_vex_fp_sel = has_avx512_vl || pir_x64_use_vex(c->target);
 
     for (uint32_t ri = 0u; ri < cfg->rpo_len; ++ri) {
         PirBlockId bid = cfg->rpo[ri];
@@ -8823,17 +8923,17 @@ static void analyze_fusion(X64ISelCtx *c, const PirCfg *cfg) {
                         MCond dummy;
                         bool dswap;
                         bool prev_is_fcmp = (prev->op >= PIR_OP_FCMP_OEQ && prev->op <= PIR_OP_FCMP_UGE);
-                        bool avx512_fp_sel = has_avx512_vl && prev_is_fcmp &&
-                                             prev->operand_count == 2u &&
-                                             (prev->ty.u.scalar == PIR_SCALAR_F32 ||
-                                              prev->ty.u.scalar == PIR_SCALAR_F64) &&
-                                             fp_sel_uses[cv] == c->val_uses[cv];
+                        bool vex_fp_sel = has_vex_fp_sel && prev_is_fcmp &&
+                                          prev->operand_count == 2u &&
+                                          (prev->ty.u.scalar == PIR_SCALAR_F32 ||
+                                           prev->ty.u.scalar == PIR_SCALAR_F64) &&
+                                          fp_sel_uses[cv] == c->val_uses[cv];
                         if ((prev->op >= PIR_OP_CMP_EQ && prev->op <= PIR_OP_CMP_GE_U) ||
-                            (prev_is_fcmp && (x64_fcmp_single(prev->op, &dummy, &dswap) || avx512_fp_sel))) {
+                            (prev_is_fcmp && (x64_fcmp_single(prev->op, &dummy, &dswap) || vex_fp_sel))) {
                             c->inst_fused[vd->def_inst] = true;
                             cmp_emit_pos[vd->def_inst]  = j;
                             if (c->val_uses[cv] > 1u ||
-                                (has_avx512_vl && prev_is_fcmp && fp_sel_uses[cv] > 0u)) {
+                                (has_vex_fp_sel && prev_is_fcmp && fp_sel_uses[cv] > 0u)) {
                                 cmp_no_memop[vd->def_inst] = true;
                             }
                             is_fusion_root[iid] = true;
@@ -9048,10 +9148,20 @@ static void analyze_fusion(X64ISelCtx *c, const PirCfg *cfg) {
                 for (uint32_t j = 0u; j < blk->insts.len; ++j) {
                     if (fneg_peels[j] == 0u) continue;
                     PirInstId nid = blk->insts.data[j];
-                    PirValueId rv = fn->insts.data[nid].results[0];
-                    if (rv != PIR_INVALID_ID && rv < fn->values.len &&
-                        fneg_peels[j] == c->val_uses[rv]) {
+                    const PirInst *ni = &fn->insts.data[nid];
+                    PirValueId rv = ni->results[0];
+                    bool elided = (rv != PIR_INVALID_ID && rv < fn->values.len &&
+                                   fneg_peels[j] == c->val_uses[rv]);
+                    if (elided) {
                         c->inst_fused[nid] = true;
+                    }
+                    if (ni->operands[0].kind == PIR_OPER_VAL) {
+                        PirValueId xv = ni->operands[0].u.val;
+                        if (xv < fn->values.len) {
+                            /* Each peeled FMA operand adds a direct use of xv;
+                             * eliding the FNEG itself removes its 1 use of xv. */
+                            c->val_uses[xv] += elided ? (fneg_peels[j] - 1u) : fneg_peels[j];
+                        }
                     }
                 }
                 free(fneg_peels);
@@ -9999,6 +10109,7 @@ bool pir_x64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_
             uint32_t start_mblk = ctx.cur_mblk;
             uint32_t m0 = out_mf->blocks.data[start_mblk].insts.len;
             PirValueId prev_carry = ctx.live_carry_val;
+            PirInstId  prev_flags = ctx.last_flags_cmp_id;
             ok = isel_inst(&ctx, iid, bid);
             if (ok && ((pi->flags & PIR_FLAG_VOLATILE) != 0u ||
                        pi->op == PIR_OP_ATOMIC_LOAD || pi->op == PIR_OP_ATOMIC_STORE)) {
@@ -10006,16 +10117,18 @@ bool pir_x64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_
                 for (uint32_t k = m0; k < mb->insts.len; ++k) mb->insts.data[k].is_volatile = true;
             }
             if (ok && ctx.live_carry_val != PIR_INVALID_ID && ctx.live_carry_val == prev_carry) {
-                if (ctx.cur_mblk != start_mblk) {
+                if (ctx.cur_mblk != start_mblk ||
+                    !x64_mblk_range_preserves_flags(&out_mf->blocks.data[start_mblk], m0,
+                                                    out_mf->blocks.data[start_mblk].insts.len)) {
                     ctx.live_carry_val = PIR_INVALID_ID;
-                } else {
-                    const MBlock *mb = &out_mf->blocks.data[start_mblk];
-                    for (uint32_t k = m0; k < mb->insts.len; ++k) {
-                        if (!x64_minst_preserves_cf(&mb->insts.data[k])) {
-                            ctx.live_carry_val = PIR_INVALID_ID;
-                            break;
-                        }
-                    }
+                }
+            }
+            if (ok && ctx.last_flags_cmp_id != PIR_INVALID_ID &&
+                ctx.last_flags_cmp_id == prev_flags) {
+                if (ctx.cur_mblk != start_mblk ||
+                    !x64_mblk_range_preserves_flags(&out_mf->blocks.data[start_mblk], m0,
+                                                    out_mf->blocks.data[start_mblk].insts.len)) {
+                    ctx.last_flags_cmp_id = PIR_INVALID_ID;
                 }
             }
         }

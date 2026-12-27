@@ -337,7 +337,7 @@ if [ "$CAN_RUN_X64" -eq 1 ]; then
         done
 
         # Live execution of AVX2 + FMA3 + BMI2 (--caps=x86-64-v3) & 256-bit auto-vectorization
-        for pf in tests/hir_exec/42_x64_avx512_fma_bmi2.pir tests/opt/46_loopvec_avx2_avx512_fma.pir tests/opt/opt_phase7d_stencil_vec_and_bitmask.pir tests/opt/opt_phase7d_x64_v3_vex_fma3.pir; do
+        for pf in tests/hir_exec/42_x64_avx512_fma_bmi2.pir tests/opt/46_loopvec_avx2_avx512_fma.pir tests/opt/opt_phase7d_stencil_vec_and_bitmask.pir tests/opt/opt_phase7d_x64_v3_vex_fma3.pir tests/interp_exec/34_x64_fma_fneg_load_fold.pir; do
             pb="$(basename "$pf" .pir)"
             for opt in -O0 -O2 -O3; do
                 "$BIN" --target="$X64_TARGET" --caps=x86-64-v3 "$opt" -c "$pf" -o "$TMP_DIR/${pb}_v3_${opt#-}.o"

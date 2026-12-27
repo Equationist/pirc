@@ -219,10 +219,25 @@ static inline bool pir_x86_is_bcast_fp_op(MOpcode op, uint8_t eb, bool *out_comm
     return false;
 }
 
-static inline bool pir_x86_is_comm_int_vec(MOpcode op) {
-    return op == MI_X64_PADDB || op == MI_X64_PADDW || op == MI_X64_PADDD ||
-           op == MI_X64_PADDQ || op == MI_X64_PAND  || op == MI_X64_POR   ||
+static inline bool pir_x86_is_comm_fp_or_vec(MOpcode op) {
+    return op == MI_X64_ADDSS || op == MI_X64_ADDSD ||
+           op == MI_X64_MULSS || op == MI_X64_MULSD ||
+           op == MI_X64_ADDPS || op == MI_X64_ADDPD ||
+           op == MI_X64_MULPS || op == MI_X64_MULPD ||
+           op == MI_X64_PADDB || op == MI_X64_PADDW ||
+           op == MI_X64_PADDD || op == MI_X64_PADDQ ||
+           op == MI_X64_PAND  || op == MI_X64_POR   ||
            op == MI_X64_PXOR;
+}
+
+/* Convert FMA3 aux_id = (form << 2) | sign when swapping ops[1] and ops[2]:
+ *   form 0 (213: op0*op1 + op2) <-> form 2 (132: op0*op2 + op1)
+ *   form 1 (231: op1*op2 + op0) ->  form 1 (231: op2*op1 + op0). */
+static inline uint32_t pir_x86_fma_swap_s1_s2_aux(uint32_t aux_id) {
+    uint32_t sign = aux_id & 3u;
+    uint32_t form = (aux_id >> 2u) & 3u;
+    uint32_t nform = (form == 0u) ? 2u : (form == 2u) ? 0u : 1u;
+    return (nform << 2u) | sign;
 }
 
 /* Return true iff non-volatile load `ld` (producing `dst_reg`) can legally sink past `mid`. */
@@ -595,27 +610,31 @@ static inline void x86_cisc_fold_block(MBlock *blk, const X86FoldCfg *cfg) {
             } else if (x0_dead && m2->op == MI_X64_VFMADD213 && m2->op_count == 3u &&
                        m2->aux_width == m0->width &&
                        m2->ops[0].kind == MOP_PREG && m2->ops[1].kind == MOP_PREG &&
-                       m2->ops[2].kind == MOP_PREG &&
-                       m2->ops[2].u.preg == x1 && m2->ops[0].u.preg != x1 &&
-                       m2->ops[1].u.preg != x1 &&
-                       pir_x86_xmm_dead_after_in_blk(insts, len, j + 2u, x1, cfg)) {
-                MInst fm = is_idx
-                    ? minst_make_5(MI_X64_VFMADD213_RM_IDX, m2->width, m2->loc_idx,
-                        m2->ops[0], m2->ops[1], m0->ops[1], m0->ops[2], m0->ops[3])
-                    : minst_make_4(MI_X64_VFMADD213_RM, m2->width, m2->loc_idx,
-                        m2->ops[0], m2->ops[1], m0->ops[1], m0->ops[2]);
-                fm.aux_id    = m2->aux_id;
-                fm.aux_width = m2->aux_width;
-                fm.aux_lane2 = (uint8_t)(0x80u | (is_idx ? (m0->aux_width & 3u) : 0u));
-                *m0 = fm;
-                m1->op = MI_NOP; m1->op_count = 0u;
-                m2->op = MI_NOP; m2->op_count = 0u;
-                j += 2u;
-                continue;
+                       m2->ops[2].kind == MOP_PREG && m2->ops[0].u.preg != x1) {
+                bool match_s2 = (m2->ops[2].u.preg == x1 && m2->ops[1].u.preg != x1);
+                bool match_s1 = (!match_s2 && m2->ops[1].u.preg == x1 && m2->ops[2].u.preg != x1);
+                if ((match_s2 || match_s1) &&
+                    pir_x86_xmm_dead_after_in_blk(insts, len, j + 2u, x1, cfg)) {
+                    MOperand src1_op = match_s2 ? m2->ops[1] : m2->ops[2];
+                    MInst fm = is_idx
+                        ? minst_make_5(MI_X64_VFMADD213_RM_IDX, m2->width, m2->loc_idx,
+                            m2->ops[0], src1_op, m0->ops[1], m0->ops[2], m0->ops[3])
+                        : minst_make_4(MI_X64_VFMADD213_RM, m2->width, m2->loc_idx,
+                            m2->ops[0], src1_op, m0->ops[1], m0->ops[2]);
+                    fm.aux_id    = match_s2 ? m2->aux_id : pir_x86_fma_swap_s1_s2_aux(m2->aux_id);
+                    fm.aux_width = m2->aux_width;
+                    fm.aux_lane2 = (uint8_t)(0x80u | (is_idx ? (m0->aux_width & 3u) : 0u));
+                    *m0 = fm;
+                    m1->op = MI_NOP; m1->op_count = 0u;
+                    m2->op = MI_NOP; m2->op_count = 0u;
+                    j += 2u;
+                    continue;
+                }
             }
         }
 
-        bool w_ok = (m0->width == 4u) || (cfg->is_64 && m0->width == 8u);
+        bool w_ok = (m0->width == 4u) ||
+                    (cfg->is_64 && (m0->width == 1u || m0->width == 2u || m0->width == 8u));
         if (m0->op != MI_X64_MOV_RM || !w_ok || m0->is_signed) continue;
         if (m2->op != MI_X64_MOV_MR || m2->width != m0->width) continue;
         if (m0->ops[0].kind != MOP_PREG || m0->ops[2].kind != MOP_IMM) continue;
@@ -638,13 +657,17 @@ static inline void x86_cisc_fold_block(MBlock *blk, const X86FoldCfg *cfg) {
         MOpcode alu_ri = MI_NOP;
         int64_t imm = 0;
         bool is_lea = false;
-        if (r1 == r2 && pir_x86_is_foldable_alu_ri(m1->op) && m1->width == m0->width &&
+        bool narrow_promo = false;
+        if (r1 == r2 && pir_x86_is_foldable_alu_ri(m1->op) &&
+            (m1->width == m0->width || (cfg->is_64 && m0->width <= 2u && m1->width == 4u)) &&
             m1->ops[0].kind == MOP_PREG && m1->ops[0].u.preg == r1 &&
             m1->ops[1].kind == MOP_IMM && (!cfg->is_64 || pir_x86_fits_i32(m1->ops[1].u.imm))) {
             alu_ri = m1->op;
             imm    = m1->ops[1].u.imm;
+            narrow_promo = (m1->width != m0->width);
         } else if (m1->op == MI_X64_LEA && m1->aux_id == 0u &&
-                   (!cfg->is_64 || m1->width == m0->width || (m0->width == 4u && m1->width == 8u)) &&
+                   (!cfg->is_64 || m1->width == m0->width ||
+                    (m0->width <= 4u && (m1->width == 4u || m1->width == 8u))) &&
                    m1->ops[0].kind == MOP_PREG && m1->ops[0].u.preg == r2 &&
                    m1->ops[1].kind == MOP_PREG && m1->ops[1].u.preg == r1 &&
                    m1->ops[2].kind == MOP_IMM && (!cfg->is_64 || pir_x86_fits_i32(m1->ops[2].u.imm))) {
@@ -658,11 +681,13 @@ static inline void x86_cisc_fold_block(MBlock *blk, const X86FoldCfg *cfg) {
             }
         }
         if (alu_ri == MI_NOP) continue;
+        if (m0->width == 1u)      imm = (int64_t)(int8_t)imm;
+        else if (m0->width == 2u) imm = (int64_t)(int16_t)imm;
 
         /* Optional 4->1 refcount fold: mov+lea/alu+mov+test(r2,r2)/cmp(r2,0) -> add/sub [mem], imm
          * when consumers only inspect ZF/SF (je/jne/js/jns). */
         bool fold_m3 = false;
-        if (j + 3u < len) {
+        if (!narrow_promo && j + 3u < len) {
             MInst *m3 = &insts[j + 3u];
             bool is_test_self = (m3->op == MI_X64_TEST_RR && m3->width == m0->width &&
                                  m3->ops[0].kind == MOP_PREG && m3->ops[1].kind == MOP_PREG &&
@@ -679,7 +704,8 @@ static inline void x86_cisc_fold_block(MBlock *blk, const X86FoldCfg *cfg) {
         }
 
         if (!fold_m3) {
-            if (is_lea && !pir_x86_flags_dead_after_in_blk(insts, len, j + 2u, cfg->is_64)) continue;
+            if ((is_lea || narrow_promo) &&
+                !pir_x86_flags_dead_after_in_blk(insts, len, j + 2u, cfg->is_64)) continue;
             if (!pir_x86_gp_dead_after_in_blk(insts, len, j + 2u, r2, cfg)) continue;
             if (r1 != r2 && !pir_x86_gp_dead_after_in_blk(insts, len, j + 2u, r1, cfg)) continue;
         }
@@ -775,28 +801,58 @@ static inline void x86_cisc_fold_block(MBlock *blk, const X86FoldCfg *cfg) {
                 int64_t ldisp = ld->ops[2].u.imm;
                 if (rD != lbase) {
                     bool is_idx_mem = (nx->op == MI_X64_MOV_RM_IDX || nx->op == MI_X64_MOV_MR_IDX ||
+                                       nx->op == MI_X64_MOVBE_RM_IDX || nx->op == MI_X64_MOVBE_MR_IDX ||
                                        nx->op == MI_X64_MOV_MI_IDX || nx->op == MI_X64_MOVX_RM_IDX ||
                                        nx->op == MI_X64_MOVX_MR_IDX || nx->op == MI_X64_ALU_RM_IDX ||
                                        nx->op == MI_X64_CMP_RM_IDX || nx->op == MI_X64_CMP_MI_IDX ||
                                        nx->op == MI_X64_TEST_MI_IDX || nx->op == MI_X64_FP_RM_IDX);
                     bool is_bd_mem  = (nx->op == MI_X64_MOV_RM || nx->op == MI_X64_MOV_MR ||
+                                       nx->op == MI_X64_MOVBE_RM || nx->op == MI_X64_MOVBE_MR ||
                                        nx->op == MI_X64_MOV_MI || nx->op == MI_X64_MOVX_RM ||
                                        nx->op == MI_X64_MOVX_MR || nx->op == MI_X64_ALU_RM ||
                                        nx->op == MI_X64_ALU_MI || nx->op == MI_X64_CMP_RM ||
                                        nx->op == MI_X64_CMP_MI || nx->op == MI_X64_TEST_MI ||
                                        nx->op == MI_X64_FP_RM || nx->op == MI_X64_LEA);
+                    bool is_3op_fp_bd  = (nx->op == MI_X64_FP_RM || nx->op == MI_X64_VFMADD213_RM);
+                    bool is_3op_fp_idx = (nx->op == MI_X64_FP_RM_IDX || nx->op == MI_X64_VFMADD213_RM_IDX);
+                    if (is_3op_fp_idx && nx->op_count == 5u &&
+                        nx->ops[2].kind == MOP_PREG && nx->ops[2].u.preg == rD &&
+                        nx->ops[3].kind == MOP_PREG && nx->ops[3].u.preg != rD &&
+                        nx->ops[4].kind == MOP_IMM && pir_x86_fits_i32(ldisp + nx->ops[4].u.imm)) {
+                        nx->ops[2] = mop_preg_use(lbase);
+                        nx->ops[4] = mop_imm(ldisp + nx->ops[4].u.imm);
+                        if (pir_x86_gp_dead_after_in_blk(insts, len, j + 1u, rD, cfg)) {
+                            ld->op = MI_NOP; ld->op_count = 0u;
+                        }
+                        changed = true;
+                        j++;
+                        continue;
+                    }
+                    if (is_3op_fp_bd && nx->op_count == 4u &&
+                        nx->ops[2].kind == MOP_PREG && nx->ops[2].u.preg == rD &&
+                        nx->ops[3].kind == MOP_IMM && pir_x86_fits_i32(ldisp + nx->ops[3].u.imm)) {
+                        nx->ops[2] = mop_preg_use(lbase);
+                        nx->ops[3] = mop_imm(ldisp + nx->ops[3].u.imm);
+                        if (pir_x86_gp_dead_after_in_blk(insts, len, j + 1u, rD, cfg)) {
+                            ld->op = MI_NOP; ld->op_count = 0u;
+                        }
+                        changed = true;
+                        j++;
+                        continue;
+                    }
                     if (is_idx_mem && nx->op_count == 4u &&
                         nx->ops[1].kind == MOP_PREG && nx->ops[1].u.preg == rD &&
                         nx->ops[2].kind == MOP_PREG && nx->ops[2].u.preg != rD &&
                         nx->ops[3].kind == MOP_IMM && pir_x86_fits_i32(ldisp + nx->ops[3].u.imm)) {
-                        bool op0_uses_rD = (nx->op == MI_X64_MOV_MR_IDX || nx->op == MI_X64_ALU_RM_IDX ||
-                                            nx->op == MI_X64_CMP_RM_IDX) &&
+                        bool op0_uses_rD = (nx->op == MI_X64_MOV_MR_IDX || nx->op == MI_X64_MOVBE_MR_IDX ||
+                                            nx->op == MI_X64_ALU_RM_IDX || nx->op == MI_X64_CMP_RM_IDX) &&
                                            nx->ops[0].kind == MOP_PREG && nx->ops[0].u.preg == rD;
                         nx->ops[1] = mop_preg_use(lbase);
                         nx->ops[3] = mop_imm(ldisp + nx->ops[3].u.imm);
                         if (!op0_uses_rD &&
-                            ((nx->op == MI_X64_MOV_RM_IDX && nx->ops[0].kind == MOP_PREG &&
-                              nx->ops[0].u.preg == rD && nx->width >= 4u) ||
+                            (((nx->op == MI_X64_MOV_RM_IDX || nx->op == MI_X64_MOVBE_RM_IDX) &&
+                              nx->ops[0].kind == MOP_PREG && nx->ops[0].u.preg == rD &&
+                              nx->width >= 4u) ||
                              pir_x86_gp_dead_after_in_blk(insts, len, j + 1u, rD, cfg))) {
                             ld->op = MI_NOP; ld->op_count = 0u;
                         }
@@ -807,13 +863,14 @@ static inline void x86_cisc_fold_block(MBlock *blk, const X86FoldCfg *cfg) {
                     if (is_bd_mem && nx->op_count == 3u &&
                         nx->ops[1].kind == MOP_PREG && nx->ops[1].u.preg == rD &&
                         nx->ops[2].kind == MOP_IMM && pir_x86_fits_i32(ldisp + nx->ops[2].u.imm)) {
-                        bool op0_uses_rD = (nx->op == MI_X64_MOV_MR || nx->op == MI_X64_ALU_RM ||
-                                            nx->op == MI_X64_CMP_RM) &&
+                        bool op0_uses_rD = (nx->op == MI_X64_MOV_MR || nx->op == MI_X64_MOVBE_MR ||
+                                            nx->op == MI_X64_ALU_RM || nx->op == MI_X64_CMP_RM) &&
                                            nx->ops[0].kind == MOP_PREG && nx->ops[0].u.preg == rD;
                         nx->ops[1] = mop_preg_use(lbase);
                         nx->ops[2] = mop_imm(ldisp + nx->ops[2].u.imm);
                         if (!op0_uses_rD &&
-                            (((nx->op == MI_X64_MOV_RM || nx->op == MI_X64_LEA) &&
+                            (((nx->op == MI_X64_MOV_RM || nx->op == MI_X64_MOVBE_RM ||
+                               nx->op == MI_X64_LEA) &&
                               nx->ops[0].kind == MOP_PREG && nx->ops[0].u.preg == rD &&
                               nx->width >= 4u) ||
                              pir_x86_gp_dead_after_in_blk(insts, len, j + 1u, rD, cfg))) {
@@ -978,8 +1035,10 @@ static inline void x86_cisc_fold_block(MBlock *blk, const X86FoldCfg *cfg) {
                         break;
                     }
 
-                    if ((lw == 4u || (cfg->is_64 && lw == 8u)) && !ld->is_signed) {
+                    if ((lw == 4u || (cfg->is_64 && (lw == 1u || lw == 2u || lw == 8u))) &&
+                        !ld->is_signed) {
                         if (pir_x86_is_foldable_alu_rr(nx->op) && nx->width == lw &&
+                            !(lw == 1u && nx->op == MI_X64_IMUL_RR) &&
                             nx->ops[0].kind == MOP_PREG && nx->ops[1].kind == MOP_PREG &&
                             nx->ops[1].u.preg == r_s && nx->ops[0].u.preg != r_s &&
                             pir_x86_gp_dead_after_in_blk(insts, len, k, r_s, cfg)) {
@@ -996,7 +1055,8 @@ static inline void x86_cisc_fold_block(MBlock *blk, const X86FoldCfg *cfg) {
                             break;
                         }
                         /* (x86-64) MOV_RM + LEA_IDX(dst, dst, r_s, scale=1, disp=0) -> ADD dst, [mem]. */
-                        if (cfg->is_64 && nx->op == MI_X64_LEA_IDX && nx->op_count == 4u &&
+                        if (cfg->is_64 && (lw == 4u || lw == 8u) &&
+                            nx->op == MI_X64_LEA_IDX && nx->op_count == 4u &&
                             nx->width == lw && nx->aux_width == 0u &&
                             nx->ops[0].kind == MOP_PREG && nx->ops[1].kind == MOP_PREG &&
                             nx->ops[2].kind == MOP_PREG && nx->ops[3].kind == MOP_IMM &&
@@ -1036,7 +1096,8 @@ static inline void x86_cisc_fold_block(MBlock *blk, const X86FoldCfg *cfg) {
                             changed = true;
                             break;
                         }
-                        if ((!is_idx || cfg->is_64) && nx->op == MI_X64_CMP_RI && nx->width == lw &&
+                        if ((lw == 4u || (cfg->is_64 && lw == 8u)) &&
+                            (!is_idx || cfg->is_64) && nx->op == MI_X64_CMP_RI && nx->width == lw &&
                             nx->ops[0].kind == MOP_PREG && nx->ops[0].u.preg == r_s &&
                             nx->ops[1].kind == MOP_IMM &&
                             (!cfg->is_64 || pir_x86_fits_i32(nx->ops[1].u.imm)) &&
@@ -1192,7 +1253,7 @@ static inline void x86_cisc_fold_block(MBlock *blk, const X86FoldCfg *cfg) {
                         nx->ops[0].kind == MOP_PREG && nx->ops[1].kind == MOP_PREG &&
                         nx->ops[2].kind == MOP_PREG) {
                         bool match_rhs = (nx->ops[2].u.preg == x_s && nx->ops[1].u.preg != x_s);
-                        bool match_lhs = (!match_rhs && pir_x86_is_comm_int_vec(nx->op) &&
+                        bool match_lhs = (!match_rhs && pir_x86_is_comm_fp_or_vec(nx->op) &&
                                           nx->ops[1].u.preg == x_s && nx->ops[2].u.preg != x_s);
                         if ((match_rhs || match_lhs) &&
                             (nx->ops[0].u.preg == x_s ||
@@ -1214,22 +1275,25 @@ static inline void x86_cisc_fold_block(MBlock *blk, const X86FoldCfg *cfg) {
                     if (cfg->is_64 && nx->op == MI_X64_VFMADD213 && nx->op_count == 3u &&
                         nx->width == ld->width &&
                         nx->ops[0].kind == MOP_PREG && nx->ops[1].kind == MOP_PREG &&
-                        nx->ops[2].kind == MOP_PREG &&
-                        nx->ops[2].u.preg == x_s && nx->ops[0].u.preg != x_s &&
-                        nx->ops[1].u.preg != x_s &&
-                        pir_x86_xmm_dead_after_in_blk(insts, len, k, x_s, cfg)) {
-                        MInst fm = is_idx
-                            ? minst_make_5(MI_X64_VFMADD213_RM_IDX, nx->width, nx->loc_idx,
-                                nx->ops[0], nx->ops[1], ld->ops[1], ld->ops[2], ld->ops[3])
-                            : minst_make_4(MI_X64_VFMADD213_RM, nx->width, nx->loc_idx,
-                                nx->ops[0], nx->ops[1], ld->ops[1], ld->ops[2]);
-                        fm.aux_id    = nx->aux_id;
-                        fm.aux_width = nx->aux_width;
-                        fm.aux_lane2 = is_idx ? ld->aux_width : 0u;
-                        *nx = fm;
-                        ld->op = MI_NOP; ld->op_count = 0u;
-                        changed = true;
-                        break;
+                        nx->ops[2].kind == MOP_PREG && nx->ops[0].u.preg != x_s) {
+                        bool match_s2 = (nx->ops[2].u.preg == x_s && nx->ops[1].u.preg != x_s);
+                        bool match_s1 = (!match_s2 && nx->ops[1].u.preg == x_s && nx->ops[2].u.preg != x_s);
+                        if ((match_s2 || match_s1) &&
+                            pir_x86_xmm_dead_after_in_blk(insts, len, k, x_s, cfg)) {
+                            MOperand src1_op = match_s2 ? nx->ops[1] : nx->ops[2];
+                            MInst fm = is_idx
+                                ? minst_make_5(MI_X64_VFMADD213_RM_IDX, nx->width, nx->loc_idx,
+                                    nx->ops[0], src1_op, ld->ops[1], ld->ops[2], ld->ops[3])
+                                : minst_make_4(MI_X64_VFMADD213_RM, nx->width, nx->loc_idx,
+                                    nx->ops[0], src1_op, ld->ops[1], ld->ops[2]);
+                            fm.aux_id    = match_s2 ? nx->aux_id : pir_x86_fma_swap_s1_s2_aux(nx->aux_id);
+                            fm.aux_width = nx->aux_width;
+                            fm.aux_lane2 = is_idx ? ld->aux_width : 0u;
+                            *nx = fm;
+                            ld->op = MI_NOP; ld->op_count = 0u;
+                            changed = true;
+                            break;
+                        }
                     }
 
                     if (!pir_x86_can_skip_over_for_load(nx, ld, x_s, cfg)) break;

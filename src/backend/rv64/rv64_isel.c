@@ -9602,6 +9602,301 @@ static bool rv64_lmul2_try_fuse_init_loads(MFunc *mf, uint32_t blk_id,
     return true;
 }
 
+static bool rv64_lmul2_is_cf(const MInst *ins) {
+    MOpcode op = ins->op;
+    return ins->is_call || op == MI_RV32_BCC || op == MI_RV32_J ||
+           op == MI_RV32_RET || op == MI_RV32_SWITCH_TBL || op == MI_PCOPY;
+}
+
+static void rv64_lmul2_nop_inst(MInst *ins, uint32_t du_nv,
+                                uint32_t *def_cnt, uint32_t *use_cnt) {
+    if (ins->op == MI_NOP) return;
+    for (uint8_t k = 0u; k < ins->op_count; ++k) {
+        if (ins->ops[k].kind != MOP_VREG || ins->ops[k].u.vreg >= du_nv) continue;
+        MVReg v = ins->ops[k].u.vreg;
+        if (ins->ops[k].is_def && def_cnt[v] > 0u) def_cnt[v]--;
+        if (ins->ops[k].is_use && use_cnt[v] > 0u) use_cnt[v]--;
+    }
+    *ins = minst_make(MI_NOP, 0u, ins->loc_idx);
+}
+
+static void rv64_lmul2_insert_at(MBlock *blk, uint32_t pos,
+                                 const MInst *arr, uint32_t n,
+                                 uint32_t blk_id, uint32_t du_nv,
+                                 uint32_t *def_cnt, uint32_t *use_cnt,
+                                 const uint32_t *def_blk, uint32_t *def_idx) {
+    if (n == 0u) return;
+    MInstVec nv_insts = {0};
+    for (uint32_t k = 0u; k < blk->insts.len; ++k) {
+        if (k == pos) {
+            for (uint32_t j = 0u; j < n; ++j) PIR_VEC_PUSH(&nv_insts, arr[j]);
+        }
+        PIR_VEC_PUSH(&nv_insts, blk->insts.data[k]);
+    }
+    if (pos >= blk->insts.len) {
+        for (uint32_t j = 0u; j < n; ++j) PIR_VEC_PUSH(&nv_insts, arr[j]);
+    }
+    PIR_VEC_FREE(&blk->insts);
+    blk->insts = nv_insts;
+    for (uint32_t v = 0u; v < du_nv; ++v) {
+        if (def_blk[v] == blk_id && def_idx[v] != UINT32_MAX && def_idx[v] >= pos) {
+            def_idx[v] += n;
+        }
+    }
+    for (uint32_t j = 0u; j < n; ++j) {
+        const MInst *ins = &arr[j];
+        for (uint8_t k = 0u; k < ins->op_count; ++k) {
+            if (ins->ops[k].kind != MOP_VREG || ins->ops[k].u.vreg >= du_nv) continue;
+            MVReg v = ins->ops[k].u.vreg;
+            if (ins->ops[k].is_def) def_cnt[v]++;
+            if (ins->ops[k].is_use) use_cnt[v]++;
+        }
+    }
+}
+
+typedef struct {
+    bool     ok;
+    bool     is_zero;
+    bool     remat_imm;
+    int64_t  imm_val;
+    MOperand gp_op;
+} Rv64M2ScalarInfo;
+
+static Rv64M2ScalarInfo rv64_lmul2_extract_splat_scalar(const MFunc *mf, uint32_t du_nv,
+                                                        const uint32_t *def_cnt,
+                                                        const uint32_t *def_blk,
+                                                        const uint32_t *def_idx,
+                                                        MVReg sv) {
+    Rv64M2ScalarInfo r;
+    memset(&r, 0, sizeof(r));
+    sv = rv64_lmul2_follow_copy(mf, def_cnt, def_blk, def_idx, sv);
+    if (sv >= du_nv || def_cnt[sv] != 1u || def_blk[sv] >= mf->blocks.len) return r;
+    const MInst *sins = &mf->blocks.data[def_blk[sv]].insts.data[def_idx[sv]];
+    if (sins->op == MI_VEC_ZERO) {
+        r.ok      = true;
+        r.is_zero = true;
+        return r;
+    }
+    if (sins->op == MI_VEC_SPLAT && sins->arr == MARR_4S && sins->aux_id == 0u &&
+        sins->op_count >= 2u) {
+        MOperand sop = sins->ops[1];
+        if (sop.kind == MOP_PREG && sop.u.preg == RV32_ZERO) {
+            r.ok      = true;
+            r.is_zero = true;
+            return r;
+        }
+        if (sop.kind == MOP_VREG && sop.u.vreg < du_nv &&
+            mf->vregs.data[sop.u.vreg].rclass == MREG_CLASS_GP &&
+            def_cnt[sop.u.vreg] == 1u && def_blk[sop.u.vreg] < mf->blocks.len) {
+            MVReg gv = sop.u.vreg;
+            const MInst *gins = &mf->blocks.data[def_blk[gv]].insts.data[def_idx[gv]];
+            if (gins->op == MI_RV32_LI && gins->op_count >= 2u &&
+                gins->ops[1].kind == MOP_IMM) {
+                int64_t imm = gins->ops[1].u.imm;
+                if (imm == 0) {
+                    r.ok      = true;
+                    r.is_zero = true;
+                    return r;
+                }
+                if (imm >= -2048 && imm <= 2047) {
+                    r.ok        = true;
+                    r.remat_imm = true;
+                    r.imm_val   = imm;
+                    return r;
+                }
+            }
+            r.ok    = true;
+            r.gp_op = mop_vreg_use(gv);
+            return r;
+        }
+    }
+    return r;
+}
+
+static bool rv64_lmul2_is_gp_operand(const MFunc *mf, const MOperand *op) {
+    if (op->kind == MOP_PREG) return !rv32_is_fp_preg(op->u.preg);
+    if (op->kind == MOP_VREG && op->u.vreg < mf->vregs.len) {
+        return mf->vregs.data[op->u.vreg].rclass == MREG_CLASS_GP;
+    }
+    return false;
+}
+
+static bool rv64_lmul2_same_gp_op(const MFunc *mf, const MBlock *blk,
+                                  uint32_t min_u, uint32_t max_u,
+                                  const MOperand *a, const MOperand *b) {
+    if (!rv64_lmul2_is_gp_operand(mf, a) || a->kind != b->kind) return false;
+    if (a->kind == MOP_PREG) {
+        if (a->u.preg != b->u.preg) return false;
+        if (a->u.preg == RV32_ZERO) return true;
+        for (uint32_t k = min_u; k <= max_u; ++k) {
+            const MInst *ins = &blk->insts.data[k];
+            for (uint8_t oi = 0u; oi < ins->op_count; ++oi) {
+                if (ins->ops[oi].kind == MOP_PREG && ins->ops[oi].is_def &&
+                    ins->ops[oi].u.preg == a->u.preg) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    if (a->u.vreg != b->u.vreg) return false;
+    for (uint32_t k = min_u; k <= max_u; ++k) {
+        const MInst *ins = &blk->insts.data[k];
+        for (uint8_t oi = 0u; oi < ins->op_count; ++oi) {
+            if (ins->ops[oi].kind == MOP_VREG && ins->ops[oi].is_def &&
+                ins->ops[oi].u.vreg == a->u.vreg) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool rv64_lmul2_can_fuse_pair_loads(const MFunc *mf, uint32_t blk_id,
+                                           uint32_t du_nv,
+                                           const uint32_t *def_cnt, const uint32_t *use_cnt,
+                                           const uint32_t *def_blk, const uint32_t *def_idx,
+                                           MVReg v_lo, MVReg v_hi,
+                                           uint32_t u_lo, uint32_t u_hi,
+                                           uint32_t *out_ilo, uint32_t *out_ihi) {
+    if (v_lo == v_hi || v_lo >= du_nv || v_hi >= du_nv) return false;
+    if (def_cnt[v_lo] != 1u || def_cnt[v_hi] != 1u) return false;
+    if (use_cnt[v_lo] != 1u || use_cnt[v_hi] != 1u) return false;
+    if (def_blk[v_lo] != blk_id || def_blk[v_hi] != blk_id) return false;
+    uint32_t ilo = def_idx[v_lo];
+    uint32_t ihi = def_idx[v_hi];
+    if (ilo >= u_lo || ihi >= u_hi) return false;
+    const MBlock *blk = &mf->blocks.data[blk_id];
+    const MInst *l0 = &blk->insts.data[ilo];
+    const MInst *l1 = &blk->insts.data[ihi];
+    if (l0->op != MI_VEC_LD || l1->op != MI_VEC_LD ||
+        l0->op_count != 3u || l1->op_count != 3u ||
+        l0->arr != MARR_4S || l1->arr != MARR_4S ||
+        l0->is_volatile || l1->is_volatile) {
+        return false;
+    }
+    if (l0->ops[1].kind != MOP_VREG || l1->ops[1].kind != MOP_VREG ||
+        l0->ops[1].u.vreg != l1->ops[1].u.vreg) return false;
+    if (l0->ops[2].kind != MOP_IMM || l1->ops[2].kind != MOP_IMM) return false;
+    if (l1->ops[2].u.imm != l0->ops[2].u.imm + 16) return false;
+    MVReg base_v = l0->ops[1].u.vreg;
+    uint32_t lo_i = (ilo < ihi) ? ilo : ihi;
+    uint32_t hi_i = (ilo < ihi) ? ihi : ilo;
+    for (uint32_t k = lo_i + 1u; k < hi_i; ++k) {
+        const MInst *mid = &blk->insts.data[k];
+        if (rv64_lmul2_is_cf(mid) ||
+            mid->op == MI_RV32_ST || mid->op == MI_RV32_FST ||
+            mid->op == MI_VEC_ST || mid->op == MI_STORE_SLOT ||
+            mid->op == MI_RV32_ATOMIC_RMW || mid->op == MI_RV32_ATOMIC_CAS ||
+            mid->op == MI_RV32_FENCE) {
+            return false;
+        }
+        for (uint8_t oi = 0u; oi < mid->op_count; ++oi) {
+            if (mid->ops[oi].kind == MOP_VREG && mid->ops[oi].is_def &&
+                mid->ops[oi].u.vreg == base_v) {
+                return false;
+            }
+        }
+    }
+    *out_ilo = ilo;
+    *out_ihi = ihi;
+    return true;
+}
+
+static MVReg rv64_lmul2_fuse_pair_loads(MFunc *mf, MBlock *blk, uint32_t du_nv,
+                                        uint32_t *def_cnt, uint32_t *use_cnt,
+                                        uint32_t ilo, uint32_t ihi) {
+    MVReg base_v   = blk->insts.data[ilo].ops[1].u.vreg;
+    int64_t d0     = blk->insts.data[ilo].ops[2].u.imm;
+    uint32_t loc   = blk->insts.data[ilo].loc_idx;
+    uint32_t lo_i  = (ilo < ihi) ? ilo : ihi;
+    uint32_t hi_i  = (ilo < ihi) ? ihi : ilo;
+    MVReg pair_v   = mfunc_new_vreg(mf, MREG_CLASS_FP, 32u);
+    rv64_lmul2_nop_inst(&blk->insts.data[lo_i], du_nv, def_cnt, use_cnt);
+    rv64_lmul2_nop_inst(&blk->insts.data[hi_i], du_nv, def_cnt, use_cnt);
+    MInst ld = minst_make_3(MI_VEC_LD, 32u, loc,
+                            mop_vreg_def(pair_v), mop_vreg_use(base_v), mop_imm(d0));
+    ld.arr       = MARR_8S;
+    ld.aux_width = 0u;
+    blk->insts.data[lo_i] = ld;
+    if (base_v < du_nv) use_cnt[base_v]++;
+    return pair_v;
+}
+
+static bool rv64_lmul2_op_ready_before(const MOperand *op, uint32_t blk_id,
+                                       uint32_t pos, uint32_t du_nv,
+                                       const uint32_t *def_blk, const uint32_t *def_idx) {
+    if (op->kind != MOP_VREG) return true;
+    MVReg v = op->u.vreg;
+    if (v >= du_nv) return true;
+    if (def_blk[v] != blk_id) return true;
+    return def_idx[v] < pos;
+}
+
+static bool rv64_lmul2_pick_emit_pos(const MBlock *blk, uint32_t blk_id,
+                                     uint32_t min_u, uint32_t max_u,
+                                     MVReg dst_min,
+                                     const MOperand *ex0, const MOperand *ex1,
+                                     uint32_t du_nv,
+                                     const uint32_t *def_blk, const uint32_t *def_idx,
+                                     uint32_t *out_pos) {
+    bool ok_min = true;
+    if (ex0 && !rv64_lmul2_op_ready_before(ex0, blk_id, min_u, du_nv, def_blk, def_idx)) ok_min = false;
+    if (ex1 && !rv64_lmul2_op_ready_before(ex1, blk_id, min_u, du_nv, def_blk, def_idx)) ok_min = false;
+    if (ok_min) {
+        *out_pos = min_u;
+        return true;
+    }
+    for (uint32_t k = min_u + 1u; k < max_u; ++k) {
+        const MInst *mid = &blk->insts.data[k];
+        if (mid->op == MI_NOP) continue;
+        for (uint8_t oi = 0u; oi < mid->op_count; ++oi) {
+            const MOperand *mo = &mid->ops[oi];
+            if (mo->kind != MOP_VREG) continue;
+            if (mo->is_use && mo->u.vreg == dst_min) return false;
+            if (mo->is_def) {
+                if (ex0 && ex0->kind == MOP_VREG && mo->u.vreg == ex0->u.vreg) return false;
+                if (ex1 && ex1->kind == MOP_VREG && mo->u.vreg == ex1->u.vreg) return false;
+            }
+        }
+    }
+    *out_pos = max_u;
+    return true;
+}
+
+static MOperand rv64_lmul2_emit_scalar_gp(MFunc *mf, const Rv64M2ScalarInfo *sc,
+                                          uint32_t loc, MInst *out_buf, uint32_t *n_out) {
+    if (sc->is_zero) return mop_preg_use(RV32_ZERO);
+    if (sc->remat_imm) {
+        MVReg tmp = mfunc_new_vreg(mf, MREG_CLASS_GP, 8u);
+        out_buf[(*n_out)++] = minst_make_2(MI_RV32_LI, 8u, loc,
+                                           mop_vreg_def(tmp), mop_imm(sc->imm_val));
+        return mop_vreg_use(tmp);
+    }
+    return sc->gp_op;
+}
+
+static bool rv64_lmul2_empty_jmp_target(const MBlock *blk, uint32_t *out_tgt) {
+    uint32_t j_cnt = 0u;
+    uint32_t tgt   = UINT32_MAX;
+    for (uint32_t k = 0u; k < blk->insts.len; ++k) {
+        const MInst *ins = &blk->insts.data[k];
+        if (ins->op == MI_NOP) continue;
+        if (ins->op == MI_RV32_J && ins->op_count >= 1u &&
+            ins->ops[0].kind == MOP_BLOCK) {
+            tgt = ins->ops[0].u.block_id;
+            j_cnt++;
+        } else {
+            return false;
+        }
+    }
+    if (j_cnt == 1u) {
+        *out_tgt = tgt;
+        return true;
+    }
+    return false;
+}
+
 static void rv64_opt_rvv_lmul2_wmacc(MFunc *mf) {
     if (!mf->has_vec || !mf->target || mf->target->arch != PIR_ARCH_RV64) return;
     rv64_dedup_block_vec_strides(mf);
@@ -9869,15 +10164,28 @@ static void rv64_opt_rvv_lmul2_wmacc(MFunc *mf) {
                 }
             }
 
-            /* Insert extract_lo & extract_hi at entry of exit_b. */
+            /* Insert extract_lo & extract_hi at entry of exit_b (or its unique successor if
+             * exit_b is an empty jump trampoline, keeping exit_b foldable and exposing the
+             * downstream requantization block to Phase B2). */
             {
-                uint32_t eloc = (eb->insts.len > 0u) ? eb->insts.data[0].loc_idx : taps[ntaps - 1u].loc;
+                MBlock *ext_blk = eb;
+                uint32_t next_b = UINT32_MAX;
+                if (rv64_lmul2_empty_jmp_target(eb, &next_b) &&
+                    next_b < nb && next_b != h && next_b != exit_b &&
+                    mf->blocks.data[next_b].preds.len == 1u &&
+                    mf->blocks.data[next_b].preds.data[0] == exit_b) {
+                    ext_blk = &mf->blocks.data[next_b];
+                }
+                uint32_t eloc = (ext_blk->insts.len > 0u) ? ext_blk->insts.data[0].loc_idx
+                                                          : taps[ntaps - 1u].loc;
                 MInstVec ne = {0};
                 PIR_VEC_PUSH(&ne, rv64_make_m2_extract(fin_lo, phi_pair, false, eloc));
                 PIR_VEC_PUSH(&ne, rv64_make_m2_extract(fin_hi, phi_pair, true,  eloc));
-                for (uint32_t k = 0u; k < eb->insts.len; ++k) PIR_VEC_PUSH(&ne, eb->insts.data[k]);
-                PIR_VEC_FREE(&eb->insts);
-                eb->insts = ne;
+                for (uint32_t k = 0u; k < ext_blk->insts.len; ++k) {
+                    PIR_VEC_PUSH(&ne, ext_blk->insts.data[k]);
+                }
+                PIR_VEC_FREE(&ext_blk->insts);
+                ext_blk->insts = ne;
             }
 
             loop_changed = true;
@@ -10000,8 +10308,774 @@ static void rv64_opt_rvv_lmul2_wmacc(MFunc *mf) {
         (void)blk_dirty;
     }
 
-    /* Phase C: Global dead vslidedown.vi / dead 16B FP copy / dead MI_VEC_ZERO sweep. */
-    for (uint32_t pass = 0u; pass < 2u; ++pass) {
+    /* Phase B2: Downstream LMUL=m2 (MARR_8S) requantization chain folding.
+     * Pushes (extract_lo, extract_hi) pairs forward through matched MARR_4S ops
+     * (FMA, ADD/SUB/MUL/SHL/SHR/SAR/AND/OR/XOR/NEG, SELECT min/max, WMACC vwadd.wv,
+     * paired adjacent loads/stores) and collapses paired TRUNC_W2H + concat into a
+     * single MARR_8H vnsrl.wi with zero vslidedown/vslideup splits. */
+    rv64_lmul2_build_defuse(mf, &def_cnt, &use_cnt, &def_blk, &def_idx, &cap);
+    for (uint32_t b = 0u; b < nb; ++b) {
+        MBlock *blk = &mf->blocks.data[b];
+        if (blk->insts.len < 3u) continue;
+        uint32_t du_nv = mf->vregs.len;
+        for (uint32_t i = 0u; i < blk->insts.len; ++i) {
+            const MInst *e0 = &blk->insts.data[i];
+            if (e0->op != MI_VEC_SHUFFLE || e0->arr != MARR_4S ||
+                e0->aux_id != 3u || e0->aux_width != 1u ||
+                e0->op_count < 2u || e0->ops[0].kind != MOP_VREG ||
+                e0->ops[1].kind != MOP_VREG) {
+                continue;
+            }
+            uint32_t ext_lo_idx = i;
+            uint32_t ext_hi_idx = UINT32_MAX;
+            for (uint32_t j = i + 1u; j < blk->insts.len; ++j) {
+                if (blk->insts.data[j].op == MI_NOP) continue;
+                const MInst *e1 = &blk->insts.data[j];
+                if (e1->op == MI_VEC_SHUFFLE && e1->arr == MARR_4S &&
+                    e1->aux_id == 3u && e1->aux_width == 4u &&
+                    e1->op_count >= 2u && e1->ops[0].kind == MOP_VREG &&
+                    e1->ops[1].kind == MOP_VREG &&
+                    e1->ops[1].u.vreg == e0->ops[1].u.vreg) {
+                    ext_hi_idx = j;
+                }
+                break;
+            }
+            if (ext_hi_idx == UINT32_MAX) continue;
+
+            MVReg cur_pair = blk->insts.data[ext_lo_idx].ops[1].u.vreg;
+            MVReg cur_lo   = blk->insts.data[ext_lo_idx].ops[0].u.vreg;
+            MVReg cur_hi   = blk->insts.data[ext_hi_idx].ops[0].u.vreg;
+            if (cur_lo == cur_hi) continue;
+
+            uint32_t folded_steps = 0u;
+            for (uint32_t step = 0u; step < 32u; ++step) {
+                if (cur_lo >= du_nv || cur_hi >= du_nv) break;
+                if (use_cnt[cur_lo] != 1u || use_cnt[cur_hi] != 1u) break;
+
+                /* Find the unique downstream consumers (u_lo, u_hi) in this block. */
+                uint32_t u_lo = UINT32_MAX, u_hi = UINT32_MAX;
+                for (uint32_t k = ext_hi_idx + 1u; k < blk->insts.len; ++k) {
+                    const MInst *ins = &blk->insts.data[k];
+                    if (ins->op == MI_NOP) continue;
+                    if (rv64_lmul2_is_cf(ins)) break;
+                    for (uint8_t oi = 0u; oi < ins->op_count; ++oi) {
+                        if (ins->ops[oi].kind == MOP_VREG && ins->ops[oi].is_use) {
+                            if (ins->ops[oi].u.vreg == cur_lo && u_lo == UINT32_MAX) u_lo = k;
+                            if (ins->ops[oi].u.vreg == cur_hi && u_hi == UINT32_MAX) u_hi = k;
+                        }
+                    }
+                    if (u_lo != UINT32_MAX && u_hi != UINT32_MAX) break;
+                }
+                if (u_lo == UINT32_MAX || u_hi == UINT32_MAX || u_lo == u_hi) break;
+
+                uint32_t min_u = (u_lo < u_hi) ? u_lo : u_hi;
+                uint32_t max_u = (u_lo < u_hi) ? u_hi : u_lo;
+                const MInst *lo = &blk->insts.data[u_lo];
+                const MInst *hi = &blk->insts.data[u_hi];
+
+                /* Case 1: Terminal narrowing TRUNC_W2H (4S -> 4H) + concat (8H) or adjacent 4H stores. */
+                if (lo->op == MI_VEC_CVT && hi->op == MI_VEC_CVT &&
+                    lo->arr == MARR_4H && hi->arr == MARR_4H &&
+                    lo->aux_id == (uint32_t)PIR_VCVT_TRUNC_W2H &&
+                    hi->aux_id == (uint32_t)PIR_VCVT_TRUNC_W2H &&
+                    lo->op_count >= 2u && hi->op_count >= 2u &&
+                    lo->ops[0].kind == MOP_VREG && hi->ops[0].kind == MOP_VREG &&
+                    lo->ops[1].kind == MOP_VREG && hi->ops[1].kind == MOP_VREG &&
+                    lo->ops[1].u.vreg == cur_lo && hi->ops[1].u.vreg == cur_hi) {
+                    MVReg h_lo = lo->ops[0].u.vreg;
+                    MVReg h_hi = hi->ops[0].u.vreg;
+                    if (h_lo != h_hi && h_lo < du_nv && h_hi < du_nv &&
+                        def_cnt[h_lo] == 1u && def_cnt[h_hi] == 1u) {
+                        /* Subcase 1a: Concatenated into MARR_8H via copy + vslideup.vi 4. */
+                        if (use_cnt[h_lo] == 1u && use_cnt[h_hi] == 2u) {
+                            uint32_t sh_idx = UINT32_MAX;
+                            for (uint32_t k = max_u + 1u; k < blk->insts.len; ++k) {
+                                const MInst *sh = &blk->insts.data[k];
+                                if (sh->op == MI_NOP) continue;
+                                if (rv64_lmul2_is_cf(sh)) break;
+                                if (sh->op == MI_VEC_SHUFFLE && sh->aux_id == 1u &&
+                                    ((sh->arr == MARR_8H && sh->aux_width == 4u) ||
+                                     (sh->arr == MARR_2D && sh->aux_width == 1u)) &&
+                                    sh->op_count >= 3u &&
+                                    sh->ops[0].kind == MOP_VREG && sh->ops[0].is_def && sh->ops[0].is_use &&
+                                    sh->ops[1].kind == MOP_VREG && sh->ops[1].u.vreg == h_hi &&
+                                    sh->ops[2].kind == MOP_VREG && sh->ops[2].u.vreg == h_hi) {
+                                    sh_idx = k;
+                                    break;
+                                }
+                            }
+                            if (sh_idx != UINT32_MAX) {
+                                MVReg h8 = blk->insts.data[sh_idx].ops[0].u.vreg;
+                                uint32_t copy_cat = UINT32_MAX;
+                                MVReg copy_src = MVREG_NONE;
+                                if (h8 < du_nv && def_cnt[h8] == 2u &&
+                                    rv64_lmul2_find_pre_copy(blk, sh_idx, h8, &copy_cat, &copy_src) &&
+                                    copy_src == h_lo) {
+                                    uint32_t sh_loc = blk->insts.data[sh_idx].loc_idx;
+                                    rv64_lmul2_nop_inst(&blk->insts.data[ext_lo_idx], du_nv, def_cnt, use_cnt);
+                                    rv64_lmul2_nop_inst(&blk->insts.data[ext_hi_idx], du_nv, def_cnt, use_cnt);
+                                    rv64_lmul2_nop_inst(&blk->insts.data[u_lo], du_nv, def_cnt, use_cnt);
+                                    rv64_lmul2_nop_inst(&blk->insts.data[u_hi], du_nv, def_cnt, use_cnt);
+                                    rv64_lmul2_nop_inst(&blk->insts.data[copy_cat], du_nv, def_cnt, use_cnt);
+                                    rv64_lmul2_nop_inst(&blk->insts.data[sh_idx], du_nv, def_cnt, use_cnt);
+                                    MInst cv8 = minst_make_2(MI_VEC_CVT, 16u, sh_loc,
+                                                             mop_vreg_def(h8), mop_vreg_use(cur_pair));
+                                    cv8.arr    = MARR_8H;
+                                    cv8.aux_id = (uint32_t)PIR_VCVT_TRUNC_W2H;
+                                    blk->insts.data[sh_idx] = cv8;
+                                    def_cnt[h8]++;
+                                    folded_steps++;
+                                    break;
+                                }
+                            }
+                        }
+                        /* Subcase 1b: Directly stored as two adjacent 8-byte MARR_4H stores. */
+                        if (use_cnt[h_lo] == 1u && use_cnt[h_hi] == 1u) {
+                            uint32_t st_lo = UINT32_MAX, st_hi = UINT32_MAX;
+                            for (uint32_t k = max_u + 1u; k < blk->insts.len; ++k) {
+                                const MInst *st = &blk->insts.data[k];
+                                if (st->op == MI_NOP) continue;
+                                if (rv64_lmul2_is_cf(st)) break;
+                                if (st->op == MI_VEC_ST && st->arr == MARR_4H &&
+                                    st->op_count == 3u && !st->is_volatile &&
+                                    st->ops[0].kind == MOP_VREG) {
+                                    if (st->ops[0].u.vreg == h_lo && st_lo == UINT32_MAX) st_lo = k;
+                                    if (st->ops[0].u.vreg == h_hi && st_hi == UINT32_MAX) st_hi = k;
+                                }
+                            }
+                            if (st_lo != UINT32_MAX && st_hi != UINT32_MAX && st_lo != st_hi) {
+                                const MInst *s0 = &blk->insts.data[st_lo];
+                                const MInst *s1 = &blk->insts.data[st_hi];
+                                if (s0->ops[1].kind == MOP_VREG && s1->ops[1].kind == MOP_VREG &&
+                                    s0->ops[1].u.vreg == s1->ops[1].u.vreg &&
+                                    s0->ops[2].kind == MOP_IMM && s1->ops[2].kind == MOP_IMM &&
+                                    s1->ops[2].u.imm == s0->ops[2].u.imm + 8) {
+                                    MVReg base_v = s0->ops[1].u.vreg;
+                                    uint32_t lo_s = (st_lo < st_hi) ? st_lo : st_hi;
+                                    uint32_t hi_s = (st_lo < st_hi) ? st_hi : st_lo;
+                                    bool mem_ok = true;
+                                    for (uint32_t k = lo_s + 1u; k < hi_s && mem_ok; ++k) {
+                                        const MInst *mid = &blk->insts.data[k];
+                                        if (rv64_lmul2_is_cf(mid) ||
+                                            mid->op == MI_RV32_LD || mid->op == MI_RV32_FLD ||
+                                            mid->op == MI_VEC_LD || mid->op == MI_LOAD_SLOT ||
+                                            mid->op == MI_RV32_ST || mid->op == MI_RV32_FST ||
+                                            mid->op == MI_VEC_ST || mid->op == MI_STORE_SLOT ||
+                                            mid->op == MI_RV32_ATOMIC_RMW || mid->op == MI_RV32_ATOMIC_CAS ||
+                                            mid->op == MI_RV32_FENCE) {
+                                            mem_ok = false;
+                                        }
+                                        for (uint8_t oi = 0u; oi < mid->op_count && mem_ok; ++oi) {
+                                            if (mid->ops[oi].kind == MOP_VREG && mid->ops[oi].is_def &&
+                                                mid->ops[oi].u.vreg == base_v) {
+                                                mem_ok = false;
+                                            }
+                                        }
+                                    }
+                                    if (mem_ok) {
+                                        int64_t d0 = s0->ops[2].u.imm;
+                                        uint32_t sloc = s0->loc_idx;
+                                        MVReg h8 = mfunc_new_vreg(mf, MREG_CLASS_FP, 16u);
+                                        rv64_lmul2_nop_inst(&blk->insts.data[ext_lo_idx], du_nv, def_cnt, use_cnt);
+                                        rv64_lmul2_nop_inst(&blk->insts.data[ext_hi_idx], du_nv, def_cnt, use_cnt);
+                                        rv64_lmul2_nop_inst(&blk->insts.data[u_lo], du_nv, def_cnt, use_cnt);
+                                        rv64_lmul2_nop_inst(&blk->insts.data[u_hi], du_nv, def_cnt, use_cnt);
+                                        rv64_lmul2_nop_inst(&blk->insts.data[st_lo], du_nv, def_cnt, use_cnt);
+                                        rv64_lmul2_nop_inst(&blk->insts.data[st_hi], du_nv, def_cnt, use_cnt);
+                                        MInst cv8 = minst_make_2(MI_VEC_CVT, 16u, sloc,
+                                                                 mop_vreg_def(h8), mop_vreg_use(cur_pair));
+                                        cv8.arr    = MARR_8H;
+                                        cv8.aux_id = (uint32_t)PIR_VCVT_TRUNC_W2H;
+                                        MInst st8 = minst_make_3(MI_VEC_ST, 16u, sloc,
+                                                                 mop_vreg_use(h8), mop_vreg_use(base_v),
+                                                                 mop_imm(d0));
+                                        st8.arr       = MARR_8H;
+                                        st8.aux_width = 2u;
+                                        MInst pair_ins[2] = { cv8, st8 };
+                                        rv64_lmul2_insert_at(blk, hi_s, pair_ins, 2u, b, du_nv,
+                                                             def_cnt, use_cnt, def_blk, def_idx);
+                                        folded_steps++;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+
+                /* Case 2: Terminal paired adjacent 16-byte MARR_4S stores -> single 32-byte MARR_8S store. */
+                if (lo->op == MI_VEC_ST && hi->op == MI_VEC_ST &&
+                    lo->arr == MARR_4S && hi->arr == MARR_4S &&
+                    lo->op_count == 3u && hi->op_count == 3u &&
+                    !lo->is_volatile && !hi->is_volatile &&
+                    lo->ops[0].kind == MOP_VREG && hi->ops[0].kind == MOP_VREG &&
+                    lo->ops[0].u.vreg == cur_lo && hi->ops[0].u.vreg == cur_hi &&
+                    lo->ops[1].kind == MOP_VREG && hi->ops[1].kind == MOP_VREG &&
+                    lo->ops[1].u.vreg == hi->ops[1].u.vreg &&
+                    lo->ops[2].kind == MOP_IMM && hi->ops[2].kind == MOP_IMM &&
+                    hi->ops[2].u.imm == lo->ops[2].u.imm + 16) {
+                    MVReg base_v = lo->ops[1].u.vreg;
+                    bool mem_ok = true;
+                    for (uint32_t k = min_u + 1u; k < max_u && mem_ok; ++k) {
+                        const MInst *mid = &blk->insts.data[k];
+                        if (rv64_lmul2_is_cf(mid) ||
+                            mid->op == MI_RV32_LD || mid->op == MI_RV32_FLD ||
+                            mid->op == MI_VEC_LD || mid->op == MI_LOAD_SLOT ||
+                            mid->op == MI_RV32_ST || mid->op == MI_RV32_FST ||
+                            mid->op == MI_VEC_ST || mid->op == MI_STORE_SLOT ||
+                            mid->op == MI_RV32_ATOMIC_RMW || mid->op == MI_RV32_ATOMIC_CAS ||
+                            mid->op == MI_RV32_FENCE) {
+                            mem_ok = false;
+                        }
+                        for (uint8_t oi = 0u; oi < mid->op_count && mem_ok; ++oi) {
+                            if (mid->ops[oi].kind == MOP_VREG && mid->ops[oi].is_def &&
+                                mid->ops[oi].u.vreg == base_v) {
+                                mem_ok = false;
+                            }
+                        }
+                    }
+                    if (mem_ok) {
+                        int64_t d0    = lo->ops[2].u.imm;
+                        uint32_t sloc = lo->loc_idx;
+                        rv64_lmul2_nop_inst(&blk->insts.data[ext_lo_idx], du_nv, def_cnt, use_cnt);
+                        rv64_lmul2_nop_inst(&blk->insts.data[ext_hi_idx], du_nv, def_cnt, use_cnt);
+                        rv64_lmul2_nop_inst(&blk->insts.data[u_lo], du_nv, def_cnt, use_cnt);
+                        rv64_lmul2_nop_inst(&blk->insts.data[u_hi], du_nv, def_cnt, use_cnt);
+                        MInst st = minst_make_3(MI_VEC_ST, 32u, sloc,
+                                                mop_vreg_use(cur_pair), mop_vreg_use(base_v), mop_imm(d0));
+                        st.arr = MARR_8S;
+                        blk->insts.data[max_u] = st;
+                        if (base_v < du_nv) use_cnt[base_v]++;
+                        folded_steps++;
+                        break;
+                    }
+                    break;
+                }
+
+                /* Case 3: Paired MI_VEC_FMA (vmacc.vv / vmacc.vx) with zero/splat accumulator. */
+                if (lo->op == MI_VEC_FMA && hi->op == MI_VEC_FMA &&
+                    lo->arr == MARR_4S && hi->arr == MARR_4S &&
+                    lo->aux_id == hi->aux_id && (lo->aux_id == 1u || lo->aux_id == 2u) &&
+                    lo->op_count >= 3u && hi->op_count >= 3u &&
+                    lo->ops[0].kind == MOP_VREG && hi->ops[0].kind == MOP_VREG &&
+                    lo->ops[0].is_def && lo->ops[0].is_use &&
+                    hi->ops[0].is_def && hi->ops[0].is_use) {
+                    MVReg dst_lo = lo->ops[0].u.vreg;
+                    MVReg dst_hi = hi->ops[0].u.vreg;
+                    uint32_t copy_lo = UINT32_MAX, copy_hi = UINT32_MAX;
+                    MVReg acc_lo = MVREG_NONE, acc_hi = MVREG_NONE;
+                    if (dst_lo != dst_hi && dst_lo < du_nv && dst_hi < du_nv &&
+                        def_cnt[dst_lo] == 2u && def_cnt[dst_hi] == 2u &&
+                        rv64_lmul2_find_pre_copy(blk, u_lo, dst_lo, &copy_lo, &acc_lo) &&
+                        rv64_lmul2_find_pre_copy(blk, u_hi, dst_hi, &copy_hi, &acc_hi) &&
+                        acc_lo == acc_hi) {
+                        Rv64M2ScalarInfo acc_sc = rv64_lmul2_extract_splat_scalar(
+                            mf, du_nv, def_cnt, def_blk, def_idx, acc_lo);
+                        bool matched_other = false;
+                        bool other_is_ld   = false;
+                        bool other_is_vx   = false;
+                        uint32_t ld_ilo = 0u, ld_ihi = 0u;
+                        MOperand other_gp_op;
+                        Rv64M2ScalarInfo other_sc;
+                        memset(&other_gp_op, 0, sizeof(other_gp_op));
+                        memset(&other_sc, 0, sizeof(other_sc));
+
+                        if (acc_sc.ok && lo->aux_id == 2u) {
+                            if (lo->ops[2].kind == MOP_VREG && hi->ops[2].kind == MOP_VREG &&
+                                lo->ops[2].u.vreg == cur_lo && hi->ops[2].u.vreg == cur_hi &&
+                                rv64_lmul2_same_gp_op(mf, blk, min_u, max_u, &lo->ops[1], &hi->ops[1])) {
+                                matched_other = true;
+                                other_is_vx   = true;
+                                other_gp_op   = lo->ops[1];
+                            }
+                        } else if (acc_sc.ok && lo->aux_id == 1u &&
+                                   lo->ops[1].kind == MOP_VREG && lo->ops[2].kind == MOP_VREG &&
+                                   hi->ops[1].kind == MOP_VREG && hi->ops[2].kind == MOP_VREG) {
+                            MVReg olo = MVREG_NONE, ohi = MVREG_NONE;
+                            if (lo->ops[1].u.vreg == cur_lo) olo = lo->ops[2].u.vreg;
+                            else if (lo->ops[2].u.vreg == cur_lo) olo = lo->ops[1].u.vreg;
+                            if (hi->ops[1].u.vreg == cur_hi) ohi = hi->ops[2].u.vreg;
+                            else if (hi->ops[2].u.vreg == cur_hi) ohi = hi->ops[1].u.vreg;
+                            if (olo != MVREG_NONE && ohi != MVREG_NONE) {
+                                if (rv64_lmul2_can_fuse_pair_loads(mf, b, du_nv, def_cnt, use_cnt,
+                                                                   def_blk, def_idx, olo, ohi,
+                                                                   u_lo, u_hi, &ld_ilo, &ld_ihi)) {
+                                    matched_other = true;
+                                    other_is_ld   = true;
+                                } else if (olo == ohi) {
+                                    other_sc = rv64_lmul2_extract_splat_scalar(
+                                        mf, du_nv, def_cnt, def_blk, def_idx, olo);
+                                    if (other_sc.ok) {
+                                        matched_other = true;
+                                        other_is_vx   = true;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (matched_other) {
+                            const MOperand *ex0 = (!acc_sc.is_zero && !acc_sc.remat_imm) ? &acc_sc.gp_op : NULL;
+                            const MOperand *ex1 = (other_is_vx && !other_sc.ok) ? &other_gp_op
+                                                : (other_is_vx && other_sc.ok && !other_sc.is_zero && !other_sc.remat_imm)
+                                                  ? &other_sc.gp_op : NULL;
+                            MVReg dst_min = (min_u == u_lo) ? dst_lo : dst_hi;
+                            uint32_t emit_pos = 0u;
+                            if (rv64_lmul2_pick_emit_pos(blk, b, min_u, max_u, dst_min,
+                                                         ex0, ex1, du_nv, def_blk, def_idx,
+                                                         &emit_pos)) {
+                                uint32_t floc = lo->loc_idx;
+                                MVReg other_pair = MVREG_NONE;
+                                if (other_is_ld) {
+                                    other_pair = rv64_lmul2_fuse_pair_loads(
+                                        mf, blk, du_nv, def_cnt, use_cnt, ld_ilo, ld_ihi);
+                                }
+                                MVReg next_pair = mfunc_new_vreg(mf, MREG_CLASS_FP, 32u);
+                                MInst emit_buf[6];
+                                uint32_t ne = 0u;
+                                MOperand o_op;
+                                if (other_is_ld) {
+                                    o_op = mop_vreg_use(other_pair);
+                                } else if (other_sc.ok) {
+                                    o_op = rv64_lmul2_emit_scalar_gp(mf, &other_sc, floc, emit_buf, &ne);
+                                } else {
+                                    o_op = other_gp_op;
+                                }
+                                if (acc_sc.is_zero) {
+                                    MInst mul = minst_make_3(MI_VEC_MUL, 32u, floc,
+                                                             mop_vreg_def(next_pair),
+                                                             mop_vreg_use(cur_pair), o_op);
+                                    mul.arr = MARR_8S;
+                                    emit_buf[ne++] = mul;
+                                } else {
+                                    MOperand a_gp = rv64_lmul2_emit_scalar_gp(mf, &acc_sc, floc, emit_buf, &ne);
+                                    MInst sp = minst_make_2(MI_VEC_SPLAT, 32u, floc,
+                                                            mop_vreg_def(next_pair), a_gp);
+                                    sp.arr    = MARR_8S;
+                                    sp.aux_id = 0u;
+                                    emit_buf[ne++] = sp;
+                                    MInst fm = minst_make_3(MI_VEC_FMA, 32u, floc,
+                                                            mop_vreg_defuse(next_pair),
+                                                            o_op, mop_vreg_use(cur_pair));
+                                    fm.arr    = MARR_8S;
+                                    fm.aux_id = other_is_vx ? 2u : 1u;
+                                    emit_buf[ne++] = fm;
+                                }
+                                uint32_t new_ext_lo = emit_pos + ne;
+                                emit_buf[ne++] = rv64_make_m2_extract(dst_lo, next_pair, false, floc);
+                                uint32_t new_ext_hi = emit_pos + ne;
+                                emit_buf[ne++] = rv64_make_m2_extract(dst_hi, next_pair, true,  floc);
+
+                                rv64_lmul2_nop_inst(&blk->insts.data[ext_lo_idx], du_nv, def_cnt, use_cnt);
+                                rv64_lmul2_nop_inst(&blk->insts.data[ext_hi_idx], du_nv, def_cnt, use_cnt);
+                                rv64_lmul2_nop_inst(&blk->insts.data[copy_lo], du_nv, def_cnt, use_cnt);
+                                rv64_lmul2_nop_inst(&blk->insts.data[u_lo], du_nv, def_cnt, use_cnt);
+                                rv64_lmul2_nop_inst(&blk->insts.data[copy_hi], du_nv, def_cnt, use_cnt);
+                                rv64_lmul2_nop_inst(&blk->insts.data[u_hi], du_nv, def_cnt, use_cnt);
+
+                                rv64_lmul2_insert_at(blk, emit_pos, emit_buf, ne, b, du_nv,
+                                                     def_cnt, use_cnt, def_blk, def_idx);
+                                cur_pair   = next_pair;
+                                cur_lo     = dst_lo;
+                                cur_hi     = dst_hi;
+                                ext_lo_idx = new_ext_lo;
+                                ext_hi_idx = new_ext_hi;
+                                folded_steps++;
+                                continue;
+                            }
+                        }
+                    }
+                    break;
+                }
+
+                /* Case 4: Paired MI_VEC_WMACC aux_id==3 (vwadd.wv / vwaddu.wv, e.g. pw_conv residual). */
+                if (lo->op == MI_VEC_WMACC && hi->op == MI_VEC_WMACC &&
+                    lo->arr == MARR_4S && hi->arr == MARR_4S && lo->aux_id == 3u) {
+                    Rv64M2Tap tap;
+                    if (rv64_lmul2_match_pair(mf, blk, def_cnt, def_blk, def_idx, u_lo, u_hi, &tap) &&
+                        tap.aux_id == 3u && tap.in_lo == cur_lo && tap.in_hi == cur_hi) {
+                        MVReg dst_min = (min_u == u_lo) ? tap.out_lo : tap.out_hi;
+                        uint32_t emit_pos = 0u;
+                        if (rv64_lmul2_pick_emit_pos(blk, b, min_u, max_u, dst_min,
+                                                     &tap.w_op1, NULL, du_nv, def_blk, def_idx,
+                                                     &emit_pos)) {
+                            MVReg next_pair = mfunc_new_vreg(mf, MREG_CLASS_FP, 32u);
+                            MInst wa = minst_make_3(MI_VEC_WMACC, 32u, tap.loc,
+                                                    mop_vreg_def(next_pair),
+                                                    tap.w_op1, mop_vreg_use(cur_pair));
+                            wa.arr       = MARR_8S;
+                            wa.aux_id    = 3u;
+                            wa.is_signed = tap.is_signed;
+                            MInst emit_buf[3] = {
+                                wa,
+                                rv64_make_m2_extract(tap.out_lo, next_pair, false, tap.loc),
+                                rv64_make_m2_extract(tap.out_hi, next_pair, true,  tap.loc)
+                            };
+                            rv64_lmul2_nop_inst(&blk->insts.data[ext_lo_idx], du_nv, def_cnt, use_cnt);
+                            rv64_lmul2_nop_inst(&blk->insts.data[ext_hi_idx], du_nv, def_cnt, use_cnt);
+                            rv64_lmul2_nop_inst(&blk->insts.data[u_lo], du_nv, def_cnt, use_cnt);
+                            rv64_lmul2_nop_inst(&blk->insts.data[u_hi], du_nv, def_cnt, use_cnt);
+                            rv64_lmul2_insert_at(blk, emit_pos, emit_buf, 3u, b, du_nv,
+                                                 def_cnt, use_cnt, def_blk, def_idx);
+                            cur_pair   = next_pair;
+                            cur_lo     = tap.out_lo;
+                            cur_hi     = tap.out_hi;
+                            ext_lo_idx = emit_pos + 1u;
+                            ext_hi_idx = emit_pos + 2u;
+                            folded_steps++;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+
+                /* Case 5: Paired MI_VEC_SELECT (aux_id 1..4: vmin/vmax/vminu/vmaxu). */
+                if (lo->op == MI_VEC_SELECT && hi->op == MI_VEC_SELECT &&
+                    lo->arr == MARR_4S && hi->arr == MARR_4S &&
+                    lo->aux_id == hi->aux_id && lo->aux_id >= 1u && lo->aux_id <= 4u &&
+                    lo->op_count >= 3u && hi->op_count >= 3u &&
+                    lo->ops[0].kind == MOP_VREG && hi->ops[0].kind == MOP_VREG) {
+                    MVReg dst_lo = lo->ops[0].u.vreg;
+                    MVReg dst_hi = hi->ops[0].u.vreg;
+                    if (dst_lo != dst_hi && dst_lo < du_nv && dst_hi < du_nv &&
+                        def_cnt[dst_lo] == 1u && def_cnt[dst_hi] == 1u) {
+                        bool matched = false;
+                        bool rhs_is_ld = false;
+                        bool rhs_is_vx = false;
+                        uint32_t ld_ilo = 0u, ld_ihi = 0u;
+                        MOperand rhs_gp;
+                        Rv64M2ScalarInfo rhs_sc;
+                        memset(&rhs_gp, 0, sizeof(rhs_gp));
+                        memset(&rhs_sc, 0, sizeof(rhs_sc));
+
+                        if (rv64_lmul2_is_gp_operand(mf, &lo->ops[2])) {
+                            if (lo->ops[1].kind == MOP_VREG && hi->ops[1].kind == MOP_VREG &&
+                                lo->ops[1].u.vreg == cur_lo && hi->ops[1].u.vreg == cur_hi &&
+                                rv64_lmul2_same_gp_op(mf, blk, min_u, max_u, &lo->ops[2], &hi->ops[2])) {
+                                matched   = true;
+                                rhs_is_vx = true;
+                                rhs_gp    = lo->ops[2];
+                            }
+                        } else if (lo->ops[1].kind == MOP_VREG && lo->ops[2].kind == MOP_VREG &&
+                                   hi->ops[1].kind == MOP_VREG && hi->ops[2].kind == MOP_VREG) {
+                            MVReg rlo = MVREG_NONE, rhi = MVREG_NONE;
+                            if (lo->ops[1].u.vreg == cur_lo) rlo = lo->ops[2].u.vreg;
+                            else if (lo->ops[2].u.vreg == cur_lo) rlo = lo->ops[1].u.vreg;
+                            if (hi->ops[1].u.vreg == cur_hi) rhi = hi->ops[2].u.vreg;
+                            else if (hi->ops[2].u.vreg == cur_hi) rhi = hi->ops[1].u.vreg;
+                            if (rlo != MVREG_NONE && rhi != MVREG_NONE) {
+                                if (rlo == rhi) {
+                                    rhs_sc = rv64_lmul2_extract_splat_scalar(
+                                        mf, du_nv, def_cnt, def_blk, def_idx, rlo);
+                                    if (rhs_sc.ok) {
+                                        matched   = true;
+                                        rhs_is_vx = true;
+                                    }
+                                } else if (rv64_lmul2_can_fuse_pair_loads(mf, b, du_nv, def_cnt, use_cnt,
+                                                                          def_blk, def_idx, rlo, rhi,
+                                                                          u_lo, u_hi, &ld_ilo, &ld_ihi)) {
+                                    matched   = true;
+                                    rhs_is_ld = true;
+                                }
+                            }
+                        }
+
+                        if (matched) {
+                            const MOperand *ex0 = (rhs_is_vx && !rhs_sc.ok) ? &rhs_gp
+                                                : (rhs_is_vx && rhs_sc.ok && !rhs_sc.is_zero && !rhs_sc.remat_imm)
+                                                  ? &rhs_sc.gp_op : NULL;
+                            MVReg dst_min = (min_u == u_lo) ? dst_lo : dst_hi;
+                            uint32_t emit_pos = 0u;
+                            if (rv64_lmul2_pick_emit_pos(blk, b, min_u, max_u, dst_min,
+                                                         ex0, NULL, du_nv, def_blk, def_idx,
+                                                         &emit_pos)) {
+                                uint32_t sloc = lo->loc_idx;
+                                uint32_t aid  = lo->aux_id;
+                                MVReg rhs_pair = MVREG_NONE;
+                                if (rhs_is_ld) {
+                                    rhs_pair = rv64_lmul2_fuse_pair_loads(
+                                        mf, blk, du_nv, def_cnt, use_cnt, ld_ilo, ld_ihi);
+                                }
+                                MVReg next_pair = mfunc_new_vreg(mf, MREG_CLASS_FP, 32u);
+                                MInst emit_buf[4];
+                                uint32_t ne = 0u;
+                                MOperand r_op;
+                                if (rhs_is_ld) {
+                                    r_op = mop_vreg_use(rhs_pair);
+                                } else if (rhs_sc.ok) {
+                                    r_op = rv64_lmul2_emit_scalar_gp(mf, &rhs_sc, sloc, emit_buf, &ne);
+                                } else {
+                                    r_op = rhs_gp;
+                                }
+                                MInst sel = minst_make_3(MI_VEC_SELECT, 32u, sloc,
+                                                         mop_vreg_def(next_pair),
+                                                         mop_vreg_use(cur_pair), r_op);
+                                sel.arr    = MARR_8S;
+                                sel.aux_id = aid;
+                                emit_buf[ne++] = sel;
+                                uint32_t new_ext_lo = emit_pos + ne;
+                                emit_buf[ne++] = rv64_make_m2_extract(dst_lo, next_pair, false, sloc);
+                                uint32_t new_ext_hi = emit_pos + ne;
+                                emit_buf[ne++] = rv64_make_m2_extract(dst_hi, next_pair, true,  sloc);
+
+                                rv64_lmul2_nop_inst(&blk->insts.data[ext_lo_idx], du_nv, def_cnt, use_cnt);
+                                rv64_lmul2_nop_inst(&blk->insts.data[ext_hi_idx], du_nv, def_cnt, use_cnt);
+                                rv64_lmul2_nop_inst(&blk->insts.data[u_lo], du_nv, def_cnt, use_cnt);
+                                rv64_lmul2_nop_inst(&blk->insts.data[u_hi], du_nv, def_cnt, use_cnt);
+                                rv64_lmul2_insert_at(blk, emit_pos, emit_buf, ne, b, du_nv,
+                                                     def_cnt, use_cnt, def_blk, def_idx);
+                                cur_pair   = next_pair;
+                                cur_lo     = dst_lo;
+                                cur_hi     = dst_hi;
+                                ext_lo_idx = new_ext_lo;
+                                ext_hi_idx = new_ext_hi;
+                                folded_steps++;
+                                continue;
+                            }
+                        }
+                    }
+                    break;
+                }
+
+                /* Case 6: Paired unary MI_VEC_NEG (MARR_4S -> MARR_8S). */
+                if (lo->op == MI_VEC_NEG && hi->op == MI_VEC_NEG &&
+                    lo->arr == MARR_4S && hi->arr == MARR_4S &&
+                    lo->op_count >= 2u && hi->op_count >= 2u &&
+                    lo->ops[0].kind == MOP_VREG && hi->ops[0].kind == MOP_VREG &&
+                    lo->ops[1].kind == MOP_VREG && hi->ops[1].kind == MOP_VREG &&
+                    lo->ops[1].u.vreg == cur_lo && hi->ops[1].u.vreg == cur_hi) {
+                    MVReg dst_lo = lo->ops[0].u.vreg;
+                    MVReg dst_hi = hi->ops[0].u.vreg;
+                    if (dst_lo != dst_hi && dst_lo < du_nv && dst_hi < du_nv &&
+                        def_cnt[dst_lo] == 1u && def_cnt[dst_hi] == 1u) {
+                        uint32_t nloc = lo->loc_idx;
+                        MVReg next_pair = mfunc_new_vreg(mf, MREG_CLASS_FP, 32u);
+                        MInst ng = minst_make_2(MI_VEC_NEG, 32u, nloc,
+                                                mop_vreg_def(next_pair), mop_vreg_use(cur_pair));
+                        ng.arr = MARR_8S;
+                        MInst emit_buf[3] = {
+                            ng,
+                            rv64_make_m2_extract(dst_lo, next_pair, false, nloc),
+                            rv64_make_m2_extract(dst_hi, next_pair, true,  nloc)
+                        };
+                        rv64_lmul2_nop_inst(&blk->insts.data[ext_lo_idx], du_nv, def_cnt, use_cnt);
+                        rv64_lmul2_nop_inst(&blk->insts.data[ext_hi_idx], du_nv, def_cnt, use_cnt);
+                        rv64_lmul2_nop_inst(&blk->insts.data[u_lo], du_nv, def_cnt, use_cnt);
+                        rv64_lmul2_nop_inst(&blk->insts.data[u_hi], du_nv, def_cnt, use_cnt);
+                        rv64_lmul2_insert_at(blk, min_u, emit_buf, 3u, b, du_nv,
+                                             def_cnt, use_cnt, def_blk, def_idx);
+                        cur_pair   = next_pair;
+                        cur_lo     = dst_lo;
+                        cur_hi     = dst_hi;
+                        ext_lo_idx = min_u + 1u;
+                        ext_hi_idx = min_u + 2u;
+                        folded_steps++;
+                        continue;
+                    }
+                    break;
+                }
+
+                /* Case 7: Paired ALU/shift/bitwise ops (ADD/SUB/MUL/SHL/SHR/SAR/AND/OR/XOR). */
+                if (lo->op == hi->op && lo->arr == MARR_4S && hi->arr == MARR_4S &&
+                    lo->aux_id == hi->aux_id && lo->op_count >= 3u && hi->op_count >= 3u &&
+                    (lo->op == MI_VEC_ADD || lo->op == MI_VEC_SUB || lo->op == MI_VEC_MUL ||
+                     lo->op == MI_VEC_SHL || lo->op == MI_VEC_SHR || lo->op == MI_VEC_SAR ||
+                     lo->op == MI_VEC_AND || lo->op == MI_VEC_OR  || lo->op == MI_VEC_XOR) &&
+                    lo->ops[0].kind == MOP_VREG && hi->ops[0].kind == MOP_VREG) {
+                    MVReg dst_lo = lo->ops[0].u.vreg;
+                    MVReg dst_hi = hi->ops[0].u.vreg;
+                    if (dst_lo != dst_hi && dst_lo < du_nv && dst_hi < du_nv &&
+                        def_cnt[dst_lo] == 1u && def_cnt[dst_hi] == 1u) {
+                        MOpcode bop = lo->op;
+                        uint32_t baux = lo->aux_id;
+                        bool is_comm = (bop == MI_VEC_ADD || bop == MI_VEC_MUL ||
+                                        bop == MI_VEC_AND || bop == MI_VEC_OR || bop == MI_VEC_XOR);
+                        bool matched   = false;
+                        bool is_imm    = false;
+                        bool rhs_is_ld = false;
+                        bool rhs_is_vx = false;
+                        bool sub_rev   = false;
+                        int64_t imm_v  = 0;
+                        uint32_t ld_ilo = 0u, ld_ihi = 0u;
+                        MOperand rhs_gp;
+                        Rv64M2ScalarInfo rhs_sc;
+                        memset(&rhs_gp, 0, sizeof(rhs_gp));
+                        memset(&rhs_sc, 0, sizeof(rhs_sc));
+
+                        if (lo->ops[2].kind == MOP_IMM && hi->ops[2].kind == MOP_IMM) {
+                            if (lo->ops[1].kind == MOP_VREG && hi->ops[1].kind == MOP_VREG &&
+                                lo->ops[1].u.vreg == cur_lo && hi->ops[1].u.vreg == cur_hi &&
+                                lo->ops[2].u.imm == hi->ops[2].u.imm) {
+                                matched = true;
+                                is_imm  = true;
+                                imm_v   = lo->ops[2].u.imm;
+                            }
+                        } else if (rv64_lmul2_is_gp_operand(mf, &lo->ops[2])) {
+                            if (lo->ops[1].kind == MOP_VREG && hi->ops[1].kind == MOP_VREG &&
+                                lo->ops[1].u.vreg == cur_lo && hi->ops[1].u.vreg == cur_hi &&
+                                rv64_lmul2_same_gp_op(mf, blk, min_u, max_u, &lo->ops[2], &hi->ops[2])) {
+                                matched   = true;
+                                rhs_is_vx = true;
+                                rhs_gp    = lo->ops[2];
+                            }
+                        } else if (lo->ops[1].kind == MOP_VREG && lo->ops[2].kind == MOP_VREG &&
+                                   hi->ops[1].kind == MOP_VREG && hi->ops[2].kind == MOP_VREG) {
+                            MVReg rlo = MVREG_NONE, rhi = MVREG_NONE;
+                            if (lo->ops[1].u.vreg == cur_lo && hi->ops[1].u.vreg == cur_hi) {
+                                rlo = lo->ops[2].u.vreg;
+                                rhi = hi->ops[2].u.vreg;
+                            } else if (is_comm) {
+                                if (lo->ops[1].u.vreg == cur_lo) rlo = lo->ops[2].u.vreg;
+                                else if (lo->ops[2].u.vreg == cur_lo) rlo = lo->ops[1].u.vreg;
+                                if (hi->ops[1].u.vreg == cur_hi) rhi = hi->ops[2].u.vreg;
+                                else if (hi->ops[2].u.vreg == cur_hi) rhi = hi->ops[1].u.vreg;
+                            } else if (bop == MI_VEC_SUB &&
+                                       lo->ops[2].u.vreg == cur_lo && hi->ops[2].u.vreg == cur_hi) {
+                                rlo = lo->ops[1].u.vreg;
+                                rhi = hi->ops[1].u.vreg;
+                                sub_rev = true;
+                            }
+                            if (rlo != MVREG_NONE && rhi != MVREG_NONE) {
+                                if (rlo == rhi) {
+                                    rhs_sc = rv64_lmul2_extract_splat_scalar(
+                                        mf, du_nv, def_cnt, def_blk, def_idx, rlo);
+                                    if (rhs_sc.ok) {
+                                        matched   = true;
+                                        rhs_is_vx = true;
+                                        if (sub_rev) baux = 1u; /* vrsub.vx / vrsub.vi */
+                                    }
+                                } else if (rv64_lmul2_can_fuse_pair_loads(mf, b, du_nv, def_cnt, use_cnt,
+                                                                          def_blk, def_idx, rlo, rhi,
+                                                                          u_lo, u_hi, &ld_ilo, &ld_ihi)) {
+                                    matched   = true;
+                                    rhs_is_ld = true;
+                                }
+                            }
+                        }
+
+                        if (matched) {
+                            const MOperand *ex0 = (rhs_is_vx && !rhs_sc.ok) ? &rhs_gp
+                                                : (rhs_is_vx && rhs_sc.ok && !rhs_sc.is_zero && !rhs_sc.remat_imm)
+                                                  ? &rhs_sc.gp_op : NULL;
+                            MVReg dst_min = (min_u == u_lo) ? dst_lo : dst_hi;
+                            uint32_t emit_pos = 0u;
+                            if (rv64_lmul2_pick_emit_pos(blk, b, min_u, max_u, dst_min,
+                                                         ex0, NULL, du_nv, def_blk, def_idx,
+                                                         &emit_pos)) {
+                                uint32_t aloc = lo->loc_idx;
+                                MVReg rhs_pair = MVREG_NONE;
+                                if (rhs_is_ld) {
+                                    rhs_pair = rv64_lmul2_fuse_pair_loads(
+                                        mf, blk, du_nv, def_cnt, use_cnt, ld_ilo, ld_ihi);
+                                }
+                                MVReg next_pair = mfunc_new_vreg(mf, MREG_CLASS_FP, 32u);
+                                MInst emit_buf[4];
+                                uint32_t ne = 0u;
+                                MOperand op1 = mop_vreg_use(cur_pair);
+                                MOperand op2;
+                                if (is_imm) {
+                                    op2 = mop_imm(imm_v);
+                                } else if (rhs_is_ld) {
+                                    if (sub_rev) {
+                                        op1 = mop_vreg_use(rhs_pair);
+                                        op2 = mop_vreg_use(cur_pair);
+                                    } else {
+                                        op2 = mop_vreg_use(rhs_pair);
+                                    }
+                                } else if (rhs_sc.ok) {
+                                    /* Prefer .vi when immediate fits RVV 5-bit range. */
+                                    bool use_vi = false;
+                                    int64_t cval = rhs_sc.is_zero ? 0 : rhs_sc.imm_val;
+                                    if (rhs_sc.is_zero || rhs_sc.remat_imm) {
+                                        if ((bop == MI_VEC_ADD || bop == MI_VEC_AND ||
+                                             bop == MI_VEC_OR  || bop == MI_VEC_XOR ||
+                                             (bop == MI_VEC_SUB && sub_rev)) &&
+                                            cval >= -16 && cval <= 15) {
+                                            use_vi = true;
+                                        } else if ((bop == MI_VEC_SHL || bop == MI_VEC_SHR ||
+                                                    bop == MI_VEC_SAR) &&
+                                                   cval >= 0 && cval <= 31) {
+                                            use_vi = true;
+                                        }
+                                    }
+                                    op2 = use_vi ? mop_imm(cval)
+                                                 : rv64_lmul2_emit_scalar_gp(mf, &rhs_sc, aloc, emit_buf, &ne);
+                                } else {
+                                    op2 = rhs_gp;
+                                }
+                                MInst bi = minst_make_3(bop, 32u, aloc,
+                                                        mop_vreg_def(next_pair), op1, op2);
+                                bi.arr    = MARR_8S;
+                                bi.aux_id = baux;
+                                emit_buf[ne++] = bi;
+                                uint32_t new_ext_lo = emit_pos + ne;
+                                emit_buf[ne++] = rv64_make_m2_extract(dst_lo, next_pair, false, aloc);
+                                uint32_t new_ext_hi = emit_pos + ne;
+                                emit_buf[ne++] = rv64_make_m2_extract(dst_hi, next_pair, true,  aloc);
+
+                                rv64_lmul2_nop_inst(&blk->insts.data[ext_lo_idx], du_nv, def_cnt, use_cnt);
+                                rv64_lmul2_nop_inst(&blk->insts.data[ext_hi_idx], du_nv, def_cnt, use_cnt);
+                                rv64_lmul2_nop_inst(&blk->insts.data[u_lo], du_nv, def_cnt, use_cnt);
+                                rv64_lmul2_nop_inst(&blk->insts.data[u_hi], du_nv, def_cnt, use_cnt);
+                                rv64_lmul2_insert_at(blk, emit_pos, emit_buf, ne, b, du_nv,
+                                                     def_cnt, use_cnt, def_blk, def_idx);
+                                cur_pair   = next_pair;
+                                cur_lo     = dst_lo;
+                                cur_hi     = dst_hi;
+                                ext_lo_idx = new_ext_lo;
+                                ext_hi_idx = new_ext_hi;
+                                folded_steps++;
+                                continue;
+                            }
+                        }
+                    }
+                    break;
+                }
+
+                /* Case 8: Paired pure 16B MI_COPY forwarding (dst_lo = copy(cur_lo)). */
+                if (lo->op == MI_COPY && hi->op == MI_COPY &&
+                    lo->width == 16u && hi->width == 16u &&
+                    lo->op_count == 2u && hi->op_count == 2u &&
+                    lo->ops[0].kind == MOP_VREG && hi->ops[0].kind == MOP_VREG &&
+                    lo->ops[1].kind == MOP_VREG && hi->ops[1].kind == MOP_VREG &&
+                    lo->ops[1].u.vreg == cur_lo && hi->ops[1].u.vreg == cur_hi) {
+                    MVReg dst_lo = lo->ops[0].u.vreg;
+                    MVReg dst_hi = hi->ops[0].u.vreg;
+                    if (dst_lo != dst_hi && dst_lo < du_nv && dst_hi < du_nv &&
+                        def_cnt[dst_lo] == 1u && def_cnt[dst_hi] == 1u) {
+                        uint32_t cloc = lo->loc_idx;
+                        MInst emit_buf[2] = {
+                            rv64_make_m2_extract(dst_lo, cur_pair, false, cloc),
+                            rv64_make_m2_extract(dst_hi, cur_pair, true,  cloc)
+                        };
+                        rv64_lmul2_nop_inst(&blk->insts.data[ext_lo_idx], du_nv, def_cnt, use_cnt);
+                        rv64_lmul2_nop_inst(&blk->insts.data[ext_hi_idx], du_nv, def_cnt, use_cnt);
+                        rv64_lmul2_nop_inst(&blk->insts.data[u_lo], du_nv, def_cnt, use_cnt);
+                        rv64_lmul2_nop_inst(&blk->insts.data[u_hi], du_nv, def_cnt, use_cnt);
+                        rv64_lmul2_insert_at(blk, min_u, emit_buf, 2u, b, du_nv,
+                                             def_cnt, use_cnt, def_blk, def_idx);
+                        cur_lo     = dst_lo;
+                        cur_hi     = dst_hi;
+                        ext_lo_idx = min_u;
+                        ext_hi_idx = min_u + 1u;
+                        folded_steps++;
+                        continue;
+                    }
+                    break;
+                }
+
+                break;
+            }
+
+            if (folded_steps > 0u) {
+                rv64_lmul2_build_defuse(mf, &def_cnt, &use_cnt, &def_blk, &def_idx, &cap);
+                du_nv = mf->vregs.len;
+            }
+        }
+    }
+
+    /* Phase C: Global dead vslidedown.vi / dead 16B FP copy / dead MI_VEC_ZERO / SPLAT / LI sweep. */
+    for (uint32_t pass = 0u; pass < 3u; ++pass) {
         rv64_lmul2_build_defuse(mf, &def_cnt, &use_cnt, &def_blk, &def_idx, &cap);
         bool any = false;
         uint32_t nv = mf->vregs.len;
@@ -10013,7 +11087,9 @@ static void rv64_opt_rvv_lmul2_wmacc(MFunc *mf) {
                     (ins->op == MI_VEC_SHUFFLE && ins->arr == MARR_8H &&
                      ins->aux_id == 0u && ins->aux_width == 4u) ||
                     (ins->op == MI_COPY && ins->width == 16u) ||
-                    (ins->op == MI_VEC_ZERO && ins->width == 16u);
+                    (ins->op == MI_VEC_ZERO && ins->width == 16u) ||
+                    (ins->op == MI_VEC_SPLAT && ins->width == 16u) ||
+                    (ins->op == MI_RV32_LI);
                 if (!is_dead_cand || ins->op_count < 1u ||
                     ins->ops[0].kind != MOP_VREG || !ins->ops[0].is_def || ins->ops[0].is_use) {
                     continue;
@@ -10040,18 +11116,20 @@ static void rv64_opt_rvv_lmul2_wmacc(MFunc *mf) {
             if (ia->op == MI_NOP || ia->arr == MARR_NONE) continue;
             /* Compute (vl, sew, lmul) key for pure non-v0-clobbering RVV ops. */
             bool ok_a = false;
+            bool m2_a = (ia->width == 32u || pir_isel_vec_arr_mem_bytes(ia->arr) == 32u);
             if (ia->op == MI_VEC_ADD || ia->op == MI_VEC_SUB || ia->op == MI_VEC_MUL ||
                 ia->op == MI_VEC_NEG || ia->op == MI_VEC_SHL || ia->op == MI_VEC_SHR ||
                 ia->op == MI_VEC_SAR || ia->op == MI_VEC_FADD || ia->op == MI_VEC_FSUB ||
                 ia->op == MI_VEC_FMUL || ia->op == MI_VEC_FDIV || ia->op == MI_VEC_FMA) {
                 uint32_t vl = pir_isel_vec_arr_lanes(ia->arr);
                 uint32_t eb = pir_isel_vec_arr_elem_bytes(ia->arr);
-                k_a = (vl << 16u) | ((eb * 8u) << 8u) | 0u;
+                uint32_t lm = m2_a ? 1u : 0u;
+                k_a = (vl << 16u) | ((eb * 8u) << 8u) | lm;
                 ok_a = true;
             } else if (ia->op == MI_VEC_SELECT && ia->aux_id >= 1u && ia->aux_id <= 4u) {
                 uint32_t vl = pir_isel_vec_arr_lanes(ia->arr);
                 uint32_t eb = pir_isel_vec_arr_elem_bytes(ia->arr);
-                uint32_t lm = (eb * vl == 8u) ? 7u : 0u;
+                uint32_t lm = m2_a ? 1u : (eb * vl == 8u) ? 7u : 0u;
                 k_a = (vl << 16u) | ((eb * 8u) << 8u) | lm;
                 ok_a = true;
             } else if (ia->op == MI_VEC_CVT) {
@@ -10059,7 +11137,8 @@ static void rv64_opt_rvv_lmul2_wmacc(MFunc *mf) {
                 uint32_t vl = pir_isel_vec_arr_lanes(ia->arr);
                 if (ck == PIR_VCVT_TRUNC_H2B || ck == PIR_VCVT_TRUNC_W2H || ck == PIR_VCVT_TRUNC_D2W) {
                     uint32_t sew = (ck == PIR_VCVT_TRUNC_H2B) ? 8u : (ck == PIR_VCVT_TRUNC_W2H) ? 16u : 32u;
-                    k_a = (vl << 16u) | (sew << 8u) | 7u;
+                    uint32_t lm  = (vl * (sew / 8u) == 16u) ? 0u : 7u;
+                    k_a = (vl << 16u) | (sew << 8u) | lm;
                     ok_a = true;
                 }
             }
@@ -10074,18 +11153,21 @@ static void rv64_opt_rvv_lmul2_wmacc(MFunc *mf) {
                 bool pure_mid = false;
                 uint32_t k_j = 0u;
                 bool has_key_j = false;
+                bool m2_j = (ij->width == 32u ||
+                             (ij->arr != MARR_NONE && pir_isel_vec_arr_mem_bytes(ij->arr) == 32u));
                 if (ij->op == MI_VEC_ADD || ij->op == MI_VEC_SUB || ij->op == MI_VEC_MUL ||
                     ij->op == MI_VEC_NEG || ij->op == MI_VEC_SHL || ij->op == MI_VEC_SHR ||
                     ij->op == MI_VEC_SAR || ij->op == MI_VEC_FADD || ij->op == MI_VEC_FSUB ||
                     ij->op == MI_VEC_FMUL || ij->op == MI_VEC_FDIV || ij->op == MI_VEC_FMA) {
                     uint32_t vl = pir_isel_vec_arr_lanes(ij->arr);
                     uint32_t eb = pir_isel_vec_arr_elem_bytes(ij->arr);
-                    k_j = (vl << 16u) | ((eb * 8u) << 8u) | 0u;
+                    uint32_t lm = m2_j ? 1u : 0u;
+                    k_j = (vl << 16u) | ((eb * 8u) << 8u) | lm;
                     pure_mid = true; has_key_j = true;
                 } else if (ij->op == MI_VEC_SELECT && ij->aux_id >= 1u && ij->aux_id <= 4u) {
                     uint32_t vl = pir_isel_vec_arr_lanes(ij->arr);
                     uint32_t eb = pir_isel_vec_arr_elem_bytes(ij->arr);
-                    uint32_t lm = (eb * vl == 8u) ? 7u : 0u;
+                    uint32_t lm = m2_j ? 1u : (eb * vl == 8u) ? 7u : 0u;
                     k_j = (vl << 16u) | ((eb * 8u) << 8u) | lm;
                     pure_mid = true; has_key_j = true;
                 } else if (ij->op == MI_VEC_CVT) {
@@ -10093,10 +11175,11 @@ static void rv64_opt_rvv_lmul2_wmacc(MFunc *mf) {
                     uint32_t vl = pir_isel_vec_arr_lanes(ij->arr);
                     if (ck == PIR_VCVT_TRUNC_H2B || ck == PIR_VCVT_TRUNC_W2H || ck == PIR_VCVT_TRUNC_D2W) {
                         uint32_t sew = (ck == PIR_VCVT_TRUNC_H2B) ? 8u : (ck == PIR_VCVT_TRUNC_W2H) ? 16u : 32u;
-                        k_j = (vl << 16u) | (sew << 8u) | 7u;
+                        uint32_t lm  = (vl * (sew / 8u) == 16u) ? 0u : 7u;
+                        k_j = (vl << 16u) | (sew << 8u) | lm;
                         pure_mid = true; has_key_j = true;
                     }
-                } else if (ij->op == MI_COPY && ij->width == 16u) {
+                } else if (ij->op == MI_COPY && (ij->width == 16u || ij->width == 32u)) {
                     pure_mid = true;
                 }
                 if (!pure_mid) break;

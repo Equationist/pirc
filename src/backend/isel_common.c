@@ -233,6 +233,15 @@ static bool isel_sym_is_soft_cold(const char *name) {
            strcmp(name, "perror") == 0;
 }
 
+static bool isel_blk_has_call(const PirFunction *fn, PirBlockId b) {
+    const PirBlock *blk = &fn->blocks.data[b];
+    for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+        PirOpcode op = fn->insts.data[blk->insts.data[j]].op;
+        if (op == PIR_OP_CALL || op == PIR_OP_CALL_INDIRECT) return true;
+    }
+    return false;
+}
+
 static const PirModule   *g_isel_cur_mod = NULL;
 static const PirFunction *g_isel_cur_fn  = NULL;
 
@@ -319,19 +328,14 @@ void pir_isel_reorder_cfg_hot_cold(const PirModule *mod, const PirFunction *fn, 
     pir_loops_build(&loops, cfg, &dom);
 
     bool has_loops = (loops.loops.len > 0u);
-    if (!any_cold && !has_loops) {
-        pir_loops_destroy(&loops);
-        pir_dom_destroy(&dom);
-        free(must_cold);
-        free(is_cold);
-        return;
-    }
-
-    uint16_t *ldepth = (uint16_t *)calloc(nb, sizeof(uint16_t));
+    uint16_t *ldepth        = (uint16_t *)calloc(nb, sizeof(uint16_t));
+    uint8_t  *is_loop_hdr   = (uint8_t *)calloc(nb, sizeof(uint8_t));
     uint8_t  *is_pure_latch = (uint8_t *)calloc(nb, sizeof(uint8_t));
-    if (!ldepth || !is_pure_latch) abort();
+    uint8_t  *outline_cold  = (uint8_t *)calloc(nb, sizeof(uint8_t));
+    if (!ldepth || !is_loop_hdr || !is_pure_latch || !outline_cold) abort();
     for (uint32_t li = 0u; li < loops.loops.len; ++li) {
         const PirLoop *lp = &loops.loops.data[li];
+        if (lp->header < nb) is_loop_hdr[lp->header] = 1u;
         for (uint32_t k = 0u; k < lp->blocks.len; ++k) {
             PirBlockId lb = lp->blocks.data[k];
             if (lb < nb && ldepth[lb] < 65535u) ldepth[lb]++;
@@ -353,6 +357,100 @@ void pir_isel_reorder_cfg_hot_cold(const PirModule *mod, const PirFunction *fn, 
                 }
             }
         }
+    }
+
+    /* Detect asymmetric cold call-diamond arms (1-block `H -> C1 -> M` or 2-block chain
+     * `H -> C1 -> C2 -> M` alongside direct edge `H -> M`, including short-circuit OR
+     * guards `if (a || b) call();`). Because `H -> M` bypasses `{C1[, C2]}` directly,
+     * `!pir_dom_dominates(&dom, C1, M)` proves `{C1[, C2]}` dominate nothing outside
+     * themselves, so sinking them to the end of RPO preserves all dominance relations
+     * while making the call-free fast path fall straight through with zero taken branches. */
+    for (uint32_t ri = 0u; ri < rlen; ++ri) {
+        PirBlockId h = cfg->rpo[ri];
+        if (h >= nb || is_cold[h] || must_cold[h] || outline_cold[h]) continue;
+        if (cfg->succs[h].len != 2u) continue;
+        PirBlockId s0 = cfg->succs[h].data[0];
+        PirBlockId s1 = cfg->succs[h].data[1];
+        if (s0 >= nb || s1 >= nb || s0 == s1 || s0 == h || s1 == h) continue;
+
+        for (uint32_t arm = 0u; arm < 2u; ++arm) {
+            PirBlockId c1 = (arm == 0u) ? s0 : s1;
+            PirBlockId m  = (arm == 0u) ? s1 : s0;
+            if (c1 == 0u || m == 0u) continue;
+            if (must_cold[c1] || outline_cold[c1] ||
+                is_cold[m] || must_cold[m] || outline_cold[m]) {
+                continue;
+            }
+            if (is_loop_hdr[c1] || is_loop_hdr[m] || is_pure_latch[c1]) continue;
+            if (cfg->succs[m].len == 0u) continue; /* never sink call-arm past return/exit block */
+            if (ldepth[c1] != ldepth[h] || ldepth[m] != ldepth[h]) continue;
+            if (cfg->succs[c1].len != 1u) continue;
+            if (pir_dom_dominates(&dom, c1, m)) continue;
+
+            PirBlockId c2 = PIR_INVALID_ID;
+            uint32_t arm_insts = fn->blocks.data[c1].insts.len;
+            bool has_call = false;
+            if (cfg->succs[c1].data[0] == m) {
+                if (arm_insts > 48u) continue;
+                has_call = isel_blk_has_call(fn, c1);
+            } else {
+                PirBlockId cand_c2 = cfg->succs[c1].data[0];
+                if (cand_c2 >= nb || cand_c2 == 0u || cand_c2 == h ||
+                    cand_c2 == c1 || cand_c2 == m) {
+                    continue;
+                }
+                if (must_cold[cand_c2] || outline_cold[cand_c2] ||
+                    is_loop_hdr[cand_c2] || is_pure_latch[cand_c2] ||
+                    ldepth[cand_c2] != ldepth[h]) {
+                    continue;
+                }
+                if (cfg->preds[cand_c2].len != 1u || cfg->preds[cand_c2].data[0] != c1) continue;
+                if (cfg->succs[cand_c2].len != 1u || cfg->succs[cand_c2].data[0] != m) continue;
+                arm_insts += fn->blocks.data[cand_c2].insts.len;
+                if (arm_insts > 48u) continue;
+                has_call = isel_blk_has_call(fn, c1) || isel_blk_has_call(fn, cand_c2);
+                c2 = cand_c2;
+            }
+            if (!has_call) continue;
+
+            /* All predecessors of c1 must be hot 2-succ guard blocks at the same loop depth
+             * (1 pred for `if (cond) call()`, up to 4 preds for short-circuit `if (a || b) call()`). */
+            uint32_t np = cfg->preds[c1].len;
+            if (np == 0u || np > 4u) continue;
+            bool preds_ok = true;
+            for (uint32_t pi = 0u; pi < np; ++pi) {
+                PirBlockId pr = cfg->preds[c1].data[pi];
+                if (pr >= nb || pr == c1 || pr == c2 || pr == m ||
+                    must_cold[pr] || outline_cold[pr] ||
+                    ldepth[pr] != ldepth[h] || cfg->succs[pr].len != 2u ||
+                    pir_dom_dominates(&dom, c1, pr)) {
+                    preds_ok = false;
+                    break;
+                }
+            }
+            if (!preds_ok) continue;
+
+            outline_cold[c1] = 1u;
+            is_cold[c1]      = 1u;
+            if (c2 != PIR_INVALID_ID) {
+                outline_cold[c2] = 1u;
+                is_cold[c2]      = 1u;
+            }
+            any_cold = true;
+            break;
+        }
+    }
+
+    if (!any_cold && !has_loops) {
+        free(outline_cold);
+        free(is_pure_latch);
+        free(is_loop_hdr);
+        free(ldepth);
+        pir_loops_destroy(&loops);
+        pir_dom_destroy(&dom);
+        free(must_cold);
+        free(is_cold);
+        return;
     }
 
     /* Build flat bucketed successor table (O(V+E)):
@@ -472,17 +570,19 @@ void pir_isel_reorder_cfg_hot_cold(const PirModule *mod, const PirFunction *fn, 
                 uint32_t last_pos = h_pos;
                 for (uint32_t i = h_pos + 1u; i < po_len; ++i) {
                     PirBlockId b = new_rpo[i];
-                    if (b < lp->num_blocks && lp->in_loop[b] && !must_cold[b]) {
+                    if (b < lp->num_blocks && lp->in_loop[b] &&
+                        !must_cold[b] && !outline_cold[b]) {
                         last_pos = i;
                     }
                 }
                 if (last_pos <= h_pos) continue;
 
-                /* Step A: pull all non-must_cold blocks of lp contiguous right after lh. */
+                /* Step A: pull all hot/non-outlined blocks of lp contiguous right after lh. */
                 uint32_t t_in = 0u;
                 for (uint32_t i = h_pos + 1u; i <= last_pos; ++i) {
                     PirBlockId b = new_rpo[i];
-                    if (b < lp->num_blocks && lp->in_loop[b] && !must_cold[b]) {
+                    if (b < lp->num_blocks && lp->in_loop[b] &&
+                        !must_cold[b] && !outline_cold[b]) {
                         tmp_rpo[t_in++] = b;
                     }
                 }
@@ -490,7 +590,8 @@ void pir_isel_reorder_cfg_hot_cold(const PirModule *mod, const PirFunction *fn, 
                 uint32_t t_tot = t_in;
                 for (uint32_t i = h_pos + 1u; i <= last_pos; ++i) {
                     PirBlockId b = new_rpo[i];
-                    if (!(b < lp->num_blocks && lp->in_loop[b] && !must_cold[b])) {
+                    if (!(b < lp->num_blocks && lp->in_loop[b] &&
+                          !must_cold[b] && !outline_cold[b])) {
                         tmp_rpo[t_tot++] = b;
                     }
                 }
@@ -538,11 +639,16 @@ void pir_isel_reorder_cfg_hot_cold(const PirModule *mod, const PirFunction *fn, 
             free(l_order);
         }
 
-        /* Stable-partition must_cold blocks to the very end: since no path leaves a must_cold
-         * block to a non-cold block, all dominance and natural-loop header invariants hold. */
+        /* Stable-partition hot blocks first, then outlined cold-diamond call blocks,
+         * then must_cold trap/noreturn blocks at the very end: all dominance invariants hold. */
         uint32_t out_i = 0u;
         for (uint32_t i = 0u; i < po_len; ++i) {
-            if (!must_cold[new_rpo[i]]) {
+            if (!must_cold[new_rpo[i]] && !outline_cold[new_rpo[i]]) {
+                cfg->rpo[out_i++] = new_rpo[i];
+            }
+        }
+        for (uint32_t i = 0u; i < po_len; ++i) {
+            if (!must_cold[new_rpo[i]] && outline_cold[new_rpo[i]]) {
                 cfg->rpo[out_i++] = new_rpo[i];
             }
         }
@@ -565,7 +671,9 @@ void pir_isel_reorder_cfg_hot_cold(const PirModule *mod, const PirFunction *fn, 
     free(vis);
     free(ord_succs);
     free(succ_off);
+    free(outline_cold);
     free(is_pure_latch);
+    free(is_loop_hdr);
     free(ldepth);
     free(is_cold);
     free(must_cold);
@@ -6284,7 +6392,7 @@ static void mir_post_taildup_stlf_block(MFunc *mf, uint32_t blk_id, uint32_t tai
 
 static uint32_t mir_est_inst_weight(PirArch arch, const PirMirTailDupOps *ops, const MInst *ins) {
     if (!ins || ins->op == MI_NOP) return 0u;
-    if (ins->op == ops->op_switch_tbl) return 6u;
+    if (ins->op == ops->op_switch_tbl) return (arch == PIR_ARCH_ARM64) ? 10u : 6u;
     if (arch == PIR_ARCH_ARM64) {
         if (ins->op == MI_A64_ATOMIC_CAS) return 10u;
         if (ins->op == MI_A64_ATOMIC_RMW || ins->op == MI_A64_TLS_ADDR) return 6u;
@@ -6302,6 +6410,7 @@ void pir_mir_tail_dup_switches(MFunc *mf, const PirMirTailDupOps *ops) {
 
     const uint32_t MIN_UNIQ_CASE_TGTS   = 12u;
     const uint32_t LARGE_VM_UNIQ_TGTS   = 16u;
+    const uint32_t MAX_JT_ENTRIES       = 256u;
     const uint32_t MAX_FUNC_MED_CAP     = 640u;
     const uint32_t MAX_SITES_MED_SWITCH = 64u;
     const uint32_t MAX_SITES_LARGE_VM   = 256u;
@@ -6357,6 +6466,7 @@ void pir_mir_tail_dup_switches(MFunc *mf, const PirMirTailDupOps *ops) {
     }
 
     uint32_t stamp = 0u;
+    uint32_t num_disp_jts = 0u;
     for (uint32_t j = 0u; j < mf->jtables.len; ++j) {
         const MJTable *jt = &mf->jtables.data[j];
         uint32_t def_r = (jt->default_blk < nb) ? redir[jt->default_blk] : UINT32_MAX;
@@ -6375,6 +6485,7 @@ void pir_mir_tail_dup_switches(MFunc *mf, const PirMirTailDupOps *ops) {
             }
         }
         jt_uniq[j] = uniq;
+        if (uniq >= MIN_UNIQ_CASE_TGTS) num_disp_jts++;
     }
 
     uint32_t base_func_insts = 0u;
@@ -6577,7 +6688,14 @@ void pir_mir_tail_dup_switches(MFunc *mf, const PirMirTailDupOps *ops) {
         if (disp_b == UINT32_MAX) continue;
         uint32_t sw_jt = disp_jt[disp_b];
         if (sw_jt >= mf->jtables.len || jt_refs[sw_jt] >= 2u ||
-            jt_uniq[sw_jt] < MIN_UNIQ_CASE_TGTS) {
+            jt_uniq[sw_jt] < MIN_UNIQ_CASE_TGTS ||
+            mf->jtables.data[sw_jt].num_entries > MAX_JT_ENTRIES) {
+            continue;
+        }
+        /* Multi-switch giant functions (e.g. regex/parser backtracking engines with >= 3
+         * large switches) suffer severe L1 I-cache/BTB bloat from duplicating switch sites,
+         * unlike single-dispatch bytecode VM loops (Lua, Duktape, SQLite3). */
+        if (num_disp_jts >= 3u && base_func_insts >= 3000u) {
             continue;
         }
 
@@ -6714,6 +6832,14 @@ void pir_mir_tail_dup_switches(MFunc *mf, const PirMirTailDupOps *ops) {
             if (sw_max_func  > 640u) sw_max_func  = 640u;
         }
 
+        if (num_disp_jts >= 2u && base_func_insts >= 4500u && sw_max_sites > 8u) {
+            sw_max_sites = 8u;
+        }
+        if (n_guards > 0u && jt->num_entries > 128u && base_func_insts >= 3500u &&
+            sw_max_sites > 8u) {
+            sw_max_sites = 8u;
+        }
+
         uint32_t site_est_cost = 0u;
         for (uint32_t gi = 0u; gi < n_guards; ++gi) {
             const MBlock *gb = &mf->blocks.data[guards[gi].bid];
@@ -6729,10 +6855,12 @@ void pir_mir_tail_dup_switches(MFunc *mf, const PirMirTailDupOps *ops) {
         }
         if (site_est_cost > 1u) site_est_cost -= 1u; /* Replaces the trailing unconditional jmp */
 
-        bool is_clean_vm_disp = (is_large_vm && chain_slots == 0u && chain_stores == 0u &&
+        bool is_clean_vm_disp = (num_disp_jts == 1u && is_large_vm &&
+                                 chain_slots == 0u && chain_stores == 0u &&
                                  chain_loads <= 1u && chain_cost <= 8u);
         uint32_t sw_max_added_est = max_added_est;
-        if (is_clean_vm_disp) {
+        if (is_clean_vm_disp &&
+            !(mf->target->arch == PIR_ARCH_ARM64 && est_base_insts >= 6800u)) {
             uint32_t clean_cap = (mf->target->ptr_bytes >= 8u) ? 3200u : 1400u;
             if (mf->target->arch == PIR_ARCH_ARM64 && est_base_insts < 6800u) {
                 uint32_t tbz_headroom = 6800u - est_base_insts;

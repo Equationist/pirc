@@ -119,6 +119,111 @@ static void emit_x64_align_rsp(MInstVec *out, uint64_t align_req, uint32_t loc) 
     }
 }
 
+static void emit_x64_prologue(MInstVec *out, const MFunc *mf,
+                              bool omit_fp, bool use_push_pop, bool need_stack_realign,
+                              bool slot_base_via_spill, int probe_mode,
+                              uint64_t sub_bytes, uint64_t align_req, uint64_t max_sp_drop,
+                              int64_t aligned_base_off,
+                              const MPReg *cs_gp, uint32_t n_cs_gp, const int64_t *cs_gp_off,
+                              const MPReg *cs_fp, uint32_t n_cs_fp, const int64_t *cs_fp_off,
+                              bool is_win64_va, bool is_sysv_va,
+                              const char *win_chkstk_sym, uint32_t ploc) {
+    if (omit_fp) {
+        for (uint32_t i = 0u; i < n_cs_gp; ++i) {
+            PIR_VEC_PUSH(out, minst_make_1(MI_X64_PUSH, 8u, ploc, mop_preg_use(cs_gp[i])));
+        }
+        if (sub_bytes > 0u) {
+            if (probe_mode != 0 && (n_cs_gp & 1u) == 0u) {
+                /* Ensure RSP is 16B-aligned before calling ___chkstk_darwin / __chkstk. */
+                emit_x64_sp_adjust(out, true, 8u, 0, win_chkstk_sym, ploc);
+                emit_x64_sp_adjust(out, true, sub_bytes - 8u, probe_mode, win_chkstk_sym, ploc);
+            } else {
+                emit_x64_sp_adjust(out, true, sub_bytes, probe_mode, win_chkstk_sym, ploc);
+            }
+        }
+        for (uint32_t i = 0u; i < n_cs_fp; ++i) {
+            emit_x64_mem(out, false, cs_fp[i], X64_RSP, cs_fp_off[i],
+                         16u, false, X64_SCRATCH_GP0, ploc);
+        }
+        return;
+    }
+
+    /* push rbp; mov rbp, rsp (establishes 16B-aligned frame pointer chain) */
+    PIR_VEC_PUSH(out, minst_make_1(MI_X64_PUSH, 8u, ploc, mop_preg_use(X64_RBP)));
+
+    MInst set_fp = minst_make_1(MI_X64_MOV_RSP, 8u, ploc, mop_preg_def(X64_RBP));
+    set_fp.aux_id   = 0u;
+    PIR_VEC_PUSH(out, set_fp);
+
+    if (use_push_pop) {
+        for (uint32_t i = 0u; i < n_cs_gp; ++i) {
+            PIR_VEC_PUSH(out, minst_make_1(MI_X64_PUSH, 8u, ploc, mop_preg_use(cs_gp[i])));
+        }
+        emit_x64_sp_adjust(out, true, sub_bytes, 0, win_chkstk_sym, ploc);
+    } else if (need_stack_realign && probe_mode != 0) {
+        /* Probe down to worst-case aligned RSP, then step back before masking down. */
+        emit_x64_sp_adjust(out, true, max_sp_drop, probe_mode, win_chkstk_sym, ploc);
+        emit_x64_sp_adjust(out, false, align_req - 16u, 0, win_chkstk_sym, ploc);
+    } else {
+        /* Allocate local frame (with stack probing on macOS/Windows/Linux) */
+        emit_x64_sp_adjust(out, true, mf->local_frame_size, probe_mode, win_chkstk_sym, ploc);
+    }
+    if (need_stack_realign) {
+        emit_x64_align_rsp(out, align_req, ploc);
+        if (slot_base_via_spill) {
+            MInst gsp = minst_make(MI_X64_MOV_RSP, 8u, ploc);
+            gsp.aux_id = 0u; gsp.op_count = 1u; gsp.ops[0] = mop_preg_def(X64_SCRATCH_GP0);
+            PIR_VEC_PUSH(out, gsp);
+            emit_x64_mem(out, false, X64_SCRATCH_GP0, X64_RBP, aligned_base_off,
+                         8u, false, X64_SCRATCH_GP1, ploc);
+        }
+    } else if (!mf->has_alloca_dyn && mf->max_out_args_align > 16u) {
+        /* Realign RSP down for >16B-aligned outgoing SysV stack arguments (e.g. _Alignas(32)). */
+        PIR_VEC_PUSH(out, minst_make_2(MI_X64_AND_RI, 8u, ploc,
+            mop_preg_defuse(X64_RSP), mop_imm(-(int64_t)mf->max_out_args_align)));
+    }
+
+    /* Save callee-saved GP registers at fixed negative rbp offsets (when not pushed) */
+    if (!use_push_pop) {
+        for (uint32_t i = 0u; i < n_cs_gp; ++i) {
+            emit_x64_mem(out, false, cs_gp[i], X64_RBP, cs_gp_off[i],
+                         8u, false, X64_SCRATCH_GP0, ploc);
+        }
+    }
+
+    /* Save Win64 callee-saved 128-bit XMM registers (xmm6..xmm15). */
+    for (uint32_t i = 0u; i < n_cs_fp; ++i) {
+        emit_x64_mem(out, false, cs_fp[i], X64_RBP, cs_fp_off[i],
+                     16u, false, X64_SCRATCH_GP0, ploc);
+    }
+
+    /* Win64 variadic prologue: home rcx, rdx, r8, r9 into caller's 32B shadow space [rbp+16..40]. */
+    if (is_win64_va) {
+        static const MPReg WIN64_GP[4] = { X64_RCX, X64_RDX, X64_R8, X64_R9 };
+        for (uint32_t r = mf->va_fixed_gp; r < 4u; ++r) {
+            emit_x64_mem(out, false, WIN64_GP[r], X64_RBP, 16 + (int64_t)(r * 8u),
+                         8u, false, X64_SCRATCH_GP0, ploc);
+        }
+    }
+
+    /* SysV AMD64 variadic prologue: save GP arg regs + XMM0..XMM7 into register save area. */
+    if (is_sysv_va) {
+        static const MPReg SYSV_GP[6] = {
+            X64_RDI, X64_RSI, X64_RDX, X64_RCX, X64_R8, X64_R9
+        };
+        for (uint32_t r = 0u; r < 6u; ++r) {
+            emit_x64_mem(out, false, SYSV_GP[r], X64_RBP,
+                         mf->x64_reg_save_off + (int64_t)(r * 8u),
+                         8u, false, X64_SCRATCH_GP0, ploc);
+        }
+        for (uint32_t r = 0u; r < 8u; ++r) {
+            emit_x64_mem(out, false, X64_XMM(r), X64_RBP,
+                         mf->x64_reg_save_off + 48 + (int64_t)(r * 16u),
+                         16u, false, X64_SCRATCH_GP0, ploc);
+        }
+    }
+}
+
 static void emit_x64_epilogue(MInstVec *out, const MFunc *mf,
                               bool omit_fp, bool use_push_pop, bool need_stack_realign,
                               uint64_t sub_bytes, uint64_t push_bytes,
@@ -170,27 +275,163 @@ static void emit_x64_epilogue(MInstVec *out, const MFunc *mf,
     PIR_VEC_PUSH(out, minst_make_1(MI_X64_POP, 8u, loc, mop_preg_def(X64_RBP)));
 }
 
+static bool x64_is_reg_cmp(const MInst *ins) {
+    if (ins->is_volatile) return false;
+    switch ((unsigned)ins->op) {
+        case MI_X64_CMP_RR:
+        case MI_X64_TEST_RR:
+        case MI_X64_UCOMISS:
+        case MI_X64_UCOMISD:
+            return ins->op_count == 2u &&
+                   ins->ops[0].kind == MOP_PREG && ins->ops[1].kind == MOP_PREG;
+        case MI_X64_CMP_RI:
+        case MI_X64_TEST_RI:
+            return ins->op_count == 2u &&
+                   ins->ops[0].kind == MOP_PREG && ins->ops[1].kind == MOP_IMM;
+        default:
+            return false;
+    }
+}
+
+static bool x64_same_reg_cmp(const MInst *a, const MInst *b) {
+    if (a->op != b->op || a->width != b->width || a->op_count != b->op_count) return false;
+    if (a->op == MI_X64_CMP_RI || a->op == MI_X64_TEST_RI) {
+        return a->ops[0].u.preg == b->ops[0].u.preg && a->ops[1].u.imm == b->ops[1].u.imm;
+    }
+    if (a->ops[0].u.preg == b->ops[0].u.preg && a->ops[1].u.preg == b->ops[1].u.preg) {
+        return true;
+    }
+    if (a->op == MI_X64_TEST_RR &&
+        a->ops[0].u.preg == b->ops[1].u.preg && a->ops[1].u.preg == b->ops[0].u.preg) {
+        return true;
+    }
+    return false;
+}
+
+static bool x64_post_ra_preserves_flags(const MInst *ins) {
+    switch ((unsigned)ins->op) {
+        case MI_NOP:
+        case MI_X64_MOV_RR: case MI_X64_MOVSX: case MI_X64_MOVZX:
+        case MI_X64_MOV_RM: case MI_X64_MOV_RM_IDX:
+        case MI_X64_MOV_MR: case MI_X64_MOV_MR_IDX:
+        case MI_X64_MOVBE_RM: case MI_X64_MOVBE_RM_IDX:
+        case MI_X64_MOVBE_MR: case MI_X64_MOVBE_MR_IDX:
+        case MI_X64_MOV_MI: case MI_X64_MOV_MI_IDX:
+        case MI_X64_LEA: case MI_X64_LEA_IDX: case MI_X64_SYM_ADDR:
+        case MI_X64_JCC: case MI_X64_SETCC: case MI_X64_CMOVCC:
+        case MI_X64_BSWAP: case MI_X64_NOT:
+        case MI_X64_SHLX: case MI_X64_SHRX: case MI_X64_SARX: case MI_X64_RORX:
+        case MI_X64_MOVX_RR: case MI_X64_MOVX_RI:
+        case MI_X64_MOVX_RM: case MI_X64_MOVX_RM_IDX:
+        case MI_X64_MOVX_MR: case MI_X64_MOVX_MR_IDX:
+        case MI_X64_MOV_G2X: case MI_X64_MOV_X2G:
+        case MI_X64_ANDPS: case MI_X64_XORPS:
+        case MI_X64_ADDSS: case MI_X64_ADDSD: case MI_X64_SUBSS: case MI_X64_SUBSD:
+        case MI_X64_MULSS: case MI_X64_MULSD: case MI_X64_DIVSS: case MI_X64_DIVSD:
+        case MI_X64_SQRTSS: case MI_X64_SQRTSD:
+        case MI_X64_ROUNDSS: case MI_X64_ROUNDSD:
+        case MI_X64_CVTSS2SD: case MI_X64_CVTSD2SS:
+        case MI_X64_CVTSI2SS: case MI_X64_CVTSI2SD:
+        case MI_X64_CVTTSS2SI: case MI_X64_CVTTSD2SI:
+        case MI_X64_VFMADD213: case MI_X64_VFMADD213_RM: case MI_X64_VFMADD213_RM_IDX:
+        case MI_X64_PBLENDVB:
+            return true;
+        case MI_X64_MOV_RI:
+            return ins->aux_id == 0u;
+        case MI_X64_FP_RM: case MI_X64_FP_RM_IDX:
+            return ins->aux_id != (uint32_t)MI_X64_UCOMISS &&
+                   ins->aux_id != (uint32_t)MI_X64_UCOMISD;
+        default:
+            return false;
+    }
+}
+
 static void x64_post_fold_cleanup(MBlock *blk, const X86FoldCfg *cfg) {
     MInst *insts = blk->insts.data;
     uint32_t len = blk->insts.len;
     if (len == 0u) return;
 
     bool any_del = false;
+
+    /* 1. Intra-block redundant compare/test elimination: drop an identical reg/imm
+     *    CMP/TEST/UCOMI while EFLAGS still holds that exact compare on unmodified regs. */
+    bool has_cmp = false;
+    MInst live_cmp;
+    memset(&live_cmp, 0, sizeof(live_cmp));
+    for (uint32_t j = 0u; j < len; ++j) {
+        MInst *ins = &insts[j];
+        if (ins->op == MI_NOP) continue;
+        if (ins->is_volatile) {
+            has_cmp = false;
+            continue;
+        }
+        if (x64_is_reg_cmp(ins)) {
+            if (has_cmp && x64_same_reg_cmp(&live_cmp, ins)) {
+                ins->op = MI_NOP;
+                ins->op_count = 0u;
+                any_del = true;
+            } else {
+                live_cmp = *ins;
+                has_cmp = true;
+            }
+            continue;
+        }
+        if (has_cmp) {
+            if (!x64_post_ra_preserves_flags(ins)) {
+                has_cmp = false;
+            } else {
+                MPReg r0 = live_cmp.ops[0].u.preg;
+                MPReg r1 = (live_cmp.ops[1].kind == MOP_PREG) ? live_cmp.ops[1].u.preg : MREG_NONE;
+                for (uint8_t m = 0u; m < ins->op_count; ++m) {
+                    if (ins->ops[m].kind == MOP_PREG && ins->ops[m].is_def) {
+                        MPReg dp = ins->ops[m].u.preg;
+                        if (dp == r0 || (r1 != MREG_NONE && dp == r1)) {
+                            has_cmp = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* 2. Backward dead-instruction cleanup for pure GP, FP/vector, and reg/imm compare ops. */
     for (uint32_t j = len; j-- > 0u; ) {
         MInst *ins = &insts[j];
         if (ins->op == MI_NOP || ins->is_volatile) continue;
-        if (ins->op_count == 0u || ins->ops[0].kind != MOP_PREG) continue;
+
+        if (x64_is_reg_cmp(ins)) {
+            if (pir_x86_flags_dead_after_in_blk(insts, len, j, true)) {
+                ins->op = MI_NOP;
+                ins->op_count = 0u;
+                any_del = true;
+            }
+            continue;
+        }
+
+        if (ins->op_count == 0u || ins->ops[0].kind != MOP_PREG || !ins->ops[0].is_def) continue;
 
         MPReg d = ins->ops[0].u.preg;
         bool dead = false;
         if (!pir_x86_is_fp_preg(d)) {
             if (d == X64_RSP) continue;
             switch ((unsigned)ins->op) {
+                /* Flag-preserving pure GP ops */
                 case MI_X64_MOV_RR:
                 case MI_X64_MOVSX:
                 case MI_X64_MOVZX:
                 case MI_X64_LEA:
                 case MI_X64_LEA_IDX:
+                case MI_X64_SYM_ADDR:
+                case MI_X64_NOT:
+                case MI_X64_BSWAP:
+                case MI_X64_SETCC:
+                case MI_X64_CMOVCC:
+                case MI_X64_SHLX:
+                case MI_X64_SHRX:
+                case MI_X64_SARX:
+                case MI_X64_RORX:
+                case MI_X64_MOV_X2G:
                     dead = pir_x86_gp_dead_after_in_blk(insts, len, j, d, cfg);
                     break;
                 case MI_X64_MOV_RI:
@@ -198,10 +439,25 @@ static void x64_post_fold_cleanup(MBlock *blk, const X86FoldCfg *cfg) {
                         dead = pir_x86_gp_dead_after_in_blk(insts, len, j, d, cfg);
                     }
                     break;
-                case MI_X64_XOR_RR:
-                    if (ins->op_count >= 2u && ins->ops[1].kind == MOP_PREG &&
-                        ins->ops[1].u.preg == d &&
-                        pir_x86_flags_dead_after_in_blk(insts, len, j, true)) {
+                /* Flag-modifying pure GP ALU ops: safe to DCE only when EFLAGS is also dead. */
+                case MI_X64_ADD_RR: case MI_X64_ADD_RI:
+                case MI_X64_SUB_RR: case MI_X64_SUB_RI:
+                case MI_X64_ADC_RR: case MI_X64_ADC_RI:
+                case MI_X64_SBB_RR: case MI_X64_SBB_RI:
+                case MI_X64_AND_RR: case MI_X64_AND_RI:
+                case MI_X64_OR_RR:  case MI_X64_OR_RI:
+                case MI_X64_XOR_RR: case MI_X64_XOR_RI:
+                case MI_X64_IMUL_RR: case MI_X64_IMUL_RRI:
+                case MI_X64_NEG:
+                case MI_X64_SHL_RI: case MI_X64_SHR_RI: case MI_X64_SAR_RI:
+                case MI_X64_ROL_RI: case MI_X64_ROR_RI:
+                case MI_X64_SHL_CL: case MI_X64_SHR_CL: case MI_X64_SAR_CL:
+                case MI_X64_ROL_CL: case MI_X64_ROR_CL:
+                case MI_X64_SHRD_RI: case MI_X64_SHLD_RI:
+                case MI_X64_BSR: case MI_X64_BSF:
+                case MI_X64_POPCNT: case MI_X64_LZCNT: case MI_X64_TZCNT:
+                case MI_X64_ANDN: case MI_X64_BLSR: case MI_X64_BLSI: case MI_X64_BZHI:
+                    if (pir_x86_flags_dead_after_in_blk(insts, len, j, true)) {
                         dead = pir_x86_gp_dead_after_in_blk(insts, len, j, d, cfg);
                     }
                     break;
@@ -209,8 +465,54 @@ static void x64_post_fold_cleanup(MBlock *blk, const X86FoldCfg *cfg) {
                     break;
             }
         } else {
-            if (ins->op == MI_X64_MOVX_RR || ins->op == MI_X64_MOVX_RI) {
-                dead = pir_x86_xmm_dead_after_in_blk(insts, len, j, d, cfg);
+            switch ((unsigned)ins->op) {
+                /* Pure register-only FP / SIMD ops (never touch EFLAGS, memory, or k1) */
+                case MI_X64_MOVX_RR: case MI_X64_MOVX_RI: case MI_X64_MOV_G2X:
+                case MI_X64_ANDPS: case MI_X64_XORPS:
+                case MI_X64_ADDSS: case MI_X64_ADDSD: case MI_X64_SUBSS: case MI_X64_SUBSD:
+                case MI_X64_MULSS: case MI_X64_MULSD: case MI_X64_DIVSS: case MI_X64_DIVSD:
+                case MI_X64_SQRTSS: case MI_X64_SQRTSD:
+                case MI_X64_ROUNDSS: case MI_X64_ROUNDSD:
+                case MI_X64_CVTSS2SD: case MI_X64_CVTSD2SS:
+                case MI_X64_CVTSI2SS: case MI_X64_CVTSI2SD:
+                case MI_X64_PADDB: case MI_X64_PADDW: case MI_X64_PADDD: case MI_X64_PADDQ:
+                case MI_X64_PSUBB: case MI_X64_PSUBW: case MI_X64_PSUBD: case MI_X64_PSUBQ:
+                case MI_X64_PSUBUSB: case MI_X64_PSUBUSW:
+                case MI_X64_PMULLW: case MI_X64_PMULHW: case MI_X64_PMULHUW: case MI_X64_PMADDWD:
+                case MI_X64_VPMULLD: case MI_X64_VPMULLQ:
+                case MI_X64_VPBROADCAST: case MI_X64_VPOPCNT: case MI_X64_VFMADD213:
+                case MI_X64_VPSLLV: case MI_X64_VPSRLV: case MI_X64_VPSRAV:
+                case MI_X64_PAND: case MI_X64_POR: case MI_X64_PXOR: case MI_X64_PANDN:
+                case MI_X64_ADDPS: case MI_X64_ADDPD: case MI_X64_SUBPS: case MI_X64_SUBPD:
+                case MI_X64_MULPS: case MI_X64_MULPD: case MI_X64_DIVPS: case MI_X64_DIVPD:
+                case MI_X64_PCMPEQB: case MI_X64_PCMPEQW: case MI_X64_PCMPEQD: case MI_X64_PCMPEQQ:
+                case MI_X64_PCMPGTB: case MI_X64_PCMPGTW: case MI_X64_PCMPGTD: case MI_X64_PCMPGTQ:
+                case MI_X64_CMPPS: case MI_X64_CMPPD:
+                case MI_X64_PSHUFD: case MI_X64_SHUFPS: case MI_X64_UNPCKLPS: case MI_X64_UNPCKHPS:
+                case MI_X64_VPSHUFLW: case MI_X64_VPSHUFHW:
+                case MI_X64_VPMOVX: case MI_X64_VPMOV_TRUNC:
+                case MI_X64_PACKSSWB: case MI_X64_PACKSSDW:
+                case MI_X64_VPERM2I128: case MI_X64_VPERMQ: case MI_X64_VSHUFI64X2:
+                case MI_X64_PUNPCKLBW: case MI_X64_PUNPCKLWD: case MI_X64_PUNPCKHWD:
+                case MI_X64_PUNPCKLDQ: case MI_X64_PUNPCKLQDQ: case MI_X64_PUNPCKHQDQ:
+                case MI_X64_CVTDQ2PS: case MI_X64_CVTTPS2DQ:
+                case MI_X64_PMAXUB: case MI_X64_PMINUB:
+                case MI_X64_PMAXUW: case MI_X64_PMINUW:
+                case MI_X64_PMAXUD: case MI_X64_PMINUD:
+                case MI_X64_PMINSB: case MI_X64_PMAXSB:
+                case MI_X64_PMINSW: case MI_X64_PMAXSW:
+                case MI_X64_PMINSD: case MI_X64_PMAXSD:
+                case MI_X64_MINPS:  case MI_X64_MAXPS:
+                case MI_X64_MINPD:  case MI_X64_MAXPD:
+                case MI_X64_PBLENDVB:
+                case MI_X64_VEXTRACTI128: case MI_X64_VINSERTI128: case MI_X64_VPINSR:
+                case MI_X64_PSLLW_I: case MI_X64_PSLLD_I: case MI_X64_PSLLQ_I:
+                case MI_X64_PSRLW_I: case MI_X64_PSRLD_I: case MI_X64_PSRLQ_I:
+                case MI_X64_PSRAW_I: case MI_X64_PSRAD_I:
+                    dead = pir_x86_xmm_dead_after_in_blk(insts, len, j, d, cfg);
+                    break;
+                default:
+                    break;
             }
         }
         if (dead) {
@@ -366,6 +668,266 @@ static bool x64_sw_reject_func_inst(const MInst *ins) {
            (ins->op == MI_X64_SYM_ADDR && ins->op_count >= 2u &&
             ins->ops[1].kind == MOP_SYM && ins->ops[1].u.sym.name &&
             strncmp(ins->ops[1].u.sym.name, "__pir_lsda_", 11) == 0);
+}
+
+/* Cold-sink full-frame shrink-wrapping (x86-64):
+ * When all calls, stack-slot/inarg/outarg accesses, and callee-saved register uses
+ * reside inside a forward-closed cold region R that never returns to hot CFG F = V \ R:
+ *   - Keep every hot path in F completely frameless (no prologue, no epilogue on RET/TAIL).
+ *   - Emit full prologue at the 1..3 F -> R entry sites (prepended when pred_r[v] == 0,
+ *     or in a small trampoline block when pred_r[v] > 0).
+ *   - Emit matching epilogue before any RET/TAIL inside R. */
+typedef struct {
+    bool      active;
+    uint32_t  orig_nblks;
+    uint8_t  *blk_in_r;
+    uint8_t  *blk_prepend;
+    uint32_t *tramp_for_r;
+} X64ColdSinkPlan;
+
+static void x64_cold_sink_free(X64ColdSinkPlan *p) {
+    free(p->blk_in_r);
+    free(p->blk_prepend);
+    free(p->tramp_for_r);
+    memset(p, 0, sizeof(*p));
+}
+
+static bool x64_plan_cold_sink_sw(const MFunc *mf, bool is_win64,
+                                  uint32_t n_cs_gp, uint32_t n_cs_fp,
+                                  X64ColdSinkPlan *out) {
+    memset(out, 0, sizeof(*out));
+    uint32_t nb = mf->blocks.len;
+    if (nb < 2u) return false;
+
+    uint8_t  *blk_need    = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
+    uint8_t  *blk_hot_ret = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
+    uint32_t *out_deg     = (uint32_t *)calloc((size_t)nb, sizeof(uint32_t));
+    uint32_t *pred_in0    = (uint32_t *)calloc((size_t)nb, sizeof(uint32_t));
+    if (!blk_need || !blk_hot_ret || !out_deg || !pred_in0) {
+        free(blk_need); free(blk_hot_ret); free(out_deg); free(pred_in0);
+        return false;
+    }
+
+    bool ok = true;
+    uint32_t total_edges = 0u;
+    for (uint32_t b = 0u; b < nb && ok; ++b) {
+        const MBlock *blk = &mf->blocks.data[b];
+        if (b + 1u < nb) {
+            if (blk->insts.len == 0u ||
+                !x64_sw_is_uncond_term(blk->insts.data[blk->insts.len - 1u].op)) {
+                ok = false;
+                break;
+            }
+        }
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const MInst *ins = &blk->insts.data[j];
+            if (x64_sw_reject_func_inst(ins)) {
+                ok = false;
+                break;
+            }
+            if (ins->is_call || ins->op == MI_X64_CALL || ins->op == MI_X64_CALL_IND ||
+                ins->op == MI_X64_TLS_ADDR || ins->op == MI_LOAD_INARG ||
+                ins->op == MI_INARG_ADDR || ins->op == MI_STORE_OUTARG ||
+                ins->op == MI_COPY_OUTARG_MEM || ins->op == MI_FRAME_ADDR ||
+                ins->op == MI_LOAD_SLOT || ins->op == MI_STORE_SLOT ||
+                ins->op == MI_VA_START || ins->op == MI_X64_MOV_RSP ||
+                ins->op == MI_CALL_ADJ_DOWN || ins->op == MI_CALL_ADJ_UP ||
+                ins->op == MI_X64_PUSH || ins->op == MI_X64_POP) {
+                blk_need[b] = 1u;
+            }
+            if (ins->op == MI_X64_RET || ins->op == MI_X64_TAIL_JMP ||
+                ins->op == MI_X64_TAIL_JMP_IND) {
+                blk_hot_ret[b] = 1u;
+            }
+            for (uint32_t k = 0u; k < ins->op_count; ++k) {
+                const MOperand *op = &ins->ops[k];
+                if (op->kind == MOP_SLOT) {
+                    blk_need[b] = 1u;
+                } else if (op->kind == MOP_PREG) {
+                    MPReg p = op->u.preg;
+                    if (x64_sw_is_cs_gp(p, &is_win64) || x64_sw_is_cs_fp(p, &is_win64) ||
+                        p == X64_RSP) {
+                        blk_need[b] = 1u;
+                    }
+                } else if (op->kind == MOP_BLOCK && op->u.block_id < nb) {
+                    out_deg[b]++;
+                    pred_in0[op->u.block_id]++;
+                } else if (op->kind == MOP_JTABLE && op->u.jtable_id < mf->jtables.len) {
+                    const MJTable *tbl = &mf->jtables.data[op->u.jtable_id];
+                    out_deg[b] += tbl->num_entries + 1u;
+                    for (uint32_t ti = 0u; ti < tbl->num_entries; ++ti) {
+                        if (tbl->targets[ti] < nb) pred_in0[tbl->targets[ti]]++;
+                    }
+                    if (tbl->default_blk < nb) pred_in0[tbl->default_blk]++;
+                }
+            }
+        }
+        total_edges += out_deg[b];
+    }
+    if (!ok || pred_in0[0] != 0u || blk_need[0] != 0u) {
+        free(blk_need); free(blk_hot_ret); free(out_deg); free(pred_in0);
+        return false;
+    }
+    free(pred_in0);
+
+    uint32_t *e_off  = (uint32_t *)calloc((size_t)nb + 1u, sizeof(uint32_t));
+    uint32_t *e_cur  = (uint32_t *)calloc((size_t)nb, sizeof(uint32_t));
+    uint32_t *e_dst  = total_edges ? (uint32_t *)malloc((size_t)total_edges * sizeof(uint32_t)) : NULL;
+    uint32_t *queue  = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint8_t  *reach0 = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
+    uint8_t  *vis    = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
+    if (!e_off || !e_cur || (total_edges && !e_dst) || !queue || !reach0 || !vis) {
+        free(blk_need); free(blk_hot_ret); free(out_deg);
+        free(e_off); free(e_cur); free(e_dst); free(queue); free(reach0); free(vis);
+        return false;
+    }
+    for (uint32_t b = 0u; b < nb; ++b) {
+        e_off[b + 1u] = e_off[b] + out_deg[b];
+        e_cur[b] = e_off[b];
+    }
+    for (uint32_t b = 0u; b < nb; ++b) {
+        const MBlock *blk = &mf->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const MInst *ins = &blk->insts.data[j];
+            for (uint32_t k = 0u; k < ins->op_count; ++k) {
+                const MOperand *op = &ins->ops[k];
+                if (op->kind == MOP_BLOCK && op->u.block_id < nb) {
+                    e_dst[e_cur[b]++] = op->u.block_id;
+                } else if (op->kind == MOP_JTABLE && op->u.jtable_id < mf->jtables.len) {
+                    const MJTable *tbl = &mf->jtables.data[op->u.jtable_id];
+                    for (uint32_t ti = 0u; ti < tbl->num_entries; ++ti) {
+                        if (tbl->targets[ti] < nb) e_dst[e_cur[b]++] = tbl->targets[ti];
+                    }
+                    if (tbl->default_blk < nb) e_dst[e_cur[b]++] = tbl->default_blk;
+                }
+            }
+        }
+    }
+    free(out_deg);
+
+    uint32_t qh = 0u, qt = 0u;
+    reach0[0] = 1u;
+    queue[qt++] = 0u;
+    while (qh < qt) {
+        uint32_t u = queue[qh++];
+        for (uint32_t ei = e_off[u]; ei < e_cur[u]; ++ei) {
+            uint32_t v = e_dst[ei];
+            if (!reach0[v]) {
+                reach0[v] = 1u;
+                queue[qt++] = v;
+            }
+        }
+    }
+
+    qh = 0u; qt = 0u;
+    for (uint32_t b = 0u; b < nb; ++b) {
+        if (reach0[b] && blk_need[b]) {
+            vis[b] = 1u;
+            queue[qt++] = b;
+        }
+    }
+    bool has_cold = (qt > 0u);
+    while (qh < qt) {
+        uint32_t u = queue[qh++];
+        for (uint32_t ei = e_off[u]; ei < e_cur[u]; ++ei) {
+            uint32_t v = e_dst[ei];
+            if (reach0[v] && !vis[v]) {
+                vis[v] = 1u;
+                queue[qt++] = v;
+            }
+        }
+    }
+
+    bool has_hot_ret = false;
+    for (uint32_t b = 0u; b < nb; ++b) {
+        if (reach0[b] && blk_hot_ret[b] && !vis[b]) {
+            has_hot_ret = true;
+            break;
+        }
+    }
+    if (!has_cold || vis[0] || !has_hot_ret) {
+        free(blk_need); free(blk_hot_ret);
+        free(e_off); free(e_cur); free(e_dst); free(queue); free(reach0); free(vis);
+        return false;
+    }
+
+    uint32_t *pred_f  = (uint32_t *)calloc((size_t)nb, sizeof(uint32_t));
+    uint32_t *pred_r  = (uint32_t *)calloc((size_t)nb, sizeof(uint32_t));
+    uint8_t  *jt_side = mf->jtables.len ? (uint8_t *)calloc(mf->jtables.len, sizeof(uint8_t)) : NULL;
+    if (!pred_f || !pred_r || (mf->jtables.len && !jt_side)) {
+        free(pred_f); free(pred_r); free(jt_side);
+        free(blk_need); free(blk_hot_ret);
+        free(e_off); free(e_cur); free(e_dst); free(queue); free(reach0); free(vis);
+        return false;
+    }
+    bool jt_conflict = false;
+    for (uint32_t u = 0u; u < nb; ++u) {
+        if (!reach0[u]) continue;
+        for (uint32_t ei = e_off[u]; ei < e_cur[u]; ++ei) {
+            uint32_t v = e_dst[ei];
+            if (vis[v]) {
+                if (vis[u]) pred_r[v]++;
+                else        pred_f[v]++;
+            }
+        }
+        if (jt_side) {
+            const MBlock *blk = &mf->blocks.data[u];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                const MInst *ins = &blk->insts.data[j];
+                for (uint32_t k = 0u; k < ins->op_count; ++k) {
+                    if (ins->ops[k].kind == MOP_JTABLE && ins->ops[k].u.jtable_id < mf->jtables.len) {
+                        jt_side[ins->ops[k].u.jtable_id] |= vis[u] ? 2u : 1u;
+                        if (jt_side[ins->ops[k].u.jtable_id] == 3u) jt_conflict = true;
+                    }
+                }
+            }
+        }
+    }
+    free(jt_side);
+
+    uint32_t save_sites = 0u;
+    for (uint32_t v = 0u; v < nb; ++v) {
+        if (vis[v] && pred_f[v] > 0u) save_sites++;
+    }
+    if (jt_conflict || save_sites == 0u || save_sites > 3u ||
+        (save_sites > 1u && (n_cs_gp + n_cs_fp) > 4u)) {
+        free(pred_f); free(pred_r);
+        free(blk_need); free(blk_hot_ret);
+        free(e_off); free(e_cur); free(e_dst); free(queue); free(reach0); free(vis);
+        return false;
+    }
+
+    uint8_t  *blk_prepend = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
+    uint32_t *tramp_for_r = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    if (!blk_prepend || !tramp_for_r) {
+        free(blk_prepend); free(tramp_for_r);
+        free(pred_f); free(pred_r);
+        free(blk_need); free(blk_hot_ret);
+        free(e_off); free(e_cur); free(e_dst); free(queue); free(reach0); free(vis);
+        return false;
+    }
+    uint32_t next_tramp = nb;
+    for (uint32_t v = 0u; v < nb; ++v) {
+        tramp_for_r[v] = UINT32_MAX;
+        if (vis[v] && pred_f[v] > 0u) {
+            if (pred_r[v] == 0u) {
+                blk_prepend[v] = 1u;
+            } else {
+                tramp_for_r[v] = next_tramp++;
+            }
+        }
+    }
+
+    out->active      = true;
+    out->orig_nblks  = nb;
+    out->blk_in_r    = vis;
+    out->blk_prepend = blk_prepend;
+    out->tramp_for_r = tramp_for_r;
+
+    free(pred_f); free(pred_r);
+    free(blk_need); free(blk_hot_ret);
+    free(e_off); free(e_cur); free(e_dst); free(queue); free(reach0);
+    return true;
 }
 
 static bool x64_try_shrink_wrap(MFunc *mf, bool use_red_zone, bool has_prologue, bool has_dbg,
@@ -714,11 +1276,71 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
     int64_t inarg_base_off = omit_fp ? (8 + (int64_t)push_bytes + (int64_t)sub_bytes) : 16;
 
     bool has_prologue = (!omit_fp) || (n_cs_gp > 0u) || (sub_bytes > 0u);
+    X64ColdSinkPlan cold_plan;
+    memset(&cold_plan, 0, sizeof(cold_plan));
+    if (!use_red_zone && has_prologue && !has_dbg && mf->dbg_vars.len == 0u &&
+        mf->target->caps.unwind_model != PIR_UNWIND_TABLE &&
+        !need_stack_realign && probe_mode == 0 && !mf->is_variadic &&
+        !mf->has_alloca_dyn && !mf->has_returns_twice_call &&
+        !mf->x64_uses_wide_vec && !mf->x64_ret_wide_vec &&
+        mf->max_out_args_align <= 16u && mf->blocks.len >= 2u &&
+        x64_plan_cold_sink_sw(mf, is_win64, n_cs_gp, n_cs_fp, &cold_plan)) {
+        /* Suppress monolithic mid-function CFI across hot/cold blocks. */
+        mf->omit_fp = true;
+        mf->x64_prologue_blk = UINT32_MAX;
+        uint32_t orig_nb = cold_plan.orig_nblks;
+        for (uint32_t v = 0u; v < orig_nb; ++v) {
+            uint32_t tbid = cold_plan.tramp_for_r[v];
+            if (tbid == UINT32_MAX) continue;
+            MBlock tb;
+            memset(&tb, 0, sizeof(tb));
+            tb.id    = tbid;
+            tb.label = "sw_cold_prol";
+            emit_x64_prologue(&tb.insts, mf, omit_fp, use_push_pop, need_stack_realign,
+                              slot_base_via_spill, probe_mode, sub_bytes, align_req, max_sp_drop,
+                              aligned_base_off, cs_gp, n_cs_gp, cs_gp_off,
+                              cs_fp, n_cs_fp, cs_fp_off, is_win64_va, is_sysv_va,
+                              win_chkstk_sym, 0u);
+            PIR_VEC_PUSH(&tb.insts, minst_make_1(MI_X64_JMP, 0u, 0u, mop_block(v)));
+            PIR_VEC_PUSH(&mf->blocks, tb);
+        }
+        for (uint32_t u = 0u; u < orig_nb; ++u) {
+            if (cold_plan.blk_in_r[u]) continue;
+            MBlock *ub = &mf->blocks.data[u];
+            for (uint32_t j = 0u; j < ub->insts.len; ++j) {
+                MInst *ins = &ub->insts.data[j];
+                for (uint32_t k = 0u; k < ins->op_count; ++k) {
+                    if (ins->ops[k].kind == MOP_BLOCK) {
+                        uint32_t tgt = ins->ops[k].u.block_id;
+                        if (tgt < orig_nb && cold_plan.tramp_for_r[tgt] != UINT32_MAX) {
+                            ins->ops[k].u.block_id = cold_plan.tramp_for_r[tgt];
+                        }
+                    } else if (ins->ops[k].kind == MOP_JTABLE &&
+                               ins->ops[k].u.jtable_id < mf->jtables.len) {
+                        MJTable *tbl = &mf->jtables.data[ins->ops[k].u.jtable_id];
+                        for (uint32_t ti = 0u; ti < tbl->num_entries; ++ti) {
+                            uint32_t tgt = tbl->targets[ti];
+                            if (tgt < orig_nb && cold_plan.tramp_for_r[tgt] != UINT32_MAX) {
+                                tbl->targets[ti] = cold_plan.tramp_for_r[tgt];
+                            }
+                        }
+                        if (tbl->default_blk < orig_nb &&
+                            cold_plan.tramp_for_r[tbl->default_blk] != UINT32_MAX) {
+                            tbl->default_blk = cold_plan.tramp_for_r[tbl->default_blk];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     uint32_t prologue_blk = 0u, first_early_blk = UINT32_MAX;
-    (void)x64_try_shrink_wrap(mf, use_red_zone, has_prologue, has_dbg, is_win64,
-                              need_stack_realign, probe_mode,
-                              &prologue_blk, &first_early_blk);
-    mf->x64_prologue_blk = prologue_blk;
+    if (!cold_plan.active) {
+        (void)x64_try_shrink_wrap(mf, use_red_zone, has_prologue, has_dbg, is_win64,
+                                  need_stack_realign, probe_mode,
+                                  &prologue_blk, &first_early_blk);
+        mf->x64_prologue_blk = prologue_blk;
+    }
 
     /* Compute exact forward dataflow of upper-YMM/ZMM dirtiness so `vzeroupper` is ONLY
      * emitted before calls/exits reachable from a wide (>16B) vector instruction, and never
@@ -821,6 +1443,7 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
         uint32_t n_ret_clean = 0u, n_ret_vzu = 0u;
         for (uint32_t b = 0u; b < orig_nblks; ++b) {
             if (b >= first_early_blk && b < prologue_blk) continue;
+            if (cold_plan.active && b < cold_plan.orig_nblks && !cold_plan.blk_in_r[b]) continue;
             const MBlock *blk = &mf->blocks.data[b];
             bool dirty = ymm_dirty_in ? ymm_dirty_in[b] : false;
             for (uint32_t j = 0u; j < blk->insts.len; ++j) {
@@ -867,102 +1490,13 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
         MInstVec out = {0};
         bool blk_ymm_dirty = ymm_dirty_in ? ymm_dirty_in[b] : false;
 
-        if (b == prologue_blk) {
-            uint32_t ploc = 0u;
-
-            if (omit_fp) {
-                for (uint32_t i = 0u; i < n_cs_gp; ++i) {
-                    PIR_VEC_PUSH(&out, minst_make_1(MI_X64_PUSH, 8u, ploc, mop_preg_use(cs_gp[i])));
-                }
-                if (sub_bytes > 0u) {
-                    if (probe_mode != 0 && (n_cs_gp & 1u) == 0u) {
-                        /* Ensure RSP is 16B-aligned before calling ___chkstk_darwin / __chkstk. */
-                        emit_x64_sp_adjust(&out, true, 8u, 0, win_chkstk_sym, ploc);
-                        emit_x64_sp_adjust(&out, true, sub_bytes - 8u, probe_mode, win_chkstk_sym, ploc);
-                    } else {
-                        emit_x64_sp_adjust(&out, true, sub_bytes, probe_mode, win_chkstk_sym, ploc);
-                    }
-                }
-                for (uint32_t i = 0u; i < n_cs_fp; ++i) {
-                    emit_x64_mem(&out, false, cs_fp[i], X64_RSP, cs_fp_off[i],
-                                 16u, false, X64_SCRATCH_GP0, ploc);
-                }
-            } else {
-                /* push rbp; mov rbp, rsp (establishes 16B-aligned frame pointer chain) */
-                PIR_VEC_PUSH(&out, minst_make_1(MI_X64_PUSH, 8u, ploc, mop_preg_use(X64_RBP)));
-
-                MInst set_fp = minst_make_1(MI_X64_MOV_RSP, 8u, ploc, mop_preg_def(X64_RBP));
-                set_fp.aux_id   = 0u;
-                PIR_VEC_PUSH(&out, set_fp);
-
-                if (use_push_pop) {
-                    for (uint32_t i = 0u; i < n_cs_gp; ++i) {
-                        PIR_VEC_PUSH(&out, minst_make_1(MI_X64_PUSH, 8u, ploc, mop_preg_use(cs_gp[i])));
-                    }
-                    emit_x64_sp_adjust(&out, true, sub_bytes, 0, win_chkstk_sym, ploc);
-                } else if (need_stack_realign && probe_mode != 0) {
-                    /* Probe down to worst-case aligned RSP, then step back before masking down. */
-                    emit_x64_sp_adjust(&out, true, max_sp_drop, probe_mode, win_chkstk_sym, ploc);
-                    emit_x64_sp_adjust(&out, false, align_req - 16u, 0, win_chkstk_sym, ploc);
-                } else {
-                    /* Allocate local frame (with stack probing on macOS/Windows/Linux) */
-                    emit_x64_sp_adjust(&out, true, mf->local_frame_size, probe_mode, win_chkstk_sym, ploc);
-                }
-                if (need_stack_realign) {
-                    emit_x64_align_rsp(&out, align_req, ploc);
-                    if (slot_base_via_spill) {
-                        MInst gsp = minst_make(MI_X64_MOV_RSP, 8u, ploc);
-                        gsp.aux_id = 0u; gsp.op_count = 1u; gsp.ops[0] = mop_preg_def(X64_SCRATCH_GP0);
-                        PIR_VEC_PUSH(&out, gsp);
-                        emit_x64_mem(&out, false, X64_SCRATCH_GP0, X64_RBP, aligned_base_off,
-                                     8u, false, X64_SCRATCH_GP1, ploc);
-                    }
-                } else if (!mf->has_alloca_dyn && mf->max_out_args_align > 16u) {
-                    /* Realign RSP down for >16B-aligned outgoing SysV stack arguments (e.g. _Alignas(32)). */
-                    PIR_VEC_PUSH(&out, minst_make_2(MI_X64_AND_RI, 8u, ploc,
-                        mop_preg_defuse(X64_RSP), mop_imm(-(int64_t)mf->max_out_args_align)));
-                }
-
-                /* Save callee-saved GP registers at fixed negative rbp offsets (when not pushed) */
-                if (!use_push_pop) {
-                    for (uint32_t i = 0u; i < n_cs_gp; ++i) {
-                        emit_x64_mem(&out, false, cs_gp[i], X64_RBP, cs_gp_off[i],
-                                     8u, false, X64_SCRATCH_GP0, ploc);
-                    }
-                }
-
-                /* Save Win64 callee-saved 128-bit XMM registers (xmm6..xmm15). */
-                for (uint32_t i = 0u; i < n_cs_fp; ++i) {
-                    emit_x64_mem(&out, false, cs_fp[i], X64_RBP, cs_fp_off[i],
-                                 16u, false, X64_SCRATCH_GP0, ploc);
-                }
-
-                /* Win64 variadic prologue: home rcx, rdx, r8, r9 into caller's 32B shadow space [rbp+16..40]. */
-                if (is_win64_va) {
-                    static const MPReg WIN64_GP[4] = { X64_RCX, X64_RDX, X64_R8, X64_R9 };
-                    for (uint32_t r = mf->va_fixed_gp; r < 4u; ++r) {
-                        emit_x64_mem(&out, false, WIN64_GP[r], X64_RBP, 16 + (int64_t)(r * 8u),
-                                     8u, false, X64_SCRATCH_GP0, ploc);
-                    }
-                }
-
-                /* SysV AMD64 variadic prologue: save GP arg regs + XMM0..XMM7 into register save area. */
-                if (is_sysv_va) {
-                    static const MPReg SYSV_GP[6] = {
-                        X64_RDI, X64_RSI, X64_RDX, X64_RCX, X64_R8, X64_R9
-                    };
-                    for (uint32_t r = 0u; r < 6u; ++r) {
-                        emit_x64_mem(&out, false, SYSV_GP[r], X64_RBP,
-                                     mf->x64_reg_save_off + (int64_t)(r * 8u),
-                                     8u, false, X64_SCRATCH_GP0, ploc);
-                    }
-                    for (uint32_t r = 0u; r < 8u; ++r) {
-                        emit_x64_mem(&out, false, X64_XMM(r), X64_RBP,
-                                     mf->x64_reg_save_off + 48 + (int64_t)(r * 16u),
-                                     16u, false, X64_SCRATCH_GP0, ploc);
-                    }
-                }
-            }
+        if ((b == prologue_blk && !cold_plan.active) ||
+            (cold_plan.active && b < cold_plan.orig_nblks && cold_plan.blk_prepend[b])) {
+            emit_x64_prologue(&out, mf, omit_fp, use_push_pop, need_stack_realign,
+                              slot_base_via_spill, probe_mode, sub_bytes, align_req, max_sp_drop,
+                              aligned_base_off, cs_gp, n_cs_gp, cs_gp_off,
+                              cs_fp, n_cs_fp, cs_fp_off, is_win64_va, is_sysv_va,
+                              win_chkstk_sym, 0u);
         }
 
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
@@ -1272,7 +1806,8 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                 blk_ymm_dirty = (ins.aux_width != 0u);
             }
             if (ins.op == MI_X64_RET || ins.op == MI_X64_TAIL_JMP || ins.op == MI_X64_TAIL_JMP_IND) {
-                if (b >= first_early_blk && b < prologue_blk && ins.op == MI_X64_RET) {
+                if ((b >= first_early_blk && b < prologue_blk && ins.op == MI_X64_RET) ||
+                    (cold_plan.active && b < cold_plan.orig_nblks && !cold_plan.blk_in_r[b])) {
                     PIR_VEC_PUSH(&out, ins);
                     continue;
                 }
@@ -1309,6 +1844,7 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
         x64_cisc_fold_block(blk, pir_x64_use_vex(mf->target), use_avx512, is_win64);
     }
     free(ymm_dirty_in);
+    x64_cold_sink_free(&cold_plan);
 
     /* Materialize shared epilogue block(s) in exact reserved ID order. */
     if (shared_epi_vzu_blk != UINT32_MAX && shared_epi_blk != UINT32_MAX) {
