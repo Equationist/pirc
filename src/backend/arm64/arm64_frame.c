@@ -2468,7 +2468,7 @@ static bool a64_op_reads_only_low32(const MInst *ins, uint8_t oi) {
             return ins->width <= 4u;
         case MI_A64_ADD_RR: case MI_A64_SUB_RR:
             if (ins->width <= 4u) return true;
-            return oi == 2u && ins->aux_lane2 >= 1u && ins->aux_lane2 <= 3u;
+            return oi == 2u && ((ins->aux_lane2 >= 1u && ins->aux_lane2 <= 3u) || ins->aux_lane2 == 7u);
         case MI_A64_SXTB: case MI_A64_SXTH: case MI_A64_SXTW:
         case MI_A64_UXTB: case MI_A64_UXTH:
             return oi == 1u;
@@ -2803,6 +2803,115 @@ static void a64_tail_merge_trampolines(MFunc *mf, uint32_t prologue_blk, bool ha
         if (tbl->default_blk < nb) tbl->default_blk = remap[tbl->default_blk];
     }
     free(remap);
+}
+
+/* Tail-duplicate trivial leaf/frame-free epilogue blocks (<= 2 insts, no CSR/SP restores,
+ * ending in MI_A64_RET) into <= 6 unconditional non-fallthrough `b epilogue` predecessors. */
+static void a64_tail_dup_trivial_leaf_ret(MFunc *mf, uint32_t prologue_blk,
+                                          uint64_t ret_dead_mask) {
+    uint32_t nblks = mf->blocks.len;
+    if (nblks < 2u) return;
+
+    uint32_t *blk_redir = NULL;
+    bool     *blk_skip  = NULL;
+    uint32_t *next_live = NULL;
+    pir_asm_build_blk_redir(mf, MI_A64_B, &blk_redir, &blk_skip);
+    pir_asm_build_next_live(mf, blk_redir, &next_live);
+
+    bool     *is_triv_ret  = (bool *)calloc((size_t)nblks, sizeof(bool));
+    uint32_t *uncond_preds = (uint32_t *)calloc((size_t)nblks, sizeof(uint32_t));
+    if (!is_triv_ret || !uncond_preds) abort();
+
+    for (uint32_t e = 1u; e < nblks; ++e) {
+        if (blk_skip && blk_skip[e]) continue;
+        const MBlock *eb = &mf->blocks.data[e];
+        uint32_t elen = eb->insts.len;
+        if (elen == 0u || elen > 2u) continue;
+        const MInst *rlast = &eb->insts.data[elen - 1u];
+        if (rlast->op != MI_A64_RET || rlast->is_volatile) continue;
+        if (elen == 2u) {
+            const MInst *i0 = &eb->insts.data[0];
+            if (!a64_post_ra_is_pure(i0) || i0->op == MI_A64_SYM_ADDR) continue;
+            MPReg d = i0->ops[0].u.preg;
+            if (a64_sw_is_cs_gp(d, NULL) || a64_sw_is_cs_fp(d, NULL)) continue;
+        }
+        is_triv_ret[e] = true;
+    }
+
+    for (uint32_t b = 0u; b < nblks; ++b) {
+        if (blk_skip && blk_skip[b]) continue;
+        const MBlock *blk = &mf->blocks.data[b];
+        if (blk->insts.len == 0u) continue;
+        const MInst *last = &blk->insts.data[blk->insts.len - 1u];
+        if (last->op != MI_A64_B || last->op_count != 1u || last->ops[0].kind != MOP_BLOCK) {
+            continue;
+        }
+        uint32_t raw_dst = last->ops[0].u.block_id;
+        uint32_t e = (blk_redir && raw_dst < nblks) ? blk_redir[raw_dst] : raw_dst;
+        uint32_t nl = next_live ? next_live[b] : nblks;
+        if (e < nblks && is_triv_ret[e] && e != b && e != nl &&
+            ((b < prologue_blk) == (e < prologue_blk))) {
+            uncond_preds[e]++;
+        }
+    }
+
+    for (uint32_t b = 0u; b < nblks; ++b) {
+        if (blk_skip && blk_skip[b]) continue;
+        MBlock *blk = &mf->blocks.data[b];
+        if (blk->insts.len == 0u) continue;
+        const MInst *last = &blk->insts.data[blk->insts.len - 1u];
+        if (last->op != MI_A64_B || last->op_count != 1u || last->ops[0].kind != MOP_BLOCK) {
+            continue;
+        }
+        uint32_t raw_dst = last->ops[0].u.block_id;
+        uint32_t e = (blk_redir && raw_dst < nblks) ? blk_redir[raw_dst] : raw_dst;
+        uint32_t nl = next_live ? next_live[b] : nblks;
+        if (e >= nblks || !is_triv_ret[e] || e == b || e == nl ||
+            ((b < prologue_blk) != (e < prologue_blk)) ||
+            uncond_preds[e] == 0u || uncond_preds[e] > 6u) {
+            continue;
+        }
+        const MBlock *eb = &mf->blocks.data[e];
+        uint32_t elen = eb->insts.len;
+        MInst copy[2];
+        for (uint32_t k = 0u; k < elen; ++k) copy[k] = eb->insts.data[k];
+        blk->insts.len--;
+
+        /* If inlining `mov rdst, rsrc; ret` and the immediately preceding pure op defines
+         * dead-at-ret `rsrc`, retarget it directly into `rdst` and emit only `ret`. */
+        if (elen == 2u && blk->insts.len > 0u &&
+            copy[0].op == MI_A64_MOV_RR && (copy[0].width == 4u || copy[0].width == 8u) &&
+            copy[0].op_count == 2u &&
+            copy[0].ops[0].kind == MOP_PREG && copy[0].ops[1].kind == MOP_PREG) {
+            MPReg rdst = copy[0].ops[0].u.preg;
+            MPReg rsrc = copy[0].ops[1].u.preg;
+            if (rdst != rsrc && rdst < 29u && rsrc < 29u && rdst != 18u && rsrc != 18u &&
+                (ret_dead_mask & (UINT64_C(1) << rsrc)) != 0u) {
+                MInst *prev = &blk->insts.data[blk->insts.len - 1u];
+                if (a64_post_ra_is_pure(prev) && prev->op != MI_A64_SYM_ADDR &&
+                    prev->width == copy[0].width &&
+                    prev->ops[0].kind == MOP_PREG && prev->ops[0].is_def && !prev->ops[0].is_use &&
+                    prev->ops[0].u.preg == rsrc) {
+                    prev->ops[0].u.preg = rdst;
+                    if (prev->op == MI_A64_MOV_RR && prev->width == 8u &&
+                        prev->ops[1].kind == MOP_PREG && prev->ops[1].u.preg == rdst) {
+                        blk->insts.len--;
+                    }
+                    PIR_VEC_PUSH(&blk->insts, copy[1]);
+                    continue;
+                }
+            }
+        }
+        for (uint32_t k = 0u; k < elen; ++k) {
+            PIR_VEC_PUSH(&blk->insts, copy[k]);
+        }
+    }
+
+    free(uncond_preds);
+    free(is_triv_ret);
+    free(next_live);
+    free(blk_skip);
+    free(blk_redir);
 }
 
 static void emit_arm64_epilogue(MInstVec *out, const MFunc *mf, bool leaf_no_fp,
@@ -3723,7 +3832,7 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                 mi.ops[0].u.preg == mi.ops[1].u.preg) {
                 continue;
             }
-            if (mi.op == MI_A64_FMOV_RR && mi.width == 16u &&
+            if (mi.op == MI_A64_FMOV_RR &&
                 mi.ops[0].kind == MOP_PREG && mi.ops[1].kind == MOP_PREG &&
                 mi.ops[0].u.preg == mi.ops[1].u.preg) {
                 continue;
@@ -4586,6 +4695,9 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
         free(blk_skip);
         free(blk_redir);
     }
+
+    /* Inline trivial <= 2-insn leaf/frame-free `ret` epilogues into <= 6 `b epilogue` sites. */
+    a64_tail_dup_trivial_leaf_ret(mf, prologue_blk, a64_ret_dead_mask);
 
     return true;
 }

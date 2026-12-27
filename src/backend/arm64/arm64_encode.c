@@ -31,6 +31,10 @@ typedef struct {
     PirObjBaseCtx        base;
     uint32_t             cur_sec;
     const uint32_t      *blk_redir;
+    const uint64_t      *blk_est_start;
+    const uint64_t      *blk_est_end;
+    uint32_t             cur_blk;
+    uint32_t             nblks;
     bool                 need_branch_relax;
     bool                 need_tbz_relax;
     bool                 use_jt16;
@@ -337,11 +341,23 @@ static void enc_cbz_block(A64EncCtx *ctx, uint32_t sf, bool is_nz, uint32_t rt, 
     }
 }
 
+static bool a64_should_relax_tbz(const A64EncCtx *ctx, uint32_t dst_blk) {
+    if (ctx->need_tbz_relax || ctx->need_branch_relax) return true;
+    if (!ctx->blk_est_start || !ctx->blk_est_end ||
+        ctx->cur_blk >= ctx->nblks || dst_blk >= ctx->nblks) {
+        return true;
+    }
+    uint64_t dist = (dst_blk > ctx->cur_blk)
+        ? (ctx->blk_est_start[dst_blk] - ctx->blk_est_start[ctx->cur_blk])
+        : (ctx->blk_est_end[ctx->cur_blk] - ctx->blk_est_start[dst_blk]);
+    return dist >= 7000u;
+}
+
 static void enc_tbz_block(A64EncCtx *ctx, bool is_nz, uint32_t rt, uint32_t bit, uint32_t dst_blk) {
     uint32_t b5  = (bit >> 5u) & 1u;
     uint32_t b40 = bit & 31u;
     uint32_t op  = is_nz ? 1u : 0u;
-    if (ctx->need_tbz_relax) {
+    if (a64_should_relax_tbz(ctx, dst_blk)) {
         emit32(ctx, (b5 << 31u) | 0x36000000u | ((op ^ 1u) << 24u) | (b40 << 19u) | (2u << 5u) | rt);
         enc_b_block(ctx, dst_blk);
     } else {
@@ -525,10 +541,11 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             bool is_sub = (ins->op == MI_A64_SUB_RR || ins->op == MI_A64_SUBS_RR);
             bool set_f  = (ins->op == MI_A64_ADDS_RR || ins->op == MI_A64_SUBS_RR);
             if ((ins->op == MI_A64_ADD_RR || ins->op == MI_A64_SUB_RR) &&
-                ins->aux_lane2 >= 1u && ins->aux_lane2 <= 3u) {
+                ((ins->aux_lane2 >= 1u && ins->aux_lane2 <= 3u) || ins->aux_lane2 == 7u)) {
                 uint32_t opt = (ins->aux_lane2 == 1u) ? 2u /* UXTW */
                              : (ins->aux_lane2 == 2u) ? 6u /* SXTW */
-                                                      : 0u;/* UXTB */
+                             : (ins->aux_lane2 == 3u) ? 0u /* UXTB */
+                                                      : 1u;/* UXTH */
                 enc_addsub_ext(ctx, sf, is_sub, false, gp_num(d), gp_num(n), gp_num(m),
                                opt, ins->aux_width);
             } else if ((d == A64_SP || n == A64_SP) &&
@@ -1006,13 +1023,8 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_A64_FMOV_RR: {
             uint32_t d = fp_num(ins->ops[0].u.preg);
             uint32_t n = fp_num(ins->ops[1].u.preg);
-            if (ins->width == 16u) {
-                /* ORR vd.16b, vn.16b, vn.16b */
-                emit32(ctx, 0x4EA01C00u | (n << 16u) | (n << 5u) | d);
-            } else {
-                uint32_t ftype = (ins->width == 8u) ? 1u : 0u;
-                emit32(ctx, 0x1E204000u | (ftype << 22u) | (n << 5u) | d);
-            }
+            /* 0-cycle register-rename vector move: MOV vd.16b, vn.16b (ORR vd.16b, vn.16b, vn.16b) */
+            emit32(ctx, 0x4EA01C00u | (n << 16u) | (n << 5u) | d);
             return true;
         }
 
@@ -1216,7 +1228,23 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
         }
 
-        case MI_A64_VAND: case MI_A64_VORR: case MI_A64_VEOR: case MI_A64_VBIT: {
+        case MI_A64_VAND:
+            if (ins->aux_id == 1u) {
+                /* NEON BIC (vector, immediate): bic vd.{4h,8h,2s,4s}, #imm8 [, lsl #s] */
+                uint32_t q = 0u, sz = 0u;
+                neon_arr_bits(ins->arr, &q, &sz);
+                uint32_t imm8  = (uint32_t)ins->ops[1].u.imm & 0xFFu;
+                uint32_t abc   = (imm8 >> 5u) & 7u;
+                uint32_t defgh = imm8 & 0x1Fu;
+                uint32_t sh    = (uint32_t)(ins->aux_width / 8u) & 3u;
+                uint32_t cmode = (sz == 1u) ? (0x9u | ((sh & 1u) << 1u))
+                                            : (0x1u | (sh << 1u));
+                emit32(ctx, 0x2F000400u | (q << 30u) | (abc << 16u) | (cmode << 12u)
+                          | (defgh << 5u) | fp_num(ins->ops[0].u.preg));
+                return true;
+            }
+            /* fall through */
+        case MI_A64_VORR: case MI_A64_VEOR: case MI_A64_VBIT: {
             uint32_t q = 0u, sz = 0u;
             neon_arr_bits(ins->arr, &q, &sz);
             (void)sz;
@@ -1516,36 +1544,45 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
 
 /* ---- PirCodeEmitter vtable callbacks for AArch64 Direct Object Emission ---- */
 
-static uint64_t a64_estimate_func_insts(const MFunc *mf, const bool *blk_skip,
-                                          const bool *is_loop_hdr) {
-    uint64_t est_insts = 0u;
+static uint64_t a64_est_inst_words(const MInst *ins) {
+    switch ((unsigned)ins->op) {
+        case MI_NOP:             return 0u;
+        case MI_A64_SWITCH_TBL:  return 16u;
+        case MI_A64_ATOMIC_CAS:  return 10u;
+        case MI_A64_ATOMIC_RMW:  return 6u;
+        case MI_A64_TLS_ADDR:    return 6u;
+        case MI_A64_SYM_ADDR:    return 2u;
+        case MI_A64_TBZ:
+        case MI_A64_TBNZ:        return 2u;
+        case MI_A64_MOV_SP:
+            return (ins->aux_id == 2u || ins->aux_id == 3u) ? 14u : 1u;
+        default:
+            return 1u;
+    }
+}
+
+static uint64_t a64_build_est_offsets(const MFunc *mf, const bool *blk_skip,
+                                      const bool *is_loop_hdr,
+                                      uint64_t *blk_est_start, uint64_t *blk_est_end) {
+    uint64_t cur = 0u;
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
-        if (blk_skip[b]) continue;
-        const MBlock *blk = &mf->blocks.data[b];
-        est_insts += (b > 0u && is_loop_hdr && is_loop_hdr[b]) ? 4u : 1u;
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            const MInst *ins = &blk->insts.data[j];
-            switch ((unsigned)ins->op) {
-                case MI_A64_SWITCH_TBL:  est_insts += 16u; break;
-                case MI_A64_ATOMIC_CAS:  est_insts += 10u; break;
-                case MI_A64_ATOMIC_RMW:  est_insts += 6u;  break;
-                case MI_A64_TLS_ADDR:    est_insts += 6u;  break;
-                case MI_A64_SYM_ADDR:    est_insts += 2u;  break;
-                case MI_A64_TBZ:
-                case MI_A64_TBNZ:        est_insts += 2u;  break;
-                case MI_A64_MOV_SP:
-                    est_insts += (ins->aux_id == 2u || ins->aux_id == 3u) ? 14u : 1u;
-                    break;
-                default:
-                    est_insts += 1u;
-                    break;
+        if (!blk_skip[b] && b > 0u && is_loop_hdr && is_loop_hdr[b]) {
+            cur += 3u; /* Worst-case 16-byte alignment padding (up to 12 bytes = 3 insns) */
+        }
+        blk_est_start[b] = cur;
+        if (!blk_skip[b]) {
+            const MBlock *blk = &mf->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                cur += a64_est_inst_words(&blk->insts.data[j]);
             }
         }
+        blk_est_end[b] = cur;
     }
+    uint64_t total = cur;
     for (uint32_t j = 0u; j < mf->jtables.len; ++j) {
-        est_insts += (uint64_t)mf->jtables.data[j].num_entries + 1u;
+        total += (uint64_t)mf->jtables.data[j].num_entries + 1u;
     }
-    return est_insts;
+    return total;
 }
 
 static bool a64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
@@ -1634,9 +1671,17 @@ static bool a64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
     uint64_t *jt_offs = ctx->jt_count ? (uint64_t *)calloc(ctx->jt_count, sizeof(uint64_t)) : NULL;
     if (ctx->jt_count && !jt_offs) abort();
 
-    uint64_t est_insts = a64_estimate_func_insts(mf, blk_skip, is_loop_hdr);
+    uint64_t *blk_est_start = nblks ? (uint64_t *)calloc(nblks, sizeof(uint64_t)) : NULL;
+    uint64_t *blk_est_end   = nblks ? (uint64_t *)calloc(nblks, sizeof(uint64_t)) : NULL;
+    if (nblks && (!blk_est_start || !blk_est_end)) abort();
+
+    uint64_t est_insts = a64_build_est_offsets(mf, blk_skip, is_loop_hdr,
+                                               blk_est_start, blk_est_end);
+    ctx->blk_est_start     = blk_est_start;
+    ctx->blk_est_end       = blk_est_end;
+    ctx->nblks             = nblks;
     ctx->need_branch_relax = (est_insts * 4u > 524288u);
-    ctx->need_tbz_relax    = (est_insts * 4u > 28672u) || ctx->need_branch_relax;
+    ctx->need_tbz_relax    = ctx->need_branch_relax;
     ctx->use_jt16          = (est_insts * 4u < 96000u) && !ctx->need_branch_relax;
 
     uint64_t *blk_off = nblks ? (uint64_t *)calloc(nblks, sizeof(uint64_t)) : NULL;
@@ -1651,6 +1696,7 @@ static bool a64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
 
         for (uint32_t b = 0u; b < nblks && ok; ++b) {
             if (blk_skip[b]) continue;
+            ctx->cur_blk = b;
             if (b > 0u && is_loop_hdr[b]) {
                 pir_obj_sec_align(obj, ctx->cur_sec, 16u);
             }
@@ -1840,12 +1886,17 @@ static bool a64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
 
     pir_obj_fixup_free(&ctx->fixups);
     free(is_loop_hdr);
+    free(blk_est_start);
+    free(blk_est_end);
     free(jt_offs);
     free(blk_off);
     free(ctx->jt_syms);
-    ctx->jt_syms   = NULL;
-    ctx->jt_count  = 0u;
-    ctx->blk_redir = NULL;
+    ctx->jt_syms       = NULL;
+    ctx->jt_count      = 0u;
+    ctx->blk_redir     = NULL;
+    ctx->blk_est_start = NULL;
+    ctx->blk_est_end   = NULL;
+    ctx->nblks         = 0u;
     free(next_live_tbl);
     free(blk_redir);
     free(blk_skip);

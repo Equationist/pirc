@@ -913,6 +913,12 @@ static void refresh_derived_caps(PirTargetSpec *spec) {
                                     (spec->arch == PIR_ARCH_X86_64 &&
                                      spec->caps.max_simd_bits >= 128u &&
                                      spec->caps.has_avx512_vl);
+    if (spec->arch == PIR_ARCH_X86_64) {
+        bool avx512_vl = (spec->caps.max_simd_bits >= 512u && spec->caps.has_avx512_vl);
+        spec->caps.alloc_fpr = !spec->caps.has_hw_fp ? 0u
+                             : avx512_vl             ? 30u
+                             : (d != NULL ? d->alloc_fpr : 14u);
+    }
 }
 
 static void populate_target_abi_flags(PirTargetSpec *out, const PirArchDesc *d) {

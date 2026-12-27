@@ -57,6 +57,13 @@ typedef struct {
     uint8_t   *la_alsl_side;    /* LoongArch64: operand index (0 or 1) holding fused shl */
     uint8_t   *cmp_inverted;    /* CMP_{GE,LE,GT} emitted without xori 1; all users invert cond */
     bool       ext_analysis_done; /* Pass 2a-2 val_ext_mask / ext_elided finalized */
+
+    /* Out-of-line cold clamp block placement metadata (RV64) */
+    uint32_t  *clamp_cont_of;   /* orig_mblk -> cont_mblk (or UINT32_MAX) */
+    uint8_t   *clamp_is_cont;   /* 1 if mblk is a clamp continuation block */
+    uint8_t   *clamp_is_cold;   /* 1 if mblk is an out-of-line cold clamp block */
+    uint32_t   clamp_map_cap;
+    uint32_t   clamp_count;
 } Rv64ISelCtx;
 
 enum {
@@ -673,6 +680,86 @@ static bool rv64_match_shl_shl(const Rv64ISelCtx *c, const PirInst *inst,
     if (out_x)     *out_x     = &inner->operands[0];
     if (out_sh)    *out_sh    = c1 + c2;
     if (out_inner) *out_inner = inner_iid;
+    return true;
+}
+
+/* Match consecutive constant arithmetic right shifts:
+ *   sar.w(sar.w(x, c1), c2) -> sar.w(x, min(c1 + c2, bits - 1)). */
+static bool rv64_match_sar_sar(const Rv64ISelCtx *c, const PirInst *inst,
+                               const PirOperand **out_x, uint64_t *out_sh,
+                               PirInstId *out_inner) {
+    if (inst->op != PIR_OP_SAR || (inst->flags & PIR_FLAG_TRAP) != 0u) return false;
+    uint8_t w = rv64_val_width(inst->ty);
+    if (w != 4u && w != 8u) return false;
+    uint32_t bits = (uint32_t)w * 8u;
+    if (inst->operands[0].kind != PIR_OPER_VAL) return false;
+    uint64_t c2 = 0u;
+    if (!rv64_eval_const_u64(c, &inst->operands[1], &c2)) return false;
+    c2 &= (uint64_t)(bits - 1u);
+
+    PirInstId inner_iid = c->val_def_inst[inst->operands[0].u.val];
+    if (inner_iid == PIR_INVALID_ID) return false;
+    const PirInst *inner = &c->fn->insts.data[inner_iid];
+    if (inner->op != PIR_OP_SAR || (inner->flags & PIR_FLAG_TRAP) != 0u ||
+        rv64_val_width(inner->ty) != w) {
+        return false;
+    }
+    uint64_t c1 = 0u;
+    if (!rv64_eval_const_u64(c, &inner->operands[1], &c1)) return false;
+    c1 &= (uint64_t)(bits - 1u);
+    uint64_t comb = c1 + c2;
+    if (comb >= (uint64_t)bits) comb = (uint64_t)(bits - 1u);
+
+    if (out_x)     *out_x     = &inner->operands[0];
+    if (out_sh)    *out_sh    = comb;
+    if (out_inner) *out_inner = inner_iid;
+    return true;
+}
+
+/* Match RV64 sar.i32/i64(sext_from_i8_or_i16(x), k) -> slli (64-8*sw); srai min(64-8*sw+k, 63).
+ * Eliminates the middle srai 48/56 when sext is single-use in the same block and not already sext. */
+static bool rv64_match_sar_sext(const Rv64ISelCtx *c, uint32_t blk_id, const PirInst *inst,
+                                bool check_single_use, const PirOperand **out_x,
+                                uint32_t *out_pad, uint32_t *out_tot_sh,
+                                PirInstId *out_sext) {
+    if (!c->target || c->target->arch != PIR_ARCH_RV64) return false;
+    if (inst->op != PIR_OP_SAR || (inst->flags & PIR_FLAG_TRAP) != 0u) return false;
+    uint8_t w = rv64_val_width(inst->ty);
+    if (w != 4u && w != 8u) return false;
+    if (inst->operands[0].kind != PIR_OPER_VAL || inst->operands[0].u.val >= c->fn->values.len) {
+        return false;
+    }
+    uint64_t k = 0u;
+    if (!rv64_eval_const_u64(c, &inst->operands[1], &k)) return false;
+    uint32_t bits = (uint32_t)w * 8u;
+    k &= (uint64_t)(bits - 1u);
+
+    PirValueId sv = inst->operands[0].u.val;
+    PirInstId siid = c->val_def_inst[sv];
+    if (siid == PIR_INVALID_ID || c->val_def_blk[sv] != blk_id) return false;
+    if (check_single_use) {
+        if (c->val_uses[sv] != 1u || c->inst_fused[siid] || c->is_fusion_root[siid]) return false;
+    }
+    if (c->ext_elided && c->ext_elided[siid]) return false;
+    const PirInst *sext = &c->fn->insts.data[siid];
+    if (sext->op != PIR_OP_SEXT || sext->operand_count != 1u ||
+        sext->ty.kind != PIR_TYPE_SCALAR || sext->operands[0].kind == PIR_OPER_IMM_INT) {
+        return false;
+    }
+    uint8_t sw = rv64_val_width(sext->operands[0].type);
+    if (sw != 1u && sw != 2u) return false;
+    uint8_t need_bit = (sw == 1u) ? RV64_EXT_SEXT8 : RV64_EXT_SEXT16;
+    if (c->ext_analysis_done && (rv64_op_ext_mask(c, &sext->operands[0]) & need_bit) != 0u) {
+        return false;
+    }
+    uint32_t pad = 64u - (uint32_t)sw * 8u;
+    uint32_t tot = pad + (uint32_t)k;
+    if (tot > 63u) tot = 63u;
+
+    if (out_x)      *out_x      = &sext->operands[0];
+    if (out_pad)    *out_pad    = pad;
+    if (out_tot_sh) *out_tot_sh = tot;
+    if (out_sext)   *out_sext   = siid;
     return true;
 }
 
@@ -2428,6 +2515,20 @@ static void rv64_recompute_uses(Rv64ISelCtx *c, const PirValueId *alias) {
                 if (rv64_match_shl_shl(c, inst, &xop, NULL, NULL) && xop &&
                     xop->kind == PIR_OPER_VAL && xop->u.val < nv) {
                     c->val_uses[alias ? rv64_canon_val(alias, xop->u.val) : xop->u.val]++;
+                }
+            } else if (inst->op == PIR_OP_SAR && inst->ty.kind == PIR_TYPE_SCALAR &&
+                       (c->is_fusion_root[iid] == 1u || c->is_fusion_root[iid] == 2u)) {
+                const PirOperand *xop = NULL;
+                if (c->is_fusion_root[iid] == 2u) {
+                    if (rv64_match_sar_sext(c, b, inst, false, &xop, NULL, NULL, NULL) && xop &&
+                        xop->kind == PIR_OPER_VAL && xop->u.val < nv) {
+                        c->val_uses[alias ? rv64_canon_val(alias, xop->u.val) : xop->u.val]++;
+                    }
+                } else {
+                    if (rv64_match_sar_sar(c, inst, &xop, NULL, NULL) && xop &&
+                        xop->kind == PIR_OPER_VAL && xop->u.val < nv) {
+                        c->val_uses[alias ? rv64_canon_val(alias, xop->u.val) : xop->u.val]++;
+                    }
                 }
             } else if ((inst->op == PIR_OP_ADD || inst->op == PIR_OP_PTR_ADD) &&
                        c->la_alsl_sh && c->la_alsl_sh[iid] != 0u) {
@@ -4749,6 +4850,20 @@ static void rv64_analyze_fusion(Rv64ISelCtx *c) {
                 }
             }
 
+            /* Fold sar(sext_from_i8_or_i16(x), k) -> slli 48/56; srai (48/56 + k), and
+             * consecutive sar(sar(x, c1), c2) -> sar(x, min(c1 + c2, bits - 1)). */
+            if (inst->op == PIR_OP_SAR && !c->inst_fused[iid] && !c->is_fusion_root[iid]) {
+                PirInstId sext_iid = PIR_INVALID_ID;
+                PirInstId inner_iid = PIR_INVALID_ID;
+                if (rv64_match_sar_sext(c, b, inst, true, NULL, NULL, NULL, &sext_iid)) {
+                    c->inst_fused[sext_iid] = 1u;
+                    c->is_fusion_root[iid]  = 2u;
+                } else if (rv64_match_sar_sar(c, inst, NULL, NULL, &inner_iid) &&
+                           !c->inst_fused[inner_iid] && !c->is_fusion_root[inner_iid]) {
+                    c->is_fusion_root[iid] = 1u;
+                }
+            }
+
             /* RV64 FMA fusion: single-use same-block [fast] FMUL feeding [fast] FADD / FSUB -> fmadd/fmsub/fnmsub.
              * Strict IEEE-754 ops (without PIR_FLAG_FAST) require double rounding and MUST NOT fuse!
              * When both operands are fusable FMULs (e.g. biquad: b1*xn - a1*yn), prefer the LATER-defined
@@ -5073,7 +5188,7 @@ static void rv64_analyze_fusion(Rv64ISelCtx *c) {
             if (c->inst_fused[iid]) continue;
             const PirInst *inst = &fn->insts.data[iid];
             if (!pir_isel_inst_can_trap(inst) &&
-                (inst->op == PIR_OP_SHL || inst->op == PIR_OP_SEXT || inst->op == PIR_OP_ZEXT ||
+                (inst->op == PIR_OP_SHL || inst->op == PIR_OP_SAR || inst->op == PIR_OP_SEXT || inst->op == PIR_OP_ZEXT ||
                  inst->op == PIR_OP_ADD || inst->op == PIR_OP_PTR_ADD ||
                  inst->op == PIR_OP_EXTRACT || inst->op == PIR_OP_INSERT ||
                  inst->op == PIR_OP_BITCAST || inst->op == PIR_OP_SPLAT) &&
@@ -5263,6 +5378,259 @@ static void emit_select(Rv64ISelCtx *c, MVReg dst, MVReg cond, MVReg tv, MVReg f
     mfunc_add_edge(c->mf, f_mb, m_mb);
 
     c->cur_mblk = m_mb;
+}
+
+static MCond rv64_swap_cmp_cond(MCond cc) {
+    if (cc == MCOND_LT) return MCOND_GT;
+    if (cc == MCOND_GT) return MCOND_LT;
+    if (cc == MCOND_LE) return MCOND_GE;
+    if (cc == MCOND_GE) return MCOND_LE;
+    if (cc == MCOND_CC) return MCOND_HI;
+    if (cc == MCOND_HI) return MCOND_CC;
+    if (cc == MCOND_LS) return MCOND_CS;
+    if (cc == MCOND_CS) return MCOND_LS;
+    return cc;
+}
+
+static bool rv64_val_matches_clamp_arm(const Rv64ISelCtx *c, PirValueId x_v,
+                                       const PirOperand *arm_op) {
+    if (arm_op->kind != PIR_OPER_VAL || arm_op->u.val >= c->fn->values.len) return false;
+    PirValueId av = rv64_peel_copy(c, arm_op->u.val);
+    if (av == x_v) return true;
+    /* Chained two-sided clamp: y = select(x > HI, HI, select(x < LO, LO, x)). */
+    PirInstId ai = c->val_def_inst[av];
+    if (ai != PIR_INVALID_ID && c->val_def_blk[av] == c->cur_pblk) {
+        const PirInst *sel2 = &c->fn->insts.data[ai];
+        if (sel2->op == PIR_OP_SELECT && sel2->operand_count == 3u) {
+            uint64_t tmp = 0u;
+            bool t_c = rv64_eval_const_u64(c, &sel2->operands[1], &tmp);
+            bool f_c = rv64_eval_const_u64(c, &sel2->operands[2], &tmp);
+            if (t_c && !f_c && sel2->operands[2].kind == PIR_OPER_VAL &&
+                sel2->operands[2].u.val < c->fn->values.len &&
+                rv64_peel_copy(c, sel2->operands[2].u.val) == x_v) {
+                return true;
+            }
+            if (f_c && !t_c && sel2->operands[1].kind == PIR_OPER_VAL &&
+                sel2->operands[1].u.val < c->fn->values.len &&
+                rv64_peel_copy(c, sel2->operands[1].u.val) == x_v) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* Recognize genuine constant-bound clamp patterns:
+ *   select(x > K, K, x), select(x >= K, K, x), select(x < K, K, x), select(x <= K, K, x),
+ *   plus inverted polarities and off-by-one canonicalizations (x >= K+1 ? K : x, x <= K-1 ? K : x),
+ *   where |K| >= 16 and the common (in-range) arm is x (or a chained clamp of x).
+ * Excludes 50/50 register min/max and equality selects. */
+static bool rv64_is_const_clamp_select(const Rv64ISelCtx *c, const PirInst *cmp,
+                                       const PirOperand *def_op, const PirOperand *cmv_op,
+                                       uint8_t sel_w, MCond cc_clamp) {
+    if (!c->target || c->target->arch != PIR_ARCH_RV64) return false;
+    if (cmp->op < PIR_OP_CMP_LT_S || cmp->op > PIR_OP_CMP_GE_U ||
+        cmp->ty.kind != PIR_TYPE_SCALAR || cmp->operand_count != 2u) {
+        return false;
+    }
+    if (def_op->kind != PIR_OPER_VAL) return false;
+    uint64_t k_cl_raw = 0u;
+    if (!rv64_eval_const_u64(c, cmv_op, &k_cl_raw)) return false;
+
+    uint64_t k_cmp_raw = 0u;
+    bool l_const = rv64_eval_const_u64(c, &cmp->operands[0], &k_cmp_raw);
+    bool r_const = false;
+    if (!l_const) {
+        r_const = rv64_eval_const_u64(c, &cmp->operands[1], &k_cmp_raw);
+    }
+    if (!l_const && !r_const) return false;
+
+    const PirOperand *x_op = l_const ? &cmp->operands[1] : &cmp->operands[0];
+    if (x_op->kind != PIR_OPER_VAL || x_op->u.val >= c->fn->values.len) return false;
+    PirValueId x_v = rv64_peel_copy(c, x_op->u.val);
+    if (!rv64_val_matches_clamp_arm(c, x_v, def_op)) return false;
+
+    MCond x_cc = l_const ? rv64_swap_cmp_cond(cc_clamp) : cc_clamp;
+    uint8_t cw = rv64_val_width(cmp->ty);
+    bool is_signed = (x_cc == MCOND_LT || x_cc == MCOND_LE || x_cc == MCOND_GT || x_cc == MCOND_GE);
+
+    if (is_signed) {
+        int64_t s_cmp = (cw == 1u) ? (int64_t)(int8_t)k_cmp_raw
+                      : (cw == 2u) ? (int64_t)(int16_t)k_cmp_raw
+                      : (cw == 4u) ? (int64_t)(int32_t)k_cmp_raw : (int64_t)k_cmp_raw;
+        int64_t s_cl  = (sel_w == 1u) ? (int64_t)(int8_t)k_cl_raw
+                      : (sel_w == 2u) ? (int64_t)(int16_t)k_cl_raw
+                      : (sel_w == 4u) ? (int64_t)(int32_t)k_cl_raw : (int64_t)k_cl_raw;
+        if (x_cc == MCOND_GT || x_cc == MCOND_GE) {
+            bool match_k = (s_cl == s_cmp) || (x_cc == MCOND_GE && s_cmp > INT64_MIN && s_cl == s_cmp - 1);
+            return match_k && s_cl >= 16;
+        }
+        if (x_cc == MCOND_LT || x_cc == MCOND_LE) {
+            bool match_k = (s_cl == s_cmp) || (x_cc == MCOND_LE && s_cmp < INT64_MAX && s_cl == s_cmp + 1);
+            return match_k && (s_cl <= -16 || s_cl >= 16);
+        }
+        return false;
+    }
+
+    uint64_t cmask = (cw == 1u) ? UINT64_C(0xFF)
+                   : (cw == 2u) ? UINT64_C(0xFFFF)
+                   : (cw == 4u) ? UINT64_C(0xFFFFFFFF) : UINT64_MAX;
+    uint64_t smask = (sel_w == 1u) ? UINT64_C(0xFF)
+                   : (sel_w == 2u) ? UINT64_C(0xFFFF)
+                   : (sel_w == 4u) ? UINT64_C(0xFFFFFFFF) : UINT64_MAX;
+    uint64_t u_cmp = k_cmp_raw & cmask;
+    uint64_t u_cl  = k_cl_raw & smask;
+    if (x_cc == MCOND_HI || x_cc == MCOND_CS) {
+        bool match_k = (u_cl == u_cmp) || (x_cc == MCOND_CS && u_cmp > 0u && u_cl == u_cmp - 1u);
+        return match_k && u_cl >= 16u;
+    }
+    if (x_cc == MCOND_CC || x_cc == MCOND_LS) {
+        bool match_k = (u_cl == u_cmp) || (x_cc == MCOND_LS && u_cmp < UINT64_MAX && u_cl == u_cmp + 1u);
+        return match_k && u_cl >= 16u;
+    }
+    return false;
+}
+
+static void rv64_record_clamp_split(Rv64ISelCtx *c, uint32_t orig_mb,
+                                    uint32_t cont_mb, uint32_t cold_mb) {
+    uint32_t need = orig_mb;
+    if (cont_mb > need) need = cont_mb;
+    if (cold_mb > need) need = cold_mb;
+    need += 1u;
+    if (need > c->clamp_map_cap) {
+        uint32_t ncap = c->clamp_map_cap ? c->clamp_map_cap : 32u;
+        while (ncap < need) ncap *= 2u;
+        uint32_t *nc = (uint32_t *)realloc(c->clamp_cont_of, (size_t)ncap * sizeof(uint32_t));
+        uint8_t  *ni = (uint8_t *)realloc(c->clamp_is_cont, (size_t)ncap * sizeof(uint8_t));
+        uint8_t  *nl = (uint8_t *)realloc(c->clamp_is_cold, (size_t)ncap * sizeof(uint8_t));
+        if (!nc || !ni || !nl) abort();
+        for (uint32_t k = c->clamp_map_cap; k < ncap; ++k) {
+            nc[k] = UINT32_MAX;
+            ni[k] = 0u;
+            nl[k] = 0u;
+        }
+        c->clamp_cont_of = nc;
+        c->clamp_is_cont = ni;
+        c->clamp_is_cold = nl;
+        c->clamp_map_cap = ncap;
+    }
+    c->clamp_cont_of[orig_mb] = cont_mb;
+    c->clamp_is_cont[cont_mb] = 1u;
+    c->clamp_is_cold[cold_mb] = 1u;
+    c->clamp_count++;
+}
+
+/* Emit out-of-line cold-arm clamp: hot path falls through with a single not-taken b<cc> cold_mb;
+ * cold_mb (placed at end of function) loads/copies clamp bound into dst and jumps back to cont_mb. */
+static void rv64_emit_cold_clamp(Rv64ISelCtx *c, MVReg dst, MVReg def_v,
+                                 MOperand lo, MOperand ro, MCond cc,
+                                 bool reuse_lo, bool reuse_ro, uint64_t clamp_val,
+                                 uint32_t loc) {
+    uint32_t orig_mb = c->cur_mblk;
+    uint32_t cold_mb = mfunc_new_block(c->mf, "clamp_c");
+    uint32_t cont_mb = mfunc_new_block(c->mf, "clamp_k");
+
+    emit_copy(c, dst, def_v, 8u, loc);
+    MOperand b_lo = (lo.kind == MOP_VREG && lo.u.vreg == def_v) ? mop_vreg_use(dst) : lo;
+    MOperand b_ro = (ro.kind == MOP_VREG && ro.u.vreg == def_v) ? mop_vreg_use(dst) : ro;
+    emit(c, minst_make_4(MI_RV32_BCC, 8u, loc, b_lo, b_ro, mop_cond(cc), mop_block(cold_mb)));
+    emit(c, minst_make_1(MI_RV32_J, 8u, loc, mop_block(cont_mb)));
+    mfunc_add_edge(c->mf, orig_mb, cold_mb);
+    mfunc_add_edge(c->mf, orig_mb, cont_mb);
+
+    c->cur_mblk = cold_mb;
+    if (reuse_lo && lo.kind == MOP_VREG) {
+        emit_copy(c, dst, lo.u.vreg, 8u, loc);
+    } else if (reuse_ro && ro.kind == MOP_VREG) {
+        emit_copy(c, dst, ro.u.vreg, 8u, loc);
+    } else {
+        emit_li(c, dst, clamp_val, loc);
+    }
+    emit(c, minst_make_1(MI_RV32_J, 8u, loc, mop_block(cont_mb)));
+    mfunc_add_edge(c->mf, cold_mb, cont_mb);
+
+    rv64_record_clamp_split(c, orig_mb, cont_mb, cold_mb);
+    c->cur_mblk = cont_mb;
+}
+
+/* Reorder mf->blocks so each clamp continuation block immediately follows its split block
+ * (eliminating the hot-path jump via fallthrough) and all cold clamp blocks sit at function end. */
+static void rv64_place_cold_blocks(MFunc *mf, const uint32_t *cont_of,
+                                   const uint8_t *is_cont, const uint8_t *is_cold,
+                                   uint32_t map_cap, uint32_t clamp_count) {
+    uint32_t nb = mf->blocks.len;
+    if (clamp_count == 0u || nb <= 1u) return;
+
+    uint32_t *new_order  = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint32_t *old_to_new = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint8_t  *visited    = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
+    MBlock   *reordered  = (MBlock *)malloc((size_t)nb * sizeof(MBlock));
+    if (!new_order || !old_to_new || !visited || !reordered) abort();
+
+    uint32_t out_n = 0u;
+    for (uint32_t b = 0u; b < nb; ++b) {
+        bool cold_b = (b < map_cap && is_cold[b] != 0u);
+        bool cont_b = (b < map_cap && is_cont[b] != 0u);
+        if (visited[b] || cold_b || cont_b) continue;
+        uint32_t cur = b;
+        while (cur < nb && !visited[cur]) {
+            visited[cur] = 1u;
+            new_order[out_n++] = cur;
+            uint32_t nxt = (cur < map_cap) ? cont_of[cur] : UINT32_MAX;
+            if (nxt < nb && !visited[nxt]) cur = nxt;
+            else                           break;
+        }
+    }
+    for (uint32_t b = 0u; b < nb; ++b) {
+        bool cold_b = (b < map_cap && is_cold[b] != 0u);
+        if (!visited[b] && !cold_b) {
+            visited[b] = 1u;
+            new_order[out_n++] = b;
+        }
+    }
+    for (uint32_t b = 0u; b < nb; ++b) {
+        if (!visited[b]) {
+            visited[b] = 1u;
+            new_order[out_n++] = b;
+        }
+    }
+
+    for (uint32_t i = 0u; i < nb; ++i) {
+        old_to_new[new_order[i]] = i;
+        reordered[i] = mf->blocks.data[new_order[i]];
+        reordered[i].id = i;
+    }
+    memcpy(mf->blocks.data, reordered, (size_t)nb * sizeof(MBlock));
+
+    for (uint32_t b = 0u; b < nb; ++b) {
+        MBlock *blk = &mf->blocks.data[b];
+        for (uint32_t s = 0u; s < blk->succs.len; ++s) {
+            if (blk->succs.data[s] < nb) blk->succs.data[s] = old_to_new[blk->succs.data[s]];
+        }
+        for (uint32_t p = 0u; p < blk->preds.len; ++p) {
+            if (blk->preds.data[p] < nb) blk->preds.data[p] = old_to_new[blk->preds.data[p]];
+        }
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            MInst *ins = &blk->insts.data[j];
+            for (uint8_t k = 0u; k < ins->op_count; ++k) {
+                if (ins->ops[k].kind == MOP_BLOCK && ins->ops[k].u.block_id < nb) {
+                    ins->ops[k].u.block_id = old_to_new[ins->ops[k].u.block_id];
+                }
+            }
+        }
+    }
+    for (uint32_t ji = 0u; ji < mf->jtables.len; ++ji) {
+        MJTable *jt = &mf->jtables.data[ji];
+        if (jt->default_blk < nb) jt->default_blk = old_to_new[jt->default_blk];
+        for (uint32_t ti = 0u; ti < jt->num_entries; ++ti) {
+            if (jt->targets[ti] < nb) jt->targets[ti] = old_to_new[jt->targets[ti]];
+        }
+    }
+
+    free(new_order);
+    free(old_to_new);
+    free(visited);
+    free(reordered);
 }
 
 /* =========================================================================
@@ -7132,6 +7500,59 @@ static void isel_inst(Rv64ISelCtx *c, PirInstId iid, const PirInst *inst) {
                 }
             }
 
+            if (inst->op == PIR_OP_SAR && c->is_fusion_root && c->is_fusion_root[iid] == 2u) {
+                const PirOperand *xop = NULL;
+                uint32_t pad = 0u, tot_sh = 0u;
+                if (rv64_match_sar_sext(c, c->cur_pblk, inst, false, &xop, &pad, &tot_sh, NULL) && xop) {
+                    MVReg xv = mat_op(c, xop, loc);
+                    MVReg t = new_gp(c);
+                    emit(c, minst_make_3(MI_RV32_SLLI, 8u, loc,
+                        mop_vreg_def(t), mop_vreg_use(xv), mop_imm((int64_t)pad)));
+                    emit(c, minst_make_3(MI_RV32_SRAI, 8u, loc,
+                        mop_vreg_def(dst), mop_vreg_use(t), mop_imm((int64_t)tot_sh)));
+                    return;
+                }
+            }
+
+            if (inst->op == PIR_OP_SAR && c->is_fusion_root && c->is_fusion_root[iid] == 1u) {
+                const PirOperand *xop = NULL;
+                uint64_t comb_sh = 0u;
+                if (rv64_match_sar_sar(c, inst, &xop, &comb_sh, NULL) && xop) {
+                    MVReg xv = mat_op(c, xop, loc);
+                    emit(c, minst_make_3(MI_RV32_SRAI, opw, loc,
+                        mop_vreg_def(dst), mop_vreg_use(xv), mop_imm((int64_t)comb_sh)));
+                    return;
+                }
+            }
+
+            /* Merge subword normalization + constant right shift on RV64:
+             *   sar.i16(x, k): slli 48; srai 48; srai k -> slli 48; srai (48 + k)
+             *   sar.i8(x, k):  slli 56; srai 56; srai k -> slli 56; srai (56 + k)
+             *   shr.i16(x, k): slli 48; srli 48; srli k -> slli 48; srli (48 + k) */
+            if (is_shr && w < 4u && (is_sar || w == 2u) &&
+                c->target && c->target->arch == PIR_ARCH_RV64 &&
+                inst->operands[0].kind != PIR_OPER_IMM_INT &&
+                inst->operands[1].kind == PIR_OPER_IMM_INT) {
+                uint64_t sh = pir_isel_eval_imm_u64(&inst->operands[1]);
+                if (inst->flags & PIR_FLAG_TRAP) {
+                    if (sh >= bits) { emit(c, minst_make(MI_RV32_UNIMP, 8u, loc)); return; }
+                } else {
+                    sh &= (uint64_t)(bits - 1u);
+                }
+                uint8_t need_bit = is_sar ? ((w == 1u) ? RV64_EXT_SEXT8 : RV64_EXT_SEXT16)
+                                          : RV64_EXT_ZEXT16;
+                if (!c->ext_analysis_done || (rv64_op_ext_mask(c, &inst->operands[0]) & need_bit) == 0u) {
+                    uint32_t pad = 64u - bits;
+                    MVReg raw = mat_op(c, &inst->operands[0], loc);
+                    MVReg t = new_gp(c);
+                    emit(c, minst_make_3(MI_RV32_SLLI, 8u, loc,
+                        mop_vreg_def(t), mop_vreg_use(raw), mop_imm((int64_t)pad)));
+                    emit(c, minst_make_3(is_sar ? MI_RV32_SRAI : MI_RV32_SRLI, 8u, loc,
+                        mop_vreg_def(dst), mop_vreg_use(t), mop_imm((int64_t)(pad + (uint32_t)sh))));
+                    return;
+                }
+            }
+
             MVReg lhs = (is_shr && w < 4u) ? mat_ext(c, &inst->operands[0], w, is_sar, loc)
                                            : mat_op(c, &inst->operands[0], loc);
 
@@ -7588,6 +8009,26 @@ static void isel_inst(Rv64ISelCtx *c, PirInstId iid, const PirInst *inst) {
 
                     const PirOperand *def_op = swap ? &inst->operands[1] : &inst->operands[2];
                     const PirOperand *cmv_op = swap ? &inst->operands[2] : &inst->operands[1];
+
+                    /* Constant-bound clamp: put the rare clamp arm out-of-line so the common
+                     * in-range path falls through with a single not-taken branch (0 BR_PEN). */
+                    if (rv64_is_const_clamp_select(c, cmp, def_op, cmv_op, w, cc)) {
+                        uint64_t src_imm = 0u;
+                        (void)rv64_eval_const_u64(c, cmv_op, &src_imm);
+                        uint64_t k0 = 0u, k1 = 0u;
+                        bool can_reuse_lo = (cw == w) && (cw == 8u || ext_s_l) &&
+                                            lo.kind == MOP_VREG &&
+                                            rv64_eval_const_u64(c, lhs_op, &k0) && k0 == src_imm;
+                        bool can_reuse_ro = !can_reuse_lo && (cw == w) && (cw == 8u || ext_s_r) &&
+                                            ro.kind == MOP_VREG &&
+                                            rv64_eval_const_u64(c, rhs_op, &k1) && k1 == src_imm;
+                        uint64_t mat_cl = (w == 4u) ? (uint64_t)(int64_t)(int32_t)(uint32_t)src_imm : src_imm;
+                        MVReg def_v = mat_op(c, def_op, loc);
+                        rv64_emit_cold_clamp(c, dst, def_v, lo, ro, cc,
+                                             can_reuse_lo, can_reuse_ro, mat_cl, loc);
+                        return;
+                    }
+
                     emit_copy(c, dst, mat_op(c, def_op, loc), 8u, loc);
 
                     MOperand cmv_src;
@@ -7659,6 +8100,24 @@ static void isel_inst(Rv64ISelCtx *c, PirInstId iid, const PirInst *inst) {
                     bool swap = (f_is_c && !t_is_c);
                     const PirOperand *def_op = swap ? &inst->operands[1] : &inst->operands[2];
                     const PirOperand *cmv_op = swap ? &inst->operands[2] : &inst->operands[1];
+                    MCond cc = (swap != c_inv) ? MCOND_EQ : MCOND_NE;
+                    if (cv_c != PIR_INVALID_ID && c->val_def_inst[cv_c] != PIR_INVALID_ID) {
+                        const PirInst *cmp = &c->fn->insts.data[c->val_def_inst[cv_c]];
+                        if (cmp->op >= PIR_OP_CMP_LT_S && cmp->op <= PIR_OP_CMP_GE_U) {
+                            MCond cl_cc = pir_isel_icmp_to_mcond(cmp->op);
+                            if (swap) cl_cc = pir_asm_invert_cond(cl_cc);
+                            if (rv64_is_const_clamp_select(c, cmp, def_op, cmv_op, w, cl_cc)) {
+                                uint64_t si = 0u;
+                                (void)rv64_eval_const_u64(c, cmv_op, &si);
+                                uint64_t mat_cl = (w == 4u) ? (uint64_t)(int64_t)(int32_t)(uint32_t)si : si;
+                                MVReg def_v = mat_op(c, def_op, loc);
+                                rv64_emit_cold_clamp(c, dst, def_v, mop_vreg_use(cond),
+                                                     mop_preg_use(RV32_ZERO), cc,
+                                                     false, false, mat_cl, loc);
+                                return;
+                            }
+                        }
+                    }
                     emit_copy(c, dst, mat_op(c, def_op, loc), 8u, loc);
                     MOperand cmv_src;
                     uint64_t si = 0u;
@@ -7671,7 +8130,6 @@ static void isel_inst(Rv64ISelCtx *c, PirInstId iid, const PirInst *inst) {
                     } else {
                         cmv_src = mop_vreg_use(mat_op(c, cmv_op, loc));
                     }
-                    MCond cc = (swap != c_inv) ? MCOND_EQ : MCOND_NE;
                     MInst cm = minst_make(MI_RV32_MV, 8u, loc);
                     cm.op_count = 5u;
                     cm.ops[0]   = mop_vreg_defuse(dst);
@@ -12683,9 +13141,15 @@ bool pir_rv64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn
         rv64_opt_rvv_lmul2_wmacc(out_mf);
         rv64_licm_pure_defs(out_mf);
         rv64_mark_rvv_early_clobber(out_mf);
+        rv64_place_cold_blocks(out_mf, ctx.clamp_cont_of, ctx.clamp_is_cont,
+                               ctx.clamp_is_cold, ctx.clamp_map_cap, ctx.clamp_count);
         free(vreg_sext32);
         free(vreg_nonneg);
     }
+
+    free(ctx.clamp_cont_of);
+    free(ctx.clamp_is_cont);
+    free(ctx.clamp_is_cold);
 
     free(ctx.val_def_inst);
     free(ctx.val_def_blk);

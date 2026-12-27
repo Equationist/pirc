@@ -1321,6 +1321,7 @@ typedef struct {
     uint8_t    use_cnt;    /* Saturated use count (0..255) across MI_PCOPY and normal insts */
     bool       is_remat_const; /* True whenever remat_ok[v] is set (before any cost override) */
     bool       remat_is_zero;  /* True for 1-insn trivial zero immediate (remat_cost == 1) */
+    bool       split_gp_low_boost; /* Split-GP (Thumb-1) inner-loop header IV or [base, idx] operand */
 } LiveInterval;
 
 typedef struct {
@@ -2310,18 +2311,109 @@ static void compute_intervals(const MFunc *mf, const ArchRegDesc *desc,
     bool pair_fp_explicit  = track_cold && desc->fp_alias_mode == FP_ALIAS_EVEN_PAIR;
     bool low16_fp_explicit = track_cold && desc->fp_alias_mode == FP_ALIAS_LOW16 &&
                              desc->fp_pool != T2_FP_REGS_F32;
-    uint64_t *cur_live      = NULL;
-    uint8_t  *v_call_cnt    = NULL;
-    uint8_t  *v_call_unsafe = NULL;
-    uint32_t *v_max_call_bw = NULL;
-    uint64_t *v_call_bw_sum = NULL;
+    uint64_t *cur_live         = NULL;
+    uint8_t  *v_call_cnt       = NULL;
+    uint8_t  *v_call_unsafe    = NULL;
+    uint32_t *v_max_call_bw    = NULL;
+    uint64_t *v_call_bw_sum    = NULL;
+    uint8_t  *v_has_hot_call   = NULL;
+    uint8_t  *v_has_cold_call  = NULL;
+    uint8_t  *is_cold_call_blk = NULL;
     if (track_cold) {
-        cur_live      = (uint64_t *)calloc((size_t)words, sizeof(uint64_t));
-        v_call_cnt    = (uint8_t *)calloc((size_t)nv + 1u, sizeof(uint8_t));
-        v_call_unsafe = (uint8_t *)calloc((size_t)nv + 1u, sizeof(uint8_t));
-        v_max_call_bw = (uint32_t *)calloc((size_t)nv + 1u, sizeof(uint32_t));
-        v_call_bw_sum = (uint64_t *)calloc((size_t)nv + 1u, sizeof(uint64_t));
-        if (!cur_live || !v_call_cnt || !v_call_unsafe || !v_max_call_bw || !v_call_bw_sum) abort();
+        cur_live         = (uint64_t *)calloc((size_t)words, sizeof(uint64_t));
+        v_call_cnt       = (uint8_t *)calloc((size_t)nv + 1u, sizeof(uint8_t));
+        v_call_unsafe    = (uint8_t *)calloc((size_t)nv + 1u, sizeof(uint8_t));
+        v_max_call_bw    = (uint32_t *)calloc((size_t)nv + 1u, sizeof(uint32_t));
+        v_call_bw_sum    = (uint64_t *)calloc((size_t)nv + 1u, sizeof(uint64_t));
+        v_has_hot_call   = (uint8_t *)calloc((size_t)nv + 1u, sizeof(uint8_t));
+        v_has_cold_call  = (uint8_t *)calloc((size_t)nv + 1u, sizeof(uint8_t));
+        is_cold_call_blk = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
+        uint8_t *blk_has_call = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
+        if (!cur_live || !v_call_cnt || !v_call_unsafe || !v_max_call_bw ||
+            !v_call_bw_sum || !v_has_hot_call || !v_has_cold_call ||
+            !is_cold_call_blk || !blk_has_call) abort();
+        for (uint32_t bi_c = 0u; bi_c < nb; ++bi_c) {
+            const MBlock *cblk = &mf->blocks.data[bi_c];
+            for (uint32_t j_c = 0u; j_c < cblk->insts.len; ++j_c) {
+                if (cblk->insts.data[j_c].is_call) {
+                    blk_has_call[bi_c] = 1u;
+                    break;
+                }
+            }
+        }
+        /* Identify 1-predecessor error / cold switch call arms that do not dominate
+         * any loop latch (returning/exiting arms, multi-way switch cases, or conditional
+         * arms with a call-free sibling bypass at >= loop weight). */
+        for (uint32_t bi_c = 0u; bi_c < nb; ++bi_c) {
+            if (!blk_has_call[bi_c]) continue;
+            const MBlock *cblk = &mf->blocks.data[bi_c];
+            uint32_t arm_b = bi_c;
+            for (uint32_t hop = 0u; hop < 2u; ++hop) {
+                if (mf->blocks.data[arm_b].preds.len != 1u) break;
+                uint32_t up = mf->blocks.data[arm_b].preds.data[0];
+                if (up >= nb || up == arm_b || up == bi_c) break;
+                if (mf->blocks.data[up].succs.len != 1u) break;
+                arm_b = up;
+            }
+            if (mf->blocks.data[arm_b].preds.len != 1u) continue;
+            uint32_t par_b = mf->blocks.data[arm_b].preds.data[0];
+            if (par_b >= nb || par_b == arm_b || par_b == bi_c) continue;
+            const MBlock *pblk = &mf->blocks.data[par_b];
+            if (pblk->succs.len < 2u) continue;
+            bool exits_loop = true;
+            for (uint32_t si_c = 0u; si_c < cblk->succs.len; ++si_c) {
+                uint32_t sb_c = cblk->succs.data[si_c];
+                if (sb_c >= nb || blk_weight[sb_c] >= blk_weight[bi_c]) {
+                    exits_loop = false;
+                    break;
+                }
+            }
+            bool is_switch_arm = (pblk->succs.len >= 3u);
+            bool has_callfree_bypass = false;
+            if (!exits_loop && !is_switch_arm) {
+                for (uint32_t si_c = 0u; si_c < pblk->succs.len; ++si_c) {
+                    uint32_t other_s = pblk->succs.data[si_c];
+                    if (other_s >= nb || other_s == arm_b || other_s == bi_c) continue;
+                    if (mf->blocks.data[other_s].succs.len == 0u) continue;
+                    if (blk_weight[other_s] > blk_weight[bi_c] ||
+                        (blk_weight[other_s] == blk_weight[bi_c] && !blk_has_call[other_s])) {
+                        has_callfree_bypass = true;
+                        break;
+                    }
+                }
+            }
+            if (exits_loop || is_switch_arm || has_callfree_bypass) {
+                is_cold_call_blk[bi_c] = 1u;
+            }
+        }
+        free(blk_has_call);
+    }
+
+    bool track_split_gp = (desc->spill_gp_regs_len > 0u);
+    uint8_t  *is_loop_hdr  = NULL;
+    uint32_t *v_hdr_phi_bw = NULL;
+    uint32_t  max_fn_bw    = 1u;
+    if (track_split_gp) {
+        is_loop_hdr  = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
+        v_hdr_phi_bw = (uint32_t *)calloc((size_t)nv + 1u, sizeof(uint32_t));
+        if (!is_loop_hdr || !v_hdr_phi_bw) abort();
+        for (uint32_t b = 0u; b < nb; ++b) {
+            if (blk_weight[b] > max_fn_bw) max_fn_bw = blk_weight[b];
+        }
+        for (uint32_t h = 0u; h < nb; ++h) {
+            if (blk_weight[h] < 8u) continue;
+            const MBlock *hblk = &mf->blocks.data[h];
+            if (hblk->preds.len < 2u) continue;
+            bool has_outer_pred = false;
+            bool has_loop_pred  = false;
+            for (uint32_t pi_h = 0u; pi_h < hblk->preds.len; ++pi_h) {
+                uint32_t pb = hblk->preds.data[pi_h];
+                if (pb >= nb) continue;
+                if (blk_weight[pb] < blk_weight[h]) has_outer_pred = true;
+                else has_loop_pred = true;
+            }
+            if (has_outer_pred && has_loop_pred) is_loop_hdr[h] = 1u;
+        }
     }
 
     /* 1. Assign dense even instruction positions across blocks.
@@ -2340,6 +2432,17 @@ static void compute_intervals(const MFunc *mf, const ArchRegDesc *desc,
         uint64_t *def_s = &b_def[(size_t)b * words];
         uint32_t bw = blk_weight[b];
         const MBlock *blk = &mf->blocks.data[b];
+        uint32_t hdr_feed_bw = 0u;
+        if (track_split_gp && bw >= 8u) {
+            for (uint32_t si = 0u; si < blk->succs.len; ++si) {
+                uint32_t sb = blk->succs.data[si];
+                if (sb < nb && is_loop_hdr[sb] && blk_weight[sb] <= bw &&
+                    (blk_weight[sb] >= 64u || blk_weight[sb] == max_fn_bw) &&
+                    blk_weight[sb] > hdr_feed_bw) {
+                    hdr_feed_bw = blk_weight[sb];
+                }
+            }
+        }
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const MInst *ins = &blk->insts.data[j];
             if (ins->op == MI_PCOPY) {
@@ -2362,9 +2465,22 @@ static void compute_intervals(const MFunc *mf, const ArchRegDesc *desc,
                         add_spill_weight(&v_ivs[dv], bw);
                         if (bw > v_ivs[dv].max_bw) v_ivs[dv].max_bw = bw;
                         v_ivs[dv].is_global = true;
+                        if (v_hdr_phi_bw && hdr_feed_bw > v_hdr_phi_bw[dv]) {
+                            v_hdr_phi_bw[dv] = hdr_feed_bw;
+                        }
                     }
                 }
                 continue;
+            }
+            if (track_split_gp && bw >= 8u &&
+                (ins->op == MI_T2_LD_IDX || ins->op == MI_T2_ST_IDX) &&
+                ins->op_count >= 3u) {
+                for (uint8_t k = 1u; k <= 2u; ++k) {
+                    if (ins->ops[k].kind == MOP_VREG && ins->ops[k].is_use &&
+                        ins->ops[k].u.vreg < nv) {
+                        v_ivs[ins->ops[k].u.vreg].split_gp_low_boost = true;
+                    }
+                }
             }
             bool is_copy_op = (ins->op == MI_COPY || ins->op == MI_RV32_FMV_RR);
             /* Uses first */
@@ -2392,6 +2508,15 @@ static void compute_intervals(const MFunc *mf, const ArchRegDesc *desc,
                 }
             }
         }
+    }
+    if (track_split_gp) {
+        for (uint32_t v = 0u; v < nv; ++v) {
+            if (v_hdr_phi_bw[v] > 0u && v_ivs[v].alu_weight >= (uint64_t)v_hdr_phi_bw[v]) {
+                v_ivs[v].split_gp_low_boost = true;
+            }
+        }
+        free(is_loop_hdr);
+        free(v_hdr_phi_bw);
     }
 
     /* 3. Backward liveness fixed point. */
@@ -2488,7 +2613,9 @@ static void compute_intervals(const MFunc *mf, const ArchRegDesc *desc,
                 iv_add_range_desc(call_iv, pos, pos + 1u);
                 if (track_cold) {
                     bool unsafe_call = is_cold_split_unsafe_call(ins);
-                    uint32_t cbw = blk_weight[bi];
+                    uint32_t raw_cbw = blk_weight[bi];
+                    bool     cold_cb = (is_cold_call_blk[bi] != 0u);
+                    uint32_t cbw     = cold_cb ? ((raw_cbw >= 8u) ? (raw_cbw >> 3u) : 1u) : raw_cbw;
                     for (uint32_t wi = 0u; wi < words; ++wi) {
                         uint64_t bits = cur_live[wi];
                         uint32_t base = wi << 6u;
@@ -2508,6 +2635,8 @@ static void compute_intervals(const MFunc *mf, const ArchRegDesc *desc,
                                 v_call_unsafe[lv] = 1u;
                             } else {
                                 if (v_call_cnt[lv] < 255u) v_call_cnt[lv]++;
+                                if (cold_cb) v_has_cold_call[lv] = 1u;
+                                else if (raw_cbw >= 8u) v_has_hot_call[lv] = 1u;
                                 if (cbw > v_max_call_bw[lv]) v_max_call_bw[lv] = cbw;
                                 if (v_call_bw_sum[lv] <= UINT64_MAX - (uint64_t)cbw) {
                                     v_call_bw_sum[lv] += (uint64_t)cbw;
@@ -2733,7 +2862,7 @@ static void compute_intervals(const MFunc *mf, const ArchRegDesc *desc,
      * around crossed calls is strictly cheaper than spilling v at its uses/defs. */
     if (track_cold) {
         for (uint32_t v = 0u; v < nv; ++v) {
-            uint32_t max_cc = (v_max_call_bw[v] >= 8u) ? 4u : 16u;
+            uint32_t max_cc = v_has_hot_call[v] ? 4u : (v_has_cold_call[v] ? 24u : 16u);
             if (mf->vregs.data[v].fixed_preg == MREG_NONE &&
                 !remat_ok[v] &&
                 !v_call_unsafe[v] &&
@@ -2753,6 +2882,9 @@ static void compute_intervals(const MFunc *mf, const ArchRegDesc *desc,
         free(v_call_unsafe);
         free(v_max_call_bw);
         free(v_call_bw_sum);
+        free(v_has_hot_call);
+        free(v_has_cold_call);
+        free(is_cold_call_blk);
     }
 
     free(blk_start);
@@ -2817,8 +2949,13 @@ static void remove_copy_hint(CopyHints *h, MVReg partner) {
 }
 
 static uint64_t iv_eff_spill_weight(const LiveInterval *iv, bool split_gp) {
-    (void)split_gp;
-    return iv->spill_weight;
+    uint64_t w = iv->spill_weight;
+    if (split_gp && iv->split_gp_low_boost && !iv->is_remat_const && iv->remat_cost == 0u) {
+        uint64_t add = w >> 1u;
+        uint64_t cap = UINT64_MAX >> 18u;
+        w = (w >= cap - add) ? cap : (w + add);
+    }
+    return w;
 }
 
 static uint64_t iv_compute_spill_score(const LiveInterval *iv, uint32_t seg_len, bool split_gp) {
@@ -2836,13 +2973,15 @@ static uint64_t iv_compute_spill_score(const LiveInterval *iv, uint32_t seg_len,
         r = (r + x / r) >> 1u;
         if (r == 0u) r = UINT64_C(1);
     }
-    /* Cap span penalty for real loop-hot values so huge loop bodies (switch-VM/DFA
-     * or unrolled inner loops) do not let short temporaries or non-loop values evict
-     * core loop state. On split-regfile GP targets (e.g. Thumb-1 r0..r7 vs r8..r10),
-     * keep a higher cap for sparse spans so dense inner-loop ALU/mem vregs claim r0..r7. */
-    if (!iv->is_remat_const && iv->remat_cost == 0u && iv->max_bw >= 8u) {
-        uint64_t r_cap = (iv->use_cnt >= 4u) ? UINT64_C(8) : UINT64_C(16);
-        if (r > r_cap) r = r_cap;
+    /* Cap span penalty for real loop-hot values and high-use depth-0 state (e.g. large
+     * dispatch/match functions) so short temporaries do not evict core state. */
+    if (!iv->is_remat_const && iv->remat_cost == 0u) {
+        if (iv->max_bw >= 8u) {
+            uint64_t r_cap = (iv->use_cnt >= 4u) ? UINT64_C(8) : UINT64_C(16);
+            if (r > r_cap) r = r_cap;
+        } else if (iv->use_cnt >= 6u) {
+            if (r > UINT64_C(8)) r = UINT64_C(8);
+        }
     }
     if (iv->remat_cost == 1u) {
         if (w <= 8u) return 0u;
@@ -3531,6 +3670,8 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
                     bool     any_loop_cc_victim      = false;
                     bool     any_hotter_real_victim  = false;
                     bool     any_deeper_real_victim  = false;
+                    bool     all_strong_dom          = !cur_is_remat;
+                    bool     any_score_override      = false;
                     bool     ok     = true;
                     for (uint32_t idx = 0u; idx < rl->len; ++idx) {
                         const RegEntry *e = &rl->data[idx];
@@ -3538,12 +3679,33 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
                         if (e->end <= cur_s) continue;
                         uint32_t u = e->v;
                         if (!iv_intersects_fast(cur, &v_ivs[u])) continue;
-                        if ((rvv_m2_class && v_ivs[u].byte_size == 32u) ||
-                            evict_cnt[u] >= 8u || v_ivs[u].spill_score >= score_lim) {
+                        if ((rvv_m2_class && v_ivs[u].byte_size == 32u) || evict_cnt[u] >= 8u) {
                             ok = false;
                             break;
                         }
                         bool u_is_remat = (v_ivs[u].remat_cost > 0u || v_ivs[u].is_remat_const);
+                        uint64_t u_eff_w = iv_eff_spill_weight(&v_ivs[u], split_gp_prio);
+                        /* Antisymmetric heavy-state protection: a low-use (<= 8) interval
+                         * never evicts a real interval with >= 4x higher spill_weight. */
+                        if (!cur_is_remat && !u_is_remat && cur->use_cnt <= 8u &&
+                            cur_eff_w <= (UINT64_MAX >> 2u) &&
+                            u_eff_w >= cur_eff_w * UINT64_C(4)) {
+                            ok = false;
+                            break;
+                        }
+                        bool strong_dom_u = !cur_is_remat &&
+                            (u_is_remat ||
+                             (v_ivs[u].use_cnt <= 8u &&
+                              u_eff_w <= (UINT64_MAX >> 2u) &&
+                              cur_eff_w >= u_eff_w * UINT64_C(4)));
+                        if (!strong_dom_u) all_strong_dom = false;
+                        if (v_ivs[u].spill_score >= score_lim) {
+                            if (!strong_dom_u) {
+                                ok = false;
+                                break;
+                            }
+                            any_score_override = true;
+                        }
                         /* A rematerializable constant must never evict a real loop value. */
                         if (cur_is_remat && !u_is_remat && v_ivs[u].max_bw >= 8u) {
                             ok = false;
@@ -3570,7 +3732,6 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
                          * >2x higher weighted spill cost. On split-regfile GP ISAs (Thumb-1),
                          * a hotter inner-loop vreg may freely evict a colder outer-loop value
                          * from r4..r7 because r8..r10 provide a callee-saved spill tier. */
-                        uint64_t u_eff_w = iv_eff_spill_weight(&v_ivs[u], split_gp_prio);
                         bool allow_split_cs_ev = split_gp_prio && !cur_is_remat &&
                                                  cur->max_bw > v_ivs[u].max_bw;
                         if (!cur->crosses_call && v_ivs[u].crosses_call &&
@@ -3591,11 +3752,20 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
                         sum_rw = (u_eff_w > UINT64_MAX - sum_rw) ? UINT64_MAX : (sum_rw + u_eff_w);
                         ncl++;
                         if (sum_sc >= score_lim) {
-                            ok = false;
-                            break;
+                            if (!all_strong_dom) {
+                                ok = false;
+                                break;
+                            }
+                            any_score_override = true;
                         }
                     }
                     if (!ok || ncl == 0u) continue;
+                    if (any_score_override) {
+                        uint64_t dom_mult = allow_cold_ev ? UINT64_C(8) : UINT64_C(4);
+                        if (sum_rw > (UINT64_MAX >> 3u) || cur_eff_w < sum_rw * dom_mult) {
+                            continue;
+                        }
+                    }
                     if ((ncl > 1u || any_loop_cc_victim) && sum_rw > cur_eff_w) {
                         continue;
                     }
@@ -6244,6 +6414,8 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
 
     bool allow_pred_gp_scratch_sc = enable_pred_sc && mf->target != NULL &&
                                     arch_allows_cross_blk_gp_scratch_sc(mf->target->arch);
+    bool allow_pred_a64_x15_sc    = enable_pred_sc && mf->target != NULL &&
+                                    mf->target->arch == PIR_ARCH_ARM64;
 
     for (uint32_t b = 0u; b < nb; ++b) {
         MBlock *blk = &mf->blocks.data[b];
@@ -6268,7 +6440,8 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
         }
         int32_t  gp_sc_slot[3]  = { -1, -1, -1 };
         uint8_t  gp_sc_width[3] = { 0u, 0u, 0u };
-        if (allow_pred_gp_scratch_sc && blk_sc_out && pred_cnt[b] == 1u &&
+        if ((allow_pred_gp_scratch_sc || allow_pred_a64_x15_sc) &&
+            blk_sc_out && pred_cnt[b] == 1u &&
             sole_pred[b] < b && blk_sc_out_ok[sole_pred[b]]) {
             uint32_t sp_b = sole_pred[b];
             uint32_t n_gp_sc = (uint32_t)desc->gp_scratch_count;
@@ -6512,55 +6685,90 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                 }
             }
 
-            /* Direct spill-reload / remat folding for MI_COPY dst_preg, spilled_vreg. */
+            /* Direct spill-reload / remat folding for MI_COPY dst_{preg|alloc_vreg}, spilled_vreg. */
             if (ins.op == MI_COPY && ins.op_count == 2u &&
-                ins.ops[0].kind == MOP_PREG && ins.ops[0].is_def && !ins.ops[0].is_use &&
+                (ins.ops[0].kind == MOP_PREG || ins.ops[0].kind == MOP_VREG) &&
+                ins.ops[0].is_def && !ins.ops[0].is_use &&
                 ins.ops[1].kind == MOP_VREG && ins.ops[1].is_use && !ins.ops[1].is_def) {
                 MVReg v = ins.ops[1].u.vreg;
                 const MVRegInfo *vi = &mf->vregs.data[v];
                 if (vi->assigned_preg == MREG_NONE) {
-                    MPReg dst = ins.ops[0].u.preg;
-                    bool dst_is_fp = (dst >= 32u);
-                    bool v_is_fp   = (vi->rclass == MREG_CLASS_FP);
-                    if (dst_is_fp == v_is_fp) {
-                        bool dst_ok = v_is_fp
-                            ? (dst < 64u && (desc->valid_preg_mask & REG_BIT(dst)) != 0u)
-                            : (dst < 64u && (gp_pool_mask & REG_BIT(dst)) != 0u);
-                        uint8_t load_w = v_is_fp ? vi->byte_size : vreg_spill_bytes(desc, vi);
-                        bool width_ok = remat_ok[v]
-                            ? (v_is_fp ? (ins.width == remat_inst[v].width)
-                                       : (ins.width >= remat_inst[v].width))
-                            : (v_is_fp ? (ins.width == load_w)
-                                       : (ins.width >= load_w));
-                        if (dst_ok && width_ok) {
-                            emit_spill_reload(&out, mf, desc, remat_ok, remat_inst, spill_preg,
-                                              v, dst, ins.loc_idx);
-                            continue;
+                    MPReg dst = MREG_NONE;
+                    bool  dst_rc_ok = true;
+                    uint8_t dst_vbytes = 0u;
+                    if (ins.ops[0].kind == MOP_PREG) {
+                        dst = ins.ops[0].u.preg;
+                    } else {
+                        const MVRegInfo *dvi = &mf->vregs.data[ins.ops[0].u.vreg];
+                        if (dvi->assigned_preg != MREG_NONE) {
+                            dst = dvi->assigned_preg;
+                            dst_rc_ok  = (dvi->rclass == vi->rclass);
+                            dst_vbytes = dvi->byte_size;
+                        }
+                    }
+                    if (dst != MREG_NONE && dst_rc_ok) {
+                        bool dst_is_fp = (dst >= 32u);
+                        bool v_is_fp   = (vi->rclass == MREG_CLASS_FP);
+                        if (dst_is_fp == v_is_fp) {
+                            bool dst_ok = v_is_fp
+                                ? (dst < 64u && (desc->valid_preg_mask & REG_BIT(dst)) != 0u)
+                                : (dst < 64u && (gp_pool_mask & REG_BIT(dst)) != 0u);
+                            uint8_t load_w = v_is_fp ? vi->byte_size : vreg_spill_bytes(desc, vi);
+                            bool fp_vsz_ok = (!v_is_fp || ins.ops[0].kind == MOP_PREG ||
+                                              dst_vbytes == (remat_ok[v] ? remat_inst[v].width : load_w));
+                            bool width_ok = fp_vsz_ok && (remat_ok[v]
+                                ? (v_is_fp ? (ins.width == remat_inst[v].width)
+                                           : (ins.width >= remat_inst[v].width))
+                                : (v_is_fp ? (ins.width == load_w)
+                                           : (ins.width >= load_w)));
+                            if (dst_ok && width_ok) {
+                                emit_spill_reload(&out, mf, desc, remat_ok, remat_inst, spill_preg,
+                                                  v, dst, ins.loc_idx);
+                                continue;
+                            }
                         }
                     }
                 }
             }
 
-            /* Direct spill-store folding for MI_COPY spilled_vreg, src_preg. */
+            /* Direct spill-store folding for MI_COPY spilled_vreg, src_{preg|alloc_vreg}. */
             if (ins.op == MI_COPY && ins.op_count == 2u &&
                 ins.ops[0].kind == MOP_VREG && ins.ops[0].is_def && !ins.ops[0].is_use &&
-                ins.ops[1].kind == MOP_PREG && ins.ops[1].is_use && !ins.ops[1].is_def) {
+                (ins.ops[1].kind == MOP_PREG || ins.ops[1].kind == MOP_VREG) &&
+                ins.ops[1].is_use && !ins.ops[1].is_def) {
                 MVReg v = ins.ops[0].u.vreg;
                 const MVRegInfo *vi = &mf->vregs.data[v];
                 bool has_home = (vi->spill_slot >= 0) || (spill_preg && spill_preg[v] != MREG_NONE);
                 if (vi->assigned_preg == MREG_NONE && !remat_ok[v] && has_home) {
-                    MPReg src = ins.ops[1].u.preg;
-                    bool src_is_fp = (src >= 32u);
-                    bool v_is_fp   = (vi->rclass == MREG_CLASS_FP);
-                    if (src_is_fp == v_is_fp) {
-                        bool src_ok = v_is_fp
-                            ? (src < 64u && (desc->valid_preg_mask & REG_BIT(src)) != 0u)
-                            : (src < 64u && (gp_pool_mask & REG_BIT(src)) != 0u);
-                        uint8_t store_w = v_is_fp ? vi->byte_size : vreg_spill_bytes(desc, vi);
-                        bool width_ok = v_is_fp ? (ins.width == store_w) : (ins.width >= store_w);
-                        if (src_ok && width_ok) {
-                            emit_spill_store(&out, mf, desc, spill_preg, v, src, ins.loc_idx);
-                            continue;
+                    MPReg src = MREG_NONE;
+                    bool  src_rc_ok = true;
+                    uint8_t src_vbytes = 0u;
+                    if (ins.ops[1].kind == MOP_PREG) {
+                        src = ins.ops[1].u.preg;
+                    } else {
+                        const MVRegInfo *svi = &mf->vregs.data[ins.ops[1].u.vreg];
+                        if (svi->assigned_preg != MREG_NONE) {
+                            src = svi->assigned_preg;
+                            src_rc_ok  = (svi->rclass == vi->rclass);
+                            src_vbytes = svi->byte_size;
+                        }
+                    }
+                    if (src != MREG_NONE && src_rc_ok) {
+                        bool src_is_fp = (src >= 32u);
+                        bool v_is_fp   = (vi->rclass == MREG_CLASS_FP);
+                        if (src_is_fp == v_is_fp) {
+                            bool src_ok = v_is_fp
+                                ? (src < 64u && (desc->valid_preg_mask & REG_BIT(src)) != 0u)
+                                : (src < 64u && (gp_pool_mask & REG_BIT(src)) != 0u);
+                            uint8_t store_w = v_is_fp ? vi->byte_size : vreg_spill_bytes(desc, vi);
+                            bool fp_vsz_ok = (!v_is_fp || ins.ops[1].kind == MOP_PREG ||
+                                              src_vbytes == store_w);
+                            bool width_ok = fp_vsz_ok &&
+                                            (v_is_fp ? (ins.width == store_w) : (ins.width >= store_w));
+                            if (src_ok && width_ok) {
+                                emit_spill_store(&out, mf, desc, spill_preg, v, src, ins.loc_idx);
+                                continue;
+                            }
                         }
                     }
                 }
@@ -6862,7 +7070,8 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                 for (uint32_t u = 0u; u < sc_cap; ++u) {
                     if (blk_sc_out[sp_b][u].valid &&
                         (!is_ra_scratch_reg(desc, blk_sc_out[sp_b][u].reg) ||
-                         (allow_pred_gp_scratch_sc && blk_sc_out[sp_b][u].reg < 32u))) {
+                         (allow_pred_gp_scratch_sc && blk_sc_out[sp_b][u].reg < 32u) ||
+                         (allow_pred_a64_x15_sc && blk_sc_out[sp_b][u].reg == A64_SCRATCH_GP0))) {
                         sc[u]          = blk_sc_out[sp_b][u];
                         sc[u].stamp    = 0u;
                         sc[u].load_idx = UINT32_MAX;
@@ -7360,9 +7569,28 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
             }
             if (blk_sc_out && clean_exit) {
                 for (uint32_t u = 0u; u < sc_cap; ++u) {
-                    if (sc[u].valid &&
-                        (!is_ra_scratch_reg(desc, sc[u].reg) ||
-                         (allow_pred_gp_scratch_sc && sc[u].reg < 32u))) {
+                    if (!sc[u].valid) continue;
+                    bool keep_out = !is_ra_scratch_reg(desc, sc[u].reg) ||
+                                    (allow_pred_gp_scratch_sc && sc[u].reg < 32u);
+                    if (!keep_out && allow_pred_a64_x15_sc && b > 0u &&
+                        sc[u].reg == A64_SCRATCH_GP0 && sc[u].load_idx != UINT32_MAX) {
+                        /* On ARM64, x15 from MI_LOAD_SLOT is never clobbered by frame
+                         * lowering or branch veneers (which only use x16/x17); ensure no
+                         * trailing MI_COPY/MOV_RR reads x15 so arm64_frame Pass 5a-1 cannot
+                         * retarget the load away from x15. */
+                        keep_out = true;
+                        for (uint32_t k_a = sc[u].load_idx + 1u; k_a < out.len; ++k_a) {
+                            const MInst *nka = &out.data[k_a];
+                            if ((nka->op == MI_COPY || nka->op == MI_A64_MOV_RR) &&
+                                nka->op_count == 2u &&
+                                nka->ops[1].kind == MOP_PREG &&
+                                nka->ops[1].u.preg == A64_SCRATCH_GP0) {
+                                keep_out = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (keep_out) {
                         blk_sc_out[b][u] = sc[u];
                     }
                 }
@@ -8489,6 +8717,28 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
         if (!prop_changed) break;
     }
 
+    /* Keep hoisted cost-2 remats (SYM_ADDR, 2-insn LI, large FRAME_ADDR, Thumb-1 literal
+     * [pc] loads) and loop-hot non-zero FP immediates (e.g. AArch64 FMOV_IMM) as normal
+     * register candidates with unconditional fallback remat if they lose register pressure. */
+    for (uint32_t v = 0u; v < nv; ++v) {
+        if (!remat_ok[v]) continue;
+        bool is_c2 = remat_is_cost2(desc, &remat_inst[v], large_frame_remat);
+        bool is_fp_imm = (desc->allow_fp_imm_remat &&
+                          remat_inst[v].op == desc->fp_imm_op);
+        if (is_c2 && max_use_bw[v] >= 8u &&
+            (def_bw[v] < max_use_bw[v] || use_cnt[v] >= 2u)) {
+            remat_ok[v]      = 0u;
+            fb_remat_kind[v] = 3u;
+            zext_src[v]      = MVREG_NONE;
+        } else if (is_fp_imm && max_use_bw[v] >= 8u &&
+                   !remat_is_zero_imm(desc, &remat_inst[v]) &&
+                   (def_bw[v] < max_use_bw[v] || use_cnt[v] >= 2u)) {
+            remat_ok[v]      = 0u;
+            fb_remat_kind[v] = 3u;
+            zext_src[v]      = MVREG_NONE;
+        }
+    }
+
     for (uint32_t v = 0u; v < nv; ++v) {
         v_ivs[v].vreg      = v;
         v_ivs[v].rclass    = mf->vregs.data[v].rclass;
@@ -8677,7 +8927,11 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
             if (remat_ok[v] || (spill_preg && spill_preg[v] != MREG_NONE) || v_ivs[v].len == 0u) {
                 continue;
             }
-            if (fb_remat_kind[v] == 1u) {
+            if (fb_remat_kind[v] == 3u) {
+                remat_ok[v]             = 1u;
+                v_ivs[v].remat_cost     = remat_is_cost2(desc, &remat_inst[v], large_frame_remat) ? 2u : 1u;
+                v_ivs[v].is_remat_const = true;
+            } else if (fb_remat_kind[v] == 1u) {
                 uint8_t max_u = (ra_arch == PIR_ARCH_THUMB1 && remat_inst[v].op == MI_T2_LI) ? 4u : 16u;
                 if (use_bw_sum[v] <= (uint64_t)v_ivs[v].def_bw ||
                     (max_use_bw[v] <= v_ivs[v].def_bw && v_ivs[v].use_cnt <= max_u)) {
@@ -9088,7 +9342,46 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
                                   ? (uint32_t)vreg_spill_bytes(desc, vi) : (uint32_t)vi->byte_size;
                 uint32_t sz = vbytes >= min_sz ? vbytes : min_sz;
                 uint32_t al = (desc->fixed_spill_align != 0u) ? (uint32_t)desc->fixed_spill_align : sz;
-                cold.cold_slot[v] = (int32_t)mfunc_add_slot(mf, sz, al, true);
+                int32_t chosen_cslot = -1;
+                if (reuse_spill_slots && !(rt_pin && rt_pin[v]) && v_ivs[v].len > 0u) {
+                    uint32_t v_start = iv_start(&v_ivs[v]);
+                    uint32_t v_end   = iv_end(&v_ivs[v]);
+                    for (uint32_t s = 0u; s < num_spill_slots; ++s) {
+                        if (spill_slot_sz[s] != sz || spill_slot_al[s] != al) continue;
+                        bool clash = false;
+                        if (!(v_end < spill_slot_min_start[s] || v_start > spill_slot_max_end[s])) {
+                            for (uint32_t u = spill_slot_head[s]; u != UINT32_MAX; u = spill_v_next[u]) {
+                                if (iv_overlap_closed(&v_ivs[v], &v_ivs[u])) {
+                                    clash = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!clash) {
+                            chosen_cslot = (int32_t)spill_slot_ids[s];
+                            spill_v_next[v] = spill_slot_head[s];
+                            spill_slot_head[s] = v;
+                            if (v_start < spill_slot_min_start[s]) spill_slot_min_start[s] = v_start;
+                            if (v_end > spill_slot_max_end[s])     spill_slot_max_end[s]   = v_end;
+                            break;
+                        }
+                    }
+                    if (chosen_cslot < 0) {
+                        uint32_t sid = mfunc_add_slot(mf, sz, al, true);
+                        chosen_cslot = (int32_t)sid;
+                        spill_slot_ids[num_spill_slots]       = sid;
+                        spill_slot_sz[num_spill_slots]        = sz;
+                        spill_slot_al[num_spill_slots]        = al;
+                        spill_slot_head[num_spill_slots]      = v;
+                        spill_slot_min_start[num_spill_slots] = v_start;
+                        spill_slot_max_end[num_spill_slots]   = v_end;
+                        spill_v_next[v] = UINT32_MAX;
+                        num_spill_slots++;
+                    }
+                } else {
+                    chosen_cslot = (int32_t)mfunc_add_slot(mf, sz, al, true);
+                }
+                cold.cold_slot[v] = chosen_cslot;
                 cold.num_cold_split++;
             }
         }

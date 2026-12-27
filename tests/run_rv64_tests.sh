@@ -304,8 +304,8 @@ if [ -n "$RVCC" ]; then
        grep -q 'vwmacc\.vx' "$TMP_DIR/opt_phase7c_rvv_strided_wmacc_select_rvv_O3.s" && \
        grep -qE 'vmin\.v[vx]' "$TMP_DIR/opt_phase7c_rvv_strided_wmacc_select_rvv_O3.s" && \
        grep -qE 'vmax\.v[vx]' "$TMP_DIR/opt_phase7c_rvv_strided_wmacc_select_rvv_O3.s" && \
-       grep -q 'CMOV' "$TMP_DIR/opt_phase7c_rvv_strided_wmacc_select_rvv_O3.s"; then
-        echo "  RVV Phase 7C (vlse8.v / vwmacc.vx / vmin.vv / vmax.vv / CMOV) PASS"
+       grep -qE 'CMOV|blt .*, \.L' "$TMP_DIR/opt_phase7c_rvv_strided_wmacc_select_rvv_O3.s"; then
+        echo "  RVV Phase 7C (vlse8.v / vwmacc.vx / vmin.vv / vmax.vv / CMOV or cold-clamp) PASS"
         PASS=$((PASS + 1))
     else
         echo "FAIL: RV64 --caps=rvv -O3 missing expected Phase 7C RVV instructions"

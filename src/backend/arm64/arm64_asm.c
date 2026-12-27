@@ -20,13 +20,29 @@ typedef struct {
     PirAsmBaseCtx      base;
     uint32_t           local_seq; /* Unique counter for LL/SC loop labels */
     const uint32_t    *blk_redir; /* Empty jump-only trampoline redirection */
+    const uint64_t    *blk_est_start;
+    const uint64_t    *blk_est_end;
+    uint32_t           cur_blk;
+    uint32_t           nblks;
     bool               need_branch_relax; /* Relax 19-bit b.cond/cbz/cbnz when fn > 512 KiB */
-    bool               need_tbz_relax;    /* Relax 14-bit tbz/tbnz when fn > 28 KiB */
+    bool               need_tbz_relax;    /* Force relax all 14-bit tbz/tbnz when fn > 512 KiB */
     bool               use_jt16;          /* Emit 16-bit scaled jump tables (ldrsh + .short) */
     bool               need_uw_tbl;
     bool               had_error;
     PIR_VEC(uint32_t)  uw_lpads;  /* Landing-pad IDs for --unwind=table LSDA */
 } A64AsmCtx;
+
+static bool a64_asm_should_relax_tbz(const A64AsmCtx *ctx, uint32_t dst_blk) {
+    if (ctx->need_tbz_relax || ctx->need_branch_relax) return true;
+    if (!ctx->blk_est_start || !ctx->blk_est_end ||
+        ctx->cur_blk >= ctx->nblks || dst_blk >= ctx->nblks) {
+        return true;
+    }
+    uint64_t dist = (dst_blk > ctx->cur_blk)
+        ? (ctx->blk_est_start[dst_blk] - ctx->blk_est_start[ctx->cur_blk])
+        : (ctx->blk_est_end[ctx->cur_blk] - ctx->blk_est_start[dst_blk]);
+    return dist >= 7000u;
+}
 
 static uint32_t redir_blk(const A64AsmCtx *ctx, uint32_t bid) {
     return ctx->blk_redir ? ctx->blk_redir[bid] : bid;
@@ -369,9 +385,10 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             fmt_gp(r1, sizeof(r1), ins->ops[1].u.preg, ins->width);
             if ((ins->op == MI_A64_ADD_RR || ins->op == MI_A64_SUB_RR) &&
                 (ins->aux_lane2 != 0u || ins->aux_width != 0u)) {
-                if (ins->aux_lane2 >= 1u && ins->aux_lane2 <= 3u) {
-                    static const char *const EXT_STR[4] = { "", "uxtw", "sxtw", "uxtb" };
-                    const char *ext = EXT_STR[ins->aux_lane2];
+                if ((ins->aux_lane2 >= 1u && ins->aux_lane2 <= 3u) || ins->aux_lane2 == 7u) {
+                    const char *ext = (ins->aux_lane2 == 1u) ? "uxtw"
+                                    : (ins->aux_lane2 == 2u) ? "sxtw"
+                                    : (ins->aux_lane2 == 3u) ? "uxtb" : "uxth";
                     fmt_gp(r2, sizeof(r2), ins->ops[2].u.preg, 4u);
                     if (ins->aux_width > 0u) {
                         fprintf(out, "\t%s %s, %s, %s, %s #%u\n", m, r0, r1, r2, ext,
@@ -793,15 +810,9 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_A64_FMOV_RR:
-            if (ins->width == 16u) {
-                fmt_v(r0, sizeof(r0), ins->ops[0].u.preg);
-                fmt_v(r1, sizeof(r1), ins->ops[1].u.preg);
-                fprintf(out, "\tmov %s.16b, %s.16b\n", r0, r1);
-            } else {
-                fmt_fp(r0, sizeof(r0), ins->ops[0].u.preg, ins->width);
-                fmt_fp(r1, sizeof(r1), ins->ops[1].u.preg, ins->width);
-                fprintf(out, "\tfmov %s, %s\n", r0, r1);
-            }
+            fmt_v(r0, sizeof(r0), ins->ops[0].u.preg);
+            fmt_v(r1, sizeof(r1), ins->ops[1].u.preg);
+            fprintf(out, "\tmov %s.16b, %s.16b\n", r0, r1);
             return;
 
         case MI_A64_FMOV_IMM: {
@@ -899,9 +910,23 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         /* NEON SIMD */
+        case MI_A64_VAND:
+            if (ins->aux_id == 1u) {
+                fmt_v(r0, sizeof(r0), ins->ops[0].u.preg);
+                if (ins->aux_width != 0u) {
+                    fprintf(out, "\tbic %s.%s, #0x%x, lsl #%u\n",
+                            r0, arr_str(ins->arr), (unsigned)(ins->ops[1].u.imm & 0xFF),
+                            (unsigned)ins->aux_width);
+                } else {
+                    fprintf(out, "\tbic %s.%s, #0x%x\n",
+                            r0, arr_str(ins->arr), (unsigned)(ins->ops[1].u.imm & 0xFF));
+                }
+                return;
+            }
+            /* fall through */
         case MI_A64_VADD:  case MI_A64_VSUB:  case MI_A64_VMUL:  case MI_A64_VMLA:  case MI_A64_VUQSUB:
         case MI_A64_VSMIN: case MI_A64_VSMAX: case MI_A64_VUMIN: case MI_A64_VUMAX:
-        case MI_A64_VAND:  case MI_A64_VORR:  case MI_A64_VEOR:  case MI_A64_VBIT:
+        case MI_A64_VORR:  case MI_A64_VEOR:  case MI_A64_VBIT:
         case MI_A64_VFADD: case MI_A64_VFSUB: case MI_A64_VFMUL: case MI_A64_VFMLA: case MI_A64_VFDIV:
         case MI_A64_VCMEQ: case MI_A64_VCMGT: case MI_A64_VCMGE: case MI_A64_VCMHI: case MI_A64_VCMHS:
         case MI_A64_VFCMEQ: case MI_A64_VFCMGT: case MI_A64_VFCMGE:
@@ -1108,7 +1133,7 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t bit = (uint32_t)ins->ops[1].u.imm & 63u;
             uint32_t dst_b = redir_blk(ctx, ins->ops[2].u.block_id);
             fmt_gp(r0, sizeof(r0), ins->ops[0].u.preg, bit >= 32u ? 8u : 4u);
-            if (ctx->need_tbz_relax) {
+            if (a64_asm_should_relax_tbz(ctx, dst_b)) {
                 fprintf(out, "\t%s %s, #%u, .+8\n\tb %sBB%u_%u\n",
                         ins->op == MI_A64_TBZ ? "tbnz" : "tbz",
                         r0, bit, lp, mf->fn_index, dst_b);
@@ -1311,33 +1336,43 @@ static bool a64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
     free(blk_inst_pfx);
     free(blk_call_pfx);
 
-    /* Relax 19-bit conditional branches (b.cond/cbz/cbnz, +-1 MiB) when function exceeds ~512 KiB,
-     * and 14-bit test-bit branches (tbz/tbnz, +-32 KiB) when function exceeds ~28 KiB. */
+    /* Compute per-block worst-case instruction offsets for per-branch TBZ/TBNZ relaxation
+     * and function-wide 19-bit branch / 16-bit jump-table range checks. */
+    uint64_t *blk_est_start = nblks ? (uint64_t *)calloc(nblks, sizeof(uint64_t)) : NULL;
+    uint64_t *blk_est_end   = nblks ? (uint64_t *)calloc(nblks, sizeof(uint64_t)) : NULL;
+    if (nblks && (!blk_est_start || !blk_est_end)) abort();
     uint64_t est_insts = 0u;
     for (uint32_t b = 0u; b < nblks; ++b) {
-        if (blk_skip[b]) continue;
-        const MBlock *blk = &mf->blocks.data[b];
-        est_insts += (b > 0u && is_loop_hdr[b]) ? 4u : 1u;
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            MOpcode op = blk->insts.data[j].op;
-            if (op == MI_A64_SWITCH_TBL)       est_insts += 16u;
-            else if (op == MI_A64_ATOMIC_CAS)  est_insts += 10u;
-            else if (op == MI_A64_ATOMIC_RMW)  est_insts += 6u;
-            else if (op == MI_A64_TLS_ADDR)    est_insts += 6u;
-            else if (op == MI_A64_SYM_ADDR)    est_insts += 2u;
-            else if (op == MI_A64_TBZ || op == MI_A64_TBNZ)
-                                               est_insts += 2u;
-            else if (op == MI_A64_MOV_SP &&
-                     (blk->insts.data[j].aux_id == 2u || blk->insts.data[j].aux_id == 3u))
-                                               est_insts += 14u;
-            else                               est_insts += 1u;
+        if (!blk_skip[b] && b > 0u && is_loop_hdr[b]) est_insts += 3u;
+        blk_est_start[b] = est_insts;
+        if (!blk_skip[b]) {
+            const MBlock *blk = &mf->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                MOpcode op = blk->insts.data[j].op;
+                if (op == MI_NOP)                  est_insts += 0u;
+                else if (op == MI_A64_SWITCH_TBL)  est_insts += 16u;
+                else if (op == MI_A64_ATOMIC_CAS)  est_insts += 10u;
+                else if (op == MI_A64_ATOMIC_RMW)  est_insts += 6u;
+                else if (op == MI_A64_TLS_ADDR)    est_insts += 6u;
+                else if (op == MI_A64_SYM_ADDR)    est_insts += 2u;
+                else if (op == MI_A64_TBZ || op == MI_A64_TBNZ)
+                                                   est_insts += 2u;
+                else if (op == MI_A64_MOV_SP &&
+                         (blk->insts.data[j].aux_id == 2u || blk->insts.data[j].aux_id == 3u))
+                                                   est_insts += 14u;
+                else                               est_insts += 1u;
+            }
         }
+        blk_est_end[b] = est_insts;
     }
     for (uint32_t j = 0u; j < mf->jtables.len; ++j) {
         est_insts += (uint64_t)mf->jtables.data[j].num_entries + 1u;
     }
+    ctx->blk_est_start     = blk_est_start;
+    ctx->blk_est_end       = blk_est_end;
+    ctx->nblks             = nblks;
     ctx->need_branch_relax = (est_insts * 4u > 524288u);
-    ctx->need_tbz_relax    = (est_insts * 4u > 28672u) || ctx->need_branch_relax;
+    ctx->need_tbz_relax    = ctx->need_branch_relax;
     ctx->use_jt16          = (est_insts * 4u < 96000u) && !ctx->need_branch_relax;
 
     uint32_t *next_live_tbl = NULL;
@@ -1348,6 +1383,7 @@ static bool a64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
     bool emit_cfi = (!mf->omit_fp && pir_asm_obj_format(target) != PIR_OBJ_COFF);
     for (uint32_t b = 0u; b < nblks; ++b) {
         if (blk_skip[b]) continue;
+        ctx->cur_blk = b;
         const MBlock *blk = &mf->blocks.data[b];
         if (b > 0u) {
             if (is_loop_hdr[b]) fputs("\t.p2align 4\n", out);
@@ -1415,7 +1451,12 @@ static bool a64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
         ctx->need_uw_tbl = false;
     }
 
-    ctx->blk_redir = NULL;
+    ctx->blk_redir     = NULL;
+    ctx->blk_est_start = NULL;
+    ctx->blk_est_end   = NULL;
+    ctx->nblks         = 0u;
+    free(blk_est_start);
+    free(blk_est_end);
     free(is_loop_hdr);
     free(next_live_tbl);
     free(blk_redir);

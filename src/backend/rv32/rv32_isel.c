@@ -81,7 +81,15 @@ typedef struct {
     uint32_t            *alloca_slot;
     uint32_t            *pir_to_mblk;
     uint32_t             cur_mblk;
+    uint32_t             cur_pblk;
     uint32_t             f64_xfer_slot; /* Reusable 8B slot for f64 <-> (aN, aN+1) */
+
+    /* Out-of-line cold clamp block placement metadata (RV32) */
+    uint32_t            *clamp_cont_of; /* orig_mblk -> cont_mblk (or UINT32_MAX) */
+    uint8_t             *clamp_is_cont; /* 1 if mblk is a clamp continuation block */
+    uint8_t             *clamp_is_cold; /* 1 if mblk is an out-of-line cold clamp block */
+    uint32_t             clamp_map_cap;
+    uint32_t             clamp_count;
 
     /* O(N) fusion & value-use metadata */
     PirInstId           *val_def_inst;
@@ -2219,6 +2227,247 @@ static void emit_bcc_trap(Rv32ISelCtx *c, MCond cond, MVReg rs1, MVReg rs2, uint
     c->cur_mblk = ok_blk;
 }
 
+static MCond rv32_swap_cmp_cond(MCond cc) {
+    if (cc == MCOND_LT) return MCOND_GT;
+    if (cc == MCOND_GT) return MCOND_LT;
+    if (cc == MCOND_LE) return MCOND_GE;
+    if (cc == MCOND_GE) return MCOND_LE;
+    if (cc == MCOND_CC) return MCOND_HI;
+    if (cc == MCOND_HI) return MCOND_CC;
+    if (cc == MCOND_LS) return MCOND_CS;
+    if (cc == MCOND_CS) return MCOND_LS;
+    return cc;
+}
+
+static bool rv32_val_matches_clamp_arm(const Rv32ISelCtx *c, PirValueId x_v,
+                                       const PirOperand *arm_op) {
+    if (arm_op->kind != PIR_OPER_VAL || arm_op->u.val >= c->fn->values.len) return false;
+    PirValueId av = rv32_peel_copy(c, arm_op->u.val);
+    if (av == x_v) return true;
+    /* Chained two-sided clamp: y = select(x > HI, HI, select(x < LO, LO, x)). */
+    PirInstId ai = c->val_def_inst[av];
+    if (ai != PIR_INVALID_ID && c->val_def_blk[av] == c->cur_pblk) {
+        const PirInst *sel2 = &c->fn->insts.data[ai];
+        if (sel2->op == PIR_OP_SELECT && sel2->operand_count == 3u) {
+            uint32_t tmp = 0u;
+            bool t_c = rv32_eval_const_u32(c, &sel2->operands[1], &tmp);
+            bool f_c = rv32_eval_const_u32(c, &sel2->operands[2], &tmp);
+            if (t_c && !f_c && sel2->operands[2].kind == PIR_OPER_VAL &&
+                sel2->operands[2].u.val < c->fn->values.len &&
+                rv32_peel_copy(c, sel2->operands[2].u.val) == x_v) {
+                return true;
+            }
+            if (f_c && !t_c && sel2->operands[1].kind == PIR_OPER_VAL &&
+                sel2->operands[1].u.val < c->fn->values.len &&
+                rv32_peel_copy(c, sel2->operands[1].u.val) == x_v) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* Recognize genuine constant-bound clamp patterns:
+ *   select(x > K, K, x), select(x >= K, K, x), select(x < K, K, x), select(x <= K, K, x),
+ *   plus inverted polarities and off-by-one canonicalizations (x >= K+1 ? K : x, x <= K-1 ? K : x),
+ *   where |K| >= 16 and the common (in-range) arm is x (or a chained clamp of x). */
+static bool rv32_is_const_clamp_select(const Rv32ISelCtx *c, const PirInst *cmp,
+                                       const PirOperand *def_op, const PirOperand *cmv_op,
+                                       uint8_t sel_w, MCond cc_clamp) {
+    if (cmp->op < PIR_OP_CMP_LT_S || cmp->op > PIR_OP_CMP_GE_U ||
+        cmp->ty.kind != PIR_TYPE_SCALAR || cmp->operand_count != 2u) {
+        return false;
+    }
+    if (def_op->kind != PIR_OPER_VAL) return false;
+    uint32_t k_cl_raw = 0u;
+    if (!rv32_eval_const_u32(c, cmv_op, &k_cl_raw)) return false;
+
+    uint32_t k_cmp_raw = 0u;
+    bool l_const = rv32_eval_const_u32(c, &cmp->operands[0], &k_cmp_raw);
+    bool r_const = false;
+    if (!l_const) {
+        r_const = rv32_eval_const_u32(c, &cmp->operands[1], &k_cmp_raw);
+    }
+    if (!l_const && !r_const) return false;
+
+    const PirOperand *x_op = l_const ? &cmp->operands[1] : &cmp->operands[0];
+    if (x_op->kind != PIR_OPER_VAL || x_op->u.val >= c->fn->values.len) return false;
+    PirValueId x_v = rv32_peel_copy(c, x_op->u.val);
+    if (!rv32_val_matches_clamp_arm(c, x_v, def_op)) return false;
+
+    MCond x_cc = l_const ? rv32_swap_cmp_cond(cc_clamp) : cc_clamp;
+    uint8_t cw = rv32_mem_bytes(cmp->ty);
+    bool is_signed = (x_cc == MCOND_LT || x_cc == MCOND_LE || x_cc == MCOND_GT || x_cc == MCOND_GE);
+
+    if (is_signed) {
+        int64_t s_cmp = (cw == 1u) ? (int64_t)(int8_t)k_cmp_raw
+                      : (cw == 2u) ? (int64_t)(int16_t)k_cmp_raw : (int64_t)(int32_t)k_cmp_raw;
+        int64_t s_cl  = (sel_w == 1u) ? (int64_t)(int8_t)k_cl_raw
+                      : (sel_w == 2u) ? (int64_t)(int16_t)k_cl_raw : (int64_t)(int32_t)k_cl_raw;
+        if (x_cc == MCOND_GT || x_cc == MCOND_GE) {
+            bool match_k = (s_cl == s_cmp) || (x_cc == MCOND_GE && s_cl == s_cmp - 1);
+            return match_k && s_cl >= 16;
+        }
+        if (x_cc == MCOND_LT || x_cc == MCOND_LE) {
+            bool match_k = (s_cl == s_cmp) || (x_cc == MCOND_LE && s_cl == s_cmp + 1);
+            return match_k && (s_cl <= -16 || s_cl >= 16);
+        }
+        return false;
+    }
+
+    uint32_t cmask = (cw == 1u) ? 0xFFu : (cw == 2u) ? 0xFFFFu : 0xFFFFFFFFu;
+    uint32_t smask = (sel_w == 1u) ? 0xFFu : (sel_w == 2u) ? 0xFFFFu : 0xFFFFFFFFu;
+    uint32_t u_cmp = k_cmp_raw & cmask;
+    uint32_t u_cl  = k_cl_raw & smask;
+    if (x_cc == MCOND_HI || x_cc == MCOND_CS) {
+        bool match_k = (u_cl == u_cmp) || (x_cc == MCOND_CS && u_cmp > 0u && u_cl == u_cmp - 1u);
+        return match_k && u_cl >= 16u;
+    }
+    if (x_cc == MCOND_CC || x_cc == MCOND_LS) {
+        bool match_k = (u_cl == u_cmp) || (x_cc == MCOND_LS && u_cmp < 0xFFFFFFFFu && u_cl == u_cmp + 1u);
+        return match_k && u_cl >= 16u;
+    }
+    return false;
+}
+
+static void rv32_record_clamp_split(Rv32ISelCtx *c, uint32_t orig_mb,
+                                    uint32_t cont_mb, uint32_t cold_mb) {
+    uint32_t need = orig_mb;
+    if (cont_mb > need) need = cont_mb;
+    if (cold_mb > need) need = cold_mb;
+    need += 1u;
+    if (need > c->clamp_map_cap) {
+        uint32_t ncap = c->clamp_map_cap ? c->clamp_map_cap : 32u;
+        while (ncap < need) ncap *= 2u;
+        uint32_t *nc = (uint32_t *)realloc(c->clamp_cont_of, (size_t)ncap * sizeof(uint32_t));
+        uint8_t  *ni = (uint8_t *)realloc(c->clamp_is_cont, (size_t)ncap * sizeof(uint8_t));
+        uint8_t  *nl = (uint8_t *)realloc(c->clamp_is_cold, (size_t)ncap * sizeof(uint8_t));
+        if (!nc || !ni || !nl) abort();
+        for (uint32_t k = c->clamp_map_cap; k < ncap; ++k) {
+            nc[k] = UINT32_MAX;
+            ni[k] = 0u;
+            nl[k] = 0u;
+        }
+        c->clamp_cont_of = nc;
+        c->clamp_is_cont = ni;
+        c->clamp_is_cold = nl;
+        c->clamp_map_cap = ncap;
+    }
+    c->clamp_cont_of[orig_mb] = cont_mb;
+    c->clamp_is_cont[cont_mb] = 1u;
+    c->clamp_is_cold[cold_mb] = 1u;
+    c->clamp_count++;
+}
+
+static void rv32_emit_cold_clamp(Rv32ISelCtx *c, MVReg dst, MVReg def_v,
+                                 MOperand lo, MOperand ro, MCond cc,
+                                 bool reuse_lo, bool reuse_ro, int32_t clamp_val,
+                                 uint32_t loc) {
+    uint32_t orig_mb = c->cur_mblk;
+    uint32_t cold_mb = mfunc_new_block(c->mf, "clamp_c");
+    uint32_t cont_mb = mfunc_new_block(c->mf, "clamp_k");
+
+    emit_copy(c, dst, def_v, 4u, loc);
+    MOperand b_lo = (lo.kind == MOP_VREG && lo.u.vreg == def_v) ? mop_vreg_use(dst) : lo;
+    MOperand b_ro = (ro.kind == MOP_VREG && ro.u.vreg == def_v) ? mop_vreg_use(dst) : ro;
+    emit(c, minst_make_4(MI_RV32_BCC, 4u, loc, mop_cond(cc), b_lo, b_ro, mop_block(cold_mb)));
+    emit(c, minst_make_1(MI_RV32_J, 4u, loc, mop_block(cont_mb)));
+    mfunc_add_edge(c->mf, orig_mb, cold_mb);
+    mfunc_add_edge(c->mf, orig_mb, cont_mb);
+
+    c->cur_mblk = cold_mb;
+    if (reuse_lo && lo.kind == MOP_VREG) {
+        emit_copy(c, dst, lo.u.vreg, 4u, loc);
+    } else if (reuse_ro && ro.kind == MOP_VREG) {
+        emit_copy(c, dst, ro.u.vreg, 4u, loc);
+    } else {
+        emit_li(c, dst, clamp_val, loc);
+    }
+    emit(c, minst_make_1(MI_RV32_J, 4u, loc, mop_block(cont_mb)));
+    mfunc_add_edge(c->mf, cold_mb, cont_mb);
+
+    rv32_record_clamp_split(c, orig_mb, cont_mb, cold_mb);
+    c->cur_mblk = cont_mb;
+}
+
+static void rv32_place_cold_blocks(MFunc *mf, const uint32_t *cont_of,
+                                   const uint8_t *is_cont, const uint8_t *is_cold,
+                                   uint32_t map_cap, uint32_t clamp_count) {
+    uint32_t nb = mf->blocks.len;
+    if (clamp_count == 0u || nb <= 1u) return;
+
+    uint32_t *new_order  = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint32_t *old_to_new = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint8_t  *visited    = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
+    MBlock   *reordered  = (MBlock *)malloc((size_t)nb * sizeof(MBlock));
+    if (!new_order || !old_to_new || !visited || !reordered) abort();
+
+    uint32_t out_n = 0u;
+    for (uint32_t b = 0u; b < nb; ++b) {
+        bool cold_b = (b < map_cap && is_cold[b] != 0u);
+        bool cont_b = (b < map_cap && is_cont[b] != 0u);
+        if (visited[b] || cold_b || cont_b) continue;
+        uint32_t cur = b;
+        while (cur < nb && !visited[cur]) {
+            visited[cur] = 1u;
+            new_order[out_n++] = cur;
+            uint32_t nxt = (cur < map_cap) ? cont_of[cur] : UINT32_MAX;
+            if (nxt < nb && !visited[nxt]) cur = nxt;
+            else                           break;
+        }
+    }
+    for (uint32_t b = 0u; b < nb; ++b) {
+        bool cold_b = (b < map_cap && is_cold[b] != 0u);
+        if (!visited[b] && !cold_b) {
+            visited[b] = 1u;
+            new_order[out_n++] = b;
+        }
+    }
+    for (uint32_t b = 0u; b < nb; ++b) {
+        if (!visited[b]) {
+            visited[b] = 1u;
+            new_order[out_n++] = b;
+        }
+    }
+
+    for (uint32_t i = 0u; i < nb; ++i) {
+        old_to_new[new_order[i]] = i;
+        reordered[i] = mf->blocks.data[new_order[i]];
+        reordered[i].id = i;
+    }
+    memcpy(mf->blocks.data, reordered, (size_t)nb * sizeof(MBlock));
+
+    for (uint32_t b = 0u; b < nb; ++b) {
+        MBlock *blk = &mf->blocks.data[b];
+        for (uint32_t s = 0u; s < blk->succs.len; ++s) {
+            if (blk->succs.data[s] < nb) blk->succs.data[s] = old_to_new[blk->succs.data[s]];
+        }
+        for (uint32_t p = 0u; p < blk->preds.len; ++p) {
+            if (blk->preds.data[p] < nb) blk->preds.data[p] = old_to_new[blk->preds.data[p]];
+        }
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            MInst *ins = &blk->insts.data[j];
+            for (uint8_t k = 0u; k < ins->op_count; ++k) {
+                if (ins->ops[k].kind == MOP_BLOCK && ins->ops[k].u.block_id < nb) {
+                    ins->ops[k].u.block_id = old_to_new[ins->ops[k].u.block_id];
+                }
+            }
+        }
+    }
+    for (uint32_t ji = 0u; ji < mf->jtables.len; ++ji) {
+        MJTable *jt = &mf->jtables.data[ji];
+        if (jt->default_blk < nb) jt->default_blk = old_to_new[jt->default_blk];
+        for (uint32_t ti = 0u; ti < jt->num_entries; ++ti) {
+            if (jt->targets[ti] < nb) jt->targets[ti] = old_to_new[jt->targets[ti]];
+        }
+    }
+
+    free(new_order);
+    free(old_to_new);
+    free(visited);
+    free(reordered);
+}
+
 /* =========================================================================
  * Parallel Copy Emission for Block Arguments
  * ========================================================================= */
@@ -3667,6 +3916,24 @@ static void isel_inst(Rv32ISelCtx *c, PirInstId iid, const PirInst *inst) {
 
                     const PirOperand *def_op = swap ? &inst->operands[1] : &inst->operands[2];
                     const PirOperand *cmv_op = swap ? &inst->operands[2] : &inst->operands[1];
+
+                    /* Constant-bound clamp: put the rare clamp arm out-of-line so the common
+                     * in-range path falls through with a single not-taken branch (0 BR_PEN). */
+                    if (rv32_is_const_clamp_select(c, cmp, def_op, cmv_op, rv32_mem_bytes(inst->ty), cc)) {
+                        uint32_t src_imm = 0u;
+                        (void)rv32_eval_const_u32(c, cmv_op, &src_imm);
+                        uint32_t k0 = 0u, k1 = 0u;
+                        bool can_reuse_lo = (rv32_mem_bytes(cmp->ty) == 4u) && lo.kind == MOP_VREG &&
+                                            rv32_eval_const_u32(c, &cmp->operands[0], &k0) && k0 == src_imm;
+                        bool can_reuse_ro = !can_reuse_lo && (rv32_mem_bytes(cmp->ty) == 4u) &&
+                                            ro.kind == MOP_VREG &&
+                                            rv32_eval_const_u32(c, &cmp->operands[1], &k1) && k1 == src_imm;
+                        MVReg def_v = mat_op(c, def_op, loc);
+                        rv32_emit_cold_clamp(c, dst, def_v, lo, ro, cc,
+                                             can_reuse_lo, can_reuse_ro, (int32_t)src_imm, loc);
+                        return;
+                    }
+
                     if (def_op->kind == PIR_OPER_IMM_INT) {
                         emit_li(c, dst, (int32_t)pir_isel_eval_imm_u32(def_op), loc);
                     } else {
@@ -3799,6 +4066,24 @@ static void isel_inst(Rv32ISelCtx *c, PirInstId iid, const PirInst *inst) {
                              inst->operands[1].kind != PIR_OPER_IMM_INT);
                 const PirOperand *def_op = swap ? &inst->operands[1] : &inst->operands[2];
                 const PirOperand *cmv_op = swap ? &inst->operands[2] : &inst->operands[1];
+                MCond sel_cc = (swap != sel_c_inv) ? MCOND_EQ : MCOND_NE;
+                if (scv != PIR_INVALID_ID && c->val_def_inst[scv] != PIR_INVALID_ID) {
+                    const PirInst *cmp = &c->fn->insts.data[c->val_def_inst[scv]];
+                    if (cmp->op >= PIR_OP_CMP_LT_S && cmp->op <= PIR_OP_CMP_GE_U) {
+                        MCond cl_cc = pir_isel_icmp_to_mcond(cmp->op);
+                        if (swap) cl_cc = pir_asm_invert_cond(cl_cc);
+                        if (rv32_is_const_clamp_select(c, cmp, def_op, cmv_op,
+                                                       rv32_mem_bytes(inst->ty), cl_cc)) {
+                            uint32_t si = 0u;
+                            (void)rv32_eval_const_u32(c, cmv_op, &si);
+                            MVReg def_v = mat_op(c, def_op, loc);
+                            rv32_emit_cold_clamp(c, dst, def_v, mop_vreg_use(cond),
+                                                 mop_preg_use(RV32_ZERO), sel_cc,
+                                                 false, false, (int32_t)si, loc);
+                            return;
+                        }
+                    }
+                }
                 if (def_op->kind == PIR_OPER_IMM_INT) {
                     emit_li(c, dst, (int32_t)pir_isel_eval_imm_u32(def_op), loc);
                 } else {
@@ -3813,7 +4098,7 @@ static void isel_inst(Rv32ISelCtx *c, PirInstId iid, const PirInst *inst) {
                 cm.ops[1]   = cmv_src;
                 cm.ops[2]   = mop_vreg_use(cond);
                 cm.ops[3]   = mop_preg_use(RV32_ZERO);
-                cm.ops[4]   = mop_cond((swap != sel_c_inv) ? MCOND_EQ : MCOND_NE);
+                cm.ops[4]   = mop_cond(sel_cc);
                 emit(c, cm);
                 return;
             }
@@ -5599,6 +5884,7 @@ bool pir_rv32_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn
     for (uint32_t i = 0u; i < maps.blk_order_len; ++i) {
         uint32_t pb = maps.blk_order[i];
         const PirBlock *blk = &fn->blocks.data[pb];
+        ctx.cur_pblk = pb;
         ctx.cur_mblk = ctx.pir_to_mblk[pb];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             PirInstId iid = blk->insts.data[j];
@@ -5627,8 +5913,14 @@ bool pir_rv32_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn
         }
         pir_mir_opt_lsr32(out_mf, is_rv32e ? &RV32EC_LSR_OPS : &RV32_LSR_OPS, vreg_u16, init_vregs);
         rv32_licm_pure_defs(out_mf);
+        rv32_place_cold_blocks(out_mf, ctx.clamp_cont_of, ctx.clamp_is_cont,
+                               ctx.clamp_is_cold, ctx.clamp_map_cap, ctx.clamp_count);
         free(vreg_u16);
     }
+
+    free(ctx.clamp_cont_of);
+    free(ctx.clamp_is_cont);
+    free(ctx.clamp_is_cold);
 
     free(ctx.val_def_inst);
     free(ctx.val_def_blk);

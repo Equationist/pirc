@@ -1464,9 +1464,14 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_X64_VPCMP_MASK: {
             /* aux_id: 0=i8, 1=i16, 2=i32, 3=i64, 4=u8, 5=u16, 6=u32, 7=u64, 8=f32, 9=f64
-             * aux_lane2: 0=cmp+vpmovm2*, 1=cmp-to-k1 only, 2=masked merge vmov*{k1} only
-             * width 4/8: scalar FP vcmpss/vcmpsd k1 + vmovss/vmovsd dst{k1}, dst, tv */
+             * aux_lane2: 0=cmp+vpmovm2*, 1=cmp-to-k1 only, 2=masked merge vmov*{k1} only,
+             *            3=kmovw k1, r32, 4=zero-masked scalar vmov{ss,sd} dst{k1}{z}, tv, tv
+             * width 4/8: scalar FP vcmpss/vcmpsd/kmovw k1 + vmovss/vmovsd {k1}[{z}] */
             if (ins->width == 4u || ins->width == 8u) {
+                if (ins->aux_lane2 == 3u) {
+                    fprintf(out, "\tkmovw k1, %s\n", gp_name(ins->ops[0].u.preg, 4u));
+                    return;
+                }
                 bool is_f64 = (ins->width == 8u);
                 fmt_xmm(x0, sizeof(x0), ins->ops[0].u.preg);
                 fmt_xmm(x1, sizeof(x1), ins->ops[1].u.preg);
@@ -1478,6 +1483,11 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                 if (ins->aux_lane2 == 2u) {
                     fprintf(out, "\t%s %s{k1}, %s, %s\n",
                             is_f64 ? "vmovsd" : "vmovss", x0, x0, x1);
+                    return;
+                }
+                if (ins->aux_lane2 == 4u) {
+                    fprintf(out, "\t%s %s{k1}{z}, %s, %s\n",
+                            is_f64 ? "vmovsd" : "vmovss", x0, x1, x1);
                     return;
                 }
             }
