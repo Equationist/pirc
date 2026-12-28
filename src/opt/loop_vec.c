@@ -1968,10 +1968,16 @@ static bool lv_has_hw_var_vec_shift(const PirTargetSpec *target, PirOpcode op,
     }
     if (target->arch == PIR_ARCH_X86_64 && target->caps.max_simd_bits >= 256u) {
         /* AVX2/AVX-512 native vpsllv{d,q}, vpsrlv{d,q}, vpsrav{d,q}.
-         * x64 ISel lowers 128/256/512-bit vectors natively; vpsravq requires 512-bit. */
+         * x64 ISel lowers 128/256/512-bit vectors natively for 32-bit shifts and
+         * 64-bit logical shifts; 64-bit arithmetic right shift (vpsravq) currently
+         * lowers natively only at 512-bit (x64_isel.c restricts eb==8 SAR to vb==64
+         * and x64_encode.c emits VEX3 for <512-bit low regs, which lacks vpsravq). */
         if (vec_bytes < 16u) return false;
         if (eb == 4u) return true;
-        if (eb == 8u) return (op != PIR_OP_SAR || vec_bytes >= 64u);
+        if (eb == 8u) {
+            return (op != PIR_OP_SAR ||
+                    (vec_bytes >= 64u && target->caps.max_simd_bits >= 512u));
+        }
         return false;
     }
     if (target->arch == PIR_ARCH_RV64) {
@@ -3351,6 +3357,93 @@ static PirValueId lv_emit_red_epilogue(PirModule *mod, PirFunction *fn, PirBlock
     }
     /* acc_init was already splatted into every vector lane (idempotent min/max). */
     return hval;
+}
+
+/* Estimate peak simultaneous live vector registers for a single unrolled vector
+ * stream of `body` (loop-invariant splatted constants/values + reduction accs +
+ * peak in-body live vector/mask SSA values). */
+static uint32_t lv_estimate_live_vregs(const PirFunction *fn, const PirBlock *body,
+                                       uint32_t nb, const BodyInstInfo *binfo,
+                                       const bool *is_vec_val, const bool *is_mask_val,
+                                       const LvRedAcc *accs, uint32_t n_accs) {
+    uint32_t *last_use = (uint32_t *)calloc(fn->values.len + 1u, sizeof(uint32_t));
+    if (!last_use) abort();
+    PirOperand inv_ops[32];
+    uint32_t n_inv = 0u;
+
+    for (uint32_t j = 0u; j < nb; ++j) {
+        if (!binfo[j].is_vec_op) continue;
+        const PirInst *ins = &fn->insts.data[body->insts.data[j]];
+        uint32_t nops = (ins->op == PIR_OP_LOAD)  ? 0u
+                      : (ins->op == PIR_OP_STORE) ? 1u : ins->operand_count;
+        for (uint32_t k = 0u; k < nops; ++k) {
+            PirOperand op = ins->operands[k];
+            if (op.kind == PIR_OPER_VAL && op.u.val < fn->values.len &&
+                (is_vec_val[op.u.val] || is_mask_val[op.u.val])) {
+                last_use[op.u.val] = j + 1u;
+            } else {
+                /* Constant shift counts lower to immediate vector shifts (no splat reg). */
+                uint64_t shc = 0u;
+                if ((ins->op == PIR_OP_SHL || ins->op == PIR_OP_SHR || ins->op == PIR_OP_SAR) &&
+                    k == 1u && pir_op_const_int(fn, op, &shc)) {
+                    continue;
+                }
+                bool seen = false;
+                for (uint32_t s = 0u; s < n_inv; ++s) {
+                    if (pir_operand_eq_exact(inv_ops[s], op)) { seen = true; break; }
+                }
+                if (!seen && n_inv < 32u) inv_ops[n_inv++] = op;
+            }
+        }
+    }
+    for (uint32_t a = 0u; a < n_accs; ++a) {
+        PirOperand rops[3];
+        uint32_t nrops = 0u;
+        if (accs[a].is_fma) {
+            rops[nrops++] = accs[a].fma_a;
+            rops[nrops++] = accs[a].fma_b;
+        } else {
+            rops[nrops++] = accs[a].rhs;
+        }
+        if (accs[a].is_cond_red) rops[nrops++] = accs[a].cond_op;
+        for (uint32_t r = 0u; r < nrops; ++r) {
+            PirOperand op = rops[r];
+            if (op.kind == PIR_OPER_VAL && op.u.val < fn->values.len &&
+                (is_vec_val[op.u.val] || is_mask_val[op.u.val])) {
+                last_use[op.u.val] = nb + 1u;
+            } else {
+                bool seen = false;
+                for (uint32_t s = 0u; s < n_inv; ++s) {
+                    if (pir_operand_eq_exact(inv_ops[s], op)) { seen = true; break; }
+                }
+                if (!seen && n_inv < 32u) inv_ops[n_inv++] = op;
+            }
+        }
+    }
+
+    uint32_t cur_live = 0u, peak_live = 0u;
+    for (uint32_t j = 0u; j < nb; ++j) {
+        if (!binfo[j].is_vec_op) continue;
+        const PirInst *ins = &fn->insts.data[body->insts.data[j]];
+        PirValueId rv = ins->results[0];
+        if (rv != PIR_INVALID_ID && rv < fn->values.len &&
+            (is_vec_val[rv] || is_mask_val[rv]) && last_use[rv] > j + 1u) {
+            cur_live++;
+            if (cur_live > peak_live) peak_live = cur_live;
+        }
+        uint32_t nops = (ins->op == PIR_OP_LOAD)  ? 0u
+                      : (ins->op == PIR_OP_STORE) ? 1u : ins->operand_count;
+        for (uint32_t k = 0u; k < nops; ++k) {
+            PirOperand op = ins->operands[k];
+            if (op.kind == PIR_OPER_VAL && op.u.val < fn->values.len &&
+                last_use[op.u.val] == j + 1u) {
+                last_use[op.u.val] = 0u;
+                if (cur_live > 0u) cur_live--;
+            }
+        }
+    }
+    free(last_use);
+    return n_inv + n_accs + peak_live;
 }
 
 static bool lv_match_ext_narrow(const PirFunction *fn, PirBlockId body_bid,
@@ -5179,7 +5272,10 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
             }
         }
         uint32_t init_vec_bytes = vf * max_elem_bytes;
-        bool is_stencil_2x = (target->caps.alloc_fpr >= 24u) &&
+        uint32_t est_live_vregs = lv_estimate_live_vregs(fn, body, nb, binfo,
+                                                         is_vec_val, is_mask_val,
+                                                         accs, n_accs);
+        bool is_stencil_2x = (loop_stride == 1u) && (target->caps.alloc_fpr >= 24u) &&
                              (has_fdiv || has_shifted_adj_loads) &&
                              load_cnt <= 20u && store_cnt <= 6u && real_nb <= 256u;
         uint32_t unroll;
@@ -5242,6 +5338,15 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
         } else if (split_i16_128) {
             if (has_const_trips && const_trips < 4u + tail_pad) goto cleanup;
         } else {
+            /* Heavy unknown-trip loops (e.g. RGBA pixel blending / image / DSP spans):
+             * prefer unroll=1 so the vector entry threshold drops from 2*vf (or 4*vf) to vf
+             * (vectorizing short 4..7-element spans immediately) while halving vector
+             * register pressure and code size. Keep light loops (real_nb < 20, BLAS/DAXPY/
+             * memcpy) and wide-reg stencils/fdiv kernels at their existing interleaving. */
+            if (!has_const_trips && !is_stencil_2x && unroll > 1u &&
+                (real_nb >= 20u || est_live_vregs >= 10u)) {
+                unroll = 1u;
+            }
             while (has_const_trips && const_trips < (uint64_t)(vf * unroll) + tail_pad) {
                 if (unroll > 1u) {
                     unroll /= 2u;

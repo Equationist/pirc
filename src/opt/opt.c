@@ -7978,8 +7978,7 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
             OPT_TRY(run_dse(&pipe, NULL));
             OPT_TRY(run_dce(&pipe));
             if (o3 && uround + 1 < max_urounds) {
-                if (uround == 0 && opt_target && opt_target->ptr_bytes == 8u &&
-                    opt_target->caps.max_simd_bits >= 128u) {
+                if (uround == 0) {
                     OPT_TRY(run_licm(&pipe));
                     bool did_u0 = false;
                     OPT_TRY(run_loop_unswitch(&pipe, true, &did_u0));
@@ -7989,11 +7988,14 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
                         OPT_TRY(run_dce(&pipe));
                         OPT_TRY(run_licm(&pipe));
                     }
-                    bool any_pvec = false;
-                    OPT_TRY(run_loop_vec(&pipe, true, &any_pvec));
-                    if (any_pvec) {
-                        OPT_TRY(run_gvn(&pipe, true, true));
-                        OPT_TRY(run_dce(&pipe));
+                    if (opt_target && opt_target->ptr_bytes == 8u &&
+                        opt_target->caps.max_simd_bits >= 128u) {
+                        bool any_pvec = false;
+                        OPT_TRY(run_loop_vec(&pipe, true, &any_pvec));
+                        if (any_pvec) {
+                            OPT_TRY(run_gvn(&pipe, true, true));
+                            OPT_TRY(run_dce(&pipe));
+                        }
                     }
                 }
                 OPT_TRY(run_loop_rotate(&pipe));
@@ -8002,8 +8004,8 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
                 OPT_TRY(run_simplify_cfg(&pipe, true));
             }
         }
-        if (any_unroll_ever && opt_target && opt_target->ptr_bytes == 8u &&
-            opt_target->caps.max_simd_bits >= 128u) {
+        if (o3 || (any_unroll_ever && opt_target && opt_target->ptr_bytes == 8u &&
+                   opt_target->caps.max_simd_bits >= 128u)) {
             OPT_TRY(run_licm(&pipe));
             bool did_unsw2 = false;
             OPT_TRY(run_loop_unswitch(&pipe, o3, &did_unsw2));
@@ -8013,12 +8015,15 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
                 OPT_TRY(run_dce(&pipe));
                 OPT_TRY(run_licm(&pipe));
             }
-            bool any_vec2 = false;
-            OPT_TRY(run_loop_vec(&pipe, o3, &any_vec2));
-            if (any_vec2) {
-                OPT_TRY(run_simplify_cfg(&pipe, true));
-                OPT_TRY(run_gvn(&pipe, true, o3));
-                OPT_TRY(run_dce(&pipe));
+            if ((did_unsw2 || any_unroll_ever) && opt_target &&
+                opt_target->ptr_bytes == 8u && opt_target->caps.max_simd_bits >= 128u) {
+                bool any_vec2 = false;
+                OPT_TRY(run_loop_vec(&pipe, o3, &any_vec2));
+                if (any_vec2) {
+                    OPT_TRY(run_simplify_cfg(&pipe, true));
+                    OPT_TRY(run_gvn(&pipe, true, o3));
+                    OPT_TRY(run_dce(&pipe));
+                }
             }
         }
         if (o3) {
@@ -8108,6 +8113,13 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
             }
         }
         OPT_TRY(run_target(&pipe, pir_opt_sink_cold, NULL));
+        {
+            bool did_dse_late = false;
+            OPT_TRY(run_dse(&pipe, &did_dse_late));
+            if (did_dse_late) {
+                OPT_TRY(run_dce(&pipe));
+            }
+        }
         OPT_TRY(run_target(&pipe, pir_opt_color_alloca_slots, NULL));
         OPT_TRY(run_target(&pipe, pir_opt_sink_const_addr, NULL));
         OPT_TRY(run_simple(&pipe, pir_opt_edge_split_ex, NULL));
