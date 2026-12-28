@@ -4766,9 +4766,13 @@ typedef struct {
     bool       has_type;
     bool       ok;
     uint32_t   direct_uses;
+    uint32_t   direct_stores;
     uint32_t   non_adj_direct;
     uint32_t   non_adj_loop_direct;
+    uint32_t   max_direct_depth;
+    uint32_t   max_call_depth;
     uint32_t   ncalls;
+    uint32_t   n_reloads;
     PirInstId  call_iids[COLD_ESC_MAX_CALLS];
     PirBlockId call_blks[COLD_ESC_MAX_CALLS];
     uint32_t   call_pos[COLD_ESC_MAX_CALLS];
@@ -4888,7 +4892,10 @@ static bool promote_cold_escape_scalars(PirModule *mod, PirFunction *fn,
                         } else if (!pir_type_eq(ce->slot_type, ins->ty)) {
                             ce->ok = false;
                         }
-                        if (ce->ok) ce->direct_uses++;
+                        if (ce->ok) {
+                            ce->direct_uses++;
+                            ce->direct_stores++;
+                        }
                     }
                 }
                 continue;
@@ -4958,35 +4965,39 @@ static bool promote_cold_escape_scalars(PirModule *mod, PirFunction *fn,
         return false;
     }
 
-    /* Build loop membership to distinguish hot loop accesses and check idempotency. */
+    /* Build loop nesting depths to distinguish hot loop accesses and check idempotency. */
     PirDom ldom;
     PirLoopInfo li;
     pir_dom_build(&ldom, cfg);
     pir_loops_build(&li, cfg, &ldom);
-    bool *blk_in_loop = (bool *)calloc(fn->blocks.len, sizeof(bool));
-    if (!blk_in_loop) abort();
+    uint32_t *blk_loop_depth = (uint32_t *)calloc(fn->blocks.len, sizeof(uint32_t));
+    if (!blk_loop_depth) abort();
     for (uint32_t l = 0u; l < li.loops.len; ++l) {
         const PirLoop *lp = &li.loops.data[l];
         for (uint32_t k = 0u; k < lp->blocks.len; ++k) {
             PirBlockId lb = lp->blocks.data[k];
-            if (lb < fn->blocks.len) blk_in_loop[lb] = true;
+            if (lb < fn->blocks.len) blk_loop_depth[lb]++;
         }
     }
     pir_loops_destroy(&li);
     pir_dom_destroy(&ldom);
 
-    /* Count non-call-adjacent direct accesses so repeated mem2reg runs are 100% idempotent
-     * and never re-promote a cold alloca whose only direct uses are the spill/reload pair. */
+    /* Count non-call-adjacent direct accesses and track max direct loop depth so repeated
+     * mem2reg runs are 100% idempotent and profitability compares direct vs call depth. */
     for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
         if (!cfg->reachable[b]) continue;
         const PirBlock *blk = &fn->blocks.data[b];
-        bool in_lp = blk_in_loop[b];
+        uint32_t depth = blk_loop_depth[b];
+        bool in_lp = (depth > 0u);
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
             if (ins->op == PIR_OP_STORE && ins->operand_count == 2u &&
                 ins->operands[1].kind == PIR_OPER_VAL && ins->operands[1].u.val < nvals) {
                 int32_t ci = val_to_c[ins->operands[1].u.val];
                 if (ci >= 0 && cands.data[ci].ok) {
+                    if (depth > cands.data[ci].max_direct_depth) {
+                        cands.data[ci].max_direct_depth = depth;
+                    }
                     bool adj = false;
                     for (uint32_t nxt = j + 1u; nxt < blk->insts.len; ++nxt) {
                         const PirInst *ni = &fn->insts.data[blk->insts.data[nxt]];
@@ -5007,6 +5018,9 @@ static bool promote_cold_escape_scalars(PirModule *mod, PirFunction *fn,
                        ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < nvals) {
                 int32_t ci = val_to_c[ins->operands[0].u.val];
                 if (ci >= 0 && cands.data[ci].ok) {
+                    if (depth > cands.data[ci].max_direct_depth) {
+                        cands.data[ci].max_direct_depth = depth;
+                    }
                     bool adj = false;
                     uint32_t prv = pir_block_prev_non_dbg(fn, blk, j);
                     if (prv != UINT32_MAX) {
@@ -5038,6 +5052,8 @@ static bool promote_cold_escape_scalars(PirModule *mod, PirFunction *fn,
         bool all_calls_safe = true;
         for (uint32_t k = 0u; k < ce->ncalls; ++k) {
             const PirInst *cins = &fn->insts.data[ce->call_iids[k]];
+            uint32_t cdepth = blk_loop_depth[ce->call_blks[k]];
+            if (cdepth > ce->max_call_depth) ce->max_call_depth = cdepth;
             bool all_args_nc = true;
             bool all_args_ro = true;
             for (uint32_t oi = 1u; oi < cins->operand_count; ++oi) {
@@ -5057,7 +5073,7 @@ static bool promote_cold_escape_scalars(PirModule *mod, PirFunction *fn,
                 ce->call_readonly[k] = all_args_ro;
             } else {
                 /* Condition (b): exit-only / no subsequent observer after call (and not in a loop). */
-                if (blk_in_loop[ce->call_blks[k]] ||
+                if (cdepth > 0u ||
                     !cold_esc_call_no_later_observer(mod, fn, cfg, ce->call_blks[k], ce->call_pos[k],
                                                      ce->alloca_iid, ce->alloca_val,
                                                      ce->alloc_size, ptr_bytes)) {
@@ -5070,8 +5086,16 @@ static bool promote_cold_escape_scalars(PirModule *mod, PirFunction *fn,
             ce->call_reload[k] = !is_noret && !ce->call_readonly[k] &&
                                  cold_esc_needs_reload_after(fn, cfg, ce->call_blks[k],
                                                              ce->call_pos[k], ce->alloca_val);
+            if (ce->call_reload[k]) ce->n_reloads++;
         }
         if (!all_calls_safe) {
+            ce->ok = false;
+            continue;
+        }
+        uint32_t mem_ops_added = (ce->direct_stores > 0u ? ce->ncalls : 0u) + ce->n_reloads;
+        bool profitable = (ce->max_direct_depth > ce->max_call_depth) ||
+                          (ce->direct_uses > mem_ops_added && ce->non_adj_loop_direct >= 2u);
+        if (!profitable) {
             ce->ok = false;
             continue;
         }
@@ -5079,7 +5103,7 @@ static bool promote_cold_escape_scalars(PirModule *mod, PirFunction *fn,
     }
 
     free(use_counts);
-    free(blk_in_loop);
+    free(blk_loop_depth);
 
     if (n_win == 0u) {
         PIR_VEC_FREE(&cands);
@@ -5164,6 +5188,7 @@ static bool promote_cold_escape_scalars(PirModule *mod, PirFunction *fn,
                     uint32_t sloc  = ins->loc_idx;
                     for (uint32_t h = 0u; h < nhit; ++h) {
                         const ColdEscCand *ce = &cands.data[hit_ci[h]];
+                        if (ce->direct_stores == 0u) continue;
                         PirType sty = ce->slot_type;
                         uint32_t need = min_type_bytes(sty, ptr_bytes);
                         uint32_t mem_al = (ce->orig_align > 0u && ce->orig_align < need)

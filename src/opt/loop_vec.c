@@ -9741,6 +9741,8 @@ red_fail:
 #define XC_MAX_ACCS    4u
 #define XC_MAX_UNROLL  4u
 #define XC_MAX_CARRIES 6u
+#define XC_MAX_FLAGS   4u
+#define XC_MAX_PARAMS  16u
 
 typedef struct {
     uint8_t tag;       /* 0=none, 1=stream_elem, 2=prod, 3=acc */
@@ -9785,6 +9787,58 @@ typedef struct {
     PirValueId back_val;
     PirOperand init_op;
 } XcSsaAcc;
+
+typedef struct {
+    uint32_t   param_idx;
+    PirOperand back_op;
+} XcFlag;
+
+/* Return true if `pv` has any non-debug use inside `hdr_bid` (other than exit-edge args
+ * to `exit_bid`) or anywhere inside `body_bid` (including its terminator args). */
+static bool xc_val_used_in_loop(const PirFunction *fn, PirBlockId hdr_bid,
+                                PirBlockId body_bid, PirBlockId exit_bid,
+                                PirValueId pv) {
+    const PirBlock *hdr = &fn->blocks.data[hdr_bid];
+    for (uint32_t j = 0u; j < hdr->insts.len; ++j) {
+        const PirInst *ins = &fn->insts.data[hdr->insts.data[j]];
+        if (pir_inst_is_dbg(ins)) continue;
+        for (uint32_t oi = 0u; oi < ins->operand_count; ++oi) {
+            if (ins->operands[oi].kind == PIR_OPER_VAL && ins->operands[oi].u.val == pv) {
+                return true;
+            }
+        }
+        uint32_t nt = pir_inst_target_count(ins);
+        for (uint32_t ti = 0u; ti < nt; ++ti) {
+            const PirBranchTarget *bt = pir_inst_target_const(ins, ti);
+            if (bt->target == exit_bid) continue;
+            for (uint32_t ai = 0u; ai < bt->arg_count; ++ai) {
+                if (bt->args[ai].kind == PIR_OPER_VAL && bt->args[ai].u.val == pv) {
+                    return true;
+                }
+            }
+        }
+    }
+    const PirBlock *body = &fn->blocks.data[body_bid];
+    for (uint32_t j = 0u; j < body->insts.len; ++j) {
+        const PirInst *ins = &fn->insts.data[body->insts.data[j]];
+        if (pir_inst_is_dbg(ins)) continue;
+        for (uint32_t oi = 0u; oi < ins->operand_count; ++oi) {
+            if (ins->operands[oi].kind == PIR_OPER_VAL && ins->operands[oi].u.val == pv) {
+                return true;
+            }
+        }
+        uint32_t nt = pir_inst_target_count(ins);
+        for (uint32_t ti = 0u; ti < nt; ++ti) {
+            const PirBranchTarget *bt = pir_inst_target_const(ins, ti);
+            for (uint32_t ai = 0u; ai < bt->arg_count; ++ai) {
+                if (bt->args[ai].kind == PIR_OPER_VAL && bt->args[ai].u.val == pv) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
 
 /* Peel up to 6 constant-offset ptr_add.i64 hops, stopping early if `stop0` or `stop1` is hit. */
 static bool xc_peel_ptr(const PirFunction *fn, PirOperand ptr,
@@ -9878,7 +9932,7 @@ static bool try_vectorize_xcorr_loop(PirModule *mod, PirFunction *fn,
                                      const PirTargetSpec *target,
                                      const PirCfg *cfg, const PirLoop *loop) {
     LvCountedLoop cl;
-    if (!lv_match_counted_loop(fn, cfg, loop, false, true, 3u, 12u, 2u, 2u, 8u, 180u, &cl)) {
+    if (!lv_match_counted_loop(fn, cfg, loop, false, true, 3u, XC_MAX_PARAMS, 2u, 2u, 8u, 180u, &cl)) {
         return false;
     }
     if (cl.cmp_kind != LV_CMP_ASC_LT && cl.cmp_kind != LV_CMP_ASC_LE) return false;
@@ -9939,16 +9993,20 @@ static bool try_vectorize_xcorr_loop(PirModule *mod, PirFunction *fn,
     const uint32_t U = (uint32_t)u_step64;
     const int64_t  step_bytes = (int64_t)(U * 2u); /* i16 stream: 2 bytes/elem */
 
-    /* Classify remaining header params into 2 pointer IVs, i16 sliding carries, or i32 SSA accs. */
+    /* Classify remaining header params into 2 pointer IVs, i16 sliding carries,
+     * i32 SSA accs, or exit-only constant-set scalar-int flags (e.g. LICM dirty flags). */
     XcPtrIv  ptrs[2];
     uint32_t n_ptrs = 0u;
     XcCarry  carries[XC_MAX_CARRIES];
     uint32_t n_carries = 0u;
     XcSsaAcc ssa_accs[XC_MAX_ACCS];
     uint32_t n_ssa_accs = 0u;
+    XcFlag   flags[XC_MAX_FLAGS];
+    uint32_t n_flags = 0u;
     memset(ptrs, 0, sizeof(ptrs));
     memset(carries, 0, sizeof(carries));
     memset(ssa_accs, 0, sizeof(ssa_accs));
+    memset(flags, 0, sizeof(flags));
 
     for (uint32_t k = 0u; k < hdr_nparams; ++k) {
         if (k == iv_idx) continue;
@@ -9956,6 +10014,24 @@ static bool try_vectorize_xcorr_loop(PirModule *mod, PirFunction *fn,
         PirType    pt = fn->values.data[pv].type;
         PirOperand pi_init = ep_term->targets[ep_tidx].args[k];
         if (!operand_outside_loop(fn, loop, pi_init)) return false;
+
+        PirOperand back_imm;
+        if (pt.kind == PIR_TYPE_SCALAR &&
+            (pt.u.scalar == PIR_SCALAR_I8 || pt.u.scalar == PIR_SCALAR_I16 ||
+             pt.u.scalar == PIR_SCALAR_I32 || pt.u.scalar == PIR_SCALAR_I64) &&
+            pir_op_const_int_op(fn, back_bt->args[k], &back_imm) &&
+            back_imm.u.imm_int.hi == 0u) {
+            if (n_flags >= XC_MAX_FLAGS ||
+                xc_val_used_in_loop(fn, hdr_bid, body_bid, cl.exit_bid, pv)) {
+                return false;
+            }
+            flags[n_flags].param_idx = k;
+            flags[n_flags].back_op   = pir_op_imm_i(back_imm.u.imm_int.lo,
+                                                    back_imm.u.imm_int.is_negative, pt);
+            n_flags++;
+            continue;
+        }
+
         if (back_bt->args[k].kind != PIR_OPER_VAL) return false;
         PirValueId pn = back_bt->args[k].u.val;
         if (pn >= fn->values.len || fn->values.data[pn].def_block != body_bid ||
@@ -10458,7 +10534,7 @@ static bool try_vectorize_xcorr_loop(PirModule *mod, PirFunction *fn,
         PirType v32_ty  = pir_type_vec(vec_type_for_scalar_lane(PIR_SCALAR_I32, vf));
 
         /* Snapshot entry args before mutating entry_pred terminator. */
-        PirOperand entry_args[12];
+        PirOperand entry_args[XC_MAX_PARAMS];
         for (uint32_t k = 0u; k < hdr_nparams; ++k) {
             entry_args[k] = ep_term->targets[ep_tidx].args[k];
         }
@@ -10765,6 +10841,9 @@ static bool try_vectorize_xcorr_loop(PirModule *mod, PirFunction *fn,
         }
         for (uint32_t m = 0u; m < n_ssa_accs; ++m) {
             ej.targets[0].args[ssa_accs[m].param_idx] = pir_op_val(acc_mid[m], i32_ty);
+        }
+        for (uint32_t f = 0u; f < n_flags; ++f) {
+            ej.targets[0].args[flags[f].param_idx] = flags[f].back_op;
         }
         pir_fn_append_inst(fn, &fn->blocks.data[vexit_bid].insts, ej);
     }

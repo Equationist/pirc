@@ -1534,6 +1534,54 @@ static bool licm_has_trap_flag(uint32_t flags) {
     return (flags & (PIR_FLAG_TRAP | PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) != 0u;
 }
 
+/* True when `ins` is a non-trapping integer negation `sub(0, x)` whose only
+ * non-debug use in `fn` is a same-block `ptr_add(base, neg)` (offset operand)
+ * or `add(a, neg)` / `add(neg, a)`. Hoisting it breaks backend `sub` fusion
+ * while adding a loop-wide GP register. */
+static bool licm_is_free_neg_for_add(const PirFunction *fn, PirBlockId b, const PirInst *ins) {
+    if (!fn || !ins) return false;
+    if (ins->op != PIR_OP_SUB || ins->operand_count != 2u ||
+        ins->ty.kind != PIR_TYPE_SCALAR || pir_scalar_is_float(ins->ty.u.scalar) ||
+        ins->results[0] == PIR_INVALID_ID || ins->operands[1].kind != PIR_OPER_VAL ||
+        licm_has_trap_flag(ins->flags)) {
+        return false;
+    }
+    uint32_t bits = pir_scalar_int_bits(ins->ty);
+    if (bits == 0u) return false;
+    uint64_t zc = 0u;
+    if (!pir_op_const_int(fn, ins->operands[0], &zc) || (zc & pir_mask_bits(bits)) != 0u) {
+        return false;
+    }
+    PirValueId rv = ins->results[0];
+    uint32_t use_count = 0u;
+    for (uint32_t bi = 0u; bi < fn->blocks.len; ++bi) {
+        const PirBlock *blk = &fn->blocks.data[bi];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const PirInst *u = &fn->insts.data[blk->insts.data[j]];
+            if (pir_inst_is_dbg(u)) continue;
+            uint32_t nt = pir_inst_target_count(u);
+            for (uint32_t ti = 0u; ti < nt; ++ti) {
+                const PirBranchTarget *bt = pir_inst_target_const(u, ti);
+                for (uint32_t a = 0u; a < bt->arg_count; ++a) {
+                    if (bt->args[a].kind == PIR_OPER_VAL && bt->args[a].u.val == rv) {
+                        return false;
+                    }
+                }
+            }
+            for (uint32_t k = 0u; k < u->operand_count; ++k) {
+                if (u->operands[k].kind != PIR_OPER_VAL || u->operands[k].u.val != rv) continue;
+                if (bi != b || use_count > 0u) return false;
+                bool ok_use = (u->op == PIR_OP_PTR_ADD && u->operand_count == 2u && k == 1u) ||
+                              (u->op == PIR_OP_ADD && u->operand_count == 2u &&
+                               (k == 0u || k == 1u));
+                if (!ok_use) return false;
+                use_count++;
+            }
+        }
+    }
+    return use_count == 1u;
+}
+
 static PirInstId licm_insert_before_term(PirFunction *fn, PirBlockId blk_id, PirInst new_ins) {
     uint32_t len = fn->blocks.data[blk_id].insts.len;
     uint32_t pos = (len > 0u) ? (len - 1u) : 0u;
@@ -6869,6 +6917,7 @@ static bool licm_try_promote_ssa_inv_mem(PirModule *mod, PirFunction *fn,
             memset(in_d, 0, sizeof(in_d));
             memset(out_d, 0, sizeof(out_d));
             bool need_dyn_dirty = false;
+            bool uncond_wb = false;
             if (can_sink) {
                 uint8_t hdr_d = 0u;
                 for (int pass = 0; pass < 2; ++pass) {
@@ -6907,6 +6956,24 @@ static bool licm_try_promote_ssa_inv_mem(PirModule *mod, PirFunction *fn,
                     if (blk_exits[k2] && out_d[k2] == 2u) {
                         need_dyn_dirty = true;
                         break;
+                    }
+                }
+                if (need_dyn_dirty &&
+                    ptr_non_esc && pinfo.kind == PIR_PTR_ALLOCA &&
+                    pinfo.has_offset && pinfo.offset >= 0 &&
+                    pinfo.obj_id < fn->insts.len &&
+                    fn->insts.data[pinfo.obj_id].op == PIR_OP_ALLOCA_PTR) {
+                    const PirInst *al = &fn->insts.data[pinfo.obj_id];
+                    uint32_t al_align = al->align ? al->align : 1u;
+                    uint32_t chk_align = (min_st_align > 0u) ? min_st_align : ssz;
+                    if ((uint64_t)pinfo.offset <= al->imm_u64 &&
+                        (uint64_t)ssz <= al->imm_u64 - (uint64_t)pinfo.offset &&
+                        (chk_align <= 1u ||
+                         (al_align >= chk_align && ((uint64_t)pinfo.offset % chk_align) == 0u)) &&
+                        alloca_init_dominates(mod, fn, dom, h, pinfo.obj_id,
+                                              (uint64_t)pinfo.offset, ssz, target->ptr_bytes)) {
+                        need_dyn_dirty = false;
+                        uncond_wb = true;
                     }
                 }
                 if (need_dyn_dirty &&
@@ -7036,6 +7103,8 @@ static bool licm_try_promote_ssa_inv_mem(PirModule *mod, PirFunction *fn,
                     cur_val = pir_op_val(acc_v, sty);
                     if (can_sink && need_dyn_dirty) {
                         cur_dirty = pir_op_val(dirty_v, i8_ty);
+                    } else if (can_sink && uncond_wb && in_d[0] != 0u) {
+                        cur_dirty = pir_op_imm_i(1u, false, i8_ty);
                     }
                 } else {
                     uint32_t first_pidx = UINT32_MAX;
@@ -7107,8 +7176,9 @@ static bool licm_try_promote_ssa_inv_mem(PirModule *mod, PirFunction *fn,
                             cur_dirty = pir_op_val(bp_d, i8_ty);
                         }
                     } else if (can_sink) {
-                        cur_dirty = (in_d[k2] == 1u) ? pir_op_imm_i(1u, false, i8_ty)
-                                                     : pir_op_imm_i(0u, false, i8_ty);
+                        cur_dirty = (in_d[k2] == 1u || (uncond_wb && in_d[k2] != 0u))
+                                  ? pir_op_imm_i(1u, false, i8_ty)
+                                  : pir_op_imm_i(0u, false, i8_ty);
                     }
                 }
 
@@ -13038,7 +13108,8 @@ bool pir_opt_licm_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *targe
                                         skip_free_disp_pa = licm_is_free_disp_ptr_add(fn, target, ins);
                                     }
                                 }
-                                if (!skip_free_disp_pa) {
+                                bool skip_free_neg = licm_is_free_neg_for_add(fn, b, ins);
+                                if (!skip_free_disp_pa && !skip_free_neg) {
                                     can_hoist = true;
                                     if (!pir_type_is_float(ins->ty) &&
                                         ins->ty.kind != PIR_TYPE_VECTOR &&
