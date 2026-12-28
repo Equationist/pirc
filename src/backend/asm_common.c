@@ -687,6 +687,435 @@ void pir_asm_build_next_live(const MFunc *mf, const uint32_t *blk_redir,
     *out_next_live = nl;
 }
 
+/* ---- Principled Natural-Loop Alignment Gate & Dispatcher Budget ---- */
+
+enum {
+    LOOP_BLK_CALL   = 1u << 0,
+    LOOP_BLK_SWITCH = 1u << 1,
+    LOOP_BLK_VEC    = 1u << 2,
+    LOOP_BLK_FALL   = 1u << 3,
+    LOOP_BLK_JT_TGT = 1u << 4
+};
+
+#define LOOP_ALIGN_MAX_FN_EST_INSTS 16384u
+#define LOOP_ALIGN_MAX_HEADERS      16u
+#define LOOP_ALIGN_MAX_VEC32_INSTS  32u
+
+static bool loop_align_is_vec_op(const MInst *ins) {
+    MOpcode op = ins->op;
+    if (op >= MI_X64_PADDB && op <= MI_X64_PSRAD_I) {
+        if (op == MI_X64_VFMADD213 || op == MI_X64_VFMADD213_RM ||
+            op == MI_X64_VFMADD213_RM_IDX) {
+            return !(ins->width == 4u || (ins->width == 8u && ins->aux_width == 8u));
+        }
+        return true;
+    }
+    if (op >= MI_X64_MOVX_RR && op <= MI_X64_XORPS && ins->width >= 16u) return true;
+    if (op >= MI_VEC_LD && op <= MI_VEC_ABI_COPY) return true;
+    return false;
+}
+
+typedef struct {
+    uint32_t *succ_off;
+    uint32_t *succ_adj;
+    uint32_t *pred_off;
+    uint32_t *pred_adj;
+    uint32_t *edge_mark;
+    uint32_t  total_edges;
+    bool      fill;
+} LoopCfgBuild;
+
+static void loop_cfg_add_edge(LoopCfgBuild *g, uint32_t b, uint32_t dst, uint32_t nb) {
+    if (dst >= nb || g->edge_mark[dst] == b + 1u) return;
+    g->edge_mark[dst] = b + 1u;
+    if (!g->fill) {
+        g->succ_off[b + 1u]++;
+        g->pred_off[dst + 1u]++;
+        g->total_edges++;
+    } else {
+        g->succ_adj[g->succ_off[b]++] = dst;
+        g->pred_adj[g->pred_off[dst]++] = b;
+    }
+}
+
+static void loop_cfg_scan_edges(LoopCfgBuild *g, const MFunc *mf, const uint32_t *blk_redir,
+                                const bool *blk_skip, const uint8_t *blk_flags,
+                                const uint32_t *next_unskip) {
+    uint32_t nb = mf->blocks.len;
+    for (uint32_t b = 0u; b < nb; ++b) {
+        if (blk_skip && blk_skip[b]) continue;
+        const MBlock *blk = &mf->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const MInst *ins = &blk->insts.data[j];
+            for (uint8_t k = 0u; k < ins->op_count; ++k) {
+                if (ins->ops[k].kind == MOP_BLOCK) {
+                    uint32_t raw = ins->ops[k].u.block_id;
+                    if (raw < nb) {
+                        uint32_t dst = blk_redir ? blk_redir[raw] : raw;
+                        loop_cfg_add_edge(g, b, dst, nb);
+                    }
+                } else if (ins->ops[k].kind == MOP_JTABLE) {
+                    uint32_t jtid = ins->ops[k].u.jtable_id;
+                    if (jtid < mf->jtables.len) {
+                        const MJTable *jt = &mf->jtables.data[jtid];
+                        if (!jt->skip_bounds_check && jt->default_blk < nb) {
+                            uint32_t def = blk_redir ? blk_redir[jt->default_blk] : jt->default_blk;
+                            loop_cfg_add_edge(g, b, def, nb);
+                        }
+                        for (uint32_t ti = 0u; ti < jt->num_entries; ++ti) {
+                            uint32_t raw = jt->targets[ti];
+                            if (raw < nb) {
+                                uint32_t dst = blk_redir ? blk_redir[raw] : raw;
+                                loop_cfg_add_edge(g, b, dst, nb);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if ((blk_flags[b] & LOOP_BLK_FALL) != 0u && next_unskip[b] < nb) {
+            loop_cfg_add_edge(g, b, next_unskip[b], nb);
+        }
+    }
+}
+
+static bool loop_cfg_dominates(uint32_t h, uint32_t b,
+                               const uint32_t *idom, const uint32_t *rpo_num) {
+    uint32_t rh = rpo_num[h];
+    uint32_t cur = b;
+    while (cur != h && rpo_num[cur] > rh) {
+        uint32_t p = idom[cur];
+        if (p == cur || p == UINT32_MAX) return false;
+        cur = p;
+    }
+    return cur == h;
+}
+
+uint8_t *pir_asm_find_align_loops(const MFunc *mf, const uint32_t *blk_redir,
+                                  const bool *blk_skip, uint32_t max_loop_insts,
+                                  bool allow_vec32) {
+    if (!mf) return NULL;
+    uint32_t nb = mf->blocks.len;
+    uint8_t *align_log2 = (uint8_t *)calloc((size_t)nb + 1u, sizeof(uint8_t));
+    if (!align_log2) abort();
+    if (nb <= 1u || max_loop_insts == 0u || (blk_skip && blk_skip[0])) return align_log2;
+
+    uint32_t *blk_insts = (uint32_t *)calloc((size_t)nb, sizeof(uint32_t));
+    uint8_t  *blk_flags = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
+    if (!blk_insts || !blk_flags) abort();
+
+    uint64_t fn_est_insts = 0u;
+    for (uint32_t b = 0u; b < nb; ++b) {
+        if (blk_skip && blk_skip[b]) continue;
+        const MBlock *blk = &mf->blocks.data[b];
+        uint32_t ic = 0u;
+        uint8_t flags = 0u;
+        MOpcode last_op = MI_NOP;
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const MInst *ins = &blk->insts.data[j];
+            MOpcode op = ins->op;
+            if (op == MI_NOP) continue;
+            ic++;
+            last_op = op;
+            if (ins->is_call || op == MI_A64_BL || op == MI_A64_BLR ||
+                op == MI_A64_TLS_ADDR || op == MI_X64_CALL ||
+                op == MI_X64_CALL_IND || op == MI_X64_TLS_ADDR) {
+                flags = (uint8_t)(flags | LOOP_BLK_CALL);
+            }
+            if (mopcode_is_switch_tbl(op)) {
+                flags = (uint8_t)(flags | LOOP_BLK_SWITCH);
+                fn_est_insts += 16u;
+            } else if (op == MI_A64_ATOMIC_CAS || op == MI_X64_ATOMIC_CAS) {
+                fn_est_insts += 10u;
+            } else if (op == MI_A64_ATOMIC_RMW || op == MI_X64_ATOMIC_RMW ||
+                       op == MI_A64_TLS_ADDR || op == MI_X64_TLS_ADDR) {
+                fn_est_insts += 6u;
+            } else if (op == MI_A64_SYM_ADDR || op == MI_A64_TBZ || op == MI_A64_TBNZ) {
+                fn_est_insts += 2u;
+            } else if (op == MI_A64_MOV_SP && (ins->aux_id == 2u || ins->aux_id == 3u)) {
+                fn_est_insts += 14u;
+            } else {
+                fn_est_insts += 1u;
+            }
+            if (allow_vec32 && loop_align_is_vec_op(ins)) {
+                flags = (uint8_t)(flags | LOOP_BLK_VEC);
+            }
+        }
+        if (last_op == MI_NOP || !mopcode_is_uncond_term(last_op)) {
+            flags = (uint8_t)(flags | LOOP_BLK_FALL);
+        }
+        blk_insts[b] = ic;
+        blk_flags[b] = flags;
+    }
+
+    for (uint32_t j = 0u; j < mf->jtables.len; ++j) {
+        const MJTable *jt = &mf->jtables.data[j];
+        fn_est_insts += (uint64_t)jt->num_entries + 1u;
+        for (uint32_t k = 0u; k < jt->num_entries; ++k) {
+            uint32_t raw = jt->targets[k];
+            if (raw < nb) {
+                uint32_t dst = blk_redir ? blk_redir[raw] : raw;
+                if (dst < nb) blk_flags[dst] = (uint8_t)(blk_flags[dst] | LOOP_BLK_JT_TGT);
+            }
+        }
+        if (!jt->skip_bounds_check && jt->default_blk < nb) {
+            uint32_t def = blk_redir ? blk_redir[jt->default_blk] : jt->default_blk;
+            if (def < nb) blk_flags[def] = (uint8_t)(blk_flags[def] | LOOP_BLK_JT_TGT);
+        }
+    }
+
+    /* Dispatcher / massive-function gate: skip loop alignment when > 64 KB est. */
+    if (fn_est_insts > LOOP_ALIGN_MAX_FN_EST_INSTS) {
+        free(blk_insts);
+        free(blk_flags);
+        return align_log2;
+    }
+
+    uint32_t *next_unskip = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint32_t *prev_unskip = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint32_t *succ_off    = (uint32_t *)calloc((size_t)nb + 1u, sizeof(uint32_t));
+    uint32_t *pred_off    = (uint32_t *)calloc((size_t)nb + 1u, sizeof(uint32_t));
+    uint32_t *edge_mark   = (uint32_t *)calloc((size_t)nb, sizeof(uint32_t));
+    if (!next_unskip || !prev_unskip || !succ_off || !pred_off || !edge_mark) abort();
+
+    uint32_t cur_n = nb;
+    for (uint32_t b = nb; b-- > 0u; ) {
+        next_unskip[b] = cur_n;
+        if (!(blk_skip && blk_skip[b])) cur_n = b;
+    }
+    uint32_t cur_p = nb;
+    for (uint32_t b = 0u; b < nb; ++b) {
+        prev_unskip[b] = cur_p;
+        if (!(blk_skip && blk_skip[b])) cur_p = b;
+    }
+
+    LoopCfgBuild g;
+    memset(&g, 0, sizeof(g));
+    g.succ_off  = succ_off;
+    g.pred_off  = pred_off;
+    g.edge_mark = edge_mark;
+    loop_cfg_scan_edges(&g, mf, blk_redir, blk_skip, blk_flags, next_unskip);
+
+    uint32_t *succ_adj = NULL;
+    uint32_t *pred_adj = NULL;
+    uint32_t *rpo      = NULL;
+    uint32_t *rpo_num  = NULL;
+    uint32_t *dfs_stk  = NULL;
+    uint32_t *idom     = NULL;
+    uint8_t  *vis      = NULL;
+
+    if (g.total_edges == 0u) goto cleanup;
+
+    for (uint32_t b = 0u; b < nb; ++b) {
+        succ_off[b + 1u] += succ_off[b];
+        pred_off[b + 1u] += pred_off[b];
+    }
+    succ_adj = (uint32_t *)malloc((size_t)g.total_edges * sizeof(uint32_t));
+    pred_adj = (uint32_t *)malloc((size_t)g.total_edges * sizeof(uint32_t));
+    if (!succ_adj || !pred_adj) abort();
+
+    memset(edge_mark, 0, (size_t)nb * sizeof(uint32_t));
+    g.succ_adj = succ_adj;
+    g.pred_adj = pred_adj;
+    g.fill     = true;
+    loop_cfg_scan_edges(&g, mf, blk_redir, blk_skip, blk_flags, next_unskip);
+    for (uint32_t b = nb; b > 0u; --b) {
+        succ_off[b] = succ_off[b - 1u];
+        pred_off[b] = pred_off[b - 1u];
+    }
+    succ_off[0] = 0u;
+    pred_off[0] = 0u;
+
+    /* Iterative DFS from block 0 -> Reverse Postorder (RPO). */
+    rpo     = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    rpo_num = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    dfs_stk = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    idom    = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    vis     = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
+    if (!rpo || !rpo_num || !dfs_stk || !idom || !vis) abort();
+
+    for (uint32_t b = 0u; b < nb; ++b) rpo_num[b] = UINT32_MAX;
+    uint32_t sp = 1u, post_cnt = 0u;
+    vis[0]     = 1u;
+    dfs_stk[0] = 0u;
+    idom[0]    = succ_off[0]; /* temporarily used as DFS edge iterator */
+    while (sp > 0u) {
+        uint32_t u  = dfs_stk[sp - 1u];
+        uint32_t ei = idom[u];
+        if (ei < succ_off[u + 1u]) {
+            idom[u] = ei + 1u;
+            uint32_t v = succ_adj[ei];
+            if (!vis[v]) {
+                vis[v]        = 1u;
+                idom[v]       = succ_off[v];
+                dfs_stk[sp++] = v;
+            }
+        } else {
+            sp--;
+            rpo[post_cnt++] = u;
+        }
+    }
+    if (post_cnt <= 1u) goto cleanup;
+
+    for (uint32_t i = 0u; i < post_cnt / 2u; ++i) {
+        uint32_t tmp = rpo[i];
+        rpo[i] = rpo[post_cnt - 1u - i];
+        rpo[post_cnt - 1u - i] = tmp;
+    }
+    for (uint32_t i = 0u; i < post_cnt; ++i) rpo_num[rpo[i]] = i;
+
+    /* Cooper-Harvey-Kennedy exact immediate dominators. */
+    for (uint32_t b = 0u; b < nb; ++b) idom[b] = UINT32_MAX;
+    idom[0] = 0u;
+    bool changed = true;
+    for (uint32_t iter = 0u; changed && iter < 64u; ++iter) {
+        changed = false;
+        for (uint32_t ri = 1u; ri < post_cnt; ++ri) {
+            uint32_t b = rpo[ri];
+            uint32_t new_idom = UINT32_MAX;
+            for (uint32_t pe = pred_off[b]; pe < pred_off[b + 1u]; ++pe) {
+                uint32_t p = pred_adj[pe];
+                if (idom[p] == UINT32_MAX) continue;
+                if (new_idom == UINT32_MAX) {
+                    new_idom = p;
+                } else {
+                    uint32_t f1 = p;
+                    uint32_t f2 = new_idom;
+                    while (f1 != f2) {
+                        while (rpo_num[f1] > rpo_num[f2]) f1 = idom[f1];
+                        while (rpo_num[f2] > rpo_num[f1]) f2 = idom[f2];
+                    }
+                    new_idom = f1;
+                }
+            }
+            if (new_idom != UINT32_MAX && new_idom != idom[b]) {
+                idom[b] = new_idom;
+                changed = true;
+            }
+        }
+    }
+    if (changed) goto cleanup;
+
+    /* Mark every true natural-loop header (dominates at least one reachable predecessor). */
+    memset(vis, 0, (size_t)nb * sizeof(uint8_t));
+    for (uint32_t ri = 1u; ri < post_cnt; ++ri) {
+        uint32_t h = rpo[ri];
+        for (uint32_t pe = pred_off[h]; pe < pred_off[h + 1u]; ++pe) {
+            uint32_t p = pred_adj[pe];
+            if (rpo_num[p] != UINT32_MAX && loop_cfg_dominates(h, p, idom, rpo_num)) {
+                vis[h] = 1u;
+                break;
+            }
+        }
+    }
+
+    /* Collect exact natural loop L(h) for each header; retain up to top-16 smallest innermost. */
+    typedef struct {
+        uint32_t blk;
+        uint32_t insts;
+        uint8_t  log2;
+    } LoopCand;
+
+    LoopCand top[LOOP_ALIGN_MAX_HEADERS];
+    uint32_t ntop = 0u;
+    memset(edge_mark, 0, (size_t)nb * sizeof(uint32_t));
+    uint32_t stamp = 0u;
+
+    for (uint32_t h = 1u; h < nb; ++h) {
+        if (!vis[h]) continue;
+        if ((blk_flags[h] & (LOOP_BLK_JT_TGT | LOOP_BLK_CALL | LOOP_BLK_SWITCH)) != 0u) continue;
+        uint32_t body_insts = blk_insts[h];
+        if (body_insts > max_loop_insts) continue;
+        bool has_vec = ((blk_flags[h] & LOOP_BLK_VEC) != 0u);
+
+        stamp++;
+        edge_mark[h] = stamp;
+        uint32_t wtop = 0u;
+        bool reject = false;
+        for (uint32_t pe = pred_off[h]; pe < pred_off[h + 1u]; ++pe) {
+            uint32_t p = pred_adj[pe];
+            if (rpo_num[p] != UINT32_MAX && loop_cfg_dominates(h, p, idom, rpo_num)) {
+                if (edge_mark[p] != stamp) {
+                    edge_mark[p]    = stamp;
+                    dfs_stk[wtop++] = p;
+                }
+            }
+        }
+        while (wtop > 0u && !reject) {
+            uint32_t u = dfs_stk[--wtop];
+            if (vis[u] || (blk_flags[u] & (LOOP_BLK_CALL | LOOP_BLK_SWITCH)) != 0u) {
+                reject = true;
+                break;
+            }
+            body_insts += blk_insts[u];
+            if (body_insts > max_loop_insts) {
+                reject = true;
+                break;
+            }
+            if ((blk_flags[u] & LOOP_BLK_VEC) != 0u) has_vec = true;
+            for (uint32_t pe = pred_off[u]; pe < pred_off[u + 1u]; ++pe) {
+                uint32_t q = pred_adj[pe];
+                if (rpo_num[q] != UINT32_MAX && edge_mark[q] != stamp) {
+                    edge_mark[q]    = stamp;
+                    dfs_stk[wtop++] = q;
+                }
+            }
+        }
+        if (reject || body_insts == 0u) continue;
+
+        /* Do not insert alignment NOPs on a hot fallthrough edge from inside the loop. */
+        uint32_t pb = prev_unskip[h];
+        if (pb < nb && edge_mark[pb] == stamp) {
+            bool pb_to_h = false;
+            for (uint32_t pe = pred_off[h]; pe < pred_off[h + 1u]; ++pe) {
+                if (pred_adj[pe] == pb) { pb_to_h = true; break; }
+            }
+            if (pb_to_h) continue;
+        }
+
+        LoopCand c;
+        c.blk   = h;
+        c.insts = body_insts;
+        c.log2  = (allow_vec32 && has_vec && body_insts <= LOOP_ALIGN_MAX_VEC32_INSTS) ? 5u : 4u;
+        if (ntop < LOOP_ALIGN_MAX_HEADERS) {
+            top[ntop++] = c;
+        } else {
+            uint32_t wi = 0u;
+            for (uint32_t i = 1u; i < ntop; ++i) {
+                if (top[i].insts > top[wi].insts ||
+                    (top[i].insts == top[wi].insts && top[i].blk > top[wi].blk)) {
+                    wi = i;
+                }
+            }
+            if (c.insts < top[wi].insts ||
+                (c.insts == top[wi].insts && c.blk < top[wi].blk)) {
+                top[wi] = c;
+            }
+        }
+    }
+
+    for (uint32_t i = 0u; i < ntop; ++i) {
+        align_log2[top[i].blk] = top[i].log2;
+    }
+
+cleanup:
+    free(vis);
+    free(idom);
+    free(dfs_stk);
+    free(rpo_num);
+    free(rpo);
+    free(pred_adj);
+    free(succ_adj);
+    free(edge_mark);
+    free(pred_off);
+    free(succ_off);
+    free(prev_unskip);
+    free(next_unskip);
+    free(blk_flags);
+    free(blk_insts);
+    return align_log2;
+}
+
 PirAsmTailPlan pir_asm_plan_block_tail(const MBlock *blk, const uint32_t *blk_redir,
                                        uint32_t next_b, uint32_t nb) {
     PirAsmTailPlan p;

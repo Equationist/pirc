@@ -1887,6 +1887,9 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
         PIR_VEC_PUSH(&mf->blocks, eb);
     }
 
+    /* Post-RA intra-block bidirectional redundant-move elimination. */
+    pir_mir_elim_redundant_moves(mf, PIR_ARCH_X86_64);
+
     /* Generalized post-RA switch dispatch tail-duplication (BTB specialization). */
     static const PirMirTailDupOps X64_TAIL_DUP_OPS = {
         .op_jmp                = MI_X64_JMP,

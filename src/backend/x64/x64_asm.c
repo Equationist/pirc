@@ -1852,20 +1852,9 @@ static bool x64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
     pir_asm_build_blk_redir(mf, MI_X64_JMP, &blk_redir, &blk_skip);
     ctx->blk_redir = blk_redir;
 
-    /* Identify loop-header blocks (targeted by a backward branch) for 16B (SSE2) / 32B (VEX) alignment. */
-    bool *is_loop_hdr = (bool *)calloc((size_t)nblks + 1u, sizeof(bool));
-    if (!is_loop_hdr) abort();
-    for (uint32_t b = 0u; b < nblks; ++b) {
-        if (blk_skip[b]) continue;
-        const MBlock *blk = &mf->blocks.data[b];
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            const MInst *ins = &blk->insts.data[j];
-            if (ins->op == MI_X64_JMP || ins->op == MI_X64_JCC) {
-                uint32_t dst = redir_blk(ctx, ins->ops[ins->op == MI_X64_JCC ? 1u : 0u].u.block_id);
-                if (dst > 0u && dst <= b) is_loop_hdr[dst] = true;
-            }
-        }
-    }
+    /* Identify tight innermost natural-loop headers (16B scalar, 32B tight AVX vector). */
+    uint8_t *align_log2 = pir_asm_find_align_loops(mf, blk_redir, blk_skip, 64u,
+                                                   pir_x64_use_vex(target));
 
     ctx->fp_pool.len = 0u;
     uint32_t *next_live = NULL;
@@ -1880,8 +1869,8 @@ static bool x64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
         if (blk_skip[b]) continue;
         const MBlock *blk = &mf->blocks.data[b];
         if (b > 0u) {
-            if (is_loop_hdr[b]) {
-                fputs(pir_x64_use_vex(target) ? "\t.p2align 5\n" : "\t.p2align 4\n", out);
+            if (align_log2 && align_log2[b] > 0u) {
+                fprintf(out, "\t.p2align %u\n", (unsigned)align_log2[b]);
             }
             fprintf(out, "%sBB%u_%u:\n", lp, mf->fn_index, b);
         }
@@ -1959,7 +1948,7 @@ static bool x64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
 
     ctx->blk_redir = NULL;
     free(next_live);
-    free(is_loop_hdr);
+    free(align_log2);
     free(blk_redir);
     free(blk_skip);
 

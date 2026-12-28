@@ -4370,6 +4370,397 @@ static bool post_ra_op_is_vec_reg(const MInst *mi, uint8_t oi) {
     return (mi->width == 16u);
 }
 
+/* =========================================================================
+ * Post-RA Intra-Block Bidirectional Redundant-Move Elimination
+ * ========================================================================= */
+
+enum {
+    RME_NONE     = 0xFFu,
+    RME_MAX_REGS = 64u
+};
+
+typedef struct {
+    uint8_t eq_src[RME_MAX_REGS];   /* Canonical source preg (RME_NONE if none) */
+    uint8_t eq_w[RME_MAX_REGS];     /* Exact move width in bytes */
+    uint8_t eq_bank[RME_MAX_REGS];  /* Register bank: 0 = GP, 1 = FP/SIMD */
+    uint8_t eq_bidir[RME_MAX_REGS]; /* 1 = full-value bidir eq, 0 = one-way zext/narrow */
+} RmeTable;
+
+typedef struct {
+    uint8_t dst;
+    uint8_t src;
+    uint8_t width;
+    uint8_t bank;
+    bool    bidir;
+} RmeMoveInfo;
+
+static bool rme_arch_supported(PirArch arch) {
+    return arch == PIR_ARCH_ARM64  || arch == PIR_ARCH_X86_64 ||
+           arch == PIR_ARCH_RV64   || arch == PIR_ARCH_RV32   ||
+           arch == PIR_ARCH_RV32EC || arch == PIR_ARCH_THUMB2;
+}
+
+static void rme_clear(RmeTable *t) {
+    memset(t->eq_src, RME_NONE, sizeof(t->eq_src));
+    memset(t->eq_w, 0, sizeof(t->eq_w));
+    memset(t->eq_bank, 0, sizeof(t->eq_bank));
+    memset(t->eq_bidir, 0, sizeof(t->eq_bidir));
+}
+
+static void rme_clear_slot(RmeTable *t, uint8_t r) {
+    t->eq_src[r]   = RME_NONE;
+    t->eq_w[r]     = 0u;
+    t->eq_bank[r]  = 0u;
+    t->eq_bidir[r] = 0u;
+}
+
+static void rme_invalidate_one(RmeTable *t, uint8_t reg) {
+    if (reg >= RME_MAX_REGS) return;
+    rme_clear_slot(t, reg);
+    uint8_t new_root = RME_NONE;
+    uint8_t nr_bank  = 0u;
+    uint8_t nr_w     = 0u;
+    for (uint8_t r = 0u; r < RME_MAX_REGS; ++r) {
+        if (t->eq_src[r] == reg && t->eq_bidir[r] != 0u) {
+            new_root = r;
+            nr_bank  = t->eq_bank[r];
+            nr_w     = t->eq_w[r];
+            rme_clear_slot(t, r);
+            break;
+        }
+    }
+    for (uint8_t r = 0u; r < RME_MAX_REGS; ++r) {
+        if (t->eq_src[r] != reg) continue;
+        if (new_root != RME_NONE && t->eq_bidir[r] != 0u &&
+            t->eq_bank[r] == nr_bank && t->eq_w[r] == nr_w) {
+            t->eq_src[r] = new_root;
+        } else {
+            rme_clear_slot(t, r);
+        }
+    }
+}
+
+static void rme_invalidate_reg(RmeTable *t, MPReg preg, const MInst *ins, PirArch arch) {
+    if (preg >= RME_MAX_REGS) return;
+    uint8_t r = (uint8_t)preg;
+    rme_invalidate_one(t, r);
+    if (arch == PIR_ARCH_THUMB2 && r >= 32u) {
+        if (r < 48u) {
+            /* d(k) [32+k] overlaps s(2k+1) [48+k] on 64-bit VFP writes. */
+            if (ins->width != 4u || ins->op == MI_T2_PACK_S2 || ins->op == MI_T2_VMOV_G2D) {
+                rme_invalidate_one(t, (uint8_t)(r + 16u));
+            }
+        } else {
+            /* s(2k+1) [48+k] modifies the upper 32 bits of d(k) [32+k]. */
+            rme_invalidate_one(t, (uint8_t)(r - 16u));
+        }
+    } else if (arch == PIR_ARCH_RV64 && r >= 32u) {
+        /* RVV LMUL=2 pairs occupy adjacent even/odd v-regs (v2k, v2k+1). */
+        if ((ins->op >= MI_VEC_LD && ins->op <= MI_VEC_ABI_COPY) ||
+            ((ins->op == MI_COPY || ins->op == MI_RV32_FMV_RR) && ins->width >= 16u)) {
+            uint8_t vnum    = (uint8_t)(((r - 32u) + 1u) & 31u);
+            uint8_t pvnum   = (uint8_t)(vnum ^ 1u);
+            uint8_t partner = (uint8_t)(32u + ((pvnum + 31u) & 31u));
+            rme_invalidate_one(t, partner);
+        }
+    }
+}
+
+static bool rme_clobbers_all(const MInst *ins, PirArch arch) {
+    if (ins->is_call || ins->is_volatile ||
+        ins->op == MI_VA_START || ins->op == MI_PCOPY ||
+        ins->op == MI_CALL_ADJ_DOWN || ins->op == MI_CALL_ADJ_UP ||
+        mopcode_is_uncond_term(ins->op)) {
+        return true;
+    }
+    if (arch == PIR_ARCH_ARM64) {
+        switch ((unsigned)ins->op) {
+            case MI_A64_BL: case MI_A64_BLR: case MI_A64_TLS_ADDR:
+            case MI_A64_DMB: case MI_A64_LDAR: case MI_A64_STLR:
+            case MI_A64_ATOMIC_RMW: case MI_A64_ATOMIC_CAS: case MI_A64_MOV_SP:
+                return true;
+            default:
+                return false;
+        }
+    }
+    if (arch == PIR_ARCH_X86_64) {
+        switch ((unsigned)ins->op) {
+            case MI_X64_CALL: case MI_X64_CALL_IND: case MI_X64_TLS_ADDR:
+            case MI_X64_MFENCE: case MI_X64_ATOMIC_RMW: case MI_X64_ATOMIC_CAS:
+            case MI_X64_VZEROUPPER: case MI_X64_MOV_RSP:
+            case MI_X64_MUL_1: case MI_X64_IMUL_1: case MI_X64_CQO:
+            case MI_X64_IDIV: case MI_X64_DIV:
+            case MI_X64_SHL_CL: case MI_X64_SHR_CL: case MI_X64_SAR_CL:
+            case MI_X64_ROL_CL: case MI_X64_ROR_CL:
+            case MI_X64_VPBLENDD: case MI_X64_VPCMP_MASK:
+                return true;
+            default:
+                return false;
+        }
+    }
+    if (arch == PIR_ARCH_RV64 || arch == PIR_ARCH_RV32 || arch == PIR_ARCH_RV32EC) {
+        switch ((unsigned)ins->op) {
+            case MI_RV32_CALL: case MI_RV32_CALL_IND: case MI_RV32_TLS_ADDR:
+            case MI_RV32_FENCE: case MI_RV32_ATOMIC_RMW: case MI_RV32_ATOMIC_CAS:
+            case MI_RV32_MOV_SP: case MI_VEC_ABI_COPY:
+                return true;
+            default:
+                return false;
+        }
+    }
+    if (arch == PIR_ARCH_THUMB2) {
+        switch ((unsigned)ins->op) {
+            case MI_T2_CALL: case MI_T2_CALL_IND: case MI_T2_DMB:
+            case MI_T2_ATOMIC_LD: case MI_T2_ATOMIC_ST:
+            case MI_T2_ATOMIC_RMW: case MI_T2_ATOMIC_CAS:
+            case MI_T2_PUSH: case MI_T2_POP: case MI_T2_VPUSH: case MI_T2_VPOP:
+            case MI_T2_ADJ_SP:
+                return true;
+            default:
+                return false;
+        }
+    }
+    return true;
+}
+
+static void rme_invalidate_implicit(RmeTable *t, const MInst *ins, PirArch arch) {
+    if (arch == PIR_ARCH_THUMB2) {
+        /* Thumb-2 asm/encode uses r12 (and pick_tmp fallback r11/r10) as implicit temp. */
+        rme_invalidate_one(t, (uint8_t)T2_R12);
+        rme_invalidate_one(t, (uint8_t)T2_R11);
+        rme_invalidate_one(t, (uint8_t)T2_R10);
+        if (ins->op == MI_T2_FCVT_I2F || ins->op == MI_T2_FCVT_F2I ||
+            ins->op == MI_T2_PACK_S2) {
+            rme_invalidate_one(t, (uint8_t)T2_SCRATCH_FP2);
+            rme_invalidate_one(t, (uint8_t)(T2_SCRATCH_FP2 + 16u));
+        }
+    } else if (arch == PIR_ARCH_RV64 || arch == PIR_ARCH_RV32 || arch == PIR_ARCH_RV32EC) {
+        if (ins->op == MI_RV32_SYM_ADDR || ins->op == MI_RV32_LOAD_IMM_F64 ||
+            (ins->op >= MI_VEC_LD && ins->op <= MI_VEC_ABI_COPY)) {
+            rme_invalidate_one(t, (uint8_t)RV32_SCRATCH_GP0);
+            rme_invalidate_one(t, (uint8_t)RV32_SCRATCH_GP1);
+            rme_invalidate_one(t, (uint8_t)RV32_SCRATCH_GP2);
+        }
+        if (ins->op >= MI_VEC_LD && ins->op <= MI_VEC_ABI_COPY) {
+            rme_invalidate_one(t, (uint8_t)RV32_SCRATCH_FP0);
+            rme_invalidate_one(t, (uint8_t)RV32_SCRATCH_FP1);
+            rme_invalidate_one(t, (uint8_t)RV32_SCRATCH_FP2);
+        }
+    }
+}
+
+static bool rme_match_move(const MInst *ins, PirArch arch, RmeMoveInfo *out) {
+    if (ins->aux_id != 0u || ins->op_count != 2u || ins->is_call || ins->is_volatile) {
+        return false;
+    }
+    if (ins->ops[0].kind != MOP_PREG || ins->ops[1].kind != MOP_PREG ||
+        !ins->ops[0].is_def || ins->ops[0].is_use ||
+        ins->ops[1].is_def || !ins->ops[1].is_use) {
+        return false;
+    }
+    MPReg d = ins->ops[0].u.preg;
+    MPReg s = ins->ops[1].u.preg;
+    if (d >= RME_MAX_REGS || s >= RME_MAX_REGS) return false;
+
+    if (arch == PIR_ARCH_ARM64) {
+        if (ins->op == MI_A64_MOV_RR) {
+            if (d >= 31u || s >= 31u || d == A64_FP_REG || s == A64_FP_REG) return false;
+            if (ins->width != 4u && ins->width != 8u) return false;
+            out->dst = (uint8_t)d; out->src = (uint8_t)s;
+            out->width = ins->width; out->bank = 0u;
+            out->bidir = (ins->width == 8u);
+            return true;
+        }
+        if (ins->op == MI_A64_FMOV_RR) {
+            if (d < 32u || s < 32u) return false;
+            if (ins->width != 4u && ins->width != 8u && ins->width != 16u) return false;
+            out->dst = (uint8_t)d; out->src = (uint8_t)s;
+            out->width = ins->width; out->bank = 1u;
+            out->bidir = true; /* arm64 always emits full 128-bit mov vD.16b, vS.16b */
+            return true;
+        }
+        return false;
+    }
+    if (arch == PIR_ARCH_X86_64) {
+        if (ins->op == MI_X64_MOV_RR) {
+            if (d >= 16u || s >= 16u || d == X64_RSP || s == X64_RSP ||
+                d == X64_RBP || s == X64_RBP) {
+                return false;
+            }
+            if (ins->width != 4u && ins->width != 8u) return false;
+            out->dst = (uint8_t)d; out->src = (uint8_t)s;
+            out->width = ins->width; out->bank = 0u;
+            out->bidir = (ins->width == 8u);
+            return true;
+        }
+        if (ins->op == MI_X64_MOVX_RR) {
+            if (d < 32u || s < 32u) return false;
+            if (ins->width != 4u && ins->width != 8u && ins->width != 16u &&
+                ins->width != 32u && ins->width != 64u) {
+                return false;
+            }
+            out->dst = (uint8_t)d; out->src = (uint8_t)s;
+            out->width = ins->width; out->bank = 1u;
+            out->bidir = true;
+            return true;
+        }
+        return false;
+    }
+    if (arch == PIR_ARCH_RV64 || arch == PIR_ARCH_RV32 || arch == PIR_ARCH_RV32EC) {
+        uint8_t ptr_w = (arch == PIR_ARCH_RV64) ? 8u : 4u;
+        if (ins->op == MI_RV32_MV) {
+            if (d == RV32_ZERO || s == RV32_ZERO || d >= 32u || s >= 32u ||
+                d == RV32_SP || s == RV32_SP || d == RV32_S0 || s == RV32_S0) {
+                return false;
+            }
+            if (ptr_w == 8u && ins->width != 8u) return false;
+            if (ptr_w == 4u && ins->width > 4u)  return false;
+            out->dst = (uint8_t)d; out->src = (uint8_t)s;
+            out->width = ptr_w; out->bank = 0u;
+            out->bidir = true;
+            return true;
+        }
+        if (ins->op == MI_RV32_FMV_RR) {
+            if (d < 32u || s < 32u) return false;
+            if (ins->width != 4u && ins->width != 8u) return false;
+            out->dst = (uint8_t)d; out->src = (uint8_t)s;
+            out->width = ins->width; out->bank = 1u;
+            out->bidir = (ins->width == 8u); /* fmv.s NaN-boxes upper 32 bits on D ext */
+            return true;
+        }
+        return false;
+    }
+    if (arch == PIR_ARCH_THUMB2) {
+        if (ins->op == MI_T2_MOV) {
+            if (d >= 16u || s >= 16u || d == T2_SP || s == T2_SP ||
+                d == T2_PC || s == T2_PC || d == T2_FP_REG || s == T2_FP_REG) {
+                return false;
+            }
+            out->dst = (uint8_t)d; out->src = (uint8_t)s;
+            out->width = 4u; out->bank = 0u;
+            out->bidir = true;
+            return true;
+        }
+        if (ins->op == MI_T2_VMOV_F) {
+            if (d < 32u || s < 32u) return false;
+            if (ins->width != 4u && ins->width != 8u) return false;
+            if (ins->width == 8u && (d >= 48u || s >= 48u)) return false;
+            out->dst = (uint8_t)d; out->src = (uint8_t)s;
+            out->width = ins->width; out->bank = 1u;
+            out->bidir = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void rme_elim_block(MBlock *blk, PirArch arch, bool compact) {
+    if (!blk || blk->insts.len == 0u || !rme_arch_supported(arch)) return;
+    RmeTable tab;
+    rme_clear(&tab);
+    bool any_del = false;
+
+    for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+        MInst *ins = &blk->insts.data[j];
+        if (ins->op == MI_NOP) continue;
+
+        RmeMoveInfo mv;
+        if (rme_match_move(ins, arch, &mv)) {
+            if (mv.dst == mv.src) {
+                if (mv.bidir) {
+                    ins->op       = MI_NOP;
+                    ins->op_count = 0u;
+                    any_del       = true;
+                } else {
+                    /* Narrowing self-move (e.g. mov w0, w0) modifies upper bits. */
+                    rme_invalidate_reg(&tab, mv.dst, ins, arch);
+                }
+                continue;
+            }
+            if (mv.bidir) {
+                uint8_t cd = (tab.eq_src[mv.dst] != RME_NONE && tab.eq_bidir[mv.dst] != 0u &&
+                              tab.eq_bank[mv.dst] == mv.bank && tab.eq_w[mv.dst] == mv.width)
+                             ? tab.eq_src[mv.dst] : mv.dst;
+                uint8_t cs = (tab.eq_src[mv.src] != RME_NONE && tab.eq_bidir[mv.src] != 0u &&
+                              tab.eq_bank[mv.src] == mv.bank && tab.eq_w[mv.src] == mv.width)
+                             ? tab.eq_src[mv.src] : mv.src;
+                if (cd == cs) {
+                    ins->op       = MI_NOP;
+                    ins->op_count = 0u;
+                    any_del       = true;
+                    continue;
+                }
+                rme_invalidate_reg(&tab, mv.dst, ins, arch);
+                uint8_t root = (tab.eq_src[mv.src] != RME_NONE && tab.eq_bidir[mv.src] != 0u &&
+                                tab.eq_bank[mv.src] == mv.bank && tab.eq_w[mv.src] == mv.width)
+                               ? tab.eq_src[mv.src] : mv.src;
+                if (root != mv.dst) {
+                    tab.eq_src[mv.dst]   = root;
+                    tab.eq_w[mv.dst]     = mv.width;
+                    tab.eq_bank[mv.dst]  = mv.bank;
+                    tab.eq_bidir[mv.dst] = 1u;
+                }
+            } else {
+                /* One-way narrowing/zero-extending move (dst = zext/nanbox(src)):
+                 * elide ONLY when dst already holds zext/nanbox of the exact same source. */
+                uint8_t cs = (tab.eq_src[mv.src] != RME_NONE && tab.eq_bank[mv.src] == mv.bank &&
+                              ((tab.eq_bidir[mv.src] != 0u && tab.eq_w[mv.src] == 8u) ||
+                               (tab.eq_bidir[mv.src] == 0u && tab.eq_w[mv.src] == mv.width)))
+                             ? tab.eq_src[mv.src] : mv.src;
+                if (tab.eq_src[mv.dst] != RME_NONE && tab.eq_bidir[mv.dst] == 0u &&
+                    tab.eq_bank[mv.dst] == mv.bank && tab.eq_w[mv.dst] == mv.width &&
+                    tab.eq_src[mv.dst] == cs) {
+                    ins->op       = MI_NOP;
+                    ins->op_count = 0u;
+                    any_del       = true;
+                    continue;
+                }
+                rme_invalidate_reg(&tab, mv.dst, ins, arch);
+                uint8_t root = (tab.eq_src[mv.src] != RME_NONE && tab.eq_bank[mv.src] == mv.bank &&
+                                ((tab.eq_bidir[mv.src] != 0u && tab.eq_w[mv.src] == 8u) ||
+                                 (tab.eq_bidir[mv.src] == 0u && tab.eq_w[mv.src] == mv.width)))
+                               ? tab.eq_src[mv.src] : mv.src;
+                if (root != mv.dst) {
+                    tab.eq_src[mv.dst]   = root;
+                    tab.eq_w[mv.dst]     = mv.width;
+                    tab.eq_bank[mv.dst]  = mv.bank;
+                    tab.eq_bidir[mv.dst] = 0u;
+                }
+            }
+            continue;
+        }
+
+        if (rme_clobbers_all(ins, arch)) {
+            rme_clear(&tab);
+            continue;
+        }
+        rme_invalidate_implicit(&tab, ins, arch);
+        for (uint8_t k = 0u; k < ins->op_count; ++k) {
+            if (ins->ops[k].kind == MOP_PREG &&
+                (ins->ops[k].is_def || ins->addr_mode != MADDR_OFFSET)) {
+                rme_invalidate_reg(&tab, ins->ops[k].u.preg, ins, arch);
+            }
+        }
+    }
+
+    if (compact && any_del) {
+        uint32_t wpos = 0u;
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            if (blk->insts.data[j].op != MI_NOP) {
+                blk->insts.data[wpos++] = blk->insts.data[j];
+            }
+        }
+        blk->insts.len = wpos;
+    }
+}
+
+void pir_mir_elim_redundant_moves(MFunc *mf, PirArch arch) {
+    if (!mf || !rme_arch_supported(arch)) return;
+    for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
+        rme_elim_block(&mf->blocks.data[b], arch, true);
+    }
+}
+
 void pir_mir_post_ra_opt(MFunc *mf, const PirPostRaOps *ops) {
     if (!mf || !ops) return;
     uint32_t nb = mf->blocks.len;
@@ -4430,6 +4821,11 @@ void pir_mir_post_ra_opt(MFunc *mf, const PirPostRaOps *ops) {
                     ins->aux_id = 0u;
                 }
             }
+        }
+
+        /* Pass 1b: Intra-block bidirectional redundant-move elimination. */
+        if (mf->target) {
+            rme_elim_block(blk, mf->target->arch, false);
         }
 
         /* Pass 2: Same-block dead pure-def elimination (O(M) single backward pass). */

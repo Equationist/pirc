@@ -3190,6 +3190,21 @@ static int cmp_recolor_order(const void *pa, const void *pb) {
     return 0;
 }
 
+static const LiveInterval *g_sc_ivs      = NULL;
+static bool                g_sc_split_gp = false;
+
+static int cmp_second_chance_order(const void *pa, const void *pb) {
+    uint32_t a = *(const uint32_t *)pa;
+    uint32_t b = *(const uint32_t *)pb;
+    uint64_t wa = iv_eff_spill_weight(&g_sc_ivs[a], g_sc_split_gp);
+    uint64_t wb = iv_eff_spill_weight(&g_sc_ivs[b], g_sc_split_gp);
+    if (wa > wb) return -1;
+    if (wa < wb) return 1;
+    if (a < b) return -1;
+    if (a > b) return 1;
+    return 0;
+}
+
 static bool is_rv64_rvv_m2_vreg(const MFunc *mf, MRegClass rc, uint8_t byte_size) {
     return rc == MREG_CLASS_FP && byte_size == 32u &&
            mf != NULL && mf->target != NULL &&
@@ -4180,6 +4195,138 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
                     reg_list_insert(&reg_lists[ap], v_ivs[u].start_pos, v_ivs[u].end_pos, u);
                 }
             }
+        }
+    }
+
+    /* Second-chance register allocation for remaining spilled intervals:
+     * Evictions, copy-partner recoloring, and CSR vacating can open up conflict-free
+     * slots in reg_lists[]. Rescue remaining non-remat spilled intervals in descending
+     * effective spill-weight order without perturbing already-allocated intervals. */
+    {
+        uint32_t nsp = 0u;
+        for (uint32_t oi = 0u; oi < norder; ++oi) {
+            uint32_t sv = order[oi];
+            const LiveInterval *siv = &v_ivs[sv];
+            if (!siv->spilled || siv->assigned != MREG_NONE) continue;
+            if (siv->remat_cost > 0u || siv->is_remat_const) continue;
+            if (mf->vregs.data[sv].fixed_preg != MREG_NONE) continue;
+            nsp++;
+        }
+        if (nsp > 0u) {
+            uint32_t *sc_list = (uint32_t *)malloc((size_t)nsp * sizeof(uint32_t));
+            if (!sc_list) abort();
+            uint32_t sc_n = 0u;
+            for (uint32_t oi = 0u; oi < norder; ++oi) {
+                uint32_t sv = order[oi];
+                const LiveInterval *siv = &v_ivs[sv];
+                if (!siv->spilled || siv->assigned != MREG_NONE) continue;
+                if (siv->remat_cost > 0u || siv->is_remat_const) continue;
+                if (mf->vregs.data[sv].fixed_preg != MREG_NONE) continue;
+                sc_list[sc_n++] = sv;
+            }
+            if (sc_n > 1u) {
+                g_sc_ivs      = v_ivs;
+                g_sc_split_gp = split_gp_prio;
+                qsort(sc_list, sc_n, sizeof(uint32_t), cmp_second_chance_order);
+                g_sc_ivs      = NULL;
+                g_sc_split_gp = false;
+            }
+            for (uint32_t si = 0u; si < sc_n; ++si) {
+                uint32_t sv = sc_list[si];
+                LiveInterval *siv = &v_ivs[sv];
+                uint32_t sc_s = siv->start_pos;
+                uint32_t sc_e = siv->end_pos;
+                bool sc_m2 = rvv_m2_class && siv->byte_size == 32u;
+                bool sc_wide_fp = (rc == MREG_CLASS_FP &&
+                                   desc->callee_saved_fp_mask != 0u &&
+                                   siv->byte_size > desc->cs_fp_max_preserved_bytes);
+                bool sc_call_wide = sc_wide_fp && siv->crosses_call;
+                bool sc_allow_new_cs = !siv->remat_is_zero && siv->spill_weight >= 4u;
+
+                MPReg    best_hz_p      = MREG_NONE;
+                uint64_t best_hz_sc     = 0u;
+                bool     best_hz_caller = false;
+                MPReg    best_hn_p      = MREG_NONE;
+                uint64_t best_hn_sc     = 0u;
+                MPReg    best_caller_p  = MREG_NONE;
+                MPReg    best_open_cs_p = MREG_NONE;
+                MPReg    best_new_cs_p  = MREG_NONE;
+
+                for (uint32_t pi = 0u; pi < pool_len; ++pi) {
+                    MPReg p = pool[pi];
+                    if (p >= 64u) continue;
+                    if (siv->remat_is_zero && pi >= cs_prefix) continue;
+                    if (sc_m2 && !is_rv64_rvv_m2_pair_base(desc, pool_mask, p)) continue;
+                    if (iv_intersects_fast(siv, &fixed_ivs[p])) continue;
+                    if (sc_call_wide && is_callee_saved_fp(desc, p)) continue;
+                    if (sc_m2) {
+                        MPReg p2 = (MPReg)(p + 1u);
+                        if (iv_intersects_fast(siv, &fixed_ivs[p2]) ||
+                            (sc_call_wide && is_callee_saved_fp(desc, p2)) ||
+                            reg_list_clashes_except(&reg_lists[p2], v_ivs, siv,
+                                                    sc_s, sc_e, UINT32_MAX)) {
+                            continue;
+                        }
+                    }
+                    if (reg_list_clashes_except(&reg_lists[p], v_ivs, siv,
+                                                sc_s, sc_e, UINT32_MAX)) {
+                        continue;
+                    }
+
+                    bool is_caller = (pi < cs_prefix);
+                    bool is_opened = !is_caller &&
+                                     (reg_lists[p].len > 0u || fixed_ivs[p].len > 0u);
+                    if (sc_m2 && is_opened) {
+                        MPReg p2 = (MPReg)(p + 1u);
+                        if (reg_lists[p2].len == 0u && fixed_ivs[p2].len == 0u) {
+                            is_opened = false;
+                        }
+                    }
+                    bool is_zero = is_caller || is_opened;
+                    if (!is_zero && !sc_allow_new_cs) continue;
+
+                    uint64_t hsc = (hints != NULL)
+                        ? eval_recolor_hint_score(mf, v_ivs, hints, sv, p)
+                        : ((mf->vregs.data[sv].hint_preg == p) ? UINT64_C(1) : UINT64_C(0));
+                    if (hsc > 0u) {
+                        if (is_zero) {
+                            if (best_hz_p == MREG_NONE || hsc > best_hz_sc ||
+                                (hsc == best_hz_sc && is_caller && !best_hz_caller)) {
+                                best_hz_p      = p;
+                                best_hz_sc     = hsc;
+                                best_hz_caller = is_caller;
+                            }
+                        } else if (best_hn_p == MREG_NONE || hsc > best_hn_sc) {
+                            best_hn_p  = p;
+                            best_hn_sc = hsc;
+                        }
+                    }
+                    if (is_caller) {
+                        if (best_caller_p == MREG_NONE) best_caller_p = p;
+                    } else if (is_opened) {
+                        if (best_open_cs_p == MREG_NONE) best_open_cs_p = p;
+                    } else if (best_new_cs_p == MREG_NONE) {
+                        best_new_cs_p = p;
+                    }
+                }
+
+                MPReg rescued = (best_hz_p != MREG_NONE)      ? best_hz_p
+                              : (best_caller_p != MREG_NONE)  ? best_caller_p
+                              : (best_open_cs_p != MREG_NONE) ? best_open_cs_p
+                              : (best_hn_p != MREG_NONE)      ? best_hn_p
+                              : best_new_cs_p;
+                if (rescued != MREG_NONE) {
+                    siv->assigned   = rescued;
+                    siv->spilled    = false;
+                    siv->cold_split = false;
+                    reg_list_insert(&reg_lists[rescued], sc_s, sc_e, sv);
+                    if (sc_m2) {
+                        MPReg p2 = (MPReg)(rescued + 1u);
+                        reg_list_insert(&reg_lists[p2], sc_s, sc_e, sv);
+                    }
+                }
+            }
+            free(sc_list);
         }
     }
 
@@ -7765,116 +7912,632 @@ static bool t2_is_vfp_imm32(uint64_t bits) {
     }
 }
 
+static bool minst_is_call_op(const MInst *ins) {
+    if (ins->is_call) return true;
+    MOpcode op = ins->op;
+    return op == MI_A64_BL || op == MI_A64_BLR ||
+           op == MI_X64_CALL || op == MI_X64_CALL_IND ||
+           op == MI_RV32_CALL || op == MI_RV32_CALL_IND ||
+           op == MI_PPC_CALL || op == MI_PPC_CALL_IND ||
+           op == MI_AVR_CALL || op == MI_AVR_ICALL ||
+           op == MI_T2_CALL || op == MI_T2_CALL_IND;
+}
+
+static MOpcode mblk_last_non_nop_op(const MBlock *blk) {
+    for (uint32_t j = blk->insts.len; j > 0u; --j) {
+        MOpcode op = blk->insts.data[j - 1u].op;
+        if (op != MI_NOP) return op;
+    }
+    return MI_NOP;
+}
+
+static bool layout_dom_dominates(const uint32_t *idom, const uint32_t *rpo_num,
+                                 uint32_t a, uint32_t b) {
+    uint32_t cur = b;
+    while (rpo_num[cur] > rpo_num[a]) {
+        uint32_t next = idom[cur];
+        if (next == cur || next == UINT32_MAX) return false;
+        cur = next;
+    }
+    return cur == a;
+}
+
 /* Post-RA block layout:
- *   1. Latch-before-header placement for multi-block natural loops that have a direct
- *      header->latch fast-continue edge (following single-jump forwarding blocks) and
- *      a conditional latch->(header, exit) branch, so latch falls through into header.
- *   2. Cold trap/noreturn-sink block outlining so hot checks fall through cleanly. */
+ *   1. Exit post-dominance outlining: seed trap/noreturn/cold-sink blocks and expand
+ *      to fixed point whenever all successors of a block are in exit.
+ *   2. Static branch likelihood in backward postorder (blDEFAULT < blCALL < blRET < blEXIT),
+ *      preferring loop-stay edges for 2-succ blocks inside loops, else smaller certain/local.
+ *   3. Go-style topological fallthrough ordering starting at entry block 0 (unscheduled
+ *      likely succ -> zerodegree LIFO -> succs LIFO -> remaining non-exit -> exit last).
+ *   4. Post-RA general loop rotation (innermost-first, skipping irreducible loops) placing
+ *      an in-loop single-succ latch immediately before its header when sound. */
 static void mfunc_layout_blocks(MFunc *mf) {
     uint32_t nb = mf->blocks.len;
     if (nb < 3u) return;
 
-    uint32_t *order      = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
-    uint8_t  *placed     = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
-    uint8_t  *is_hdr     = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
-    uint32_t *pre_hdr    = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
-    uint8_t  *is_cold    = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
-    uint32_t *back_preds = (uint32_t *)calloc((size_t)nb, sizeof(uint32_t));
-    uint32_t *redir      = NULL;
-    if (!order || !placed || !is_hdr || !pre_hdr || !is_cold || !back_preds) abort();
-    for (uint32_t b = 0u; b < nb; ++b) pre_hdr[b] = UINT32_MAX;
-
-    mfunc_build_blk_redir(mf, MI_NOP, true, &redir);
-
-    /* Identify loop headers and count distinct live backedge predecessors via resolved targets. */
-    for (uint32_t b = 1u; b < nb; ++b) {
-        if (redir[b] != b) continue;
+    /* Guard against implicit fallthroughs on any target: every non-final block with
+     * successors must end in an explicit unconditional terminator before permuting. */
+    for (uint32_t b = 0u; b + 1u < nb; ++b) {
         const MBlock *blk = &mf->blocks.data[b];
-        if (mblk_is_cold_sink(blk)) is_cold[b] = 1u;
-        for (uint32_t si = 0u; si < blk->succs.len; ++si) {
-            uint32_t raw_s = blk->succs.data[si];
-            uint32_t h = (raw_s < nb) ? redir[raw_s] : raw_s;
-            if (h > 0u && h <= b) {
-                bool dup = false;
-                for (uint32_t prev = 0u; prev < si; ++prev) {
-                    uint32_t ps = blk->succs.data[prev];
-                    if (((ps < nb) ? redir[ps] : ps) == h) { dup = true; break; }
-                }
-                if (!dup) {
-                    is_hdr[h] = 1u;
-                    back_preds[h]++;
-                }
-            }
-        }
+        if (blk->succs.len == 0u) continue;
+        if (!mopcode_is_uncond_term(mblk_last_non_nop_op(blk))) return;
     }
 
-    /* Find multi-block loops where live latch (b > h) has 2 succs resolving to {h, exit}
-     * and h targets latch (directly or via forwarding block); schedule latch immediately before h. */
-    bool any_move = false;
-    for (uint32_t b = 1u; b < nb; ++b) {
-        if (redir[b] != b || is_hdr[b] || is_cold[b]) continue;
-        const MBlock *lblk = &mf->blocks.data[b];
-        if (lblk->succs.len != 2u) continue;
-        uint32_t s0 = lblk->succs.data[0];
-        uint32_t s1 = lblk->succs.data[1];
-        uint32_t r0 = (s0 < nb) ? redir[s0] : s0;
-        uint32_t r1 = (s1 < nb) ? redir[s1] : s1;
-        uint32_t h = UINT32_MAX;
-        if (r0 > 0u && r0 < b && r1 > b)      h = r0;
-        else if (r1 > 0u && r1 < b && r0 > b) h = r1;
-        if (h == UINT32_MAX || pre_hdr[h] != UINT32_MAX) continue;
-        /* Require at least one live block strictly between h and b (true multi-block loop). */
-        bool has_body = false;
-        for (uint32_t k = h + 1u; k < b; ++k) {
-            if (redir[k] == k && !is_cold[k]) { has_body = true; break; }
-        }
-        if (!has_body) continue;
-        /* Require header h to have a conditional edge to latch b (fast-continue). */
-        const MBlock *hblk = &mf->blocks.data[h];
-        bool hdr_jumps_latch = false;
-        if (hblk->succs.len == 2u) {
-            for (uint32_t si = 0u; si < hblk->succs.len; ++si) {
-                uint32_t hs = hblk->succs.data[si];
-                if (((hs < nb) ? redir[hs] : hs) == b) hdr_jumps_latch = true;
-            }
-        }
-        if (!hdr_jumps_latch) continue;
-        /* Require h to have only one backedge (from b) so latch is unique. */
-        if (back_preds[h] != 1u) continue;
-        pre_hdr[h] = b;
-        placed[b]  = 2u; /* Reserved to emit immediately before h */
-        any_move   = true;
-    }
+    /* 1. Iterative DFS from entry block 0: reachability, postorder, tin/tout. */
+    uint8_t  *reach   = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
+    uint32_t *po      = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint32_t *rpo_num = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint32_t *tin     = (uint32_t *)calloc((size_t)nb, sizeof(uint32_t));
+    uint32_t *tout    = (uint32_t *)calloc((size_t)nb, sizeof(uint32_t));
+    uint32_t *stk     = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint32_t *stk_si  = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    if (!reach || !po || !rpo_num || !tin || !tout || !stk || !stk_si) abort();
 
-    uint32_t cold_cnt = 0u;
-    for (uint32_t b = 1u; b < nb; ++b) {
-        if (is_cold[b]) cold_cnt++;
+    uint32_t po_len = 0u, sp = 0u, dfs_timer = 0u;
+    reach[0] = 1u;
+    tin[0]   = ++dfs_timer;
+    stk[0]   = 0u;
+    stk_si[0] = 0u;
+    sp = 1u;
+    while (sp > 0u) {
+        uint32_t b = stk[sp - 1u];
+        const MBlock *blk = &mf->blocks.data[b];
+        if (stk_si[sp - 1u] < blk->succs.len) {
+            uint32_t s = blk->succs.data[stk_si[sp - 1u]++];
+            if (s < nb && !reach[s]) {
+                reach[s]   = 1u;
+                tin[s]     = ++dfs_timer;
+                stk[sp]    = s;
+                stk_si[sp] = 0u;
+                sp++;
+            }
+        } else {
+            tout[b] = dfs_timer;
+            po[po_len++] = b;
+            sp--;
+        }
     }
-    if (!any_move && (cold_cnt == 0u || cold_cnt >= nb - 1u)) {
-        free(order); free(placed); free(is_hdr); free(pre_hdr); free(is_cold);
-        free(redir); free(back_preds);
+    free(stk_si);
+    if (po_len < 2u) {
+        free(reach); free(po); free(rpo_num); free(tin); free(tout); free(stk);
         return;
     }
 
-    uint32_t out_n = 0u;
-    order[out_n++] = 0u;
-    placed[0] = 1u;
-    for (uint32_t b = 1u; b < nb; ++b) {
-        if (is_cold[b] || placed[b] != 0u) continue;
-        if (pre_hdr[b] != UINT32_MAX) {
-            order[out_n++] = pre_hdr[b];
-            placed[pre_hdr[b]] = 1u;
-        }
-        order[out_n++] = b;
-        placed[b] = 1u;
+    for (uint32_t b = 0u; b < nb; ++b) rpo_num[b] = UINT32_MAX;
+    for (uint32_t i = 0u; i < po_len; ++i) rpo_num[po[po_len - 1u - i]] = i;
+
+    /* 2. Cooper-Harvey-Kennedy iterative dominators + natural loops + irreducibility. */
+    uint32_t *idom = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint32_t *b2l  = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    if (!idom || !b2l) abort();
+    for (uint32_t b = 0u; b < nb; ++b) {
+        idom[b] = UINT32_MAX;
+        b2l[b]  = UINT32_MAX;
     }
-    for (uint32_t b = 1u; b < nb; ++b) {
-        if (placed[b] != 1u) {
-            order[out_n++] = b;
-            placed[b] = 1u;
+    idom[0] = 0u;
+    for (bool changed = true; changed; ) {
+        changed = false;
+        for (uint32_t idx = po_len - 1u; idx > 0u; --idx) {
+            uint32_t b = po[idx - 1u];
+            if (b == 0u) continue;
+            const MBlock *blk = &mf->blocks.data[b];
+            uint32_t new_idom = UINT32_MAX;
+            for (uint32_t pi = 0u; pi < blk->preds.len; ++pi) {
+                uint32_t p = blk->preds.data[pi];
+                if (p >= nb || !reach[p] || idom[p] == UINT32_MAX) continue;
+                if (new_idom == UINT32_MAX) {
+                    new_idom = p;
+                } else {
+                    uint32_t f1 = p, f2 = new_idom;
+                    while (f1 != f2) {
+                        while (rpo_num[f1] > rpo_num[f2]) f1 = idom[f1];
+                        while (rpo_num[f2] > rpo_num[f1]) f2 = idom[f2];
+                    }
+                    new_idom = f1;
+                }
+            }
+            if (new_idom != UINT32_MAX && idom[b] != new_idom) {
+                idom[b] = new_idom;
+                changed = true;
+            }
         }
     }
 
+    enum { MAX_LAYOUT_LOOPS = 256u };
+    bool      has_irreducible = false;
+    uint32_t  n_loops = 0u;
+    uint32_t  loop_hdr[MAX_LAYOUT_LOOPS];
+    uint32_t  loop_sz[MAX_LAYOUT_LOOPS];
+    uint32_t  loop_outer[MAX_LAYOUT_LOOPS];
+    uint32_t *hdr_to_loop = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint8_t  *loop_body   = NULL;
+    if (!hdr_to_loop) abort();
+    for (uint32_t b = 0u; b < nb; ++b) hdr_to_loop[b] = UINT32_MAX;
+
+    /* Detect DFS retreating edges: non-dominating retreating edge implies irreducible loop. */
+    for (uint32_t i = 0u; i < po_len; ++i) {
+        uint32_t u = po[i];
+        const MBlock *ublk = &mf->blocks.data[u];
+        for (uint32_t si = 0u; si < ublk->succs.len; ++si) {
+            uint32_t v = ublk->succs.data[si];
+            if (v >= nb || !reach[v]) continue;
+            bool is_dom = layout_dom_dominates(idom, rpo_num, v, u);
+            if (!is_dom) {
+                if (tin[v] <= tin[u] && tout[u] <= tout[v]) has_irreducible = true;
+                continue;
+            }
+            uint32_t li = hdr_to_loop[v];
+            if (li == UINT32_MAX) {
+                if (n_loops >= MAX_LAYOUT_LOOPS) {
+                    has_irreducible = true;
+                    continue;
+                }
+                if (!loop_body) {
+                    loop_body = (uint8_t *)calloc((size_t)MAX_LAYOUT_LOOPS * (size_t)nb, sizeof(uint8_t));
+                    if (!loop_body) abort();
+                }
+                li = n_loops++;
+                hdr_to_loop[v] = li;
+                loop_hdr[li]   = v;
+                loop_sz[li]    = 0u;
+                loop_outer[li] = UINT32_MAX;
+                loop_body[(size_t)li * nb + v] = 1u;
+            }
+            uint8_t *lb = &loop_body[(size_t)li * nb];
+            sp = 0u;
+            if (!lb[u]) {
+                lb[u] = 1u;
+                stk[sp++] = u;
+            }
+            while (sp > 0u) {
+                uint32_t cur = stk[--sp];
+                const MBlock *cblk = &mf->blocks.data[cur];
+                for (uint32_t pi = 0u; pi < cblk->preds.len; ++pi) {
+                    uint32_t p = cblk->preds.data[pi];
+                    if (p < nb && reach[p] && !lb[p]) {
+                        lb[p] = 1u;
+                        stk[sp++] = p;
+                    }
+                }
+            }
+        }
+    }
+    free(tin);
+    free(tout);
+    free(idom);
+    free(rpo_num);
+    free(hdr_to_loop);
+
+    /* Order loops outer-to-inner (descending size), compute loop_outer and b2l. */
+    uint32_t lorder[MAX_LAYOUT_LOOPS];
+    for (uint32_t li = 0u; li < n_loops; ++li) {
+        const uint8_t *lb = &loop_body[(size_t)li * nb];
+        uint32_t sz = 0u;
+        for (uint32_t b = 0u; b < nb; ++b) {
+            if (lb[b]) sz++;
+        }
+        loop_sz[li] = sz;
+        lorder[li]  = li;
+    }
+    for (uint32_t i = 1u; i < n_loops; ++i) {
+        uint32_t key = lorder[i];
+        uint32_t j = i;
+        while (j > 0u) {
+            uint32_t prev = lorder[j - 1u];
+            if (loop_sz[prev] > loop_sz[key] ||
+                (loop_sz[prev] == loop_sz[key] && loop_hdr[prev] < loop_hdr[key])) {
+                break;
+            }
+            lorder[j] = prev;
+            j--;
+        }
+        lorder[j] = key;
+    }
+    for (uint32_t oi = 0u; oi < n_loops; ++oi) {
+        uint32_t li = lorder[oi];
+        uint32_t h  = loop_hdr[li];
+        uint32_t enc = UINT32_MAX;
+        for (uint32_t oj = 0u; oj < oi; ++oj) {
+            uint32_t lj = lorder[oj];
+            if (loop_body[(size_t)lj * nb + h] &&
+                (enc == UINT32_MAX || loop_sz[lj] < loop_sz[enc])) {
+                enc = lj;
+            }
+        }
+        loop_outer[li] = enc;
+        const uint8_t *lb = &loop_body[(size_t)li * nb];
+        for (uint32_t b = 0u; b < nb; ++b) {
+            if (lb[b]) b2l[b] = li;
+        }
+    }
+    free(loop_body);
+
+    /* 3. Exit post-dominance set: seed trap/noreturn/cold-sink blocks and expand to fixed point. */
+    uint8_t *is_exit = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
+    if (!is_exit) abort();
+    for (uint32_t b = 1u; b < nb; ++b) {
+        const MBlock *blk = &mf->blocks.data[b];
+        if (mblk_is_cold_sink(blk) || mblk_calls_noreturn_sym(blk) ||
+            mopcode_is_trap(mblk_last_non_nop_op(blk))) {
+            is_exit[b] = 1u;
+        }
+    }
+    for (bool changed = true; changed; ) {
+        changed = false;
+        for (uint32_t b = 1u; b < nb; ++b) {
+            if (is_exit[b]) continue;
+            const MBlock *blk = &mf->blocks.data[b];
+            if (blk->succs.len == 0u) continue;
+            bool all_exit = true;
+            for (uint32_t si = 0u; si < blk->succs.len; ++si) {
+                uint32_t s = blk->succs.data[si];
+                if (s >= nb || !is_exit[s]) { all_exit = false; break; }
+            }
+            if (all_exit) {
+                is_exit[b] = 1u;
+                changed = true;
+            }
+        }
+    }
+
+    /* 4. Static branch likelihood in backward postorder (Go likelyadjust.go). */
+    enum { BL_DEFAULT = 0u, BL_CALL = 1u, BL_RET = 2u, BL_EXIT = 3u };
+    uint8_t  *local_bl    = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
+    uint8_t  *certain_bl  = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
+    uint32_t *likely_succ = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    if (!local_bl || !certain_bl || !likely_succ) abort();
+    for (uint32_t b = 0u; b < nb; ++b) likely_succ[b] = UINT32_MAX;
+
+    for (uint32_t i = 0u; i < po_len; ++i) {
+        uint32_t b = po[i];
+        const MBlock *blk = &mf->blocks.data[b];
+        if (is_exit[b]) {
+            local_bl[b]   = (uint8_t)BL_EXIT;
+            certain_bl[b] = (uint8_t)BL_EXIT;
+            continue;
+        }
+        if (blk->succs.len == 0u) {
+            local_bl[b]   = (uint8_t)BL_RET;
+            certain_bl[b] = (uint8_t)BL_RET;
+            continue;
+        }
+        if (blk->succs.len == 1u) {
+            uint32_t s0 = blk->succs.data[0];
+            certain_bl[b] = (s0 < nb) ? certain_bl[s0] : (uint8_t)BL_DEFAULT;
+        } else if (blk->succs.len == 2u) {
+            uint32_t s0 = blk->succs.data[0];
+            uint32_t s1 = blk->succs.data[1];
+            if (s0 < nb && s1 < nb) {
+                certain_bl[b] = (certain_bl[s0] < certain_bl[s1]) ? certain_bl[s0] : certain_bl[s1];
+                uint32_t lb = b2l[b], l0 = b2l[s0], l1 = b2l[s1];
+                if (lb != UINT32_MAX && l0 != l1) {
+                    if (l1 == UINT32_MAX)      likely_succ[b] = s0;
+                    else if (l0 == UINT32_MAX) likely_succ[b] = s1;
+                    else if (lb == l0)         likely_succ[b] = s0;
+                    else if (lb == l1)         likely_succ[b] = s1;
+                }
+                if (likely_succ[b] == UINT32_MAX) {
+                    if (certain_bl[s1] > certain_bl[s0])      likely_succ[b] = s0;
+                    else if (certain_bl[s0] > certain_bl[s1]) likely_succ[b] = s1;
+                    else if (local_bl[s1] > local_bl[s0])     likely_succ[b] = s0;
+                    else if (local_bl[s0] > local_bl[s1])     likely_succ[b] = s1;
+                }
+            }
+        } else {
+            uint8_t min_c = (uint8_t)BL_EXIT;
+            for (uint32_t si = 0u; si < blk->succs.len; ++si) {
+                uint32_t s = blk->succs.data[si];
+                if (s < nb && certain_bl[s] < min_c) min_c = certain_bl[s];
+            }
+            certain_bl[b] = min_c;
+        }
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            if (minst_is_call_op(&blk->insts.data[j])) {
+                local_bl[b] = (uint8_t)BL_CALL;
+                if (certain_bl[b] < (uint8_t)BL_CALL) certain_bl[b] = (uint8_t)BL_CALL;
+                break;
+            }
+        }
+    }
+    free(local_bl);
+    free(certain_bl);
+    free(po);
+
+    /* 5. Go-style topological fallthrough ordering starting at entry block 0. */
+    uint32_t total_edges = 0u;
+    int32_t  *indegree  = (int32_t *)calloc((size_t)nb, sizeof(int32_t));
+    uint8_t  *scheduled = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
+    uint32_t *order     = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint32_t *zd_stk    = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    if (!indegree || !scheduled || !order || !zd_stk) abort();
+
+    for (uint32_t b = 0u; b < nb; ++b) {
+        const MBlock *blk = &mf->blocks.data[b];
+        total_edges += blk->succs.len;
+        if (!reach[b]) continue;
+        for (uint32_t si = 0u; si < blk->succs.len; ++si) {
+            uint32_t s = blk->succs.data[si];
+            if (s < nb && !is_exit[s]) indegree[s]++;
+        }
+    }
+    uint32_t *ss_stk = (uint32_t *)malloc(((size_t)total_edges + 1u) * sizeof(uint32_t));
+    if (!ss_stk) abort();
+
+    uint32_t zd_len = 0u, ss_len = 0u;
+    for (uint32_t b = 1u; b < nb; ++b) {
+        if (!is_exit[b] && reach[b] && indegree[b] == 0) {
+            zd_stk[zd_len++] = b;
+        }
+    }
+
+    uint32_t out_n = 0u, pos_cur = 0u, exit_cur = 0u, bid = 0u;
+    while (out_n < nb) {
+        order[out_n++] = bid;
+        scheduled[bid] = 1u;
+        if (out_n == nb) break;
+
+        const MBlock *blk = &mf->blocks.data[bid];
+        if (!is_exit[bid]) {
+            /* Push succs[0] (conditional branch target) before succs[1] (unconditional
+             * fallthrough edge) onto the LIFO stacks so tie-breaks pop the existing
+             * fallthrough edge first instead of inverting every 2-succ block. */
+            for (uint32_t si = 0u; si < blk->succs.len; ++si) {
+                uint32_t c = blk->succs.data[si];
+                if (c >= nb || scheduled[c] || is_exit[c]) continue;
+                indegree[c]--;
+                if (indegree[c] == 0) zd_stk[zd_len++] = c;
+                else                  ss_stk[ss_len++] = c;
+            }
+            uint32_t ls = likely_succ[bid];
+            if (ls < nb && !scheduled[ls] && !is_exit[ls]) {
+                bid = ls;
+                continue;
+            }
+        } else {
+            /* Keep outlined error-prep chains contiguous with fallthrough. */
+            bool picked_exit = false;
+            for (uint32_t si = 0u; si < blk->succs.len; ++si) {
+                uint32_t c = blk->succs.data[si];
+                if (c < nb && !scheduled[c] && is_exit[c]) {
+                    bid = c;
+                    picked_exit = true;
+                    break;
+                }
+            }
+            if (picked_exit) continue;
+        }
+
+        bool found = false;
+        while (zd_len > 0u) {
+            uint32_t cid = zd_stk[--zd_len];
+            if (!scheduled[cid]) { bid = cid; found = true; break; }
+        }
+        if (found) continue;
+        while (ss_len > 0u) {
+            uint32_t cid = ss_stk[--ss_len];
+            if (!scheduled[cid]) { bid = cid; found = true; break; }
+        }
+        if (found) continue;
+        while (pos_cur < nb) {
+            uint32_t cid = pos_cur++;
+            if (!scheduled[cid] && !is_exit[cid]) { bid = cid; found = true; break; }
+        }
+        if (found) continue;
+        while (exit_cur < nb) {
+            uint32_t cid = exit_cur++;
+            if (!scheduled[cid]) { bid = cid; found = true; break; }
+        }
+        if (!found) break;
+    }
+    free(reach);
+    free(is_exit);
+    free(likely_succ);
+    free(indegree);
+    free(scheduled);
+    free(zd_stk);
+    free(ss_stk);
+
+    /* 6. Post-RA general loop rotation (Go looprotate.go, innermost-first, reducible only). */
+    if (!has_irreducible && n_loops > 0u && out_n == nb) {
+        uint32_t *redir = NULL;
+        mfunc_build_blk_redir(mf, MI_NOP, true, &redir);
+
+        uint32_t *id_to_idx  = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+        uint32_t *tops       = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+        uint32_t *after_head = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+        uint32_t *after_tail = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+        uint32_t *after_next = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+        uint8_t  *moved      = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
+        if (!id_to_idx || !tops || !after_head || !after_tail || !after_next || !moved) abort();
+
+        for (uint32_t i = 0u; i < nb; ++i) {
+            id_to_idx[order[i]] = i;
+            tops[i]       = UINT32_MAX;
+            after_head[i] = UINT32_MAX;
+            after_tail[i] = UINT32_MAX;
+            after_next[i] = UINT32_MAX;
+        }
+
+        /* Process loops innermost-first (reverse of outer-to-inner lorder[]). */
+        bool any_rot = false;
+        for (uint32_t oi = n_loops; oi > 0u; --oi) {
+            uint32_t li = lorder[oi - 1u];
+            uint32_t h  = loop_hdr[li];
+            if (h == 0u || redir[h] != h) continue;
+            const MBlock *hblk = &mf->blocks.data[h];
+
+            /* Find an in-loop single-succ plain latch p targeting h (direct or via forwarding block). */
+            uint32_t p = UINT32_MAX;
+            for (uint32_t pi = 0u; pi < hblk->preds.len; ++pi) {
+                uint32_t cand = hblk->preds.data[pi];
+                if (cand == 0u || cand >= nb || redir[cand] != cand || b2l[cand] != li) continue;
+                const MBlock *pblk = &mf->blocks.data[cand];
+                if (pblk->succs.len == 1u && pblk->succs.data[0] == h &&
+                    mopcode_is_uncond_jmp(mblk_last_non_nop_op(pblk))) {
+                    p = cand;
+                }
+            }
+            if (p == UINT32_MAX) {
+                for (uint32_t pi = 0u; pi < hblk->preds.len && p == UINT32_MAX; ++pi) {
+                    uint32_t f = hblk->preds.data[pi];
+                    if (f == 0u || f >= nb || redir[f] != h || b2l[f] != li) continue;
+                    const MBlock *fblk = &mf->blocks.data[f];
+                    for (uint32_t fi = 0u; fi < fblk->preds.len; ++fi) {
+                        uint32_t cand = fblk->preds.data[fi];
+                        if (cand == 0u || cand >= nb || redir[cand] != cand || b2l[cand] != li) continue;
+                        const MBlock *pblk = &mf->blocks.data[cand];
+                        if (pblk->succs.len == 1u && pblk->succs.data[0] == f &&
+                            mopcode_is_uncond_jmp(mblk_last_non_nop_op(pblk))) {
+                            p = cand;
+                            break;
+                        }
+                    }
+                }
+            }
+            /* Also match multi-block loops with a unique 2-succ conditional latch
+             * p -> {h, exit} where h has a conditional fast-continue edge to p:
+             * placing p immediately before h makes the backedge a 0-cycle fallthrough. */
+            if (p == UINT32_MAX && hblk->succs.len == 2u) {
+                uint32_t back_cnt = 0u;
+                uint32_t sole_latch = UINT32_MAX;
+                for (uint32_t pi = 0u; pi < hblk->preds.len; ++pi) {
+                    uint32_t raw_p = hblk->preds.data[pi];
+                    if (raw_p >= nb || b2l[raw_p] != li) continue;
+                    if (redir[raw_p] == raw_p) {
+                        back_cnt++;
+                        sole_latch = raw_p;
+                    } else if (redir[raw_p] == h) {
+                        const MBlock *fblk = &mf->blocks.data[raw_p];
+                        for (uint32_t fi = 0u; fi < fblk->preds.len; ++fi) {
+                            uint32_t fp = fblk->preds.data[fi];
+                            if (fp < nb && b2l[fp] == li && redir[fp] == fp) {
+                                back_cnt++;
+                                sole_latch = fp;
+                            }
+                        }
+                    }
+                }
+                if (back_cnt == 1u && sole_latch != UINT32_MAX && sole_latch != 0u &&
+                    sole_latch != h && id_to_idx[sole_latch] > id_to_idx[h]) {
+                    const MBlock *lblk = &mf->blocks.data[sole_latch];
+                    if (lblk->succs.len == 2u) {
+                        uint32_t s0 = lblk->succs.data[0], s1 = lblk->succs.data[1];
+                        uint32_t r0 = (s0 < nb) ? redir[s0] : s0;
+                        uint32_t r1 = (s1 < nb) ? redir[s1] : s1;
+                        uint32_t other = UINT32_MAX;
+                        if (r0 == h && r1 < nb && b2l[r1] != li)      other = r1;
+                        else if (r1 == h && r0 < nb && b2l[r0] != li) other = r0;
+                        if (other != UINT32_MAX) {
+                            bool hdr_jumps_latch = false;
+                            for (uint32_t si = 0u; si < hblk->succs.len; ++si) {
+                                uint32_t hs = hblk->succs.data[si];
+                                if (hs < nb && redir[hs] == sole_latch) {
+                                    hdr_jumps_latch = true;
+                                    break;
+                                }
+                            }
+                            bool has_body = false;
+                            for (uint32_t k = id_to_idx[h] + 1u; k < id_to_idx[sole_latch]; ++k) {
+                                uint32_t mb = order[k];
+                                if (redir[mb] == mb) { has_body = true; break; }
+                            }
+                            if (hdr_jumps_latch && has_body) {
+                                p = sole_latch;
+                            }
+                        }
+                    }
+                }
+            }
+            if (p == UINT32_MAX) continue;
+            tops[h] = p;
+            if (p == h) continue;
+            if (id_to_idx[p] <= id_to_idx[h] || moved[h] || moved[p] ||
+                after_head[p] != UINT32_MAX) {
+                continue;
+            }
+
+            /* Record after[p] = [h, ...in-loop blocks between h and p...]. */
+            after_head[p] = h;
+            after_tail[p] = h;
+            moved[h]      = 1u;
+            for (uint32_t idx = id_to_idx[h] + 1u; idx < nb; ++idx) {
+                uint32_t nextb = order[idx];
+                if (nextb == p) break;
+                if (moved[nextb]) continue;
+                uint32_t bl = b2l[nextb];
+                if (bl == UINT32_MAX) continue;
+                bool take = (bl == li) ||
+                            (loop_outer[bl] == li && tops[loop_hdr[bl]] == nextb);
+                if (!take && tops[loop_hdr[bl]] == UINT32_MAX) {
+                    for (uint32_t anc = loop_outer[bl]; anc != UINT32_MAX; anc = loop_outer[anc]) {
+                        if (anc == li) { take = true; break; }
+                    }
+                }
+                if (take) {
+                    after_next[after_tail[p]] = nextb;
+                    after_tail[p] = nextb;
+                    moved[nextb]  = 1u;
+                }
+            }
+
+            /* Swap h and p in order[] so p precedes h in the final single-pass walk. */
+            uint32_t ih = id_to_idx[h];
+            uint32_t ip = id_to_idx[p];
+            order[ih] = p;
+            order[ip] = h;
+            id_to_idx[p] = ih;
+            id_to_idx[h] = ip;
+            any_rot = true;
+        }
+
+        if (any_rot) {
+            uint32_t *old_ord = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+            if (!old_ord) abort();
+            memcpy(old_ord, order, (size_t)nb * sizeof(uint32_t));
+            uint32_t new_n = 0u;
+            for (uint32_t i = 0u; i < nb; ++i) {
+                uint32_t root = old_ord[i];
+                if (moved[root]) continue;
+                uint32_t sp_e = 0u;
+                uint32_t cur = root;
+                for (;;) {
+                    order[new_n++] = cur;
+                    if (after_head[cur] != UINT32_MAX) {
+                        if (cur != root && after_next[cur] != UINT32_MAX) {
+                            stk[sp_e++] = after_next[cur];
+                        }
+                        cur = after_head[cur];
+                    } else if (cur != root && after_next[cur] != UINT32_MAX) {
+                        cur = after_next[cur];
+                    } else if (sp_e > 0u) {
+                        cur = stk[--sp_e];
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if (new_n != nb || order[0] != 0u) {
+                memcpy(order, old_ord, (size_t)nb * sizeof(uint32_t));
+            }
+            free(old_ord);
+        }
+
+        free(redir);
+        free(id_to_idx);
+        free(tops);
+        free(after_head);
+        free(after_tail);
+        free(after_next);
+        free(moved);
+    }
+    free(b2l);
+    free(stk);
+
+    /* Validate permutation (block 0 pinned at index 0) and check against identity. */
+    if (out_n != nb || order[0] != 0u) {
+        free(order);
+        return;
+    }
     bool identity = true;
     for (uint32_t i = 0u; i < nb; ++i) {
         if (order[i] != i) { identity = false; break; }
@@ -7919,12 +8582,6 @@ static void mfunc_layout_blocks(MFunc *mf) {
     }
 
     free(order);
-    free(placed);
-    free(is_hdr);
-    free(pre_hdr);
-    free(is_cold);
-    free(redir);
-    free(back_preds);
 }
 
 static bool remat_imm_matches(const ArchRegDesc *desc, PirArch arch, const MInst *ins) {
@@ -8055,10 +8712,47 @@ static uint8_t minst_zext_width_produced(const MInst *ins) {
     return 0u;
 }
 
-/* Matches 1-instruction, flag-preserving, pure unary zero-extension or GP copy of a single vreg. */
+enum {
+    REMAT_ZEXT_COPY = 0u,
+    REMAT_ZEXT_ALU  = 0xFFu
+};
+
+static bool a64_ra_is_bitmask_imm(uint64_t val, uint32_t reg_bits) {
+    if (reg_bits == 32u) {
+        val &= 0xFFFFFFFFu;
+        if (val == 0u || val == 0xFFFFFFFFu) return false;
+        val |= (val << 32u);
+    } else {
+        if (val == 0u || val == UINT64_MAX) return false;
+    }
+    uint32_t esize = 64u;
+    for (uint32_t sz = 2u; sz <= 64u; sz <<= 1u) {
+        uint64_t mask = (sz == 64u) ? UINT64_MAX : ((UINT64_C(1) << sz) - 1u);
+        uint64_t pat  = val & mask;
+        uint64_t rep  = pat;
+        for (uint32_t s = sz; s < 64u; s += sz) rep |= (pat << s);
+        if (rep == val) { esize = sz; break; }
+    }
+    uint64_t emask = (esize == 64u) ? UINT64_MAX : ((UINT64_C(1) << esize) - 1u);
+    uint64_t elem  = val & emask;
+    uint32_t ones  = 0u;
+    for (uint32_t i = 0u; i < esize; ++i) {
+        if ((elem >> i) & 1u) ones++;
+    }
+    if (ones == 0u || ones == esize) return false;
+    uint64_t base = (ones == 64u) ? UINT64_MAX : ((UINT64_C(1) << ones) - 1u);
+    for (uint32_t r = 0u; r < esize; ++r) {
+        uint64_t rv = (r == 0u) ? base : (((base >> r) | (base << (esize - r))) & emask);
+        if (rv == elem) return true;
+    }
+    return false;
+}
+
+/* Matches 1-instruction, strictly flag-preserving, scratch-free unary / reg+imm ALU,
+ * zero-extension, or GP copy of a single source vreg (rematerializable if dst spills). */
 static bool minst_is_remat_zext_or_copy(const MInst *ins, PirArch arch,
                                         MVReg *out_src, uint8_t *out_zext_w) {
-    if (ins->op_count < 2u ||
+    if (ins->is_call || ins->is_volatile || ins->op_count < 2u ||
         ins->ops[0].kind != MOP_VREG || !ins->ops[0].is_def || ins->ops[0].is_use ||
         ins->ops[0].is_early_clobber ||
         ins->ops[1].kind != MOP_VREG || !ins->ops[1].is_use || ins->ops[1].is_def) {
@@ -8083,16 +8777,160 @@ static bool minst_is_remat_zext_or_copy(const MInst *ins, PirArch arch,
         return true;
     }
     if ((op == MI_RV32_ANDI || op == MI_A64_AND_RI) && ins->op_count == 3u &&
-        ins->ops[2].kind == MOP_IMM &&
-        (ins->ops[2].u.imm == 0xFF || ins->ops[2].u.imm == 0xFFFF)) {
+        ins->ops[2].kind == MOP_IMM && ins->aux_id == 0u &&
+        (ins->ops[2].u.imm == 0xFF ||
+         (op == MI_A64_AND_RI && ins->ops[2].u.imm == 0xFFFF))) {
         *out_src    = ins->ops[1].u.vreg;
         *out_zext_w = (ins->ops[2].u.imm == 0xFF) ? 1u : 2u;
         return true;
     }
     if (op == MI_COPY && ins->op_count == 2u && arch_copy_preserves_flags(arch)) {
         *out_src    = ins->ops[1].u.vreg;
-        *out_zext_w = 0u;
+        *out_zext_w = (uint8_t)REMAT_ZEXT_COPY;
         return true;
+    }
+
+    /* Pressure-aware reg+imm and unary ALU rematerialization (verified flag-preserving,
+     * scratch-free, single-instruction encodings per target). */
+    if (arch == PIR_ARCH_ARM64) {
+        if ((op == MI_A64_ADD_RI || op == MI_A64_SUB_RI) && ins->op_count == 3u &&
+            ins->ops[2].kind == MOP_IMM && ins->aux_id == 0u) {
+            int64_t imm = ins->ops[2].u.imm;
+            uint64_t u = (imm < 0) ? (0u - (uint64_t)imm) : (uint64_t)imm;
+            if (u <= 0xFFFu || ((u & 0xFFFu) == 0u && (u >> 12u) <= 0xFFFu)) {
+                *out_src    = ins->ops[1].u.vreg;
+                *out_zext_w = (uint8_t)REMAT_ZEXT_ALU;
+                return true;
+            }
+        } else if ((op == MI_A64_AND_RI || op == MI_A64_ORR_RI || op == MI_A64_EOR_RI) &&
+                   ins->op_count == 3u && ins->ops[2].kind == MOP_IMM && ins->aux_id == 0u) {
+            uint32_t rbits = (ins->width > 4u) ? 64u : 32u;
+            if (a64_ra_is_bitmask_imm((uint64_t)ins->ops[2].u.imm, rbits)) {
+                *out_src    = ins->ops[1].u.vreg;
+                *out_zext_w = (uint8_t)REMAT_ZEXT_ALU;
+                return true;
+            }
+        } else if ((op == MI_A64_LSL_RI || op == MI_A64_LSR_RI ||
+                    op == MI_A64_ASR_RI || op == MI_A64_ROR_RI) &&
+                   ins->op_count == 3u && ins->ops[2].kind == MOP_IMM && ins->aux_id == 0u) {
+            int64_t sh = ins->ops[2].u.imm;
+            int64_t wbits = (ins->width > 4u) ? 64 : 32;
+            if (sh >= 0 && sh < wbits) {
+                *out_src    = ins->ops[1].u.vreg;
+                *out_zext_w = (uint8_t)REMAT_ZEXT_ALU;
+                return true;
+            }
+        } else if ((op == MI_A64_SXTB || op == MI_A64_SXTH || op == MI_A64_SXTW ||
+                    op == MI_A64_CLZ || op == MI_A64_RBIT ||
+                    op == MI_A64_REV || op == MI_A64_REV16) &&
+                   ins->op_count == 2u && ins->aux_id == 0u) {
+            *out_src    = ins->ops[1].u.vreg;
+            *out_zext_w = (uint8_t)REMAT_ZEXT_ALU;
+            return true;
+        } else if (op == MI_A64_UBFX && ins->op_count == 2u &&
+                   ins->aux_id <= 1u && ins->aux_lane2 > 0u) {
+            *out_src    = ins->ops[1].u.vreg;
+            *out_zext_w = (uint8_t)REMAT_ZEXT_ALU;
+            return true;
+        }
+    } else if (arch == PIR_ARCH_RV64 || arch == PIR_ARCH_RV32 ||
+               arch == PIR_ARCH_RV32EC || arch == PIR_ARCH_LOONGARCH64) {
+        if (ins->op_count == 3u && ins->ops[2].kind == MOP_IMM && ins->aux_id == 0u) {
+            int64_t imm = ins->ops[2].u.imm;
+            if (op == MI_RV32_ADDI && imm >= -2048 && imm <= 2047) {
+                *out_src    = ins->ops[1].u.vreg;
+                *out_zext_w = (uint8_t)REMAT_ZEXT_ALU;
+                return true;
+            }
+            if (op == MI_RV32_ANDI || op == MI_RV32_ORI || op == MI_RV32_XORI) {
+                /* LoongArch64 logical immediates are unsigned 12-bit [0, 4095];
+                 * out-of-range immediates clobber LA_T7 scratch. */
+                bool imm_ok = (arch == PIR_ARCH_LOONGARCH64)
+                              ? (imm >= 0 && imm <= 4095)
+                              : (imm >= -2048 && imm <= 2047);
+                if (imm_ok) {
+                    *out_src    = ins->ops[1].u.vreg;
+                    *out_zext_w = (uint8_t)REMAT_ZEXT_ALU;
+                    return true;
+                }
+            }
+            if (op == MI_RV32_SLLI || op == MI_RV32_SRLI || op == MI_RV32_SRAI) {
+                int64_t wbits = ((arch == PIR_ARCH_RV64 || arch == PIR_ARCH_LOONGARCH64) &&
+                                 ins->width > 4u) ? 64 : 32;
+                if (imm >= 0 && imm < wbits) {
+                    *out_src    = ins->ops[1].u.vreg;
+                    *out_zext_w = (uint8_t)REMAT_ZEXT_ALU;
+                    return true;
+                }
+            }
+        } else if (arch != PIR_ARCH_LOONGARCH64 &&
+                   (op == MI_RV32_SEQZ || op == MI_RV32_SNEZ) &&
+                   ins->op_count == 2u && ins->aux_id == 0u) {
+            *out_src    = ins->ops[1].u.vreg;
+            *out_zext_w = (uint8_t)REMAT_ZEXT_ALU;
+            return true;
+        }
+    } else if (arch == PIR_ARCH_X86_64 || arch == PIR_ARCH_I386) {
+        /* LEA with single base vreg + disp32 preserves EFLAGS and is non-destructive.
+         * (MI_X64_NOT is 1-op in-place 2-address and excluded by !ops[0].is_use.) */
+        if (op == MI_X64_LEA && ins->op_count == 3u && ins->aux_id == 0u &&
+            ins->ops[2].kind == MOP_IMM &&
+            ins->ops[2].u.imm >= INT32_MIN && ins->ops[2].u.imm <= INT32_MAX) {
+            *out_src    = ins->ops[1].u.vreg;
+            *out_zext_w = (uint8_t)REMAT_ZEXT_ALU;
+            return true;
+        }
+    } else if (arch == PIR_ARCH_THUMB2) {
+        /* Thumb-2 only (Thumb-1 excluded): whitelist encodings guaranteed S=0 and scratch-free. */
+        if (op == MI_T2_EXT && ins->op_count == 2u && ins->aux_id == 0u &&
+            (ins->width == 1u || ins->width == 2u)) {
+            *out_src    = ins->ops[1].u.vreg;
+            *out_zext_w = (uint8_t)REMAT_ZEXT_ALU;
+            return true;
+        }
+        if (ins->op_count == 3u && ins->ops[2].kind == MOP_IMM) {
+            if (op == MI_T2_ADDI) {
+                int64_t imm = ins->ops[2].u.imm;
+                if (ins->aux_id == 1u && t2_ra_is_mod_imm((uint32_t)imm)) {
+                    *out_src    = ins->ops[1].u.vreg;
+                    *out_zext_w = (uint8_t)REMAT_ZEXT_ALU;
+                    return true;
+                }
+                /* Exclude |s32| in [1, 255] because thumb2 emit/encode emits 16-bit
+                 * flag-setting adds/subs for low regs; |s32| >= 256 emits addw/subw/add.w (S=0). */
+                if (ins->aux_id == 0u && imm >= (int64_t)INT32_MIN + 1 && imm <= INT32_MAX) {
+                    int32_t s32 = (int32_t)imm;
+                    uint32_t mag = (s32 < 0) ? (uint32_t)(-s32) : (uint32_t)s32;
+                    if (s32 == 0 || (mag >= 256u && mag <= 4095u) ||
+                        (mag > 4095u && t2_ra_is_mod_imm(mag))) {
+                        *out_src    = ins->ops[1].u.vreg;
+                        *out_zext_w = (uint8_t)REMAT_ZEXT_ALU;
+                        return true;
+                    }
+                }
+            } else if (ins->aux_id == 0u) {
+                uint32_t u32 = (uint32_t)ins->ops[2].u.imm;
+                if (op == MI_T2_ANDI &&
+                    (u32 == 0xFFu || u32 == 0xFFFFu ||
+                     t2_ra_is_mod_imm(u32) || t2_ra_is_mod_imm(~u32) ||
+                     (u32 > 0u && u32 != 0xFFFFFFFFu && (u32 & (u32 + 1u)) == 0u))) {
+                    *out_src    = ins->ops[1].u.vreg;
+                    *out_zext_w = (uint8_t)REMAT_ZEXT_ALU;
+                    return true;
+                }
+                if (op == MI_T2_ORI && (t2_ra_is_mod_imm(u32) || t2_ra_is_mod_imm(~u32))) {
+                    *out_src    = ins->ops[1].u.vreg;
+                    *out_zext_w = (uint8_t)REMAT_ZEXT_ALU;
+                    return true;
+                }
+                /* Exclude 0xFFFFFFFF for XORI because thumb2 emits 16-bit flag-setting mvns. */
+                if (op == MI_T2_XORI && u32 != 0xFFFFFFFFu && t2_ra_is_mod_imm(u32)) {
+                    *out_src    = ins->ops[1].u.vreg;
+                    *out_zext_w = (uint8_t)REMAT_ZEXT_ALU;
+                    return true;
+                }
+            }
+        }
     }
     return false;
 }
@@ -8149,17 +8987,6 @@ static void fwd_phi_add_conn(FwdPhiInfo *fi, const MFunc *mf, const uint8_t *rem
             fi->slot_cnt[min_i] = 1u;
         }
     }
-}
-
-static bool minst_is_call_op(const MInst *ins) {
-    if (ins->is_call) return true;
-    MOpcode op = ins->op;
-    return op == MI_A64_BL || op == MI_A64_BLR ||
-           op == MI_X64_CALL || op == MI_X64_CALL_IND ||
-           op == MI_RV32_CALL || op == MI_RV32_CALL_IND ||
-           op == MI_PPC_CALL || op == MI_PPC_CALL_IND ||
-           op == MI_AVR_CALL || op == MI_AVR_ICALL ||
-           op == MI_T2_CALL || op == MI_T2_CALL_IND;
 }
 
 static bool pir_fn_has_rt_sig_direct_call(const PirModule *mod, const PirFunction *fn) {
@@ -8943,17 +9770,19 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
                        !(ra_arch == PIR_ARCH_I386 && remat_inst[v].op == MI_X64_MOVZX &&
                          remat_inst[v].aux_width == 1u)) {
                 MVReg u = zext_src[v];
+                bool is_zext = (zext_w[v] == 1u || zext_w[v] == 2u);
+                bool is_alu  = (zext_w[v] == (uint8_t)REMAT_ZEXT_ALU);
                 if (u < nv && u != v && def_cnt[u] == 1u && !in_pcopy[u] && def_pos[u] != 0u &&
                     mf->vregs.data[u].rclass == MREG_CLASS_GP &&
                     mf->vregs.data[u].fixed_preg == MREG_NONE &&
                     v_ivs[u].assigned != MREG_NONE && !v_ivs[u].spilled && !v_ivs[u].cold_split &&
-                    ((zext_w[v] != 0u) ||
+                    (is_zext || is_alu ||
                      (mf->vregs.data[v].byte_size == mf->vregs.data[u].byte_size &&
                       remat_inst[v].width >= mf->vregs.data[v].byte_size)) &&
                     iv_covers(&v_ivs[u], &v_ivs[v]) &&
                     !iv_covers_pos(&v_ivs[v], def_pos[u])) {
                     MPReg p_u = v_ivs[u].assigned;
-                    if (zext_w[v] != 0u && v_zext_prod[u] != 0u && v_zext_prod[u] <= zext_w[v] &&
+                    if (is_zext && v_zext_prod[u] != 0u && v_zext_prod[u] <= zext_w[v] &&
                         mf->vregs.data[v].byte_size == mf->vregs.data[u].byte_size &&
                         arch_copy_preserves_flags(ra_arch)) {
                         remat_inst[v] = minst_make_2(MI_COPY,
@@ -8985,8 +9814,10 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
                     if (svi->rclass != MREG_CLASS_GP || svi->fixed_preg != MREG_NONE) continue;
                     if (dvi->byte_size != svi->byte_size ||
                         vreg_spill_bytes(desc, dvi) != vreg_spill_bytes(desc, svi)) continue;
-                    bool same_val = (zext_w[v] == 0u && remat_inst[v].width >= dvi->byte_size) ||
-                                    (zext_w[v] != 0u && v_zext_prod[u] != 0u && v_zext_prod[u] <= zext_w[v]);
+                    bool same_val = (zext_w[v] == (uint8_t)REMAT_ZEXT_COPY &&
+                                     remat_inst[v].width >= dvi->byte_size) ||
+                                    ((zext_w[v] == 1u || zext_w[v] == 2u) &&
+                                     v_zext_prod[u] != 0u && v_zext_prod[u] <= zext_w[v]);
                     if (!same_val) continue;
                     if (!iv_covers(&v_ivs[u], &v_ivs[v]) || iv_covers_pos(&v_ivs[v], def_pos[u])) {
                         continue;
@@ -9024,8 +9855,10 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
                 if (svi->rclass != MREG_CLASS_GP || svi->fixed_preg != MREG_NONE) continue;
                 if (dvi->byte_size != svi->byte_size ||
                     vreg_spill_bytes(desc, dvi) != vreg_spill_bytes(desc, svi)) continue;
-                bool same_val = (zext_w[v] == 0u && remat_inst[v].width >= dvi->byte_size) ||
-                                (zext_w[v] != 0u && v_zext_prod[u] != 0u && v_zext_prod[u] <= zext_w[v]);
+                bool same_val = (zext_w[v] == (uint8_t)REMAT_ZEXT_COPY &&
+                                 remat_inst[v].width >= dvi->byte_size) ||
+                                ((zext_w[v] == 1u || zext_w[v] == 2u) &&
+                                 v_zext_prod[u] != 0u && v_zext_prod[u] <= zext_w[v]);
                 if (!same_val) continue;
                 if (iv_covers_pos(&v_ivs[v], def_pos[u])) continue;
                 spill_alias[v] = u;

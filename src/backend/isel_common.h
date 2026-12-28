@@ -407,6 +407,11 @@ typedef struct {
 
 void pir_mir_post_ra_opt(MFunc *mf, const PirPostRaOps *ops);
 
+/* Post-RA intra-block bidirectional redundant-move elimination (regalloc2-style).
+ * Eliminates redundant forward, reverse round-trip, and transitive reg-to-reg
+ * moves on ARM64, x86-64, RV64, RV32, and Thumb-2 (excludes Thumb-1). */
+void pir_mir_elim_redundant_moves(MFunc *mf, PirArch arch);
+
 /* =========================================================================
  * Shared Target-Independent 128-bit Vector SIMD ISel Helpers (MI_VEC_*)
  * ========================================================================= */

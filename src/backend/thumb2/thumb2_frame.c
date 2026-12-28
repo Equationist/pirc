@@ -975,6 +975,7 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
     }
 
     if (is_t2) {
+        pir_mir_elim_redundant_moves(mf, PIR_ARCH_THUMB2);
         t2_elim_redundant_zero_diamonds(mf);
     }
 

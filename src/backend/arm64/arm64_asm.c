@@ -1290,51 +1290,8 @@ static bool a64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
     pir_asm_build_blk_redir(mf, MI_A64_B, &blk_redir, &blk_skip);
     ctx->blk_redir = blk_redir;
 
-    /* Identify tight inner loop-header blocks (<= 64 insts, no calls) for 16B alignment. */
-    bool     *is_loop_hdr  = (bool *)calloc((size_t)nblks + 1u, sizeof(bool));
-    uint32_t *blk_inst_pfx = (uint32_t *)calloc((size_t)nblks + 1u, sizeof(uint32_t));
-    uint32_t *blk_call_pfx = (uint32_t *)calloc((size_t)nblks + 1u, sizeof(uint32_t));
-    if (!is_loop_hdr || !blk_inst_pfx || !blk_call_pfx) abort();
-    for (uint32_t b = 0u; b < nblks; ++b) {
-        uint32_t ic = 0u, cc = 0u;
-        if (!blk_skip[b]) {
-            const MBlock *blk = &mf->blocks.data[b];
-            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-                const MInst *ins = &blk->insts.data[j];
-                if (ins->op == MI_NOP) continue;
-                ic++;
-                if (ins->is_call || ins->op == MI_A64_BL || ins->op == MI_A64_BLR ||
-                    ins->op == MI_A64_TLS_ADDR) {
-                    cc++;
-                }
-            }
-        }
-        blk_inst_pfx[b + 1u] = blk_inst_pfx[b] + ic;
-        blk_call_pfx[b + 1u] = blk_call_pfx[b] + cc;
-    }
-    for (uint32_t b = 0u; b < nblks; ++b) {
-        if (blk_skip[b]) continue;
-        const MBlock *blk = &mf->blocks.data[b];
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            const MInst *ins = &blk->insts.data[j];
-            if (ins->op == MI_A64_B || ins->op == MI_A64_BCOND ||
-                ins->op == MI_A64_CBZ || ins->op == MI_A64_CBNZ ||
-                ins->op == MI_A64_TBZ || ins->op == MI_A64_TBNZ) {
-                uint32_t tgt_idx = (ins->op == MI_A64_B) ? 0u
-                                 : (ins->op == MI_A64_TBZ || ins->op == MI_A64_TBNZ) ? 2u : 1u;
-                uint32_t dst = redir_blk(ctx, ins->ops[tgt_idx].u.block_id);
-                if (dst > 0u && dst <= b && dst < nblks) {
-                    uint32_t loop_insts = blk_inst_pfx[b + 1u] - blk_inst_pfx[dst];
-                    uint32_t loop_calls = blk_call_pfx[b + 1u] - blk_call_pfx[dst];
-                    if (loop_insts <= 64u && loop_calls == 0u) {
-                        is_loop_hdr[dst] = true;
-                    }
-                }
-            }
-        }
-    }
-    free(blk_inst_pfx);
-    free(blk_call_pfx);
+    /* Identify tight innermost natural-loop headers (<= 48 insts, no calls/switches) for 16B alignment. */
+    uint8_t *align_log2 = pir_asm_find_align_loops(mf, blk_redir, blk_skip, 48u, false);
 
     /* Compute per-block worst-case instruction offsets for per-branch TBZ/TBNZ relaxation
      * and function-wide 19-bit branch / 16-bit jump-table range checks. */
@@ -1343,7 +1300,9 @@ static bool a64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
     if (nblks && (!blk_est_start || !blk_est_end)) abort();
     uint64_t est_insts = 0u;
     for (uint32_t b = 0u; b < nblks; ++b) {
-        if (!blk_skip[b] && b > 0u && is_loop_hdr[b]) est_insts += 3u;
+        if (!blk_skip[b] && b > 0u && align_log2 && align_log2[b] > 2u) {
+            est_insts += (uint64_t)((1u << (unsigned)(align_log2[b] - 2u)) - 1u);
+        }
         blk_est_start[b] = est_insts;
         if (!blk_skip[b]) {
             const MBlock *blk = &mf->blocks.data[b];
@@ -1386,7 +1345,9 @@ static bool a64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
         ctx->cur_blk = b;
         const MBlock *blk = &mf->blocks.data[b];
         if (b > 0u) {
-            if (is_loop_hdr[b]) fputs("\t.p2align 4\n", out);
+            if (align_log2 && align_log2[b] > 0u) {
+                fprintf(out, "\t.p2align %u\n", (unsigned)align_log2[b]);
+            }
             fprintf(out, "%sBB%u_%u:\n", lp, mf->fn_index, b);
         }
         uint32_t next_live = next_live_tbl ? next_live_tbl[b] : nblks;
@@ -1457,7 +1418,7 @@ static bool a64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
     ctx->nblks         = 0u;
     free(blk_est_start);
     free(blk_est_end);
-    free(is_loop_hdr);
+    free(align_log2);
     free(next_live_tbl);
     free(blk_redir);
     free(blk_skip);

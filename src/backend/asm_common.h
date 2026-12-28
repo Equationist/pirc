@@ -95,6 +95,13 @@ void pir_asm_build_blk_redir(const MFunc *mf, MOpcode jmp_op,
 void pir_asm_build_next_live(const MFunc *mf, const uint32_t *blk_redir,
                              uint32_t **out_next_live);
 
+/* Compute per-block log2 code alignment (0 = none, 4 = 16B, 5 = 32B) for tight
+ * innermost natural-loop headers using exact CFG dominator verification, jump-table
+ * exclusion, and a per-function dispatcher budget. Caller must free() the returned array. */
+uint8_t *pir_asm_find_align_loops(const MFunc *mf, const uint32_t *blk_redir,
+                                  const bool *blk_skip, uint32_t max_loop_insts,
+                                  bool allow_vec32);
+
 typedef struct {
     uint32_t last_idx;
     uint32_t prev_idx;

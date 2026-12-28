@@ -2273,21 +2273,9 @@ static bool x64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
     pir_obj_fixup_clear(&ctx->fixups);
     pir_obj_const_pool_clear(&ctx->fp_pool);
 
-    /* Identify loop-header blocks for 16B (SSE2) / 32B (VEX) multi-byte NOP alignment. */
-    const uint32_t loop_align = pir_x64_use_vex(ctx->base.target) ? 32u : 16u;
-    bool *is_loop_hdr = (bool *)calloc((size_t)nblks + 1u, sizeof(bool));
-    if (!is_loop_hdr) abort();
-    for (uint32_t b = 0u; b < nblks; ++b) {
-        if (blk_skip[b]) continue;
-        const MBlock *blk = &mf->blocks.data[b];
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            const MInst *ins = &blk->insts.data[j];
-            if (ins->op == MI_X64_JMP || ins->op == MI_X64_JCC) {
-                uint32_t dst = x64_redir(ctx, ins->ops[ins->op == MI_X64_JCC ? 1u : 0u].u.block_id);
-                if (dst > 0u && dst <= b) is_loop_hdr[dst] = true;
-            }
-        }
-    }
+    /* Identify tight innermost natural-loop headers (16B scalar, 32B tight AVX vector). */
+    uint8_t *align_log2 = pir_asm_find_align_loops(mf, blk_redir, blk_skip, 64u,
+                                                   pir_x64_use_vex(ctx->base.target));
 
     uint64_t *blk_off = nblks ? (uint64_t *)calloc(nblks, sizeof(uint64_t)) : NULL;
     if (nblks && !blk_off) abort();
@@ -2295,8 +2283,8 @@ static bool x64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
     bool ok = true;
     for (uint32_t b = 0u; b < nblks && ok; ++b) {
         if (blk_skip[b]) continue;
-        if (b > 0u && is_loop_hdr[b]) {
-            x64_align_code_nops(ctx, loop_align);
+        if (b > 0u && align_log2 && align_log2[b] > 0u) {
+            x64_align_code_nops(ctx, 1u << (unsigned)align_log2[b]);
         }
         blk_off[b] = x64_pos(ctx);
         const MBlock *blk = &mf->blocks.data[b];
@@ -2367,7 +2355,7 @@ static bool x64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
     pir_obj_const_pool_free(&ctx->fp_pool);
     free(jt_offs);
     free(blk_off);
-    free(is_loop_hdr);
+    free(align_log2);
     ctx->blk_redir = NULL;
     free(next_live);
     free(blk_redir);

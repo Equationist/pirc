@@ -1562,12 +1562,12 @@ static uint64_t a64_est_inst_words(const MInst *ins) {
 }
 
 static uint64_t a64_build_est_offsets(const MFunc *mf, const bool *blk_skip,
-                                      const bool *is_loop_hdr,
+                                      const uint8_t *align_log2,
                                       uint64_t *blk_est_start, uint64_t *blk_est_end) {
     uint64_t cur = 0u;
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
-        if (!blk_skip[b] && b > 0u && is_loop_hdr && is_loop_hdr[b]) {
-            cur += 3u; /* Worst-case 16-byte alignment padding (up to 12 bytes = 3 insns) */
+        if (!blk_skip[b] && b > 0u && align_log2 && align_log2[b] > 2u) {
+            cur += (uint64_t)((1u << (unsigned)(align_log2[b] - 2u)) - 1u);
         }
         blk_est_start[b] = cur;
         if (!blk_skip[b]) {
@@ -1607,51 +1607,8 @@ static bool a64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
     ctx->blk_redir = blk_redir;
     pir_obj_fixup_clear(&ctx->fixups);
 
-    /* Identify tight inner loop-header blocks (<= 64 insts, no calls) for 16B alignment. */
-    bool     *is_loop_hdr  = (bool *)calloc((size_t)nblks + 1u, sizeof(bool));
-    uint32_t *blk_inst_pfx = (uint32_t *)calloc((size_t)nblks + 1u, sizeof(uint32_t));
-    uint32_t *blk_call_pfx = (uint32_t *)calloc((size_t)nblks + 1u, sizeof(uint32_t));
-    if (!is_loop_hdr || !blk_inst_pfx || !blk_call_pfx) abort();
-    for (uint32_t b = 0u; b < nblks; ++b) {
-        uint32_t ic = 0u, cc = 0u;
-        if (!blk_skip[b]) {
-            const MBlock *blk = &mf->blocks.data[b];
-            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-                const MInst *ins = &blk->insts.data[j];
-                if (ins->op == MI_NOP) continue;
-                ic++;
-                if (ins->is_call || ins->op == MI_A64_BL || ins->op == MI_A64_BLR ||
-                    ins->op == MI_A64_TLS_ADDR) {
-                    cc++;
-                }
-            }
-        }
-        blk_inst_pfx[b + 1u] = blk_inst_pfx[b] + ic;
-        blk_call_pfx[b + 1u] = blk_call_pfx[b] + cc;
-    }
-    for (uint32_t b = 0u; b < nblks; ++b) {
-        if (blk_skip[b]) continue;
-        const MBlock *blk = &mf->blocks.data[b];
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            const MInst *ins = &blk->insts.data[j];
-            if (ins->op == MI_A64_B || ins->op == MI_A64_BCOND ||
-                ins->op == MI_A64_CBZ || ins->op == MI_A64_CBNZ ||
-                ins->op == MI_A64_TBZ || ins->op == MI_A64_TBNZ) {
-                uint32_t tgt_idx = (ins->op == MI_A64_B) ? 0u
-                                 : (ins->op == MI_A64_TBZ || ins->op == MI_A64_TBNZ) ? 2u : 1u;
-                uint32_t dst = a64_redir(ctx, ins->ops[tgt_idx].u.block_id);
-                if (dst > 0u && dst <= b && dst < nblks) {
-                    uint32_t loop_insts = blk_inst_pfx[b + 1u] - blk_inst_pfx[dst];
-                    uint32_t loop_calls = blk_call_pfx[b + 1u] - blk_call_pfx[dst];
-                    if (loop_insts <= 64u && loop_calls == 0u) {
-                        is_loop_hdr[dst] = true;
-                    }
-                }
-            }
-        }
-    }
-    free(blk_inst_pfx);
-    free(blk_call_pfx);
+    /* Identify tight innermost natural-loop headers (<= 48 insts, no calls/switches) for 16B alignment. */
+    uint8_t *align_log2 = pir_asm_find_align_loops(mf, blk_redir, blk_skip, 48u, false);
 
     /* Pre-create local jump table symbols on ELF/COFF only. On Mach-O, jump tables
      * stay inside fn_sym's atom (no separate l_pir_jt_* symbol under MH_SUBSECTIONS_VIA_SYMBOLS). */
@@ -1675,7 +1632,7 @@ static bool a64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
     uint64_t *blk_est_end   = nblks ? (uint64_t *)calloc(nblks, sizeof(uint64_t)) : NULL;
     if (nblks && (!blk_est_start || !blk_est_end)) abort();
 
-    uint64_t est_insts = a64_build_est_offsets(mf, blk_skip, is_loop_hdr,
+    uint64_t est_insts = a64_build_est_offsets(mf, blk_skip, align_log2,
                                                blk_est_start, blk_est_end);
     ctx->blk_est_start     = blk_est_start;
     ctx->blk_est_end       = blk_est_end;
@@ -1697,8 +1654,8 @@ static bool a64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
         for (uint32_t b = 0u; b < nblks && ok; ++b) {
             if (blk_skip[b]) continue;
             ctx->cur_blk = b;
-            if (b > 0u && is_loop_hdr[b]) {
-                pir_obj_sec_align(obj, ctx->cur_sec, 16u);
+            if (b > 0u && align_log2 && align_log2[b] > 0u) {
+                pir_obj_sec_align(obj, ctx->cur_sec, 1u << (unsigned)align_log2[b]);
             }
             blk_off[b] = a64_pos(ctx);
             const MBlock *blk = &mf->blocks.data[b];
@@ -1885,7 +1842,7 @@ static bool a64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
     pir_obj_set_sym_size(obj, fn_sym, a64_pos(ctx) - fn_start);
 
     pir_obj_fixup_free(&ctx->fixups);
-    free(is_loop_hdr);
+    free(align_log2);
     free(blk_est_start);
     free(blk_est_end);
     free(jt_offs);

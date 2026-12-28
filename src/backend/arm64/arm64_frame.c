@@ -3809,6 +3809,9 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
         slot_priv = NULL;
     }
 
+    /* Post-RA intra-block bidirectional redundant-move elimination (feeds ldp/stp & DCE). */
+    pir_mir_elim_redundant_moves(mf, PIR_ARCH_ARM64);
+
     /* Post-RA intra-block peepholes:
      *   1. Drop redundant 64-bit GP / 128-bit FP self-moves & fold zero-imm add/sub.
      *   2. Forward `add/sub xD, xBase, #k` into following `[xD, #off]` loads/stores
