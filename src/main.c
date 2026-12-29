@@ -575,7 +575,7 @@ int main(int argc, char **argv) {
     }
 
     if (do_version) {
-        printf("pirc 1.2.1 (PIR Specification v1.0.0)\n");
+        printf("pirc 1.2.2 (PIR Specification v1.0.0)\n");
         return 0;
     }
 
