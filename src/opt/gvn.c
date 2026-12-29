@@ -107,6 +107,10 @@ typedef struct {
     uint32_t   size;
     uint32_t   align;
     uint8_t    tbaa;
+    uint32_t   seq;
+    bool       is_memcpy;
+    PirOperand src_ptr;
+    PirPtrInfo src_info;
 } GvnActiveStore;
 
 typedef PIR_VEC(GvnActiveLoad)  GvnActiveLoadVec;
@@ -159,6 +163,7 @@ typedef struct {
     GvnActiveStoreVec    mem_stores;
     GvnMemLoadUndoVec    mem_load_undo;
     GvnMemStoreUndoVec   mem_store_undo;
+    uint32_t             mem_store_seq;
     bool                *blk_has_mem_barrier;
     uint32_t            *blk_store_off;
     uint32_t            *blk_store_cnt;
@@ -15827,6 +15832,177 @@ static bool gvn_tbaa_disjoint(PirOperand p1, const PirPtrInfo *pi1, uint32_t sz1
     return true;
 }
 
+static bool gvn_ptr_is_rodata(const PirModule *mod, const PirPtrInfo *pi) {
+    if (!mod || !pi || pi->kind != PIR_PTR_GLOBAL || !pi->global_name) return false;
+    uint32_t gid = pir_mod_find_global_by_name(mod, pi->global_name, pi->obj_id, NULL);
+    if (gid == PIR_INVALID_ID || gid >= mod->globals.len) return false;
+    const PirGlobal *g = &mod->globals.data[gid];
+    return g->seg == PIR_GSEG_RODATA &&
+           g->linkage != PIR_LINK_EXTERN &&
+           g->linkage != PIR_LINK_WEAK &&
+           !g->is_weak_extern;
+}
+
+static bool gvn_match_const_memcpy_ex(const PirModule *mod, const PirFunction *fn,
+                                      const GvnCtx *ctx, const PirTargetSpec *target,
+                                      const PirInst *ins,
+                                      PirOperand *dst_out, PirOperand *src_out,
+                                      uint32_t *len_out) {
+    if (!mod || !fn || !target || !ins) return false;
+    PirOperand dst, src, len_op;
+    if (ins->op == PIR_OP_MEMCPY) {
+        if ((ins->flags & PIR_FLAG_VOLATILE) != 0u || ins->operand_count != 3u) {
+            return false;
+        }
+        dst    = ins->operands[0];
+        src    = ins->operands[1];
+        len_op = ins->operands[2];
+    } else if (ins->op == PIR_OP_CALL &&
+               ins->unwind_lpad_id == 0u &&
+               (ins->flags & PIR_FLAG_VOLATILE) == 0u &&
+               pir_call_stdlib_mem_kind(mod, ins) == PIR_STDLIB_MEM_MEMCPY) {
+        dst    = ins->operands[1];
+        src    = ins->operands[2];
+        len_op = ins->operands[3];
+    } else {
+        return false;
+    }
+    pir_op_strip_call_meta(&dst);
+    pir_op_strip_call_meta(&src);
+    pir_op_strip_call_meta(&len_op);
+    if (ctx) {
+        if (dst.kind == PIR_OPER_VAL && dst.u.val < ctx->nvals) {
+            dst.u.val = pir_val_alias_resolve(ctx->alias, ctx->nvals, dst.u.val);
+        }
+        if (src.kind == PIR_OPER_VAL && src.u.val < ctx->nvals) {
+            src.u.val = pir_val_alias_resolve(ctx->alias, ctx->nvals, src.u.val);
+        }
+        if (len_op.kind == PIR_OPER_VAL && len_op.u.val < ctx->nvals) {
+            len_op.u.val = pir_val_alias_resolve(ctx->alias, ctx->nvals, len_op.u.val);
+        }
+    }
+    uint32_t lbits = pir_scalar_int_bits(len_op.type);
+    if (lbits == 0u && len_op.kind == PIR_OPER_VAL && len_op.u.val < fn->values.len) {
+        lbits = pir_scalar_int_bits(fn->values.data[len_op.u.val].type);
+    }
+    if (lbits == 0u || lbits > 64u) lbits = (uint32_t)target->ptr_bytes * 8u;
+    uint64_t lval = 0u;
+    if (ctx) {
+        if (!get_int_const(ctx, len_op, lbits, &lval) &&
+            !pir_op_const_int(fn, len_op, &lval)) {
+            return false;
+        }
+    } else if (!pir_op_const_int(fn, len_op, &lval)) {
+        return false;
+    }
+    lval &= pir_mask_bits(lbits);
+    if (lval == 0u || lval > 4096u) return false;
+    if (dst.kind != PIR_OPER_VAL && dst.kind != PIR_OPER_SYM) return false;
+    if (src.kind != PIR_OPER_VAL && src.kind != PIR_OPER_SYM) return false;
+    PirType dty = pir_lower_resolve_ptr_type(mod, fn, dst);
+    PirType sty = pir_lower_resolve_ptr_type(mod, fn, src);
+    if (dty.kind != PIR_TYPE_SCALAR || dty.u.scalar != PIR_SCALAR_PTR ||
+        sty.kind != PIR_TYPE_SCALAR || sty.u.scalar != PIR_SCALAR_PTR ||
+        dty.addrspace != 0u || sty.addrspace != 0u) {
+        return false;
+    }
+    dst.type = dty;
+    src.type = sty;
+    *dst_out = dst;
+    *src_out = src;
+    *len_out = (uint32_t)lval;
+    return true;
+}
+
+typedef struct {
+    PirInstId killed_aids[32];
+    uint32_t  killed_cnt;
+    bool      kill_all_allocas;
+} GvnCallKillInfo;
+
+static void gvn_analyze_call_kill(const PirFunction *fn, PirValueId *alias, uint32_t nvals,
+                                  const PirInst *ins, uint8_t ptr_bytes,
+                                  GvnCallKillInfo *out) {
+    memset(out, 0, sizeof(*out));
+    uint32_t start_k = (ins->op == PIR_OP_CALL_INDIRECT) ? 0u : 1u;
+    for (uint32_t k = start_k; k < ins->operand_count; ++k) {
+        PirOperand arg = ins->operands[k];
+        pir_op_strip_call_meta(&arg);
+        if (arg.kind == PIR_OPER_VAL && alias && arg.u.val < nvals) {
+            arg.u.val = pir_val_alias_resolve(alias, nvals, arg.u.val);
+        }
+        if (arg.kind != PIR_OPER_VAL && arg.kind != PIR_OPER_SYM) continue;
+        PirType aty = arg.type;
+        if (arg.kind == PIR_OPER_VAL && arg.u.val < fn->values.len) {
+            aty = fn->values.data[arg.u.val].type;
+        }
+        if (aty.kind != PIR_TYPE_SCALAR || aty.u.scalar != PIR_SCALAR_PTR) continue;
+        PirPtrInfo api = pir_alias_decompose(fn, arg, ptr_bytes);
+        if (api.kind == PIR_PTR_ALLOCA) {
+            if (out->killed_cnt >= 32u) {
+                out->kill_all_allocas = true;
+                return;
+            }
+            bool dup = false;
+            for (uint32_t i = 0u; i < out->killed_cnt; ++i) {
+                if (out->killed_aids[i] == api.obj_id) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) out->killed_aids[out->killed_cnt++] = api.obj_id;
+        } else if (api.kind == PIR_PTR_UNKNOWN && !gvn_ptr_unknown_not_truncated(fn, &api)) {
+            out->kill_all_allocas = true;
+            return;
+        }
+    }
+}
+
+static bool gvn_call_preserves_ptr(const PirModule *mod, const bool *non_cap,
+                                   uint32_t non_cap_cap, const PirPtrInfo *pi,
+                                   const GvnCallKillInfo *ki) {
+    if (gvn_ptr_is_rodata(mod, pi)) return true;
+    if (!non_cap || ki->kill_all_allocas) return false;
+    if (pi->kind != PIR_PTR_ALLOCA || pi->obj_id >= non_cap_cap || !non_cap[pi->obj_id]) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < ki->killed_cnt; ++i) {
+        if (ki->killed_aids[i] == pi->obj_id) return false;
+    }
+    return true;
+}
+
+static void gvn_mem_kill_for_call(GvnCtx *ctx, const PirInst *ins) {
+    if (ctx->mem_loads.len == 0u && ctx->mem_stores.len == 0u) return;
+    GvnCallKillInfo ki;
+    gvn_analyze_call_kill(ctx->fn, ctx->alias, ctx->nvals, ins,
+                          ctx->target->ptr_bytes, &ki);
+    uint32_t lk = 0u;
+    while (lk < ctx->mem_loads.len) {
+        if (gvn_call_preserves_ptr(ctx->mod, ctx->non_cap, ctx->non_cap_cap,
+                                   &ctx->mem_loads.data[lk].ptr_info, &ki)) {
+            lk++;
+        } else {
+            gvn_mem_load_kill(ctx, lk);
+        }
+    }
+    uint32_t sk = 0u;
+    while (sk < ctx->mem_stores.len) {
+        const GvnActiveStore *as_e = &ctx->mem_stores.data[sk];
+        bool keep = gvn_call_preserves_ptr(ctx->mod, ctx->non_cap, ctx->non_cap_cap,
+                                           &as_e->ptr_info, &ki);
+        if (keep && as_e->is_memcpy) {
+            keep = gvn_call_preserves_ptr(ctx->mod, ctx->non_cap, ctx->non_cap_cap,
+                                          &as_e->src_info, &ki);
+        }
+        if (keep) {
+            sk++;
+        } else {
+            gvn_mem_store_kill(ctx, sk);
+        }
+    }
+}
+
 static void gvn_mem_kill_clobbered(GvnCtx *ctx, PirOperand st_ptr,
                                    const PirPtrInfo *st_pi, uint32_t ssz,
                                    uint8_t st_tbaa) {
@@ -15848,15 +16024,19 @@ static void gvn_mem_kill_clobbered(GvnCtx *ctx, PirOperand st_ptr,
     }
     uint32_t sk = 0u;
     while (sk < ctx->mem_stores.len) {
-        if (gvn_tbaa_disjoint(ctx->mem_stores.data[sk].ptr,
-                              &ctx->mem_stores.data[sk].ptr_info,
-                              ctx->mem_stores.data[sk].size,
-                              ctx->mem_stores.data[sk].tbaa,
-                              st_ptr, st_pi, ssz, st_tbaa) ||
-            gvn_ptrs_disjoint(ctx, ctx->mem_stores.data[sk].ptr,
-                              &ctx->mem_stores.data[sk].ptr_info,
-                              ctx->mem_stores.data[sk].size,
-                              st_ptr, st_pi, ssz)) {
+        const GvnActiveStore *as_e = &ctx->mem_stores.data[sk];
+        bool dst_disjoint =
+            (!as_e->is_memcpy &&
+             gvn_tbaa_disjoint(as_e->ptr, &as_e->ptr_info, as_e->size, as_e->tbaa,
+                               st_ptr, st_pi, ssz, st_tbaa)) ||
+            gvn_ptrs_disjoint(ctx, as_e->ptr, &as_e->ptr_info, as_e->size,
+                              st_ptr, st_pi, ssz);
+        bool src_disjoint = true;
+        if (as_e->is_memcpy && dst_disjoint) {
+            src_disjoint = gvn_ptrs_disjoint(ctx, as_e->src_ptr, &as_e->src_info, as_e->size,
+                                             st_ptr, st_pi, ssz);
+        }
+        if (dst_disjoint && src_disjoint) {
             sk++;
         } else {
             gvn_mem_store_kill(ctx, sk);
@@ -15898,8 +16078,21 @@ static void gvn_build_blk_mem_summary(GvnCtx *ctx) {
                     break;
                 }
             } else if ((meff & (PIR_EFF_MAY_WRITE_MEM | PIR_EFF_MEM_BARRIER)) != 0u) {
-                barrier = true;
-                break;
+                PirOperand mc_dst, mc_src;
+                uint32_t mc_len = 0u;
+                if (gvn_match_const_memcpy_ex(ctx->mod, ctx->fn, NULL, ctx->target, ins,
+                                              &mc_dst, &mc_src, &mc_len)) {
+                    if (scnt >= 32u) { barrier = true; break; }
+                    tmp_stores[scnt++] = iid;
+                } else if ((ins->op == PIR_OP_CALL || ins->op == PIR_OP_CALL_INDIRECT) &&
+                           !pir_call_is_returns_twice(ctx->mod, ins) &&
+                           (ins->flags & PIR_FLAG_VOLATILE) == 0u) {
+                    if (scnt >= 32u) { barrier = true; break; }
+                    tmp_stores[scnt++] = iid;
+                } else {
+                    barrier = true;
+                    break;
+                }
             }
         }
         if (barrier) {
@@ -16008,21 +16201,41 @@ static void gvn_mem_enter_block(GvnCtx *ctx, PirBlockId b) {
              (ctx->mem_loads.len > 0u || ctx->mem_stores.len > 0u); ++si) {
             PirInstId st_iid = ctx->blk_store_iids.data[soff + si];
             const PirInst *st = &ctx->fn->insts.data[st_iid];
-            if (st->op != PIR_OP_STORE || st->operand_count < 2u) {
-                gvn_mem_clear_all(ctx);
-                return;
+            if (st->op == PIR_OP_STORE) {
+                if (st->operand_count < 2u) {
+                    gvn_mem_clear_all(ctx);
+                    return;
+                }
+                uint32_t ssz = pir_type_bits(st->ty, ptr_bytes) / 8u;
+                if (ssz == 0u) {
+                    gvn_mem_clear_all(ctx);
+                    return;
+                }
+                PirOperand st_ptr = st->operands[1];
+                if (st_ptr.kind == PIR_OPER_VAL && st_ptr.u.val < ctx->nvals) {
+                    st_ptr.u.val = resolve_alias(ctx, st_ptr.u.val);
+                }
+                PirPtrInfo st_pi = pir_alias_decompose(ctx->fn, st_ptr, ptr_bytes);
+                gvn_mem_kill_clobbered(ctx, st_ptr, &st_pi, ssz, st->tbaa);
+            } else {
+                PirOperand mc_dst, mc_src;
+                uint32_t mc_len = 0u;
+                if (gvn_match_const_memcpy_ex(ctx->mod, ctx->fn, ctx, ctx->target, st,
+                                              &mc_dst, &mc_src, &mc_len)) {
+                    PirPtrInfo dst_pi = pir_alias_decompose(ctx->fn, mc_dst, ptr_bytes);
+                    gvn_mem_kill_clobbered(ctx, mc_dst, &dst_pi, mc_len, PIR_TBAA_ANY);
+                } else if ((st->op == PIR_OP_CALL || st->op == PIR_OP_CALL_INDIRECT) &&
+                           !pir_call_is_returns_twice(ctx->mod, st) &&
+                           (st->flags & PIR_FLAG_VOLATILE) == 0u) {
+                    uint32_t ceff = pir_inst_effects(ctx->mod, ctx->fn, st);
+                    if ((ceff & (PIR_EFF_MAY_WRITE_MEM | PIR_EFF_MEM_BARRIER)) != 0u) {
+                        gvn_mem_kill_for_call(ctx, st);
+                    }
+                } else {
+                    gvn_mem_clear_all(ctx);
+                    return;
+                }
             }
-            uint32_t ssz = pir_type_bits(st->ty, ptr_bytes) / 8u;
-            if (ssz == 0u) {
-                gvn_mem_clear_all(ctx);
-                return;
-            }
-            PirOperand st_ptr = st->operands[1];
-            if (st_ptr.kind == PIR_OPER_VAL && st_ptr.u.val < ctx->nvals) {
-                st_ptr.u.val = resolve_alias(ctx, st_ptr.u.val);
-            }
-            PirPtrInfo st_pi = pir_alias_decompose(ctx->fn, st_ptr, ptr_bytes);
-            gvn_mem_kill_clobbered(ctx, st_ptr, &st_pi, ssz, st->tbaa);
         }
     }
 }
@@ -16129,6 +16342,7 @@ static bool gvn_diamond_lookup_idom_state(GvnCtx *ctx, PirBlockId pred_blk,
         const GvnMemStoreUndo *u = &ctx->mem_store_undo.data[ui - 1u];
         if (u->idx >= u->prev_len) continue;
         const GvnActiveStore *as_e = &u->prev;
+        if (as_e->is_memcpy) continue;
         if (as_e->size == lsz && pir_type_eq(as_e->ty, load_ty) &&
             pir_type_eq(as_e->ptr.type, load_ptr.type) &&
             gvn_align_compatible(as_e->align, load_align) &&
@@ -16883,6 +17097,9 @@ static bool gvn_try_lower_strcpy_const(GvnCtx *ctx, PirBlockId b, uint32_t *j_io
                 ins->operands[0]   = dst_op;
             }
             gvn_mem_clear_all(ctx);
+            if (ctx->blk_has_mem_barrier && b < ctx->cfg->num_blocks) {
+                ctx->blk_has_mem_barrier[b] = true;
+            }
             ctx->changed = true;
             return true;
         }
@@ -17356,6 +17573,646 @@ static bool gvn_try_lower_string_builtin(GvnCtx *ctx, PirBlockId b, uint32_t *j_
     return false;
 }
 
+/* =========================================================================
+ * Sub-Word, Cross-Type & Split-Store Slice Forwarding + memcpy Pass-Through
+ * ========================================================================= */
+
+static bool gvn_slice_scalar_ok(const PirTargetSpec *target, PirType ty, uint32_t *out_sz) {
+    if (!target || ty.kind != PIR_TYPE_SCALAR) return false;
+    uint32_t max_int_bits = (target->caps.max_int_bits > 0u)
+                            ? (uint32_t)target->caps.max_int_bits : 64u;
+    uint32_t max_int_bytes = max_int_bits / 8u;
+    if (max_int_bytes > 8u) max_int_bytes = 8u;
+    if (max_int_bytes == 0u) return false;
+
+    uint32_t sz = 0u;
+    if (ty.u.scalar == PIR_SCALAR_I8) {
+        sz = 1u;
+    } else if (ty.u.scalar == PIR_SCALAR_I16) {
+        sz = 2u;
+    } else if (ty.u.scalar == PIR_SCALAR_I32) {
+        sz = 4u;
+    } else if (ty.u.scalar == PIR_SCALAR_I64) {
+        sz = 8u;
+    } else if (ty.u.scalar == PIR_SCALAR_F32) {
+        if (!target->caps.has_hw_fp) return false;
+        sz = 4u;
+    } else if (ty.u.scalar == PIR_SCALAR_F64) {
+        if (!target->caps.has_hw_fp) return false;
+        sz = 8u;
+    } else if (ty.u.scalar == PIR_SCALAR_PTR) {
+        if (ty.addrspace != 0u) return false;
+        sz = (uint32_t)target->ptr_bytes;
+    } else {
+        return false;
+    }
+    if (sz == 0u || sz > max_int_bytes ||
+        (sz != 1u && sz != 2u && sz != 4u && sz != 8u)) {
+        return false;
+    }
+    if (out_sz) *out_sz = sz;
+    return true;
+}
+
+static bool gvn_slice_is_nan_bits(uint64_t bits, bool is_f32) {
+    if (is_f32) {
+        uint32_t b32 = (uint32_t)(bits & UINT32_MAX);
+        return ((b32 & 0x7F800000u) == 0x7F800000u) && ((b32 & 0x007FFFFFu) != 0u);
+    }
+    return ((bits & UINT64_C(0x7FF0000000000000)) == UINT64_C(0x7FF0000000000000)) &&
+           ((bits & UINT64_C(0x000FFFFFFFFFFFFF)) != 0u);
+}
+
+/* Compute exact signed byte offset delta = off(q) - off(e) when e and q must-share
+ * the same base and address space. */
+static bool gvn_slice_rel_offset(const GvnCtx *ctx,
+                                 PirOperand e_ptr, const PirPtrInfo *e_pi,
+                                 PirOperand q_ptr, const PirPtrInfo *q_pi,
+                                 bool q_has_exact, int64_t *out_delta) {
+    PirType ety = pir_lower_resolve_ptr_type(ctx->mod, ctx->fn, e_ptr);
+    PirType qty = pir_lower_resolve_ptr_type(ctx->mod, ctx->fn, q_ptr);
+    if (!pir_type_eq(ety, qty)) return false;
+    if (q_has_exact && pir_operand_eq_exact(e_ptr, q_ptr)) {
+        *out_delta = 0;
+        return true;
+    }
+    if (pir_alias_compare_bases(ctx->mod, e_pi, q_pi) == PIR_BASE_SAME &&
+        e_pi->has_offset && q_pi->has_offset) {
+        int64_t d = 0;
+        if (gvn_safe_sub_i64(q_pi->offset, e_pi->offset, &d)) {
+            *out_delta = d;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool gvn_slice_val_dominates(GvnCtx *ctx, PirBlockId b, PirValueId avoid_v,
+                                    PirType expect_ty, PirOperand op, PirOperand *out_clean) {
+    pir_op_strip_call_meta(&op);
+    if (op.kind == PIR_OPER_VAL) {
+        PirValueId sv = resolve_alias(ctx, op.u.val);
+        if (sv == PIR_INVALID_ID || sv == avoid_v || sv >= ctx->fn->values.len) return false;
+        if (!pir_type_eq(ctx->fn->values.data[sv].type, expect_ty)) return false;
+        PirBlockId db = ctx->fn->values.data[sv].def_block;
+        if (db >= ctx->cfg->num_blocks || !pir_dom_dominates(ctx->dom, db, b)) return false;
+        op.u.val = sv;
+        op.type  = expect_ty;
+        *out_clean = op;
+        return true;
+    }
+    if (op.kind == PIR_OPER_IMM_INT) {
+        if (expect_ty.kind != PIR_TYPE_SCALAR) return false;
+        if (expect_ty.u.scalar == PIR_SCALAR_PTR) {
+            if (op.u.imm_int.lo != 0u || op.u.imm_int.hi != 0u || op.u.imm_int.is_negative) {
+                return false;
+            }
+        } else if (!pir_scalar_is_int(expect_ty.u.scalar)) {
+            return false;
+        }
+        op.type = expect_ty;
+        *out_clean = op;
+        return true;
+    }
+    if (op.kind == PIR_OPER_IMM_FLOAT) {
+        if (expect_ty.kind != PIR_TYPE_SCALAR || !pir_scalar_is_float(expect_ty.u.scalar)) {
+            return false;
+        }
+        if (expect_ty.u.scalar == PIR_SCALAR_F32 && op.u.imm_float.f32_overflow) return false;
+        op.type = expect_ty;
+        *out_clean = op;
+        return true;
+    }
+    if (op.kind == PIR_OPER_SYM) {
+        if (expect_ty.kind != PIR_TYPE_SCALAR || expect_ty.u.scalar != PIR_SCALAR_PTR) {
+            return false;
+        }
+        uint16_t sym_as = op.u.sym.is_func ? 0u : pir_mod_global_addrspace(ctx->mod, &op);
+        if (sym_as != expect_ty.addrspace) return false;
+        op.has_explicit_type = false;
+        op.type = expect_ty;
+        *out_clean = op;
+        return true;
+    }
+    return false;
+}
+
+static PirValueId gvn_slice_to_int_val(GvnCtx *ctx, PirBlockId b, uint32_t *j_io,
+                                       PirOperand src_op, PirType src_ty, uint32_t sz,
+                                       uint32_t sline, uint32_t sloc) {
+    PirType ity = gvn_chunk_int_type(sz);
+    PirValueId sv = PIR_INVALID_ID;
+    if (src_op.kind == PIR_OPER_VAL) {
+        sv = src_op.u.val;
+        if (ctx->use_counts && sv < ctx->nvals) ctx->use_counts[sv]++;
+    } else if (src_op.kind == PIR_OPER_IMM_INT && pir_type_eq(src_ty, ity)) {
+        uint64_t cv = src_op.u.imm_int.is_negative
+            ? (UINT64_C(0) - src_op.u.imm_int.lo)
+            : src_op.u.imm_int.lo;
+        return gvn_emit_const_before(ctx, b, j_io, ity, cv & pir_mask_bits(sz * 8u),
+                                     sline, sloc, "slc_c");
+    } else {
+        sv = pir_fn_new_val(ctx->mod, ctx->fn, "slc_m", src_ty, b, PIR_INVALID_ID, 0u);
+        gvn_grow_vals(ctx);
+        PirInst mi = pir_make_inst(PIR_OP_COPY, src_ty, sline, sloc);
+        pir_init_materialize_inst(ctx->mod, &mi, src_ty, src_op);
+        mi.results[0] = sv;
+        gvn_insert_inst_before(ctx, b, j_io, mi);
+    }
+    if (pir_type_eq(src_ty, ity)) {
+        return sv;
+    }
+    if (src_ty.u.scalar == PIR_SCALAR_PTR) {
+        return gvn_emit_un_before(ctx, b, j_io, PIR_OP_PTRTOINT, ity,
+                                  pir_op_val(sv, src_ty), sline, sloc, "slc_pi");
+    }
+    return gvn_emit_un_before(ctx, b, j_io, PIR_OP_BITCAST, ity,
+                              pir_op_val(sv, src_ty), sline, sloc, "slc_bc");
+}
+
+static PirValueId gvn_slice_rewrite_from_int(GvnCtx *ctx, PirInstId iid, PirValueId iv,
+                                             PirType load_ty, uint32_t lsz) {
+    PirType ity = gvn_chunk_int_type(lsz);
+    PirInst *ins = &ctx->fn->insts.data[iid];
+    PirValueId res = ins->results[0];
+    ins->flags   = PIR_FLAG_NONE;
+    ins->align   = 0u;
+    ins->tbaa    = 0u;
+    ins->imm_u64 = 0u;
+    if (ctx->use_counts && iv < ctx->nvals) ctx->use_counts[iv]++;
+
+    if (pir_type_eq(load_ty, ity)) {
+        gvn_set_alias(ctx, res, iv);
+        ins->op            = PIR_OP_COPY;
+        ins->ty            = load_ty;
+        ins->operand_count = 1u;
+        ins->operands      = pir_alloc_ops(ctx->mod, 1u);
+        ins->operands[0]   = pir_op_val(iv, load_ty);
+        return iv;
+    }
+    ins->op            = (load_ty.u.scalar == PIR_SCALAR_PTR) ? PIR_OP_INTTOPTR : PIR_OP_BITCAST;
+    ins->ty            = load_ty;
+    ins->operand_count = 1u;
+    ins->operands      = pir_alloc_ops(ctx->mod, 1u);
+    ins->operands[0]   = pir_op_val(iv, ity);
+    ctx->changed       = true;
+    return res;
+}
+
+static bool gvn_try_forward_slice(GvnCtx *ctx, PirBlockId b, uint32_t *j_io, PirInstId iid,
+                                  PirOperand q_ptr, const PirPtrInfo *q_pi, bool q_has_exact,
+                                  PirType load_ty, uint32_t lsz, uint32_t load_align,
+                                  uint32_t max_seq, uint32_t depth, PirValueId *out_fwd_val) {
+    if (depth > 4u || !ctx->target) return false;
+    uint32_t chk_sz = 0u;
+    if (!gvn_slice_scalar_ok(ctx->target, load_ty, &chk_sz) || chk_sz != lsz) {
+        return false;
+    }
+
+    uint8_t ptr_bytes = ctx->target->ptr_bytes;
+    bool is_be        = ctx->target->is_big_endian;
+    PirValueId old_res = ctx->fn->insts.data[iid].results[0];
+    uint32_t sline    = ctx->fn->insts.data[iid].src_line;
+    uint32_t sloc     = ctx->fn->insts.data[iid].loc_idx;
+
+    /* Collect active store/memcpy entries older than max_seq that may overlap [q_ptr, +lsz),
+     * sorted newest-to-oldest by chronological sequence number. */
+    uint32_t hit_idx[64];
+    uint32_t hit_cnt = 0u;
+    for (uint32_t sk = 0u; sk < ctx->mem_stores.len; ++sk) {
+        const GvnActiveStore *as_e = &ctx->mem_stores.data[sk];
+        if (as_e->seq >= max_seq) continue;
+        bool disjoint = false;
+        if (q_has_exact) {
+            disjoint = gvn_ptrs_disjoint(ctx, as_e->ptr, &as_e->ptr_info, as_e->size,
+                                         q_ptr, q_pi, lsz);
+        } else {
+            disjoint = (pir_alias_query_info(ctx->mod, &as_e->ptr_info, as_e->size,
+                                             q_pi, lsz, ptr_bytes) == PIR_ALIAS_NO);
+            if (!disjoint && ctx->non_cap) {
+                if (as_e->ptr_info.kind == PIR_PTR_ALLOCA &&
+                    as_e->ptr_info.obj_id < ctx->non_cap_cap &&
+                    ctx->non_cap[as_e->ptr_info.obj_id] &&
+                    !(q_pi->kind == PIR_PTR_ALLOCA && q_pi->obj_id == as_e->ptr_info.obj_id) &&
+                    gvn_ptr_unknown_not_truncated(ctx->fn, q_pi)) {
+                    disjoint = true;
+                } else if (q_pi->kind == PIR_PTR_ALLOCA &&
+                           q_pi->obj_id < ctx->non_cap_cap &&
+                           ctx->non_cap[q_pi->obj_id] &&
+                           !(as_e->ptr_info.kind == PIR_PTR_ALLOCA &&
+                             as_e->ptr_info.obj_id == q_pi->obj_id) &&
+                           gvn_ptr_unknown_not_truncated(ctx->fn, &as_e->ptr_info)) {
+                    disjoint = true;
+                }
+            }
+        }
+        if (disjoint) {
+            continue;
+        }
+        if (hit_cnt < 64u) {
+            hit_idx[hit_cnt++] = sk;
+        }
+    }
+    /* Insertion sort hit_idx descending by seq (hit_cnt is small, typically 1..4). */
+    for (uint32_t i = 1u; i < hit_cnt; ++i) {
+        uint32_t key = hit_idx[i];
+        uint32_t kseq = ctx->mem_stores.data[key].seq;
+        uint32_t pos = i;
+        while (pos > 0u && ctx->mem_stores.data[hit_idx[pos - 1u]].seq < kseq) {
+            hit_idx[pos] = hit_idx[pos - 1u];
+            pos--;
+        }
+        hit_idx[pos] = key;
+    }
+
+    /* Redirected lookup (depth > 0) with no older interfering store: check active loads
+     * and immutable .rodata source bytes! */
+    if (hit_cnt == 0u) {
+        if (depth == 0u) return false;
+        PirType q_ptr_ty = pir_lower_resolve_ptr_type(ctx->mod, ctx->fn, q_ptr);
+        for (uint32_t lk = ctx->mem_loads.len; lk > 0u; --lk) {
+            const GvnActiveLoad *al_e = &ctx->mem_loads.data[lk - 1u];
+            if (al_e->size != lsz || !pir_type_eq(al_e->ty, load_ty)) continue;
+            if (!gvn_align_compatible(al_e->align, load_align)) continue;
+            PirType al_pty = pir_lower_resolve_ptr_type(ctx->mod, ctx->fn, al_e->ptr);
+            if (!pir_type_eq(al_pty, q_ptr_ty)) continue;
+            int64_t ldelta = 0;
+            if (!gvn_slice_rel_offset(ctx, al_e->ptr, &al_e->ptr_info,
+                                      q_ptr, q_pi, q_has_exact, &ldelta) ||
+                ldelta != 0) {
+                continue;
+            }
+            PirOperand lcand;
+            if (!gvn_slice_val_dominates(ctx, b, old_res, load_ty,
+                                         pir_op_val(al_e->val, load_ty), &lcand)) {
+                continue;
+            }
+            PirValueId lv = lcand.u.val;
+            PirInst *ins = &ctx->fn->insts.data[iid];
+            gvn_set_alias(ctx, old_res, lv);
+            ins->op            = PIR_OP_COPY;
+            ins->ty            = load_ty;
+            ins->flags         = PIR_FLAG_NONE;
+            ins->align         = 0u;
+            ins->tbaa          = 0u;
+            ins->imm_u64       = 0u;
+            ins->operand_count = 1u;
+            ins->operands      = pir_alloc_ops(ctx->mod, 1u);
+            ins->operands[0]   = pir_op_val(lv, load_ty);
+            if (out_fwd_val) *out_fwd_val = lv;
+            return true;
+        }
+        if (q_pi->kind == PIR_PTR_GLOBAL && q_pi->has_offset && q_pi->offset >= 0 &&
+            q_pi->global_name && gvn_ptr_is_rodata(ctx->mod, q_pi) &&
+            load_ty.u.scalar != PIR_SCALAR_PTR) {
+            PirOperand sym_op;
+            memset(&sym_op, 0, sizeof(sym_op));
+            sym_op.kind         = PIR_OPER_SYM;
+            sym_op.type         = pir_type_scalar(PIR_SCALAR_PTR);
+            sym_op.u.sym.name   = q_pi->global_name;
+            sym_op.u.sym.id     = q_pi->obj_id;
+            sym_op.u.sym.offset = q_pi->offset;
+            uint8_t rbuf[8];
+            if (gvn_read_rodata_bytes(ctx, sym_op, rbuf, (uint64_t)lsz)) {
+                uint64_t raw = 0u;
+                for (uint32_t bi = 0u; bi < lsz; ++bi) {
+                    uint32_t sh = is_be ? ((lsz - 1u - bi) * 8u) : (bi * 8u);
+                    raw |= ((uint64_t)rbuf[bi] << sh);
+                }
+                if (pir_scalar_is_int(load_ty.u.scalar)) {
+                    PirInst *ins = &ctx->fn->insts.data[iid];
+                    ins->align = 0u; ins->tbaa = 0u; ins->imm_u64 = 0u;
+                    rewrite_to_const_int(ctx, ins, raw, load_ty);
+                    ctx->changed = true;
+                    if (out_fwd_val) *out_fwd_val = old_res;
+                    return true;
+                }
+                bool is_f32 = (load_ty.u.scalar == PIR_SCALAR_F32);
+                if (!gvn_slice_is_nan_bits(raw, is_f32)) {
+                    PirInst *ins = &ctx->fn->insts.data[iid];
+                    ins->align = 0u; ins->tbaa = 0u; ins->imm_u64 = 0u;
+                    rewrite_to_const_float(ctx, ins, raw, load_ty);
+                    ctx->changed = true;
+                    if (out_fwd_val) *out_fwd_val = old_res;
+                    return true;
+                }
+                PirType ity = gvn_chunk_int_type(lsz);
+                PirValueId cv = gvn_emit_const_before(ctx, b, j_io, ity, raw, sline, sloc, "slc_rc");
+                PirValueId fv = gvn_slice_rewrite_from_int(ctx, iid, cv, load_ty, lsz);
+                if (out_fwd_val) *out_fwd_val = fv;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    const GvnActiveStore *newest = &ctx->mem_stores.data[hit_idx[0]];
+    int64_t delta = 0;
+    if (!gvn_slice_rel_offset(ctx, newest->ptr, &newest->ptr_info,
+                              q_ptr, q_pi, q_has_exact, &delta)) {
+        return false;
+    }
+
+    /* Case 4: PIR_OP_MEMCPY / call @memcpy(dst, src, const_len) pass-through. */
+    if (newest->is_memcpy) {
+        if (delta < 0 || (uint64_t)delta + (uint64_t)lsz > (uint64_t)newest->size || depth >= 4u) {
+            return false;
+        }
+        if (newest->src_ptr.kind == PIR_OPER_VAL) {
+            PirValueId src_v = resolve_alias(ctx, newest->src_ptr.u.val);
+            if (src_v >= ctx->fn->values.len) return false;
+            PirBlockId sdb = ctx->fn->values.data[src_v].def_block;
+            if (sdb >= ctx->cfg->num_blocks || !pir_dom_dominates(ctx->dom, sdb, b)) {
+                return false;
+            }
+        }
+        PirOperand redir_ptr = newest->src_ptr;
+        PirPtrInfo redir_pi  = newest->src_info;
+        bool redir_exact     = (delta == 0);
+        if (delta > 0) {
+            int64_t noff = 0;
+            if (!redir_pi.has_offset || !gvn_safe_add_i64(redir_pi.offset, delta, &noff)) {
+                return false;
+            }
+            redir_pi.offset         = noff;
+            redir_pi.has_min_offset = false;
+            redir_pi.has_max_offset = false;
+        }
+        return gvn_try_forward_slice(ctx, b, j_io, iid, redir_ptr, &redir_pi, redir_exact,
+                                     load_ty, lsz, load_align, newest->seq, depth + 1u,
+                                     out_fwd_val);
+    }
+
+    /* Cases 0, 1, 2: newest store completely covers [q_ptr, q_ptr + lsz). */
+    if (delta >= 0 && (uint64_t)delta + (uint64_t)lsz <= (uint64_t)newest->size) {
+        uint32_t st_sz = 0u;
+        if (!gvn_slice_scalar_ok(ctx->target, newest->ty, &st_sz) || st_sz != newest->size) {
+            return false;
+        }
+        if (!gvn_align_compatible(newest->align, load_align)) return false;
+        PirOperand clean_val;
+        if (!gvn_slice_val_dominates(ctx, b, old_res, newest->ty, newest->val, &clean_val)) {
+            return false;
+        }
+
+        /* Case 0 (depth > 0 exact-type match via memcpy pass-through). */
+        if (delta == 0 && st_sz == lsz && pir_type_eq(newest->ty, load_ty)) {
+            PirInst *ins = &ctx->fn->insts.data[iid];
+            ins->align = 0u; ins->tbaa = 0u; ins->imm_u64 = 0u;
+            if (clean_val.kind == PIR_OPER_VAL) {
+                PirValueId sv = clean_val.u.val;
+                gvn_set_alias(ctx, old_res, sv);
+                ins->op            = PIR_OP_COPY;
+                ins->ty            = load_ty;
+                ins->flags         = PIR_FLAG_NONE;
+                ins->operand_count = 1u;
+                ins->operands      = pir_alloc_ops(ctx->mod, 1u);
+                ins->operands[0]   = pir_op_val(sv, load_ty);
+                if (out_fwd_val) *out_fwd_val = sv;
+            } else {
+                pir_init_materialize_inst(ctx->mod, ins, load_ty, clean_val);
+                if (ins->op == PIR_OP_CONST && old_res < ctx->nvals) {
+                    if (ins->operands[0].kind == PIR_OPER_IMM_INT &&
+                        pir_scalar_int_bits(load_ty) > 0u) {
+                        uint64_t cv = ins->operands[0].u.imm_int.is_negative
+                            ? (UINT64_C(0) - ins->operands[0].u.imm_int.lo)
+                            : ins->operands[0].u.imm_int.lo;
+                        ctx->consts[old_res].is_int = true;
+                        ctx->consts[old_res].bits   = cv;
+                    } else if (ins->operands[0].kind == PIR_OPER_IMM_FLOAT &&
+                               (load_ty.u.scalar == PIR_SCALAR_F32 ||
+                                load_ty.u.scalar == PIR_SCALAR_F64)) {
+                        PirOperand fop = ins->operands[0];
+                        fop.type = load_ty;
+                        ctx->consts[old_res].is_float = true;
+                        ctx->consts[old_res].fbits    = pir_imm_float_bits(&fop);
+                    }
+                }
+                ctx->changed = true;
+                if (out_fwd_val) *out_fwd_val = old_res;
+            }
+            return true;
+        }
+
+        /* Case 1: Same-size cross-type bitcast / ptrtoint / inttoptr punning. */
+        if (delta == 0 && st_sz == lsz) {
+            if (pir_scalar_is_int(load_ty.u.scalar) && pir_scalar_is_float(newest->ty.u.scalar)) {
+                uint64_t fb = 0u;
+                if (get_float_const(ctx, clean_val, newest->ty.u.scalar, &fb)) {
+                    PirInst *ins = &ctx->fn->insts.data[iid];
+                    ins->align = 0u; ins->tbaa = 0u; ins->imm_u64 = 0u;
+                    rewrite_to_const_int(ctx, ins, fb & pir_mask_bits(lsz * 8u), load_ty);
+                    ctx->changed = true;
+                    if (out_fwd_val) *out_fwd_val = old_res;
+                    return true;
+                }
+            }
+            if (clean_val.kind == PIR_OPER_VAL &&
+                ((pir_scalar_is_int(load_ty.u.scalar) && pir_scalar_is_float(newest->ty.u.scalar)) ||
+                 (pir_scalar_is_float(load_ty.u.scalar) && pir_scalar_is_int(newest->ty.u.scalar)))) {
+                PirInst *ins = &ctx->fn->insts.data[iid];
+                ins->op            = PIR_OP_BITCAST;
+                ins->ty            = load_ty;
+                ins->flags         = PIR_FLAG_NONE;
+                ins->align         = 0u;
+                ins->tbaa          = 0u;
+                ins->imm_u64       = 0u;
+                ins->operand_count = 1u;
+                ins->operands      = pir_alloc_ops(ctx->mod, 1u);
+                ins->operands[0]   = clean_val;
+                if (ctx->use_counts && clean_val.u.val < ctx->nvals) {
+                    ctx->use_counts[clean_val.u.val]++;
+                }
+                ctx->changed = true;
+                if (out_fwd_val) *out_fwd_val = old_res;
+                return true;
+            }
+            PirValueId iv = gvn_slice_to_int_val(ctx, b, j_io, clean_val, newest->ty, st_sz,
+                                                 sline, sloc);
+            PirValueId fv = gvn_slice_rewrite_from_int(ctx, iid, iv, load_ty, lsz);
+            if (out_fwd_val) *out_fwd_val = fv;
+            return true;
+        }
+
+        /* Case 2: Wide store -> narrow sub-offset scalar load. */
+        if (st_sz > lsz) {
+            uint32_t shift_bits = is_be
+                ? ((st_sz - (uint32_t)delta - lsz) * 8u)
+                : ((uint32_t)delta * 8u);
+            if (pir_scalar_is_int(newest->ty.u.scalar) && pir_scalar_is_int(load_ty.u.scalar)) {
+                uint64_t cv = 0u;
+                if (get_int_const(ctx, clean_val, st_sz * 8u, &cv)) {
+                    uint64_t ext = (cv >> shift_bits) & pir_mask_bits(lsz * 8u);
+                    PirInst *ins = &ctx->fn->insts.data[iid];
+                    ins->align = 0u; ins->tbaa = 0u; ins->imm_u64 = 0u;
+                    rewrite_to_const_int(ctx, ins, ext, load_ty);
+                    ctx->changed = true;
+                    if (out_fwd_val) *out_fwd_val = old_res;
+                    return true;
+                }
+            }
+            PirType wide_ty   = gvn_chunk_int_type(st_sz);
+            PirType narrow_ty = gvn_chunk_int_type(lsz);
+            PirValueId wv = gvn_slice_to_int_val(ctx, b, j_io, clean_val, newest->ty, st_sz,
+                                                 sline, sloc);
+            if (shift_bits > 0u) {
+                wv = gvn_emit_bin_before(ctx, b, j_io, PIR_OP_SHR, wide_ty, wide_ty,
+                                         PIR_FLAG_NONE, pir_op_val(wv, wide_ty),
+                                         pir_op_imm_i((uint64_t)shift_bits, false, wide_ty),
+                                         sline, sloc, "slc_sh");
+            }
+            if (pir_type_eq(load_ty, narrow_ty)) {
+                PirInst *ins = &ctx->fn->insts.data[iid];
+                ins->op            = PIR_OP_TRUNC;
+                ins->ty            = narrow_ty;
+                ins->flags         = PIR_FLAG_NONE;
+                ins->align         = 0u;
+                ins->tbaa          = 0u;
+                ins->imm_u64       = 0u;
+                ins->operand_count = 1u;
+                ins->operands      = pir_alloc_ops(ctx->mod, 1u);
+                ins->operands[0]   = pir_op_val(wv, wide_ty);
+                if (ctx->use_counts && wv < ctx->nvals) ctx->use_counts[wv]++;
+                ctx->changed = true;
+                if (out_fwd_val) *out_fwd_val = old_res;
+                return true;
+            }
+            PirValueId nv = gvn_emit_un_before(ctx, b, j_io, PIR_OP_TRUNC, narrow_ty,
+                                               pir_op_val(wv, wide_ty), sline, sloc, "slc_tr");
+            PirValueId fv = gvn_slice_rewrite_from_int(ctx, iid, nv, load_ty, lsz);
+            if (out_fwd_val) *out_fwd_val = fv;
+            return true;
+        }
+        return false;
+    }
+
+    /* Case 3: Split narrow stores -> wide scalar load assembly. */
+    if (lsz >= 2u) {
+        uint32_t max_parts = ctx->o3 ? 4u : 2u;
+        uint8_t full_mask  = (uint8_t)((1u << lsz) - 1u);
+        uint8_t cov_mask   = 0u;
+        struct {
+            PirOperand val;
+            PirType    ty;
+            uint32_t   byte_off;
+            uint32_t   sz;
+        } parts[4];
+        uint32_t part_cnt = 0u;
+
+        for (uint32_t hi = 0u; hi < hit_cnt && cov_mask != full_mask; ++hi) {
+            const GvnActiveStore *pe = &ctx->mem_stores.data[hit_idx[hi]];
+            if (pe->is_memcpy) return false;
+            int64_t pdelta = 0;
+            if (!gvn_slice_rel_offset(ctx, pe->ptr, &pe->ptr_info,
+                                      q_ptr, q_pi, q_has_exact, &pdelta)) {
+                return false;
+            }
+            /* rel_st = store_off - load_off = -pdelta */
+            if (pdelta == INT64_MIN) return false;
+            int64_t rel_st = -pdelta;
+            uint32_t psz = 0u;
+            if (!gvn_slice_scalar_ok(ctx->target, pe->ty, &psz) || psz != pe->size ||
+                psz >= lsz || rel_st < 0 || (uint64_t)rel_st + (uint64_t)psz > (uint64_t)lsz) {
+                return false;
+            }
+            if (!gvn_align_compatible(pe->align, load_align)) return false;
+            uint8_t pmask = (uint8_t)(((1u << psz) - 1u) << (uint32_t)rel_st);
+            if ((cov_mask & pmask) != 0u) return false;
+            if (part_cnt >= max_parts) return false;
+            PirOperand pclean;
+            if (!gvn_slice_val_dominates(ctx, b, old_res, pe->ty, pe->val, &pclean)) {
+                return false;
+            }
+            parts[part_cnt].val      = pclean;
+            parts[part_cnt].ty       = pe->ty;
+            parts[part_cnt].byte_off = (uint32_t)rel_st;
+            parts[part_cnt].sz       = psz;
+            part_cnt++;
+            cov_mask |= pmask;
+        }
+
+        if (cov_mask == full_mask && part_cnt >= 2u) {
+            /* Constant fast-path if all parts are integer constants and load is scalar int. */
+            if (pir_scalar_is_int(load_ty.u.scalar)) {
+                bool all_const = true;
+                uint64_t combined = 0u;
+                for (uint32_t pi = 0u; pi < part_cnt; ++pi) {
+                    uint64_t pv = 0u;
+                    if (!pir_scalar_is_int(parts[pi].ty.u.scalar) ||
+                        !get_int_const(ctx, parts[pi].val, parts[pi].sz * 8u, &pv)) {
+                        all_const = false;
+                        break;
+                    }
+                    uint32_t sh = is_be
+                        ? ((lsz - parts[pi].byte_off - parts[pi].sz) * 8u)
+                        : (parts[pi].byte_off * 8u);
+                    combined |= ((pv & pir_mask_bits(parts[pi].sz * 8u)) << sh);
+                }
+                if (all_const) {
+                    PirInst *ins = &ctx->fn->insts.data[iid];
+                    ins->align = 0u; ins->tbaa = 0u; ins->imm_u64 = 0u;
+                    rewrite_to_const_int(ctx, ins, combined & pir_mask_bits(lsz * 8u), load_ty);
+                    ctx->changed = true;
+                    if (out_fwd_val) *out_fwd_val = old_res;
+                    return true;
+                }
+            }
+
+            PirType wide_ty = gvn_chunk_int_type(lsz);
+            PirValueId acc  = PIR_INVALID_ID;
+            for (uint32_t pi = 0u; pi < part_cnt; ++pi) {
+                PirType p_ity = gvn_chunk_int_type(parts[pi].sz);
+                PirValueId piv = gvn_slice_to_int_val(ctx, b, j_io, parts[pi].val, parts[pi].ty,
+                                                      parts[pi].sz, sline, sloc);
+                PirValueId zv  = gvn_emit_un_before(ctx, b, j_io, PIR_OP_ZEXT, wide_ty,
+                                                    pir_op_val(piv, p_ity), sline, sloc, "slc_zx");
+                uint32_t sh = is_be
+                    ? ((lsz - parts[pi].byte_off - parts[pi].sz) * 8u)
+                    : (parts[pi].byte_off * 8u);
+                PirValueId term = zv;
+                if (sh > 0u) {
+                    term = gvn_emit_bin_before(ctx, b, j_io, PIR_OP_SHL, wide_ty, wide_ty,
+                                               PIR_FLAG_NONE, pir_op_val(zv, wide_ty),
+                                               pir_op_imm_i((uint64_t)sh, false, wide_ty),
+                                               sline, sloc, "slc_sl");
+                }
+                if (acc == PIR_INVALID_ID) {
+                    acc = term;
+                } else if (pi + 1u == part_cnt && pir_type_eq(load_ty, wide_ty)) {
+                    PirInst *ins = &ctx->fn->insts.data[iid];
+                    ins->op            = PIR_OP_OR;
+                    ins->ty            = wide_ty;
+                    ins->flags         = PIR_FLAG_NONE;
+                    ins->align         = 0u;
+                    ins->tbaa          = 0u;
+                    ins->imm_u64       = 0u;
+                    ins->operand_count = 2u;
+                    ins->operands      = pir_alloc_ops(ctx->mod, 2u);
+                    ins->operands[0]   = pir_op_val(acc, wide_ty);
+                    ins->operands[1]   = pir_op_val(term, wide_ty);
+                    if (ctx->use_counts) {
+                        if (acc < ctx->nvals)  ctx->use_counts[acc]++;
+                        if (term < ctx->nvals) ctx->use_counts[term]++;
+                    }
+                    ctx->changed = true;
+                    if (out_fwd_val) *out_fwd_val = old_res;
+                    return true;
+                } else {
+                    acc = gvn_emit_bin_before(ctx, b, j_io, PIR_OP_OR, wide_ty, wide_ty,
+                                              PIR_FLAG_NONE, pir_op_val(acc, wide_ty),
+                                              pir_op_val(term, wide_ty), sline, sloc, "slc_or");
+                }
+            }
+            PirValueId fv = gvn_slice_rewrite_from_int(ctx, iid, acc, load_ty, lsz);
+            if (out_fwd_val) *out_fwd_val = fv;
+            return true;
+        }
+    }
+
+    (void)ptr_bytes;
+    return false;
+}
+
 static void gvn_walk_dom_tree(GvnCtx *ctx, PirBlockId root_b) {
     typedef struct {
         PirBlockId b;
@@ -17610,8 +18467,11 @@ static void gvn_walk_dom_tree(GvnCtx *ctx, PirBlockId root_b) {
                 /* Scoped dominator-tree range-aware disjoint-offset load forwarding & store invalidation. */
                 if (ctx->aggressive && ctx->target &&
                     (ins->op == PIR_OP_LOAD || ins->op == PIR_OP_STORE ||
+                     ins->op == PIR_OP_MEMCPY || ins->op == PIR_OP_CALL ||
                      ctx->mem_loads.len > 0u || ctx->mem_stores.len > 0u)) {
                     uint32_t meff = pir_inst_effects(ctx->mod, ctx->fn, ins);
+                    PirOperand mc_dst, mc_src;
+                    uint32_t mc_len = 0u;
                     if (ins->op == PIR_OP_STORE) {
                         if ((meff & PIR_EFF_MEM_BARRIER) != 0u) {
                             gvn_mem_clear_all(ctx);
@@ -17626,13 +18486,16 @@ static void gvn_walk_dom_tree(GvnCtx *ctx, PirBlockId root_b) {
 
                                 if (ins->flags == PIR_FLAG_NONE && ctx->mem_stores.len < 64u) {
                                     GvnActiveStore as_e;
-                                    as_e.ptr      = ins->operands[1];
-                                    as_e.ptr_info = st_pi;
-                                    as_e.val      = ins->operands[0];
-                                    as_e.ty       = ins->ty;
-                                    as_e.size     = ssz;
-                                    as_e.align    = ins->align;
-                                    as_e.tbaa     = ins->tbaa;
+                                    memset(&as_e, 0, sizeof(as_e));
+                                    as_e.ptr       = ins->operands[1];
+                                    as_e.ptr_info  = st_pi;
+                                    as_e.val       = ins->operands[0];
+                                    as_e.ty        = ins->ty;
+                                    as_e.size      = ssz;
+                                    as_e.align     = ins->align;
+                                    as_e.tbaa      = ins->tbaa;
+                                    as_e.seq       = ++ctx->mem_store_seq;
+                                    as_e.is_memcpy = false;
                                     gvn_mem_store_push(ctx, as_e);
                                 }
                             }
@@ -17647,10 +18510,15 @@ static void gvn_walk_dom_tree(GvnCtx *ctx, PirBlockId root_b) {
                             uint32_t lsz = pir_type_bits(ins->ty, ctx->target->ptr_bytes) / 8u;
                             bool fwd = false;
                             if (lsz > 0u) {
-                                PirPtrInfo lpi = pir_alias_decompose(ctx->fn, ins->operands[0],
+                                PirOperand load_ptr_orig = ins->operands[0];
+                                PirType load_ty_orig     = ins->ty;
+                                uint32_t load_align_orig = ins->align;
+                                uint8_t load_tbaa_orig   = ins->tbaa;
+                                PirPtrInfo lpi = pir_alias_decompose(ctx->fn, load_ptr_orig,
                                                                      ctx->target->ptr_bytes);
                                 for (uint32_t sk = ctx->mem_stores.len; sk > 0u; --sk) {
                                     const GvnActiveStore *as_e = &ctx->mem_stores.data[sk - 1u];
+                                    if (as_e->is_memcpy) continue;
                                     if (as_e->size == lsz && pir_type_eq(as_e->ty, ins->ty) &&
                                         pir_type_eq(as_e->ptr.type, ins->operands[0].type) &&
                                         gvn_align_compatible(as_e->align, ins->align) &&
@@ -17761,6 +18629,25 @@ static void gvn_walk_dom_tree(GvnCtx *ctx, PirBlockId root_b) {
                                         }
                                     }
                                 }
+                                if (!fwd && ctx->mem_stores.len > 0u) {
+                                    PirValueId slice_v = PIR_INVALID_ID;
+                                    fwd = gvn_try_forward_slice(
+                                        ctx, b, &j, iid, load_ptr_orig, &lpi, true,
+                                        load_ty_orig, lsz, load_align_orig,
+                                        UINT32_MAX, 0u, &slice_v);
+                                    ins = &ctx->fn->insts.data[iid];
+                                    if (fwd && slice_v != PIR_INVALID_ID && ctx->mem_loads.len < 64u) {
+                                        GvnActiveLoad al_e;
+                                        al_e.ptr      = load_ptr_orig;
+                                        al_e.ptr_info = lpi;
+                                        al_e.val      = slice_v;
+                                        al_e.ty       = load_ty_orig;
+                                        al_e.size     = lsz;
+                                        al_e.align    = load_align_orig;
+                                        al_e.tbaa     = load_tbaa_orig;
+                                        gvn_mem_load_push(ctx, al_e);
+                                    }
+                                }
                                 if (!fwd && b != 0u && ctx->cfg->preds[b].len == 2u) {
                                     fwd = gvn_try_diamond_load_pre(
                                         ctx, b, j, iid, &lpi, lsz,
@@ -17772,19 +18659,44 @@ static void gvn_walk_dom_tree(GvnCtx *ctx, PirBlockId root_b) {
                                 if (fwd) break;
                                 if (ctx->mem_loads.len < 64u) {
                                     GvnActiveLoad al_e;
-                                    al_e.ptr      = ins->operands[0];
+                                    al_e.ptr      = load_ptr_orig;
                                     al_e.ptr_info = lpi;
                                     al_e.val      = ins->results[0];
-                                    al_e.ty       = ins->ty;
+                                    al_e.ty       = load_ty_orig;
                                     al_e.size     = lsz;
-                                    al_e.align    = ins->align;
-                                    al_e.tbaa     = ins->tbaa;
+                                    al_e.align    = load_align_orig;
+                                    al_e.tbaa     = load_tbaa_orig;
                                     gvn_mem_load_push(ctx, al_e);
                                 }
                             }
                         }
+                    } else if (gvn_match_const_memcpy_ex(ctx->mod, ctx->fn, ctx, ctx->target, ins,
+                                                         &mc_dst, &mc_src, &mc_len)) {
+                        PirPtrInfo dst_pi = pir_alias_decompose(ctx->fn, mc_dst, ctx->target->ptr_bytes);
+                        PirPtrInfo src_pi = pir_alias_decompose(ctx->fn, mc_src, ctx->target->ptr_bytes);
+                        gvn_mem_kill_clobbered(ctx, mc_dst, &dst_pi, mc_len, PIR_TBAA_ANY);
+                        if (ctx->mem_stores.len < 64u) {
+                            GvnActiveStore as_e;
+                            memset(&as_e, 0, sizeof(as_e));
+                            as_e.ptr       = mc_dst;
+                            as_e.ptr_info  = dst_pi;
+                            as_e.size      = mc_len;
+                            as_e.align     = ins->align;
+                            as_e.tbaa      = PIR_TBAA_ANY;
+                            as_e.seq       = ++ctx->mem_store_seq;
+                            as_e.is_memcpy = true;
+                            as_e.src_ptr   = mc_src;
+                            as_e.src_info  = src_pi;
+                            gvn_mem_store_push(ctx, as_e);
+                        }
                     } else if ((meff & (PIR_EFF_MAY_WRITE_MEM | PIR_EFF_MEM_BARRIER)) != 0u) {
-                        gvn_mem_clear_all(ctx);
+                        if ((ins->op == PIR_OP_CALL || ins->op == PIR_OP_CALL_INDIRECT) &&
+                            !pir_call_is_returns_twice(ctx->mod, ins) &&
+                            (ins->flags & PIR_FLAG_VOLATILE) == 0u) {
+                            gvn_mem_kill_for_call(ctx, ins);
+                        } else {
+                            gvn_mem_clear_all(ctx);
+                        }
                     }
                 }
 
@@ -20455,6 +21367,654 @@ static bool gvn_fuse_darwin_sincos(PirModule *mod, PirFunction **fn_io,
     return changed;
 }
 
+/* =========================================================================
+ * Flow-Sensitive Snapshot-Intersection Load Elimination
+ * ========================================================================= */
+
+enum {
+    GVN_SNAP_MAX_ENTRIES   = 48u,
+    GVN_SNAP_MAX_BLOCKS    = 512u,
+    GVN_SNAP_MAX_LOOP_BLKS = 128u
+};
+
+typedef struct {
+    PirOperand ptr;
+    PirPtrInfo pi;
+    PirType    ty;
+    uint32_t   sz;
+    uint32_t   align;
+    uint8_t    tbaa;
+    PirOperand val;
+    bool       is_rodata;
+    PirInstId  non_cap_aid;
+} GvnSnapEntry;
+
+typedef struct {
+    GvnSnapEntry entries[GVN_SNAP_MAX_ENTRIES];
+    uint32_t     len;
+    bool         valid;
+} GvnSnapState;
+
+typedef struct {
+    PirInstId  iid;
+    PirValueId res;
+    PirType    ty;
+    PirOperand repl;
+} GvnSnapCand;
+
+typedef PIR_VEC(GvnSnapCand) GvnSnapCandVec;
+
+typedef struct {
+    PirModule           *mod;
+    PirFunction         *fn;
+    const PirTargetSpec *target;
+    const PirCfg        *cfg;
+    const PirDom        *dom;
+    const bool          *non_cap;
+    uint32_t             non_cap_cap;
+    GvnSnapState        *exit_states;
+    uint32_t            *hdr_loop;
+    PirLoopInfo          li;
+    bool                 has_loops;
+    GvnSnapCandVec       cands;
+} GvnSnapCtx;
+
+static bool gvn_snap_val_dominates(const GvnSnapCtx *sctx, PirOperand val, PirBlockId b) {
+    if (val.kind == PIR_OPER_VAL) {
+        if (val.u.val >= sctx->fn->values.len) return false;
+        PirBlockId db = sctx->fn->values.data[val.u.val].def_block;
+        return db < sctx->cfg->num_blocks && pir_dom_dominates(sctx->dom, db, b);
+    }
+    return val.kind == PIR_OPER_IMM_INT || val.kind == PIR_OPER_IMM_FLOAT ||
+           val.kind == PIR_OPER_SYM;
+}
+
+static bool gvn_snap_disjoint(const GvnSnapCtx *sctx, const GvnSnapEntry *e,
+                              PirOperand st_ptr, const PirPtrInfo *st_pi,
+                              uint32_t ssz, uint8_t st_tbaa) {
+    if (gvn_tbaa_disjoint(e->ptr, &e->pi, e->sz, e->tbaa,
+                          st_ptr, st_pi, ssz, st_tbaa)) {
+        return true;
+    }
+    if (pir_alias_query_cached(sctx->mod, e->ptr, &e->pi, e->sz,
+                               st_ptr, st_pi, ssz, sctx->target->ptr_bytes) == PIR_ALIAS_NO) {
+        return true;
+    }
+    if (sctx->non_cap) {
+        if (e->non_cap_aid != PIR_INVALID_ID &&
+            !(st_pi->kind == PIR_PTR_ALLOCA && st_pi->obj_id == e->non_cap_aid) &&
+            gvn_ptr_unknown_not_truncated(sctx->fn, st_pi)) {
+            return true;
+        }
+        if (st_pi->kind == PIR_PTR_ALLOCA && st_pi->obj_id < sctx->non_cap_cap &&
+            sctx->non_cap[st_pi->obj_id] &&
+            !(e->pi.kind == PIR_PTR_ALLOCA && e->pi.obj_id == st_pi->obj_id) &&
+            gvn_ptr_unknown_not_truncated(sctx->fn, &e->pi)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void gvn_snap_kill_clobbered(const GvnSnapCtx *sctx, GvnSnapState *st,
+                                    PirOperand st_ptr, const PirPtrInfo *st_pi,
+                                    uint32_t ssz, uint8_t st_tbaa) {
+    uint32_t out_n = 0u;
+    for (uint32_t i = 0u; i < st->len; ++i) {
+        if (gvn_snap_disjoint(sctx, &st->entries[i], st_ptr, st_pi, ssz, st_tbaa)) {
+            if (out_n != i) st->entries[out_n] = st->entries[i];
+            out_n++;
+        }
+    }
+    st->len = out_n;
+}
+
+static void gvn_snap_kill_for_call(const GvnSnapCtx *sctx, GvnSnapState *st,
+                                   const PirInst *ins) {
+    if (st->len == 0u) return;
+    GvnCallKillInfo ki;
+    gvn_analyze_call_kill(sctx->fn, NULL, 0u, ins, sctx->target->ptr_bytes, &ki);
+    uint32_t out_n = 0u;
+    for (uint32_t i = 0u; i < st->len; ++i) {
+        const GvnSnapEntry *e = &st->entries[i];
+        bool keep = e->is_rodata;
+        if (!keep && e->non_cap_aid != PIR_INVALID_ID && !ki.kill_all_allocas) {
+            keep = true;
+            for (uint32_t k = 0u; k < ki.killed_cnt; ++k) {
+                if (ki.killed_aids[k] == e->non_cap_aid) {
+                    keep = false;
+                    break;
+                }
+            }
+        }
+        if (keep) {
+            if (out_n != i) st->entries[out_n] = st->entries[i];
+            out_n++;
+        }
+    }
+    st->len = out_n;
+}
+
+static void gvn_snap_intersect(const GvnSnapCtx *sctx, PirBlockId b,
+                               GvnSnapState *dst, const GvnSnapState *other) {
+    if (dst->len == 0u || !other->valid || other->len == 0u) {
+        dst->len = 0u;
+        return;
+    }
+    uint8_t ptr_bytes = sctx->target->ptr_bytes;
+    uint32_t out_n = 0u;
+    for (uint32_t i = 0u; i < dst->len; ++i) {
+        GvnSnapEntry e1 = dst->entries[i];
+        if (!gvn_snap_val_dominates(sctx, e1.val, b)) continue;
+        bool matched = false;
+        for (uint32_t j = 0u; j < other->len; ++j) {
+            const GvnSnapEntry *e2 = &other->entries[j];
+            if (e1.sz != e2->sz || !pir_type_eq(e1.ty, e2->ty)) continue;
+            if (!pir_type_eq(e1.ptr.type, e2->ptr.type)) continue;
+            if (!pir_operand_eq_exact(e1.val, e2->val)) continue;
+            if (!pir_operand_eq_exact(e1.ptr, e2->ptr) &&
+                pir_alias_query_cached(sctx->mod, e1.ptr, &e1.pi, e1.sz,
+                                       e2->ptr, &e2->pi, e2->sz, ptr_bytes) != PIR_ALIAS_MUST) {
+                continue;
+            }
+            if (e2->align < e1.align) e1.align = e2->align;
+            if (e1.tbaa != e2->tbaa)  e1.tbaa  = PIR_TBAA_ANY;
+            e1.is_rodata = e1.is_rodata && e2->is_rodata;
+            if (e1.non_cap_aid != e2->non_cap_aid) e1.non_cap_aid = PIR_INVALID_ID;
+            if (e1.ptr.kind == PIR_OPER_VAL &&
+                !gvn_snap_val_dominates(sctx, e1.ptr, b) &&
+                gvn_snap_val_dominates(sctx, e2->ptr, b)) {
+                e1.ptr = e2->ptr;
+                e1.pi  = e2->pi;
+            }
+            matched = true;
+            break;
+        }
+        if (matched) {
+            dst->entries[out_n++] = e1;
+        }
+    }
+    dst->len = out_n;
+}
+
+static bool gvn_snap_state_eq(const GvnSnapState *a, const GvnSnapState *b) {
+    if (a->len != b->len) return false;
+    for (uint32_t i = 0u; i < a->len; ++i) {
+        const GvnSnapEntry *ea = &a->entries[i];
+        const GvnSnapEntry *eb = &b->entries[i];
+        if (ea->sz != eb->sz || ea->align != eb->align || ea->tbaa != eb->tbaa ||
+            ea->is_rodata != eb->is_rodata || ea->non_cap_aid != eb->non_cap_aid ||
+            !pir_type_eq(ea->ty, eb->ty) ||
+            !pir_operand_eq_exact(ea->val, eb->val)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void gvn_snap_eval_block(GvnSnapCtx *sctx, PirBlockId b, GvnSnapState *st,
+                                bool record_cands) {
+    uint8_t ptr_bytes = sctx->target->ptr_bytes;
+    const PirBlock *blk = &sctx->fn->blocks.data[b];
+
+    for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+        PirInstId iid = blk->insts.data[j];
+        const PirInst *ins = &sctx->fn->insts.data[iid];
+        if (pir_inst_is_dbg(ins)) continue;
+        uint32_t meff = pir_inst_effects(sctx->mod, sctx->fn, ins);
+        PirOperand mc_dst, mc_src;
+        uint32_t mc_len = 0u;
+
+        if (ins->op == PIR_OP_STORE) {
+            if ((meff & PIR_EFF_MEM_BARRIER) != 0u || ins->operand_count < 2u) {
+                st->len = 0u;
+                continue;
+            }
+            uint32_t ssz = pir_type_bits(ins->ty, ptr_bytes) / 8u;
+            if (ssz == 0u) {
+                st->len = 0u;
+                continue;
+            }
+            PirOperand sptr = ins->operands[1];
+            pir_op_strip_call_meta(&sptr);
+            sptr.type = pir_lower_resolve_ptr_type(sctx->mod, sctx->fn, sptr);
+            PirPtrInfo st_pi = pir_alias_decompose(sctx->fn, sptr, ptr_bytes);
+            gvn_snap_kill_clobbered(sctx, st, sptr, &st_pi, ssz, ins->tbaa);
+
+            if (ins->flags == PIR_FLAG_NONE && ins->ty.kind == PIR_TYPE_SCALAR &&
+                ssz <= 8u && st->len < GVN_SNAP_MAX_ENTRIES &&
+                ins->operands[0].kind != PIR_OPER_UNDEF) {
+                PirOperand sval = ins->operands[0];
+                pir_op_strip_call_meta(&sval);
+                if (sval.kind == PIR_OPER_VAL && pir_scalar_int_bits(ins->ty) > 0u) {
+                    PirOperand cimm;
+                    if (pir_op_const_int_op(sctx->fn, sval, &cimm)) {
+                        cimm.type = ins->ty;
+                        sval = cimm;
+                    }
+                }
+                if (sval.kind == PIR_OPER_VAL || sval.kind == PIR_OPER_IMM_INT ||
+                    sval.kind == PIR_OPER_IMM_FLOAT || sval.kind == PIR_OPER_SYM) {
+                    GvnSnapEntry ne;
+                    ne.ptr         = sptr;
+                    ne.pi          = st_pi;
+                    ne.ty          = ins->ty;
+                    ne.sz          = ssz;
+                    ne.align       = ins->align;
+                    ne.tbaa        = ins->tbaa;
+                    ne.val         = sval;
+                    ne.is_rodata   = gvn_ptr_is_rodata(sctx->mod, &st_pi);
+                    ne.non_cap_aid = (sctx->non_cap && st_pi.kind == PIR_PTR_ALLOCA &&
+                                      st_pi.obj_id < sctx->non_cap_cap &&
+                                      sctx->non_cap[st_pi.obj_id])
+                                     ? st_pi.obj_id : PIR_INVALID_ID;
+                    st->entries[st->len++] = ne;
+                }
+            }
+        } else if (ins->op == PIR_OP_LOAD) {
+            if ((meff & PIR_EFF_MEM_BARRIER) != 0u) {
+                st->len = 0u;
+                continue;
+            }
+            if (ins->flags != PIR_FLAG_NONE || (meff & PIR_EFF_MAY_TRAP) != 0u ||
+                ins->operand_count < 1u || ins->ty.kind != PIR_TYPE_SCALAR ||
+                ins->results[0] == PIR_INVALID_ID || ins->results[1] != PIR_INVALID_ID) {
+                continue;
+            }
+            uint32_t lsz = pir_type_bits(ins->ty, ptr_bytes) / 8u;
+            if (lsz == 0u || lsz > 8u) continue;
+            PirOperand lptr = ins->operands[0];
+            pir_op_strip_call_meta(&lptr);
+            lptr.type = pir_lower_resolve_ptr_type(sctx->mod, sctx->fn, lptr);
+            PirPtrInfo lpi = pir_alias_decompose(sctx->fn, lptr, ptr_bytes);
+
+            bool found = false;
+            for (uint32_t k = st->len; k > 0u; --k) {
+                const GvnSnapEntry *e = &st->entries[k - 1u];
+                if (e->sz != lsz || !pir_type_eq(e->ty, ins->ty)) continue;
+                if (!pir_type_eq(e->ptr.type, lptr.type)) continue;
+                if (!gvn_align_compatible(e->align, ins->align)) continue;
+                if (!pir_operand_eq_exact(e->ptr, lptr) &&
+                    pir_alias_query_cached(sctx->mod, e->ptr, &e->pi, e->sz,
+                                           lptr, &lpi, lsz, ptr_bytes) != PIR_ALIAS_MUST) {
+                    continue;
+                }
+                if (!gvn_snap_val_dominates(sctx, e->val, b)) continue;
+                if (e->val.kind == PIR_OPER_VAL &&
+                    (e->val.u.val == ins->results[0] ||
+                     !pir_type_eq(sctx->fn->values.data[e->val.u.val].type, ins->ty))) {
+                    continue;
+                }
+                if (record_cands) {
+                    GvnSnapCand cand;
+                    cand.iid  = iid;
+                    cand.res  = ins->results[0];
+                    cand.ty   = ins->ty;
+                    cand.repl = e->val;
+                    PIR_VEC_PUSH(&sctx->cands, cand);
+                }
+                found = true;
+                break;
+            }
+            if (!found && st->len < GVN_SNAP_MAX_ENTRIES) {
+                GvnSnapEntry ne;
+                ne.ptr         = lptr;
+                ne.pi          = lpi;
+                ne.ty          = ins->ty;
+                ne.sz          = lsz;
+                ne.align       = ins->align;
+                ne.tbaa        = ins->tbaa;
+                ne.val         = pir_op_val(ins->results[0], ins->ty);
+                ne.is_rodata   = gvn_ptr_is_rodata(sctx->mod, &lpi);
+                ne.non_cap_aid = (sctx->non_cap && lpi.kind == PIR_PTR_ALLOCA &&
+                                  lpi.obj_id < sctx->non_cap_cap &&
+                                  sctx->non_cap[lpi.obj_id])
+                                 ? lpi.obj_id : PIR_INVALID_ID;
+                st->entries[st->len++] = ne;
+            }
+        } else if (gvn_match_const_memcpy_ex(sctx->mod, sctx->fn, NULL, sctx->target, ins,
+                                             &mc_dst, &mc_src, &mc_len)) {
+            PirPtrInfo dst_pi = pir_alias_decompose(sctx->fn, mc_dst, ptr_bytes);
+            gvn_snap_kill_clobbered(sctx, st, mc_dst, &dst_pi, mc_len, PIR_TBAA_ANY);
+        } else if ((meff & (PIR_EFF_MAY_WRITE_MEM | PIR_EFF_MEM_BARRIER)) != 0u) {
+            if ((ins->op == PIR_OP_CALL || ins->op == PIR_OP_CALL_INDIRECT) &&
+                !pir_call_is_returns_twice(sctx->mod, ins) &&
+                (ins->flags & PIR_FLAG_VOLATILE) == 0u) {
+                gvn_snap_kill_for_call(sctx, st, ins);
+            } else {
+                st->len = 0u;
+            }
+        }
+    }
+    st->valid = true;
+}
+
+static bool gvn_snap_merge_preds(const GvnSnapCtx *sctx, PirBlockId b,
+                                 const PirLoop *exclude_loop, GvnSnapState *out) {
+    memset(out, 0, sizeof(*out));
+    const PirBlockIdVec *preds = &sctx->cfg->preds[b];
+    bool first = true;
+    for (uint32_t pi = 0u; pi < preds->len; ++pi) {
+        PirBlockId p = preds->data[pi];
+        if (p >= sctx->cfg->num_blocks || !sctx->cfg->reachable[p]) continue;
+        if (exclude_loop && exclude_loop->in_loop[p]) continue;
+        if (!sctx->exit_states[p].valid) {
+            out->len = 0u;
+            return false;
+        }
+        if (first) {
+            *out = sctx->exit_states[p];
+            out->valid = false;
+            /* Filter single-pred entries to those dominating b (for non-dom merges). */
+            uint32_t keep = 0u;
+            for (uint32_t k = 0u; k < out->len; ++k) {
+                if (gvn_snap_val_dominates(sctx, out->entries[k].val, b)) {
+                    if (keep != k) out->entries[keep] = out->entries[k];
+                    keep++;
+                }
+            }
+            out->len = keep;
+            first = false;
+        } else {
+            gvn_snap_intersect(sctx, b, out, &sctx->exit_states[p]);
+            if (out->len == 0u) return true;
+        }
+    }
+    return !first;
+}
+
+static bool gvn_snap_loop_eligible(const GvnSnapCtx *sctx, const PirLoop *lp) {
+    if (!lp || lp->header == 0u || lp->blocks.len == 0u ||
+        lp->blocks.len > GVN_SNAP_MAX_LOOP_BLKS) {
+        return false;
+    }
+    PirBlockId hdr = lp->header;
+    uint32_t hdr_rpo = sctx->cfg->rpo_num[hdr];
+    if (hdr_rpo == PIR_INVALID_ID) return false;
+
+    uint32_t pre_cnt = 0u;
+    const PirBlockIdVec *hpreds = &sctx->cfg->preds[hdr];
+    for (uint32_t pi = 0u; pi < hpreds->len; ++pi) {
+        PirBlockId p = hpreds->data[pi];
+        if (p >= sctx->cfg->num_blocks || !sctx->cfg->reachable[p]) continue;
+        if (lp->in_loop[p]) {
+            if (!pir_dom_dominates(sctx->dom, hdr, p)) return false;
+        } else {
+            if (!sctx->exit_states[p].valid) return false;
+            pre_cnt++;
+        }
+    }
+    if (pre_cnt == 0u) return false;
+
+    /* Single-entry reducible check: no body block != header may have an outside predecessor. */
+    for (uint32_t bi = 0u; bi < lp->blocks.len; ++bi) {
+        PirBlockId lb = lp->blocks.data[bi];
+        if (lb >= sctx->cfg->num_blocks || !sctx->cfg->reachable[lb]) return false;
+        if (sctx->cfg->rpo_num[lb] < hdr_rpo) return false;
+        if (lb == hdr) continue;
+        const PirBlockIdVec *lpreds = &sctx->cfg->preds[lb];
+        for (uint32_t pi = 0u; pi < lpreds->len; ++pi) {
+            PirBlockId p = lpreds->data[pi];
+            if (p >= sctx->cfg->num_blocks || !sctx->cfg->reachable[p]) continue;
+            if (!lp->in_loop[p]) return false;
+        }
+    }
+    return true;
+}
+
+static void gvn_snap_run_loop(GvnSnapCtx *sctx, const PirLoop *lp, uint32_t depth);
+
+static void gvn_snap_exec_loop_pass(GvnSnapCtx *sctx, const PirLoop *lp,
+                                    const PirBlockId *loop_rpo, uint32_t lcnt,
+                                    const GvnSnapState *hdr_in, uint32_t depth) {
+    bool done_in_pass[GVN_SNAP_MAX_BLOCKS];
+    memset(done_in_pass, 0, sctx->cfg->num_blocks * sizeof(bool));
+    for (uint32_t k = 0u; k < lcnt; ++k) {
+        sctx->exit_states[loop_rpo[k]].valid = false;
+    }
+
+    PirBlockId hdr = lp->header;
+    GvnSnapState hst = *hdr_in;
+    hst.valid = false;
+    gvn_snap_eval_block(sctx, hdr, &hst, true);
+    sctx->exit_states[hdr] = hst;
+    done_in_pass[hdr] = true;
+
+    for (uint32_t k = 1u; k < lcnt; ++k) {
+        PirBlockId lb = loop_rpo[k];
+        if (done_in_pass[lb]) continue;
+        uint32_t sub_idx = sctx->hdr_loop ? sctx->hdr_loop[lb] : PIR_INVALID_ID;
+        if (sub_idx != PIR_INVALID_ID) {
+            const PirLoop *sub = &sctx->li.loops.data[sub_idx];
+            if (depth < 3u && gvn_snap_loop_eligible(sctx, sub)) {
+                gvn_snap_run_loop(sctx, sub, depth + 1u);
+                for (uint32_t si = 0u; si < sub->blocks.len; ++si) {
+                    done_in_pass[sub->blocks.data[si]] = true;
+                }
+                continue;
+            }
+            GvnSnapState empty_st;
+            memset(&empty_st, 0, sizeof(empty_st));
+            gvn_snap_eval_block(sctx, lb, &empty_st, true);
+            sctx->exit_states[lb] = empty_st;
+            done_in_pass[lb] = true;
+            continue;
+        }
+
+        GvnSnapState bst;
+        (void)gvn_snap_merge_preds(sctx, lb, NULL, &bst);
+        gvn_snap_eval_block(sctx, lb, &bst, true);
+        sctx->exit_states[lb] = bst;
+        done_in_pass[lb] = true;
+    }
+}
+
+static void gvn_snap_intersect_backedges(const GvnSnapCtx *sctx, const PirLoop *lp,
+                                         const GvnSnapState *base, GvnSnapState *out) {
+    *out = *base;
+    const PirBlockIdVec *hpreds = &sctx->cfg->preds[lp->header];
+    for (uint32_t pi = 0u; pi < hpreds->len && out->len > 0u; ++pi) {
+        PirBlockId bp = hpreds->data[pi];
+        if (bp >= sctx->cfg->num_blocks || !sctx->cfg->reachable[bp] || !lp->in_loop[bp]) {
+            continue;
+        }
+        gvn_snap_intersect(sctx, lp->header, out, &sctx->exit_states[bp]);
+    }
+}
+
+static void gvn_snap_run_loop(GvnSnapCtx *sctx, const PirLoop *lp, uint32_t depth) {
+    PirBlockId loop_rpo[GVN_SNAP_MAX_LOOP_BLKS];
+    uint32_t lcnt = 0u;
+    uint32_t hdr_rpo = sctx->cfg->rpo_num[lp->header];
+    for (uint32_t ri = hdr_rpo; ri < sctx->cfg->rpo_len; ++ri) {
+        PirBlockId b = sctx->cfg->rpo[ri];
+        if (lp->in_loop[b]) {
+            if (lcnt >= GVN_SNAP_MAX_LOOP_BLKS) break;
+            loop_rpo[lcnt++] = b;
+        }
+    }
+    if (lcnt != lp->blocks.len || lcnt == 0u || loop_rpo[0] != lp->header) {
+        GvnSnapState empty_st;
+        memset(&empty_st, 0, sizeof(empty_st));
+        gvn_snap_eval_block(sctx, lp->header, &empty_st, true);
+        sctx->exit_states[lp->header] = empty_st;
+        return;
+    }
+
+    GvnSnapState hdr_seed;
+    if (!gvn_snap_merge_preds(sctx, lp->header, lp, &hdr_seed)) {
+        hdr_seed.len = 0u;
+    }
+
+    /* Empty header state is already the bottom fixpoint; 1 pass suffices. */
+    if (hdr_seed.len == 0u) {
+        gvn_snap_exec_loop_pass(sctx, lp, loop_rpo, lcnt, &hdr_seed, depth);
+        return;
+    }
+
+    /* Optimistic 2-phase commit: Pass 1 speculatively records candidates in cands[cand_mark..]. */
+    uint32_t cand_mark = sctx->cands.len;
+    gvn_snap_exec_loop_pass(sctx, lp, loop_rpo, lcnt, &hdr_seed, depth);
+
+    GvnSnapState narrowed;
+    gvn_snap_intersect_backedges(sctx, lp, &hdr_seed, &narrowed);
+    if (gvn_snap_state_eq(&narrowed, &hdr_seed)) {
+        return;
+    }
+
+    /* Header state shrank: discard Pass 1 candidates and re-run Pass 2 with narrowed state. */
+    sctx->cands.len = cand_mark;
+    gvn_snap_exec_loop_pass(sctx, lp, loop_rpo, lcnt, &narrowed, depth);
+
+    GvnSnapState verify_hdr;
+    gvn_snap_intersect_backedges(sctx, lp, &narrowed, &verify_hdr);
+    if (gvn_snap_state_eq(&verify_hdr, &narrowed)) {
+        return;
+    }
+
+    /* Rare 2nd-order shrink: fall back to guaranteed-stable empty header state. */
+    sctx->cands.len = cand_mark;
+    GvnSnapState zero_st;
+    memset(&zero_st, 0, sizeof(zero_st));
+    gvn_snap_exec_loop_pass(sctx, lp, loop_rpo, lcnt, &zero_st, depth);
+}
+
+static bool gvn_snapshot_load_elim(PirModule *mod, PirFunction *fn, const PirTargetSpec *target,
+                                   const PirCfg *cfg, const PirDom *dom,
+                                   const bool *non_cap_in, uint32_t non_cap_in_cap,
+                                   bool recompute_non_cap) {
+    if (!mod || !fn || !target || !cfg || !dom) return false;
+    uint32_t nblk = fn->blocks.len;
+    if (nblk < 2u || nblk > GVN_SNAP_MAX_BLOCKS || fn->values.len == 0u) return false;
+    if (pir_fn_has_returns_twice(mod, fn)) return false;
+
+    bool *own_non_cap = NULL;
+    const bool *non_cap = non_cap_in;
+    uint32_t non_cap_cap = non_cap_in_cap;
+    if (recompute_non_cap && non_cap_in != NULL) {
+        own_non_cap = pir_fn_find_nonescaping_allocas(mod, fn, true,
+                                                      gvn_nocapture_call_filter,
+                                                      NULL, NULL);
+        non_cap     = own_non_cap;
+        non_cap_cap = fn->insts.len;
+    }
+
+    GvnSnapCtx sctx;
+    memset(&sctx, 0, sizeof(sctx));
+    sctx.mod         = mod;
+    sctx.fn          = fn;
+    sctx.target      = target;
+    sctx.cfg         = cfg;
+    sctx.dom         = dom;
+    sctx.non_cap     = non_cap;
+    sctx.non_cap_cap = non_cap_cap;
+    sctx.exit_states = (GvnSnapState *)calloc(nblk, sizeof(GvnSnapState));
+    if (!sctx.exit_states) abort();
+
+    if (pir_cfg_has_backedge(cfg)) {
+        pir_loops_build(&sctx.li, cfg, dom);
+        sctx.has_loops = true;
+        if (sctx.li.loops.len > 0u) {
+            sctx.hdr_loop = (uint32_t *)malloc(nblk * sizeof(uint32_t));
+            if (!sctx.hdr_loop) abort();
+            for (uint32_t i = 0u; i < nblk; ++i) sctx.hdr_loop[i] = PIR_INVALID_ID;
+            for (uint32_t lx = 0u; lx < sctx.li.loops.len; ++lx) {
+                PirBlockId h = sctx.li.loops.data[lx].header;
+                if (h < nblk) sctx.hdr_loop[h] = lx;
+            }
+        }
+    }
+
+    bool done[GVN_SNAP_MAX_BLOCKS];
+    memset(done, 0, nblk * sizeof(bool));
+
+    for (uint32_t ri = 0u; ri < cfg->rpo_len; ++ri) {
+        PirBlockId b = cfg->rpo[ri];
+        if (b >= nblk || done[b]) continue;
+
+        uint32_t lidx = sctx.hdr_loop ? sctx.hdr_loop[b] : PIR_INVALID_ID;
+        if (lidx != PIR_INVALID_ID) {
+            const PirLoop *lp = &sctx.li.loops.data[lidx];
+            if (gvn_snap_loop_eligible(&sctx, lp)) {
+                gvn_snap_run_loop(&sctx, lp, 0u);
+                for (uint32_t bi = 0u; bi < lp->blocks.len; ++bi) {
+                    done[lp->blocks.data[bi]] = true;
+                }
+                continue;
+            }
+            GvnSnapState empty_st;
+            memset(&empty_st, 0, sizeof(empty_st));
+            gvn_snap_eval_block(&sctx, b, &empty_st, true);
+            sctx.exit_states[b] = empty_st;
+            done[b] = true;
+            continue;
+        }
+
+        GvnSnapState bst;
+        if (b == 0u) {
+            memset(&bst, 0, sizeof(bst));
+        } else {
+            (void)gvn_snap_merge_preds(&sctx, b, NULL, &bst);
+        }
+        gvn_snap_eval_block(&sctx, b, &bst, true);
+        sctx.exit_states[b] = bst;
+        done[b] = true;
+    }
+
+    /* Commit stable candidates. */
+    bool changed = false;
+    if (sctx.cands.len > 0u) {
+        uint32_t nvals = fn->values.len;
+        PirValueId *snap_alias = (PirValueId *)malloc(nvals * sizeof(PirValueId));
+        if (!snap_alias) abort();
+        for (uint32_t v = 0u; v < nvals; ++v) snap_alias[v] = PIR_INVALID_ID;
+        bool has_val_alias = false;
+
+        for (uint32_t ci = 0u; ci < sctx.cands.len; ++ci) {
+            const GvnSnapCand *c = &sctx.cands.data[ci];
+            if (c->iid >= fn->insts.len) continue;
+            PirInst *ins = &fn->insts.data[c->iid];
+            if (ins->op != PIR_OP_LOAD || ins->results[0] != c->res) continue;
+
+            if (c->repl.kind == PIR_OPER_VAL) {
+                PirValueId rv = pir_val_alias_resolve(snap_alias, nvals, c->repl.u.val);
+                if (rv == PIR_INVALID_ID || rv == c->res || rv >= nvals ||
+                    !pir_type_eq(fn->values.data[rv].type, c->ty)) {
+                    continue;
+                }
+                ins->op            = PIR_OP_COPY;
+                ins->ty            = c->ty;
+                ins->flags         = PIR_FLAG_NONE;
+                ins->align         = 0u;
+                ins->tbaa          = 0u;
+                ins->imm_u64       = 0u;
+                ins->operand_count = 1u;
+                ins->operands      = pir_alloc_ops(mod, 1u);
+                ins->operands[0]   = pir_op_val(rv, c->ty);
+                snap_alias[c->res] = rv;
+                has_val_alias      = true;
+                changed            = true;
+            } else {
+                pir_init_materialize_inst(mod, ins, c->ty, c->repl);
+                ins->tbaa    = 0u;
+                ins->imm_u64 = 0u;
+                changed      = true;
+            }
+        }
+        if (has_val_alias) {
+            pir_fn_apply_val_alias(fn, snap_alias, nvals);
+        }
+        free(snap_alias);
+    }
+
+    PIR_VEC_FREE(&sctx.cands);
+    if (sctx.has_loops) pir_loops_destroy(&sctx.li);
+    free(sctx.hdr_loop);
+    free(sctx.exit_states);
+    free(own_non_cap);
+    return changed;
+}
+
 bool pir_opt_gvn_full(PirModule *mod, PirFunction *fn, const PirTargetSpec *target,
                       bool aggressive, bool o3, bool lower_divrem, bool reassoc_ptr64) {
     if (fn->blocks.len == 0u || fn->values.len == 0u) return false;
@@ -20592,6 +22152,11 @@ bool pir_opt_gvn_full(PirModule *mod, PirFunction *fn, const PirTargetSpec *targ
     }
 
     bool changed = ctx.changed;
+    if (aggressive && target &&
+        gvn_snapshot_load_elim(mod, fn, target, &cfg, &dom,
+                               ctx.non_cap, ctx.non_cap_cap, ctx.changed)) {
+        changed = true;
+    }
     if (aggressive && gvn_cse_fast_fdiv(mod, fn)) {
         changed = true;
     }

@@ -1315,6 +1315,7 @@ typedef struct {
     MPReg      assigned;
     bool       spilled;
     bool       cold_split; /* Allocated caller-saved reg; saved/reloaded around cold calls */
+    bool       gap_split;  /* Outer vreg carved across live-through natural loop(s) */
     bool       is_global;  /* Live across block boundary or participates in MI_PCOPY */
     bool       crosses_call; /* Live across at least one call instruction */
     uint8_t    remat_cost; /* 0 = none, 1 = 1-insn cheap imm, 2 = 2-insn sym/frame addr */
@@ -3083,6 +3084,548 @@ static uint32_t heap_pop(uint32_t *heap, uint32_t *heap_len,
     return top;
 }
 
+/* =========================================================================
+ * Live-Range Gap Splitting Around Live-Through Natural Loops
+ * =========================================================================
+ * Discovers clean single-entry contiguous natural loops L (single clean
+ * preheader, dedicated outside exits, no unwind/switch-table ambiguity) so
+ * Pass 2.5 in run_linear_scan_class can carve L out of a live-through outer
+ * vreg u, freeing u's physical register p for hotter inner-loop vregs while
+ * emitting a single spill store in L's preheader and reloads at live exits. */
+
+enum {
+    MAX_GAP_LOOPS  = 32,
+    MAX_GAP_SPLITS = 32
+};
+
+typedef struct {
+    uint32_t  hdr;
+    uint32_t  pre_blk;
+    uint32_t  b_lo;
+    uint32_t  b_hi;
+    uint32_t  start;       /* blk_start[b_lo] */
+    uint32_t  end;         /* blk_end[b_hi] */
+    uint32_t *exits;       /* Dedicated outside exit blocks */
+    uint32_t  nexits;
+    uint32_t  hdr_weight;
+} GapLoop;
+
+typedef struct {
+    MVReg    vreg;
+    MPReg    preg;
+    uint32_t loop_idx;
+    bool     active;
+} GapSplitRec;
+
+typedef struct {
+    GapLoop      loops[MAX_GAP_LOOPS];
+    uint32_t     nloops;
+    uint32_t    *blk_start;       /* [nb] */
+    uint32_t    *blk_end;         /* [nb] */
+    uint32_t    *v_touched_mask;  /* [nv] bit li set if v has any def/use in loop li */
+    uint32_t    *v_pre_pcopy_def; /* [nv] bit li set if v is a dst in loop li pre_blk MI_PCOPY */
+    uint32_t    *v_gap_mask;      /* [nv] bit li set if v currently has active gap split on loop li */
+    int32_t     *gap_slot;        /* [nv] dedicated/colored spill slot for gap-split vreg, else -1 */
+    GapSplitRec  splits[MAX_GAP_SPLITS];
+    uint32_t     nsplits;
+    MVReg       *pre_vregs;
+    uint32_t    *pre_off;         /* [nb + 1] CSR offsets into pre_vregs */
+    MVReg       *exit_vregs;
+    uint32_t    *exit_off;        /* [nb + 1] CSR offsets into exit_vregs */
+    uint32_t     total_active;
+} GapSplitCtx;
+
+static bool preheader_is_clean(const MFunc *mf, uint32_t prehdr, uint32_t hdr);
+
+static void gap_split_ctx_free(GapSplitCtx *gap) {
+    if (!gap) return;
+    for (uint32_t li = 0u; li < gap->nloops; ++li) {
+        free(gap->loops[li].exits);
+    }
+    free(gap->blk_start);
+    free(gap->blk_end);
+    free(gap->v_touched_mask);
+    free(gap->v_pre_pcopy_def);
+    free(gap->v_gap_mask);
+    free(gap->gap_slot);
+    free(gap->pre_vregs);
+    free(gap->pre_off);
+    free(gap->exit_vregs);
+    free(gap->exit_off);
+    memset(gap, 0, sizeof(*gap));
+}
+
+static bool iv_intersects_range(const LiveInterval *iv, uint32_t rs, uint32_t re) {
+    if (iv->len == 0u || rs >= re) return false;
+    if (iv->ranges[iv->len - 1u].end <= rs || re <= iv->ranges[0].start) return false;
+    for (uint32_t i = 0u; i < iv->len; ++i) {
+        if (iv->ranges[i].start >= re) break;
+        if (iv->ranges[i].end > rs) return true;
+    }
+    return false;
+}
+
+/* Exact intersection test between intervals a and b ignoring any sub-intervals
+ * covered by pairwise-disjoint carved loops in gap_mask. */
+static bool iv_intersects_outside_gaps(const LiveInterval *a, const LiveInterval *b,
+                                       uint32_t gap_mask, const GapLoop *loops) {
+    if (!iv_intersects_fast(a, b)) return false;
+    if (gap_mask == 0u || loops == NULL) return true;
+    uint32_t i = 0u, j = 0u;
+    while (i < a->len && j < b->len) {
+        uint32_t s = a->ranges[i].start > b->ranges[j].start ? a->ranges[i].start : b->ranges[j].start;
+        uint32_t e = a->ranges[i].end   < b->ranges[j].end   ? a->ranges[i].end   : b->ranges[j].end;
+        if (s < e) {
+            uint32_t pos = s;
+            while (pos < e) {
+                uint32_t m = gap_mask;
+                bool covered = false;
+                while (m != 0u) {
+                    uint32_t li = ra_ctz64((uint64_t)m);
+                    m &= m - 1u;
+                    if (loops[li].start <= pos && pos < loops[li].end) {
+                        pos = loops[li].end;
+                        covered = true;
+                        break;
+                    }
+                }
+                if (!covered) return true;
+            }
+        }
+        if (a->ranges[i].end <= b->ranges[j].end) i++;
+        else j++;
+    }
+    return false;
+}
+
+static uint64_t gap_loop_split_cost(const GapSplitCtx *gap,
+                                    const uint32_t *blk_weight,
+                                    const LiveInterval *uiv,
+                                    uint32_t li,
+                                    uint32_t *out_live_exits) {
+    const GapLoop *gl = &gap->loops[li];
+    uint64_t cost = (uint64_t)blk_weight[gl->pre_blk];
+    uint32_t nlive = 0u;
+    for (uint32_t ei = 0u; ei < gl->nexits; ++ei) {
+        uint32_t eb = gl->exits[ei];
+        if (iv_covers_pos(uiv, gap->blk_start[eb])) {
+            uint64_t ew = (uint64_t)blk_weight[eb];
+            cost = (cost <= UINT64_MAX - ew) ? (cost + ew) : UINT64_MAX;
+            nlive++;
+        }
+    }
+    if (out_live_exits) *out_live_exits = nlive;
+    return cost;
+}
+
+static int cmp_gap_loop_cand(const void *pa, const void *pb) {
+    const GapLoop *a = (const GapLoop *)pa;
+    const GapLoop *b = (const GapLoop *)pb;
+    if (a->hdr_weight > b->hdr_weight) return -1;
+    if (a->hdr_weight < b->hdr_weight) return 1;
+    uint32_t sa = a->b_hi - a->b_lo;
+    uint32_t sb = b->b_hi - b->b_lo;
+    if (sa < sb) return -1;
+    if (sa > sb) return 1;
+    if (a->hdr < b->hdr) return -1;
+    if (a->hdr > b->hdr) return 1;
+    return 0;
+}
+
+static void discover_gap_loops(const MFunc *mf, const uint32_t *blk_weight,
+                               GapSplitCtx *gap) {
+    memset(gap, 0, sizeof(*gap));
+    uint32_t nb = mf->blocks.len;
+    uint32_t nv = mf->vregs.len;
+    if (nb < 3u || nb > 512u || nv == 0u ||
+        mf->has_returns_twice_call || mf->has_alloca_dyn ||
+        (mf->pir_fn && (mf->pir_fn->attrs & PIR_FATTR_RETURNS_TWICE) != 0u)) {
+        return;
+    }
+    bool any_loop_bw = false;
+    for (uint32_t b = 0u; b < nb; ++b) {
+        if (blk_weight[b] > 1u) { any_loop_bw = true; break; }
+    }
+    if (!any_loop_bw) return;
+
+    uint32_t *blk_start  = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint32_t *blk_end    = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint8_t  *reach      = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
+    uint8_t  *jtable_tgt = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));
+    uint32_t *tin        = (uint32_t *)calloc((size_t)nb, sizeof(uint32_t));
+    uint32_t *tout       = (uint32_t *)calloc((size_t)nb, sizeof(uint32_t));
+    uint32_t *dfs_blk    = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint32_t *dfs_si     = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint8_t  *in_loop    = (uint8_t *)malloc((size_t)nb * sizeof(uint8_t));
+    uint8_t  *tmp_loop   = (uint8_t *)malloc((size_t)nb * sizeof(uint8_t));
+    uint8_t  *exit_mark  = (uint8_t *)malloc((size_t)nb * sizeof(uint8_t));
+    if (!blk_start || !blk_end || !reach || !jtable_tgt || !tin || !tout ||
+        !dfs_blk || !dfs_si || !in_loop || !tmp_loop || !exit_mark) abort();
+
+    uint32_t cur_pos = 2u;
+    for (uint32_t b = 0u; b < nb; ++b) {
+        blk_start[b] = cur_pos;
+        cur_pos += 2u + mf->blocks.data[b].insts.len * 2u;
+        blk_end[b] = cur_pos;
+    }
+    for (uint32_t ji = 0u; ji < mf->jtables.len; ++ji) {
+        const MJTable *jt = &mf->jtables.data[ji];
+        if (jt->default_blk < nb) jtable_tgt[jt->default_blk] = 1u;
+        for (uint32_t e = 0u; e < jt->num_entries; ++e) {
+            if (jt->targets[e] < nb) jtable_tgt[jt->targets[e]] = 1u;
+        }
+    }
+
+    uint32_t timer  = 0u;
+    uint32_t dfs_sp = 0u;
+    reach[0]        = 1u;
+    tin[0]          = ++timer;
+    dfs_blk[dfs_sp] = 0u;
+    dfs_si[dfs_sp]  = 0u;
+    dfs_sp++;
+    while (dfs_sp > 0u) {
+        uint32_t cur = dfs_blk[dfs_sp - 1u];
+        const MBlock *cblk = &mf->blocks.data[cur];
+        if (dfs_si[dfs_sp - 1u] < cblk->succs.len) {
+            uint32_t s = cblk->succs.data[dfs_si[dfs_sp - 1u]++];
+            if (s < nb && !reach[s]) {
+                reach[s]        = 1u;
+                tin[s]          = ++timer;
+                dfs_blk[dfs_sp] = s;
+                dfs_si[dfs_sp]  = 0u;
+                dfs_sp++;
+            }
+        } else {
+            tout[cur] = timer;
+            dfs_sp--;
+        }
+    }
+    free(dfs_si);
+
+    enum { MAX_GAP_CANDS = 256 };
+    GapLoop *cands = (GapLoop *)calloc((size_t)MAX_GAP_CANDS, sizeof(GapLoop));
+    if (!cands) abort();
+    uint32_t ncands = 0u;
+    uint32_t *bstack = dfs_blk;
+
+    for (uint32_t h = 1u; h < nb && ncands < (uint32_t)MAX_GAP_CANDS; ++h) {
+        if (!reach[h] || jtable_tgt[h]) continue;
+        const MBlock *hblk = &mf->blocks.data[h];
+        if (hblk->preds.len < 2u) continue;
+
+        bool has_dfs_back = false;
+        for (uint32_t pi_h = 0u; pi_h < hblk->preds.len; ++pi_h) {
+            uint32_t bp = hblk->preds.data[pi_h];
+            if (bp < nb && reach[bp] && tin[h] <= tin[bp] && tout[bp] <= tout[h]) {
+                has_dfs_back = true;
+                break;
+            }
+        }
+        if (!has_dfs_back) continue;
+
+        memset(in_loop, 0, nb);
+        bool has_valid = false;
+        for (uint32_t pi_h = 0u; pi_h < hblk->preds.len; ++pi_h) {
+            uint32_t bp = hblk->preds.data[pi_h];
+            if (bp >= nb || !reach[bp] || !(tin[h] <= tin[bp] && tout[bp] <= tout[h])) continue;
+            memset(tmp_loop, 0, nb);
+            tmp_loop[h] = 1u;
+            uint32_t sp = 0u;
+            if (!tmp_loop[bp]) {
+                tmp_loop[bp] = 1u;
+                bstack[sp++] = bp;
+            }
+            bool bad = false;
+            while (sp > 0u) {
+                uint32_t cur = bstack[--sp];
+                const MBlock *cblk = &mf->blocks.data[cur];
+                for (uint32_t pi = 0u; pi < cblk->preds.len; ++pi) {
+                    uint32_t pr = cblk->preds.data[pi];
+                    if (pr >= nb || !reach[pr]) continue;
+                    if (!tmp_loop[pr]) {
+                        if (pr == 0u) { bad = true; break; }
+                        tmp_loop[pr] = 1u;
+                        bstack[sp++] = pr;
+                    }
+                }
+                if (bad) break;
+            }
+            if (!bad) {
+                has_valid = true;
+                for (uint32_t k = 0u; k < nb; ++k) {
+                    if (tmp_loop[k]) in_loop[k] = 1u;
+                }
+            }
+        }
+        if (!has_valid) continue;
+
+        /* Verify strict single-entry, contiguous block span [b_lo, b_hi], and no jtable/fallthrough entry. */
+        bool loop_ok = true;
+        uint32_t b_lo = nb, b_hi = 0u, lcnt = 0u;
+        for (uint32_t k = 0u; k < nb && loop_ok; ++k) {
+            if (!in_loop[k]) continue;
+            if (k < b_lo) b_lo = k;
+            if (k > b_hi) b_hi = k;
+            lcnt++;
+            if (jtable_tgt[k]) { loop_ok = false; break; }
+            if (k != h) {
+                const MBlock *kblk = &mf->blocks.data[k];
+                for (uint32_t pi = 0u; pi < kblk->preds.len; ++pi) {
+                    uint32_t pr = kblk->preds.data[pi];
+                    if (pr >= nb || !in_loop[pr]) { loop_ok = false; break; }
+                }
+                if (loop_ok && k > 0u && !in_loop[k - 1u]) {
+                    const MBlock *prev = &mf->blocks.data[k - 1u];
+                    if (prev->insts.len == 0u ||
+                        !mopcode_is_uncond_term(prev->insts.data[prev->insts.len - 1u].op)) {
+                        loop_ok = false;
+                    }
+                }
+            }
+        }
+        if (!loop_ok || lcnt == 0u || lcnt != (b_hi - b_lo + 1u)) continue;
+
+        /* Verify unique clean preheader outside L with no unwind/invoke calls. */
+        uint32_t pre_blk = MBLOCK_NONE;
+        bool pre_ok = true;
+        for (uint32_t pi_h = 0u; pi_h < hblk->preds.len; ++pi_h) {
+            uint32_t pr = hblk->preds.data[pi_h];
+            if (pr >= nb) { pre_ok = false; break; }
+            if (in_loop[pr]) continue;
+            if (!reach[pr]) { pre_ok = false; break; }
+            if (pre_blk == MBLOCK_NONE) pre_blk = pr;
+            else if (pre_blk != pr) { pre_ok = false; break; }
+        }
+        if (!pre_ok || pre_blk == MBLOCK_NONE || pre_blk == h ||
+            in_loop[pre_blk] || !preheader_is_clean(mf, pre_blk, h)) {
+            continue;
+        }
+        {
+            const MBlock *pblk = &mf->blocks.data[pre_blk];
+            for (uint32_t j = 0u; j < pblk->insts.len; ++j) {
+                if (pblk->insts.data[j].is_call &&
+                    is_cold_split_unsafe_call(&pblk->insts.data[j])) {
+                    pre_ok = false;
+                    break;
+                }
+            }
+        }
+        if (!pre_ok) continue;
+
+        /* Reject loops with unwind/invoke calls or switch-table ambiguity. */
+        for (uint32_t k = b_lo; k <= b_hi && loop_ok; ++k) {
+            const MBlock *kblk = &mf->blocks.data[k];
+            for (uint32_t j = 0u; j < kblk->insts.len; ++j) {
+                const MInst *ins = &kblk->insts.data[j];
+                if ((ins->is_call && is_cold_split_unsafe_call(ins)) ||
+                    mopcode_is_switch_tbl(ins->op)) {
+                    loop_ok = false;
+                    break;
+                }
+                for (uint8_t oi = 0u; oi < ins->op_count; ++oi) {
+                    if (ins->ops[oi].kind == MOP_JTABLE) { loop_ok = false; break; }
+                }
+                if (!loop_ok) break;
+            }
+        }
+        if (!loop_ok) continue;
+
+        /* Collect distinct outside exits and enforce strict dedicated-exit invariant. */
+        memset(exit_mark, 0, nb);
+        uint32_t nexits = 0u;
+        bool ded_exits = true;
+        for (uint32_t k = b_lo; k <= b_hi && ded_exits; ++k) {
+            const MBlock *kblk = &mf->blocks.data[k];
+            for (uint32_t si = 0u; si < kblk->succs.len; ++si) {
+                uint32_t sb = kblk->succs.data[si];
+                if (sb >= nb) { ded_exits = false; break; }
+                if (in_loop[sb] || exit_mark[sb]) continue;
+                exit_mark[sb] = 1u;
+                nexits++;
+                if (sb == 0u || sb == pre_blk || jtable_tgt[sb]) {
+                    ded_exits = false;
+                    break;
+                }
+                const MBlock *eblk = &mf->blocks.data[sb];
+                for (uint32_t epi = 0u; epi < eblk->preds.len; ++epi) {
+                    uint32_t epr = eblk->preds.data[epi];
+                    if (epr >= nb || !in_loop[epr]) { ded_exits = false; break; }
+                }
+                if (ded_exits && sb > 0u && !in_loop[sb - 1u]) {
+                    const MBlock *eprev = &mf->blocks.data[sb - 1u];
+                    if (eprev->insts.len == 0u ||
+                        !mopcode_is_uncond_term(eprev->insts.data[eprev->insts.len - 1u].op)) {
+                        ded_exits = false;
+                        break;
+                    }
+                }
+                if (!ded_exits) break;
+            }
+        }
+        if (!ded_exits || nexits == 0u) continue;
+
+        GapLoop *gl = &cands[ncands++];
+        gl->hdr        = h;
+        gl->pre_blk    = pre_blk;
+        gl->b_lo       = b_lo;
+        gl->b_hi       = b_hi;
+        gl->start      = blk_start[b_lo];
+        gl->end        = blk_end[b_hi];
+        gl->hdr_weight = blk_weight[h];
+        gl->exits      = (uint32_t *)malloc((size_t)nexits * sizeof(uint32_t));
+        if (!gl->exits) abort();
+        uint32_t ei = 0u;
+        for (uint32_t k = 0u; k < nb; ++k) {
+            if (exit_mark[k]) gl->exits[ei++] = k;
+        }
+        gl->nexits = ei;
+    }
+
+    free(exit_mark);
+    free(tmp_loop);
+    free(in_loop);
+    free(dfs_blk);
+    free(tout);
+    free(tin);
+    free(jtable_tgt);
+    free(reach);
+
+    if (ncands == 0u) {
+        free(cands);
+        free(blk_start);
+        free(blk_end);
+        return;
+    }
+    if (ncands > (uint32_t)MAX_GAP_LOOPS) {
+        qsort(cands, ncands, sizeof(GapLoop), cmp_gap_loop_cand);
+        for (uint32_t ci = (uint32_t)MAX_GAP_LOOPS; ci < ncands; ++ci) {
+            free(cands[ci].exits);
+        }
+        ncands = (uint32_t)MAX_GAP_LOOPS;
+    }
+    for (uint32_t li = 0u; li < ncands; ++li) {
+        gap->loops[li] = cands[li];
+    }
+    gap->nloops    = ncands;
+    gap->blk_start = blk_start;
+    gap->blk_end   = blk_end;
+    free(cands);
+
+    gap->v_touched_mask  = (uint32_t *)calloc((size_t)nv + 1u, sizeof(uint32_t));
+    gap->v_pre_pcopy_def = (uint32_t *)calloc((size_t)nv + 1u, sizeof(uint32_t));
+    gap->v_gap_mask      = (uint32_t *)calloc((size_t)nv + 1u, sizeof(uint32_t));
+    gap->gap_slot        = (int32_t *)malloc(((size_t)nv + 1u) * sizeof(int32_t));
+    if (!gap->v_touched_mask || !gap->v_pre_pcopy_def ||
+        !gap->v_gap_mask || !gap->gap_slot) abort();
+    for (uint32_t v = 0u; v <= nv; ++v) gap->gap_slot[v] = -1;
+
+    /* Precompute exact per-loop vreg touch masks (all defs/uses including backedge MI_PCOPY)
+     * and preheader MI_PCOPY def masks so Pass 2.5 checks live-through gaps in O(1). */
+    for (uint32_t li = 0u; li < gap->nloops; ++li) {
+        const GapLoop *gl = &gap->loops[li];
+        uint32_t lbit = UINT32_C(1) << li;
+        for (uint32_t b = gl->b_lo; b <= gl->b_hi; ++b) {
+            const MBlock *blk = &mf->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                const MInst *ins = &blk->insts.data[j];
+                if (ins->op == MI_PCOPY) {
+                    const MPCopyBundle *pc = &mf->pcopies.data[ins->aux_id];
+                    for (uint32_t k = 0u; k < pc->count; ++k) {
+                        if (pc->entries[k].dst < nv) {
+                            gap->v_touched_mask[pc->entries[k].dst] |= lbit;
+                        }
+                        if (!pc->entries[k].src_is_imm && pc->entries[k].src < nv) {
+                            gap->v_touched_mask[pc->entries[k].src] |= lbit;
+                        }
+                    }
+                    continue;
+                }
+                for (uint8_t k = 0u; k < ins->op_count; ++k) {
+                    if (ins->ops[k].kind == MOP_VREG && ins->ops[k].u.vreg < nv) {
+                        gap->v_touched_mask[ins->ops[k].u.vreg] |= lbit;
+                    }
+                }
+            }
+        }
+        const MBlock *pblk = &mf->blocks.data[gl->pre_blk];
+        for (uint32_t j = 0u; j < pblk->insts.len; ++j) {
+            const MInst *ins = &pblk->insts.data[j];
+            if (ins->op != MI_PCOPY) continue;
+            const MPCopyBundle *pc = &mf->pcopies.data[ins->aux_id];
+            for (uint32_t k = 0u; k < pc->count; ++k) {
+                if (pc->entries[k].dst < nv) {
+                    gap->v_pre_pcopy_def[pc->entries[k].dst] |= lbit;
+                }
+            }
+        }
+    }
+}
+
+static void gap_split_build_plan(const MFunc *mf, const LiveInterval *v_ivs,
+                                 GapSplitCtx *gap) {
+    if (!gap || gap->nloops == 0u || gap->nsplits == 0u) return;
+    uint32_t nb = mf->blocks.len;
+    uint32_t active_cnt = 0u;
+    for (uint32_t si = 0u; si < gap->nsplits; ++si) {
+        const GapSplitRec *rec = &gap->splits[si];
+        if (!rec->active) continue;
+        MVReg u = rec->vreg;
+        if (mf->vregs.data[u].assigned_preg != rec->preg || gap->gap_slot[u] < 0) continue;
+        active_cnt++;
+    }
+    if (active_cnt == 0u) return;
+
+    gap->pre_off  = (uint32_t *)calloc((size_t)nb + 1u, sizeof(uint32_t));
+    gap->exit_off = (uint32_t *)calloc((size_t)nb + 1u, sizeof(uint32_t));
+    if (!gap->pre_off || !gap->exit_off) abort();
+
+    for (uint32_t si = 0u; si < gap->nsplits; ++si) {
+        const GapSplitRec *rec = &gap->splits[si];
+        if (!rec->active) continue;
+        MVReg u = rec->vreg;
+        if (mf->vregs.data[u].assigned_preg != rec->preg || gap->gap_slot[u] < 0) continue;
+        const GapLoop *gl = &gap->loops[rec->loop_idx];
+        gap->pre_off[gl->pre_blk + 1u]++;
+        for (uint32_t ei = 0u; ei < gl->nexits; ++ei) {
+            uint32_t eb = gl->exits[ei];
+            if (iv_covers_pos(&v_ivs[u], gap->blk_start[eb])) {
+                gap->exit_off[eb + 1u]++;
+            }
+        }
+    }
+    for (uint32_t b = 0u; b < nb; ++b) {
+        gap->pre_off[b + 1u]  += gap->pre_off[b];
+        gap->exit_off[b + 1u] += gap->exit_off[b];
+    }
+    uint32_t total_pre  = gap->pre_off[nb];
+    uint32_t total_exit = gap->exit_off[nb];
+    gap->pre_vregs  = (MVReg *)malloc(((size_t)total_pre + 1u) * sizeof(MVReg));
+    gap->exit_vregs = (MVReg *)malloc(((size_t)total_exit + 1u) * sizeof(MVReg));
+    uint32_t *pre_cur  = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    uint32_t *exit_cur = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+    if (!gap->pre_vregs || !gap->exit_vregs || !pre_cur || !exit_cur) abort();
+    memcpy(pre_cur,  gap->pre_off,  (size_t)nb * sizeof(uint32_t));
+    memcpy(exit_cur, gap->exit_off, (size_t)nb * sizeof(uint32_t));
+
+    for (uint32_t si = 0u; si < gap->nsplits; ++si) {
+        const GapSplitRec *rec = &gap->splits[si];
+        if (!rec->active) continue;
+        MVReg u = rec->vreg;
+        if (mf->vregs.data[u].assigned_preg != rec->preg || gap->gap_slot[u] < 0) continue;
+        const GapLoop *gl = &gap->loops[rec->loop_idx];
+        gap->pre_vregs[pre_cur[gl->pre_blk]++] = u;
+        for (uint32_t ei = 0u; ei < gl->nexits; ++ei) {
+            uint32_t eb = gl->exits[ei];
+            if (iv_covers_pos(&v_ivs[u], gap->blk_start[eb])) {
+                gap->exit_vregs[exit_cur[eb]++] = u;
+            }
+        }
+    }
+    free(pre_cur);
+    free(exit_cur);
+    gap->total_active = active_cnt;
+}
+
 /* Flat sorted per-physical-register interval list for cache-friendly exact hole reuse. */
 typedef struct {
     uint32_t start;
@@ -3154,7 +3697,9 @@ static void reg_list_remove_v(RegList *rl, uint32_t start, uint32_t v) {
 
 static bool reg_list_clashes_except(const RegList *rl, const LiveInterval *v_ivs,
                                     const LiveInterval *cur,
-                                    uint32_t cur_s, uint32_t cur_e, uint32_t skip_v) {
+                                    uint32_t cur_s, uint32_t cur_e, uint32_t skip_v,
+                                    const uint32_t *v_gap_mask,
+                                    const GapLoop *gap_loops) {
     if (rl->len == 0u || cur_s >= rl->max_end || cur_e <= rl->data[0].start) {
         return false;
     }
@@ -3162,7 +3707,8 @@ static bool reg_list_clashes_except(const RegList *rl, const LiveInterval *v_ivs
         const RegEntry *e = &rl->data[idx];
         if (e->start >= cur_e) break;
         if (e->end <= cur_s || e->v == skip_v) continue;
-        if (iv_intersects_fast(cur, &v_ivs[e->v])) return true;
+        uint32_t gm = v_gap_mask ? v_gap_mask[e->v] : 0u;
+        if (iv_intersects_outside_gaps(cur, &v_ivs[e->v], gm, gap_loops)) return true;
     }
     return false;
 }
@@ -3228,7 +3774,8 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
                                   const LiveInterval *fixed_ivs,
                                   const LiveInterval *explicit_fixed_ivs,
                                   const LiveInterval *call_iv,
-                                  const ColdCallCtx *cold) {
+                                  const ColdCallCtx *cold,
+                                  GapSplitCtx *gap_ctx) {
     const MPReg *pool     = (rc == MREG_CLASS_GP) ? desc->gp_pool : desc->fp_pool;
     uint32_t     pool_len = (rc == MREG_CLASS_GP) ? desc->gp_pool_len : desc->fp_pool_len;
     if (pool_len == 0u) return;
@@ -3236,6 +3783,10 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
     uint32_t nv = mf->vregs.len;
     bool use_cold = (cold != NULL && cold->enabled && explicit_fixed_ivs != NULL);
     bool split_gp_prio = (rc == MREG_CLASS_GP && desc->spill_gp_regs_len > 0u);
+    const uint32_t *v_gap_mask = (gap_ctx != NULL && gap_ctx->nloops > 0u)
+                                 ? gap_ctx->v_gap_mask : NULL;
+    const GapLoop  *gap_loops  = (gap_ctx != NULL && gap_ctx->nloops > 0u)
+                                 ? gap_ctx->loops : NULL;
 
     uint64_t pool_mask = 0u;
     uint8_t  preg_to_idx[64];
@@ -3505,11 +4056,13 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
                     fixed_clash[pi] = 1u;
                     continue;
                 }
-                if (reg_list_clashes_except(&reg_lists[p2], v_ivs, cur, cur_s, cur_e, UINT32_MAX)) {
+                if (reg_list_clashes_except(&reg_lists[p2], v_ivs, cur, cur_s, cur_e,
+                                            UINT32_MAX, v_gap_mask, gap_loops)) {
                     continue;
                 }
             }
-            if (reg_list_clashes_except(&reg_lists[p], v_ivs, cur, cur_s, cur_e, UINT32_MAX)) {
+            if (reg_list_clashes_except(&reg_lists[p], v_ivs, cur, cur_s, cur_e,
+                                        UINT32_MAX, v_gap_mask, gap_loops)) {
                 continue;
             }
             free_mask_arr[pi] = 1u;
@@ -3629,7 +4182,8 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
                 }
                 if (iv_intersects_fast(cur, &explicit_fixed_ivs[p])) continue;
                 explicit_clash[pi] = 0u;
-                if (reg_list_clashes_except(&reg_lists[p], v_ivs, cur, cur_s, cur_e, UINT32_MAX)) {
+                if (reg_list_clashes_except(&reg_lists[p], v_ivs, cur, cur_s, cur_e,
+                                            UINT32_MAX, v_gap_mask, gap_loops)) {
                     continue;
                 }
                 uint64_t hsc = any_hint ? hint_sc[p] : UINT64_C(0);
@@ -3648,6 +4202,180 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
                 cur->cold_split = true;
                 reg_list_insert(&reg_lists[cold_p], cur_s, cur_e, cur_v);
                 continue;
+            }
+        }
+
+        /* Pass 2.5: Live-range gap splitting around live-through natural loops.
+         * If cur is a hot loop-local interval whose clashing occupants on p are all
+         * live-through outer vregs with zero defs/uses inside enclosing clean loop(s),
+         * carve those loops out of the outer vregs (spill at preheader, reload at live
+         * exits) and assign p to cur without evicting or spilling either value. */
+        if (gap_ctx != NULL && gap_ctx->nloops > 0u &&
+            !cur_m2 && !cur_is_remat && cur->spill_weight > UINT64_C(2)) {
+            bool cur_hits_loop = false;
+            for (uint32_t gli = 0u; gli < gap_ctx->nloops; ++gli) {
+                if (cur_s < gap_ctx->loops[gli].end && cur_e > gap_ctx->loops[gli].start) {
+                    cur_hits_loop = true;
+                    break;
+                }
+            }
+            uint32_t cur_active_splits = 0u;
+            if (cur_hits_loop) {
+                for (uint32_t si = 0u; si < gap_ctx->nsplits; ++si) {
+                    if (gap_ctx->splits[si].active) cur_active_splits++;
+                }
+            }
+            if (cur_hits_loop && cur_active_splits < (uint32_t)MAX_GAP_SPLITS) {
+                MPReg    best_gs_p      = MREG_NONE;
+                uint64_t best_gs_gain   = 0u;
+                uint64_t best_gs_hsc    = 0u;
+                bool     best_gs_caller = false;
+                uint32_t best_gs_n      = 0u;
+                uint32_t best_gs_u[4];
+                uint32_t best_gs_li[4];
+
+                for (uint32_t pi = 0u; pi < pool_len; ++pi) {
+                    MPReg p = pool[pi];
+                    if (p >= 64u || fixed_clash[pi]) continue;
+                    const RegList *rl = &reg_lists[p];
+                    if (rl->len == 0u || cur_s >= rl->max_end || cur_e <= rl->data[0].start) {
+                        continue;
+                    }
+                    bool p_is_caller = (pi < cs_prefix);
+                    bool p_is_opened = p_is_caller || (rl->len > 0u) || (fixed_ivs[p].len > 0u);
+
+                    uint32_t cand_u[4];
+                    uint32_t cand_li[4];
+                    uint32_t cand_n = 0u;
+                    uint64_t split_cost = 0u;
+                    bool     gs_ok = true;
+
+                    for (uint32_t idx = 0u; idx < rl->len; ++idx) {
+                        const RegEntry *e = &rl->data[idx];
+                        if (e->start >= cur_e) break;
+                        if (e->end <= cur_s) continue;
+                        uint32_t u = e->v;
+                        uint32_t u_gm = gap_ctx->v_gap_mask[u];
+                        if (!iv_intersects_outside_gaps(cur, &v_ivs[u], u_gm, gap_loops)) {
+                            continue;
+                        }
+                        if (cand_n >= 4u ||
+                            mf->vregs.data[u].fixed_preg != MREG_NONE ||
+                            v_ivs[u].cold_split ||
+                            v_ivs[u].is_remat_const || v_ivs[u].remat_cost > 0u ||
+                            (rvv_m2_class && v_ivs[u].byte_size == 32u)) {
+                            gs_ok = false;
+                            break;
+                        }
+                        uint32_t best_u_li   = UINT32_MAX;
+                        uint64_t best_u_cost = UINT64_MAX;
+                        uint32_t best_u_span = 0u;
+                        for (uint32_t li = 0u; li < gap_ctx->nloops; ++li) {
+                            const GapLoop *gl = &gap_ctx->loops[li];
+                            if (cur_s >= gl->end || cur_e <= gl->start) continue;
+                            uint32_t lbit = UINT32_C(1) << li;
+                            if ((gap_ctx->v_touched_mask[u] & lbit) != 0u) continue;
+                            if ((gap_ctx->v_pre_pcopy_def[u] & lbit) != 0u) continue;
+                            if (!iv_covers_pos(&v_ivs[u], gap_ctx->blk_start[gl->hdr])) continue;
+                            bool ov_existing = false;
+                            uint32_t em = u_gm;
+                            while (em != 0u) {
+                                uint32_t eli = ra_ctz64((uint64_t)em);
+                                em &= em - 1u;
+                                if (gap_ctx->loops[eli].b_lo <= gl->b_hi &&
+                                    gl->b_lo <= gap_ctx->loops[eli].b_hi) {
+                                    ov_existing = true;
+                                    break;
+                                }
+                            }
+                            if (ov_existing) continue;
+                            bool dup_li = false;
+                            for (uint32_t pk = 0u; pk < cand_n; ++pk) {
+                                if (cand_li[pk] == li) { dup_li = true; break; }
+                            }
+                            if (dup_li) continue;
+                            if (iv_intersects_outside_gaps(cur, &v_ivs[u], u_gm | lbit, gap_loops)) {
+                                continue;
+                            }
+                            uint32_t nlive_ex = 0u;
+                            uint64_t u_cost = gap_loop_split_cost(gap_ctx, blk_weight,
+                                                                  &v_ivs[u], li, &nlive_ex);
+                            if (nlive_ex == 0u) continue;
+                            uint32_t span = gl->end - gl->start;
+                            if (best_u_li == UINT32_MAX ||
+                                u_cost < best_u_cost ||
+                                (u_cost == best_u_cost && span > best_u_span)) {
+                                best_u_li   = li;
+                                best_u_cost = u_cost;
+                                best_u_span = span;
+                            }
+                        }
+                        if (best_u_li == UINT32_MAX) {
+                            gs_ok = false;
+                            break;
+                        }
+                        if (best_u_cost > UINT64_MAX - split_cost) {
+                            gs_ok = false;
+                            break;
+                        }
+                        split_cost += best_u_cost;
+                        cand_u[cand_n]  = u;
+                        cand_li[cand_n] = best_u_li;
+                        cand_n++;
+                    }
+                    if (!gs_ok || cand_n == 0u) continue;
+                    if (cur_active_splits + cand_n > (uint32_t)MAX_GAP_SPLITS) continue;
+                    if (split_cost > (UINT64_MAX >> 2u)) continue;
+                    uint64_t thresh = split_cost * UINT64_C(2) + (p_is_opened ? UINT64_C(0) : UINT64_C(4));
+                    if (cur->spill_weight <= thresh) continue;
+                    uint64_t gain = cur->spill_weight - split_cost * UINT64_C(2);
+                    uint64_t hsc  = any_hint ? hint_sc[p] : UINT64_C(0);
+                    if (best_gs_p == MREG_NONE ||
+                        gain > best_gs_gain ||
+                        (gain == best_gs_gain && hsc > best_gs_hsc) ||
+                        (gain == best_gs_gain && hsc == best_gs_hsc &&
+                         p_is_caller && !best_gs_caller) ||
+                        (gain == best_gs_gain && hsc == best_gs_hsc &&
+                         p_is_caller == best_gs_caller && cand_n < best_gs_n)) {
+                        best_gs_p      = p;
+                        best_gs_gain   = gain;
+                        best_gs_hsc    = hsc;
+                        best_gs_caller = p_is_caller;
+                        best_gs_n      = cand_n;
+                        for (uint32_t ck = 0u; ck < cand_n; ++ck) {
+                            best_gs_u[ck]  = cand_u[ck];
+                            best_gs_li[ck] = cand_li[ck];
+                        }
+                    }
+                }
+
+                if (best_gs_p != MREG_NONE) {
+                    for (uint32_t ck = 0u; ck < best_gs_n; ++ck) {
+                        uint32_t dst_si = UINT32_MAX;
+                        for (uint32_t si = 0u; si < gap_ctx->nsplits; ++si) {
+                            if (!gap_ctx->splits[si].active) { dst_si = si; break; }
+                        }
+                        if (dst_si == UINT32_MAX && gap_ctx->nsplits < (uint32_t)MAX_GAP_SPLITS) {
+                            dst_si = gap_ctx->nsplits++;
+                        }
+                        if (dst_si != UINT32_MAX) {
+                            gap_ctx->splits[dst_si].vreg     = best_gs_u[ck];
+                            gap_ctx->splits[dst_si].preg     = best_gs_p;
+                            gap_ctx->splits[dst_si].loop_idx = best_gs_li[ck];
+                            gap_ctx->splits[dst_si].active   = true;
+                            gap_ctx->v_gap_mask[best_gs_u[ck]] |= (UINT32_C(1) << best_gs_li[ck]);
+                        }
+                    }
+                    cur->assigned   = best_gs_p;
+                    cur->spilled    = false;
+                    cur->cold_split = false;
+                    reg_list_insert(&reg_lists[best_gs_p], cur_s, cur_e, cur_v);
+                    if (!cur->is_global) {
+                        last_local_p2 = last_local_p1;
+                        last_local_p1 = best_gs_p;
+                    }
+                    continue;
+                }
             }
         }
 
@@ -3693,7 +4421,8 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
                         if (e->start >= cur_e) break;
                         if (e->end <= cur_s) continue;
                         uint32_t u = e->v;
-                        if (!iv_intersects_fast(cur, &v_ivs[u])) continue;
+                        uint32_t u_gm = v_gap_mask ? v_gap_mask[u] : 0u;
+                        if (!iv_intersects_outside_gaps(cur, &v_ivs[u], u_gm, gap_loops)) continue;
                         if ((rvv_m2_class && v_ivs[u].byte_size == 32u) || evict_cnt[u] >= 8u) {
                             ok = false;
                             break;
@@ -3814,8 +4543,18 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
             uint32_t new_max_end = 0u;
             for (uint32_t idx = 0u; idx < rl->len; ++idx) {
                 RegEntry e = rl->data[idx];
-                if (e.start < cur_e && e.end > cur_s && iv_intersects_fast(cur, &v_ivs[e.v])) {
+                uint32_t e_gm = v_gap_mask ? v_gap_mask[e.v] : 0u;
+                if (e.start < cur_e && e.end > cur_s &&
+                    iv_intersects_outside_gaps(cur, &v_ivs[e.v], e_gm, gap_loops)) {
                     uint32_t u = e.v;
+                    if (v_gap_mask != NULL && gap_ctx->v_gap_mask[u] != 0u) {
+                        gap_ctx->v_gap_mask[u] = 0u;
+                        for (uint32_t si = 0u; si < gap_ctx->nsplits; ++si) {
+                            if (gap_ctx->splits[si].active && gap_ctx->splits[si].vreg == u) {
+                                gap_ctx->splits[si].active = false;
+                            }
+                        }
+                    }
                     v_ivs[u].assigned   = MREG_NONE;
                     v_ivs[u].spilled    = false;
                     v_ivs[u].cold_split = false;
@@ -3852,6 +4591,7 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
         for (uint32_t oi = 0u; oi < norder; ++oi) {
             uint32_t v = order[oi];
             if (v_ivs[v].assigned == MREG_NONE || v_ivs[v].cold_split) continue;
+            if (v_gap_mask != NULL && v_gap_mask[v] != 0u) continue;
             if (rvv_m2_class && v_ivs[v].byte_size == 32u) continue;
             uint32_t mw = (mf->vregs.data[v].hint_preg != MREG_NONE) ? 1u : 0u;
             for (uint8_t hi = 0u; hi < hints[v].count; ++hi) {
@@ -3943,8 +4683,9 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
                             const RegEntry *e = &crl->data[idx];
                             if (e->start >= ve) break;
                             if (e->end <= vs) continue;
-                            if (!iv_intersects_fast(viv, &v_ivs[e->v])) continue;
-                            if (ncl >= 3u || v_ivs[e->v].cold_split ||
+                            uint32_t egm = v_gap_mask ? v_gap_mask[e->v] : 0u;
+                            if (!iv_intersects_outside_gaps(viv, &v_ivs[e->v], egm, gap_loops)) continue;
+                            if (ncl >= 3u || v_ivs[e->v].cold_split || egm != 0u ||
                                 (rvv_m2_class && v_ivs[e->v].byte_size == 32u) ||
                                 mf->vregs.data[e->v].fixed_preg != MREG_NONE) {
                                 too_many = true;
@@ -3993,7 +4734,8 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
                             if (iv_intersects_fast(uiv, &fixed_ivs[ap])) continue;
                             if (u_call_wide && is_callee_saved_fp(desc, ap)) continue;
                             uint32_t skip = (ap == cur_p) ? v : UINT32_MAX;
-                            if (reg_list_clashes_except(&reg_lists[ap], v_ivs, uiv, us, ue, skip)) {
+                            if (reg_list_clashes_except(&reg_lists[ap], v_ivs, uiv, us, ue, skip,
+                                                        v_gap_mask, gap_loops)) {
                                 continue;
                             }
                             bool prev_clash = false;
@@ -4075,6 +4817,7 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
                 uint32_t u = reg_lists[p_cs].data[ki].v;
                 const LiveInterval *uiv = &v_ivs[u];
                 if (uiv->cold_split || mf->vregs.data[u].fixed_preg != MREG_NONE ||
+                    (v_gap_mask != NULL && v_gap_mask[u] != 0u) ||
                     (rvv_m2_class && uiv->byte_size == 32u)) {
                     all_movable = false;
                     break;
@@ -4094,7 +4837,8 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
                     const LiveInterval *uiv = &v_ivs[u];
                     if (iv_intersects_fast(uiv, &fixed_ivs[ap]) ||
                         reg_list_clashes_except(&reg_lists[ap], v_ivs, uiv,
-                                                uiv->start_pos, uiv->end_pos, UINT32_MAX)) {
+                                                uiv->start_pos, uiv->end_pos, UINT32_MAX,
+                                                v_gap_mask, gap_loops)) {
                         fits = false;
                         break;
                     }
@@ -4156,7 +4900,8 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
                     }
                     if (iv_intersects_fast(uiv, &fixed_ivs[ap])) continue;
                     if (u_call_wide && is_callee_saved_fp(desc, ap)) continue;
-                    if (reg_list_clashes_except(&reg_lists[ap], v_ivs, uiv, us, ue, UINT32_MAX)) {
+                    if (reg_list_clashes_except(&reg_lists[ap], v_ivs, uiv, us, ue, UINT32_MAX,
+                                                v_gap_mask, gap_loops)) {
                         continue;
                     }
                     bool prev_clash = false;
@@ -4264,12 +5009,14 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
                         if (iv_intersects_fast(siv, &fixed_ivs[p2]) ||
                             (sc_call_wide && is_callee_saved_fp(desc, p2)) ||
                             reg_list_clashes_except(&reg_lists[p2], v_ivs, siv,
-                                                    sc_s, sc_e, UINT32_MAX)) {
+                                                    sc_s, sc_e, UINT32_MAX,
+                                                    v_gap_mask, gap_loops)) {
                             continue;
                         }
                     }
                     if (reg_list_clashes_except(&reg_lists[p], v_ivs, siv,
-                                                sc_s, sc_e, UINT32_MAX)) {
+                                                sc_s, sc_e, UINT32_MAX,
+                                                v_gap_mask, gap_loops)) {
                         continue;
                     }
 
@@ -4327,6 +5074,40 @@ static void run_linear_scan_class(MFunc *mf, const ArchRegDesc *desc, MRegClass 
                 }
             }
             free(sc_list);
+        }
+    }
+
+    /* Prune any gap splits whose carved loop window ended up unused on p
+     * (e.g. if the inner-loop beneficiary was later evicted or recolored away),
+     * and propagate active gap_split flags onto LiveInterval. */
+    if (gap_ctx != NULL && gap_ctx->nloops > 0u) {
+        for (uint32_t si = 0u; si < gap_ctx->nsplits; ++si) {
+            GapSplitRec *rec = &gap_ctx->splits[si];
+            if (!rec->active || mf->vregs.data[rec->vreg].rclass != rc) continue;
+            MVReg u = rec->vreg;
+            MPReg p = rec->preg;
+            const GapLoop *gl = &gap_ctx->loops[rec->loop_idx];
+            bool used_in_gap = false;
+            if (v_ivs[u].assigned == p && !v_ivs[u].spilled && p < 64u) {
+                const RegList *rl = &reg_lists[p];
+                for (uint32_t idx = 0u; idx < rl->len; ++idx) {
+                    const RegEntry *e = &rl->data[idx];
+                    if (e->start >= gl->end) break;
+                    if (e->end <= gl->start || e->v == u) continue;
+                    if (iv_intersects_range(&v_ivs[e->v], gl->start, gl->end)) {
+                        used_in_gap = true;
+                        break;
+                    }
+                }
+            }
+            if (!used_in_gap) {
+                rec->active = false;
+                gap_ctx->v_gap_mask[u] &= ~(UINT32_C(1) << rec->loop_idx);
+            }
+        }
+        for (uint32_t oi = 0u; oi < norder; ++oi) {
+            uint32_t v = order[oi];
+            v_ivs[v].gap_split = (gap_ctx->v_gap_mask[v] != 0u);
         }
     }
 
@@ -6113,12 +6894,12 @@ static void run_loop_spill_promotion(MFunc *mf, const ArchRegDesc *desc,
                     continue;
                 }
                 if (reg_list_clashes_except(&alloc_reg_lists[p], v_ivs, &L->loop_iv,
-                                            loop_s, loop_e, UINT32_MAX)) {
+                                            loop_s, loop_e, UINT32_MAX, NULL, NULL)) {
                     continue;
                 }
                 if (c->need_pre_reload &&
                     reg_list_clashes_except(&alloc_reg_lists[p], v_ivs, &pre_iv,
-                                            pre_rng.start, pre_rng.end, UINT32_MAX)) {
+                                            pre_rng.start, pre_rng.end, UINT32_MAX, NULL, NULL)) {
                     continue;
                 }
                 if (iv_intersects_fast(&L->loop_iv, &promo_claimed_iv[p])) continue;
@@ -6143,7 +6924,7 @@ static void run_loop_spill_promotion(MFunc *mf, const ArchRegDesc *desc,
                              !t2_packed_f32 && p >= 32u && p < 48u &&
                              iv_intersects_fast(&ex_iv, &fixed_ivs[p + 16u])) ||
                             reg_list_clashes_except(&alloc_reg_lists[p], v_ivs, &ex_iv,
-                                                    ex_rng.start, ex_rng.end, UINT32_MAX) ||
+                                                    ex_rng.start, ex_rng.end, UINT32_MAX, NULL, NULL) ||
                             iv_intersects_fast(&ex_iv, &promo_claimed_iv[p])) {
                             exit_clash = true;
                             break;
@@ -6459,6 +7240,7 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                            const uint8_t *elide_def,
                            const MPReg *spill_preg,
                            const ColdCallCtx *cold,
+                           const GapSplitCtx *gap,
                            const LoopPromoPlan *promo, PirDiag *diag) {
     const MPReg *GP_SCRATCH = desc->gp_scratch;
     const MPReg *FP_SCRATCH = desc->fp_scratch;
@@ -6572,8 +7354,12 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
         uint32_t p_hi    = (promo && promo->total_promos > 0u) ? promo->blk_off[b + 1u] : 0u;
         uint32_t pre_lo  = (promo && promo->total_promos > 0u) ? promo->pre_off[b] : 0u;
         uint32_t pre_hi  = (promo && promo->total_promos > 0u) ? promo->pre_off[b + 1u] : 0u;
-        uint32_t exit_lo = (promo && promo->total_promos > 0u && promo->exit_off) ? promo->exit_off[b] : 0u;
-        uint32_t exit_hi = (promo && promo->total_promos > 0u && promo->exit_off) ? promo->exit_off[b + 1u] : 0u;
+        uint32_t exit_lo     = (promo && promo->total_promos > 0u && promo->exit_off) ? promo->exit_off[b] : 0u;
+        uint32_t exit_hi     = (promo && promo->total_promos > 0u && promo->exit_off) ? promo->exit_off[b + 1u] : 0u;
+        uint32_t gap_pre_lo  = (gap && gap->total_active > 0u && gap->pre_off)  ? gap->pre_off[b]      : 0u;
+        uint32_t gap_pre_hi  = (gap && gap->total_active > 0u && gap->pre_off)  ? gap->pre_off[b + 1u] : 0u;
+        uint32_t gap_exit_lo = (gap && gap->total_active > 0u && gap->exit_off) ? gap->exit_off[b]     : 0u;
+        uint32_t gap_exit_hi = (gap && gap->total_active > 0u && gap->exit_off) ? gap->exit_off[b + 1u] : 0u;
         for (uint32_t pi = p_lo; pi < p_hi; ++pi) {
             mf->vregs.data[promo->blk_entries[pi].vreg].assigned_preg = promo->blk_entries[pi].preg;
         }
@@ -6585,9 +7371,22 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                                  exit_loc);
             }
         }
+        if (gap_exit_lo < gap_exit_hi) {
+            uint32_t gex_loc = (blk->insts.len > 0u) ? blk->insts.data[0].loc_idx : 0u;
+            for (uint32_t gi = gap_exit_lo; gi < gap_exit_hi; ++gi) {
+                MVReg gv = gap->exit_vregs[gi];
+                const MVRegInfo *gvi = &mf->vregs.data[gv];
+                uint8_t gw = (gvi->rclass == MREG_CLASS_GP)
+                             ? vreg_spill_bytes(desc, gvi) : gvi->byte_size;
+                PIR_VEC_PUSH(&out, minst_make_2(MI_LOAD_SLOT, gw, gex_loc,
+                    mop_preg_def(gvi->assigned_preg),
+                    mop_slot((uint32_t)gap->gap_slot[gv])));
+            }
+        }
         int32_t  gp_sc_slot[3]  = { -1, -1, -1 };
         uint8_t  gp_sc_width[3] = { 0u, 0u, 0u };
         if ((allow_pred_gp_scratch_sc || allow_pred_a64_x15_sc) &&
+            exit_lo == exit_hi && gap_exit_lo == gap_exit_hi &&
             blk_sc_out && pred_cnt[b] == 1u &&
             sole_pred[b] < b && blk_sc_out_ok[sole_pred[b]]) {
             uint32_t sp_b = sole_pred[b];
@@ -6607,7 +7406,7 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
         uint32_t gp_sc_synced   = 0u;
         uint32_t reload_insert_idx = UINT32_MAX;
         uint32_t reload_loc        = 0u;
-        if (pre_lo < pre_hi) {
+        if (pre_lo < pre_hi || gap_pre_lo < gap_pre_hi) {
             if (blk->insts.len > 0u) {
                 reload_loc = blk->insts.data[blk->insts.len - 1u].loc_idx;
                 reload_insert_idx = mopcode_is_uncond_jmp(blk->insts.data[blk->insts.len - 1u].op)
@@ -6690,6 +7489,15 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
 
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             if (j == reload_insert_idx) {
+                for (uint32_t gi = gap_pre_lo; gi < gap_pre_hi; ++gi) {
+                    MVReg gv = gap->pre_vregs[gi];
+                    const MVRegInfo *gvi = &mf->vregs.data[gv];
+                    uint8_t gw = (gvi->rclass == MREG_CLASS_GP)
+                                 ? vreg_spill_bytes(desc, gvi) : gvi->byte_size;
+                    PIR_VEC_PUSH(&out, minst_make_2(MI_STORE_SLOT, gw, reload_loc,
+                        mop_preg_use(gvi->assigned_preg),
+                        mop_slot((uint32_t)gap->gap_slot[gv])));
+                }
                 for (uint32_t ri = pre_lo; ri < pre_hi; ++ri) {
                     emit_spill_reload(&out, mf, desc, remat_ok, remat_inst, spill_preg,
                                       promo->pre_entries[ri].vreg, promo->pre_entries[ri].preg,
@@ -7181,7 +7989,16 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
             }
         }
 
-        if (reload_insert_idx == blk->insts.len && pre_lo < pre_hi) {
+        if (reload_insert_idx == blk->insts.len && (pre_lo < pre_hi || gap_pre_lo < gap_pre_hi)) {
+            for (uint32_t gi = gap_pre_lo; gi < gap_pre_hi; ++gi) {
+                MVReg gv = gap->pre_vregs[gi];
+                const MVRegInfo *gvi = &mf->vregs.data[gv];
+                uint8_t gw = (gvi->rclass == MREG_CLASS_GP)
+                             ? vreg_spill_bytes(desc, gvi) : gvi->byte_size;
+                PIR_VEC_PUSH(&out, minst_make_2(MI_STORE_SLOT, gw, reload_loc,
+                    mop_preg_use(gvi->assigned_preg),
+                    mop_slot((uint32_t)gap->gap_slot[gv])));
+            }
             for (uint32_t ri = pre_lo; ri < pre_hi; ++ri) {
                 emit_spill_reload(&out, mf, desc, remat_ok, remat_inst, spill_preg,
                                   promo->pre_entries[ri].vreg, promo->pre_entries[ri].preg,
@@ -9144,7 +9961,7 @@ static void coalesce_forwarding_phi_slots(MFunc *mf, const ArchRegDesc *desc,
         const MVRegInfo *vi = &mf->vregs.data[v];
         if (vi->assigned_preg != MREG_NONE && vi->fixed_preg == MREG_NONE &&
             !remat_ok[v] && !(rt_pin && rt_pin[v]) &&
-            !v_ivs[v].cold_split && v_ivs[v].len > 0u) {
+            !v_ivs[v].cold_split && !v_ivs[v].gap_split && v_ivs[v].len > 0u) {
             fwd_state[v] = 1u;
         }
     }
@@ -9607,10 +10424,13 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
     compute_intervals(mf, desc, blk_weight, remat_ok, max_use_bw,
                       v_ivs, fixed_ivs, explicit_fixed_ivs, &call_iv, &cold);
 
+    GapSplitCtx gap;
+    discover_gap_loops(mf, blk_weight, &gap);
+
     run_linear_scan_class(mf, desc, MREG_CLASS_GP, blk_weight,
-                          v_ivs, fixed_ivs, explicit_fixed_ivs, &call_iv, &cold);
+                          v_ivs, fixed_ivs, explicit_fixed_ivs, &call_iv, &cold, &gap);
     run_linear_scan_class(mf, desc, MREG_CLASS_FP, blk_weight,
-                          v_ivs, fixed_ivs, explicit_fixed_ivs, &call_iv, &cold);
+                          v_ivs, fixed_ivs, explicit_fixed_ivs, &call_iv, &cold, &gap);
 
     /* Commit assignments & allocate spill slots, coloring non-overlapping spill intervals
      * on all targets. When mf->has_returns_twice_call is set, any vreg whose bounding
@@ -9775,7 +10595,8 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
                 if (u < nv && u != v && def_cnt[u] == 1u && !in_pcopy[u] && def_pos[u] != 0u &&
                     mf->vregs.data[u].rclass == MREG_CLASS_GP &&
                     mf->vregs.data[u].fixed_preg == MREG_NONE &&
-                    v_ivs[u].assigned != MREG_NONE && !v_ivs[u].spilled && !v_ivs[u].cold_split &&
+                    v_ivs[u].assigned != MREG_NONE && !v_ivs[u].spilled &&
+                    !v_ivs[u].cold_split && !v_ivs[u].gap_split &&
                     (is_zext || is_alu ||
                      (mf->vregs.data[v].byte_size == mf->vregs.data[u].byte_size &&
                       remat_inst[v].width >= mf->vregs.data[v].byte_size)) &&
@@ -10216,6 +11037,52 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
                 }
                 cold.cold_slot[v] = chosen_cslot;
                 cold.num_cold_split++;
+            } else if (gap.nloops > 0u && v_ivs[v].gap_split) {
+                uint32_t min_sz = (uint32_t)desc->min_spill_size;
+                uint32_t vbytes = (vi->rclass == MREG_CLASS_GP)
+                                  ? (uint32_t)vreg_spill_bytes(desc, vi) : (uint32_t)vi->byte_size;
+                uint32_t sz = vbytes >= min_sz ? vbytes : min_sz;
+                uint32_t al = (desc->fixed_spill_align != 0u) ? (uint32_t)desc->fixed_spill_align : sz;
+                int32_t chosen_gslot = -1;
+                if (reuse_spill_slots && !(rt_pin && rt_pin[v]) && v_ivs[v].len > 0u) {
+                    uint32_t v_start = iv_start(&v_ivs[v]);
+                    uint32_t v_end   = iv_end(&v_ivs[v]);
+                    for (uint32_t s = 0u; s < num_spill_slots; ++s) {
+                        if (spill_slot_sz[s] != sz || spill_slot_al[s] != al) continue;
+                        bool clash = false;
+                        if (!(v_end < spill_slot_min_start[s] || v_start > spill_slot_max_end[s])) {
+                            for (uint32_t u = spill_slot_head[s]; u != UINT32_MAX; u = spill_v_next[u]) {
+                                if (iv_overlap_closed(&v_ivs[v], &v_ivs[u])) {
+                                    clash = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!clash) {
+                            chosen_gslot = (int32_t)spill_slot_ids[s];
+                            spill_v_next[v] = spill_slot_head[s];
+                            spill_slot_head[s] = v;
+                            if (v_start < spill_slot_min_start[s]) spill_slot_min_start[s] = v_start;
+                            if (v_end > spill_slot_max_end[s])     spill_slot_max_end[s]   = v_end;
+                            break;
+                        }
+                    }
+                    if (chosen_gslot < 0) {
+                        uint32_t sid = mfunc_add_slot(mf, sz, al, true);
+                        chosen_gslot = (int32_t)sid;
+                        spill_slot_ids[num_spill_slots]       = sid;
+                        spill_slot_sz[num_spill_slots]        = sz;
+                        spill_slot_al[num_spill_slots]        = al;
+                        spill_slot_head[num_spill_slots]      = v;
+                        spill_slot_min_start[num_spill_slots] = v_start;
+                        spill_slot_max_end[num_spill_slots]   = v_end;
+                        spill_v_next[v] = UINT32_MAX;
+                        num_spill_slots++;
+                    }
+                } else {
+                    chosen_gslot = (int32_t)mfunc_add_slot(mf, sz, al, true);
+                }
+                gap.gap_slot[v] = chosen_gslot;
             }
         }
     }
@@ -10360,12 +11227,15 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
         cold.b_out = NULL;
     }
 
+    gap_split_build_plan(mf, v_ivs, &gap);
+
     LoopPromoPlan promo;
     run_loop_spill_promotion(mf, desc, blk_weight, remat_ok, no_rw_promo, spill_preg,
                              v_ivs, fixed_ivs, &promo);
 
     bool ok = rewrite_blocks(mf, desc, v_ivs, remat_ok, remat_inst, elide_def,
-                             spill_preg, &cold, &promo, diag);
+                             spill_preg, &cold, &gap, &promo, diag);
+    gap_split_ctx_free(&gap);
     loop_promo_free(&promo);
     free(spill_preg);
     free(no_rw_promo);
