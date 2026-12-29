@@ -2688,7 +2688,9 @@ static void sroa_emit_wide_vec_load(PirModule *mod, PirFunction *fn, PirBlockId 
                               &pack_vty, &lane_ty, &nlanes, &lane_sz);
     bool is_be = (target && target->is_big_endian);
 
-    PirValueId lane_vals[4];
+    PirValueId lane_vals[4] = {
+        PIR_INVALID_ID, PIR_INVALID_ID, PIR_INVALID_ID, PIR_INVALID_ID
+    };
     for (uint32_t l = 0u; l < nlanes; ++l) {
         int64_t loff = off + (int64_t)(l * lane_sz);
         uint32_t exact_k = sc->nslices;
