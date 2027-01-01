@@ -1,0 +1,33 @@
+--- Multi-module Axial bootstrap main unit
+import Math.Vec as V;
+
+public routine main() -> i32 is
+    constant p1 := V.Point(x => 3, y => 4);
+    constant p2 := V.Point(y => 6, x => 7);
+    constant p3 := V.add_points(p1, p2);
+
+    constant c: V.Color := V.Color.Green;
+    variable cname: i32 := 0;
+    match c is
+        when V.Color.Red   => cname := 1;
+        when V.Color.Green => cname := 2;
+        when V.Color.Blue  => cname := 3;
+    end match;
+
+    constant s1 := V.Shape.Circle(r => 4);
+    constant s2 := V.Shape.Rect(w => 5, h => 6);
+    constant s3 := V.Shape.Empty;
+
+    variable a3: i32 := 0;
+    match s2 is
+        when Shape.Rect(w, h) => a3 := w + h;
+        when _ => a3 := -1;
+    end match;
+
+    variable ctr: V.Counter := default;
+    ctr.add(5);
+    ctr.add(V.SCALE);
+
+    println("multi ", p3.x, " ", p3.y, " ", cname, " ", V.shape_area(s1), " ", V.shape_area(s2), " ", V.shape_area(s3), " ", a3, " ", ctr.get());
+    return 0;
+end routine;

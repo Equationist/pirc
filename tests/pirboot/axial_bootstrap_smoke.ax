@@ -1,0 +1,332 @@
+--- Axial v0 Bootstrap Conformance & Smoke Test
+--- Exercises lexical structure, based/unit literals, layouts, distinct types,
+--- wrapping/saturating math, bit_cast, strided loops, type/view/region modules,
+--- unit & tagged sum-type enums, pattern matching, `?`, defer, check, and FFI.
+
+import Core.Math;
+
+-- 1. Bit-exact layout record (from spec §11)
+public type PacketHeader is record
+    version: u8 range 0 .. 15;
+    flags:   u8 range 0 .. 15;
+    length:  u16 range 0 .. 4095;
+layout(size => 32 bits, align => 4 bytes, bit_order => lsb_first, byte_order => big_endian)
+    version  at bits 0 .. 3;
+    flags    at bits 4 .. 7;
+    length   at bits 8 .. 19;
+    reserved at bits 20 .. 31 => zero;
+end record;
+
+-- 2. Strided congruence loop (from spec §11)
+public routine premultiply_rgba(inout pixels: Slice[u8])
+    require pixels.len % 4 = 0
+is
+    for i in 0 .. pixels.len - 1 by 4 loop
+        constant a := u16(pixels[i + 3]);
+        pixels[i]     := u8((u16(pixels[i])     * a) / 255);
+        pixels[i + 1] := u8((u16(pixels[i + 1]) * a) / 255);
+        pixels[i + 2] := u8((u16(pixels[i + 2]) * a) / 255);
+    end loop;
+end routine;
+
+-- 3. Outward-rounded RangedFloat PID (from spec §11)
+public type Voltage is f32 range 0.0 .. 3.3;
+
+public type module PidController is
+    state
+        integral: f32 range -10.0 .. 10.0;
+        prev_err: f32 range -3.3 .. 3.3;
+    end state;
+
+    public routine step(
+        inout self,
+        target: Voltage,
+        measured: Voltage,
+        dt: f32 range 0.001 .. 0.1
+    ) -> f32 range -1.0 .. 1.0 is
+        constant err := target - measured;
+        self.integral := clamp(self.integral + (err * dt), -10.0, 10.0);
+        constant deriv := (err - self.prev_err) / dt;
+        self.prev_err := err;
+        return clamp((0.8 * err) + (0.2 * self.integral) + (0.05 * deriv), -1.0, 1.0);
+    end routine;
+end module;
+
+-- 4. Distinct types, unit enums, tagged sum-type enums & Result propagation
+public type ExprId is distinct usize;
+
+public type TokenKind is enum
+    Ident,
+    Number,
+    Keyword,
+    Symbol
+end enum;
+
+public type Expr is enum
+    Lit(val: i64),
+    Add(lhs: ExprId, rhs: ExprId),
+    Neg(inner: ExprId),
+    Empty
+end enum;
+
+public type ParseResult is enum
+    Ok(id: ExprId),
+    Err(code: i32)
+end enum;
+
+-- Concrete arena for bootstrap Stage 0 (monomorphic substitute for Arena[Expr])
+public type module ExprArena is
+    state
+        items: Array[Expr, 32];
+        len:   usize;
+    end state;
+
+    public routine push(inout self, val: Expr, into mem: region) -> ParseResult is
+        check self.len < 32 else return ParseResult.Err(code => 1);
+        constant idx := self.len;
+        self.items[idx] := val;
+        self.len := self.len + 1;
+        return ParseResult.Ok(id => ExprId(idx));
+    end routine;
+
+    public function get(in self, id: ExprId) -> Expr is
+        return self.items[usize(id)];
+    end function;
+end module;
+
+-- 5. View module with bounded mutual recursion & `?` propagation (adapted from §11)
+view module MiniParser is
+    state
+        src:   in Slice[u8];
+        pos:   usize;
+        exprs: inout ExprArena;
+        mem:   region;
+    end state;
+
+    routine parse_atom(inout self, rem: u16 range 0 .. 64) -> ParseResult
+        decreases rem
+    is
+        if self.pos < self.src.len and self.src[self.pos] = b'(' and rem >= 1 then
+            self.pos := self.pos + 1;
+            constant inner := self.parse_add(rem - 1)?;
+            if self.pos < self.src.len and self.src[self.pos] = b')' then
+                self.pos := self.pos + 1;
+            end if;
+            return ParseResult.Ok(id => inner);
+        end if;
+        if self.pos < self.src.len and self.src[self.pos] >= b'0' and self.src[self.pos] <= b'9' then
+            constant digit := i64(self.src[self.pos] - b'0');
+            self.pos := self.pos + 1;
+            return self.exprs.push(Expr.Lit(val => digit), into => self.mem);
+        end if;
+        return ParseResult.Err(code => 2);
+    end routine;
+
+    public routine parse_add(inout self, rem: u16 range 0 .. 64) -> ParseResult
+        decreases rem
+    is
+        constant lhs := self.parse_atom(rem)?;
+        if self.pos < self.src.len and self.src[self.pos] = b'+' then
+            self.pos := self.pos + 1;
+            constant rhs := self.parse_atom(rem)?;
+            return self.exprs.push(Expr.Add(lhs => lhs, rhs => rhs), into => self.mem);
+        end if;
+        return ParseResult.Ok(id => lhs);
+    end routine;
+end module;
+
+-- Recursive evaluator over tagged sum-type Expr
+function eval_expr(in arena: ExprArena, id: ExprId) -> i64
+    decreases 64
+is
+    constant node := arena.get(id);
+    match node is
+        when Expr.Lit(val) =>
+            return val;
+        when Expr.Add(lhs, rhs) =>
+            return eval_expr(arena, lhs) + eval_expr(arena, rhs);
+        when Expr.Neg(inner) =>
+            return -eval_expr(arena, inner);
+        when Expr.Empty =>
+            return 0;
+    end match;
+end function;
+
+-- Byte & byte-slice pattern matching
+function classify_byte(c: u8) -> TokenKind is
+    match c is
+        when b'0' .. b'9' =>
+            return TokenKind.Number;
+        when b'a' .. b'z' | b'A' .. b'Z' | b'_' =>
+            return TokenKind.Ident;
+        when _ =>
+            return TokenKind.Symbol;
+    end match;
+end function;
+
+function classify_word(tok: Slice[u8]) -> i32 is
+    match tok is
+        when b"constant" | b"variable" =>
+            return 1;
+        when b"routine" | b"function" =>
+            return 2;
+        when _ =>
+            return 0;
+    end match;
+end function;
+
+-- Tail recursion + check guard
+function sum_to(n: i64, acc: i64) -> i64 is
+    check n > 0 else return acc;
+    tail return sum_to(n - 1, acc + n);
+end function;
+
+-- External C FFI binding (Axial v0 `external` syntax)
+routine labs(x: i64) -> i64 is external;
+
+-- Top-level constant & static backing
+public constant MAGIC_SEED: u64 := 16#9E37_79B9#;
+static backing SCRATCH_BUF: Array[u8, 16];
+
+-- Region module with defer LIFO verification
+region module TraceLog is
+    state
+        total: i32;
+    end state;
+
+    public routine log_step(inout self, v: i32) is
+        self.total := self.total * 10 + v;
+    end routine;
+end module;
+
+routine test_defer_order(inout log: TraceLog) is
+    defer log.log_step(3);
+    defer log.log_step(2);
+    log.log_step(1);
+end routine;
+
+function match_signed(v: i32) -> i32 is
+    match v is
+        when -10 .. -1 => return -1;
+        when 0         => return 0;
+        when 1 | 2     => return 2;
+        when _         => return 99;
+    end match;
+end function;
+
+public routine main() -> i32 is
+    -- Based literals, unit literals & bit_cast
+    constant hex_val: u32 := 16#00FF_00AA#;
+    constant bin_val: u8  := 2#1010_0101#;
+    constant oct_val: u32 := 8#77#;
+    constant buf_sz:  i64 := 64_KB;
+    constant fbits:   u32 := bit_cast[u32](f32(1.0));
+    println("lits ", hex_val, " ", bin_val, " ", oct_val, " ", buf_sz, " ", fbits);
+
+    -- Wrapping & saturating arithmetic + explicit truncate + external C FFI
+    constant w_add: u8 := u8(250) +% u8(10);
+    constant w_sub: u8 := u8(5) -% u8(10);
+    constant s_add: u8 := u8(250) +| u8(20);
+    constant s_sub: u8 := u8(5) -| u8(20);
+    constant s_mul: u8 := u8(30) *| u8(20);
+    constant si_add: i8 := i8(100) +| i8(50);
+    constant si_sub: i8 := i8(-100) -| i8(50);
+    constant trunc_v: u8 := u8.truncate(u32(16#1234#));
+    constant hash_v: u64 := (u64(7) *% MAGIC_SEED) ^ u64(42);
+    println("arith ", w_add, " ", w_sub, " ", s_add, " ", s_sub, " ", s_mul, " ", si_add, " ", si_sub, " ", trunc_v, " ", hash_v);
+
+    -- PacketHeader named-field construction (out-of-order fields!) + default assign
+    variable hdr := PacketHeader(length => 1024, flags => 3, version => 2);
+    println("hdr ", hdr.version, " ", hdr.flags, " ", hdr.length);
+    hdr := default;
+    assert hdr.version = 0 and hdr.flags = 0 and hdr.length = 0;
+
+    -- Static backing & Strided RGBA premultiply + empty-safe loop
+    SCRATCH_BUF[0] := 42;
+    assert SCRATCH_BUF[0] = 42;
+    variable px_arr: Array[u8, 8] := [200, 100, 50, 128, 255, 0, 128, 255];
+    variable px_slice: Slice[u8] := px_arr[0 .. 8];
+    premultiply_rgba(inout px_slice);
+    println("px ", px_slice[0], " ", px_slice[1], " ", px_slice[2], " ", px_slice[4], " ", px_slice[6]);
+
+    variable empty_hits: i32 := 0;
+    for k in 10 .. 5 loop
+        empty_hits := empty_hits + 1;
+    end loop;
+    assert empty_hits = 0;
+
+    -- PID controller type module
+    variable pid: PidController := default;
+    constant out1 := pid.step(3.0, 1.0, 0.1);
+    constant out2 := pid.step(3.0, 2.5, 0.1);
+    println("pid ", i32(out1 * 100.0), " ", i32(out2 * 100.0));
+
+    -- MiniParser view module + ExprArena + tagged enum Expr + `?` (both Ok & Err!)
+    variable arena: ExprArena := default;
+    region scratch: bump(fixed(buf_sz)) is
+        constant input_str: Str := "(3+4)+2";
+        variable parser := MiniParser(
+            src   => input_str.as_bytes(),
+            pos   => 0,
+            exprs => arena,
+            mem   => scratch
+        );
+        constant res := parser.parse_add(16);
+        match res is
+            when ParseResult.Ok(root_id) =>
+                println("ast ", eval_expr(arena, root_id));
+            when ParseResult.Err(code) =>
+                println("err ", code);
+        end match;
+
+        -- Exercise `?` early-return error propagation on invalid input
+        constant bad_str: Str := "(x)";
+        variable bad_parser := MiniParser(
+            src   => bad_str.as_bytes(),
+            pos   => 0,
+            exprs => arena,
+            mem   => scratch
+        );
+        constant bad_res := bad_parser.parse_add(16);
+        match bad_res is
+            when ParseResult.Ok(_) =>
+                println("bad_err 0");
+            when ParseResult.Err(code) =>
+                println("bad_err ", code);
+        end match;
+    end region;
+
+    -- Byte, unit-enum, signed-range & byte-slice matching
+    constant k1 := classify_byte(b'7');
+    constant k2 := classify_byte(b'_');
+    constant w1 := classify_word(b"constant");
+    constant w2 := classify_word(b"routine");
+    constant w3 := classify_word(b"other");
+    variable k_ok: i32 := 0;
+    match k1 is
+        when TokenKind.Number => k_ok := k_ok + 1;
+        when _ => pass;
+    end match;
+    match k2 is
+        when TokenKind.Ident => k_ok := k_ok + 10;
+        when _ => pass;
+    end match;
+    println("match ", k_ok, " ", w1, " ", w2, " ", w3, " ", match_signed(-5), " ", match_signed(2));
+
+    -- Tail recursion + loop exit/continue + defer LIFO + external C call
+    constant s10 := sum_to(10, 0);
+    variable odd_sum: i32 := 0;
+    variable i: i32 := 0;
+    loop
+        i := i + 1;
+        exit when i > 10;
+        continue when i % 2 = 0;
+        odd_sum := odd_sum + i;
+    end loop;
+
+    variable log: TraceLog := default;
+    test_defer_order(inout log);
+    println("ctrl ", s10, " ", odd_sum, " ", log.total, " ", labs(-77), " ", abs(-12));
+
+    return 0;
+end routine;

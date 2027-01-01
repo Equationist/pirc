@@ -1,0 +1,51 @@
+--- Multi-module Axial bootstrap library
+
+public module Math.Vec is
+    public constant SCALE: i32 := 10;
+
+    public type Point is record
+        x: i32;
+        y: i32;
+    end record;
+
+    public type Color is enum
+        Red,
+        Green,
+        Blue
+    end enum;
+
+    public type Shape is enum
+        Circle(r: i32),
+        Rect(w: i32, h: i32),
+        Empty
+    end enum;
+
+    public type module Counter is
+        state
+            value: i32;
+        end state;
+
+        public routine add(inout self, delta: i32) is
+            self.value := self.value + delta;
+        end routine;
+
+        public function get(in self) -> i32 is
+            return self.value;
+        end function;
+    end module;
+
+    public function add_points(a: Point, b: Point) -> Point is
+        return Point(x => a.x + b.x, y => a.y + b.y);
+    end function;
+
+    public function shape_area(s: Shape) -> i32 is
+        match s is
+            when Shape.Circle(r) =>
+                return r * r * 3;
+            when Shape.Rect(w, h) =>
+                return w * h;
+            when Shape.Empty =>
+                return 0;
+        end match;
+    end function;
+end module;

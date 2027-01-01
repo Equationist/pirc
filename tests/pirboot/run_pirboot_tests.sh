@@ -3152,6 +3152,74 @@ else
     FAIL=$((FAIL + 1))
 fi
 
+# M. Pure-PML Axial v0 Bootstrap (boot/axial.pml)
+cat > "$TMP_DIR/axial_smoke.expected" << 'EOF'
+lits 16711850 165 63 65536 1065353216
+arith 4 251 255 0 255 127 -128 52 18581050405
+hdr 2 3 1024
+px 100 50 25 255 128
+pid 100 -30
+ast 9
+bad_err 2
+match 11 1 2 0 -1 2
+ctrl 55 25 123 77 12
+EOF
+check_pir_and_run "axial_bootstrap_smoke" "$ROOT/boot/axial.pml" \
+    "$ROOT/tests/pirboot/axial_bootstrap_smoke.ax" "$TMP_DIR/axial_smoke.expected" 0 1
+
+cat > "$TMP_DIR/axial_multi.expected" << 'EOF'
+multi 10 10 2 48 30 0 11 15
+EOF
+if ! "$PIRBOOT" "$ROOT/boot/axial.pml" \
+        "$ROOT/tests/pirboot/axial_multi_lib.ax" \
+        "$ROOT/tests/pirboot/axial_multi_main.ax" \
+        --target="$TARGET" -o "$TMP_DIR/axial_multi1.pir" 2>"$TMP_DIR/axial_multi.err" || \
+   ! "$PIRBOOT" "$ROOT/boot/axial.pml" \
+        "$ROOT/tests/pirboot/axial_multi_lib.ax" \
+        "$ROOT/tests/pirboot/axial_multi_main.ax" \
+        --target="$TARGET" -o "$TMP_DIR/axial_multi2.pir" 2>>"$TMP_DIR/axial_multi.err" || \
+   ! diff -u "$TMP_DIR/axial_multi1.pir" "$TMP_DIR/axial_multi2.pir" || \
+   ! "$PIRC" --verify-hir "$TMP_DIR/axial_multi1.pir" 2>"$TMP_DIR/axial_multi_v.err"; then
+    echo "  FAIL [axial_bootstrap_multi]: pirboot/verify failed"
+    cat "$TMP_DIR/axial_multi.err" "$TMP_DIR/axial_multi_v.err" 2>/dev/null || true
+    FAIL=$((FAIL + 1))
+else
+    "$PIRC" -O0 -c "$TMP_DIR/axial_multi1.pir" -o "$TMP_DIR/axial_multi_o0.o"
+    cc "$TMP_DIR/axial_multi_o0.o" -o "$TMP_DIR/axial_multi_o0" -lm
+    "$TMP_DIR/axial_multi_o0" > "$TMP_DIR/axial_multi_o0.out"
+    "$PIRC" -O2 -c "$TMP_DIR/axial_multi1.pir" -o "$TMP_DIR/axial_multi_o2.o"
+    cc "$TMP_DIR/axial_multi_o2.o" -o "$TMP_DIR/axial_multi_o2" -lm
+    "$TMP_DIR/axial_multi_o2" > "$TMP_DIR/axial_multi_o2.out"
+    "$PIRC" --interp -O2 "$TMP_DIR/axial_multi1.pir" > "$TMP_DIR/axial_multi_interp.out"
+    if diff -u "$TMP_DIR/axial_multi.expected" "$TMP_DIR/axial_multi_o0.out" && \
+       diff -u "$TMP_DIR/axial_multi.expected" "$TMP_DIR/axial_multi_o2.out" && \
+       diff -u "$TMP_DIR/axial_multi.expected" "$TMP_DIR/axial_multi_interp.out"; then
+        echo "  PASS [axial_bootstrap_multi]"
+        PASS=$((PASS + 1))
+    else
+        echo "  FAIL [axial_bootstrap_multi]: output mismatch"
+        FAIL=$((FAIL + 1))
+    fi
+fi
+
+# Negative check: chained comparisons must be rejected (non-associative level 3)
+cat > "$TMP_DIR/axial_chained_cmp.ax" << 'EOF'
+public routine main() -> i32 is
+    if 1 < 2 < 3 then
+        return 1;
+    end if;
+    return 0;
+end routine;
+EOF
+if "$PIRBOOT" "$ROOT/boot/axial.pml" "$TMP_DIR/axial_chained_cmp.ax" \
+     --target="$TARGET" -o "$TMP_DIR/axial_chained_cmp.pir" 2>"$TMP_DIR/axial_chained_cmp.err"; then
+    echo "  FAIL [axial_chained_cmp_reject]: expected chained comparison to fail"
+    FAIL=$((FAIL + 1))
+else
+    echo "  PASS [axial_chained_cmp_reject]"
+    PASS=$((PASS + 1))
+fi
+
 # J. Verify PIR version was NOT bumped (must remain 1.0.0)
 if "$PIRC" --version | grep -q "1\.0\.0"; then
     echo "  PASS [pir_version_1_0_0]"
