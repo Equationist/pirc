@@ -3165,18 +3165,18 @@ match 11 1 2 0 -1 2
 ctrl 55 25 123 77 12
 EOF
 check_pir_and_run "axial_bootstrap_smoke" "$ROOT/boot/axial.pml" \
-    "$ROOT/tests/pirboot/axial_bootstrap_smoke.ax" "$TMP_DIR/axial_smoke.expected" 0 1
+    "$ROOT/tests/pirboot/axial_bootstrap_smoke.axl" "$TMP_DIR/axial_smoke.expected" 0 1
 
 cat > "$TMP_DIR/axial_multi.expected" << 'EOF'
 multi 10 10 2 48 30 0 11 15
 EOF
 if ! "$PIRBOOT" "$ROOT/boot/axial.pml" \
-        "$ROOT/tests/pirboot/axial_multi_lib.ax" \
-        "$ROOT/tests/pirboot/axial_multi_main.ax" \
+        "$ROOT/tests/pirboot/axial_multi_lib.axl" \
+        "$ROOT/tests/pirboot/axial_multi_main.axl" \
         --target="$TARGET" -o "$TMP_DIR/axial_multi1.pir" 2>"$TMP_DIR/axial_multi.err" || \
    ! "$PIRBOOT" "$ROOT/boot/axial.pml" \
-        "$ROOT/tests/pirboot/axial_multi_lib.ax" \
-        "$ROOT/tests/pirboot/axial_multi_main.ax" \
+        "$ROOT/tests/pirboot/axial_multi_lib.axl" \
+        "$ROOT/tests/pirboot/axial_multi_main.axl" \
         --target="$TARGET" -o "$TMP_DIR/axial_multi2.pir" 2>>"$TMP_DIR/axial_multi.err" || \
    ! diff -u "$TMP_DIR/axial_multi1.pir" "$TMP_DIR/axial_multi2.pir" || \
    ! "$PIRC" --verify-hir "$TMP_DIR/axial_multi1.pir" 2>"$TMP_DIR/axial_multi_v.err"; then
@@ -3203,7 +3203,7 @@ else
 fi
 
 # Negative check: chained comparisons must be rejected (non-associative level 3)
-cat > "$TMP_DIR/axial_chained_cmp.ax" << 'EOF'
+cat > "$TMP_DIR/axial_chained_cmp.axl" << 'EOF'
 public routine main() -> i32 is
     if 1 < 2 < 3 then
         return 1;
@@ -3211,7 +3211,7 @@ public routine main() -> i32 is
     return 0;
 end routine;
 EOF
-if "$PIRBOOT" "$ROOT/boot/axial.pml" "$TMP_DIR/axial_chained_cmp.ax" \
+if "$PIRBOOT" "$ROOT/boot/axial.pml" "$TMP_DIR/axial_chained_cmp.axl" \
      --target="$TARGET" -o "$TMP_DIR/axial_chained_cmp.pir" 2>"$TMP_DIR/axial_chained_cmp.err"; then
     echo "  FAIL [axial_chained_cmp_reject]: expected chained comparison to fail"
     FAIL=$((FAIL + 1))
