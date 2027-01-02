@@ -1674,12 +1674,21 @@ Type *sema_infer_expr(SemaCtx *sc, Node *expr) {
             bt = bt->elem;
         }
         if (bt && bt->kind == TY_SLICE) {
-            if (is_builtin_ci(sc, fn, "ptr")) res = sema_make_ptr(sc, bt->elem);
-            else if (is_builtin_ci(sc, fn, "len")) res = sc->ty_iptr_s;
-            else res = sc->ty_iptr_s;
+            if (is_builtin_ci(sc, fn, "ptr") || is_builtin_ci(sc, fn, "pointer")) {
+                res = sema_make_ptr(sc, bt->elem);
+            } else if (is_builtin_ci(sc, fn, "len") || is_builtin_ci(sc, fn, "length")) {
+                res = sc->ty_iptr_s;
+            } else {
+                res = sc->ty_iptr_s;
+            }
         } else if (bt && bt->kind == TY_STRING && sc->spec->policy.string_repr == STR_SLICE) {
-            if (is_builtin_ci(sc, fn, "ptr")) res = sema_make_ptr(sc, sc->ty_u8);
-            else res = sc->ty_iptr_s;
+            if (is_builtin_ci(sc, fn, "ptr") || is_builtin_ci(sc, fn, "pointer")) {
+                res = sema_make_ptr(sc, sc->ty_u8);
+            } else {
+                res = sc->ty_iptr_s;
+            }
+        } else if (bt && bt->kind == TY_ARRAY && is_builtin_ci(sc, fn, "length")) {
+            res = sc->ty_iptr_u;
         } else if (bt && (bt->kind == TY_STRUCT || bt->kind == TY_UNION)) {
             FieldPath fp;
             if (sema_find_field_path(sc, bt, fn, &fp)) {

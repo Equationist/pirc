@@ -19,9 +19,9 @@ end record;
 
 -- 2. Strided congruence loop (from spec §11)
 public routine premultiply_rgba(inout pixels: Slice[u8])
-    require pixels.len % 4 = 0
+    require pixels.length % 4 = 0
 is
-    for i in 0 .. pixels.len - 1 by 4 loop
+    for i in 0 .. pixels.length - 1 by 4 loop
         constant a := u16(pixels[i + 3]);
         pixels[i]     := u8((u16(pixels[i])     * a) / 255);
         pixels[i + 1] := u8((u16(pixels[i + 1]) * a) / 255);
@@ -106,15 +106,15 @@ view module MiniParser is
     routine parse_atom(inout self, rem: u16 range 0 .. 64) -> ParseResult
         decreases rem
     is
-        if self.pos < self.src.len and self.src[self.pos] = b'(' and rem >= 1 then
+        if self.pos < self.src.length and self.src[self.pos] = b'(' and rem >= 1 then
             self.pos := self.pos + 1;
             constant inner := self.parse_add(rem - 1)?;
-            if self.pos < self.src.len and self.src[self.pos] = b')' then
+            if self.pos < self.src.length and self.src[self.pos] = b')' then
                 self.pos := self.pos + 1;
             end if;
             return ParseResult.Ok(id => inner);
         end if;
-        if self.pos < self.src.len and self.src[self.pos] >= b'0' and self.src[self.pos] <= b'9' then
+        if self.pos < self.src.length and self.src[self.pos] >= b'0' and self.src[self.pos] <= b'9' then
             constant digit := i64(self.src[self.pos] - b'0');
             self.pos := self.pos + 1;
             return self.exprs.push(Expr.Lit(val => digit), into => self.mem);
@@ -126,7 +126,7 @@ view module MiniParser is
         decreases rem
     is
         constant lhs := self.parse_atom(rem)?;
-        if self.pos < self.src.len and self.src[self.pos] = b'+' then
+        if self.pos < self.src.length and self.src[self.pos] = b'+' then
             self.pos := self.pos + 1;
             constant rhs := self.parse_atom(rem)?;
             return self.exprs.push(Expr.Add(lhs => lhs, rhs => rhs), into => self.mem);
@@ -183,6 +183,7 @@ end function;
 
 -- External C FFI binding (Axial v0 `external` syntax)
 routine labs(x: i64) -> i64 is external;
+routine strlen(s: Ref[u8]) -> usize is external;
 
 -- Top-level constant & static backing
 public constant MAGIC_SEED: u64 := 16#9E37_79B9#;
@@ -245,7 +246,14 @@ public routine main() -> i32 is
     SCRATCH_BUF[0] := 42;
     assert SCRATCH_BUF[0] = 42;
     variable px_arr: Array[u8, 8] := [200, 100, 50, 128, 255, 0, 128, 255];
+    assert px_arr.length = 8;
     variable px_slice: Slice[u8] := px_arr[0 .. 8];
+    assert px_slice.length = 8;
+    constant px_ptr: Ref[u8] := px_slice.pointer;
+    assert px_ptr[0] = 200;
+    variable fv: FixedVec[u8, 4] := default;
+    fv.length := 2;
+    assert fv.length = 2;
     premultiply_rgba(inout px_slice);
     println("px ", px_slice[0], " ", px_slice[1], " ", px_slice[2], " ", px_slice[4], " ", px_slice[6]);
 
@@ -265,6 +273,8 @@ public routine main() -> i32 is
     variable arena: ExprArena := default;
     region scratch: bump(fixed(buf_sz)) is
         constant input_str: Str := "(3+4)+2";
+        assert input_str.length = 7;
+        assert strlen(input_str.pointer) = 7;
         variable parser := MiniParser(
             src   => input_str.as_bytes(),
             pos   => 0,

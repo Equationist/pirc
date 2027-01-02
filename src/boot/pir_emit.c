@@ -1138,20 +1138,24 @@ static Val emit_lvalue(PirEmit *e, Node *n) {
             base.align = 0;
         }
         if (bt && bt->kind == TY_SLICE) {
-            const char *sn = ensure_slice_type(e, bt);
-            uint32_t fidx = ci_eq(e, fname, "len") ? 1u : 0u;
-            Type *fty = (fidx == 0u) ? sema_make_ptr(e->sema, bt->elem) : e->sema->ty_iptr_s;
-            const char *r = fresh_reg(e);
-            sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, %u\n", r, sn, bptr, fidx);
-            return (Val){ r, fty, true , 0 };
+            if (ci_eq(e, fname, "len") || ci_eq(e, fname, "ptr")) {
+                const char *sn = ensure_slice_type(e, bt);
+                uint32_t fidx = ci_eq(e, fname, "len") ? 1u : 0u;
+                Type *fty = (fidx == 0u) ? sema_make_ptr(e->sema, bt->elem) : e->sema->ty_iptr_s;
+                const char *r = fresh_reg(e);
+                sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, %u\n", r, sn, bptr, fidx);
+                return (Val){ r, fty, true , 0 };
+            }
         }
         if (bt && is_str_slice_type(bt)) {
-            const char *sn = ensure_slice_type_for_elem(e, e->sema->ty_u8);
-            uint32_t fidx = ci_eq(e, fname, "len") ? 1u : 0u;
-            Type *fty = (fidx == 0u) ? sema_make_ptr(e->sema, e->sema->ty_u8) : e->sema->ty_iptr_s;
-            const char *r = fresh_reg(e);
-            sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, %u\n", r, sn, bptr, fidx);
-            return (Val){ r, fty, true , 0 };
+            if (ci_eq(e, fname, "len") || ci_eq(e, fname, "ptr")) {
+                const char *sn = ensure_slice_type_for_elem(e, e->sema->ty_u8);
+                uint32_t fidx = ci_eq(e, fname, "len") ? 1u : 0u;
+                Type *fty = (fidx == 0u) ? sema_make_ptr(e->sema, e->sema->ty_u8) : e->sema->ty_iptr_s;
+                const char *r = fresh_reg(e);
+                sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, %u\n", r, sn, bptr, fidx);
+                return (Val){ r, fty, true , 0 };
+            }
         }
         if (bt && (bt->kind == TY_STRUCT || bt->kind == TY_UNION)) {
             FieldPath fp;

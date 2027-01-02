@@ -108,6 +108,8 @@ types
 operators expr atom = primary_expr
   | 11 postfix : "." "as_bytes" "(" ")"                          -> SliceLit(Int(8, Unsigned), Field(lhs, "ptr"), Field(lhs, "len"))
                | "." "truncate" "(" e:expr ")"                   -> @TruncateCall(lhs, e)
+               | "." "len"                                       -> @LegacyAttr(lhs, "len")
+               | "." "ptr"                                       -> @LegacyAttr(lhs, "ptr")
                | "." field:ident                                 -> Field(lhs, field)
                | "(" args:(call_arg sep ",") ")"                 -> @CallExpr(lhs, [..args])
                | "[" lo:expr ".." hi:expr "]"                    -> SliceExpr(lhs, lo, hi)
@@ -343,7 +345,7 @@ type_expr =
   | "Array" "[" t:type_expr "," n:expr "]"                            -> Array(t, n)
   | "Slice" "[" t:type_expr "]"                                       -> Slice(t)
   | "Ref" "[" t:type_expr "]"                                         -> Ptr(t)
-  | "FixedVec" "[" t:type_expr "," n:expr "]"                         -> StructTy([FieldDecl("data", Array(t, n)), FieldDecl("len", IPtr(Unsigned))], false)
+  | "FixedVec" "[" t:type_expr "," n:expr "]"                         -> StructTy([FieldDecl("data", Array(t, n)), FieldDecl("length", IPtr(Unsigned))], false)
   | base:type_ref ("range" expr ".." expr)? ("|" type_ref)*           -> base
 
 type_ref =
@@ -757,6 +759,41 @@ rewrite
   | @StripNamed([v, ..rest])               -> [ v, ..@StripNamed(rest) ]
 
   -- ---- 7.9 Phase-2 Type-Guided Rewrites ----
+
+  -- Readable built-in attributes: `.length` and `.pointer` on Slice, Str, Array
+  | Field(base, "length") when base : Slice(_)       -> Field(base, "len")
+  | Field(base, "length") when base : Ptr(Slice(_))  -> Field(base, "len")
+  | Field(base, "length") when base : String         -> Field(base, "len")
+  | Field(base, "length") when base : Ptr(String)    -> Field(base, "len")
+  | Field(base, "length") when base : Array(_)       -> Cast(IPtr(Unsigned), Intrinsic(Len, [base]))
+  | Field(base, "length") when base : Ptr(Array(_))  -> Cast(IPtr(Unsigned), Intrinsic(Len, [Deref(base)]))
+
+  | Field(base, "pointer") when base : Slice(_)      -> Field(base, "ptr")
+  | Field(base, "pointer") when base : Ptr(Slice(_)) -> Field(base, "ptr")
+  | Field(base, "pointer") when base : String        -> Field(base, "ptr")
+  | Field(base, "pointer") when base : Ptr(String)   -> Field(base, "ptr")
+
+  -- Reject removed `.len` / `.ptr` attributes on Slice, Str, Array (allow on user records/modules)
+  | @LegacyAttr(base, "len") when base : Slice(_)       -> Field(base, "__removed_attr_len__use_length")
+  | @LegacyAttr(base, "len") when base : Ptr(Slice(_))  -> Field(base, "__removed_attr_len__use_length")
+  | @LegacyAttr(base, "len") when base : String         -> Field(base, "__removed_attr_len__use_length")
+  | @LegacyAttr(base, "len") when base : Ptr(String)    -> Field(base, "__removed_attr_len__use_length")
+  | @LegacyAttr(base, "len") when base : Array(_)       -> Field(base, "__removed_attr_len__use_length")
+  | @LegacyAttr(base, "len") when base : Ptr(Array(_))  -> Field(base, "__removed_attr_len__use_length")
+
+  | @LegacyAttr(base, "ptr") when base : Slice(_)       -> Field(base, "__removed_attr_ptr__use_pointer")
+  | @LegacyAttr(base, "ptr") when base : Ptr(Slice(_))  -> Field(base, "__removed_attr_ptr__use_pointer")
+  | @LegacyAttr(base, "ptr") when base : String         -> Field(base, "__removed_attr_ptr__use_pointer")
+  | @LegacyAttr(base, "ptr") when base : Ptr(String)    -> Field(base, "__removed_attr_ptr__use_pointer")
+
+  | @LegacyAttr(base, item) when base : is_type and base : Struct(T) ->
+      Qual(T, item)
+  | @CallExpr(@LegacyAttr(recv, meth), args) when recv : !is_type and recv : Struct(T) ->
+      Call(Qual(T, meth), [ AddrOf(recv), ..@StripNamed(args) ])
+  | @CallExpr(@LegacyAttr(recv, meth), args) when recv : !is_type and recv : Ptr(Struct(T)) ->
+      Call(Qual(T, meth), [ recv, ..@StripNamed(args) ])
+  | @LegacyAttr(base, item) when base : _ ->
+      Field(base, item)
 
   -- `default` assignment to any typed place
   | @AssignDefault(lhs) when lhs : E ->

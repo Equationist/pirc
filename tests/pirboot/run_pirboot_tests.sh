@@ -3220,6 +3220,30 @@ else
     PASS=$((PASS + 1))
 fi
 
+# Negative checks: removed `.len` / `.ptr` attributes on Slice, Str, Array must be rejected
+for kind in slice_len slice_ptr str_len str_ptr arr_len; do
+    case "$kind" in
+        slice_len) BODY='variable a: Array[u8, 4] := default; variable s: Slice[u8] := a[0 .. 4]; return i32(s.len);' ;;
+        slice_ptr) BODY='variable a: Array[u8, 4] := default; variable s: Slice[u8] := a[0 .. 4]; constant p := s.ptr; return i32(p[0]);' ;;
+        str_len)   BODY='constant s: Str := "hi"; return i32(s.len);' ;;
+        str_ptr)   BODY='constant s: Str := "hi"; constant p := s.ptr; return i32(p[0]);' ;;
+        arr_len)   BODY='variable a: Array[u8, 4] := default; return i32(a.len);' ;;
+    esac
+    cat > "$TMP_DIR/axial_reject_${kind}.axl" << EOF
+public routine main() -> i32 is
+    $BODY
+end routine;
+EOF
+    if "$PIRBOOT" "$ROOT/boot/axial.pml" "$TMP_DIR/axial_reject_${kind}.axl" \
+         --target="$TARGET" -o "$TMP_DIR/axial_reject_${kind}.pir" 2>"$TMP_DIR/axial_reject_${kind}.err"; then
+        echo "  FAIL [axial_reject_${kind}]: expected legacy attribute to fail"
+        FAIL=$((FAIL + 1))
+    else
+        echo "  PASS [axial_reject_${kind}]"
+        PASS=$((PASS + 1))
+    fi
+done
+
 # J. Verify PIR version was NOT bumped (must remain 1.0.0)
 if "$PIRC" --version | grep -q "1\.0\.0"; then
     echo "  PASS [pir_version_1_0_0]"
