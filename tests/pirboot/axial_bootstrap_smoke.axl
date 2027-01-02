@@ -183,7 +183,7 @@ end function;
 
 -- External C FFI binding (Axial v0 `external` syntax)
 routine labs(x: i64) -> i64 is external;
-routine strlen(s: Reference[u8]) -> usize is external;
+routine strlen(s: Ref[u8]) -> usize is external;
 
 -- Top-level constant & static backing
 public constant MAGIC_SEED: u64 := 16#9E37_79B9#;
@@ -249,7 +249,7 @@ public routine main() -> i32 is
     assert px_arr.length = 8;
     variable px_slice: Slice[u8] := px_arr[0 .. 8];
     assert px_slice.length = 8;
-    constant px_ptr: Reference[u8] := px_slice.pointer;
+    constant px_ptr: Ref[u8] := px_slice.pointer;
     assert px_ptr[0] = 200;
     constant flag: Boolean := true;
     constant ch: Character := 'A';

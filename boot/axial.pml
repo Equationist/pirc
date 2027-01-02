@@ -12,7 +12,7 @@
 --     and all 79 reserved keywords (with soft contextual keywords).
 --   * Types: u8..u64, usize, i8..i64, isize, f32/f64, FiniteF32/FiniteF64,
 --     Boolean, Character, Unit, Never, String (Slice repr), Array[T, N], Slice[T],
---     Reference[T], FixedVector[T, N], distinct derived types, ranged type annotations,
+--     Ref[T], FixedVector[T, N], distinct derived types, ranged type annotations,
 --     records (with named & positional construction + layout parsing),
 --     scoped unit enums, and tagged sum-type enums with variant payloads.
 --   * Modules: multi-file stateless `module` namespaces (`import ... as ...`),
@@ -344,7 +344,7 @@ type_expr =
   | "region"                                                          -> Ptr(Void)
   | "Array" "[" t:type_expr "," n:expr "]"                            -> Array(t, n)
   | "Slice" "[" t:type_expr "]"                                       -> Slice(t)
-  | "Reference" "[" t:type_expr "]"                                   -> Ptr(t)
+  | "Ref" "[" t:type_expr "]"                                         -> Ptr(t)
   | "FixedVector" "[" t:type_expr "," n:expr "]"                      -> StructTy([FieldDecl("data", Array(t, n)), FieldDecl("length", IPtr(Unsigned))], false)
   | base:type_ref ("range" expr ".." expr)? ("|" type_ref)*           -> base
 
