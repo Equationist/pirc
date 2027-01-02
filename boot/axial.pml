@@ -8,11 +8,11 @@
 --   * Lexical structure: case-sensitive identifiers, --/--- comments, Ada/VHDL
 --     based integer literals (2#, 8#, 10#, 16#), decimal underscores, unit
 --     literals (64_KB, 8_MB, 500_ms), floats (range-safe vs 0..10), Unicode
---     Char ('a'), ASCII byte (b'a'), UTF-8 Str ("..."), byte slices (b"..."),
+--     Character ('a'), ASCII byte (b'a'), UTF-8 String ("..."), byte slices (b"..."),
 --     and all 79 reserved keywords (with soft contextual keywords).
 --   * Types: u8..u64, usize, i8..i64, isize, f32/f64, FiniteF32/FiniteF64,
---     bool, Char, Unit, Never, Str (Slice repr), Array[T, N], Slice[T], Ref[T],
---     FixedVec[T, N], distinct derived types, ranged type annotations,
+--     Boolean, Character, Unit, Never, String (Slice repr), Array[T, N], Slice[T],
+--     Reference[T], FixedVector[T, N], distinct derived types, ranged type annotations,
 --     records (with named & positional construction + layout parsing),
 --     scoped unit enums, and tagged sum-type enums with variant payloads.
 --   * Modules: multi-file stateless `module` namespaces (`import ... as ...`),
@@ -26,7 +26,7 @@
 --     indexing `a[i]`, slicing `a[lo .. hi]`, and `clamp`/`sqrt`/`abs`/`min`/`max`.
 --   * Control flow: `if`/`elsif`/`else`, `loop`, empty- & overflow-safe strided
 --     `for i in lo .. hi [by K] loop`, exhaustive `match` (scalars, ranges,
---     OR-patterns, byte/Str slices, unit enums, tagged enum destructuring, `_`),
+--     OR-patterns, byte/String slices, unit enums, tagged enum destructuring, `_`),
 --     `exit [when]`, `continue [when]`, `return`, `tail return`, `defer` (LIFO),
 --     `check ... else ...`, `assert`, `require` (runtime assert), `pass`, and
 --     lexical `region` blocks.
@@ -46,11 +46,11 @@ policy
   shift_oob              = Trap       -- Out-of-range shift count traps
   default_cc             = Internal   -- Internal for Axial; C for external/main
   aggregate_pass         = ByValue
-  string_repr            = Slice      -- Fat (ptr, iptr) UTF-8 slice matching Axial Str
+  string_repr            = Slice      -- Fat (pointer, length) UTF-8 slice matching Axial String
   array_base             = Zero
   implicit_widen         = false      -- Preserve exact widths for +%/-%/*% & u8/u16 ops
   auto_deref_field       = true       -- Seamless self.field through self: Ptr(Struct)
-  logical_ops            = StrictBool -- `and`, `or`, `not` operate on `bool`
+  logical_ops            = StrictBool -- `and`, `or`, `not` operate on `Boolean`
   implicit_zero_arg_call = false      -- Axial calls always require `(...)`
   array_decay            = false
   switch_break           = false      -- `exit` leaves enclosing loop, not `match`
@@ -98,11 +98,11 @@ types
   | "f64"       -> Float(64)
   | "FiniteF32" -> Float(32)
   | "FiniteF64" -> Float(64)
-  | "bool"      -> Bool
-  | "Char"      -> Int(32, Unsigned)
+  | "Boolean"   -> Bool
+  | "Character" -> Int(32, Unsigned)
   | "Unit"      -> Void
   | "Never"     -> Void
-  | "Str"       -> String
+  | "String"    -> String
 
 -- Operator precedence table matching Axial v0 §1.5 (11 levels)
 operators expr atom = primary_expr
@@ -344,8 +344,8 @@ type_expr =
   | "region"                                                          -> Ptr(Void)
   | "Array" "[" t:type_expr "," n:expr "]"                            -> Array(t, n)
   | "Slice" "[" t:type_expr "]"                                       -> Slice(t)
-  | "Ref" "[" t:type_expr "]"                                         -> Ptr(t)
-  | "FixedVec" "[" t:type_expr "," n:expr "]"                         -> StructTy([FieldDecl("data", Array(t, n)), FieldDecl("length", IPtr(Unsigned))], false)
+  | "Reference" "[" t:type_expr "]"                                   -> Ptr(t)
+  | "FixedVector" "[" t:type_expr "," n:expr "]"                      -> StructTy([FieldDecl("data", Array(t, n)), FieldDecl("length", IPtr(Unsigned))], false)
   | base:type_ref ("range" expr ".." expr)? ("|" type_ref)*           -> base
 
 type_ref =
@@ -760,7 +760,7 @@ rewrite
 
   -- ---- 7.9 Phase-2 Type-Guided Rewrites ----
 
-  -- Readable built-in attributes: `.length` and `.pointer` on Slice, Str, Array
+  -- Readable built-in attributes: `.length` and `.pointer` on Slice, String, Array
   | Field(base, "length") when base : Slice(_)       -> Field(base, "len")
   | Field(base, "length") when base : Ptr(Slice(_))  -> Field(base, "len")
   | Field(base, "length") when base : String         -> Field(base, "len")
@@ -773,7 +773,7 @@ rewrite
   | Field(base, "pointer") when base : String        -> Field(base, "ptr")
   | Field(base, "pointer") when base : Ptr(String)   -> Field(base, "ptr")
 
-  -- Reject removed `.len` / `.ptr` attributes on Slice, Str, Array (allow on user records/modules)
+  -- Reject removed `.len` / `.ptr` attributes on Slice, String, Array (allow on user records/modules)
   | @LegacyAttr(base, "len") when base : Slice(_)       -> Field(base, "__removed_attr_len__use_length")
   | @LegacyAttr(base, "len") when base : Ptr(Slice(_))  -> Field(base, "__removed_attr_len__use_length")
   | @LegacyAttr(base, "len") when base : String         -> Field(base, "__removed_attr_len__use_length")
@@ -968,7 +968,7 @@ rewrite
   | @NextIdx(14) -> 15
   | @NextIdx(15) -> 16
 
-  -- Scalar / Unit Enum / Str / Byte-Slice arms
+  -- Scalar / Unit Enum / String / Byte-Slice arms
   | @ScalarMatchArms([]) -> []
   | @ScalarMatchArms([@MatchArm([@PatWild], _), ..rest]) ->
       @ScalarMatchArms(rest)
